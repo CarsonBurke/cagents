@@ -26,8 +26,8 @@ mod request_answer;
 mod request_summary;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
-    CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION, CODEX_QUESTION_WAITING, QUESTION_WAITING,
-    RequestSummary, SUMMARY_CHARS,
+    ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
+    CODEX_QUESTION_WAITING, QUESTION_WAITING, RequestReading, RequestSummary, SUMMARY_CHARS,
 };
 
 /// Grace periods shared with clients that must wait for confirmed teardown.
@@ -47,6 +47,11 @@ pub mod client;
 pub mod skills;
 mod work_hold;
 pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
+
+// The ACP adapter puts the permission kind in the option description, since
+// option IDs and names are assigned by the provider.
+pub const ACP_ALLOW_ONCE_DESCRIPTION: &str = "Allow this time";
+pub const ACP_REJECT_ONCE_DESCRIPTION: &str = "Refuse this time";
 
 /// Whether answering a request with `action` turns its work down rather than
 /// authorizing it.
@@ -2605,13 +2610,12 @@ pub struct Snapshot {
     #[serde(default)]
     pub text_copy_sources: TextCopySources,
     pub requests: Vec<Request>,
-    /// The provider's plain reading of each pending request's actions, by
-    /// request and action ID, kept by the conversation that reads them; an
-    /// action without one is never offered in one tap. See [`PlainAnswer`].
+    /// How the provider reads each pending request, by request ID, kept by
+    /// the conversation that reads them; a request without one offers no
+    /// answer in one tap. See [`RequestReading`].
     #[serde(skip)]
     #[doc(hidden)]
-    pub plain_answers:
-        std::collections::BTreeMap<String, std::collections::BTreeMap<String, PlainAnswer>>,
+    pub request_readings: std::collections::BTreeMap<String, RequestReading>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,
@@ -3762,7 +3766,8 @@ impl ReviewedAnswer {
 /// while `expected`, exactly as they read it, is still pending, refusing it
 /// otherwise with [`REVIEW_SUPERSEDED`]; and only for this one request,
 /// refusing a lasting permission with [`ANSWER_LASTING`], which is given in
-/// the conversation.
+/// the conversation, and any action the provider reads as neither allowing
+/// nor refusing it with [`ANSWER_NOT_PLAIN`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAnswer {
     pub expected: Request,
@@ -3797,6 +3802,11 @@ fn answers_only(expected: &Request, answer: &Command) -> bool {
 /// unasked.
 pub const ANSWER_LASTING: &str =
     "A lasting permission or a wider permission mode can only be given in the conversation";
+/// Why a [`PendingAnswer`] was refused: its action neither allows nor
+/// refuses this one request as the provider reads it, as one that ends the
+/// turn does.
+pub const ANSWER_NOT_PLAIN: &str =
+    "Only allowing or refusing this one request can be answered outside the conversation";
 /// Why a [`PendingAnswer`] may or may not have reached the provider: the
 /// conversation took it but did not confirm it in time.
 pub const ANSWER_UNCONFIRMED: &str =

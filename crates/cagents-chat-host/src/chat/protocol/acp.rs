@@ -2464,9 +2464,9 @@ impl Acp {
                     name.clone()
                 },
                 description: match kind.as_str() {
-                    "allow_once" => "Allow this time",
+                    "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION,
                     "allow_always" => "Allow from now on",
-                    "reject_once" => "Refuse this time",
+                    "reject_once" => chat::ACP_REJECT_ONCE_DESCRIPTION,
                     "reject_always" => "Refuse from now on",
                     _ => "",
                 }

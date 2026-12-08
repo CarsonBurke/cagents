@@ -10231,7 +10231,7 @@ fn a_jump_into_stale_diagnostics_is_refused() {
 }
 
 /// A current-thread Tokio runtime, entered or blocked on by the test.
-fn current_thread_runtime() -> tokio::runtime::Runtime {
+pub(super) fn current_thread_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -12730,6 +12730,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         system_url_opener: file_manager::SystemUrlOpener::default(),
         device_file_opens: Default::default(),
         device_copies: Default::default(),
+        stored_image_opens: Default::default(),
         window_scale_factor: 1.0,
         window_width: 1_600.0,
         window_height: 900.0,
@@ -12761,6 +12762,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         pane_follow: None,
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
+        pull_request_memory: Default::default(),
         branch_ui: branch_ui::State::default(),
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),

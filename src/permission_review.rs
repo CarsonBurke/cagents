@@ -152,7 +152,7 @@ impl Outcome {
             Self::Denied => "Denied",
             Self::Answered => "Answered",
             Self::Deferred => "Left for you",
-            Self::Superseded => "Answered first by you",
+            Self::Superseded => "Answered or withdrawn before it could answer",
             Self::TimedOut => "Timed out",
             Self::Failed => "Failed",
             Self::Withdrawn => "Turned off first",
@@ -594,9 +594,13 @@ pub fn resolve(request: &chat::Request, verdict: &Verdict) -> Result<Resolution,
             ));
         }
     }
-    let declines = chat::declines(&action.id)
-        || (request.kind == chat::RequestKind::Plan
-            && chat::plan_approval_mode(&action.id).is_none());
+    let declines = match (request.kind, action.description.as_str()) {
+        // ACP option IDs are opaque, even when they collide with a known ID.
+        (chat::RequestKind::Approval, chat::ACP_REJECT_ONCE_DESCRIPTION) => true,
+        (chat::RequestKind::Approval, chat::ACP_ALLOW_ONCE_DESCRIPTION) => false,
+        (chat::RequestKind::Plan, _) => chat::plan_approval_mode(&action.id).is_none(),
+        _ => chat::declines(&action.id),
+    };
     let outcome = match request.kind {
         _ if declines => Outcome::Denied,
         chat::RequestKind::Approval | chat::RequestKind::Plan => Outcome::Approved,

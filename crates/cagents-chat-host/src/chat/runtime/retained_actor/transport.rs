@@ -218,6 +218,11 @@ pub struct Resident {
     pub usage: chat::Usage,
     pub native_continuity: chat::NativeContinuity,
     pub requests: Vec<chat::Request>,
+    /// How the provider reads each pending request; see
+    /// [`chat::Snapshot::request_readings`]. A helper that predates it
+    /// reports none, so its requests offer nothing in one tap.
+    #[serde(default)]
+    pub request_readings: BTreeMap<String, chat::RequestReading>,
     pub notification_content: Vec<(crate::notifications::Kind, crate::notifications::Content)>,
     prompt_revision: u64,
     pub completed: bool,
@@ -735,6 +740,7 @@ impl RemoteActor {
             usage: Default::default(),
             native_continuity: Default::default(),
             requests: Vec::new(),
+            request_readings: Default::default(),
             notification_content: Vec::new(),
             prompt_revision: 0,
             completed: false,
@@ -1315,6 +1321,7 @@ impl RemoteActor {
             waiting: state.waiting,
             usage: state.usage.clone(),
             requests: state.requests.clone(),
+            request_readings: state.request_readings.clone(),
             native_continuity: state.native_continuity.clone(),
             error: state.failure.clone(),
             exited: state.completed,
@@ -2312,17 +2319,26 @@ impl RemoteActor {
             decline_only: false,
         })
     }
-    /// The actor in the helper checks that the request is still pending.
-    pub fn answer_reviewed(&self, review: chat::ReviewedAnswer) -> Result<(), Rejection> {
+    /// Reserve this answer's place without waiting for an unconfirmed input.
+    pub(in crate::chat::runtime) fn reserve_reviewed(
+        &self,
+        review: chat::ReviewedAnswer,
+    ) -> Result<impl FnOnce() -> Result<(), Rejection> + use<>, Rejection> {
         if !review.is_consistent() {
             return Err(Rejection::Refused(
                 "A reviewed answer must answer its own request".into(),
             ));
         }
-        self.enqueue_payload(InputPayload::Reviewed(Box::new(review)))
-            .map_err(Rejection::Refused)?
-            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
-            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+        let reserved = self
+            .reserve_input(InputPayload::Reviewed(Box::new(review)), Duration::ZERO)
+            .map_err(Rejection::Refused)?;
+        let actor = self.clone();
+        Ok(move || {
+            actor
+                .send_reserved(reserved)
+                .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+                .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+        })
     }
     /// The actor in the helper checks that the request is still pending.
     pub fn answer_pending(&self, answer: chat::PendingAnswer) -> Result<(), Rejection> {
@@ -4011,6 +4027,7 @@ impl Server {
         let waiting = state.waiting;
         let usage = state.usage.clone();
         let requests = state.requests.clone();
+        let request_readings = state.request_readings.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
         let sampled_activity = state.activity();
@@ -4093,6 +4110,7 @@ impl Server {
             activity,
             usage,
             requests,
+            request_readings,
             notification_content,
             prompt_revision,
             native_continuity: if self.installed {

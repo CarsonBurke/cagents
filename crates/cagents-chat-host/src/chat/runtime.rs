@@ -1713,16 +1713,29 @@ impl LocalHandle {
     /// Answers in the person's place only while the exact request is still
     /// pending, checked by the provider actor itself, in the same order as
     /// the person's own answers.
+    #[cfg(test)]
     pub(crate) fn answer_reviewed(
         &self,
         review: crate::chat::ReviewedAnswer,
     ) -> Result<(), Rejection> {
+        self.enqueue_reviewed(review)?()
+    }
+
+    fn enqueue_reviewed(
+        &self,
+        review: crate::chat::ReviewedAnswer,
+    ) -> Result<impl FnOnce() -> Result<(), Rejection> + use<>, Rejection> {
         if !review.is_consistent() {
             return Err(Rejection::Refused(
                 "A reviewed answer must answer its own request".into(),
             ));
         }
-        self.submit_actor_command(ActorCommand::Reviewed(Box::new(review)))
+        let reply = self.enqueue_actor_command(ActorCommand::Reviewed(Box::new(review)))?;
+        Ok(move || {
+            reply
+                .recv_timeout(COMMAND_ACKNOWLEDGEMENT)
+                .map_err(|_| unacknowledged_command())?
+        })
     }
 
     /// Answers a request the person read outside the conversation only
@@ -2143,10 +2156,22 @@ impl LocalHandle {
     ) -> Option<crate::chat::RequestSummary> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         let request = state.requests.first()?;
-        let readings = state.plain_answers.get(&request.id);
-        request.summary_read_by(directory, |action| {
-            readings.and_then(|readings| readings.get(action).copied())
-        })
+        request.summary(directory, state.request_readings.get(&request.id))
+    }
+    /// How the provider read `action` of the pending request `request_id`
+    /// when it asked it.
+    pub(crate) fn plain_answer(
+        &self,
+        request_id: &str,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .request_readings
+            .get(request_id)?
+            .answers
+            .get(action)
+            .copied()
     }
 
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
@@ -3097,7 +3122,7 @@ fn spawn_provider(
             });
         }
     };
-    let _account =
+    let account_lease =
         crate::account::registry::authorize_command(&process).map_err(|e| e.to_string())?;
     if stop.load(Ordering::Acquire) {
         return Err("Provider startup was cancelled before process creation".into());
@@ -3118,6 +3143,13 @@ fn spawn_provider(
     };
     // A retained actor sweeps its unregistered exited children; this
     // registration keeps the provider's status for its ChildGuard.
+    let activity = crate::account::login_activity::Launch::for_program(
+        std::ffi::OsStr::new(&spec.program),
+        spec.arguments.first().map(std::ffi::OsStr::new),
+        Some(&spec.working_directory),
+        |key| spec.environment.get(key).map(std::ffi::OsString::from),
+        crate::account::login_activity::ProcessKind::Chat,
+    );
     let failure = |e| format!("Cannot start {}: {e}", spec.program);
     #[cfg(target_os = "linux")]
     let isolate = |error| format!("Cannot isolate hosted provider {}: {error}", spec.program);
@@ -3191,6 +3223,8 @@ fn spawn_provider(
             tracing::warn!(%error, pid, "cannot monitor provider command cgroups");
         }
     }
+    drop(account_lease);
+    child.activity = activity.and_then(|activity| activity.started(child.child.id()));
     Ok(Some(child))
 }
 
@@ -3277,6 +3311,7 @@ struct ChildGuard {
     // Dropped after `Drop::drop` has run the final reap in `terminate`.
     _registration: crate::daemon::adopted_orphans::Registration,
     _temp: Option<crate::daemon::codex_temp::PrivateDir>,
+    activity: Option<crate::account::login_activity::Activity>,
 }
 impl ChildGuard {
     /// Wait on the original child capability without reaping it or releasing
@@ -3367,6 +3402,7 @@ impl ChildGuard {
             scope: None,
             _registration: registration,
             _temp: None,
+            activity: None,
         })
     }
 
@@ -3457,6 +3493,9 @@ impl ChildGuard {
         }
         self.child.wait()?;
         self.terminated = true;
+        if let Some(activity) = self.activity.take() {
+            activity.reaped();
+        }
         #[cfg(target_os = "macos")]
         descendants?;
         Ok(())
@@ -4984,11 +5023,31 @@ impl Actor {
                         continue;
                     }
                     // Nor a plan approved into a mode that edits unasked.
-                    if let Command::Answer { action, .. } = &answer
-                        && !expected.answers_alone(action)
-                    {
-                        let _ = refuse(crate::chat::ANSWER_LASTING.into());
-                        continue;
+                    if let Command::Answer { action, .. } = &answer {
+                        if !expected.answers_alone(action) {
+                            let _ = refuse(crate::chat::ANSWER_LASTING.into());
+                            continue;
+                        }
+                        // Only allowing or refusing this one request, as the
+                        // provider reads the action: never one that ends
+                        // the turn or that it reads neither way. A reading
+                        // the provider gave when it asked and no longer
+                        // gives is for a request it has let go of.
+                        if self.adapter.plain_answer(&expected, action).is_none() {
+                            let forgotten = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .request_readings
+                                .get(&expected.id)
+                                .is_some_and(|reading| reading.answers.contains_key(action));
+                            let _ = refuse(if forgotten {
+                                crate::chat::REVIEW_SUPERSEDED.into()
+                            } else {
+                                crate::chat::ANSWER_NOT_PLAIN.into()
+                            });
+                            continue;
+                        }
                     }
                     (None, answer)
                 }
@@ -6459,10 +6518,11 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
-        // How the provider reads each action, kept while the request waits,
-        // so a one-tap answer is chosen by what it gives, not by its ID.
+        // How the provider reads the request, kept while it waits, so a
+        // one-tap answer is chosen by what it gives, not by its ID, for a
+        // request the provider says its line shows whole.
         if let Event::Request(request) = &event {
-            let readings = request
+            let answers = request
                 .actions
                 .iter()
                 .filter_map(|action| {
@@ -6471,13 +6531,17 @@ impl Actor {
                         .map(|reading| (action.id.clone(), reading))
                 })
                 .collect();
-            state.plain_answers.insert(request.id.clone(), readings);
+            let reading = crate::chat::RequestReading {
+                line: self.adapter.approval_line(request),
+                answers,
+            };
+            state.request_readings.insert(request.id.clone(), reading);
         }
         apply_projected_event(state, &mut self.indices, event, preview_observed);
-        if !state.plain_answers.is_empty() {
+        if !state.request_readings.is_empty() {
             let requests = &state.requests;
             state
-                .plain_answers
+                .request_readings
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
         name_changed

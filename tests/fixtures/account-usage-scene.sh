@@ -31,9 +31,14 @@ limits() { # HOME-relative Codex home, 5-hour % used, weekly % used
         printf "{\"ordinaryUsageAllowed\":true,\"rateLimits\":{\"limitId\":\"codex\",\"planType\":\"plus\",\"primary\":{\"usedPercent\":%s,\"windowDurationMins\":300,\"resetsAt\":%s},\"secondary\":{\"usedPercent\":%s,\"windowDurationMins\":10080,\"resetsAt\":%s}}}\n" \
             "$2" "$((now + 2 * 3600 + 14 * 60 + 30))" "$3" "$((now + 5 * 86400 + 1800))" >"$HOME/$1/fixture-rate-limits.json"' sh "$1" "$2" "$3"
 }
+# CODEX_FIGURES, four numbers, replaces the figures' percentages used: the
+# first account's 5-hour and weekly windows, then the second's.
 figures() {
-    limits .codex 95 20
-    limits "$alternate" 10 70
+    local used
+    read -ra used <<<"${CODEX_FIGURES:-95 20 10 70}"
+    [ "${#used[@]}" -eq 4 ] || { echo "CODEX_FIGURES takes four numbers, not '${CODEX_FIGURES:-}'" >&2; exit 2; }
+    limits .codex "${used[0]}" "${used[1]}"
+    limits "$alternate" "${used[2]}" "${used[3]}"
 }
 
 prepare() {

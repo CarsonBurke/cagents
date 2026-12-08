@@ -604,6 +604,30 @@ where
         };
     }
 
+    if let TopCommand::Account {
+        command: AccountCommand::LoginHistory { account },
+    } = &cli.command
+    {
+        let result = if local {
+            accounts::login_history(account.as_ref())
+        } else {
+            Err(AppError::new(
+                "login_history_local_only",
+                "Sign-in history is local to this installation. Run this command on that device.",
+            ))
+        };
+        return match result {
+            Ok(output) => {
+                emit_success(cli.global.json, output);
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                emit_error(cli.global.json, &error);
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let stopping_daemon = matches!(
         &cli.command,
         TopCommand::Daemon {

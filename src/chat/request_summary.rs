@@ -8,7 +8,13 @@
 //! approval's description with its command or its arguments in a fenced
 //! block, after the paths an edit touches. Only the start of a long
 //! description is read.
+//!
+//! What an approval does is never read back from that text, which holds
+//! whatever the model wrote, fences included. The provider's adapter states
+//! it from the call it was asked about, as an [`ApprovalLine`]; only such a
+//! line can show the whole approval and offer it in one tap.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -46,50 +52,79 @@ pub struct RequestSummary {
     pub quick: Vec<QuickAnswer>,
 }
 
+/// What an approval would do, as its provider states it from the call it
+/// asks about rather than as read back from the request's text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalLine {
+    /// Who would act: `Bash`, `Run`, a tool's name.
+    pub tool: String,
+    pub target: ApprovalTarget,
+    /// Whether the line is all the approval does: the call carries no
+    /// argument, flag or place to run that the line leaves out.
+    pub whole: bool,
+}
+
+/// What an approved call would act on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalTarget {
+    /// A command, run as written in the session's working directory.
+    Command(String),
+    /// A call's only argument; a path inside the session's directory is
+    /// named relative to it.
+    Argument(String),
+}
+
+impl ApprovalLine {
+    /// A call of `tool` whose input is a single argument the line can show:
+    /// a value under a key that doesn't look secret. The line is the whole
+    /// call when the value is shown exactly. `None` for any other input.
+    pub fn single_argument(tool: &str, input: &serde_json::Value) -> Option<Self> {
+        let object = input.as_object()?;
+        let [(key, value)] = object.iter().collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        // A number or a flag means nothing without its key, which the line
+        // leaves out, so it shows but never makes the call whole.
+        let (value, telling) = match value {
+            serde_json::Value::String(value) => (value.clone(), true),
+            serde_json::Value::Number(number) => (number.to_string(), false),
+            serde_json::Value::Bool(flag) => (flag.to_string(), false),
+            _ => return None,
+        };
+        // Spaces around the value go to the call but not into the line.
+        let whole = telling && value.trim() == value;
+        (!secret(key) && !value.trim().is_empty()).then(|| Self {
+            tool: tool.to_owned(),
+            target: ApprovalTarget::Argument(value),
+            whole,
+        })
+    }
+}
+
+/// How the conversation's provider reads a pending request, from the call
+/// it asked about, kept while the request waits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestReading {
+    /// What an approval would do; see [`ApprovalLine`].
+    pub line: Option<ApprovalLine>,
+    /// The provider's plain reading of each action, by ID; an action
+    /// without one is never offered in one tap. See [`PlainAnswer`].
+    pub answers: BTreeMap<String, PlainAnswer>,
+}
+
 impl Request {
     /// This request in a line, with paths inside `directory`, the session's
-    /// own, named relative to it. `None` when the request says nothing a
-    /// line could carry. Its actions are read by their IDs; see
-    /// [`Self::summary_read_by`].
-    pub fn summary(&self, directory: Option<&Path>) -> Option<RequestSummary> {
-        self.summary_read_by(directory, |action| self.plain_answer_by_id(action))
-    }
-
-    /// The first line of what [`Self::summary`] reads, at most
-    /// [`SUMMARY_CHARS`] characters and cut with an ellipsis: what a record
-    /// of the request keeps. A longer command's later lines are left out,
-    /// since a record outlasts the conversation and they may hold what it
-    /// should not keep. Empty when the request says nothing a line can carry.
-    pub fn headline(&self) -> String {
-        let text = self.reading(None).text;
-        let text = if text.is_empty() {
-            fallback(self)
-        } else {
-            text
-        };
-        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-        let first = lines.next().unwrap_or_default();
-        let ending = if lines.next().is_some() { "…" } else { "" };
-        presentation::line_ending_with(first, ending, SUMMARY_CHARS)
-    }
-
-    fn reading(&self, directory: Option<&Path>) -> Read {
-        match self.kind {
-            RequestKind::Question => question(self),
-            RequestKind::Approval => approval(self, directory),
-            RequestKind::Plan => Read::part(first_line(scanned(&self.description)), 0),
-            RequestKind::Consent => Read::part(String::new(), 0),
-        }
-    }
-
-    /// [`Self::summary`], offering one-tap answers as `read`, the provider's
-    /// plain reading of each action by ID, reads them.
-    pub fn summary_read_by(
+    /// own, named relative to it, and the answers it offers in one tap as
+    /// `reading`, its provider's, reads them. `None` when the request says
+    /// nothing a line could carry. A request without a reading offers no
+    /// answer in one tap.
+    pub fn summary(
         &self,
         directory: Option<&Path>,
-        read: impl Fn(&str) -> Option<PlainAnswer>,
+        reading: Option<&RequestReading>,
     ) -> Option<RequestSummary> {
-        let Read { text, more, whole } = self.reading(directory);
+        let line = reading.and_then(|reading| reading.line.as_ref());
+        let Read { text, more, whole } = self.reading(directory, line);
         let (text, whole) = if text.is_empty() {
             (fallback(self), false)
         } else {
@@ -105,9 +140,9 @@ impl Request {
         // it or left for another line.
         let whole = whole
             && more == 0
-            && self.description.len() <= SCANNED_BYTES
             && self.shows_plainly()
             && presentation::line(&text, SUMMARY_CHARS * 64) == summary;
+        let read = |action: &str| reading.and_then(|reading| reading.answers.get(action).copied());
         (!summary.is_empty() && !text.is_empty()).then(|| RequestSummary {
             kind: self.kind,
             summary,
@@ -115,6 +150,38 @@ impl Request {
             token: self.token(),
             quick: self.quick_answers(whole, read),
         })
+    }
+
+    /// The first line of what [`Self::summary`] reads, at most
+    /// [`SUMMARY_CHARS`] characters and cut with an ellipsis: what a record
+    /// of the request keeps. A longer command's later lines are left out,
+    /// since a record outlasts the conversation and they may hold what it
+    /// should not keep. Empty when the request says nothing a line can carry.
+    pub fn headline(&self) -> String {
+        let text = self.reading(None, None).text;
+        let text = if text.is_empty() {
+            fallback(self)
+        } else {
+            text
+        };
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first = lines.next().unwrap_or_default();
+        let ending = if lines.next().is_some() { "…" } else { "" };
+        presentation::line_ending_with(first, ending, SUMMARY_CHARS)
+    }
+
+    /// What the request's line reads, from the provider's own `line` for an
+    /// approval when it gave one.
+    fn reading(&self, directory: Option<&Path>, line: Option<&ApprovalLine>) -> Read {
+        match self.kind {
+            RequestKind::Question => question(self),
+            RequestKind::Approval => match line {
+                Some(line) => stated(line, directory),
+                None => approval(self, directory),
+            },
+            RequestKind::Plan => Read::part(first_line(scanned(&self.description)), 0),
+            RequestKind::Consent => Read::part(String::new(), 0),
+        }
     }
 
     /// Whether nothing in the request is hidden when shown as text: no
@@ -200,7 +267,11 @@ fn question(request: &Request) -> Read {
         // A form whose fields have only titles keeps its question there,
         // and some providers send no message beside it.
         if !message.is_empty() || request.fields.is_empty() {
-            return Read::whole(message);
+            return if request.description.len() <= SCANNED_BYTES {
+                Read::whole(message)
+            } else {
+                Read::part(message, 0)
+            };
         }
     }
     let asked = request.fields.iter().find_map(|field| {
@@ -244,10 +315,40 @@ fn waits_only(message: &str) -> bool {
 /// without it, as Claude's `Auth method` above `Which method?`.
 const QUESTION_HEADER_CHARS: usize = 40;
 
-/// The tool and what it acts on: `Bash: cargo test`, `Edit src/lib.rs`.
-/// Whole for a command, or a call with a single argument: an edit's patch,
-/// a reason without the command, or arguments left out of the line are
-/// read in the conversation.
+/// An approval as its provider states it: `Bash: cargo test`. Whole when the
+/// provider says the line is all the call does, and the line holds it as
+/// written: a command of several lines, or one the line would change by
+/// dropping a character or a run of spaces, is read in the conversation.
+fn stated(line: &ApprovalLine, directory: Option<&Path>) -> Read {
+    let target = match &line.target {
+        ApprovalTarget::Command(command) => command.trim().to_owned(),
+        ApprovalTarget::Argument(value) => relative(value.trim(), directory),
+    };
+    let mut lines = target
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let several = lines.next().is_some();
+    let text = match (line.tool.is_empty(), first.is_empty()) {
+        (_, true) => line.tool.clone(),
+        (true, false) => first.to_owned(),
+        (false, false) => format!("{}: {first}", line.tool),
+    };
+    let text = if several { format!("{text} …") } else { text };
+    let literal = !first.is_empty()
+        && !several
+        && !text.chars().any(presentation::hides)
+        && presentation::line(&text, SUMMARY_CHARS) == text;
+    Read {
+        whole: line.whole && literal,
+        ..Read::part(text, 0)
+    }
+}
+
+/// The tool and what it acts on, read from what the request shows:
+/// `Bash: cargo test`, `Edit src/lib.rs`. Never whole: the text holds what
+/// the model wrote, which can look like a command it doesn't run.
 fn approval(request: &Request, directory: Option<&Path>) -> Read {
     // Agents name a call in Markdown, often a command in backticks.
     let title = prose(&request.title);
@@ -274,38 +375,18 @@ fn approval(request: &Request, directory: Option<&Path>) -> Read {
                 None => Read::part(tool.to_owned(), 0),
             }
         }
-        // A command of one line reads whole; the lines of a longer one are
-        // joined, which would read as another command.
-        Some(("sh" | "bash", command)) => {
-            let command = command.trim();
-            if command.contains('\n') {
-                Read::part(joined(command), 0)
-            } else {
-                Read::whole(joined(command))
-            }
-        }
+        // The lines of a longer command are joined, which would read as
+        // another command.
+        Some(("sh" | "bash", command)) => Read::part(joined(command.trim()), 0),
         // Other arguments read one to a line, as `key: value`.
-        Some((_, arguments)) => {
-            let (value, members) = argument(arguments);
-            let text = joined(&relative(&value, directory));
-            if members == 1 {
-                Read::whole(text)
-            } else {
-                Read::part(text, 0)
-            }
-        }
+        Some((_, arguments)) => Read::part(joined(&relative(&argument(arguments), directory)), 0),
         // Codex asks to run a command after the reason it gives, followed by
         // where it would run.
         None => {
-            if let Some((command, whole)) = command_before_directory(prose_text) {
+            if let Some(command) = command_before_directory(prose_text) {
                 // A child agent's request keeps the name of the agent asking.
                 let asker = tool.strip_suffix("Command approval").unwrap_or_default();
-                let text = format!("{asker}Run: {command}");
-                return if whole {
-                    Read::whole(text)
-                } else {
-                    Read::part(text, 0)
-                };
+                return Read::part(format!("{asker}Run: {command}"), 0);
             }
             // Otherwise the description is the command or the files a call
             // acts on, or a reason; it is read literally, not as Markdown.
@@ -334,9 +415,8 @@ fn approval(request: &Request, directory: Option<&Path>) -> Read {
 
 /// The argument that says what a call acts on. Claude's arguments arrive
 /// in alphabetical order, so the first is not the most telling one; a
-/// value under a key that looks secret is never read. Also how many
-/// arguments say something, a secret one among them.
-fn argument(arguments: &str) -> (String, usize) {
+/// value under a key that looks secret is never read.
+fn argument(arguments: &str) -> String {
     const TELLING: [&str; 9] = [
         "command",
         "url",
@@ -350,24 +430,15 @@ fn argument(arguments: &str) -> (String, usize) {
     ];
     let mut lines = arguments.lines().peekable();
     let mut members = Vec::new();
-    let mut hidden = 0;
     while let Some(line) = lines.next() {
-        // A value of several lines, or an argument that isn't `key: value`,
-        // is more than the line shows.
+        // A value of several lines continues indented.
         if line.starts_with(char::is_whitespace) {
-            hidden += usize::from(!line.trim().is_empty());
             continue;
         }
         let Some((key, value)) = line.split_once(':') else {
-            hidden += usize::from(!line.trim().is_empty());
             continue;
         };
-        if !is_key(key) {
-            hidden += 1;
-            continue;
-        }
-        if secret(key) {
-            hidden += 1;
+        if !is_key(key) || secret(key) {
             continue;
         }
         let mut value = value.trim().to_owned();
@@ -382,29 +453,21 @@ fn argument(arguments: &str) -> (String, usize) {
         }
         if said(&value) {
             members.push((key, value));
-        } else if !value.is_empty() {
-            // A value that only reads as a heading or a placeholder still
-            // goes to the call.
-            hidden += 1;
         }
     }
-    let value = TELLING
+    TELLING
         .iter()
         .find_map(|telling| members.iter().find(|(key, _)| key == telling))
         .or(members.first())
         .map(|(_, value)| value.clone())
-        .unwrap_or_default();
-    (value, members.len() + hidden)
+        .unwrap_or_default()
 }
 
 /// The command in a description Codex writes as its reason on the first
 /// line, then the command, then `Working directory: …`, then any further
 /// permissions it asks for. A command of several lines, such as a heredoc,
-/// reads as its first line and an ellipsis. Also whether that line is all
-/// the description asks: one line of command, nothing after where it
-/// runs, and no other line that could be taken for where it runs, as a
-/// reason the model wrote can hold.
-fn command_before_directory(text: &str) -> Option<(String, bool)> {
+/// reads as its first line and an ellipsis.
+fn command_before_directory(text: &str) -> Option<String> {
     const DIRECTORY: &str = "Working directory: ";
     let lines: Vec<&str> = text.lines().collect();
     let at = lines.iter().position(|line| line.starts_with(DIRECTORY))?;
@@ -417,17 +480,10 @@ fn command_before_directory(text: &str) -> Option<(String, bool)> {
     if first == "(command not supplied)" {
         return None;
     }
-    let several = command.next().is_some();
-    let directories = lines
-        .iter()
-        .filter(|line| line.trim_start().starts_with("Working directory:"))
-        .count();
-    let after = lines[at + 1..].iter().any(|line| !line.trim().is_empty());
-    let whole = !several && directories == 1 && !after;
-    Some(if several {
-        (format!("{first} …"), whole)
+    Some(if command.next().is_some() {
+        format!("{first} …")
     } else {
-        (first.to_owned(), whole)
+        first.to_owned()
     })
 }
 

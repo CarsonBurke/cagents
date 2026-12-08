@@ -307,7 +307,7 @@ fn change(
             }
             let account = Account::managed(provider, key, homes.path(provider, key));
             let (identity, snapshot) =
-                match runtime.block_on(probe::run(account.clone(), None, true)) {
+                match runtime.block_on(probe::run_with_standard_deadline(account.clone(), None)) {
                     Outcome::Answered {
                         identity, snapshot, ..
                     } => (identity, snapshot),
@@ -399,8 +399,7 @@ fn change(
                 .map_err(|error| LifecycleError::Failed(error.to_string()))
         }
         Operation::Restore { provider, key } => {
-            let restored = restore_reserved(&runtime, reservation, &homes, &store, provider, key)
-                .map_err(|failure| failure.error)?;
+            let restored = restore_reserved(&runtime, reservation, &homes, &store, provider, key)?;
             serde_json::to_value(restored)
                 .map_err(|error| LifecycleError::Failed(error.to_string()))
         }
@@ -431,58 +430,13 @@ fn change(
     }
 }
 
-/// Why a home was not restored.
-#[derive(Debug)]
-pub struct RestoreFailure {
-    pub error: LifecycleError,
-    /// The home was examined and stays as it is: asking again would get the
-    /// same answer. Otherwise something was busy or did not answer.
-    pub settled: bool,
-}
-
-impl RestoreFailure {
-    fn settled(message: impl Into<String>) -> Self {
-        Self {
-            error: LifecycleError::Failed(message.into()),
-            settled: true,
-        }
-    }
-}
-
-impl<T: Into<LifecycleError>> From<T> for RestoreFailure {
-    fn from(error: T) -> Self {
-        Self {
-            error: error.into(),
-            settled: false,
-        }
-    }
-}
-
-/// Restores one of this installation's unregistered homes under the
-/// daemon's reservation on it. Used by the daemon's startup sweep.
-pub fn restore_installation_home(
-    reservation: &impl Reservation,
-    provider: Provider,
-    key: uuid::Uuid,
-) -> Result<RestoredHome, RestoreFailure> {
-    use super::{home::Homes, registry::Store};
-    let homes = Homes::installation().ok_or("The device has no account data directory")?;
-    let store = Store::installation().ok_or("The device has no account registry")?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    reservation.verify()?;
-    restore_reserved(&runtime, reservation, &homes, &store, provider, key)
-}
-
 /// Restores one managed home the registry lost, keeping its original key.
 ///
 /// The home must be this user's own real directory in this installation's
 /// managed namespace, named by its key, and the provider's status probe -
 /// the same one that confirms a new sign-in - must confirm a login in it.
-/// A home with no confirmed login is left exactly as it is: it may be a
-/// sign-in that never finished. A login the system account or another
+/// A home with no confirmed login stays unlisted: it may be a sign-in
+/// that never finished. A login the system account or another
 /// active account already uses is recorded archived, not listed twice.
 fn restore_reserved(
     runtime: &tokio::runtime::Runtime,
@@ -491,7 +445,7 @@ fn restore_reserved(
     store: &super::registry::Store,
     provider: Provider,
     key: uuid::Uuid,
-) -> Result<RestoredHome, RestoreFailure> {
+) -> Result<RestoredHome, LifecycleError> {
     use super::{
         Account, UsageStatus,
         cache::Cache,
@@ -499,19 +453,18 @@ fn restore_reserved(
         registry::{Registered, Restored},
     };
     if !Account::PROVIDERS.contains(&provider) {
-        return Err(RestoreFailure::settled(
-            "Only Claude, Codex and Antigravity support restoring account homes",
-        ));
+        return Err("Only Claude, Codex and Antigravity support restoring account homes".into());
     }
     let _launch = (provider == Provider::Antigravity)
         .then(launch_fence)
         .transpose()
-        .map_err(|error| RestoreFailure::from(error.to_string()))?;
+        .map_err(|error| error.to_string())?;
     let registry = reservation.patiently(|| store.try_load())?;
     if registry.is_newer() {
-        return Err(RestoreFailure::settled(
-            "The account list was saved by a newer cagents, so this version leaves it unchanged",
-        ));
+        return Err(
+            "The account list was saved by a newer cagents, so this version leaves it unchanged"
+                .into(),
+        );
     }
     if registry.contains_managed_home(homes, provider, key) {
         return Ok(RestoredHome {
@@ -520,19 +473,20 @@ fn restore_reserved(
         });
     }
     if !homes.is_unregistered(&registry, provider, key) {
-        return Err(RestoreFailure::settled(NO_HOME));
+        return Err(NO_HOME.into());
     }
     if homes.sign_in_was_released(&registry, provider, key) {
-        return Err(RestoreFailure::settled(RELEASED));
+        return Err(RELEASED.into());
     }
     let cli = probe::cli_name(provider);
     let account = Account::managed(provider, key, homes.path(provider, key));
     let outcome = with_restore_probe(provider, key, || {
-        runtime.block_on(probe::run(account, Cache::installation(), true))
+        runtime.block_on(probe::run_with_standard_deadline(
+            account,
+            Cache::installation(),
+        ))
     })
-    .ok_or_else(|| {
-        RestoreFailure::from("This account is already being restored; try again in a moment")
-    })?;
+    .ok_or("This account is already being restored; try again in a moment")?;
     let (identity, snapshot) = match outcome {
         Outcome::Answered {
             identity, snapshot, ..
@@ -549,9 +503,9 @@ fn restore_reserved(
     if snapshot.status == UsageStatus::NeedsLogin
         || !probe::confirms_login(identity.as_ref(), snapshot.status)
     {
-        return Err(RestoreFailure::settled(format!(
+        return Err(format!(
             "{cli} reports no sign-in for this account, so it was not restored. Its files were kept."
-        )));
+        ).into());
     }
     reservation.verify()?;
     let system = if provider == Provider::Antigravity {

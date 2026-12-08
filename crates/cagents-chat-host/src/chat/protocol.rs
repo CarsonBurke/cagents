@@ -885,6 +885,13 @@ pub trait Adapter: Send {
         }
         request.plain_answer_by_id(action)
     }
+    /// What a pending approval would do, stated from the call this adapter
+    /// was asked about, never read back from the request's text; see
+    /// [`crate::chat::ApprovalLine`]. Without one the approval is never
+    /// offered in one tap.
+    fn approval_line(&self, _request: &crate::chat::Request) -> Option<crate::chat::ApprovalLine> {
+        None
+    }
     fn command_for_run(
         &mut self,
         _run: crate::model::RunId,

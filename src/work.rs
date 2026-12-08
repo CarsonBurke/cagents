@@ -526,7 +526,9 @@ pub struct PullRequest {
     pub draft: bool,
     pub head_oid: String,
     /// Whether the pull request's head is the local head or descends from it,
-    /// so that nothing local is missing from what the forge has.
+    /// so that nothing local is missing from what the forge has. In a
+    /// conversation's list, the local head is that of the worktree listed
+    /// with the pull request; without one, nothing local is missing.
     pub contains_local_head: bool,
     pub checks: Option<Checks>,
     pub review: Option<Review>,
@@ -703,8 +705,9 @@ pub struct ConversationWorktree {
     #[serde(default)]
     pub diff: Option<DiffStat>,
     /// The number of the listed pull request, in the list's repository, that
-    /// its branch heads and the conversation worked on: the same work, which
-    /// the list shows once.
+    /// the conversation worked on here: the one its branch heads, or, for a
+    /// branch heading none, an open one the conversation named whose head
+    /// its branch was made from. The same work, which the list shows once.
     #[serde(default)]
     pub pull_request: Option<u64>,
     /// When its files or commits last changed, as the Work board dates a

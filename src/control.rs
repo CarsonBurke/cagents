@@ -163,6 +163,10 @@ pub enum ControlError {
     },
     #[error("the daemon closed the connection before responding")]
     ConnectionClosed,
+    /// The request failed before it was written whole, so the daemon never
+    /// read it, let alone acted on it.
+    #[error(transparent)]
+    NotSent(Box<ControlError>),
     #[error("daemon protocol version {actual} is unsupported; expected {PROTOCOL_VERSION}")]
     UnsupportedVersion { actual: u16 },
     #[error("the daemon returned an incomplete session proof")]
@@ -501,6 +505,9 @@ pub struct ControlClient {
     protocol: u16,
     capabilities: crate::terminal_ipc::capabilities::Capabilities,
     next_request_id: u64,
+    /// How many requests this connection has written whole, so a caller can
+    /// tell a request that failed before the daemon could have read it.
+    requests_written: u64,
     /// Inventory edges that arrived while a correlated response was pending.
     ///
     /// A subscribed connection can be told about a terminal between sending a
@@ -1411,7 +1418,8 @@ impl ControlClient {
     /// attaching to its conversation; see
     /// [`terminal::ipc::named::ChatAnswerPending`]. A daemon that didn't
     /// negotiate it refuses with `InvalidRequest`; check
-    /// [`Self::answers_pending`] first.
+    /// [`Self::answers_pending`] first. A failure before the daemon could
+    /// have read the answer is [`ControlError::NotSent`]: it was not given.
     pub fn answer_pending(
         &mut self,
         chat_id: crate::model::TerminalId,
@@ -1426,9 +1434,19 @@ impl ControlClient {
             expires_at_ms.saturating_sub(crate::chat::now_ms().unwrap_or(expires_at_ms)),
         )
         .saturating_add(ANSWER_CONFIRMATION);
-        self.stream
-            .set_read_timeout(Some(waits))
-            .map_err(ControlError::Configure)?;
+        let written = self.requests_written;
+        // Whether the answer may have been given depends on whether the
+        // daemon could have read it.
+        let unsent = |client: &Self, error: ControlError| {
+            if client.requests_written == written {
+                ControlError::NotSent(Box::new(error))
+            } else {
+                error
+            }
+        };
+        if let Err(error) = self.stream.set_read_timeout(Some(waits)) {
+            return Err(unsent(self, ControlError::Configure(error)));
+        }
         let request = terminal::ipc::named::ChatAnswerPending {
             authority: crate::agent_execution::Authority::from_environment(),
             chat_id: chat_id.as_uuid(),
@@ -1437,7 +1455,10 @@ impl ControlClient {
             answers: answers.into_iter().map(Into::into).collect(),
             expires_at_ms,
         };
-        match self.request_named(request)? {
+        match self
+            .request_named(request)
+            .map_err(|error| unsent(self, error))?
+        {
             Some(terminal::ipc::named::ChatAnswerPendingReply) => Ok(()),
             None => Err(ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,
@@ -3610,6 +3631,7 @@ impl ControlClient {
         } else {
             write_frame_for(self.protocol, &mut self.stream, &envelope)?;
         }
+        self.requests_written += 1;
         if let Some(attachment) = self.attachment.take() {
             crate::descriptor_frame::send_json_with_fds_until(
                 &self.stream,

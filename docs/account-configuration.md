@@ -68,6 +68,25 @@ for the reported limit and usage. Unlimited, missing, or incompatible values
 remain unknown. Conversation token counts and API-equivalent cost estimates
 are never converted into subscription plan allowance.
 
+## Investigating sign-in changes
+
+```sh
+cagents account login-history
+cagents account login-history --account claude/system --json
+```
+
+The timeline keeps up to 32 changes per account on this installation. Use
+`account list --ids` to find a particular account. A login loss follows a
+confirmed sign-in. If the first useful reading is signed out, the timeline
+shows when sign-in was first required. Times refer to cagents' observations.
+
+For Claude and Codex, sign-out entries include the direct provider processes
+cagents recorded for that home around the observation. The process list can
+include chats, provider terminals and usage probes. Providers started from
+inside a shell, processes launched outside cagents and attached servers are
+outside this record. The command reads local diagnostics without starting a
+daemon or a provider.
+
 ## Using a usage reset
 
 The account usage menu and Accounts pane show available resets. When a covered
@@ -379,36 +398,25 @@ under `~/.local/share/cagents/accounts/`. The account list in
 `~/.config/cagents/accounts.toml` only names those homes, so a reset or
 replaced configuration directory can lose the list while every home is intact.
 
-The daemon lists such homes again by itself, at startup and about once a
-minute while it runs. It first asks the account's provider CLI for its
-current sign-in; cagents never reads credential files to decide. A home is
-listed again under its original key, so saved conversations pinned to it
-resume where their history is:
+To restore a managed home, use its provider and the UUID from its directory
+name. Run the command from a system terminal.
 
-- A home whose provider confirms a sign-in is listed again.
-- A home whose login matches the system account or another listed account is
-  restored as archived, so the same login is not offered twice. Its
-  conversations still resume.
-- A home whose provider reports no sign-in, such as a sign-in that never
-  finished, is left exactly as it is.
-- A home left by a sign-in that was not kept, because it duplicated a listed
-  account or was cancelled, is not an account the list lost. A marker beside
-  the home records it, so it is left as it is even if the account list is lost.
-- Partly removed homes (`.removing-*`), linked homes, and homes under an
-  account list written by a newer cagents are never touched.
-- If the provider cannot be asked, for example because it timed out, the
-  home is checked again later, at longer intervals each time it fails.
+```sh
+cagents account restore claude ACCOUNT-UUID
+cagents --device fw16 account restore codex ACCOUNT-UUID
+```
 
-A home being checked does not hold up shutting down or upgrading the daemon,
-and it does not stop other conversations from opening.
+The selected daemon asks the provider CLI to check that home's sign-in. If
+the provider confirms it, the account returns under its original ID. When
+the sign-in matches the system account or another listed account, the home
+returns as archived and its saved conversations can still resume. A failed
+sign-in check leaves the account unlisted. Homes from cancelled sign-ins
+and parked removals are ineligible for recovery.
 
-If a conversation's account is missing before the daemon gets to it, the
-conversation does the same check right away. A saved conversation then
-continues on its own account. A new conversation sends its first message,
-unless you changed the message or chose another account in the meantime. If
-the check finds no sign-in, the conversation says so and offers another
-account. If the home's files are gone as well, the conversation says the
-account was removed and offers another account instead.
+Resuming a saved conversation on its own missing account requests the same
+check. If recovery succeeds, the conversation continues on that account. If
+the provider reports that it is signed out or the home is gone, the
+conversation shows the reason and offers another account.
 
 ## Registering an existing account home from the CLI
 

@@ -5405,6 +5405,17 @@ impl Adapter for Claude {
         self.prepared_identity.clone()
     }
 
+    fn approval_line(&self, request: &Request) -> Option<chat::ApprovalLine> {
+        if request.kind != chat::RequestKind::Approval {
+            return None;
+        }
+        let asked = &self.pending.get(&request.id)?["request"];
+        if string(asked, "subtype") != "can_use_tool" {
+            return None;
+        }
+        approval_line(string(asked, "tool_name"), &asked["input"])
+    }
+
     fn command_for_run(
         &mut self,
         run: crate::model::RunId,
@@ -7446,6 +7457,11 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         .filter(|sentence| !sentence.is_empty())
         .collect();
     let changes = super::claude_edits::changes(name, input);
+    let bash_notes = if name == "Bash" {
+        bash_notes(input)
+    } else {
+        Vec::new()
+    };
     let (language, payload) = match (&changes, name) {
         (Some(changes), _) => {
             // A patch does not say which file it is for.
@@ -7459,8 +7475,10 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
             )
         }
         (None, "Bash") if !string(input, "command").is_empty() => {
-            // Claude's own account of the command, where it gave one.
+            // Claude's own account of the command, where it gave one, then
+            // what else the command is asked with.
             question.push(string(input, "description").trim());
+            question.extend(bash_notes.iter().map(String::as_str));
             question.retain(|sentence| !sentence.is_empty());
             ("sh", string(input, "command").to_owned())
         }
@@ -7480,6 +7498,126 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         question.join("\n"),
         payload.trim_end_matches('\n')
     )
+}
+
+/// What a tool call would do, as the line that summarizes its approval:
+/// the command `Bash` runs, or another tool's single argument. Whole only
+/// when the call carries nothing else that changes what it does. `None`
+/// for an edit, whose patch a line can't show, or a call of several
+/// arguments.
+fn approval_line(name: &str, input: &Value) -> Option<chat::ApprovalLine> {
+    if matches!(
+        name,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "AskUserQuestion"
+    ) || super::claude_edits::changes(name, input).is_some()
+    {
+        return None;
+    }
+    if name == "Bash" {
+        let command = string(input, "command");
+        return (!command.trim().is_empty()).then(|| chat::ApprovalLine {
+            tool: name.to_owned(),
+            target: chat::ApprovalTarget::Command(command.to_owned()),
+            whole: command_alone(input),
+        });
+    }
+    chat::ApprovalLine::single_argument(name, input)
+}
+
+/// The arguments of Claude's Bash that its command and Claude's account
+/// of it fully convey. A time limit is conveyed only up to Claude's own
+/// default; see [`BASH_DEFAULT_TIMEOUT_MS`].
+const BASH_CONVEYED: [&str; 3] = ["command", "description", "timeout"];
+
+/// How long Claude's Bash lets a command run when no time limit is given.
+/// A longer limit lets the command go on longer than the person expects.
+const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// Bash arguments known to widen what a command does, with how the
+/// request says so. Each counts only when set: Claude sends them as
+/// `false` too.
+const BASH_WIDENING: [(&str, &str); 2] = [
+    (
+        "dangerouslyDisableSandbox",
+        "The command would run outside the sandbox.",
+    ),
+    (
+        "run_in_background",
+        "The command would keep running in the background.",
+    ),
+];
+
+/// Whether a Bash call's input is its command and nothing that widens
+/// it. Anything not known to be conveyed, including an argument Claude
+/// adds later, keeps the request from reading as the command alone.
+fn command_alone(input: &Value) -> bool {
+    input.as_object().is_some_and(|input| {
+        input.iter().all(|(key, value)| match key.as_str() {
+            "timeout" => !long_timeout(value),
+            key if BASH_CONVEYED.contains(&key) => true,
+            key => BASH_WIDENING.iter().any(|(known, _)| *known == key) && absent(value),
+        })
+    })
+}
+
+/// A Bash time limit longer than Claude's default, or one that isn't a
+/// number of milliseconds.
+fn long_timeout(value: &Value) -> bool {
+    !value.is_null()
+        && value
+            .as_u64()
+            .is_none_or(|limit| limit > BASH_DEFAULT_TIMEOUT_MS)
+}
+
+/// What a Bash call is asked with beyond its command, as lines beside it:
+/// a sentence for each flag known to widen it and a time limit longer
+/// than the default, then any other argument as `key: value`.
+fn bash_notes(input: &Value) -> Vec<String> {
+    let mut notes: Vec<String> = BASH_WIDENING
+        .iter()
+        .filter(|(key, _)| !absent(&input[key]))
+        .map(|(_, sentence)| (*sentence).to_owned())
+        .collect();
+    let timeout = &input["timeout"];
+    let readable_limit = timeout.as_u64().filter(|_| long_timeout(timeout));
+    if let Some(limit) = readable_limit {
+        notes.push(format!(
+            "The command may run for up to {}.",
+            duration_words(limit)
+        ));
+    }
+    let others: serde_json::Map<String, Value> = input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| match key.as_str() {
+            "timeout" => readable_limit.is_none() && long_timeout(timeout),
+            key => {
+                !BASH_CONVEYED.contains(&key)
+                    && !BASH_WIDENING.iter().any(|(known, _)| *known == key)
+            }
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if !others.is_empty() {
+        notes.push(crate::chat::readable::value(&Value::Object(others)));
+    }
+    notes
+}
+
+/// `milliseconds` in words: `10 minutes`, `150 seconds`.
+fn duration_words(milliseconds: u64) -> String {
+    let (count, unit) = if milliseconds.is_multiple_of(60_000) {
+        (milliseconds / 60_000, "minute")
+    } else {
+        (milliseconds.div_ceil(1_000), "second")
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+/// An argument given as unset.
+fn absent(value: &Value) -> bool {
+    matches!(value, Value::Null | Value::Bool(false))
 }
 
 fn clean_permission_text(value: &str) -> String {

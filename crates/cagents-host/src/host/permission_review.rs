@@ -45,6 +45,9 @@ use crate::{
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
+const REVIEWER_MODEL: &str = "gpt-6-luna";
+const REVIEWER_REASONING_EFFORT: &str = "low";
+
 const FILE_NAME: &str = "permission-review.sqlite3";
 /// How often it looks again while a prompt or a turn is in flight.
 const ACTIVE_RECHECK: Duration = Duration::from_secs(1);
@@ -199,6 +202,21 @@ pub(in crate::host) struct Handle(Arc<Inner>);
 struct Candidate {
     session: TerminalId,
     handle: chat::runtime::Handle,
+}
+
+enum Tick {
+    Wait(Option<Duration>),
+    Deliver(agent_execution::SharedRegistry, Vec<PendingAnswer>),
+}
+
+/// A resolved verdict, claimed under the work lock and delivered outside it.
+struct PendingAnswer {
+    key: Key,
+    expected: chat::Request,
+    answer: Option<chat::Command>,
+    decision: Decision,
+    deadline_ms: u64,
+    enabled_generation: Option<u64>,
 }
 
 fn now() -> Result<u64, String> {
@@ -371,7 +389,7 @@ impl Handle {
         } else {
             IDLE_RECHECK
         };
-        let Some(_control) = control.try_shared() else {
+        let Some(control_guard) = control.try_shared() else {
             return Ok(Some(retry));
         };
         // A confirmed update takes no new work, and answering a prompt gives
@@ -381,10 +399,22 @@ impl Handle {
         {
             return Ok(Some(retry));
         }
-        self.tick(host)
+        let tick = self.tick(host)?;
+        drop(control_guard);
+        match tick {
+            Tick::Wait(next) => Ok(next),
+            Tick::Deliver(registry, answers) => {
+                for answer in answers {
+                    self.record(&self.deliver(host, &registry, answer));
+                }
+                // Scan again with the resulting prompt state before starting
+                // the next turn.
+                Ok(Some(Duration::ZERO))
+            }
+        }
     }
 
-    fn tick(&self, host: &SharedHost) -> Result<Option<Duration>, String> {
+    fn tick(&self, host: &SharedHost) -> Result<Tick, String> {
         let registry = agent_execution::registry(host)?;
         let now = now()?;
         let (config, opt_outs) = {
@@ -402,7 +432,7 @@ impl Handle {
                 self.retire(host, &registry, reviewer.agent);
             }
             let retiring = self.close_retiring(host, &registry)?;
-            return Ok(retiring.then_some(IDLE_RECHECK));
+            return Ok(Tick::Wait(retiring.then_some(IDLE_RECHECK)));
         }
         let (pending, withheld) = scan(host, &registry, &opt_outs)?;
         if work.armed != Some(config.enabled_generation) {
@@ -441,12 +471,15 @@ impl Handle {
                     work.ledger.end_turn();
                     self.abandon(&mut work, &turn, now);
                     self.retire(host, &registry, turn.agent);
-                    return Ok(Some(ACTIVE_RECHECK));
+                    return Ok(Tick::Wait(Some(ACTIVE_RECHECK)));
                 }
             };
             if run.state.is_terminal() {
                 work.ledger.end_turn();
-                self.finish(host, &registry, &mut work, &turn, &run, now);
+                let answers = self.finish(host, &registry, &mut work, &turn, &run, now);
+                if !answers.is_empty() {
+                    return Ok(Tick::Deliver(registry, answers));
+                }
             } else if !work.ledger.turn_is_live() {
                 // Every prompt it was deciding was answered, or left for the
                 // person; its answer could no longer be used. Closing the
@@ -485,7 +518,7 @@ impl Handle {
                 }
             }
         }
-        Ok(Some(if work.ledger.is_active() {
+        Ok(Tick::Wait(Some(if work.ledger.is_active() {
             ACTIVE_RECHECK
         } else if retiring {
             IDLE_RECHECK
@@ -501,7 +534,7 @@ impl Handle {
                     )
                 })
                 .map_or(IDLE_RECHECK, |stale| stale.min(IDLE_RECHECK))
-        }))
+        })))
     }
 
     /// Starts a reviewer turn deciding `due`, or none when no prompt in it
@@ -552,6 +585,8 @@ impl Handle {
             let run = registry.latest_agent_run(reviewer.agent).ok()?;
             (!agent.closed
                 && agent.spec.provider == config.provider
+                && agent.spec.model.as_deref() == Some(REVIEWER_MODEL)
+                && agent.spec.reasoning_effort.as_deref() == Some(REVIEWER_REASONING_EFFORT)
                 && run.state.is_terminal()
                 && run.state != State::Interrupted)
                 .then_some(agent.id)
@@ -651,9 +686,9 @@ impl Handle {
                         placement: None,
                     },
                     surface: Surface::Chat,
-                    model: None,
+                    model: Some(REVIEWER_MODEL.into()),
                     permission_mode: Some(review::reviewer_permission_mode(provider)?.into()),
-                    reasoning_effort: None,
+                    reasoning_effort: Some(REVIEWER_REASONING_EFFORT.into()),
                 };
                 match agent_execution::selected_account(&spec) {
                     Ok(_) => Some(spec),
@@ -668,7 +703,7 @@ impl Handle {
             })
     }
 
-    /// Acts on the verdicts of a turn that ended.
+    /// Claims and resolves the verdicts of a turn that ended.
     fn finish(
         &self,
         host: &SharedHost,
@@ -677,7 +712,7 @@ impl Handle {
         turn: &Turn,
         run: &crate::agent_execution::Run,
         now: u64,
-    ) {
+    ) -> Vec<PendingAnswer> {
         let verdicts = match run.state {
             State::Succeeded => review::parse_verdicts(&run.result.text),
             state => Err(run
@@ -705,12 +740,13 @@ impl Handle {
             }
             self.retire(host, registry, turn.agent);
         }
-        let mut decided = false;
+        let mut answers = Vec::new();
         for (reference, key, expected) in &turn.prompts {
-            // Read again for each: sending the answers before it takes time.
-            let now = self::now().unwrap_or(now);
-            match work.ledger.claim(key, expected, now) {
-                Claim::Current => self.keep_settled(&[(key.clone(), expected.clone())], now),
+            let deadline_ms = match work.ledger.claim(key, expected, now) {
+                Claim::Current { deadline_ms } => {
+                    self.keep_settled(&[(key.clone(), expected.clone())], now);
+                    deadline_ms
+                }
                 Claim::Late => {
                     self.keep_settled(&[(key.clone(), expected.clone())], now);
                     self.record(&timed_out(key, expected, Some(turn.agent), now));
@@ -721,7 +757,7 @@ impl Handle {
                     self.record(&superseded(key, expected, Some(turn.agent), now));
                     continue;
                 }
-            }
+            };
             let resolution = verdicts
                 .as_ref()
                 .map_err(Clone::clone)
@@ -739,7 +775,6 @@ impl Handle {
                     continue;
                 }
             };
-            decided = true;
             let decision = Decision {
                 id: Uuid::new_v4(),
                 session: key.0,
@@ -752,11 +787,16 @@ impl Handle {
                 reviewer: Some(turn.agent),
                 summary: review::summary(expected),
             };
-            let decision =
-                self.answer_if_still_on(host, registry, key, expected, resolution.answer, decision);
-            self.record(&decision);
+            answers.push(PendingAnswer {
+                key: key.clone(),
+                expected: expected.clone(),
+                answer: resolution.answer,
+                decision,
+                deadline_ms,
+                enabled_generation: work.armed,
+            });
         }
-        if decided && verdicts.is_ok() {
+        if !answers.is_empty() {
             let agent = turn.agent;
             let renewed = self.store().update_config(|config| {
                 if let Some(reviewer) = config.reviewer.as_mut().filter(|r| r.agent == agent) {
@@ -767,9 +807,10 @@ impl Handle {
                 tracing::warn!(%error, "cannot record the Permission reviewer's last decision");
             }
         }
+        answers
     }
 
-    /// Sends `decision` to its session, unless the reviewer was turned off,
+    /// Sends a verdict to its session, unless the reviewer was turned off,
     /// there or everywhere, since it began. Returns the decision as it ended.
     ///
     /// The store's lock covers only the check, never the send: status and
@@ -777,15 +818,20 @@ impl Handle {
     /// switch acknowledged before the check stops the answer; one that lands
     /// while it is being sent can't, but that answer lands within
     /// [`ANSWER_DELIVERY_MS`] or is refused by the session.
-    fn answer_if_still_on(
+    fn deliver(
         &self,
         host: &SharedHost,
         registry: &agent_execution::SharedRegistry,
-        key: &Key,
-        expected: &chat::Request,
-        answer: Option<chat::Command>,
-        decision: Decision,
+        pending: PendingAnswer,
     ) -> Decision {
+        let PendingAnswer {
+            ref key,
+            ref expected,
+            answer,
+            decision,
+            deadline_ms,
+            enabled_generation,
+        } = pending;
         let lineage = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -795,10 +841,11 @@ impl Handle {
             .map_or(key.0, |lineage| lineage.0);
         let still_on = {
             let store = self.store();
-            store.config().is_ok_and(|config| config.enabled)
-                && store.opt_outs().is_ok_and(|opt_outs| {
-                    !opt_outs.contains(&key.0) && !opt_outs.contains(&lineage)
-                })
+            store.config().is_ok_and(|config| {
+                config.enabled && Some(config.enabled_generation) == enabled_generation
+            }) && store
+                .opt_outs()
+                .is_ok_and(|opt_outs| !opt_outs.contains(&key.0) && !opt_outs.contains(&lineage))
         };
         if !still_on {
             return withdrawn(key, expected, decision.reviewer, decision.at_ms);
@@ -812,6 +859,10 @@ impl Handle {
                 decision.at_ms,
             );
         };
+        if sent >= deadline_ms {
+            return timed_out(key, expected, decision.reviewer, sent);
+        }
+        let expires_at_ms = sent.saturating_add(ANSWER_DELIVERY_MS).min(deadline_ms);
         let result = answer_session(
             host,
             key.0,
@@ -822,7 +873,7 @@ impl Handle {
                 note: review::note(&decision),
                 // Well inside the wait for the session's reply, so an answer
                 // it gives up on is refused rather than applied later.
-                expires_at_ms: sent + ANSWER_DELIVERY_MS,
+                expires_at_ms,
             },
         );
         match result {
@@ -844,6 +895,9 @@ impl Handle {
                 )
             }
             Err(chat::runtime::Rejection::Refused(reason)) if reason == chat::REVIEW_LATE => {
+                if expires_at_ms == deadline_ms {
+                    return timed_out(key, expected, decision.reviewer, decision.at_ms);
+                }
                 failed(
                     key,
                     expected,
@@ -1241,20 +1295,37 @@ fn answer_session(
     session: TerminalId,
     review: chat::ReviewedAnswer,
 ) -> Result<(), chat::runtime::Rejection> {
+    use chat::runtime::Rejection;
+
+    // Reserve the exact attachment while the daemon still admits work. The
+    // retained reservation does not cross the socket. Local actors take a
+    // bounded queue entry here. Neither path waits for its acknowledgment.
+    let gate = super::client::control_gate(host);
+    let unavailable =
+        || Rejection::Refused("The daemon stopped accepting work before it could answer".into());
+    let admission = gate.try_shared().ok_or_else(unavailable)?;
+    if super::client::ensure_control_open(host).is_err()
+        || agent_execution::mailbox::refuses_for_update(host)
+    {
+        return Err(unavailable());
+    }
     let handle = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .get(&session)
         .map(|record| record.handle.clone())
-        .ok_or_else(|| chat::runtime::Rejection::Refused(chat::REVIEW_SUPERSEDED.into()))?;
-    if review.answer.is_none() {
-        // A deferral gives the session no work; it only adds the note.
-        return handle.answer_reviewed(review);
+        .ok_or_else(|| Rejection::Refused(chat::REVIEW_SUPERSEDED.into()))?;
+    // A deferral only adds a note, so it doesn't count as resumed work.
+    let gives_work = review.answer.is_some();
+    let work = gives_work.then(|| agent_execution::begin_work(host, session, &handle));
+    let delivery = handle.prepare_reviewed(review);
+    drop(admission);
+    let result = delivery.and_then(|send| send());
+    if let Some(work) = work {
+        work.finish(!matches!(result, Err(Rejection::Refused(_))));
     }
-    agent_execution::submit_work(Some(host), session, &handle, || {
-        handle.answer_reviewed(review)
-    })
+    result
 }
 
 /// The sessions the reviewer is off for: those turned off, and the live

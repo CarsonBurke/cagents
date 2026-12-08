@@ -1108,9 +1108,29 @@ impl Handle {
     ) -> Option<chat::RequestSummary> {
         match &self.0 {
             Owner::Local(local) => local.request_summary(directory),
-            // A retained actor elsewhere runs only Claude, whose action IDs
-            // say what they give.
-            Owner::Remote(remote) => remote.state().requests.first()?.summary(directory),
+            // The actor elsewhere reads its requests as a local one does; a
+            // helper that predates sending its readings offers nothing in
+            // one tap.
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                let request = state.requests.first()?;
+                request.summary(directory, state.request_readings.get(&request.id))
+            }
+        }
+    }
+    /// How the provider read `action` of the pending request `request_id`
+    /// when it asked it: `None` for an action it reads neither way, and for
+    /// any action of a retained helper that predates sending its readings.
+    pub fn plain_answer(&self, request_id: &str, action: &str) -> Option<chat::PlainAnswer> {
+        match &self.0 {
+            Owner::Local(local) => local.plain_answer(request_id, action),
+            Owner::Remote(remote) => remote
+                .state()
+                .request_readings
+                .get(request_id)?
+                .answers
+                .get(action)
+                .copied(),
         }
     }
     pub fn requests(&self) -> Vec<chat::Request> {
@@ -1265,12 +1285,16 @@ impl Handle {
             Owner::Remote(remote) => remote.close(),
         }
     }
-    /// Answers in the person's place, only while the exact request is still
-    /// pending; see [`crate::chat::ReviewedAnswer`].
-    pub fn answer_reviewed(&self, review: crate::chat::ReviewedAnswer) -> Result<(), Rejection> {
+    /// Admits a reviewed answer without waiting on the actor. The returned
+    /// delivery must run after admission ends: it sends a retained input and
+    /// waits for the actor's reply.
+    pub fn prepare_reviewed(
+        &self,
+        review: crate::chat::ReviewedAnswer,
+    ) -> Result<Box<dyn FnOnce() -> Result<(), Rejection>>, Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.answer_reviewed(review),
-            Owner::Remote(remote) => remote.answer_reviewed(review),
+            Owner::Local(actor) => Ok(Box::new(actor.enqueue_reviewed(review)?)),
+            Owner::Remote(actor) => Ok(Box::new(actor.reserve_reviewed(review)?)),
         }
     }
     /// Answers the person's answer from outside the conversation only while

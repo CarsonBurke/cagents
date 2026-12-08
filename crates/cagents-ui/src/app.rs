@@ -491,6 +491,9 @@ enum NoticeKey {
     /// Saving this copy of a device file, open in this computer's app, back
     /// to the device.
     DeviceCopy(uuid::Uuid),
+    /// Opening the image the app stores itself with this digest, read
+    /// from the device, in another app.
+    StoredImageOpen(String),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
@@ -3216,6 +3219,7 @@ pub struct Startup {
     first_frame_probe: bool,
     bootstrap: Bootstrap,
     window_view: Option<WindowView>,
+    pull_request_memory: pull_request_ui::PullRequestMemory,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4179,10 +4183,11 @@ pub enum Message {
     TerminalRejoined {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Box<StartedTerminal>, String>,
+        result: Result<Box<StartedTerminal>, terminal_rejoin::Refused>,
     },
-    /// Look for terminals that lost their connection, after a wake.
-    RejoinLostTerminals,
+    /// The timer armed for this instant to look again for terminals that
+    /// could not reach their daemon fired (see `terminal_rejoin`).
+    TerminalRejoinDue(Instant),
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
     },
@@ -4500,6 +4505,13 @@ pub enum Message {
     /// A device file's copy, open in this computer's app, changed, or its
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
+    /// A copy of an image the app stores itself was kept for another app to
+    /// open, or why it wasn't: the image's label and digest.
+    StoredImageKept {
+        label: String,
+        digest: String,
+        result: Result<PathBuf, String>,
+    },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<(), String>),
@@ -5495,6 +5507,9 @@ pub struct Cagents {
     /// Device files open in this computer's app whose saves go back to the
     /// device.
     device_copies: HashMap<uuid::Uuid, device_copy::EditedCopy>,
+    /// Images the app stores itself being copied for another app, by
+    /// digest, with the progress notice of one read from the device.
+    stored_image_opens: HashMap<String, Option<TransientNotice>>,
     /// Compositor scale, before the user's interface scale multiplier.
     window_scale_factor: f32,
     /// Starts at an estimate, because the pane density and the strip's viewport
@@ -5551,6 +5566,9 @@ pub struct Cagents {
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
     pull_request_inspector: pull_request_ui::State,
+    /// What each conversation's pull requests were last listed as, which
+    /// labels its chats until an inspector lists it again.
+    pull_request_memory: pull_request_ui::PullRequestMemory,
     sidebar_state: SidebarState,
     active_workspace: Option<PathBuf>,
     read_only_history_workspace: Option<PathBuf>,
@@ -5887,6 +5905,7 @@ impl Cagents {
                 first_frame_probe,
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
+                pull_request_memory: Default::default(),
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
@@ -5914,10 +5933,17 @@ impl Cagents {
                 None
             }
         };
+        // A window that keeps no state records nothing for the others.
+        let pull_request_memory = if bootstrap.session.is_some() {
+            pull_request_ui::PullRequestMemory::opening()
+        } else {
+            Default::default()
+        };
         Ok(Startup {
             first_frame_probe,
             bootstrap,
             window_view,
+            pull_request_memory,
         })
     }
 
@@ -10934,24 +10960,25 @@ impl Cagents {
     /// The pane to come back to in the strip shown now: the one last
     /// clicked, typed in, focused by a command or rested on. A pane the
     /// pointer only crossed, such as on its way to the sidebar, is not where
-    /// the person was. The focused pane stands in for a chosen one that is closing or
-    /// has been scrolled out of sight: coming back restores the strip's
-    /// scroll position too, and the pane in focus there should be on screen.
+    /// the person was. The focused pane stands in for a chosen one that is
+    /// closing or has been scrolled out of sight, provided the window still
+    /// holds it open. The strip can retain focus on a pane already closed
+    /// in the durable state.
     pub(super) fn remembered_focus(&self) -> Option<CardId> {
         let focused = self.workspace.focused();
-        match self.hover_focus {
-            Some(hover) if Some(hover.card) == focused && !hover.rested => hover
-                .remembered
-                .filter(|&card| {
-                    self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-                        && !self.closes_out_of_sight(card)
-                        && self
-                            .card_state(card)
-                            .is_some_and(|card| card.existence.is_open())
-                })
-                .or(focused),
-            _ => focused,
-        }
+        let is_open = |&card: &CardId| {
+            self.card_state(card)
+                .is_some_and(|state| state.existence.is_open())
+        };
+        self.hover_focus
+            .filter(|hover| Some(hover.card) == focused && !hover.rested)
+            .and_then(|hover| hover.remembered)
+            .filter(|&card| {
+                self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    && !self.closes_out_of_sight(card)
+            })
+            .filter(is_open)
+            .or_else(|| focused.filter(is_open))
     }
 
     /// Answers a key, with the projection its answer needs. A key that
@@ -12418,6 +12445,7 @@ impl Cagents {
                             .and_then(TerminalContinuity::live_proof)
                     {
                         self.uncertain_terminal_proofs.insert(card, proof);
+                        self.forget_terminal_rejoin(card);
                     }
                     if operation == "connect to cagents daemon"
                         && let Some(state) = self.card_state(card)
@@ -13360,6 +13388,11 @@ impl Cagents {
             Some(CardRuntime::Failed(_)) if self.unnamed_agent(id).is_some() => self
                 .unnamed_agent_view(id)
                 .expect("an unreachable agent's card has its own state"),
+            // Retry could only fail the same way while nothing answers; the
+            // window's banner says once what can't be reached.
+            Some(CardRuntime::Failed(_)) if self.terminal_waits_to_rejoin(id) => {
+                self.terminal_rejoin_view()
+            }
             Some(CardRuntime::Failed(message)) => widget::container(
                 widget::container(
                     widget::column::with_children(vec![
@@ -13405,6 +13438,8 @@ impl Cagents {
                             }
                         } else if let Some((_, sentence)) = self.update_restore_wait(id) {
                             std::borrow::Cow::Borrowed(sentence)
+                        } else if let Some(sentence) = self.terminal_rejoin_found_no_daemon(id) {
+                            std::borrow::Cow::Owned(sentence)
                         } else if let Some(blocked) = self.blocked_failure(id) {
                             std::borrow::Cow::Borrowed(blocked.reopen.headline())
                         } else if self.chat_capacity_guidance(id).is_some() {
@@ -13486,7 +13521,7 @@ impl Cagents {
                                 crate::ui_controls::button::secondary(retry_label)
                                     .id(card_control_id(id, "retry"))
                                     .name(format!("{retry_label} {}", labels.type_label))
-                                    .description(terminal_failure::RETRY_UNAVAILABLE)
+                                    .disabled_reason(terminal_failure::RETRY_UNAVAILABLE)
                                     .into(),
                             ] } else { vec![
                                 (if self.terminal_retry_is_blocked(id) {
@@ -18183,6 +18218,7 @@ impl Application for Cagents {
             system_url_opener: file_manager::SystemUrlOpener::default(),
             device_file_opens: HashMap::new(),
             device_copies: HashMap::new(),
+            stored_image_opens: HashMap::new(),
             window_scale_factor,
             window_width: 1_600.0,
             window_height: 900.0,
@@ -18238,6 +18274,7 @@ impl Application for Cagents {
                         .is_some_and(|view| view.projects_sidebar_collapsed),
                 ),
             pull_request_inspector: pull_request_ui::State::default(),
+            pull_request_memory: startup.pull_request_memory,
             active_workspace: None,
             read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
@@ -18453,7 +18490,7 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
             app.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
-            Self::take_over_left_device_copies(),
+            app.pull_request_memory.load(),
         ];
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
@@ -19523,7 +19560,7 @@ impl Cagents {
                 terminal,
                 result,
             } => self.terminal_rejoined(card, terminal, result),
-            Message::RejoinLostTerminals => self.rejoin_lost_terminals(),
+            Message::TerminalRejoinDue(due) => self.terminal_rejoin_due(due),
             Message::RestoredAgentAttached {
                 card,
                 terminal,
@@ -21067,6 +21104,11 @@ impl Cagents {
             }
             Message::DeviceFileFetched(id, result) => self.device_file_fetched(id, result),
             Message::DeviceCopy(event) => self.update_device_copy(event),
+            Message::StoredImageKept {
+                label,
+                digest,
+                result,
+            } => self.stored_image_kept(label, digest, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
@@ -21897,12 +21939,10 @@ impl Cagents {
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
                 let reattach = self.chat_daemon_health_changed(Instant::now());
-                // So are the terminals that lost their connection to it.
-                let rejoin = if answered_again {
-                    self.rejoin_lost_terminals()
-                } else {
-                    Task::none()
-                };
+                // So are the terminals that lost their connection to it; and
+                // while it is away, they wait for it and look again now and
+                // then.
+                let rejoin = self.terminal_daemon_health_changed(answered_again);
                 let confirmation = if !self.daemon_health_ui.health.unavailable()
                     && self.daemon_health_ui.confirmation
                 {
@@ -22536,8 +22576,19 @@ fn attach_initial_terminal(
 ) -> Result<StartedTerminal, String> {
     let socket =
         crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
-    let mut client =
+    let client =
         crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+    attach_initial_terminal_over(card, source, sender, socket, client)
+}
+
+/// [`attach_initial_terminal`], over a daemon it already reached.
+fn attach_initial_terminal_over(
+    card: CardId,
+    source: TerminalSession,
+    sender: async_channel::Sender<TerminalWakeup>,
+    socket: PathBuf,
+    mut client: crate::control::ControlClient,
+) -> Result<StartedTerminal, String> {
     let proof = client.proof().clone();
     let session = initial_terminal_from_daemon(&source, &mut client)?;
     saved_terminal::attach_existing(

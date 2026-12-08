@@ -35,6 +35,8 @@ use crate::{
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
 pub use project_owners::{add_saved_owners, read_project_session_owners};
+#[cfg(feature = "ui")]
+pub use pull_request_memory::{PullRequestMemoryStore, RememberedList};
 use refusal::invalid_state;
 pub use refusal::{CARD_RESURRECTION, RefusedCheck, Violation};
 use schema::migrate;

@@ -87,8 +87,8 @@ fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
 /// The surface width below which the page tabs tighten their insets.
 const COMPACT_TABS: f32 = 360.0;
 
-/// Why a settings control can't act: the conversation can't take a change now.
-const UNAVAILABLE: &str = "The conversation can't take changes right now";
+/// Why a control can't act: the conversation can't take a change now.
+pub(super) const UNAVAILABLE: &str = "The conversation can't take changes right now";
 
 impl Runtime {
     /// The enabled controls in the Blocked page's visual order. Settings
@@ -273,12 +273,18 @@ impl Runtime {
                 widget::row::with_children(vec![
                     crate::ui_controls::button::secondary("Review retry")
                         .id(denial_control_id(target.card, &denial.tool_use_id, true))
+                        .disabled_reason(if enabled {
+                            "The exact input is unavailable"
+                        } else {
+                            UNAVAILABLE
+                        })
                         .on_press_maybe((enabled && denial.tool_input.is_some()).then(|| {
                             action(Action::PermissionRetry(target, denial.tool_use_id.clone()))
                         }))
                         .into(),
                     crate::ui_controls::button::quiet("Dismiss")
                         .id(denial_control_id(target.card, &denial.tool_use_id, false))
+                        .disabled_reason(UNAVAILABLE)
                         .on_press_maybe(enabled.then(|| {
                             action(Action::PermissionDismiss(
                                 target,
@@ -418,6 +424,11 @@ impl Runtime {
             content.push(
                 crate::ui_controls::button::secondary("Add rule for this conversation")
                     .icon(crate::ui_controls::Icon::Plus)
+                    .disabled_reason(if enabled {
+                        "Type a rule first"
+                    } else {
+                        UNAVAILABLE
+                    })
                     .on_press_maybe((enabled && !form.rule.trim().is_empty()).then(|| {
                         action(Action::PermissionSetting(
                             target,
@@ -482,6 +493,11 @@ impl Runtime {
             content.push(
                 crate::ui_controls::button::secondary("Add context for this conversation")
                     .icon(crate::ui_controls::Icon::Plus)
+                    .disabled_reason(if enabled {
+                        "Describe the environment first"
+                    } else {
+                        UNAVAILABLE
+                    })
                     .on_press_maybe((enabled && !form.environment.trim().is_empty()).then(|| {
                         action(Action::PermissionSetting(
                             target,

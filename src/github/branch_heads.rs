@@ -16,7 +16,7 @@ pub const BRANCH_HEAD_BATCH: usize = 50;
 /// state comes through the head branch, an object rather than a connection,
 /// so it costs nothing; a pull request whose branch is gone or has moved on
 /// shows its checks as unknown.
-const BRANCH_HEAD_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt mergedAt closedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}} headRef{target{...on Commit{oid statusCheckRollup{state}}}}";
+pub(super) const BRANCH_HEAD_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt mergedAt closedAt url reviewDecision mergeable additions deletions changedFiles headRepository{name owner{login}} headRef{target{...on Commit{oid statusCheckRollup{state}}}}";
 
 /// How many pull requests one branch's lookup reads. A branch with this many
 /// or more, such as a fork's `main`, can't be resolved safely.
@@ -135,7 +135,7 @@ fn branch_heads_query(branches: usize) -> String {
 
 /// A row read with [`BRANCH_HEAD_FIELDS`], with its head branch's check
 /// state only while that branch still points at the pull request's head.
-fn decode_branch_pull_request(
+pub(super) fn decode_branch_pull_request(
     mut node: serde_json::Value,
     repository: &GitHubRepoKey,
 ) -> Result<PullRequest, GitHubError> {

@@ -5,7 +5,9 @@
 //!
 //! The calls mirror the app's GitHub entry points: `load_repository_github` and
 //! `attached_worktree_pull_requests` in crates/cagents-ui/src/app.rs, `read` in
-//! crates/cagents-host/src/host/work/forge.rs, and the `GitHubReviewApi` pages. When one of them
+//! crates/cagents-host/src/host/work/forge.rs, `run_lookups` in
+//! crates/cagents-host/src/host/work/conversations.rs, and the
+//! `GitHubReviewApi` pages. When one of them
 //! starts a new gh read, add it here and teach the forge to answer it.
 use super::*;
 use std::process::Command;
@@ -295,4 +297,23 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         panic!("{answers:?}");
     };
     assert_eq!(attached.number, 7);
+    // A conversation's mentions by number in one request: the seed, and
+    // GitHub's NOT_FOUND for a number with no pull request.
+    let (numbered, failure) =
+        service.view_pull_requests(&key, &[7, 8], Duration::from_secs(30), &cancellation);
+    assert!(failure.is_none(), "{failure:?}");
+    let [
+        NumberedPullRequest::Found(mentioned),
+        NumberedPullRequest::Missing,
+    ] = &numbered[..]
+    else {
+        panic!("{numbered:?}");
+    };
+    assert_eq!(
+        (
+            mentioned.number,
+            mentioned.check_summaries()[0].state.0.as_str()
+        ),
+        (7, "FAILURE")
+    );
 }

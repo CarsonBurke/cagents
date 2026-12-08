@@ -923,6 +923,20 @@ class Evidence(unittest.TestCase):
         self.run_tool("start", "after")
         self.assertTrue((self.logs / "ui-ran").exists())
 
+    def test_a_pair_reuses_its_sentinel_copy_after_cache_eviction(self) -> None:
+        checkout = self.checkout()
+        prebuilt = self.main_build(checkout)
+        self.run_tool("build", "before", str(checkout), "--reuse-main")
+        shutil.rmtree(prebuilt)
+        result = self.run_tool("build", "before", str(checkout), "--reuse-main")
+        self.assertIn("reused before", result.stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+
+        (self.task / "target-before/dev-runtime/cagentsd").unlink()
+        result = self.run_tool("build", "before", str(checkout), "--reuse-main")
+        self.assertIn("built before", result.stdout)
+        self.assertTrue((self.logs / "cargo").exists())
+
     def test_a_build_with_its_own_compiler_settings_skips_main_prebuilt(self) -> None:
         checkout = self.checkout()
         self.main_build(checkout)
@@ -4233,6 +4247,85 @@ class RemoteEvidence(unittest.TestCase):
         self.run_tool("build", "after", str(checkout))
         self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "5")
         self.assertIn("seed-device fixture-device --profile website --seed 5", self.tool_calls())
+
+    def cache_pair_build(self, revision: str) -> Path:
+        builds = self.remote_home / ".local/state/cagents-main-sentinel/builds"
+        directory = builds / revision
+        directory.mkdir(parents=True)
+        (builds / ".lock").touch()
+        binaries = ("cagents", "cagentsd", "cagents-ui")
+        (directory / "arguments").write_text("".join(f"--profile dev-runtime --bin {name}\n" for name in binaries))
+        for name in binaries:
+            (directory / name).touch(mode=0o755)
+        return directory
+
+    def test_pair_pins_the_nearest_safe_sentinel_build_and_keeps_it_on_retry(self) -> None:
+        # A literal pathspec, so this covers a filename that Git could
+        # otherwise interpret as a wildcard. The reverted edit still counts.
+        patch_file = "panel[1].rs"
+        checkout = self.checkout("pair", {patch_file: "base", "other": "base"})
+        older = self.git(checkout, "rev-parse", "HEAD")
+
+        def commit(path, value):
+            (checkout / path).write_text(value)
+            self.git(checkout, "add", "--", path)
+            self.git(checkout, "commit", "-qm", value)
+            return self.git(checkout, "rev-parse", "HEAD")
+
+        safe = commit("other", "cached")
+        commit(patch_file, "intervening edit")
+        requested = commit(patch_file, "base")
+        selected = commit("other", "cached descendant")
+        farther = commit("other", "farther descendant")
+        self.git(checkout, "branch", "baseline", requested)
+        self.git(checkout, "checkout", "-qb", "feature", requested)
+        after = commit(patch_file, "feature")
+
+        for revision in (older, safe, farther):
+            self.cache_pair_build(revision)
+        evicted = self.cache_pair_build(selected)
+        # The requested commit itself has a stale receipt that still names
+        # existing executables. It is closer than either compatible build.
+        incompatible = self.cache_pair_build(requested)
+        with (incompatible / "arguments").open("a") as arguments:
+            arguments.write("--bin cagents\n")
+        steps = self.root / "steps.sh"
+        steps.write_text("exit 23\n")
+        args = ("pair", "--before", "baseline", "--after", "feature", "--steps", str(steps))
+        first = self.run_tool(*args, cwd=checkout, check=False)
+        self.assertEqual(first.returncode, 23, first.stderr)
+        self.assertIn(f"before pinned to {selected}", first.stdout)
+        sources = self.task / "sources.tsv"
+        self.assertIn(f"before\t{checkout}\t{requested}\t{selected}", sources.read_text())
+        self.assertIn(f"after\t{checkout}\t{after}\t{after}", sources.read_text())
+
+        self.git(checkout, "branch", "-f", "baseline", safe)
+        shutil.rmtree(evicted)
+        steps.write_text("evidence shot home\n")
+        retried = self.run_tool(*args, cwd=checkout)
+        self.assertIn(f"before pinned to {selected} (retry", retried.stdout)
+
+        after = commit("other", "new patch path")
+        reconsidered = self.run_tool(*args, cwd=checkout)
+        self.assertIn(f"before pinned to {safe} (baseline resolved to {safe})", reconsidered.stdout)
+        self.assertIn(f"after\t{checkout}\t{after}\t{after}", sources.read_text())
+
+    def test_pair_rejects_a_cached_baseline_across_a_reverted_patch_path(self) -> None:
+        checkout = self.checkout("pair", {"panel.rs": "base"})
+        cached = self.git(checkout, "rev-parse", "HEAD")
+        for value in ("changed", "base"):
+            (checkout / "panel.rs").write_text(value)
+            self.git(checkout, "commit", "-qam", value)
+        requested = self.git(checkout, "rev-parse", "HEAD")
+        self.git(checkout, "branch", "baseline")
+        (checkout / "panel.rs").write_text("feature")
+        self.git(checkout, "commit", "-qam", "feature")
+        self.cache_pair_build(cached)
+        steps = self.root / "steps.sh"
+        steps.write_text("evidence shot home\n")
+        result = self.run_tool("pair", "--before", "baseline", "--after", "HEAD", "--steps", str(steps),
+                               cwd=checkout)
+        self.assertIn(f"before pinned to {requested}", result.stdout)
 
     def test_pair_refuses_a_missing_startup_timeout_before_remote_work(self) -> None:
         result = self.run_tool("pair", "--startup-timeout", check=False)

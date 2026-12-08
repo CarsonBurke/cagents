@@ -277,7 +277,8 @@ pub enum Call {
     /// Answer the pending request a session's [`RequestSummary::token`]
     /// names, watched or not: from a notification, or a list of sessions.
     /// The computer takes it only while that exact request still waits,
-    /// and gives no lasting permission this way. Under
+    /// and only to allow or refuse that request once: no lasting
+    /// permission, nor an answer that also stops the turn. Under
     /// [`Feature::AnswerUnwatched`].
     #[serde(rename = "request.answer")]
     AnswerRequest {

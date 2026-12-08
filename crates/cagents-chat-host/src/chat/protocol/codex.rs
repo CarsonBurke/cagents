@@ -63,6 +63,42 @@ fn skill_source<'a>(path: &str, others: impl Iterator<Item = &'a str>) -> String
     }
 }
 
+/// What a command approval carries that its command and working directory
+/// convey, or that never widens what accepting it alone allows: the IDs,
+/// when it was asked, the reason given, the command's parsed reading, the
+/// decisions it offers and the lasting rules only a lasting decision adds.
+const COMMAND_APPROVAL_CONVEYED: [&str; 12] = [
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "reason",
+    "command",
+    "cwd",
+    "commandActions",
+    "availableDecisions",
+    "proposedExecpolicyAmendment",
+    "proposedNetworkPolicyAmendments",
+];
+
+/// What a command approval carries beyond what its command and working
+/// directory convey; see [`COMMAND_APPROVAL_CONVEYED`]. `kind: "command"`
+/// is what running the command already says.
+fn command_approval_details(params: &Value) -> serde_json::Map<String, Value> {
+    params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| {
+            !value.is_null()
+                && !COMMAND_APPROVAL_CONVEYED.contains(&key.as_str())
+                && !(key.as_str() == "kind" && *value == "command")
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 const MAX_PENDING: usize = 128;
 const MAX_EARLY_TURNS: usize = 8;
 const MAX_MODELS: usize = 512;
@@ -2972,12 +3008,9 @@ impl Codex {
                         .unwrap_or("(command not supplied)"),
                     params["cwd"].as_str().unwrap_or("(not supplied)")
                 );
-                let details: serde_json::Map<String, Value> =
-                    ["kind", "additionalPermissions", "networkApprovalContext"]
-                        .into_iter()
-                        .filter(|key| !params[*key].is_null())
-                        .map(|key| (key.to_owned(), params[key].clone()))
-                        .collect();
+                // Everything else the request carries is shown after where
+                // the command would run.
+                let details = command_approval_details(params);
                 if !details.is_empty() {
                     description.push('\n');
                     description.push_str(&crate::chat::readable::value(&Value::Object(details)));
@@ -3272,6 +3305,33 @@ impl Adapter for Codex {
         }
     }
 
+    /// A command approval reads as `Run: <command>`, whole when it asks
+    /// nothing beyond running that command in the session's own working
+    /// directory: a relative command means something else elsewhere.
+    fn approval_line(&self, request: &crate::chat::Request) -> Option<crate::chat::ApprovalLine> {
+        let retained = self.requests.get(&request.id)?;
+        if retained.frame["method"] != "item/commandExecution/requestApproval" {
+            return None;
+        }
+        let params = &retained.frame["params"];
+        let command = params["command"]
+            .as_str()
+            .filter(|command| !command.trim().is_empty())?;
+        let here = params["cwd"]
+            .as_str()
+            .is_some_and(|cwd| std::path::Path::new(cwd) == self.cwd);
+        // A child agent's request keeps the name of the agent asking.
+        let asker = request
+            .title
+            .strip_suffix("Command approval")
+            .unwrap_or_default();
+        Some(crate::chat::ApprovalLine {
+            tool: format!("{asker}Run"),
+            target: crate::chat::ApprovalTarget::Command(command.to_owned()),
+            whole: here && command_approval_details(params).is_empty(),
+        })
+    }
+
     fn plain_answer(
         &self,
         request: &crate::chat::Request,
@@ -3289,8 +3349,9 @@ impl Adapter for Codex {
                 "decline" => PlainAnswer::Refuse,
                 _ => return None,
             },
+            // Any grant outlasts this one request, if only for the turn,
+            // so none reads as allowing it once.
             RequestKind::Permissions if action == "deny" => PlainAnswer::Refuse,
-            RequestKind::Permissions if choice["scope"] == "turn" => PlainAnswer::Allow,
             RequestKind::Permissions => return None,
             RequestKind::Questions => return request.plain_answer_by_id(action),
         };

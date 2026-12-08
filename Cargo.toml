@@ -289,6 +289,11 @@ debug = "line-tables-only"
 [profile.test.package."*"]
 debug = 0
 
+# The HOST harness re-executes itself as a recovery daemon. Keep linked debug
+# sections from pushing it over the recovery executable's 512 MiB limit.
+[profile.test.package.cagents-host]
+strip = "debuginfo"
+
 # Lifecycle tests hash their actual executables within the startup budget.
 # Keep SHA-256 at production speed without changing ordinary dev builds.
 [profile.test.package.sha2]

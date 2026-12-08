@@ -85,21 +85,18 @@ pub fn activity_animates() -> bool {
     ANIMATE_ACTIVITY.get()
 }
 
-/// The arc the spinner draws `elapsed` after [`SPINNER_EPOCH`], as start and
-/// end angles in radians measured from twelve o'clock.
+/// How far the spinner has turned `elapsed` after [`SPINNER_EPOCH`], in
+/// radians clockwise.
 ///
 /// Deriving the angle from elapsed time rather than accumulating a per-frame
 /// delta means a dropped frame skips ahead instead of rewinding, and two
 /// spinners mounted at different moments stay in phase. The reduction to a
 /// single turn happens in `f64` because a shell left running overnight
 /// accumulates enough seconds that `f32` can no longer resolve a frame.
-fn spinner_arc(elapsed: std::time::Duration) -> (f32, f32) {
-    use std::f32::consts::TAU;
-
+fn spinner_rotation(elapsed: std::time::Duration) -> f32 {
     let period = crate::design::SPINNER_PERIOD.as_secs_f64();
     let turns = (elapsed.as_secs_f64() % period) / period;
-    let start = turns as f32 * TAU - std::f32::consts::FRAC_PI_2;
-    (start, start + crate::design::SPINNER_ARC_SPAN * TAU)
+    turns as f32 * std::f32::consts::TAU
 }
 
 /// A small activity glyph that owns its clock: there is no application
@@ -107,29 +104,22 @@ fn spinner_arc(elapsed: std::time::Duration) -> (f32, f32) {
 ///
 /// `tone` names the arc's color and is resolved from the drawing theme, so a
 /// per-row indicator never locks the process-global theme to learn it. The
-/// arc turns over a faint full ring in the gauges' track colour, so the
-/// indicator reads as one whole glyph of the same family as the budget rings
-/// rather than a loose fragment, whatever the tone.
+/// arc is a comet: a round, solid head in the tone whose tail fades to
+/// nothing behind it, so the glyph reads as motion even in a still frame and
+/// needs no track to look whole.
 pub fn activity_spinner<'a, Message: Clone + 'a>(
     size: f32,
     tone: fn(&cosmic::Theme) -> iced::Color,
 ) -> Element<'a, Message> {
-    let (arc, track) = spinner_handles(size);
     Element::new(ActivitySpinner {
         size,
         tone,
-        arc,
-        track,
+        arc: spinner_handle(size),
     })
 }
 
-/// The arc and track drawings for a spinner `size` pixels across.
-fn spinner_handles(
-    size: f32,
-) -> (
-    cosmic::iced::advanced::svg::Handle,
-    cosmic::iced::advanced::svg::Handle,
-) {
+/// The arc drawing for a spinner `size` pixels across.
+fn spinner_handle(size: f32) -> cosmic::iced::advanced::svg::Handle {
     use cosmic::iced::advanced::svg::Handle;
     use std::sync::LazyLock;
 
@@ -137,56 +127,112 @@ fn spinner_handles(
     // SVGs shared between rows and frames without a growing geometry cache,
     // and spare a view rebuild from formatting a fresh document per spinner.
     const SIZES: [f32; 6] = [10.0, 12.0, 14.0, 16.0, 20.0, 24.0];
-    static HANDLES: LazyLock<[(Handle, Handle); 6]> =
-        LazyLock::new(|| SIZES.map(|size| (spinner_svg(size), spinner_track_svg(size))));
+    static HANDLES: LazyLock<[Handle; 6]> = LazyLock::new(|| SIZES.map(spinner_svg));
     SIZES
         .iter()
         .position(|candidate| *candidate == size)
-        .map_or_else(
-            || (spinner_svg(size), spinner_track_svg(size)),
-            |index| HANDLES[index].clone(),
-        )
+        .map_or_else(|| spinner_svg(size), |index| HANDLES[index].clone())
 }
 
-/// The width of a spinner's stroke, shared by its arc and its track so the
-/// arc covers the ring exactly.
+/// The width of a spinner's stroke: two pixels at row-icon size, so the head
+/// holds its tone at 10-14 px, growing with larger indicators.
 fn spinner_stroke(size: f32) -> f32 {
-    (size / 12.0).max(2.0)
+    (size / 8.0).max(2.0)
 }
 
-fn spinner_svg(size: f32) -> cosmic::iced::advanced::svg::Handle {
-    let stroke = spinner_stroke(size);
-    let radius = (size - stroke) / 2.0;
-    let center = size / 2.0;
-    let right = center + radius;
-    let top = center - radius;
-    cosmic::iced::advanced::svg::Handle::from_memory(format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}"><path d="M{right} {center}A{radius} {radius} 0 1 1 {center} {top}" fill="none" stroke="black" stroke-width="{stroke}" stroke-linecap="round"/></svg>"#
-    ).into_bytes())
-}
-
-/// The full ring under the arc. It never turns, so it is drawn on its own
-/// rather than into the arc's document, which the renderer rotates.
-fn spinner_track_svg(size: f32) -> cosmic::iced::advanced::svg::Handle {
-    let stroke = spinner_stroke(size);
-    let radius = (size - stroke) / 2.0;
-    let center = size / 2.0;
-    cosmic::iced::advanced::svg::Handle::from_memory(format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}"><circle cx="{center}" cy="{center}" r="{radius}" fill="none" stroke="black" stroke-width="{stroke}"/></svg>"#
-    ).into_bytes())
-}
-
-/// An arc of fixed span turning at a fixed rate.
+/// The fewest layers that draw the comet's fading tail.
 ///
-/// COSMIC's own indeterminate indicator grows its arc to nearly a full circle
-/// and shrinks it back twice a second on top of the rotation. That pulse reads
-/// as a progress report the shell has no way to make, so the shell draws its
-/// own indicator instead of restyling the pinned one.
+/// Each layer is an arc ending at the head, starting one step further along
+/// the tail than the last. Stacking rather than abutting segments keeps the
+/// tail free of the hairline seams that anti-aliased neighbouring edges
+/// leave. A larger spinner takes a layer per logical pixel of its arc (see
+/// [`spinner_tail_layers`]), so the opacity rises in steps no longer than a
+/// pixel or two even on a HiDPI display.
+const SPINNER_TAIL_MIN_LAYERS: u16 = 24;
+
+/// How many layers draw the tail of a comet whose stroke runs `radius`
+/// pixels from its centre: one per logical pixel of the arc, and never fewer
+/// than [`SPINNER_TAIL_MIN_LAYERS`]. They are rasterized once per size,
+/// scale and tone, so the count costs nothing per frame.
+fn spinner_tail_layers(radius: f32) -> u16 {
+    let length = crate::design::SPINNER_ARC_SPAN * std::f32::consts::TAU * radius;
+    (length.ceil() as u16).max(SPINNER_TAIL_MIN_LAYERS)
+}
+
+/// How the tail's opacity rises toward the head: its opacity a fraction `t`
+/// of the way from the tail's end is `t` to this power. Above one, the fade
+/// concentrates the ink near the head, which is what makes the arc read as
+/// moving rather than as a ring with a gap; kept near one, so the tail still
+/// gives a row-icon-sized spinner its weight.
+const SPINNER_TAIL_EASE: f32 = 1.15;
+
+/// The opacity of each tail layer, from the tail's end to the head, such that
+/// the layers stacked over a point `k` steps along the arc reach
+/// `((k + 1) / layers)^ease`. The last layer, the head, is opaque.
+fn spinner_tail_opacities(layers: u16) -> impl Iterator<Item = f32> {
+    (1..=layers).scan(0.0_f32, move |below, step| {
+        let target = (f32::from(step) / f32::from(layers)).powf(SPINNER_TAIL_EASE);
+        let opacity = if target >= 1.0 {
+            1.0
+        } else {
+            1.0 - (1.0 - target) / (1.0 - *below)
+        };
+        *below = target;
+        Some(opacity)
+    })
+}
+
+/// The comet drawn upright: the head at twelve o'clock, its tail reaching
+/// [`crate::design::SPINNER_ARC_SPAN`] of a turn back, anticlockwise, so the
+/// head leads as the renderer turns it clockwise.
+///
+/// The document is black under varying opacity; the renderer tints every
+/// texel to the spinner's tone and keeps its alpha, so one rasterization per
+/// size and tone serves every frame.
+fn spinner_svg(size: f32) -> cosmic::iced::advanced::svg::Handle {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    use std::fmt::Write as _;
+
+    let stroke = spinner_stroke(size);
+    let radius = (size - stroke) / 2.0;
+    let center = size / 2.0;
+    let point = |turns: f32| {
+        let angle = turns * TAU - FRAC_PI_2;
+        (center + radius * angle.cos(), center + radius * angle.sin())
+    };
+    let span = crate::design::SPINNER_ARC_SPAN;
+    let (head_x, head_y) = point(0.0);
+    let mut document = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}"><g fill="none" stroke="black" stroke-width="{stroke}">"#
+    );
+    let layers = spinner_tail_layers(radius);
+    for (step, opacity) in spinner_tail_opacities(layers).enumerate() {
+        let reach = span * (1.0 - step as f32 / f32::from(layers));
+        let (x, y) = point(-reach);
+        let large = u8::from(reach > 0.5);
+        // Only the head, the last and opaque layer, is round: a round end
+        // on a faint layer would stack a visible bead onto the tail.
+        let cap = if opacity >= 1.0 { "round" } else { "butt" };
+        let _ = write!(
+            document,
+            r#"<path d="M{x:.3} {y:.3}A{radius} {radius} 0 {large} 1 {head_x:.3} {head_y:.3}" stroke-opacity="{opacity:.4}" stroke-linecap="{cap}"/>"#
+        );
+    }
+    document.push_str("</g></svg>");
+    cosmic::iced::advanced::svg::Handle::from_memory(document.into_bytes())
+}
+
+/// A comet of fixed span turning at a fixed rate.
+///
+/// COSMIC's own indeterminate indicator, like Material's, grows its arc to
+/// nearly a full circle and shrinks it back on top of the rotation. Besides
+/// reading as a progress report the shell has no way to make, a changing arc
+/// is new geometry every frame, where a fixed one is a single rasterized image
+/// the renderer turns between the window's draws (see `draw`).
 struct ActivitySpinner {
     size: f32,
     tone: fn(&cosmic::Theme) -> iced::Color,
     arc: cosmic::iced::advanced::svg::Handle,
-    track: cosmic::iced::advanced::svg::Handle,
 }
 
 #[derive(Default)]
@@ -310,38 +356,20 @@ impl<Message> cosmic::iced::advanced::Widget<Message, cosmic::Theme, cosmic::Ren
             return;
         }
         let turn = tree.state.downcast_ref::<SpinnerState>().turn;
-        let (start, _) = spinner_arc(turn.map_or(std::time::Duration::ZERO, |turn| turn.elapsed));
+        let rotation =
+            spinner_rotation(turn.map_or(std::time::Duration::ZERO, |turn| turn.elapsed));
         let color = (self.tone)(theme);
-        let track = crate::design::track_ink(theme);
         // Rotate a stable SVG through the image pipeline, and let the
         // renderer keep turning it from the clock between the frames that
         // draw the window's widgets. Dynamic canvas meshes in the pinned WGPU
         // renderer retained arcs after their panes unmounted; sharing one
         // icon per size also avoids retessellation on every animation frame.
-        // Keep the original phase, sweep and stroke.
-        //
-        // The track is a second shared icon that never turns, drawn first so
-        // the arc covers it. It shares the arc's layer, so it is clipped with
-        // it and adds an instance to the arc's draw rather than a draw of its
-        // own. It is set a quarter turn round, which leaves a ring unchanged:
-        // the renderer snaps an upright drawing to the pixel grid but samples
-        // a rotated one at its exact bounds, as it does the turning arc, so
-        // the ring stays under the arc where the spinner sits between
-        // physical pixels.
         renderer.with_layer(clip, |renderer| {
-            renderer.draw_svg(
-                Svg::new(self.track.clone())
-                    .color(cosmic::iced::Color { a: 1.0, ..track })
-                    .opacity(track.a)
-                    .rotation(cosmic::iced::Radians(std::f32::consts::FRAC_PI_2)),
-                bounds,
-                clip,
-            );
             renderer.draw_svg(
                 Svg::new(self.arc.clone())
                     .color(cosmic::iced::Color { a: 1.0, ..color })
                     .opacity(color.a)
-                    .rotation(cosmic::iced::Radians(start))
+                    .rotation(cosmic::iced::Radians(rotation))
                     .spin(turn.map(|turn| cosmic::iced::advanced::svg::Spin {
                         since: turn.at,
                         period: turn.period,
@@ -620,31 +648,19 @@ mod tests {
     use std::f32::consts::TAU;
     use std::time::Duration;
 
-    /// The defect the spinner replaced was an arc that grew and shrank while
-    /// it turned, so both halves of "constant span, constant rate" are worth
-    /// holding onto.
+    /// The defect an earlier spinner replaced was an arc that grew and
+    /// shrank while it turned. The comet is one fixed drawing, so what is
+    /// left to hold onto is the constant rate.
     #[test]
-    fn the_arc_keeps_its_span_and_turns_at_a_constant_rate() {
+    fn the_arc_turns_at_a_constant_rate() {
         let period = crate::design::SPINNER_PERIOD;
-        let span = crate::design::SPINNER_ARC_SPAN * TAU;
         let step = period / 8;
-
-        let mut previous: Option<f32> = None;
         for tick in 0..8 {
-            let (start, end) = spinner_arc(step * tick);
+            let rotation = spinner_rotation(step * tick);
             assert!(
-                (end - start - span).abs() < 1e-4,
-                "the arc spans {} rad at tick {tick}, not {span}",
-                end - start
+                (rotation - span_per(step, period) * tick as f32).abs() < 1e-4,
+                "the arc stood at {rotation} rad at tick {tick}"
             );
-            if let Some(previous) = previous {
-                assert!(
-                    (start - previous - span_per(step, period)).abs() < 1e-4,
-                    "the arc advanced {} rad over one step at tick {tick}",
-                    start - previous
-                );
-            }
-            previous = Some(start);
         }
     }
 
@@ -659,8 +675,8 @@ mod tests {
     fn the_angle_depends_only_on_time_within_the_period() {
         let period = crate::design::SPINNER_PERIOD;
         for offset in [Duration::ZERO, period / 3, period / 2] {
-            let (fresh, _) = spinner_arc(offset);
-            let (aged, _) = spinner_arc(offset + period * 72_000);
+            let fresh = spinner_rotation(offset);
+            let aged = spinner_rotation(offset + period * 72_000);
             assert!(
                 (fresh - aged).abs() < 1e-4,
                 "a whole number of turns later the arc starts at {aged} rather than {fresh}"
@@ -1000,17 +1016,42 @@ mod tests {
         }
     }
 
-    /// The arc turns over a faint whole ring, as in the approved design: the
-    /// quarter the arc leaves open shows the gauges' track, a light lean from
-    /// the surface toward the ink, in either theme, and the arc keeps its
-    /// tone over it.
+    /// The tail's layers stack up to the eased ramp, ending in an opaque
+    /// head, without any layer asking for an impossible opacity.
     #[test]
-    fn the_arc_turns_over_a_faint_track_in_either_theme() {
+    fn the_tail_layers_stack_to_the_eased_ramp() {
+        for layers in [SPINNER_TAIL_MIN_LAYERS, spinner_tail_layers(22.5)] {
+            let opacities: Vec<f32> = spinner_tail_opacities(layers).collect();
+            assert_eq!(opacities.len(), usize::from(layers));
+            assert_eq!(opacities.last(), Some(&1.0), "the head is opaque");
+            let mut stacked = 0.0_f32;
+            for (step, opacity) in opacities.iter().enumerate() {
+                assert!((0.0..=1.0).contains(opacity), "layer {step}: {opacity}");
+                stacked = 1.0 - (1.0 - stacked) * (1.0 - opacity);
+                let expected = ((step + 1) as f32 / f32::from(layers)).powf(SPINNER_TAIL_EASE);
+                assert!(
+                    (stacked - expected).abs() < 1e-4,
+                    "{step} of {layers} steps along the tail stack to {stacked}, not {expected}"
+                );
+            }
+        }
+        // A spinner too small to need more keeps the floor; a large one takes
+        // a layer per pixel of its arc.
+        assert_eq!(spinner_tail_layers(4.0), SPINNER_TAIL_MIN_LAYERS);
+        assert!(spinner_tail_layers(22.5) > SPINNER_TAIL_MIN_LAYERS);
+    }
+
+    /// The comet in either theme: a head in the spinner's full tone, a tail
+    /// that fades steadily behind it, and an open gap before the head with
+    /// nothing drawn in it, no track.
+    #[test]
+    fn the_comet_fades_from_its_head_to_an_open_gap_in_either_theme() {
         use cosmic::iced::advanced::renderer::Headless as _;
         use cosmic::iced::advanced::{
             Layout, Renderer as _, layout, mouse, renderer, widget::Tree,
         };
         use cosmic::iced::{Color, Rectangle, Size};
+        use std::f32::consts::FRAC_PI_2;
 
         const SIZE: f32 = 48.0;
         let tone = |_: &cosmic::Theme| Color::from_rgb(1.0, 0.0, 0.0);
@@ -1034,44 +1075,36 @@ mod tests {
                 &extent,
             );
             let surface = crate::design::base(&theme);
-            let ink: Color = theme.current_container().on.into();
             let pixels = renderer.screenshot(Size::new(48, 48), 1.0, surface);
 
-            // The middle of the stroke at each diagonal.
-            let reach = (SIZE - spinner_stroke(SIZE)) / 2.0 / std::f32::consts::SQRT_2;
-            let near = SIZE / 2.0 - reach;
-            let far = SIZE / 2.0 + reach;
-            let samples = [(far, near), (far, far), (near, far), (near, near)].map(|(x, y)| {
-                let index = (y as usize * SIZE as usize + x as usize) * 4;
+            // How far the middle of the stroke `turns` clockwise of twelve
+            // o'clock leans from the surface toward the tone.
+            let radius = (SIZE - spinner_stroke(SIZE)) / 2.0;
+            let lean = |turns: f32| {
+                let angle = turns * TAU - FRAC_PI_2;
+                let x = (SIZE / 2.0 + radius * angle.cos()) as usize;
+                let y = (SIZE / 2.0 + radius * angle.sin()) as usize;
+                let index = (y * SIZE as usize + x) * 4;
                 let [r, g, b] = [0, 1, 2].map(|channel| f32::from(pixels[index + channel]) / 255.0);
-                (r, g, b)
-            });
-            let arc = samples
-                .iter()
-                .filter(|(r, g, b)| *r > 0.9 && *g < 0.1 && *b < 0.1)
-                .count();
-            assert_eq!(
-                arc, 3,
-                "{name}: the arc should cover three quarters in its tone: {samples:?}"
-            );
-
-            let (r, g, b) = *samples
-                .iter()
-                .find(|(r, g, b)| !(*r > 0.9 && *g < 0.1 && *b < 0.1))
-                .expect("the arc leaves a quarter open");
-            // How far the open quarter leans from the surface toward the ink.
-            let lean = [
-                (r, surface.r, ink.r),
-                (g, surface.g, ink.g),
-                (b, surface.b, ink.b),
-            ]
-            .iter()
-            .map(|(seen, under, over)| (seen - under) / (over - under))
-            .sum::<f32>()
-                / 3.0;
+                ((r - surface.r) / (1.0 - surface.r)
+                    + (g - surface.g) / (0.0 - surface.g)
+                    + (b - surface.b) / (0.0 - surface.b))
+                    / 3.0
+            };
+            let along = [-0.02, -0.2, -0.4, -0.6, -0.8].map(lean);
+            assert!(along[0] > 0.9, "{name}: the head is faint: {along:?}");
             assert!(
-                (0.08..0.35).contains(&lean),
-                "{name}: the open quarter should show a faint track, but leans {lean} toward the ink"
+                along.windows(2).all(|pair| pair[1] < pair[0]),
+                "{name}: the tail should fade steadily behind the head: {along:?}"
+            );
+            assert!(
+                along[4] < 0.1,
+                "{name}: the tail's end is still heavy: {along:?}"
+            );
+            let gap = lean(0.1);
+            assert!(
+                gap.abs() < 0.02,
+                "{name}: the gap ahead of the head shows ink: {gap}"
             );
         }
     }

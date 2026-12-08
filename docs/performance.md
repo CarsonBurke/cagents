@@ -725,6 +725,18 @@ event costs about 2.5 ms of widget event handling, about 2 ms of it in the
 sidebar, and no frame is presented until the backlog drains. Without the
 `KeyEvent` messages those stretches are longer, as in all three runs (#7248).
 
+Two changes for #7248 address both. A sidebar row that finds its own focus,
+and has no focus, hover, menu or drag, now returns early for key presses and
+releases that don't move focus. Focus-moving keys still reach every row,
+because a focus-following tooltip watches for them while it has no focus.
+Modifier changes still reach every row too, since clicks use them. The
+vendored iced-winit event loop no longer handles a window's whole input
+backlog in one go. It handles about 8 ms of input, sized by a running
+per-event cost. Then it holds the rest until the frame that shows the handled
+input is presented, or for at most 33 ms. Each share gets the pointer as of
+its own end, and consecutive pointer moves in a held backlog are merged into
+the last one.
+
 ## Workspace model edits
 
 A pane edit in one window reaches every other window as a model edge. The

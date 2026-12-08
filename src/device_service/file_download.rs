@@ -415,8 +415,12 @@ mod serve {
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 pub const LOCAL_DIRECTORY: &str = "device-files";
 
-/// How long this computer keeps a copy it opened: long enough for the app
-/// that opened it to have read it, and for the person to open it again.
+/// Subdirectory for copies handed to an external app. The app may save by
+/// replacing the path long after the device window has closed.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub(super) const EXTERNAL_COPIES: &str = "open";
+
+/// How long this computer keeps a copy used to render a preview.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 pub const LOCAL_RETENTION: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
@@ -436,9 +440,11 @@ pub(super) fn local_name(path: &std::path::Path) -> std::ffi::OsString {
     }
 }
 
-/// Removes copies kept longer than [`LOCAL_RETENTION`] from `directory`.
-/// Each copy is a folder named by its download, which goes whole, unless
-/// [`super::copy_edits`] keeps it.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+const PREVIEWS: &str = "previews";
+
+/// External copies, including older ones in the cache root, never enter
+/// this sweep. An external editor can still save to an apparently idle path.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 fn sweep(directory: &std::path::Path, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -457,22 +463,19 @@ fn sweep(directory: &std::path::Path, now: std::time::SystemTime) {
             now.duration_since(modified).unwrap_or_default() >= LOCAL_RETENTION
         });
         if metadata.is_dir() && expired {
-            // Not one a window still watches, or one holding an edit that
-            // hasn't reached the device.
-            super::copy_edits::remove_unless_kept(&entry.path());
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
 }
 
-/// Keeps the read-only copy of the device file `path` that `fill` writes,
-/// in a private folder of its own under `directory`, after clearing copies
-/// from before [`LOCAL_RETENTION`], and answers its path. A copy `fill`
-/// fails to write is removed; its error is the answer.
+/// Keeps the read-only copy of the device file `path` that `fill` writes
+/// in a private folder of its own under `directory`, and answers its path.
+/// A copy `fill` fails to write is removed.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
-pub(super) fn keep_copy_in(
+fn keep_copy_in(
     directory: &std::path::Path,
     path: &std::path::Path,
-    now: std::time::SystemTime,
+    preview_at: Option<std::time::SystemTime>,
     fill: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -484,7 +487,9 @@ pub(super) fn keep_copy_in(
         )
     };
     crate::secure_file::prepare_private_directory(directory).map_err(storage)?;
-    sweep(directory, now);
+    if let Some(now) = preview_at {
+        sweep(directory, now);
+    }
     let folder = directory.join(uuid::Uuid::new_v4().simple().to_string());
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -512,20 +517,28 @@ pub(super) fn keep_copy_in(
     }
 }
 
-/// [`keep_copy_in`] this computer's cache, for a device file this window
-/// reads from a copy: one opened in another app, or a document whose pages
-/// a pane renders.
+/// Keeps a copy whose pages a pane renders and clears expired previews.
 #[cfg(feature = "ui")]
 pub fn keep_copy(
     path: &std::path::Path,
     fill: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
-    keep_copy_in(
+    keep_preview_in(
         &local_directory()?,
         path,
         std::time::SystemTime::now(),
         fill,
     )
+}
+
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn keep_preview_in(
+    cache: &std::path::Path,
+    path: &std::path::Path,
+    now: std::time::SystemTime,
+    fill: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    keep_copy_in(&cache.join(PREVIEWS), path, Some(now), fill)
 }
 
 #[cfg(feature = "ui")]
@@ -537,15 +550,13 @@ pub(super) fn local_directory() -> Result<PathBuf, String> {
 }
 
 /// Fetches the device file `path` in parts through `request`, and keeps a
-/// read-only copy in a private folder of its own under `directory`, after
-/// clearing copies from before [`LOCAL_RETENTION`]. `received` hears the
-/// bytes held of how many after each part. Answers the copy's path.
+/// read-only copy for an external app. `received` hears the bytes held
+/// of how many after each part. Answers the copy's path.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
-pub(super) fn fetch_with(
-    directory: &std::path::Path,
+fn fetch_with(
+    cache: &std::path::Path,
     root: &std::path::Path,
     path: &std::path::Path,
-    now: std::time::SystemTime,
     mut received: impl FnMut(u64, u64),
     mut request: impl FnMut(super::Operation) -> Result<super::Reply, String>,
 ) -> Result<PathBuf, String> {
@@ -553,7 +564,8 @@ pub(super) fn fetch_with(
     use std::io::Write;
     let name = display_name(path);
     let download = uuid::Uuid::new_v4();
-    keep_copy_in(directory, path, now, |file| {
+    let directory = cache.join(EXTERNAL_COPIES);
+    keep_copy_in(&directory, path, None, |file| {
         let mut hasher = sha2::Sha256::new();
         let mut offset = 0u64;
         let mut whole: Option<(u64, String)> = None;
@@ -632,14 +644,9 @@ pub fn fetch(
         },
     )
     .map_err(failure)?;
-    fetch_with(
-        &directory,
-        root,
-        path,
-        std::time::SystemTime::now(),
-        received,
-        |operation| connection.request(operation).map_err(failure),
-    )
+    fetch_with(&directory, root, path, received, |operation| {
+        connection.request(operation).map_err(failure)
+    })
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -692,7 +699,6 @@ mod tests {
                 local,
                 Path::new("/"),
                 &path,
-                std::time::SystemTime::now(),
                 |received, total| progress.push((received, total)),
                 |operation| {
                     let Operation::ReadFilePart(request) = operation else {
@@ -863,13 +869,12 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_transfer_keeps_no_copy_and_old_copies_are_swept() {
+    fn a_failed_transfer_keeps_no_copy() {
         with_folders(|_, local| {
             let error = fetch_with(
                 local,
                 Path::new("/"),
                 Path::new("/device/a.txt"),
-                std::time::SystemTime::now(),
                 |_, _| {},
                 |_| {
                     Ok(Reply::FilePart(Part {
@@ -881,18 +886,26 @@ mod tests {
             )
             .unwrap_err();
             assert!(error.contains("a.txt changed on its way"), "{error}");
-            assert_eq!(std::fs::read_dir(local).unwrap().count(), 0);
+            assert_eq!(
+                std::fs::read_dir(local.join(EXTERNAL_COPIES))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        });
+    }
 
-            let old = local.join(uuid::Uuid::new_v4().simple().to_string());
-            std::fs::create_dir(&old).unwrap();
-            let unrelated = local.join("notes");
-            std::fs::create_dir(&unrelated).unwrap();
-            let later = std::time::SystemTime::now() + LOCAL_RETENTION;
-            let empty = fetch_with(
-                local,
+    #[test]
+    fn the_preview_sweep_leaves_external_copies_at_their_original_paths() {
+        use std::time::SystemTime;
+        with_folders(|_, cache| {
+            let path = Path::new("/device/notes.md");
+            let now = SystemTime::now();
+            let legacy = keep_copy_in(cache, path, None, |_| Ok(())).unwrap();
+            let external = fetch_with(
+                cache,
                 Path::new("/"),
-                Path::new("/device/empty.txt"),
-                later,
+                path,
                 |_, _| {},
                 |_| {
                     Ok(Reply::FilePart(Part {
@@ -903,9 +916,34 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(std::fs::read(&empty).unwrap(), b"");
-            assert!(!old.exists(), "a day-old copy goes");
-            assert!(unrelated.exists(), "only copies are swept");
+            assert_eq!(
+                external.parent().unwrap().parent().unwrap(),
+                cache.join(EXTERNAL_COPIES)
+            );
+            let revision =
+                crate::fs_safety::FileRevision::of(&std::fs::File::open(&external).unwrap())
+                    .unwrap();
+            let owner = super::super::copy_edits::prepare(&external, "fixture", path, |_, _| {
+                Ok(super::super::editor::Loaded {
+                    text: String::new(),
+                    revision: Some(revision),
+                })
+            })
+            .unwrap();
+            drop(owner);
+            let preview = keep_preview_in(cache, path, now, |_| Ok(())).unwrap();
+            let unrelated = cache.join(PREVIEWS).join("notes");
+            std::fs::create_dir(&unrelated).unwrap();
+
+            keep_preview_in(cache, path, now + LOCAL_RETENTION * 2, |_| Ok(())).unwrap();
+
+            assert!(!preview.exists(), "an expired preview goes");
+            assert!(unrelated.exists(), "the sweep only removes previews");
+            for copy in [legacy, external] {
+                assert!(copy.exists(), "an external app can still use its path");
+                // An app that saves by replacing its file needs the original folder.
+                std::fs::rename(&copy, copy.with_file_name("saved.md")).unwrap();
+            }
         });
     }
 

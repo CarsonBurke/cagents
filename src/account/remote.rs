@@ -123,12 +123,26 @@ impl ListHeld {
     }
 }
 
+/// What restoring an unregistered home recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Restored {
+    /// The home is listed again under its original key.
+    Listed,
+    /// Its login is the one this account already uses, so the home was
+    /// recorded archived: hidden from new work, but its saved conversations
+    /// still resume.
+    Archived { duplicate_of: AccountId },
+    /// The registry already knows this home. It may be listed under a
+    /// linked account's key or recorded as a pending sign-in.
+    AlreadyRegistered,
+}
+
 /// The reply to [`Operation::Restore`].
 #[cfg(any(feature = "ui", feature = "host"))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RestoredHome {
     pub registry: super::registry::Registry,
-    pub restored: super::registry::Restored,
+    pub restored: Restored,
 }
 
 #[cfg(feature = "host")]

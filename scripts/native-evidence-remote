@@ -52,7 +52,8 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   SIDE set and `evidence` standing for native-evidence there,
                   as in `evidence drive click 'Open repository'`, `evidence
                   shot channel-prs`. A session that FILE leaves running is
-                  stopped. START OPTIONS, such as --width PX, --portal gtk or
+                  stopped. A revision baseline may use a nearby sentinel build
+                  and stays pinned for retries. START OPTIONS, such as --width PX, --portal gtk or
                   --codex tool-rows, --ui-scoped-fixture or --codex-executable /host/path/codex,
                   go to each side's start. Executable paths name files on HOST.
   build SIDE SOURCE [--integrated | --cef]
@@ -425,7 +426,7 @@ tree_of() {
 # CHECKOUT: one build's arguments per line, its executable last. They depend
 # on the checkout's layout, so they are asked for from within it.
 build_arguments() {
-    (cd -- "$1" && "$tool_source/scripts/native-evidence" __build-arguments)
+    (cd -- "$1" && "$tool_source/scripts/native-evidence" __build-arguments "${2:-}")
 }
 
 # The caller's settings that change how Rust compiles, as Bash that exports
@@ -622,7 +623,7 @@ record_source() {
 }
 
 cmd_build() {
-    local side=${1:-} source=${2:-} checkout build_options=()
+    local side=${1:-} source=${2:-} build_options=()
     case $side in before | after) ;; *) die 'side must be before or after' 2 ;; esac
     [ -n "$source" ] || die 'build needs a checkout or revision' 2
     shift 2
@@ -633,6 +634,15 @@ cmd_build() {
         esac
     done
     resolve_source "$source"
+    build_source "$side" "$source" "${build_options[@]}"
+}
+
+# Build the source already resolved by the caller. A pair resolves both sides
+# before building either, so the comparison and the builds use the same trees.
+build_source() {
+    local side=$1 source=$2 checkout
+    shift 2
+    local -a build_options=("$@")
     tool_commit=$(snapshot "$tool_source")
     # Take the task's name on the host, or be refused, before anything is
     # sent there; and not while a session runs from what would be rewritten.
@@ -641,7 +651,7 @@ cmd_build() {
 $locked_prelude"'
         # Executables the sentinel here built of a main commit, which
         # native-evidence here takes instead of building.
-        [ ! -f "$HOME/.local/state/cagents-main-sentinel/builds/$2/arguments" ] || echo prebuilt
+        [ ! -f "${CAGENTS_EVIDENCE_MAIN_BUILDS:-$HOME/.local/state/cagents-main-sentinel/builds}/$2/arguments" ] || echo prebuilt
         [ -x "$tool/scripts/native-evidence" ] || exit 0
         # Read whole: grep -q would end the pipe early, and status, killed
         # by SIGPIPE under pipefail, would read as no session.
@@ -673,7 +683,7 @@ $locked_prelude"'
         options=(--executables "$upload")
     fi
     checkout=$(sync_checkout "$side" "$source_checkout" "$source_commit")
-    if [ "$source_commit" != "$source_head" ]; then
+    if [ -d "$source" ] && [ "$source_commit" != "$source_head" ]; then
         printf 'copied %s with its uncommitted changes as %s\n' "$source_checkout" "$source_commit"
     fi
     local built=0
@@ -705,7 +715,91 @@ cmd_clean() {
         rm -rf -- "$task"
         rm -f -- "$owner_record"
     '
+    rm -f -- "$task/pair-before"
     printf 'removed task %s from %s; its shots here are kept in %s\n' "$name" "$host" "$task/shots"
+}
+
+# Keep candidates on the same ancestry, and require the patch's paths to be
+# untouched over the whole interval, including changes later reverted.
+nearest_main_build() (
+    local requested=$1 after=$2 cached=$3 base paths_file candidate receipt expected older newer distance changed
+    local best=$requested best_distance=
+    local -a paths=()
+    base=$(git -C "$source_checkout" merge-base "$requested" "$after") || { echo "$requested"; return; }
+    paths_file=$(mktemp -- "$task/.pair-paths.XXXXXXXX")
+    trap 'rm -f -- "$paths_file"' EXIT
+    # Keep both names of a rename. NUL framing also preserves unusual paths.
+    git -C "$source_checkout" diff --no-renames --name-only -z "$base" "$after" >"$paths_file"
+    mapfile -d '' -t paths <"$paths_file"
+    while IFS=$'\t' read -r candidate receipt; do
+        [[ $candidate =~ ^([a-f0-9]{40}|[a-f0-9]{64})$ ]] || continue
+        git -C "$source_checkout" cat-file -e "$candidate^{commit}" 2>/dev/null || continue
+        expected=$(build_arguments "$source_checkout" "$candidate" | sha256sum)
+        [ "${expected%% *}" = "$receipt" ] || continue
+        if [ "$candidate" = "$requested" ]; then
+            echo "$requested"
+            return
+        fi
+        if git -C "$source_checkout" merge-base --is-ancestor "$candidate" "$requested"; then
+            older=$candidate newer=$requested
+        elif git -C "$source_checkout" merge-base --is-ancestor "$requested" "$candidate"; then
+            older=$requested newer=$candidate
+        else
+            continue
+        fi
+        distance=$(git -C "$source_checkout" rev-list --count "$older..$newer")
+        if [ -n "$best_distance" ] && [ "$distance" -ge "$best_distance" ]; then
+            continue
+        fi
+        if [ "${#paths[@]}" -ne 0 ]; then
+            changed=$(git -C "$source_checkout" --literal-pathspecs log --full-history -m -1 \
+                --format=%H "$older..$newer" -- "${paths[@]}")
+            [ -z "$changed" ] || continue
+        fi
+        best=$candidate best_distance=$distance
+    done <<<"$cached"
+    echo "$best"
+)
+
+pin_pair_before() {
+    local before=$1 after=$2 pin=$task/pair-before cached key stored requested selected
+    # The same after snapshot and before ref name identify a retry, even if
+    # the before ref moved. A different after tree can touch different paths.
+    key=$(printf '%s\0' "$host" "$repository" "$source_checkout" "$before" "$after" | git hash-object --stdin)
+    if [ -f "$pin" ] && IFS=$'\t' read -r stored requested selected <"$pin" &&
+        [ "$stored" = "$key" ] &&
+        git -C "$source_checkout" cat-file -e "$requested^{commit}" 2>/dev/null &&
+        git -C "$source_checkout" cat-file -e "$selected^{commit}" 2>/dev/null; then
+        source_head=$requested source_commit=$selected
+        printf 'before pinned to %s (retry of %s at %s)\n' "$source_commit" "$before" "$source_head"
+        return
+    fi
+    cached=$(retry_transfer '124 255' 'sentinel build listing' read_on_host '
+        builds=${CAGENTS_EVIDENCE_MAIN_BUILDS:-$HOME/.local/state/cagents-main-sentinel/builds}
+        [ -f "$builds/.lock" ] || exit 0
+        exec 8<"$builds/.lock"
+        flock -s 8
+        for receipt in "$builds"/*/arguments; do
+            [ -s "$receipt" ] || continue
+            directory=${receipt%/*}
+            complete=true
+            while IFS= read -r arguments; do
+                executable=${arguments##* }
+                if [[ ! $executable =~ ^[a-zA-Z0-9_-]+$ ]] ||
+                    [ ! -f "$directory/$executable" ] || [ ! -x "$directory/$executable" ]; then
+                    complete=false
+                    break
+                fi
+            done <"$receipt"
+            [ "$complete" = true ] || continue
+            digest=$(sha256sum <"$receipt")
+            printf "%s\t%s\n" "${directory##*/}" "${digest%% *}"
+        done
+    ')
+    source_commit=$(nearest_main_build "$source_head" "$after" "$cached")
+    printf '%s\t%s\t%s\n' "$key" "$source_head" "$source_commit" >"$pin.new"
+    mv -- "$pin.new" "$pin"
+    printf 'before pinned to %s (%s resolved to %s)\n' "$source_commit" "$before" "$source_head"
 }
 
 cmd_pair() {
@@ -734,8 +828,17 @@ cmd_pair() {
     [ -n "$before" ] && [ -n "$after" ] && [ -n "$steps" ] ||
         die 'pair needs --before, --after and --steps' 2
     [ -f "$steps" ] || die "no steps file: $steps" 2
-    cmd_build before "$before" "${build_options[@]}"
-    cmd_build after "$after" "${build_options[@]}"
+    resolve_source "$after"
+    local after_checkout=$source_checkout after_head=$source_head after_commit=$source_commit
+    resolve_source "$before"
+    if [ ! -d "$before" ] && [ "${#build_options[@]}" -eq 0 ] && ! build_environment_changed; then
+        pin_pair_before "$before" "$after_commit"
+        build_source before "$before" --reuse-main
+    else
+        build_source before "$before" "${build_options[@]}"
+    fi
+    source_checkout=$after_checkout source_head=$after_head source_commit=$after_commit
+    build_source after "$after" "${build_options[@]}"
     local side status=0
     for side in before after; do
         printf 'running %s on %s\n' "$side" "$host"

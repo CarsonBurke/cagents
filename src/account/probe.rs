@@ -9,7 +9,7 @@
 //! private endpoint. The provider CLI still owns login and credential refresh.
 //!
 //! A probe runs on the async runtime, never the interface thread. It is
-//! bounded in time ([`TIMEOUT`]) and in how much output it will read
+//! bounded in time and in how much output it will read
 //! ([`OUTPUT_LIMIT`]); the CLI's stderr is discarded; and nothing it was sent
 //! or printed, nor its environment, is logged, because those carry the
 //! account's identity. The child is started in its own process group and the
@@ -33,7 +33,7 @@ use tokio::{
 
 use super::{
     Account, Identity, UsageSnapshot, UsageSource, UsageStatus,
-    cache::{Cache, Catalog, CatalogObservation, Entry},
+    cache::{Cache, Catalog, CatalogObservation, Entry, ProbeLock},
     schedule::STALE_AFTER,
 };
 use crate::{agent::Provider, chat::Model};
@@ -52,7 +52,7 @@ mod reset_contract_tests;
 mod reset_transport;
 pub use reset_consume::consume;
 
-/// How long a probe may take in total.
+/// The standard deadline for one provider read or a bounded account operation.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a CLI's stdout a probe reads before giving up on it.
 pub const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
@@ -138,15 +138,23 @@ pub use super::observations::{Outcome, cli_name};
 /// [`STALE_AFTER`] is returned instead of probing again, as is one whose
 /// inputs have not changed, for a provider that reports no usage figures
 /// (see [`inputs`]). Explicit refreshes
-/// wait for an in-flight reader within [`TIMEOUT`], then take a fresh reading:
+/// wait for an in-flight reader within the provider's deadline and take a fresh reading:
 /// a read that started before a reset cannot establish its resulting state.
 pub async fn run(account: Account, cache: Option<Cache>, force: bool) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
     if force {
-        run_forced(account, cache, second_home, TIMEOUT).await
+        let timeout = probe_timeout(account.provider, Reuse::Never);
+        run_forced(account, cache, second_home, timeout).await
     } else {
         run_reading(account, cache, Reuse::Reading, second_home, None).await
     }
+}
+
+/// Refreshes one account inside a caller's budget for several account reads.
+#[cfg(feature = "host")]
+pub async fn run_with_standard_deadline(account: Account, cache: Option<Cache>) -> Outcome {
+    let second_home = second_home(&account, &|name| std::env::var(name).ok());
+    run_forced(account, cache, second_home, TIMEOUT).await
 }
 
 /// Asks who is signed in to `account`, for callers that use only the
@@ -168,6 +176,16 @@ enum Reuse {
     Reading,
     /// Any recent answer, for a caller that uses only the identity.
     Login,
+}
+
+fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
+    // Full Claude reads have two serial CLI stages. Identity comparisons
+    // inside account lifecycle requests keep their standard deadline.
+    if provider == Provider::Claude && reuse != Reuse::Login {
+        2 * TIMEOUT
+    } else {
+        TIMEOUT
+    }
 }
 
 async fn run_forced(
@@ -235,7 +253,8 @@ async fn run_reading(
         }) => (program, key, lock, fingerprint),
         Err(_) => return Outcome::Failed("The probe could not be prepared".into()),
     };
-    let probe_deadline = Instant::now() + TIMEOUT;
+    let timeout = probe_timeout(account.provider, reuse);
+    let probe_deadline = Instant::now() + timeout;
     let result_deadline = force_deadline.map_or(probe_deadline, |limit| limit.min(probe_deadline));
     let probed = tokio::time::timeout_at(
         probe_deadline,
@@ -254,7 +273,7 @@ async fn run_reading(
             return Outcome::Failed(format!(
                 "{} did not answer within {} seconds",
                 cli_name(account.provider),
-                TIMEOUT.as_secs()
+                timeout.as_secs()
             ));
         }
     };
@@ -322,7 +341,6 @@ async fn run_reading(
             inventory_observed_at: Some(snapshot.observed_at),
         };
         let catalog = catalog.clone();
-        let provider = account.provider;
         // Publish off the runtime thread, then release admission before the
         // caller receives Answered. Returning earlier lets an immediate
         // post-consume refresh collide with this probe's unfinished write.
@@ -350,7 +368,7 @@ async fn run_reading(
                                 .unwrap_or_default(),
                         })
                     });
-                cache.store_probe(&key, entry, fingerprint, provider, catalog, quota);
+                cache.store_probe(&key, entry, fingerprint, &account, catalog, quota);
             }
             drop(lock);
             retained_error
@@ -368,7 +386,7 @@ enum Prepared {
     Probe {
         program: PathBuf,
         key: Option<String>,
-        lock: Option<crate::instance::OwnedLock>,
+        lock: Option<ProbeLock>,
         /// What the answer depends on, taken before the probe starts, so a
         /// change during it makes the next one ask again.
         fingerprint: Option<String>,
@@ -431,7 +449,7 @@ fn prepare(
             fingerprint: None,
         };
     };
-    let lock = match cache.try_probe_lock(&account.lock_name()) {
+    let lock = match cache.try_account_probe_lock(account, key.as_deref()) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => return Prepared::Done(Outcome::Busy),
         // Without a lock directory the probe still runs; it only loses the
@@ -1149,7 +1167,8 @@ async fn run_provider_command_with_output(
     }
 
     let admission = signing_out.map_or(AccountAdmission::Launch, AccountAdmission::SignOut);
-    let mut group = Group::spawn_inner(command, false, admission).await?;
+    let kind = signing_out.map(|_| super::login_activity::ProcessKind::SignOut);
+    let mut group = Group::spawn_inner(command, false, admission, kind).await?;
     let read = tokio::time::timeout(timeout, async {
         let mut stdout = group
             .child
@@ -1185,11 +1204,7 @@ async fn run_provider_command_with_output(
     })
     .await;
     group.kill();
-    let status = group
-        .child
-        .wait()
-        .await
-        .map_err(|error| error.to_string())?;
+    let status = group.wait().await.map_err(|error| error.to_string())?;
     read.map_err(|_| {
         format!(
             "The CLI did not finish within {} seconds",
@@ -1207,6 +1222,7 @@ struct Group {
     /// The group's id - the child's pid - until the group has been killed.
     id: Option<i32>,
     temp_dir: Option<crate::daemon::codex_temp::PrivateDir>,
+    activity: Option<super::login_activity::Activity>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1224,13 +1240,14 @@ impl Group {
     /// another thread is forking - is busy rather than missing, so it is
     /// tried again a few times before the start counts as failed.
     async fn spawn(command: Command) -> Result<Self, String> {
-        Self::spawn_inner(command, false, AccountAdmission::Launch).await
+        Self::spawn_inner(command, false, AccountAdmission::Launch, None).await
     }
 
     async fn spawn_inner(
         mut command: Command,
         codex_temp: bool,
         admission: AccountAdmission,
+        kind: Option<super::login_activity::ProcessKind>,
     ) -> Result<Self, String> {
         use crate::daemon::codex_temp::{PrivateDir, TEMP_ENV_KEYS};
 
@@ -1251,7 +1268,7 @@ impl Group {
                         super::registry::try_authorize_command(command.as_std())
                     }
                 };
-                let _account = match authorized {
+                let account_lease = match authorized {
                     Ok(lease) => lease,
                     Err(error) => {
                         let error = error.into_io();
@@ -1281,15 +1298,22 @@ impl Group {
                 } else {
                     None
                 };
-                let spawned = command.spawn().map(|child| {
+                let launch = kind.and_then(|kind| {
+                    super::login_activity::Launch::for_inheriting_command(command.as_std(), kind)
+                });
+                let spawned = command.spawn();
+                drop(account_lease);
+                let spawned = spawned.map(|child| {
                     if let Some(directory) = &mut temp_dir {
                         directory.launched();
                     }
                     let id = child.id().and_then(|id| i32::try_from(id).ok());
+                    let activity = launch.and_then(|launch| launch.started(child.id()?));
                     Self {
                         child,
                         id,
                         temp_dir,
+                        activity,
                     }
                 });
                 Ok::<_, String>((command, Some(spawned)))
@@ -1333,12 +1357,20 @@ impl Group {
             tokio::time::sleep(EXIT_POLL).await;
         }
         self.kill();
-        let _ = self.child.wait().await;
+        let _ = self.wait().await;
         if let Some(cleanup) = self.temp_dir.take().and_then(|temp| temp.defer_cleanup())
             && let Ok(Err(error)) = cleanup.await
         {
             tracing::warn!(%error, "Codex probe temporary directory could not be cleaned up");
         }
+    }
+
+    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
+        if let (Some(activity), Some(now)) = (self.activity.take(), crate::chat::now_ms()) {
+            let _ = tokio::task::spawn_blocking(move || activity.reaped_at(now)).await;
+        }
+        Ok(status)
     }
 
     /// Whether the leader has exited, without reaping it: until it is
@@ -1411,13 +1443,21 @@ impl Session {
 
     async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
         command.stdin(Stdio::piped());
-        Self::from_group(Group::spawn_inner(command, codex_temp, AccountAdmission::Launch).await?)
+        Self::from_group(
+            Group::spawn_inner(
+                command,
+                codex_temp,
+                AccountAdmission::Launch,
+                Some(super::login_activity::ProcessKind::UsageProbe),
+            )
+            .await?,
+        )
     }
 
     /// Used only under the enclosing Antigravity probe deadline.
     async fn spawn_waiting_for_account(mut command: Command) -> Result<Self, String> {
         command.stdin(Stdio::piped());
-        let group = Group::spawn_inner(command, false, AccountAdmission::Probe).await?;
+        let group = Group::spawn_inner(command, false, AccountAdmission::Probe, None).await?;
         Self::from_group(group)
     }
 
@@ -1488,7 +1528,13 @@ fn spawn_failure(error: &io::Error) -> String {
 
 /// Runs a CLI that prints one JSON document and exits.
 async fn run_json(command: Command) -> Result<Observed<Value>, String> {
-    let mut group = Group::spawn(command).await?;
+    let mut group = Group::spawn_inner(
+        command,
+        false,
+        AccountAdmission::Launch,
+        Some(super::login_activity::ProcessKind::LoginStatus),
+    )
+    .await?;
     let mut output = Vec::new();
     // The output is dropped once read, so a CLI that writes past the limit
     // meets a closed pipe rather than blocking until the timeout.
@@ -1563,8 +1609,8 @@ fn logout_command(
     Ok(command)
 }
 
-/// Claude Code: `claude auth status --json` for the identity, and the
-/// stream-json `get_usage` control request for the limits, concurrently.
+/// Claude Code: `claude auth status --json` for the identity, then the
+/// stream-json `get_usage` control request for the limits.
 ///
 /// The usage session starts with no setting sources, no MCP servers, no
 /// slash commands and no session persistence: it only ever answers two
@@ -1690,7 +1736,7 @@ async fn read_claude_cli(
     let mut status = command_with_path(account, program, search_path);
     status.args(["auth", "status", "--json"]);
     let usage = claude_usage_command(account, program, search_path);
-    join_claude(run_json(status), claude_usage(usage)).await
+    read_claude_observations(run_json(status), claude_usage(usage)).await
 }
 
 fn claude_usage_command(account: &Account, program: &Path, search_path: Option<&OsStr>) -> Command {
@@ -1722,9 +1768,10 @@ pub async fn refresh_claude_catalog(
     version: &str,
 ) -> Result<(), String> {
     let result = tokio::time::timeout(TIMEOUT, async {
+        let key = account.cache_key();
         let _lock = loop {
             if let Some(lock) = cache
-                .try_probe_lock(&account.lock_name())
+                .try_account_probe_lock(account, key.as_deref())
                 .map_err(|error| error.to_string())?
             {
                 break lock;
@@ -1845,11 +1892,18 @@ fn dispute(
         })
 }
 
-async fn join_claude(
+async fn read_claude_observations(
     status: impl std::future::Future<Output = Result<Observed<Value>, String>>,
     usage: impl std::future::Future<Output = Result<ClaudeSession, String>>,
 ) -> Result<Probed, String> {
-    let (status, usage) = tokio::join!(status, usage);
+    // Both commands use the same provider home. Let the status process exit
+    // and clean up its process group before the usage process starts.
+    let status = tokio::time::timeout(TIMEOUT, status)
+        .await
+        .map_err(|_| "Claude Code did not report sign-in status in time".to_owned())?;
+    let usage = tokio::time::timeout(TIMEOUT, usage)
+        .await
+        .unwrap_or_else(|_| Err("Claude Code did not report usage in time".to_owned()));
     finish_claude_probe(status, usage)
 }
 
@@ -2353,7 +2407,7 @@ pub mod collector_fixture {
                         .await
                         .expect("fixture close gate must be released");
                 });
-                join_claude(status, usage).await?
+                read_claude_observations(status, usage).await?
             }
             Frames::Codex {
                 quota,
@@ -2512,6 +2566,77 @@ mod tests {
             .await
             .unwrap();
         assert!(output.status.success(), "{:?}", output.status);
+    }
+
+    #[test]
+    fn login_history_connects_a_provider_to_its_signed_out_observation() {
+        use super::super::{
+            login_activity::{FIXTURE_ENV, ProcessKind},
+            login_history,
+        };
+        let Some(root) = std::env::var_os(FIXTURE_ENV).map(PathBuf::from) else {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            let bin = root.join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            let program = bin.join("claude");
+            std::fs::write(
+                &program,
+                "#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{\"loggedIn\":false}'; fi\nexit 1\n",
+            )
+            .unwrap();
+            make_executable(&program);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "account::probe::tests::login_history_connects_a_provider_to_its_signed_out_observation",
+                ])
+                .env_clear()
+                .env(FIXTURE_ENV, root)
+                .env("HOME", root)
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("XDG_CACHE_HOME", root.join("cache"))
+                .env("XDG_CONFIG_HOME", root.join("config"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+
+        SHELL_PATH
+            .set(Some(root.join("bin").into_os_string()))
+            .unwrap();
+        let cache = Cache::installation().unwrap();
+        // A fixture home outside the installation's managed namespace.
+        let path = root.join("provider");
+        std::fs::create_dir(&path).unwrap();
+        let account = Account::linked(Provider::Claude, uuid::Uuid::new_v4(), path);
+        cache
+            .store_account(
+                &account,
+                Entry {
+                    identity: None,
+                    snapshot: UsageSnapshot::state(UsageStatus::Ok, "", 1),
+                    inventory_observed_at: None,
+                },
+            )
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let outcome = runtime.block_on(run(account.clone(), Some(cache), true));
+        assert!(matches!(outcome, Outcome::Answered { snapshot, .. }
+            if snapshot.status == UsageStatus::NeedsLogin));
+        let history = login_history::read_installation(Some(&account.id())).unwrap();
+        let event = &history[0].events[0];
+        assert_eq!(event.change, login_history::Change::LoginLost);
+        assert!(
+            event
+                .processes
+                .iter()
+                .any(|process| { process.kind == ProcessKind::LoginStatus && process.pid > 0 })
+        );
     }
 
     #[test]
@@ -2816,6 +2941,57 @@ mod tests {
         assert!(future.poll(&mut context).is_pending());
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_full_claude_read_budgets_both_serial_observations() {
+        let slow_answer = TIMEOUT - Duration::from_secs(1);
+        for (timeout, completes) in [
+            (probe_timeout(Provider::Claude, Reuse::Reading), true),
+            (probe_timeout(Provider::Claude, Reuse::Never), true),
+            (probe_timeout(Provider::Claude, Reuse::Login), false),
+            (TIMEOUT, false),
+        ] {
+            let status = async {
+                tokio::time::sleep(slow_answer).await;
+                observed_json(br#"{"loggedIn":false}"#, || 1)
+            };
+            let usage = async {
+                tokio::time::sleep(slow_answer).await;
+                Ok(ClaudeSession {
+                    catalog: None,
+                    usage: Observed {
+                        value: Err("Not logged in".into()),
+                        observed_at: 2,
+                    },
+                })
+            };
+            let result =
+                tokio::time::timeout(timeout, read_claude_observations(status, usage)).await;
+            if completes {
+                assert_eq!(
+                    result.unwrap().unwrap().snapshot.status,
+                    UsageStatus::NeedsLogin
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(probe_timeout(Provider::Codex, Reuse::Reading), TIMEOUT);
+        let stalled = read_claude_observations(std::future::pending(), async {
+            panic!("usage must not start after auth times out")
+        })
+        .await;
+        assert!(matches!(stalled, Err(message) if message.contains("sign-in status")));
+
+        let signed_out = read_claude_observations(
+            async { observed_json(br#"{"loggedIn":false}"#, || 1) },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(signed_out.snapshot.status, UsageStatus::NeedsLogin);
+        assert_eq!(signed_out.snapshot.observed_at, 1);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn claude_matched_usage_keeps_observation_through_auth_and_close() {
         for signed_in in [true, false] {
@@ -2843,8 +3019,10 @@ mod tests {
             let (auth_ready, auth_wait) = tokio::sync::oneshot::channel::<()>();
             let (close_ready, close_wait) = tokio::sync::oneshot::channel::<()>();
             let auth_clock = &clock;
+            let auth_finished = &std::cell::Cell::new(false);
             let status = async move {
                 auth_wait.await.unwrap();
+                auth_finished.set(true);
                 observed_json(
                     &serde_json::to_vec(&json!({"loggedIn": signed_in,
                         "email": "user@example.com", "subscriptionType": "max"}))
@@ -2852,10 +3030,14 @@ mod tests {
                     || auth_clock.get(),
                 )
             };
-            let usage = after_close(Ok(ClaudeSession { catalog, usage }), async {
-                close_wait.await.unwrap();
-            });
-            let mut completion = Box::pin(join_claude(status, usage));
+            let usage = async {
+                assert!(auth_finished.get(), "usage must wait for auth");
+                after_close(Ok(ClaudeSession { catalog, usage }), async {
+                    close_wait.await.unwrap();
+                })
+                .await
+            };
+            let mut completion = Box::pin(read_claude_observations(status, usage));
             assert_pending(completion.as_mut());
             clock.set(30);
             auth_ready.send(()).unwrap();
@@ -3172,7 +3354,7 @@ mod tests {
                 let usage = after_close(Ok(ClaudeSession { catalog, usage }), async {
                     close_wait.await.unwrap();
                 });
-                let mut completion = Box::pin(join_claude(auth, usage));
+                let mut completion = Box::pin(read_claude_observations(auth, usage));
                 assert_pending(completion.as_mut());
                 clock.set(30);
                 auth_ready.send(()).unwrap();
@@ -3375,22 +3557,39 @@ sleep 30
     }
 
     #[tokio::test]
-    async fn a_signed_out_claude_asks_for_a_login() {
+    async fn a_signed_out_claude_finishes_auth_before_reading_its_catalog() {
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("claude");
         std::fs::write(
             &script,
-            "#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{\"loggedIn\": false}'; exit 1; fi\nexit 1\n",
+            r#"#!/bin/sh
+auth_pid="${0%/*}/auth-pid"
+if [ "$1" = auth ]; then
+  printf '%s\n' "$$" > "$auth_pid"
+  echo '{"loggedIn": false}'
+  exit 1
+fi
+IFS= read -r pid < "$auth_pid" || exit 2
+if kill -0 "$pid" 2>/dev/null; then exit 3; fi
+IFS= read -r init
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"cagents-usage-initialize","response":{"models":[{"value":"opus"}]}}}'
+IFS= read -r usage
+echo '{"type":"control_response","response":{"subtype":"error","request_id":"cagents-usage","error":"Not logged in"}}'
+"#,
         )
         .unwrap();
         make_executable(&script);
         let Probed {
-            identity, snapshot, ..
+            identity,
+            snapshot,
+            catalog,
+            ..
         } = probe_claude(&Account::system(Provider::Claude), &script)
             .await
             .unwrap();
         assert!(identity.is_none());
         assert_eq!(snapshot.status, UsageStatus::NeedsLogin);
+        assert_eq!(catalog.unwrap().catalog.models.len(), 1);
     }
 
     #[tokio::test]
@@ -3639,6 +3838,69 @@ PATH=/fixture/bin eval "$3"
     fn make_executable(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_probe_excludes_an_alias_of_its_home_and_keeps_the_legacy_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        let home = directory.path().join("home");
+        let alias = directory.path().join("alias");
+        let unrelated = directory.path().join("unrelated");
+        for directory in [&bin, &home, &unrelated] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let program = bin.join("codex");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        make_executable(&program);
+
+        let primary = Account::managed(Provider::Codex, uuid::Uuid::from_u128(1), home);
+        let alias = Account::linked(Provider::Codex, uuid::Uuid::from_u128(2), alias);
+        let unrelated = Account::managed(Provider::Codex, uuid::Uuid::from_u128(3), unrelated);
+        let cache = Cache::at(directory.path().join("cache"));
+        let prepare = |account: &Account| {
+            prepare(
+                account,
+                Some(&cache),
+                Reuse::Never,
+                0,
+                Some(bin.as_os_str()),
+            )
+        };
+        assert_ne!(primary.id(), alias.id());
+        assert_eq!(primary.cache_key(), alias.cache_key());
+
+        let held = prepare(&primary);
+        assert!(matches!(&held, Prepared::Probe { lock: Some(_), .. }));
+        assert!(matches!(prepare(&alias), Prepared::Done(Outcome::Busy)));
+        assert!(matches!(
+            prepare(&unrelated),
+            Prepared::Probe { lock: Some(_), .. }
+        ));
+        assert!(
+            cache
+                .try_probe_lock(&primary.lock_name())
+                .unwrap()
+                .is_none()
+        );
+        assert!(cache.try_probe_lock(&alias.lock_name()).unwrap().is_some());
+        drop(held);
+        assert!(matches!(
+            prepare(&alias),
+            Prepared::Probe { lock: Some(_), .. }
+        ));
+
+        let legacy_only = cache
+            .try_account_probe_lock(&primary, None)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(prepare(&primary), Prepared::Done(Outcome::Busy)));
+        assert!(matches!(
+            prepare(&alias),
+            Prepared::Probe { lock: Some(_), .. }
+        ));
+        drop(legacy_only);
     }
 
     /// Another window's cached answer stands in for a reading only when it
