@@ -10960,24 +10960,25 @@ impl Cagents {
     /// The pane to come back to in the strip shown now: the one last
     /// clicked, typed in, focused by a command or rested on. A pane the
     /// pointer only crossed, such as on its way to the sidebar, is not where
-    /// the person was. The focused pane stands in for a chosen one that is closing or
-    /// has been scrolled out of sight: coming back restores the strip's
-    /// scroll position too, and the pane in focus there should be on screen.
+    /// the person was. The focused pane stands in for a chosen one that is
+    /// closing or has been scrolled out of sight, provided the window still
+    /// holds it open. The strip can retain focus on a pane already closed
+    /// in the durable state.
     pub(super) fn remembered_focus(&self) -> Option<CardId> {
         let focused = self.workspace.focused();
-        match self.hover_focus {
-            Some(hover) if Some(hover.card) == focused && !hover.rested => hover
-                .remembered
-                .filter(|&card| {
-                    self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-                        && !self.closes_out_of_sight(card)
-                        && self
-                            .card_state(card)
-                            .is_some_and(|card| card.existence.is_open())
-                })
-                .or(focused),
-            _ => focused,
-        }
+        let is_open = |&card: &CardId| {
+            self.card_state(card)
+                .is_some_and(|state| state.existence.is_open())
+        };
+        self.hover_focus
+            .filter(|hover| Some(hover.card) == focused && !hover.rested)
+            .and_then(|hover| hover.remembered)
+            .filter(|&card| {
+                self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    && !self.closes_out_of_sight(card)
+            })
+            .filter(is_open)
+            .or_else(|| focused.filter(is_open))
     }
 
     /// Answers a key, with the projection its answer needs. A key that
