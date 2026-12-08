@@ -725,17 +725,20 @@ event costs about 2.5 ms of widget event handling, about 2 ms of it in the
 sidebar, and no frame is presented until the backlog drains. Without the
 `KeyEvent` messages those stretches are longer, as in all three runs (#7248).
 
-Two changes for #7248 address both. A sidebar row that finds its own focus,
-and has no focus, hover, menu or drag, now returns early for key presses and
-releases that don't move focus. Focus-moving keys still reach every row,
-because a focus-following tooltip watches for them while it has no focus.
-Modifier changes still reach every row too, since clicks use them. The
-vendored iced-winit event loop no longer handles a window's whole input
-backlog in one go. It handles about 8 ms of input, sized by a running
-per-event cost. Then it holds the rest until the frame that shows the handled
-input is presented, or for at most 33 ms. Each share gets the pointer as of
-its own end, and consecutive pointer moves in a held backlog are merged into
-the last one.
+For #7248, a sidebar row that finds its own focus, and has no focus, hover,
+menu or drag, returns early for key presses and releases that don't move
+focus. That cut each key event's widget cost about five times, from 2.2 to
+3.8 ms to 0.4 to 0.9 ms. Focus-moving keys still reach every row, because a
+focus-following tooltip watches for them while it has no focus. Modifier
+changes still reach every row too, since clicks use them.
+
+#7294 also tried holding a backlog of input until a frame had shown the part
+already handled, about 8 ms of it at a time. Counting the held keys' wait,
+that made a 4 ms-a-key burst while a chat streamed worse (p95 241 to 462 ms,
+against 213 to 321 ms), and no hold ever happened at typing speed. A
+streaming window's events cost about 0.9 ms each, so such a burst exceeds the
+thread whatever the order, and holding only adds waiting. The event loop
+handles a window's input in one go again (#7293).
 
 ## Workspace model edits
 
