@@ -1501,7 +1501,9 @@ impl Gallery {
         // The pane gives its keyboard to this holder while the viewer is
         // open (see `card_keyboard_focus`), so the arrows browse and Escape
         // closes the viewer. It takes no space, is no Tab stop and draws
-        // nothing, so the image keeps its own pointer and cursor.
+        // nothing, so the image keeps its own pointer and cursor. It leads
+        // the toolbar, so Tab from it reaches the viewer's commands first,
+        // and Shift+Tab from the composer reaches them on the way back.
         let holder = widget::button::custom(iced::widget::Space::new())
             .id(viewer_focus(target.card))
             .padding(0)
@@ -1511,10 +1513,10 @@ impl Gallery {
                 hovered: Box::new(|_, _| widget::button::Style::new()),
                 pressed: Box::new(|_, _| widget::button::Style::new()),
             });
-        let canvas = iced::widget::stack![canvas, holder]
+        let toolbar = widget::row::with_children(vec![holder.into(), toolbar])
             .width(Length::Fill)
-            .height(Length::Fill);
-        widget::column::with_children(vec![toolbar, label, canvas.into(), hint])
+            .align_y(iced::Alignment::Center);
+        widget::column::with_children(vec![toolbar.into(), label, canvas, hint])
             .spacing(step::GAP_S)
             .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).right(trailing))
             .width(Length::Fill)
@@ -1612,9 +1614,13 @@ impl Gallery {
                 Action::CloseImage(host),
             ),
         ]);
-        let toolbar = widget::row::with_children(toolbar)
-            .spacing(step::GAP_S)
-            .align_y(iced::Alignment::Center);
+        // Tab reaches each command in turn, and Space presses the focused
+        // one as Enter does; the arrows stay the viewer's.
+        let toolbar = crate::interaction::space_presses(
+            widget::row::with_children(toolbar)
+                .spacing(step::GAP_S)
+                .align_y(iced::Alignment::Center),
+        );
         let canvas: Element<'_, Message> = match (entry.shown(), image) {
             (Some(handle), Some(image)) => {
                 let viewer: Element<'_, Message> = iced::widget::image::Viewer::new(handle.clone())
