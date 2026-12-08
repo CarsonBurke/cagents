@@ -1016,3 +1016,457 @@ fn the_zoom_controls_step_report_and_fit() {
     );
     assert_eq!(view(&app).0, 1.25);
 }
+
+/// `element` laid out in a window and driven as the app drives one: a key
+/// reaches the widgets first, and a Tab that none of them claimed moves
+/// focus as COSMIC's keyboard navigation does.
+struct Window<'a> {
+    element: Element<'a, Message>,
+    tree: iced::advanced::widget::Tree,
+    node: iced::advanced::layout::Node,
+    renderer: cosmic::Renderer,
+    viewport: iced::Rectangle,
+}
+
+impl<'a> Window<'a> {
+    fn new(mut element: Element<'a, Message>) -> Self {
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(900.0, 700.0);
+        let (tree, node) = laid_out(&mut element, &renderer, size);
+        Self {
+            element,
+            tree,
+            node,
+            renderer,
+            viewport: iced::Rectangle::with_size(size),
+        }
+    }
+
+    /// `element` laid out over the widget state a previous window left, as
+    /// the next frame's view is, so focus carries over where the tree
+    /// matches.
+    fn with_tree(
+        mut element: Element<'a, Message>,
+        mut tree: iced::advanced::widget::Tree,
+    ) -> Self {
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(900.0, 700.0);
+        element.as_widget_mut().diff(&mut tree);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(iced::Size::ZERO, size),
+        );
+        Self {
+            element,
+            tree,
+            node,
+            renderer,
+            viewport: iced::Rectangle::with_size(size),
+        }
+    }
+
+    /// The widget state, for the next frame's window.
+    fn into_tree(self) -> iced::advanced::widget::Tree {
+        self.tree
+    }
+
+    /// Tabs forward until the button named `name` holds focus.
+    fn tab_to(&mut self, name: &str) {
+        for _ in 0..16 {
+            if self.focused_name().as_deref() == Some(name) {
+                return;
+            }
+            self.tab(false);
+        }
+        panic!("Tab never reaches {name}");
+    }
+
+    fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
+        self.element.as_widget_mut().operate(
+            &mut self.tree,
+            iced::advanced::Layout::new(&self.node),
+            &self.renderer,
+            operation,
+        );
+    }
+
+    fn focus(&mut self, id: iced::widget::Id) {
+        self.operate(&mut iced::advanced::widget::operation::focusable::focus::<()>(id));
+    }
+
+    /// What `event` published, and whether a widget claimed it.
+    fn key(&mut self, event: keyboard::Event) -> (Vec<Message>, bool) {
+        use iced::advanced::widget::operation::focusable;
+        let mut messages = Vec::new();
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        self.element.as_widget_mut().update(
+            &mut self.tree,
+            &iced::Event::Keyboard(event.clone()),
+            iced::advanced::Layout::new(&self.node),
+            iced::mouse::Cursor::Unavailable,
+            &self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &self.viewport,
+        );
+        let captured = shell.is_event_captured();
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Tab),
+            modifiers,
+            ..
+        } = &event
+            && !captured
+            && !modifiers.control()
+        {
+            let mut step: Box<dyn iced::advanced::widget::Operation> = if modifiers.shift() {
+                Box::new(focusable::focus_previous::<()>())
+            } else {
+                Box::new(focusable::focus_next::<()>())
+            };
+            // Each counts the stops before it moves focus.
+            loop {
+                self.operate(&mut iced::advanced::widget::operation::black_box(
+                    step.as_mut(),
+                ));
+                match step.finish() {
+                    iced::advanced::widget::operation::Outcome::Chain(next) => step = next,
+                    _ => break,
+                }
+            }
+        }
+        (messages, captured)
+    }
+
+    /// Whether `event` reaches the app unclaimed, having published nothing.
+    fn passes(&mut self, event: keyboard::Event) -> bool {
+        let (messages, captured) = self.key(event);
+        messages.is_empty() && !captured
+    }
+
+    fn tab(&mut self, backwards: bool) {
+        let tab = crate::app::tests::KeyPress::named(Named::Tab)
+            .shift(backwards)
+            .event();
+        assert!(!self.key(tab).1, "nothing in the viewer claims Tab");
+    }
+
+    /// The control holding focus, and where it is.
+    fn focused(&mut self) -> Option<(Option<iced::widget::Id>, iced::Rectangle)> {
+        #[derive(Default)]
+        struct Focused(Option<(Option<iced::widget::Id>, iced::Rectangle)>);
+        impl iced::advanced::widget::Operation for Focused {
+            fn traverse(
+                &mut self,
+                operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+            ) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&iced::widget::Id>,
+                bounds: iced::Rectangle,
+                state: &mut dyn iced::advanced::widget::operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = Some((id.cloned(), bounds));
+                }
+            }
+        }
+        let mut focused = Focused::default();
+        self.operate(&mut focused);
+        focused.0
+    }
+
+    /// Each enabled button's accessible name and bounds.
+    fn buttons(&self) -> Vec<(String, iced::Rectangle)> {
+        use iced_accessibility::accesskit::Role;
+        let accessible = self.element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&self.node),
+            &self.tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        crate::app::chat_ui::test_support::a11y_nodes(&accessible)
+            .map(|node| node.node())
+            .filter(|node| node.role() == Role::Button && !node.is_disabled())
+            .filter_map(|node| {
+                let bounds = node.bounds()?;
+                Some((
+                    node.label()?.to_owned(),
+                    iced::Rectangle::new(
+                        iced::Point::new(bounds.x0 as f32, bounds.y0 as f32),
+                        iced::Size::new(bounds.width() as f32, bounds.height() as f32),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    /// The accessible name of the focused button.
+    fn focused_name(&mut self) -> Option<String> {
+        let (_, focused) = self.focused()?;
+        let near = |a: iced::Rectangle, b: iced::Rectangle| {
+            (a.x - b.x).abs() < 0.5
+                && (a.y - b.y).abs() < 0.5
+                && (a.width - b.width).abs() < 0.5
+                && (a.height - b.height).abs() < 0.5
+        };
+        self.buttons()
+            .into_iter()
+            .find(|(_, bounds)| near(*bounds, focused))
+            .map(|(name, _)| name)
+    }
+
+    /// The viewer's enabled commands, left to right, as its toolbar draws
+    /// them along the row that holds Close.
+    fn toolbar(&self) -> Vec<String> {
+        let buttons = self.buttons();
+        let close = buttons
+            .iter()
+            .find(|(name, _)| name == "Close image")
+            .expect("the viewer draws Close")
+            .1;
+        let mut row: Vec<_> = buttons
+            .into_iter()
+            .filter(|(_, bounds)| (bounds.center_y() - close.center_y()).abs() < 1.0)
+            .collect();
+        row.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        row.into_iter().map(|(name, _)| name).collect()
+    }
+}
+
+/// Tab from the open viewer reaches its commands in the order they are
+/// drawn, then the composer below; Shift+Tab walks back through them. A
+/// focused command answers Enter and Space, and leaves the viewer's own keys
+/// to the pane: the arrows browse, the zoom and copy chords act, and Escape
+/// closes the viewer and gives the composer the keyboard (#7041).
+#[test]
+fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, images) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let composer = card_control_id(card, "chat-composer");
+    let first = shown(&app, target);
+    let mut window = Window::new(app.chat_view(card));
+    let toolbar = window.toolbar();
+    for name in [
+        "Previous image",
+        "Next image",
+        "Copy image",
+        "Zoom out",
+        "Fit to the viewer",
+        "Zoom in",
+        "Close image",
+    ] {
+        assert!(toolbar.iter().any(|drawn| drawn == name), "{toolbar:?}");
+    }
+    assert_eq!(toolbar[0], "Previous image", "{toolbar:?}");
+    // The pane hands the viewer its keyboard as it opens.
+    window.focus(viewer_focus(card));
+    for name in &toolbar {
+        window.tab(false);
+        assert_eq!(window.focused_name().as_ref(), Some(name));
+    }
+    // Past Close, Tab leaves the viewer for the composer's row below it.
+    let actions = card_control_id(card, "chat-actions");
+    for control in [&actions, &composer] {
+        window.tab(false);
+        assert_eq!(
+            window.focused().and_then(|(id, _)| id).as_ref(),
+            Some(control)
+        );
+    }
+    window.tab(true);
+    assert_eq!(window.focused().and_then(|(id, _)| id), Some(actions));
+    for name in toolbar.iter().rev() {
+        window.tab(true);
+        assert_eq!(window.focused_name().as_ref(), Some(name));
+    }
+
+    // Enter and Space press the focused command.
+    while window.focused_name().as_deref() != Some("Zoom in") {
+        window.tab(false);
+    }
+    for press in [
+        key_press(Named::Enter),
+        crate::app::dialog_ui::tests::space(),
+    ] {
+        let (messages, captured) = window.key(press);
+        assert!(captured);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::ImageZoom(zoomed, true))] if *zoomed == host
+            ),
+            "{messages:?}"
+        );
+    }
+    // A held Space presses once, and its repeats aren't typed into the draft.
+    let held = crate::app::tests::KeyPress::character(" ")
+        .repeat(true)
+        .event();
+    let (messages, captured) = window.key(held);
+    assert!(captured && messages.is_empty(), "{messages:?}");
+
+    // The viewer's keys pass the focused command by, for the pane to answer.
+    let chords = [
+        key_press(Named::ArrowRight),
+        crate::app::tests::KeyPress::character("=")
+            .modifiers(keyboard::Modifiers::CTRL)
+            .event(),
+        crate::app::tests::KeyPress::character("c")
+            .modifiers(keyboard::Modifiers::CTRL)
+            .event(),
+        key_press(Named::Escape),
+    ];
+    for chord in chords {
+        assert!(window.passes(chord.clone()), "{chord:?}");
+    }
+    drop(window);
+    named(&mut app, Named::ArrowRight, false);
+    assert_eq!(
+        shown(&app, target),
+        Some(images::ImageRef::Viewer(host, images[1].1))
+    );
+    assert_ne!(shown(&app, target), first);
+    press(
+        &mut app,
+        keyboard::Key::Character("=".into()),
+        keyboard::Modifiers::CTRL,
+        Some("="),
+        false,
+    );
+    assert_eq!(app.image_viewer(host).unwrap().zoom_scale(), 1.25);
+    let escape = app.update(crate::app::tests::KeyPress::named(Named::Escape).message(false));
+    assert!(shown(&app, target).is_none(), "Escape closes the viewer");
+    assert!(
+        task_focuses(escape, &composer).0,
+        "and the composer takes the keyboard back"
+    );
+}
+
+/// Space typed while the viewer holds the pane's keyboard presses nothing:
+/// it goes on to the composer, as any typing there does.
+#[test]
+fn space_on_the_viewer_itself_is_left_for_typing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, _, _) = viewing(&mut app);
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(viewer_focus(card));
+    let (messages, _) = window.key(crate::app::dialog_ui::tests::space());
+    assert!(
+        !messages.is_empty()
+            && messages
+                .iter()
+                .all(|message| matches!(message, Message::ChatUi(Action::Composer(..)))),
+        "the composer takes it: {messages:?}"
+    );
+}
+
+/// The device file's viewer dialog keeps Tab among its own commands, in the
+/// order they are drawn, and a focused one answers Space.
+#[test]
+fn tab_walks_the_dialog_viewer_toolbar() {
+    let gallery = Gallery::file(
+        "/fixture/photo.png".into(),
+        None,
+        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+    );
+    let mut window = Window::new(gallery.dialog_view());
+    let toolbar = window.toolbar();
+    for name in ["Copy image", "Zoom in", "Close image"] {
+        assert!(toolbar.iter().any(|drawn| drawn == name), "{toolbar:?}");
+    }
+    // The modal dialog is all COSMIC's Tab traverses, so it wraps within it.
+    for name in toolbar.iter().chain(toolbar.first()) {
+        window.tab(false);
+        assert_eq!(window.focused_name().as_ref(), Some(name));
+    }
+    window.tab(true);
+    assert_eq!(window.focused_name().as_ref(), toolbar.last());
+    while window.focused_name().as_deref() != Some("Zoom in") {
+        window.tab(true);
+    }
+    let (messages, captured) = window.key(crate::app::dialog_ui::tests::space());
+    assert!(captured);
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::ImageZoom(ViewerHost::Dialog, true))]
+        ),
+        "{messages:?}"
+    );
+    assert!(
+        window.passes(key_press(Named::ArrowRight)),
+        "the arrows stay the viewer's"
+    );
+}
+
+/// The viewer of a reply's lone picture, before any other joins it.
+fn viewing_one(app: &mut Cagents) -> (CardId, Target) {
+    let card = live_chat(app, Some("session"));
+    let target = chat_runtime(app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    runtime.visible.store(true, Ordering::Relaxed);
+    let (id, _) = show_images(runtime, 1).pop().unwrap();
+    drop(app.update(Message::ChatUi(Action::OpenImage(target, id.into()))));
+    (card, target)
+}
+
+/// A picture joining the gallery while a command holds focus adds the
+/// browsing arrows without taking that focus, so Tab carries on from it.
+#[test]
+fn a_focused_command_keeps_focus_as_the_gallery_grows() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = viewing_one(&mut app);
+    let host = ViewerHost::Pane(target);
+    let mut window = Window::new(app.chat_view(card));
+    assert!(!window.toolbar().iter().any(|name| name == "Next image"));
+    window.focus(viewer_focus(card));
+    window.tab_to("Zoom in");
+    let tree = window.into_tree();
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    show_images(runtime, 1);
+    images::sync(runtime);
+    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 2));
+    let mut window = Window::with_tree(app.chat_view(card), tree);
+    assert!(window.toolbar().iter().any(|name| name == "Next image"));
+    assert_eq!(window.focused_name().as_deref(), Some("Zoom in"));
+    window.tab(false);
+    assert_eq!(window.focused_name().as_deref(), Some("Close image"));
+}
+
+/// A focused command that can no longer act, such as Zoom in at its limit,
+/// takes the Space pressed on it without acting or typing it into the draft.
+#[test]
+fn space_on_a_focused_command_that_cannot_act_does_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, _) = viewing_one(&mut app);
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(viewer_focus(card));
+    window.tab_to("Zoom in");
+    let mut tree = window.into_tree();
+    let mut at_limit = false;
+    for _ in 0..64 {
+        let mut window = Window::with_tree(app.chat_view(card), tree);
+        if !window.toolbar().iter().any(|name| name == "Zoom in") {
+            assert!(
+                window.focused().is_some(),
+                "Zoom in keeps focus at its limit"
+            );
+            let (messages, captured) = window.key(crate::app::dialog_ui::tests::space());
+            assert!(captured && messages.is_empty(), "{messages:?}");
+            at_limit = true;
+            break;
+        }
+        assert_eq!(window.focused_name().as_deref(), Some("Zoom in"));
+        let (messages, _) = window.key(key_press(Named::Enter));
+        tree = window.into_tree();
+        for message in messages {
+            drop(app.update(message));
+        }
+    }
+    assert!(at_limit, "Enter zooms in up to the limit");
+}

@@ -1068,6 +1068,24 @@ pub fn focus_scope<'a, Message: 'a>(
     .into()
 }
 
+/// Lets Space press whichever button inside `content` holds focus, as Enter
+/// does, for a row of controls outside a [`focus_scope`], such as a toolbar
+/// over content that keeps its own arrows. A held Space presses once, and
+/// Space on a focused button that can't act presses nothing; neither is
+/// typed elsewhere. A Space a focused text field typed is its own, and one
+/// with nothing inside focused is left for the window.
+pub fn space_presses<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::SpacePresses,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// Whether Tab within a scope stops on a control. Selectable text registers
 /// as focusable without an id; it is for the pointer to copy from, not a stop
 /// on the way between a dialog's choices. A disabled button is no stop either,
@@ -1181,7 +1199,7 @@ fn is_typed_text(event: &Event) -> bool {
 /// A fresh, unmodified Space press: the key that, with Enter, presses a
 /// focused button. The pinned COSMIC button answers only Enter, so a control
 /// outside a [`focus_scope`] that should answer Space too routes it with
-/// [`focused_key`].
+/// [`focused_key`], or a row of them with [`space_presses`].
 pub fn is_space_press(event: &cosmic::iced::keyboard::Event) -> bool {
     use cosmic::iced::keyboard;
     matches!(
@@ -2780,6 +2798,7 @@ enum Kind {
     KeyboardModal,
     UnclaimedKey,
     FocusScope,
+    SpacePresses,
     NotesInput,
     WindowInput {
         keyboard_nav: bool,
@@ -2860,6 +2879,7 @@ struct OpaqueTag;
 struct PressedTag;
 struct KeyboardModalTag;
 struct FocusScopeTag;
+struct SpacePressesTag;
 struct ContextMenuTag;
 struct RevealWidthTag;
 struct NotesInputTag;
@@ -3235,6 +3255,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Pressed(_) => tree::Tag::of::<PressedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::FocusScope => tree::Tag::of::<FocusScopeTag>(),
+            Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
             Kind::NotesInput | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
@@ -3585,6 +3606,36 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell,
             viewport,
         );
+        if matches!(self.kind, Kind::SpacePresses) {
+            if !shell.is_event_captured()
+                && let Some(enter) = space_as_enter(event)
+            {
+                let mut focus = ChildFocus::default();
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut focus,
+                );
+                if focus.0 {
+                    // A held Space would press again with every repeat.
+                    if !is_held_activation(event) {
+                        self.content.as_widget_mut().update(
+                            &mut tree.children[0],
+                            &enter,
+                            layout,
+                            cursor,
+                            renderer,
+                            clipboard,
+                            shell,
+                            viewport,
+                        );
+                    }
+                    shell.capture_event();
+                }
+            }
+            return;
+        }
         if matches!(self.kind, Kind::FocusScope) {
             if !shell.is_event_captured()
                 && let Some(backwards) = scope_step(event)
