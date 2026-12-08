@@ -58,7 +58,7 @@ impl Failure {
             Self::Unreadable(unreadable) => unreadable.reason(),
             Self::TooLarge(limit) => format!(
                 "It's larger than the {} MiB an image may be",
-                limit / (1024 * 1024)
+                limit.div_ceil(1024 * 1024)
             ),
             Self::Altered => "It doesn't match the image the conversation stored".into(),
             Self::NotImage => "It isn't a PNG, JPEG, GIF or WebP image".into(),
@@ -89,9 +89,8 @@ fn keep_in(
     now: SystemTime,
 ) -> Result<PathBuf, Failure> {
     use sha2::Digest;
-    let limit = crate::device_service::MAX_DEVICE_IMAGE_BYTES;
-    if bytes.len() > limit {
-        return Err(Failure::TooLarge(limit));
+    if bytes.len() > MAX_STORED_IMAGE_BYTES {
+        return Err(Failure::TooLarge(MAX_STORED_IMAGE_BYTES));
     }
     let digest = format!("{:x}", sha2::Sha256::digest(bytes));
     if digest != reference.sha256 {
@@ -336,7 +335,7 @@ mod tests {
             Err(Failure::NotImage)
         );
         let mut oversized = bytes.clone();
-        oversized.resize(crate::device_service::MAX_DEVICE_IMAGE_BYTES + 1, 0);
+        oversized.resize(MAX_STORED_IMAGE_BYTES + 1, 0);
         assert_eq!(
             keep_in(
                 &directory,
@@ -344,9 +343,7 @@ mod tests {
                 &oversized,
                 now
             ),
-            Err(Failure::TooLarge(
-                crate::device_service::MAX_DEVICE_IMAGE_BYTES
-            ))
+            Err(Failure::TooLarge(MAX_STORED_IMAGE_BYTES))
         );
         assert!(!directory.exists(), "nothing refused is written");
     }

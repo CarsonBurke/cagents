@@ -968,6 +968,7 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
         // One whose stored copy the viewer couldn't read couldn't be given
         // to another app either, and the control says why.
         let mut unreadable = attachment;
+        let bytes = std::fs::read(&stored.path).unwrap();
         std::fs::remove_file(&stored.path).unwrap();
         unreadable.read_again_here();
         assert!(unreadable.external().is_none());
@@ -980,6 +981,11 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
         );
         let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Copy image");
         assert!(disabled);
+        // Once a read finds it again, it opens in another app again.
+        std::fs::write(&stored.path, bytes).unwrap();
+        unreadable.read_again_here();
+        let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Open in another app");
+        assert!(!disabled);
     });
     // A draft's image with no stored copy has only the draft's path, which
     // it hands to no other app, and the control says so instead of looking
