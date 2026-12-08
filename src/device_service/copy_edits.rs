@@ -337,6 +337,29 @@ fn unsent(copy: &Path, base: &str) -> Option<bool> {
     Some(bytes != base.as_bytes())
 }
 
+/// Deletes `copy` and its record for good, so no window takes its edit over,
+/// then its folder, unless something else was saved there, as a person
+/// rescuing the edit would beside it: that stays. Answers whether the
+/// folder stays. Fails only when the copy stays. The caller holds the
+/// folder.
+pub fn discard(copy: &Path) -> std::io::Result<bool> {
+    let folder = copy
+        .parent()
+        .ok_or_else(|| std::io::Error::other("the copy has no folder"))?;
+    match std::fs::remove_file(copy) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    // A record without its copy describes nothing to take over, so one left
+    // behind only keeps the folder.
+    let _ = std::fs::remove_file(folder.join(RECORD));
+    match std::fs::remove_dir(folder) {
+        Ok(()) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 /// A copy a window that closed left with an edit its device file doesn't
 /// hold.
 #[derive(Debug)]
@@ -459,6 +482,14 @@ pub fn left_in(cache: &Path, device: &str) -> Vec<Left> {
     Recovery::new(device).scan(cache)
 }
 
+/// What of a device file's path is no longer on the device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Gone {
+    File,
+    /// This folder above it, by its path on the device.
+    Folder(PathBuf),
+}
+
 /// What a save came to, judged on the device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sent {
@@ -468,6 +499,9 @@ pub enum Sent {
     },
     Resend(Base),
     Failed(String),
+    /// Refused, and the device file is no longer where the copy was
+    /// taken from.
+    Gone(Gone),
     Conflict(Base),
 }
 
@@ -479,6 +513,7 @@ pub fn send(
     content: &str,
     write: impl FnOnce(super::editor::Request) -> Result<super::editor::Saved, String>,
     read: impl FnOnce(PathBuf, PathBuf) -> Result<Loaded, String>,
+    listed: impl FnMut(&Path) -> Option<Vec<String>>,
 ) -> Sent {
     let folder = copy.parent().unwrap_or(copy);
     let keep = |record: &Record| {
@@ -520,14 +555,20 @@ pub fn send(
         }
         Err(failure) => (failure, None),
     };
-    let Ok(Loaded {
-        text,
-        revision: Some(revision),
-    }) = read(record.root.clone(), record.path.clone())
-    else {
-        return Sent::Failed(failure);
+    let observed = match read(record.root.clone(), record.path.clone()) {
+        Ok(Loaded {
+            text,
+            revision: Some(revision),
+        }) => Base { text, revision },
+        Ok(_) => return Sent::Failed(failure),
+        // Told apart from a refusal only once the file can't be read back.
+        Err(_) => {
+            return match gone(&record.root.join(&record.path), listed) {
+                Some(gone) => Sent::Gone(gone),
+                None => Sent::Failed(failure),
+            };
+        }
     };
-    let observed = Base { text, revision };
     match reconcile(
         &record.base,
         content,
@@ -545,6 +586,37 @@ pub fn send(
         Outcome::Unsaved => Sent::Failed(failure),
         Outcome::Conflict(base) => Sent::Conflict(base),
     }
+}
+
+/// What of the device file `file`, an absolute path, is no longer there,
+/// judged by `listed`, which names what a device folder holds: the file, or
+/// the folder above it whose parent is the nearest that lists. `None` when
+/// it's all there, or when nothing above it lists, as when the device can't
+/// be reached.
+fn gone(file: &Path, mut listed: impl FnMut(&Path) -> Option<Vec<String>>) -> Option<Gone> {
+    if !file.is_absolute()
+        || file
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let mut child = file;
+    while let Some(folder) = child.parent() {
+        if let Some(names) = listed(folder) {
+            let name = child.file_name()?.to_str()?;
+            if names.iter().any(|listed| listed == name) {
+                return None;
+            }
+            return Some(if child == file {
+                Gone::File
+            } else {
+                Gone::Folder(child.to_owned())
+            });
+        }
+        child = folder;
+    }
+    None
 }
 
 /// What a save the device refused, or didn't answer, came to, judged by the
@@ -823,6 +895,68 @@ mod tests {
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "edited");
     }
 
+    /// Discarding deletes the copy and its record, and their folder only when
+    /// nothing else was saved in it.
+    #[test]
+    fn discarding_keeps_what_else_was_saved_beside_the_copy() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "edited");
+        let folder = copy.parent().unwrap().to_owned();
+        std::fs::write(folder.join(RECORD), b"{}").unwrap();
+        let rescued = folder.join("notes (copy).md");
+        std::fs::write(&rescued, "edited").unwrap();
+        assert!(discard(&copy).unwrap(), "the rescued file keeps the folder");
+        assert!(!copy.exists() && !folder.join(RECORD).exists());
+        assert!(rescued.exists());
+
+        let copy = copy_in_new_folder(directory.path(), "edited");
+        let folder = copy.parent().unwrap().to_owned();
+        assert!(!discard(&copy).unwrap(), "a record that's gone is fine");
+        assert!(!folder.exists());
+    }
+
+    /// Where a device file went is told from listing the folders above it,
+    /// nearest first: the file, or the folder above it that the nearest
+    /// folder that lists no longer holds. A folder that's missing doesn't
+    /// list, and neither does any when the device can't be reached.
+    #[test]
+    fn a_gone_device_file_names_what_went_missing() {
+        let device = |folder: &Path| -> Option<Vec<String>> {
+            let names: &[&str] = match folder.to_str()? {
+                "/" => &["home"],
+                "/home" => &["me"],
+                "/home/me" => &["docs", "notes.md", "locked"],
+                "/home/me/docs" => &["plans"],
+                "/home/me/docs/plans" => &["june.md"],
+                _ => return None,
+            };
+            Some(names.iter().map(|name| (*name).to_owned()).collect())
+        };
+        let gone = |path: &str| gone(Path::new(path), device);
+        assert_eq!(gone("/home/me/notes.md"), None, "it's there");
+        assert_eq!(gone("/home/me/docs/plans/june.md"), None);
+        assert_eq!(gone("/home/me/todo.md"), Some(Gone::File));
+        assert_eq!(gone("/home/me/docs/plans/july.md"), Some(Gone::File));
+        assert_eq!(
+            gone("/home/me/docs/drafts/2026/july.md"),
+            Some(Gone::Folder("/home/me/docs/drafts".into()))
+        );
+        assert_eq!(
+            gone("/home/me/old/notes.md"),
+            Some(Gone::Folder("/home/me/old".into()))
+        );
+        // A folder that's there but doesn't list says nothing of what's in
+        // it, and neither does a device that lists nothing.
+        assert_eq!(gone("/home/me/locked/notes.md"), None);
+        assert_eq!(gone_from("/home/me/todo.md", |_| None), None);
+        assert_eq!(gone("relative/notes.md"), None);
+        assert_eq!(gone("/home/me/docs/../todo.md"), None);
+    }
+
+    fn gone_from(path: &str, listed: impl FnMut(&Path) -> Option<Vec<String>>) -> Option<Gone> {
+        gone(Path::new(path), listed)
+    }
+
     #[test]
     fn the_editor_knows_a_file_by_its_folder_and_name() {
         assert_eq!(
@@ -920,6 +1054,7 @@ mod tests {
                     Err(failure.into())
                 },
                 read_device,
+                |_| None,
             );
 
             let observed = |text: &str| Base {
@@ -980,6 +1115,7 @@ mod tests {
             &content,
             write_device,
             read_device,
+            |_| None,
         );
         assert!(
             matches!(
