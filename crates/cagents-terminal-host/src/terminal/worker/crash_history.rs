@@ -186,11 +186,12 @@ impl History {
     }
 
     pub(super) fn available(&self) -> Option<usize> {
-        let length = self.header().length.load(Ordering::Acquire);
-        (length <= CAPACITY
-            && !self.header().invalid.load(Ordering::Acquire)
-            && !self.header().reading.load(Ordering::Acquire))
-        .then_some(length)
+        let header = self.header();
+        if header.invalid.load(Ordering::Acquire) || header.reading.load(Ordering::Acquire) {
+            return None;
+        }
+        let length = header.length.load(Ordering::Acquire);
+        (length <= CAPACITY).then_some(length)
     }
 
     pub(super) fn invalidate(&self) {
