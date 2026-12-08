@@ -12,6 +12,7 @@ import dev.cagents.mobile.protocol.TextAppend
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -41,6 +42,18 @@ class ConversationTest {
         assertEquals(listOf("a" to "Earlier", "b" to "On it, done."), next.texts)
         assertEquals(9L, next.items[1].at)
         assertSame(held.items[0], next.items[0], "an untouched item stays the same object, so it isn't drawn again")
+    }
+
+    @Test
+    fun appendOriginSurvivesAppendsAndEndsOnReplacement() {
+        val held = loaded(text("answer", "Start"))
+        val first = held.apply(ConversationUpdate(s, appends = listOf(TextAppend("answer", 5, " here")))).conversation
+        val second = first.apply(ConversationUpdate(s, appends = listOf(TextAppend("answer", 10, ".")))).conversation
+        val origin = assertNotNull((first.items.single().body as ItemBody.Text).appendOrigin)
+        assertSame(origin, (second.items.single().body as ItemBody.Text).appendOrigin)
+
+        val replaced = second.apply(ConversationUpdate(s, items = listOf(text("answer", "Revised")))).conversation
+        assertEquals(null, (replaced.items.single().body as ItemBody.Text).appendOrigin)
     }
 
     @Test

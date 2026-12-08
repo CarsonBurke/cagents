@@ -139,7 +139,10 @@ data class Conversation(
     private fun appended(held: Item, append: TextAppend): Item? {
         val body = held.body as? ItemBody.Text ?: return null
         if (body.text.length.toLong() != append.offset) return null
-        return held.copy(body = body.copy(text = body.text + append.text), at = append.at ?: held.at)
+        val at = append.at ?: held.at
+        if (append.text.isEmpty()) return held.copy(at = at)
+        val next = body.copy(text = body.text + append.text, appendOrigin = body.appendOrigin ?: Any())
+        return held.copy(body = next, at = at)
     }
 }
 
