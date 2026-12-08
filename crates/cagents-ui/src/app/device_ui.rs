@@ -6,6 +6,16 @@ use crate::fs_safety::FileRevision;
 use cosmic::widget::text_editor;
 use std::collections::{BTreeMap, HashSet};
 
+/// The listed file `name`'s row in the Files dialog.
+fn entry_id(name: &str) -> widget::Id {
+    widget::Id::new(format!("device.entry.{name}"))
+}
+
+/// The region around [`entry_id`]'s row, which a scroll brings into view.
+fn entry_row_id(name: &str) -> widget::Id {
+    widget::Id::new(format!("device.entry-row.{name}"))
+}
+
 /// How a device is named to the person: this computer is "This device",
 /// a saved one goes by its own name.
 pub(super) fn device_label(name: &str) -> &str {
@@ -470,6 +480,9 @@ pub(super) struct State {
     pending: Option<Operation>,
     directory_read: Option<DirectoryRead>,
     image: Option<ImageRequest>,
+    /// The listed file the image open over the window was chosen from, whose
+    /// row takes the keyboard back when the image closes.
+    viewed_entry: Option<PathBuf>,
     /// A Changes row's diff, shown in place of the dialog's tools.
     diff: Option<diff::Diff>,
     linked_file: Option<PathBuf>,
@@ -764,6 +777,8 @@ impl WorktreeSource {
 struct ImageRequest {
     path: PathBuf,
     device: Option<String>,
+    /// The listed file it was chosen from, when it was.
+    entry: Option<PathBuf>,
     // Abort queued/waiting work when the dialog closes. Blocking work retains
     // its worker permit until it actually finishes, even after cancellation.
     task: iced::task::Handle,
@@ -806,6 +821,7 @@ impl Default for State {
             pending: None,
             directory_read: None,
             image: None,
+            viewed_entry: None,
             diff: None,
             linked_file: None,
             linked_fragment: None,
@@ -2164,7 +2180,7 @@ impl Cagents {
                     if self.refuse_in_deleting_worktree(&path) {
                         return Task::none();
                     }
-                    return self.open_device_image(path);
+                    return self.open_device_image(path, None);
                 }
                 self.device_ui.panel = Panel::Files;
                 self.device_ui.choosing = false;
@@ -2425,11 +2441,12 @@ impl Cagents {
             Action::Visit(path) => Some(Operation::List { path }),
             Action::Read(path) => {
                 if crate::chat::is_image_path(&path) {
+                    let entry = path.clone();
                     let path = self.device_ui.directory.join(path);
                     if self.refuse_in_deleting_worktree(&path) {
                         return Task::none();
                     }
-                    return self.open_device_image(path);
+                    return self.open_device_image(path, Some(entry));
                 }
                 Some(Operation::Read {
                     root: self.device_ui.directory.clone(),
@@ -2866,6 +2883,7 @@ impl Cagents {
                 match result {
                     Ok(handle) => {
                         self.device_ui.open = false;
+                        self.device_ui.viewed_entry = image.entry;
                         self.chat_ui.image_dialog = Some(chat_ui::images::Gallery::file(
                             image.path,
                             image.device.as_deref(),
@@ -3296,7 +3314,42 @@ impl Cagents {
         )
     }
 
-    fn open_device_image(&mut self, path: PathBuf) -> Task<Message> {
+    /// Closes the device image over the window and gives the keyboard back
+    /// where it came from: to the listed file it was chosen from, in the
+    /// Files dialog it replaced, or else to the focused pane.
+    pub(super) fn close_device_image(&mut self) -> Task<Message> {
+        self.chat_ui.image_dialog = None;
+        if let Some(entry) = self.device_ui.viewed_entry.take()
+            && let Some(name) = entry.to_str()
+            && self
+                .device_ui
+                .entries
+                .iter()
+                .any(|listed| listed.name == name)
+        {
+            self.device_ui.open = true;
+            // Opened afresh, the list starts at its top, which a file far
+            // down it would be out of.
+            return iced::widget::operation::focus(entry_id(name))
+                .chain(crate::interaction::reveal_start(entry_row_id(name)))
+                .map(cosmic::Action::App);
+        }
+        if self.daemon_health_ui.confirmation {
+            return self.focus_daemon_health_after_cover();
+        }
+        match self
+            .workspace
+            .focused()
+            .filter(|card| self.card_holds_keyboard(*card))
+        {
+            Some(card) => self.focus_pane_keyboard(card),
+            None => Task::none(),
+        }
+    }
+
+    /// Reads the device image at `path` to show over the window, chosen
+    /// from the listed file `entry` or, with none, from a link.
+    fn open_device_image(&mut self, path: PathBuf, entry: Option<PathBuf>) -> Task<Message> {
         if !path.is_absolute() {
             self.status = Some(TransientNotice::error(
                 "The image needs an absolute device path.",
@@ -3329,6 +3382,7 @@ impl Cagents {
         self.device_ui.image = Some(ImageRequest {
             path,
             device,
+            entry,
             task: handle.abort_on_drop(),
         });
         task
@@ -3908,6 +3962,7 @@ impl Cagents {
                     .spacing(space::S)
                     .align_y(Alignment::Center),
                 )
+                .id(entry_id(&entry.name))
                 .name(entry.name.clone())
                 .selected(selected)
                 .class(crate::ui_controls::control_style(selected, None))
@@ -3950,6 +4005,13 @@ impl Cagents {
                         },
                     )
                 }
+            })
+            .zip(&state.entries)
+            .map(|(row, entry)| {
+                widget::container(row)
+                    .id(entry_row_id(&entry.name))
+                    .width(Length::Fill)
+                    .into()
             })
             .collect();
         // Only a listing that arrived can say the folder is empty: before
@@ -6200,6 +6262,77 @@ mod tests {
             "an image never becomes editable text"
         );
         drop(task);
+    }
+
+    /// An image chosen from the Files list closes back into that list, with
+    /// the keyboard on the file it was chosen from (#7284).
+    #[test]
+    fn closing_a_listed_image_returns_to_its_row() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.device_ui.open = true;
+        app.device_ui.directory = "/remote/docs".into();
+        app.device_ui.entries = ["notes.md", "chart.png"]
+            .into_iter()
+            .map(|name| crate::device_service::Entry {
+                name: name.into(),
+                directory: false,
+                symlink: false,
+            })
+            .collect();
+        drop(app.update_device(Action::Read("chart.png".into())));
+        drop(app.update_device(Action::ImageLoaded {
+            generation: app.device_ui.generation,
+            result: Ok(iced::widget::image::Handle::from_rgba(
+                1,
+                1,
+                vec![0, 0, 0, 255],
+            )),
+        }));
+        assert!(!app.device_ui.open && app.chat_ui.image_dialog.is_some());
+
+        let task = app.update(Message::ChatUi(chat_ui::Action::CloseImage(
+            chat_ui::images::ViewerHost::Dialog,
+        )));
+        assert!(app.chat_ui.image_dialog.is_none() && app.device_ui.open);
+        assert_eq!(
+            super::super::tests::task_focuses(task, &entry_id("chart.png")),
+            (true, false)
+        );
+        // The row it names is the one drawn for that file.
+        let size = iced::Size::new(1200.0, 800.0);
+        let mut view = app.device_file_list(false);
+        let renderer = super::super::tests::headless_renderer();
+        let mut tree = iced::advanced::widget::Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(iced::Size::ZERO, size),
+        );
+        let mut ids = Vec::new();
+        struct Ids<'a>(&'a mut Vec<widget::Id>);
+        impl iced::advanced::widget::Operation for Ids<'_> {
+            fn traverse(
+                &mut self,
+                operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+            ) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                _bounds: iced::Rectangle,
+                _state: &mut dyn iced::advanced::widget::operation::Focusable,
+            ) {
+                self.0.extend(id.cloned());
+            }
+        }
+        view.as_widget_mut().operate(
+            &mut tree,
+            iced::advanced::Layout::new(&node),
+            &renderer,
+            &mut Ids(&mut ids),
+        );
+        assert!(ids.contains(&entry_id("chart.png")), "{ids:?}");
     }
 
     #[test]

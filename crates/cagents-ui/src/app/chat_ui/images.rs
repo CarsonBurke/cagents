@@ -1878,7 +1878,7 @@ impl Cagents {
                             );
                         }
                     }
-                    ViewerHost::Dialog => self.chat_ui.image_dialog = None,
+                    ViewerHost::Dialog => return Some(self.close_device_image()),
                 }
                 Some(Task::none())
             }

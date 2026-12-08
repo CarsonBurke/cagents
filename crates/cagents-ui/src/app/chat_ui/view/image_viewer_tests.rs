@@ -1555,3 +1555,23 @@ fn a_held_tab_moves_on_past_the_composer() {
     assert!(!captured && messages.is_empty(), "{messages:?}");
     assert_ne!(window.focused().and_then(|(id, _)| id), Some(composer));
 }
+
+/// A device image opened from a link, with no Files list behind it, closes
+/// back to the pane that holds the keyboard (#7284).
+#[test]
+fn closing_a_linked_device_image_returns_to_the_pane() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("session"));
+    assert!(app.card_holds_keyboard(card));
+    app.chat_ui.image_dialog = Some(Gallery::file(
+        "/fixture/photo.png".into(),
+        None,
+        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+    ));
+    let task = app.update(Message::ChatUi(Action::CloseImage(ViewerHost::Dialog)));
+    assert!(app.chat_ui.image_dialog.is_none());
+    assert_eq!(
+        task_focuses(task, &app.card_keyboard_focus(card)),
+        (true, false)
+    );
+}
