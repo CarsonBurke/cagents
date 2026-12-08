@@ -5,22 +5,23 @@
 //! Every window reads and writes one store, apart from their own window
 //! databases, because one conversation can show in several windows and
 //! each window's chats label from what any of them last saw. The store
-//! keeps one value per conversation, written only when that conversation's
-//! list changes; what it holds is a cache, so whatever it cannot read is
-//! left out rather than refused.
+//! keeps one cached list and its last listing time per conversation.
 
 use std::{
+    fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
 };
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use super::{
     DEFAULT_BUSY_TIMEOUT, Result, StoreError, configure_connection, enforce_private_database,
-    enforce_sqlite_sidecars, prepare_private_database,
+    enforce_sqlite_sidecars, prepare_private_database, sqlite_sidecar_path,
 };
 use crate::model::TerminalId;
+use crate::secure_file::open_private_append_file;
 
 const SCHEMA: u32 = 1;
 
@@ -40,20 +41,15 @@ pub struct RememberedList {
     pub list: String,
 }
 
-/// The shared record, opened on first use and kept open: SQLite's locks on
-/// a file are dropped when any descriptor of it closes, so the process keeps
-/// a single connection rather than one per request.
+/// The shared record. A separate lock covers each connection's lifetime and
+/// serializes recovery across windows.
 pub struct PullRequestMemoryStore {
     path: PathBuf,
-    connection: Mutex<Option<Connection>>,
 }
 
 impl PullRequestMemoryStore {
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            connection: Mutex::new(None),
-        }
+        Self { path: path.into() }
     }
 
     /// The lists kept, newest first, up to [`MAX_LOADED_BYTES`] in all.
@@ -98,6 +94,16 @@ impl PullRequestMemoryStore {
     /// older than the one kept for its conversation, as another window may
     /// have written since, leaves the newer one.
     pub fn save(&self, lists: &[RememberedList]) -> Result<()> {
+        self.save_with_refreshes(lists, &[])
+    }
+
+    /// Also keeps timing-only refreshes, provided another window hasn't
+    /// saved a newer list than the one each refresh began from.
+    pub fn save_with_refreshes(
+        &self,
+        lists: &[RememberedList],
+        refreshes: &[(RememberedList, u64)],
+    ) -> Result<()> {
         self.with(|connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -106,9 +112,16 @@ impl PullRequestMemoryStore {
                     "INSERT INTO lists (conversation, listed_at, list) VALUES (?1, ?2, ?3)
                      ON CONFLICT(conversation) DO UPDATE
                      SET listed_at = excluded.listed_at, list = excluded.list
-                     WHERE excluded.listed_at >= listed_at AND list IS NOT excluded.list",
+                     WHERE excluded.listed_at >= listed_at
+                       AND (?4 IS NULL OR listed_at <= ?4)
+                       AND (listed_at IS NOT excluded.listed_at OR list IS NOT excluded.list)",
                 )?;
-                for remembered in lists {
+                let writes = lists.iter().map(|list| (list, None)).chain(
+                    refreshes
+                        .iter()
+                        .map(|(list, previous)| (list, Some(*previous))),
+                );
+                for (remembered, previous) in writes {
                     if remembered.list.len() > MAX_LIST_BYTES {
                         continue;
                     }
@@ -116,6 +129,7 @@ impl PullRequestMemoryStore {
                         remembered.conversation.to_string(),
                         i64::try_from(remembered.listed_at_unix_ms).unwrap_or(i64::MAX),
                         remembered.list,
+                        previous.map(|at| i64::try_from(at).unwrap_or(i64::MAX)),
                     ])?;
                 }
             }
@@ -130,40 +144,62 @@ impl PullRequestMemoryStore {
         })
     }
 
-    /// Whether `error` leaves the store unusable for the rest of the run:
-    /// one another build made, or a file that isn't a database. A busy or
-    /// locked store, a full disk or a refused file may serve a later
-    /// request, as [`Self::load`] and [`Self::save`] open afresh after any
-    /// error.
+    /// Whether this build must leave the store alone.
     pub fn unusable_after(error: &StoreError) -> bool {
-        use rusqlite::ErrorCode;
+        matches!(error, StoreError::UnsupportedSchema { .. })
+    }
 
-        match error {
-            StoreError::UnsupportedSchema { .. } | StoreError::MutexPoisoned => true,
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _)) => matches!(
+    fn with<T>(&self, work: impl Fn(&mut Connection) -> Result<T>) -> Result<T> {
+        let path = &self.path;
+        let lock = open_private_append_file(&sqlite_sidecar_path(path, ".lock"))?;
+        // An unresponsive window must not hold up a cache flush on exit
+        // indefinitely. Bound this wait as SQLite bounds its own lock waits.
+        let deadline = Instant::now() + DEFAULT_BUSY_TIMEOUT;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
+        }
+        let recovered = sqlite_sidecar_path(path, ".recovered");
+        let using_recovered = recovered.try_exists()?;
+        let run = |path: &Path| work(&mut open(path)?);
+        match run(if using_recovered { &recovered } else { path }) {
+            Err(error) if corrupt(&error) => {
+                tracing::warn!(%error, "Recreating corrupt pull request memory store");
+                // Older windows can hold SQLite connections to the original
+                // files without taking our lock. The recovered path is only
+                // used under this lock, so only its files can be replaced.
+                if using_recovered {
+                    // Remove the database last so an interrupted cleanup can
+                    // be retried while the corrupt file is still present.
+                    for suffix in ["-wal", "-shm", "-journal", ""] {
+                        match fs::remove_file(sqlite_sidecar_path(&recovered, suffix)) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
+                run(&recovered)
+            }
+            result => result,
+        }
+    }
+}
+
+fn corrupt(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(
                 error.code,
-                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
-            ),
-            _ => false,
-        }
-    }
-
-    fn with<T>(&self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| super::invalid_state!("pull request memory lock poisoned"))?;
-        if connection.is_none() {
-            *connection = Some(open(&self.path)?);
-        }
-        let result = work(connection.as_mut().expect("opened above"));
-        // An error may have come from the connection itself: open afresh
-        // next time rather than keep using it.
-        if result.is_err() {
-            *connection = None;
-        }
-        result
-    }
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
 }
 
 fn open(path: &Path) -> Result<Connection> {
@@ -175,8 +211,7 @@ fn open(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    configure_connection(&connection, DEFAULT_BUSY_TIMEOUT)?;
-    enforce_sqlite_sidecars(path)?;
+    connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
     let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > SCHEMA {
         return Err(StoreError::UnsupportedSchema {
@@ -184,8 +219,8 @@ fn open(path: &Path) -> Result<Connection> {
             supported: SCHEMA,
         });
     }
-    // Only a new store is written to here, so opening one another window
-    // holds doesn't wait for its lock.
+    configure_connection(&connection, DEFAULT_BUSY_TIMEOUT)?;
+    enforce_sqlite_sidecars(path)?;
     if found == 0 {
         connection.execute_batch(
             "BEGIN IMMEDIATE;
@@ -239,6 +274,17 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_listing_time_is_kept_when_the_list_is_identical() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PullRequestMemoryStore::at(directory.path().join("memory.sqlite3"));
+        let conversation = TerminalId::new();
+        store.save(&[list(conversation, 10, "{}")]).unwrap();
+        let relisted = list(conversation, 20, "{}");
+        store.save(std::slice::from_ref(&relisted)).unwrap();
+        assert_eq!(store.load().unwrap(), [relisted]);
+    }
+
+    #[test]
     fn only_the_most_recently_listed_conversations_are_kept() {
         let directory = tempfile::tempdir().unwrap();
         let store = PullRequestMemoryStore::at(directory.path().join("memory.sqlite3"));
@@ -278,6 +324,86 @@ mod tests {
         let refused = PullRequestMemoryStore::at(&path).load().unwrap_err();
         assert!(matches!(refused, StoreError::UnsupportedSchema { .. }));
         assert!(PullRequestMemoryStore::unusable_after(&refused));
+        let version: u32 = Connection::open(&path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA + 1);
+    }
+
+    #[test]
+    fn load_recreates_a_corrupt_store_and_a_save_survives_reopening_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        fs::write(&path, b"not an SQLite database").unwrap();
+        let store = PullRequestMemoryStore::at(&path);
+        assert_eq!(store.load().unwrap(), []);
+        let remembered = list(TerminalId::new(), 1, "{}");
+        store.save(std::slice::from_ref(&remembered)).unwrap();
+        assert_eq!(
+            PullRequestMemoryStore::at(&path).load().unwrap(),
+            [remembered]
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"not an SQLite database");
+    }
+
+    #[test]
+    fn recovery_leaves_the_files_of_an_unlocked_wal_connection_in_place() {
+        use std::{cell::Cell, os::unix::fs::MetadataExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let legacy = open(&path).unwrap();
+        let conversation = TerminalId::new();
+        legacy
+            .execute(
+                "INSERT INTO lists VALUES (?1, 1, '{}')",
+                [conversation.to_string()],
+            )
+            .unwrap();
+        let paths = ["", "-wal", "-shm"].map(|suffix| sqlite_sidecar_path(&path, suffix));
+        let inodes = || {
+            paths
+                .each_ref()
+                .map(|path| fs::metadata(path).unwrap().ino())
+        };
+        let before = inodes();
+
+        let store = PullRequestMemoryStore::at(&path);
+        let first_attempt = Cell::new(true);
+        let count: u64 = store
+            .with(|connection| {
+                if first_attempt.replace(false) {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                        None,
+                    )
+                    .into());
+                }
+                Ok(connection.query_row("SELECT count(*) FROM lists", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(inodes(), before);
+        assert_eq!(
+            legacy
+                .execute("UPDATE lists SET listed_at = 2", [])
+                .unwrap(),
+            1
+        );
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_filesystem_error_leaves_the_store_in_place_and_allows_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        fs::create_dir(&path).unwrap();
+        let store = PullRequestMemoryStore::at(&path);
+        assert!(matches!(store.load(), Err(StoreError::Io(_))));
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(store.load().unwrap(), []);
     }
 
     #[test]
@@ -296,9 +422,9 @@ mod tests {
             rusqlite::ffi::SQLITE_CANTOPEN,
         ] {
             assert!(!PullRequestMemoryStore::unusable_after(&failure(code)));
+            assert!(!corrupt(&failure(code)));
         }
-        assert!(PullRequestMemoryStore::unusable_after(&failure(
-            rusqlite::ffi::SQLITE_NOTADB
-        )));
+        assert!(corrupt(&failure(rusqlite::ffi::SQLITE_NOTADB)));
+        assert!(corrupt(&failure(rusqlite::ffi::SQLITE_CORRUPT)));
     }
 }

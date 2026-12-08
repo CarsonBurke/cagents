@@ -74,30 +74,28 @@ pub(super) fn labelling_list(
     inspector: Option<&Arc<crate::work::ConversationPullRequests>>,
     taken: &cagents_ui_transcript::chat_ui::pull_request_links::Inspected,
     conversation: TerminalId,
-    remembered: Option<Arc<crate::work::ConversationPullRequests>>,
+    remembered: Option<&memory::Remembered>,
 ) -> Option<Arc<crate::work::ConversationPullRequests>> {
+    let taken = taken
+        .list()
+        .filter(|list| taken.conversation() == Some(conversation) && names_pull_requests(list));
     if let Some(listed) = inspector.filter(|list| names_pull_requests(list)) {
         // `Memory::remember` took this list first, filling those rows.
         let filled = remembered.filter(|remembered| {
-            remembered.generated_at_unix_ms == listed.generated_at_unix_ms
+            remembered.listed_at == listed.generated_at_unix_ms
                 && listed
                     .pull_requests
                     .iter()
                     .any(|row| row.pull_request.is_none())
         });
-        return Some(filled.unwrap_or_else(|| listed.clone()));
+        return Some(filled.map_or_else(|| listed.clone(), |held| held.with_unread(listed, taken)));
     }
-    let taken = taken
-        .list()
-        .filter(|list| taken.conversation() == Some(conversation) && names_pull_requests(list));
     match (taken, remembered) {
-        (Some(taken), Some(remembered))
-            if remembered.generated_at_unix_ms > taken.generated_at_unix_ms =>
-        {
-            Some(remembered)
+        (Some(taken), Some(remembered)) if remembered.listed_at > taken.generated_at_unix_ms => {
+            Some(remembered.list.clone())
         }
         (Some(taken), _) => Some(taken.clone()),
-        (None, Some(remembered)) => Some(remembered),
+        (None, Some(remembered)) => Some(remembered.list.clone()),
         (None, None) => inspector.cloned(),
     }
 }

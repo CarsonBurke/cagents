@@ -9972,7 +9972,7 @@ impl Cagents {
                         Some(&listed),
                         &runtime.pull_request_inspected,
                         conversation,
-                        remembered.clone(),
+                        remembered,
                     )
                     .filter(|list| {
                         runtime
