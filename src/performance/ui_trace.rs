@@ -253,10 +253,15 @@ struct Recorder {
 /// Records a frame the shell presented.
 #[cfg(feature = "development")]
 fn frame(frame: cosmic::iced::runtime::frame::Frame) {
-    for (label, since) in AWAITING_FRAME.take() {
+    let arrivals = frame
+        .key_presses
+        .into_iter()
+        .map(|since| ("key press queued", since));
+    for (label, since) in AWAITING_FRAME.take().into_iter().chain(arrivals) {
+        let elapsed = frame.presented_at.saturating_duration_since(since);
         eprintln!(
             "ui-trace latency {label} {:.1} ms",
-            since.elapsed().as_secs_f64() * 1e3
+            elapsed.as_secs_f64() * 1e3
         );
     }
     RECORDER.with_borrow_mut(|recorder| {
@@ -617,10 +622,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Region<'_, Message> {
                 event,
                 Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { repeat: false, .. })
             )
+            && let Some(since) = cosmic::iced::runtime::frame::timestamp()
         {
             // From the window's handling of a key press to the frame that
             // follows it, which shows its effect if it had one.
-            latency_to_next_frame("key press", Instant::now());
+            latency_to_next_frame("key press", since);
         }
         let _scope = self.event_scope(event);
         self.content.as_widget_mut().update(
@@ -757,6 +763,35 @@ mod tests {
                 .interval
                 .is_some_and(|interval| interval >= busy + wait)
         );
+    }
+
+    #[test]
+    fn key_arrivals_are_reported_once_after_dispatch() {
+        use cosmic::iced::runtime::frame::{Clock, Frame};
+        thread_local! {
+            static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+        }
+        let clock =
+            Clock::reporting_to(|frame| FRAMES.with_borrow_mut(|frames| frames.push(frame)));
+        let arrival = Instant::now() - Duration::from_millis(20);
+        let next_arrival = arrival + Duration::from_millis(5);
+        let _handling = clock.handling();
+
+        clock.queue_key_press(arrival);
+        clock.presented();
+        clock.dispatch_key_presses();
+        clock.queue_key_press(next_arrival);
+        clock.presented();
+        clock.dispatch_key_presses();
+        clock.presented();
+        clock.presented();
+
+        let frames = FRAMES.take();
+        assert!(frames[0].key_presses.is_empty());
+        assert_eq!(frames[1].key_presses, [arrival]);
+        assert!(frames[1].presented_at - arrival >= Duration::from_millis(20));
+        assert_eq!(frames[2].key_presses, [next_arrival]);
+        assert!(frames[3].key_presses.is_empty());
     }
 
     #[test]

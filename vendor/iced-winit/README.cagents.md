@@ -98,7 +98,15 @@ application's development UI trace is enabled, no clock is read. With an
 observer, the shell also brackets each presentation with
 `iced_graphics::present::begin` and `end` (vendor/iced-graphics), so the
 observer can read how long presenting the frame took and which part of it
-waited. Remove this when the pinned dependency offers equivalent frame timing.
+waited. The shell timestamps non-synthetic, non-repeating key presses when
+winit delivers them. The frame observer receives those timestamps only after
+the corresponding input batch is dispatched, so a redraw before dispatch
+cannot complete the measurement. Cagents logs arrival-to-presentation as
+`ui-trace latency key press queued MS` and retains `ui-trace latency key press MS`
+for widget-handling start to presentation. Keys delivered directly to Wayland
+popups through SCTK can still have the widget timing. The key arrival hook skips
+the clock read without an observer. Remove this when the pinned dependency offers
+equivalent frame timing.
 
 A window whose widgets asked for animation frames
 (`Shell::request_animation`, see `vendor/iced-core/README.cagents.md`) gets
