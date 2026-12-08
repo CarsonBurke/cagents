@@ -115,14 +115,15 @@ impl Cagents {
         if let Some(notice) = &notice {
             self.status = Some(notice.clone());
         }
-        self.stored_image_opens.insert(digest.clone(), notice);
+        self.stored_image_opens.insert(digest, notice);
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || stored_copy::keep(&reference, remote))
+            let kept = reference.clone();
+            let result = tokio::task::spawn_blocking(move || stored_copy::keep(&kept, remote))
                 .await
                 .unwrap_or_else(|error| Err(StoredCopyFailure::Stopped(error.to_string())));
             Message::StoredImageKept {
                 label,
-                digest,
+                reference,
                 result,
             }
         })
@@ -132,14 +133,19 @@ impl Cagents {
     pub(in crate::app) fn stored_image_kept(
         &mut self,
         label: String,
-        digest: String,
+        reference: chat::ImageReference,
         result: Result<PathBuf, StoredCopyFailure>,
     ) -> Task<Message> {
-        if self.stored_image_opens.remove(&digest).flatten().is_some() {
+        let digest = &reference.sha256;
+        if self.stored_image_opens.remove(digest).flatten().is_some() {
             self.resolve_notice(NoticeKey::StoredImageOpen(digest.clone()));
         }
         match result {
-            Ok(copy) => self.hand_to_system_as(&copy, label, false),
+            Ok(copy) => {
+                // Its copy was read, so every viewer may offer it again.
+                self.stored_image_readable(&reference, None);
+                self.hand_to_system_as(&copy, label, false)
+            }
             Err(failure) => {
                 let recovery = failure
                     .recovery()
@@ -154,7 +160,7 @@ impl Cagents {
                 });
                 // A viewer showing the image no longer offers it.
                 if let StoredCopyFailure::Unreadable(unreadable) = &failure {
-                    self.stored_image_unreadable(&digest, unreadable);
+                    self.stored_image_readable(&reference, Some(unreadable));
                 }
                 Task::none()
             }
@@ -543,9 +549,10 @@ impl Unreadable {
     pub(in crate::app) fn recovery(&self) -> Option<&'static str> {
         use chat::attachment_assets::ReadErrorKind;
         match self.cause {
-            Cause::Store(
-                ReadErrorKind::Invalid | ReadErrorKind::Foreign | ReadErrorKind::Missing,
-            ) => Some("Attach the image again"),
+            Cause::Store(ReadErrorKind::Invalid | ReadErrorKind::Missing) => {
+                Some("Attach the image again")
+            }
+            Cause::Store(ReadErrorKind::Foreign) => Some("Attach the image again on this computer"),
             _ => None,
         }
     }
@@ -1434,7 +1441,8 @@ impl Gallery {
             .map(Some)
             .collect();
         // A stored image found unreadable stays withheld from other apps
-        // when its entry is rebuilt, until a read of it says otherwise.
+        // when its entry is rebuilt, even from the transcript's whole
+        // preview, until a read of its stored copy says otherwise.
         let unreadable: Vec<_> = old
             .iter()
             .flatten()
@@ -1498,9 +1506,6 @@ impl Gallery {
                         && let Some(fresh) = Entry::of(runtime, item, position)
                     {
                         entry.preview = fresh.preview;
-                        if fresh.full.is_some() {
-                            entry.unreadable = None;
-                        }
                         entry.full = entry.full.take().or(fresh.full);
                     }
                     entries.extend(entry);
@@ -1511,7 +1516,6 @@ impl Gallery {
         }
         for entry in &mut entries {
             if entry.unreadable.is_none()
-                && entry.full.is_none()
                 && let Some(stored) = &entry.stored
             {
                 entry.unreadable = unreadable
@@ -1522,16 +1526,12 @@ impl Gallery {
         }
         self.entries = entries;
     }
-    /// Its entries for the stored image `digest` names no longer offer it
-    /// to another app, for `unreadable`'s reason.
-    fn unreadable(&mut self, digest: &str, unreadable: &Unreadable) {
+    /// Its entries for the stored image `reference` names offer it to
+    /// another app again, or no longer do, for `unreadable`'s reason.
+    fn readable(&mut self, reference: &chat::ImageReference, unreadable: Option<&Unreadable>) {
         for entry in &mut self.entries {
-            if entry
-                .stored
-                .as_ref()
-                .is_some_and(|reference| reference.sha256 == digest)
-            {
-                entry.unreadable = Some(unreadable.clone());
+            if entry.stored.as_ref() == Some(reference) {
+                entry.unreadable = unreadable.cloned();
             }
         }
     }
@@ -1648,8 +1648,11 @@ impl Gallery {
         let entry = &mut self.entries[self.selected];
         match loaded.into() {
             Viewed::Loaded(loaded) => {
-                // Its bytes were read, whether or not they could be drawn.
-                entry.unreadable = None;
+                // Its bytes were read, whether or not they could be drawn; a
+                // read that never finished says nothing of them.
+                if !matches!(loaded, Loaded::Unavailable) {
+                    entry.unreadable = None;
+                }
                 match loaded {
                     Loaded::Ready(handle) => entry.full = Some(handle),
                     Loaded::Failed(error) => entry.error = Some(error),
@@ -2093,10 +2096,14 @@ impl Cagents {
             ViewerHost::Dialog => self.chat_ui.image_dialog.as_ref(),
         }
     }
-    /// Every open viewer stops offering the stored image `digest` names to
-    /// another app, for the reason its copy couldn't be read, until a read
-    /// of it finds it.
-    fn stored_image_unreadable(&mut self, digest: &str, unreadable: &Unreadable) {
+    /// Every open viewer of the stored image `reference` names offers it to
+    /// another app again, or, with why its copy couldn't be read, no longer
+    /// does until a read of it finds it.
+    fn stored_image_readable(
+        &mut self,
+        reference: &chat::ImageReference,
+        unreadable: Option<&Unreadable>,
+    ) {
         let panes = self.cards.values_mut().filter_map(|card| match card {
             CardRuntime::Chat(runtime) => runtime.image_viewer.as_mut(),
             _ => None,
@@ -2110,7 +2117,7 @@ impl Cagents {
             .chain(parked)
             .chain(self.chat_ui.image_dialog.as_mut())
         {
-            gallery.unreadable(digest, unreadable);
+            gallery.readable(reference, unreadable);
         }
     }
     fn image_viewer_mut(&mut self, host: ViewerHost) -> Option<&mut Gallery> {
@@ -2814,7 +2821,15 @@ mod tests {
         app.system_url_opener =
             cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
         let copy = PathBuf::from("/cache/opened-images/picture.png");
-        let task = app.stored_image_kept("Image 3".into(), "0".repeat(64), Ok(copy.clone()));
+        let reference = chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            number: 3,
+            device: uuid::Uuid::new_v4(),
+            name: "picture.png".into(),
+            sha256: "0".repeat(64),
+            extension: "png".into(),
+        };
+        let task = app.stored_image_kept("Image 3".into(), reference, Ok(copy.clone()));
         let messages = crate::app::tests::current_thread_runtime().block_on(async {
             use iced::futures::StreamExt;
             let mut messages = Vec::new();
@@ -2855,10 +2870,14 @@ mod tests {
         );
         assert!(progress.message.starts_with("Opening Image 3 from "));
         app.status = None;
-        drop(app.open_stored_image_in_system(reference, true));
+        drop(app.open_stored_image_in_system(reference.clone(), true));
         assert_eq!(app.stored_image_opens.len(), 1, "one open at a time");
         assert_eq!(app.status, Some(progress), "the dismissed notice returns");
-        drop(app.stored_image_kept("Image 3".into(), digest, Err(StoredCopyFailure::Altered)));
+        drop(app.stored_image_kept(
+            "Image 3".into(),
+            reference.clone(),
+            Err(StoredCopyFailure::Altered),
+        ));
         assert!(app.stored_image_opens.is_empty());
         assert_eq!(
             app.status.as_ref().map(|notice| notice.message.as_str()),
@@ -2876,7 +2895,7 @@ mod tests {
         let device_words = "Image 3 is unavailable. Attach the image again.";
         drop(app.stored_image_kept(
             "Image 3".into(),
-            "1".repeat(64),
+            reference,
             Err(StoredCopyFailure::Unreadable(Unreadable {
                 label: "Image 3".into(),
                 cause: Cause::Device("studio".into()),

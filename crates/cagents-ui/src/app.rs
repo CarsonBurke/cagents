@@ -4506,10 +4506,10 @@ pub enum Message {
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
     /// A copy of an image the app stores itself was kept for another app to
-    /// open, or why it wasn't: the image's label and digest.
+    /// open, or why it wasn't: the image's label and receipt.
     StoredImageKept {
         label: String,
-        digest: String,
+        reference: cagents::chat::ImageReference,
         result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
@@ -21109,9 +21109,9 @@ impl Cagents {
             Message::DeviceCopy(event) => self.update_device_copy(event),
             Message::StoredImageKept {
                 label,
-                digest,
+                reference,
                 result,
-            } => self.stored_image_kept(label, digest, result),
+            } => self.stored_image_kept(label, reference, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),

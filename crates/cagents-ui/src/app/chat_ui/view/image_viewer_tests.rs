@@ -393,10 +393,12 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
         images[0].0.clone().into(),
     ))));
     let external = |app: &Cagents| app.image_viewer(host).unwrap().external();
-    assert!(matches!(external(&app), Some(External::Stored { .. })));
+    let Some(External::Stored { reference, .. }) = external(&app) else {
+        panic!("a stored image opens in another app");
+    };
     drop(app.stored_image_kept(
         "Image 1".into(),
-        format!("{:064x}", 0),
+        reference.clone(),
         Err(images::StoredCopyFailure::Unreadable(
             images::Unreadable::missing("Image 1"),
         )),
@@ -418,8 +420,11 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
     // The other image still opens.
     step(&mut app, target, 1);
     assert!(matches!(external(&app), Some(External::Stored { .. })));
-    // A picture joining the gallery rebuilds the entries it doesn't show.
+    // A picture joining the gallery rebuilds the entries it doesn't show,
+    // the unreadable one from the transcript's whole preview, which is no
+    // read of its stored copy.
     let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.cache.get_mut(&images[0].0).unwrap().image_whole = true;
     show_images_stored(runtime, 1, true);
     images::sync(runtime);
     assert_eq!(app.image_viewer(host).unwrap().position(), (2, 3));
@@ -427,6 +432,16 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
     named(&mut app, Named::ArrowLeft, false);
     assert_eq!(app.image_viewer(host).unwrap().position(), (1, 3));
     assert_eq!(external(&app), None);
+    // An open that does read it offers it again.
+    drop(app.stored_image_kept(
+        "Image 1".into(),
+        reference.clone(),
+        Ok(PathBuf::from("/fixture/copy.png")),
+    ));
+    assert!(matches!(
+        external(&app),
+        Some(External::Stored { reference: offered, .. }) if offered == reference
+    ));
 }
 
 /// A reply's image usually finishes decoding after the snapshot that brought
