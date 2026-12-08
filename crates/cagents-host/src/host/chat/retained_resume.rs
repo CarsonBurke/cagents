@@ -753,8 +753,8 @@ pub(super) fn prepare_resume_verified_for_start(
     let mut after = None;
     let mut matched = false;
     let mut archived_history = None;
-    // Earlier boots cannot have surviving writers. Their rows are still used
-    // to check the account home when resuming an earlier boot's pane.
+    // Only this boot can have surviving writers, including writers from
+    // earlier daemon incarnations in this boot.
     loop {
         let page = registry
             .lock()

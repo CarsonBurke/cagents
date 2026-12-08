@@ -528,13 +528,18 @@ fn an_unretired_owner_from_another_boot_does_not_block_resume() {
     let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
     assert_repaired_resume_prepares(&host, &source);
 
-    // A sibling in this boot may still write to the conversation.
-    let current_pane = retained_claude_source(&root, &proof);
+    // A sibling from an earlier daemon incarnation in this boot may still
+    // write to the conversation.
+    let mut earlier_incarnation = proof.clone();
+    earlier_incarnation.host_incarnation = "earlier-daemon".into();
+    let sibling = retained_claude_source(&root, &earlier_incarnation);
+    assert_ne!(sibling.id, source.id);
+    assert_eq!(sibling.launch, source.launch);
     let live_process =
         crate::daemon::holder_registry::Process::read(std::process::id() as i32).unwrap();
-    ended_claude_census(&host, &current_pane, live_process);
+    ended_claude_census(&host, &sibling, live_process);
     let refusal = process_inner(&host, 0, ClientRequest::ChatPrepareResume { source })
-        .expect_err("another pane's live writer must block resume");
+        .expect_err("a live writer from an earlier daemon incarnation must block resume");
     assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
     assert_eq!(
         refusal.message,
