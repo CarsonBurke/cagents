@@ -4150,15 +4150,11 @@ impl Cagents {
             ),
         };
         let open = crate::ui_controls::button::primary("Open in this computer's app")
+            .disabled_reason("Waiting for the device")
             .on_press_maybe(
                 (!busy)
                     .then(|| Message::Device(Action::OpenListedInSystemApp(refused.name.clone()))),
             );
-        let open: Element<'_, Message> = if busy {
-            crate::interaction::disabled_tooltip(open, "Waiting for the device")
-        } else {
-            open.into()
-        };
         let name = refused.name.display().to_string();
         widget::container(
             widget::column::with_children(vec![

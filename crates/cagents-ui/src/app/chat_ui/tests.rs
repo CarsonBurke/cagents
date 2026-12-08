@@ -8855,6 +8855,76 @@ fn permission_approval_popup_and_transcript_keep_distinct_named_widget_state() {
     cosmic::iced::advanced::widget::tree::NAMED.with(|named| named.borrow_mut().clear());
 }
 
+/// The settings pages' add buttons say why they are greyed out: an empty
+/// field asks for its text, and a conversation that can't take changes says
+/// so, ahead of the empty field. Once one can be pressed it says nothing.
+#[test]
+fn permission_settings_add_buttons_say_why_they_are_disabled() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some("permissions"));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).permissions = Some(chat::PermissionSettings::default());
+    let described = |app: &Cagents, enabled: bool, name: &str| {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(520.0, 1600.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let node = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            // The label's text says the name too; the control is the button.
+            .find(|node| {
+                node.label() == Some(name)
+                    && node.role() == iced_accessibility::accesskit::Role::Button
+            })
+            .unwrap_or_else(|| panic!("no {name} control"));
+        node.description().map(str::to_owned)
+    };
+    for (page, name, empty, filled) in [
+        (
+            permissions::Page::Rules,
+            "Add rule for this conversation",
+            "Type a rule first",
+            "Bash(npm test)",
+        ),
+        (
+            permissions::Page::Environment,
+            "Add context for this conversation",
+            "Describe the environment first",
+            "Source control: github.com/example",
+        ),
+    ] {
+        let form = &mut app.chat_runtime_mut(target).unwrap().permissions_form;
+        form.page = page;
+        form.rule.clear();
+        form.environment.clear();
+        assert_eq!(described(&app, true, name).as_deref(), Some(empty));
+        assert_eq!(
+            described(&app, false, name).as_deref(),
+            Some(permissions::UNAVAILABLE)
+        );
+        let form = &mut app.chat_runtime_mut(target).unwrap().permissions_form;
+        form.rule = filled.into();
+        form.environment = filled.into();
+        assert_eq!(described(&app, true, name), None, "{name} can be pressed");
+        assert_eq!(
+            described(&app, false, name).as_deref(),
+            Some(permissions::UNAVAILABLE)
+        );
+    }
+}
+
 /// A block a subagent hit names the subagent as its tab does, never by
 /// the provider's ID for it.
 #[test]

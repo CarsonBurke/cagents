@@ -13490,7 +13490,7 @@ impl Cagents {
                                 crate::ui_controls::button::secondary(retry_label)
                                     .id(card_control_id(id, "retry"))
                                     .name(format!("{retry_label} {}", labels.type_label))
-                                    .description(terminal_failure::RETRY_UNAVAILABLE)
+                                    .disabled_reason(terminal_failure::RETRY_UNAVAILABLE)
                                     .into(),
                             ] } else { vec![
                                 (if self.terminal_retry_is_blocked(id) {
