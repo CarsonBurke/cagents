@@ -1300,10 +1300,15 @@ impl Cagents {
             widget::row::with_children(vec![
                 input,
                 widget::text(count).into(),
-                crate::ui_controls::button::quiet("Aa")
-                    .instead("Aa ✓", find.case_sensitive)
-                    .on_press(message(Action::Case(card)))
-                    .into(),
+                // The match-case option the editor's find bar and worktree
+                // search draw.
+                crate::interaction::tooltip(
+                    crate::ui_controls::field::checkbox(find.case_sensitive)
+                        .label("Aa")
+                        .name("Match case")
+                        .on_toggle(move |_| message(Action::Case(card))),
+                    "Match case",
+                ),
                 crate::ui_controls::icon_button(
                     Icon::ChevronUp,
                     crate::interaction::find_tips::previous(),

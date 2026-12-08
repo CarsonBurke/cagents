@@ -751,6 +751,11 @@ pub enum Action {
     ViewerLoaded(images::ViewerHost, u64, String, images::Loaded),
     ResumeImageViewer(Target, u64),
     ImageFit(images::ViewerHost),
+    /// One step in (`true`) or out about the viewer's center.
+    ImageZoom(images::ViewerHost, bool),
+    /// How large the viewer the host shows draws its picture now, in
+    /// percent of the picture's own size.
+    ImageZoomed(images::ViewerHost, Option<u32>),
     ImageExternal(images::ViewerHost),
     /// A context menu, viewer control or shortcut acting on displayed pixels.
     Image(images::ImageRef, images::ImageCommand),
@@ -1159,7 +1164,11 @@ impl Action {
             | Self::CompletionMove(target, ..)
             | Self::ChangeListScrolled(target, ..)
             | Self::DropHover(target, ..)
-            | Self::ClearCopied(target, ..) => Some(LocalScope::Card(target.card)),
+            | Self::ClearCopied(target, ..)
+            // A wheel turn over the viewer reports its zoom at input rate.
+            | Self::ImageZoomed(images::ViewerHost::Pane(target), _) => {
+                Some(LocalScope::Card(target.card))
+            }
             // Asking changes nothing, and an answer changes only what the
             // panes waiting on it say; releasing them is its own action.
             Self::PreparationAvailable
@@ -1333,6 +1342,8 @@ impl Action {
             Self::ViewerLoaded(..) => "ViewerLoaded",
             Self::ResumeImageViewer(..) => "ResumeImageViewer",
             Self::ImageFit(..) => "ImageFit",
+            Self::ImageZoom(..) => "ImageZoom",
+            Self::ImageZoomed(..) => "ImageZoomed",
             Self::ImageExternal(..) => "ImageExternal",
             Self::Image(..) => "Image",
             Self::ImageCopied(..) => "ImageCopied",
@@ -1529,11 +1540,14 @@ impl Action {
                 | Self::CloseImage(images::ViewerHost::Dialog)
                 | Self::ImageNext(images::ViewerHost::Dialog, _)
                 | Self::ImageFit(images::ViewerHost::Dialog)
+                | Self::ImageZoom(images::ViewerHost::Dialog, _)
                 | Self::ImageExternal(images::ViewerHost::Dialog)
                 | Self::Image(images::ImageRef::Viewer(images::ViewerHost::Dialog, _), _)
                 // A read finishing is no input, so it lands in any viewer.
                 | Self::ViewerLoaded(..)
                 | Self::ResumeImageViewer(..)
+                // Nor is the canvas reporting what it draws.
+                | Self::ImageZoomed(..)
                 | Self::ImageCopied(..)
         )
     }
@@ -22778,6 +22792,8 @@ impl Cagents {
             | Action::ViewerLoaded(..)
             | Action::ResumeImageViewer(..)
             | Action::ImageFit(_)
+            | Action::ImageZoom(..)
+            | Action::ImageZoomed(..)
             | Action::ImageExternal(_) => {
                 return self.image_viewer_action(&action).unwrap_or_else(Task::none);
             }

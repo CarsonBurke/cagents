@@ -35,6 +35,7 @@ pub fn find_options<'a, Message: Clone + 'static>(
         .map(|(option, selected, label, description)| {
             let control = super::field::checkbox(selected)
                 .label(label)
+                .name(description)
                 .on_toggle(move |value| on_toggle(option, value));
             crate::interaction::tooltip(control, description)
         }),

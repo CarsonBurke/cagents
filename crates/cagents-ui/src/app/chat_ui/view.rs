@@ -4831,9 +4831,9 @@ impl Runtime {
                     .into()
                 })
                 .or_else(|| {
-                    self.image_viewer.as_ref().map(|gallery| {
-                        gallery.pane_view(target, content_width, transcript_clearance)
-                    })
+                    self.image_viewer
+                        .as_ref()
+                        .map(|gallery| gallery.pane_view(target, transcript_clearance))
                 }),
         ));
         // A draft starting for its first message says so on the message

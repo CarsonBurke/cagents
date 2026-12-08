@@ -84,6 +84,12 @@ fn denial_control_id(card: CardId, tool: &str, retry: bool) -> widget::Id {
     )
 }
 
+/// The surface width below which the page tabs tighten their insets.
+const COMPACT_TABS: f32 = 360.0;
+
+/// Why a settings control can't act: the conversation can't take a change now.
+const UNAVAILABLE: &str = "The conversation can't take changes right now";
+
 impl Runtime {
     /// The enabled controls in the Blocked page's visual order. Settings
     /// pages use ordinary traversal through their editable fields instead.
@@ -160,30 +166,33 @@ impl Runtime {
             content.push(design::caption("Waiting for provider confirmation…").into());
         }
         if self.session.launch.provider == Provider::Claude && !self.is_draft() {
-            content.push(
-                widget::row::with_children(
-                    [
-                        (Page::Blocked, "Blocked"),
-                        (Page::Rules, "Rules"),
-                        (Page::Environment, "Auto context"),
-                    ]
-                    .into_iter()
-                    .map(|(page, label)| {
-                        widget::button::custom(design::caption(label))
-                            .id(page_control_id(target.card, page))
-                            .class(crate::ui_controls::control_style(
-                                self.permissions_form.page == page,
-                                None,
-                            ))
-                            .on_press(action(Action::PermissionPage(target, page)))
-                            .into()
-                    })
-                    .collect::<Vec<_>>(),
-                )
-                .spacing(step::GAP_XS)
-                .wrap()
-                .into(),
-            );
+            // Each page tab stays pressable, and so a stop in the page's
+            // keyboard order (see `permission_controls`).
+            content.push(crate::ui_controls::nested_view_tabs(
+                [
+                    (Page::Blocked, "Blocked", "Actions the provider blocked"),
+                    (Page::Rules, "Rules", "Tool rules for this conversation"),
+                    (
+                        Page::Environment,
+                        "Auto context",
+                        "Context for Auto's safety review",
+                    ),
+                ]
+                .into_iter()
+                .map(|(page, label, description)| {
+                    let selected = self.permissions_form.page == page;
+                    crate::ui_controls::ViewTab {
+                        label: label.into(),
+                        description: description.into(),
+                        count: None,
+                        selected,
+                        id: Some(page_control_id(target.card, page)),
+                        on_press: Some(action(Action::PermissionPage(target, page))),
+                    }
+                })
+                .collect(),
+                width < COMPACT_TABS,
+            ));
         }
         if self.permissions_form.page != Page::Blocked {
             content.extend(self.permission_settings_view(enabled));
@@ -252,16 +261,14 @@ impl Runtime {
             }
             details.push(
                 widget::row::with_children(vec![
-                    widget::button::custom(design::caption("Review retry"))
+                    crate::ui_controls::button::secondary("Review retry")
                         .id(denial_control_id(target.card, &denial.tool_use_id, true))
-                        .class(crate::ui_controls::control_style(false, None))
                         .on_press_maybe((enabled && denial.tool_input.is_some()).then(|| {
                             action(Action::PermissionRetry(target, denial.tool_use_id.clone()))
                         }))
                         .into(),
-                    widget::button::custom(design::caption("Dismiss"))
+                    crate::ui_controls::button::quiet("Dismiss")
                         .id(denial_control_id(target.card, &denial.tool_use_id, false))
-                        .class(crate::ui_controls::control_style(false, None))
                         .on_press_maybe(enabled.then(|| {
                             action(Action::PermissionDismiss(
                                 target,
@@ -346,15 +353,22 @@ impl Runtime {
     fn permission_settings_view(&self, enabled: bool) -> Vec<Element<'_, Message>> {
         let target = self.target;
         let form = &self.permissions_form;
-        let mut content = vec![design::caption("Changes apply to this running conversation. Rules from account, project and managed settings remain in effect.").into()];
-        content.push(
-            widget::button::custom(design::caption("Refresh settings"))
-                .class(crate::ui_controls::control_style(false, None))
-                .on_press_maybe(
-                    enabled.then(|| action(Action::Command(target, Command::RefreshPermissions))),
-                )
-                .into(),
-        );
+        let mut content = vec![
+            widget::row::with_children(vec![
+                design::caption("Changes apply to this running conversation. Rules from account, project and managed settings remain in effect.")
+                    .width(Length::Fill)
+                    .into(),
+                crate::ui_controls::icon_button(crate::ui_controls::Icon::Refresh, "Refresh settings")
+                    .on_press_maybe(
+                        enabled.then(|| action(Action::Command(target, Command::RefreshPermissions))),
+                    )
+                    .disabled_reason(UNAVAILABLE)
+                    .into(),
+            ])
+            .spacing(step::GAP_S)
+            .align_y(Alignment::Center)
+            .into(),
+        ];
         let Some(settings) = &self.snapshot.permissions else {
             content.push(design::caption("Permission settings have not loaded.").into());
             return content;
@@ -392,8 +406,8 @@ impl Runtime {
                 .into(),
             );
             content.push(
-                widget::button::custom(design::caption("Add rule for this conversation"))
-                    .class(crate::ui_controls::control_style(false, None))
+                crate::ui_controls::button::secondary("Add rule for this conversation")
+                    .icon(crate::ui_controls::Icon::Plus)
                     .on_press_maybe((enabled && !form.rule.trim().is_empty()).then(|| {
                         action(Action::PermissionSetting(
                             target,
@@ -421,18 +435,21 @@ impl Runtime {
                 ];
                 if rule.source == "flagSettings" {
                     row.push(
-                        widget::button::custom(design::caption("Remove"))
-                            .class(crate::ui_controls::control_style(false, None))
-                            .on_press_maybe(enabled.then(|| {
-                                action(Action::PermissionSetting(
-                                    target,
-                                    chat::PermissionSettingsUpdate::RemoveRule {
-                                        behavior: rule.behavior,
-                                        rule: rule.rule.clone(),
-                                    },
-                                ))
-                            }))
-                            .into(),
+                        crate::ui_controls::icon_button(
+                            crate::ui_controls::Icon::Delete,
+                            format!("Remove rule {}", rule.rule),
+                        )
+                        .disabled_reason(UNAVAILABLE)
+                        .on_press_maybe(enabled.then(|| {
+                            action(Action::PermissionSetting(
+                                target,
+                                chat::PermissionSettingsUpdate::RemoveRule {
+                                    behavior: rule.behavior,
+                                    rule: rule.rule.clone(),
+                                },
+                            ))
+                        }))
+                        .into(),
                     );
                 }
                 content.push(
@@ -453,8 +470,8 @@ impl Runtime {
                 .into(),
             );
             content.push(
-                widget::button::custom(design::caption("Add context for this conversation"))
-                    .class(crate::ui_controls::control_style(false, None))
+                crate::ui_controls::button::secondary("Add context for this conversation")
+                    .icon(crate::ui_controls::Icon::Plus)
                     .on_press_maybe((enabled && !form.environment.trim().is_empty()).then(|| {
                         action(Action::PermissionSetting(
                             target,
@@ -481,17 +498,21 @@ impl Runtime {
                 ];
                 if entry.source == "flagSettings" {
                     row.push(
-                        widget::button::custom(design::caption("Remove"))
-                            .class(crate::ui_controls::control_style(false, None))
-                            .on_press_maybe(enabled.then(|| {
-                                action(Action::PermissionSetting(
-                                    target,
-                                    chat::PermissionSettingsUpdate::RemoveEnvironment {
-                                        text: entry.text.clone(),
-                                    },
-                                ))
-                            }))
-                            .into(),
+                        crate::ui_controls::icon_button(
+                            crate::ui_controls::Icon::Delete,
+                            "Remove context",
+                        )
+                        .name(format!("Remove context {}", entry.text))
+                        .disabled_reason(UNAVAILABLE)
+                        .on_press_maybe(enabled.then(|| {
+                            action(Action::PermissionSetting(
+                                target,
+                                chat::PermissionSettingsUpdate::RemoveEnvironment {
+                                    text: entry.text.clone(),
+                                },
+                            ))
+                        }))
+                        .into(),
                     );
                 }
                 content.push(
