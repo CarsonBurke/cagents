@@ -7087,12 +7087,13 @@ fn a_refused_restart_draws_the_failed_pane_and_its_footer() {
     );
 }
 
-/// Retry of a shared pane in a device window leaves the decision to the
-/// device: a terminal lost with a live proof is recovered by the device's
-/// daemon, which launches the replacement from the pane's captured source,
-/// and an ended one is relaunched through the capture-checked shared spawn
-/// on the device's daemon, the one the window uses. Neither looks for this
-/// computer's daemon lock or scans its processes.
+/// Which route a start takes. In a device window, Retry of a terminal lost
+/// with a live proof goes to the device's recovery, which launches the
+/// replacement from a shared pane's captured source. An ended one is
+/// reconciled from the window, whose launch of a shared pane goes through the
+/// capture-checked shared spawn on the daemon the window uses, the device's.
+/// This checks the route only: `shared` stands for `attaches_as_shared`,
+/// and the capture itself is decided separately from `pane_is_shared`.
 #[test]
 fn a_shared_device_retry_is_decided_by_the_device() {
     let CardKind::Terminal(live) = restored_live_terminal("/bin/sh").kind else {
