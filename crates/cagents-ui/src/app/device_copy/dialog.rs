@@ -200,7 +200,7 @@ impl Cagents {
     }
 
     /// Where the keyboard goes once a choice about the copy `chose` took its
-    /// banner from the device dialog: the first choice of the banner that
+    /// banner from the device dialog: the first safe choice of the banner that
     /// took its place among those `waiting` showed, or, with none left, the
     /// dialog's directory field. Nowhere while the banner stays, or for a
     /// copy that had none.
@@ -215,7 +215,11 @@ impl Cagents {
             if id == chose {
                 return None;
             }
-            let (_, _, _, choice) = self.device_copy_choices(id).into_iter().next()?;
+            // Never one that throws edits away at a second Return.
+            let (_, _, _, choice) = self
+                .device_copy_choices(id)
+                .into_iter()
+                .find(|&(_, _, _, choice)| choice != "discard-confirm")?;
             Some(banner_choice_id(id, choice))
         };
         let position = waiting
@@ -305,7 +309,7 @@ impl Cagents {
         .row_spacing(space::XS as u16);
         let explanation = design::body(format!(
             "Keeping {device}'s version loses the lines only in this computer's copy; saving \
-             this computer's version loses the lines only in {device}'s."
+             this computer's version loses the lines only in {device}'s version."
         ))
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
         let width = size.width.min(diff::MAX_WIDTH);
@@ -774,6 +778,19 @@ mod tests {
             app.device_copy_focus_after(compared, &[]),
             None,
             "a copy without a banner had no choice there"
+        );
+
+        // Nor onto a choice that throws edits away at a second Return.
+        let (asked, _e) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        app.device_copies.get_mut(&asked).unwrap().state = State::Failed {
+            failure: Failure::Refused("refused".into()),
+            discard: true,
+        };
+        let waiting = app.device_copies_waiting();
+        round(&mut app, Message::DeviceCopy(Event::KeepDevice(beside))).await;
+        assert_eq!(
+            app.device_copy_focus_after(beside, &waiting),
+            Some(banner_choice_id(asked, "keep-edits"))
         );
     }
 
