@@ -264,13 +264,18 @@ impl LifecycleManager {
                 )
                 .chain(prefetch.iter().map(|card| (card, false)))
         };
+        // Cards that take no slot never wait for one, wherever they come in
+        // the order the budgeted pass below can stop at.
+        let waking: Vec<_> = candidates()
+            .map(|(card, _)| *card)
+            .filter(|card| self.unbudgeted.contains(card) && self.is_cold(card))
+            .collect();
+        for card in waking {
+            self.hydrate(card, &mut actions);
+        }
         let mut preemptible = None;
         for (card, on_screen) in candidates() {
             if !self.is_cold(card) {
-                continue;
-            }
-            if self.unbudgeted.contains(card) {
-                self.hydrate(*card, &mut actions);
                 continue;
             }
             if self.hot.len() >= self.budget.max_hot_cards {
@@ -790,6 +795,41 @@ mod tests {
             manager.state(terminal).unwrap().1,
             &Residency::Hydrating { epoch: 1 }
         );
+    }
+
+    #[test]
+    fn unbudgeted_cards_wake_when_budgeted_cards_fill_the_budget_first() {
+        let now = Instant::now();
+        let mut manager = LifecycleManager::new(LifecycleBudget {
+            max_hot_cards: 1,
+            offscreen_grace: Duration::from_secs(30),
+        });
+        let terminal = CardId::new();
+        manager.register(terminal, Exposure::Visible, Residency::Hot, now);
+        let waiting = CardId::new();
+        manager.register(waiting, Exposure::Visible, Residency::Hibernated, now);
+        let editor = CardId::new();
+        manager.register_unbudgeted(editor, Exposure::Visible, Residency::Hibernated, now);
+        let prefetch = CardId::new();
+        manager.register(prefetch, Exposure::Prefetch, Residency::Hibernated, now);
+        let editor_prefetch = CardId::new();
+        manager.register_unbudgeted(
+            editor_prefetch,
+            Exposure::Prefetch,
+            Residency::Hibernated,
+            now,
+        );
+
+        let actions = manager.reconcile_focused_in_flight(
+            &HashSet::from([terminal, waiting, editor]),
+            &HashSet::new(),
+            &HashSet::from([prefetch, editor_prefetch]),
+            Some(terminal),
+            now,
+        );
+        let woken: HashSet<_> = hydrated(&actions).into_iter().collect();
+        assert_eq!(woken, HashSet::from([editor, editor_prefetch]));
+        assert!(hibernated(&actions).is_empty());
     }
 
     fn hibernated(actions: &[LifecycleAction]) -> Vec<CardId> {
