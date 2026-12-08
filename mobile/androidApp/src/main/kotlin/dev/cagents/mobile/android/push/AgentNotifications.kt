@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.service.notification.StatusBarNotification
@@ -132,6 +133,17 @@ class AgentNotifications(
     }
 
     /**
+     * The person swiped away the agent's notification tagged [tag], or with
+     * none, the summary: it no longer shows, even if Android hadn't listed it
+     * yet, so its summary and notice may go too.
+     */
+    @Synchronized
+    fun dismissed(tag: String?) {
+        if (tag != null) settling.gone(tag)
+        reconcile()
+    }
+
+    /**
      * Says an agent needs the person without saying which, when a wake
      * said so and the phone couldn't reach the computer to ask. It says
      * nothing more on the lock screen either.
@@ -228,10 +240,12 @@ class AgentNotifications(
             .forEach { manager.cancel(it.tag, it.id) }
         val sessions = listed.mapTo(HashSet()) { it.session }
         val unlisted = settling.current().mapNotNull { (tag, recent) ->
-            tag.takeIf { it.startsWith(prefix) }
-                ?.removePrefix(prefix)
-                ?.takeIf { it !in sessions }
-                ?.let { PostedAlert(it, recent.key) }
+            if (!tag.startsWith(prefix)) {
+                manager.cancel(tag, recent.id)
+                settling.gone(tag)
+                return@mapNotNull null
+            }
+            tag.removePrefix(prefix).takeIf { it !in sessions }?.let { PostedAlert(it, recent.key) }
         }
         return listed + unlisted
     }
@@ -275,7 +289,7 @@ class AgentNotifications(
             .apply { session.activeAt?.let { setWhen(minOf(it, System.currentTimeMillis())).setShowWhen(true) } }
             .setAutoCancel(true)
             .setContentIntent(ConversationLinks.pendingIntent(context, computer, session.id))
-            .setDeleteIntent(dismissed())
+            .setDeleteIntent(onDismissed(tag(computer, session.id)))
             .addExtras(Bundle().apply { putString(KEY, alert.key) })
             .build()
         val tag = tag(computer, session.id)
@@ -310,7 +324,7 @@ class AgentNotifications(
                     .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
                     .setOnlyAlertOnce(true)
                     .setContentIntent(openApp())
-                    .setDeleteIntent(dismissed())
+                    .setDeleteIntent(onDismissed())
                     .setAutoCancel(true)
                     .build(),
             )
@@ -372,11 +386,16 @@ class AgentNotifications(
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    /** Tells the app the person swiped a notification away; see [NotificationDismissedReceiver]. */
-    private fun dismissed(): PendingIntent = PendingIntent.getBroadcast(
+    /**
+     * Tells the app the person swiped a notification away, an agent's by
+     * its [tag]; see [NotificationDismissedReceiver]. The tag is the
+     * intent's data, so each agent's is an intent of its own.
+     */
+    private fun onDismissed(tag: String? = null): PendingIntent = PendingIntent.getBroadcast(
         context,
         0,
-        Intent(context, NotificationDismissedReceiver::class.java),
+        Intent(context, NotificationDismissedReceiver::class.java)
+            .apply { if (tag != null) data = Uri.fromParts(DISMISSED_SCHEME, tag, null) },
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
@@ -402,6 +421,9 @@ class AgentNotifications(
         private val CHROME = setOf(SUMMARY, LOCKED_NOTICE)
 
         private const val KEY = "dev.cagents.mobile.alert"
+
+        /** The data of an agent's delete intent, which carries its tag. */
+        const val DISMISSED_SCHEME = "cagents-dismissed"
 
         /** Longer than Android holds a new notification back for its notification assistant. */
         private const val SETTLE_MILLIS = 2_000L

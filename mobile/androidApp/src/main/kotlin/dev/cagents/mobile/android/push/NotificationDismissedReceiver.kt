@@ -13,7 +13,10 @@ import dev.cagents.mobile.android.graph
 class NotificationDismissedReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         try {
-            context.applicationContext.graph.agentNotifications.reconcile()
+            val tag = intent.data
+                ?.takeIf { it.scheme == AgentNotifications.DISMISSED_SCHEME }
+                ?.schemeSpecificPart
+            context.applicationContext.graph.agentNotifications.dismissed(tag)
         } catch (e: RuntimeException) {
             Log.w("cagents-push", "Couldn't bring the notifications in line after a dismissal", e)
         }
