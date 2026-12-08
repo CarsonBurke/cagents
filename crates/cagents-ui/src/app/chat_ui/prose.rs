@@ -1181,7 +1181,10 @@ mod tests {
         cached.flow_revision = CachedItem::next_revision();
         let reflowed = keys(&cached);
         assert!(
-            reflowed.iter().zip(&recoloured).all(|(new, old)| new != old),
+            reflowed
+                .iter()
+                .zip(&recoloured)
+                .all(|(new, old)| new != old),
             "a layout that arrives builds the blocks again"
         );
     }
