@@ -1909,7 +1909,18 @@ fn serve(control: UnixStream) -> i32 {
             }
         };
         if let (Some(parser_size), Some(history)) = (baseline, &history) {
+            // Planned carry draws its screen at the live PTY size. If a
+            // prior resize split the two sizes, that image is still usable
+            // for carry but is not an exact baseline for a later replay.
             if let Some(size) = parser_size
+                && master_size(master).is_ok_and(|pty| {
+                    pty.cols == size.columns
+                        && pty.rows == size.rows
+                        && u32::from(pty.pixel_width)
+                            == u32::from(pty.cols).saturating_mul(size.cell_width_px)
+                        && u32::from(pty.pixel_height)
+                            == u32::from(pty.rows).saturating_mul(size.cell_height_px)
+                })
                 && replay.screen.len() <= History::MAX_SCREEN_ENCODING
                 && let Ok(bytes) = STANDARD.decode(&replay.screen)
             {

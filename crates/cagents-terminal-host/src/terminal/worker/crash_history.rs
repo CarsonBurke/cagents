@@ -187,7 +187,7 @@ impl History {
 
     pub(super) fn available(&self) -> Option<usize> {
         let header = self.header();
-        if header.invalid.load(Ordering::Acquire) || header.reading.load(Ordering::Acquire) {
+        if header.reading.load(Ordering::Acquire) || header.invalid.load(Ordering::Acquire) {
             return None;
         }
         let length = header.length.load(Ordering::Acquire);
