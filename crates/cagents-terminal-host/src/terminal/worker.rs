@@ -5,6 +5,7 @@ mod close_processes;
 #[cfg(test)]
 mod close_tests;
 mod conversation_reports;
+mod crash_history;
 #[cfg(test)]
 mod event_dispatch_tests;
 pub(crate) mod holder;
@@ -469,6 +470,7 @@ enum Effect {
 /// the final parser state of this batch.
 #[derive(Default)]
 struct Effects {
+    replaying: bool,
     ordered: Vec<Effect>,
     bell: bool,
     title: Option<usize>,
@@ -3675,6 +3677,8 @@ struct Worker {
     /// Size the widget last asked for; the size a resumed or upgraded terminal
     /// is rebuilt with.
     current_size: TerminalSize,
+    crash_history: Option<Arc<crash_history::History>>,
+    history_offset: usize,
     /// Sizes actually in effect. A failed ioctl must never be remembered as
     /// applied: the widget re-sends the same steady-state size, and a cached
     /// failure would short-circuit that retry and leave the child on its old
@@ -3823,7 +3827,10 @@ impl Worker {
             .on_pty_write({
                 let effects = Rc::clone(&effects);
                 move |_terminal, bytes| {
-                    effects.borrow_mut().push(Effect::PtyWrite(bytes.to_vec()));
+                    let mut effects = effects.borrow_mut();
+                    if !effects.replaying {
+                        effects.push(Effect::PtyWrite(bytes.to_vec()));
+                    }
                 }
             })
             .map_err(|error| format!("register PTY response effect: {error}"))?;
@@ -3958,9 +3965,11 @@ impl Worker {
             .then(|| RootIdentity::launch_executable(&command))
             .flatten();
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
+        let mut applied_parser_size = current_size;
+        let mut history_offset = 0;
         let (held, output, redraw_on_promotion) = match &config.adoption {
             Some(socket) => {
-                let adopted = if parked {
+                let mut adopted = if parked {
                     holder::attach_parked(socket, child_exit_tx, config.holder_recovery.clone())?
                         .prepare_worker()
                 } else {
@@ -3970,8 +3979,58 @@ impl Worker {
                 // Drawing the screen again is not news, except for the title
                 // it sets: whatever it provoked, a reply or a bell, happened
                 // when its predecessor drew it.
-                terminal.vt_write(&adopted.screen);
-                effects.borrow_mut().retain_title();
+                effects.borrow_mut().replaying = true;
+                let history = adopted.held.history.as_deref();
+                let replayed = history
+                    .filter(|_| adopted.replay_history)
+                    .and_then(|history| match history.replay(&mut terminal) {
+                        Ok(replayed) => Some(replayed),
+                        Err(error) => {
+                            tracing::warn!(%error, "terminal history could not be replayed");
+                            history.invalidate();
+                            None
+                        }
+                    });
+                if let Some((offset, size, mut unread)) = replayed {
+                    history_offset = offset;
+                    applied_parser_size = size;
+                    if !unread.is_empty() {
+                        unread.append(&mut adopted.output);
+                        adopted.output = unread;
+                    }
+                } else {
+                    if adopted.replay_history {
+                        adopted.screen_lost = true;
+                        terminal.vt_write(b"\x18\x1bc");
+                        terminal
+                            .resize(
+                                current_size.columns,
+                                current_size.rows,
+                                current_size.cell_width_px,
+                                current_size.cell_height_px,
+                            )
+                            .map_err(|error| {
+                                format!("reset terminal after an unreplayable history: {error}")
+                            })?;
+                    }
+                    if adopted.screen_lost
+                        && (adopted.screen.is_empty() || adopted.held.child.unreaped())
+                    {
+                        lost_output_marker(&mut terminal, !adopted.screen.is_empty())?;
+                    }
+                    terminal.vt_write(&adopted.screen);
+                    history_offset = adopted
+                        .held
+                        .history
+                        .as_ref()
+                        .and_then(|history| history.available())
+                        .unwrap_or_default();
+                }
+                {
+                    let mut effects = effects.borrow_mut();
+                    effects.replaying = false;
+                    effects.retain_title();
+                }
                 if adopted.screen_lost && !parked {
                     // A crash has no emulator snapshot. Nudge full-screen
                     // clients to redraw on their surviving controlling PTY.
@@ -4141,7 +4200,12 @@ impl Worker {
         }
         // Output an adopted terminal produced between daemons comes first, as
         // any other output would.
-        let reader = Reader::prepare(&held.master, config.pty_capacity, output)?;
+        let reader = Reader::prepare(
+            &held.master,
+            config.pty_capacity,
+            output,
+            held.history.clone(),
+        )?;
 
         let transcript_options = session.transcript_path.map(|path| TranscriptOptions {
             path,
@@ -4249,7 +4313,9 @@ impl Worker {
             synchronized_since: None,
             current_size,
             applied_pty_size: current_size,
-            applied_parser_size: current_size,
+            applied_parser_size,
+            crash_history: held.history,
+            history_offset,
             commands,
             pty_rx: reader.output,
             events,
@@ -4316,6 +4382,12 @@ impl Worker {
         #[cfg(not(any(test, feature = "test-support")))]
         let retained = self.holder.commit_adoption().err();
         let mut retained = retained;
+        if retained.is_none() && self.applied_parser_size != self.current_size {
+            // A daemon can die between resizing the PTY and its parser.
+            // Replay the original geometry first, then match the live PTY
+            // before processing any unread or detached output.
+            self.resize(self.current_size);
+        }
         if retained.is_none()
             && let Some(start) = self.reader.as_mut().and_then(|reader| reader.start.take())
             && start.send(()).is_err()
@@ -4744,6 +4816,9 @@ impl Worker {
                 reader.done.recv_timeout(READER_SHUTDOWN_GRACE),
                 Err(RecvTimeoutError::Timeout)
             ) {
+                if let Some(history) = &self.crash_history {
+                    history.invalidate();
+                }
                 tracing::warn!(terminal_id = %self.terminal_id, "PTY reader cancellation timed out");
             }
         }
@@ -4971,6 +5046,10 @@ impl Worker {
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
         self.terminal.vt_write(&bytes);
+        if let Some(history) = &self.crash_history {
+            self.history_offset = self.history_offset.saturating_add(bytes.len());
+            history.consumed(self.history_offset);
+        }
         if let Some(started) = parse_started {
             tracing::trace!(target: "cagents::terminal_pipeline", stage = "parse",
                 terminal_id = %self.terminal_id, bytes = bytes.len(),
@@ -5382,6 +5461,9 @@ impl Worker {
                     match apply_theme(&mut self.terminal, theme) {
                         Ok(()) => {
                             self.theme.set(theme);
+                            if let Some(history) = &self.crash_history {
+                                history.invalidate();
+                            }
                             if self
                                 .terminal
                                 .mode(Mode::COLOR_SCHEME_REPORT)
@@ -5421,6 +5503,9 @@ impl Worker {
             }
             Command::Hide => self.set_hidden(),
             Command::ClearScrollback => {
+                if let Some(history) = &self.crash_history {
+                    history.clear(self.history_offset);
+                }
                 self.terminal.vt_write(b"\x1b[3J");
                 self.publish_snapshot(true);
             }
@@ -5614,11 +5699,19 @@ impl Worker {
             ) {
                 Ok(()) => {
                     self.applied_parser_size = size;
+                    if let Some(history) = &self.crash_history {
+                        history.resize(self.history_offset, size);
+                    }
                     // The parser ends an update when it resizes; the next one
                     // gets its own full hold.
                     self.synchronized_since = None;
                 }
-                Err(error) => self.error("resize terminal", error.to_string()),
+                Err(error) => {
+                    if let Some(history) = &self.crash_history {
+                        history.invalidate();
+                    }
+                    self.error("resize terminal", error.to_string());
+                }
             }
         }
         self.current_size = size;
@@ -6113,8 +6206,10 @@ impl Worker {
             // Formatting can leave the parser in the primary screen even
             // when the holder refuses to detach.
             self.viewport_cache.clear();
-            carry::screen(&mut self.terminal, holder::MAX_SCREEN)
-                .and_then(|screen| self.holder.detach(socket, &screen))?;
+            carry::screen(&mut self.terminal, holder::MAX_SCREEN).and_then(|screen| {
+                self.holder
+                    .detach(socket, &screen, Some(self.applied_parser_size))
+            })?;
             self.carried = true;
             self.complete_input_handoff();
             Ok(Carried {
@@ -6157,7 +6252,12 @@ impl Worker {
                 return Ok(false);
             }
         }
-        let reader = Reader::start(&self.master, self.pty_capacity, Vec::new())?;
+        let reader = Reader::start(
+            &self.master,
+            self.pty_capacity,
+            Vec::new(),
+            self.crash_history.clone(),
+        )?;
         self.reader = Some(reader.task);
         self.pty_rx = reader.output;
         self.pty_eof = false;
@@ -7984,6 +8084,22 @@ fn terminal_environment(command: &mut CommandBuilder) {
     command.env("COLORTERM", "truecolor");
     command.env("TERM_PROGRAM", "cagents");
     command.env("TERM_PROGRAM_VERSION", crate::version());
+}
+
+/// Keep a recovery gap visible on a clean screen. When the holder also
+/// retained an older screen, place the marker in scrollback before restoring it.
+fn lost_output_marker(terminal: &mut Terminal<'_>, has_screen: bool) -> Result<(), String> {
+    terminal.vt_write(
+        b"\x1b[2mEarlier terminal output was not kept when cagents restarted.\x1b[0m\r\n",
+    );
+    if has_screen {
+        let rows = terminal.rows().map_err(|error| error.to_string())?;
+        for _ in 0..rows {
+            terminal.vt_write(b"\r\n");
+        }
+        terminal.vt_write(b"\x1b[H");
+    }
+    Ok(())
 }
 
 fn pty_size(size: TerminalSize) -> PtySize {
