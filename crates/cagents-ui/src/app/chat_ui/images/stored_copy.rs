@@ -68,12 +68,15 @@ fn keep_in(
     };
     crate::secure_file::prepare_private_directory(directory).map_err(storage)?;
     let copy = directory.join(format!("{digest}.{extension}"));
-    if holds(&copy, bytes) {
-        // Opened again: kept as long again as a new copy would be.
-        if let Ok(file) = std::fs::File::open(&copy) {
-            let _ = file.set_modified(now);
-        }
-    } else {
+    // Opened again: kept as long again as a new copy would be. Refreshed
+    // before it is checked, so another open's pruning can't remove a copy
+    // this open has just found whole.
+    if std::fs::symlink_metadata(&copy).is_ok_and(|metadata| metadata.is_file())
+        && let Ok(file) = std::fs::File::open(&copy)
+    {
+        let _ = file.set_modified(now);
+    }
+    if !holds(&copy, bytes) {
         write(directory, &copy, bytes, now).map_err(storage)?;
     }
     prune(directory, &copy, bytes.len() as u64, now);
