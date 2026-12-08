@@ -16,6 +16,7 @@ import dev.cagents.mobile.android.ui.markdownBlocks
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private val bullet = ListMarker.Bullet
@@ -281,6 +282,47 @@ class MarkdownTest {
     }
 
     @Test
+    fun nulAtTheStartOfALineIsText() {
+        val text = "\u0000first\n\u0000second\n\n> > \u0000marked\n\u0000lazy\n\n```\n\u0000code\n```"
+        val expected = listOf(
+            Paragraph("\u0000first \u0000second"),
+            Quote(listOf(Quote(listOf(Paragraph("\u0000marked \u0000lazy"))))),
+            Code("\u0000code"),
+        )
+        val markdown = IncrementalMarkdown()
+        for (end in 1..text.length) markdown.blocks(text.substring(0, end))
+        assertEquals(expected, markdown.blocks(text, finished = true))
+        assertEquals(expected, markdownBlocks(text, finished = true))
+    }
+
+    @Test
+    fun streamingALongQuoteParsesOnlyNewLinesAndTheTail() {
+        val markdown = IncrementalMarkdown()
+        val stable = "> # Note\n> first paragraph\n>\n"
+        val initial = markdown.blocks(stable)
+        val note = (initial.single() as Quote).blocks.first()
+        var text = stable + "> > nested\n"
+        val lineCount = 400
+        repeat(lineCount) { line ->
+            text += if (line % 2 == 0) "unmarked $line" else "> > marked $line"
+            markdown.blocks(text)
+            text += "\n"
+            markdown.blocks(text)
+        }
+
+        val result = markdown.blocks(text)
+        assertEquals(markdownBlocks(text), result)
+        assertSame(note, (result.single() as Quote).blocks.first())
+        assertEquals(listOf(Quote(listOf(Heading(1, "Note"), Paragraph("first paragraph")))), initial)
+        // At most three readers per line (outer, quote, nested quote), once
+        // for its preview and once for its newline, plus the blank tail.
+        assertTrue(markdown.parsedLines <= 7 * lineCount + 20, "${markdown.parsedLines} line parses")
+
+        text += "> >\n> # End\n\nAfter"
+        assertEquals(markdownBlocks(text, finished = true), markdown.blocks(text, finished = true))
+    }
+
+    @Test
     fun tableColumnsGiveUpRoomWidestFirstBeforeScrolling() {
         // Fits: each as wide as it wants.
         assertContentEquals(intArrayOf(100, 50), fitColumns(intArrayOf(100, 50), intArrayOf(40, 50), 300))
@@ -367,6 +409,13 @@ class MarkdownTest {
         assertEquals(markdownBlocks("Oth"), markdown.blocks("Oth"))
         markdown.blocks("- a\n  - b\n")
         assertEquals(markdownBlocks("- a\n- c"), markdown.blocks("- a\n- c"))
+
+        markdown.blocks("a\r")
+        markdown.blocks("a\rpartial")
+        assertEquals(markdownBlocks("a\r\nb"), markdown.blocks("a\r\nb"))
+        val suppliedTogether = IncrementalMarkdown()
+        suppliedTogether.blocks("a\rpartial")
+        assertEquals(markdownBlocks("a\r\nb"), suppliedTogether.blocks("a\r\nb"))
     }
 
     private companion object {

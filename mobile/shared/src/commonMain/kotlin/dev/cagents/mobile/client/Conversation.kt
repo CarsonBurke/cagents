@@ -5,6 +5,7 @@ import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.ConversationUpdate
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.TextAppend
 
 /**
@@ -29,6 +30,8 @@ data class Conversation(
     val stale: Boolean = false,
     /** The last catalog the watch sent; a reset without one means a computer that sends none. */
     val catalog: Catalog = Catalog(),
+    /** Assistant prose still arriving, even when a steering message follows it. */
+    val streamingTextId: String? = null,
 ) {
     /** The result of applying an update: the next conversation, and whether it fell out of step. */
     data class Applied(val conversation: Conversation, val desynced: Boolean)
@@ -76,6 +79,7 @@ data class Conversation(
                 readCheckpoint = if (update.reset) update.readCheckpoint else readCheckpoint,
                 stale = stale && !update.reset,
                 catalog = update.catalog ?: if (update.reset) Catalog() else catalog,
+                streamingTextId = nextStreamingTextId(update, placed),
             ),
             desynced = false,
         )
@@ -101,9 +105,34 @@ data class Conversation(
             next[at] = appended(next[at], append) ?: return Applied(this, desynced = true)
         }
         return Applied(
-            copy(state = update.state, items = next, loaded = true, ended = null, catalog = update.catalog ?: catalog),
+            copy(
+                state = update.state,
+                items = next,
+                loaded = true,
+                ended = null,
+                catalog = update.catalog ?: catalog,
+                streamingTextId = nextStreamingTextId(update, next),
+            ),
             desynced = false,
         )
+    }
+
+    private fun nextStreamingTextId(update: ConversationUpdate, next: List<Item>): String? {
+        if (!update.state.busy) return null
+        val candidate = next.lastOrNull { it.role != Role.User } ?: return null
+        val text = candidate.body as? ItemBody.Text ?: return null
+        if (candidate.role != Role.Assistant || text.thinking) return null
+
+        // A steer is sent as a user item and may follow an answer that keeps
+        // receiving deltas at its original position. Keep that answer live.
+        if (state.busy && streamingTextId == candidate.id) return candidate.id
+        if (update.appends.any { it.id == candidate.id }) return candidate.id
+        if (update.reset) return candidate.id.takeIf { candidate === next.last() }
+
+        // A busy update can arrive before a new turn's prompt. Require new
+        // assistant content so the previous turn's answer does not go live again.
+        val previous = items.lastOrNull { it.role != Role.User }
+        return candidate.id.takeIf { candidate != previous && update.items.any { it.id == candidate.id } }
     }
 
     /** [held] with [append]'s text added, or null when it doesn't follow on from the held text. */
