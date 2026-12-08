@@ -378,6 +378,7 @@ pub(super) const CENSUS_PAGE_BY_BOOT: &str = "SELECT actor,ownership FROM native
 /// whose ownership is not JSON, which decoding then refuses.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::host) enum ActorCensus<'a> {
+    #[cfg(test)]
     Every,
     /// Rows recording this allocation as their source.
     Allocation(crate::model::TerminalId),
@@ -682,24 +683,14 @@ impl Registry {
             .transpose()
     }
 
-    /// Bounded keyset pages, including retired owners. Under the caller's
-    /// account reservation, walk until an empty page; truncation is never a
-    /// complete census. Unregistered/legacy discovery remains a separate error.
+    /// Unfiltered census for assertions that span boots and allocations.
+    #[cfg(test)]
     pub(in crate::host) fn native_actor_ownerships(
         &self,
         after: Option<Uuid>,
         limit: usize,
     ) -> Result<Vec<NativeActorOwnership>, String> {
-        self.native_actor_ownerships_for_start(after, limit)
-            .map_err(|error| error.to_string())
-    }
-
-    pub(in crate::host) fn native_actor_ownerships_for_start(
-        &self,
-        after: Option<Uuid>,
-        limit: usize,
-    ) -> Result<Vec<NativeActorOwnership>, SetupError> {
-        self.native_actor_ownership_page(after, limit, ActorCensus::Every)
+        self.native_actor_ownerships_in(after, limit, ActorCensus::Every)
     }
 
     /// [`Self::native_actor_ownership_page`] for callers that report text.
@@ -727,6 +718,7 @@ impl Registry {
         }
         let after = after.map(|id| id.to_string()).unwrap_or_default();
         let (sql, key) = match census {
+            #[cfg(test)]
             ActorCensus::Every => (
                 "SELECT actor,ownership FROM native_actor_ownerships
                  WHERE actor>?1 AND ?3 IS NULL ORDER BY actor LIMIT ?2",
@@ -1052,7 +1044,7 @@ pub(super) mod tests {
             Err(SetupError::Unavailable(_))
         ));
         assert!(matches!(
-            registry.native_actor_ownerships_for_start(None, 128),
+            registry.native_actor_ownership_page(None, 128, ActorCensus::Boot(&owner.boot)),
             Err(SetupError::Unavailable(_))
         ));
         assert!(matches!(
@@ -1079,7 +1071,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             registry
-                .native_actor_ownerships_for_start(None, 128)
+                .native_actor_ownership_page(None, 128, ActorCensus::Boot(&owner.boot))
                 .unwrap()
                 .len(),
             1
@@ -1128,7 +1120,7 @@ pub(super) mod tests {
             Err(SetupError::Invalid(_))
         ));
         assert!(matches!(
-            registry.native_actor_ownerships_for_start(None, 128),
+            registry.native_actor_ownership_page(None, 128, ActorCensus::Boot(&owner.boot)),
             Err(SetupError::Invalid(_))
         ));
         assert!(matches!(
