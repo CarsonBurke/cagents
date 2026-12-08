@@ -8718,6 +8718,13 @@ mod tests {
     /// Whether `task` focuses `control`, as the window would carry it out
     /// with `control` mounted and unfocused.
     fn focuses(task: Task<Message>, control: &widget::Id) -> bool {
+        focuses_while(task, control, false)
+    }
+
+    /// Whether `task` focuses `control`, as the window would carry it out
+    /// with `control` mounted and unfocused beside another control, which
+    /// holds the keyboard if `held_elsewhere`.
+    fn focuses_while(task: Task<Message>, control: &widget::Id, held_elsewhere: bool) -> bool {
         use iced::advanced::widget::operation::{Focusable, Outcome};
         use iced::futures::{FutureExt, StreamExt};
         struct Control(bool);
@@ -8736,11 +8743,14 @@ mod tests {
             return false;
         };
         let mut asked = Control(false);
+        let mut elsewhere = Control(held_elsewhere);
+        let other = widget::Id::new("ceditor.test.elsewhere");
         while let Some(Some(action)) = stream.next().now_or_never() {
             let iced::runtime::Action::Widget(mut operation) = action else {
                 continue;
             };
             loop {
+                operation.focusable(Some(&other), iced::Rectangle::default(), &mut elsewhere);
                 operation.focusable(Some(control), iced::Rectangle::default(), &mut asked);
                 match operation.finish() {
                     Outcome::Chain(next) => operation = next,
@@ -8780,31 +8790,53 @@ mod tests {
 
     /// When the last notice clears on its own while the popover is open,
     /// "Dismiss notices" goes, and the keyboard that was on it lands on the
-    /// popover's close button rather than nowhere. While a notice remains,
-    /// or once the popover is closed, focus is left alone.
+    /// popover's close button rather than nowhere. Focus already elsewhere
+    /// stays there, and while a notice remains, or once the popover is
+    /// closed, focus is left alone.
     #[test]
     fn the_keyboard_moves_to_close_when_dismiss_notices_goes() {
         let close = widget::Id::new(NOTICES_CLOSE_ID);
-        let mut app = editor();
-        app.notice = Some("Pushing needs your approval".into());
-        drop(app.update(Message::Notices));
-        assert!(app.notices_open);
+        // A Git operation that finishes cleanly clears the last notice.
+        let finished = |app: &mut Editor, id| {
+            app.tab_mut(id).unwrap().mutation = Some(MutationKind::Stage);
+            app.update(Message::Mutation(
+                id,
+                Ok(MutationOutcome::Applied { paths: Vec::new() }),
+            ))
+        };
+        let open = |notice: &str| {
+            let mut app = editor();
+            let id = add(&mut app, "/workspace", None);
+            app.notice = Some(notice.into());
+            drop(app.update(Message::Notices));
+            assert!(app.notices_open);
+            (app, id)
+        };
+
+        let (mut app, id) = open("Pushing needs your approval");
+        let task = finished(&mut app, id);
+        assert!(!app.has_notices());
+        assert!(app.notices_open, "the popover stays open on No notices");
+        assert!(focuses(task, &close));
+
+        let (mut app, id) = open("Pushing needs your approval");
         assert!(
-            !focuses(app.keep_focus_in_emptied_notices(app.has_notices()), &close),
+            !focuses_while(finished(&mut app, id), &close, true),
+            "the keyboard is already elsewhere, such as in the editor"
+        );
+
+        let (mut app, id) = open("Pushing needs your approval");
+        app.tab_mut(id).unwrap().lsp_error = Some("rust-analyzer exited".into());
+        assert!(
+            !focuses(finished(&mut app, id), &close),
             "a notice is left, and Dismiss notices with it"
         );
-        // As a finished Git operation that brings no notice of its own
-        // clears the last one.
-        app.notice = None;
-        assert!(app.notices_open, "the popover stays open on No notices");
-        assert!(focuses(app.keep_focus_in_emptied_notices(true), &close));
+
+        let (mut app, id) = open("Pushing needs your approval");
+        drop(app.update(Message::Notices));
+        assert!(!app.notices_open);
         assert!(
-            !focuses(app.keep_focus_in_emptied_notices(false), &close),
-            "nothing went"
-        );
-        app.notices_open = false;
-        assert!(
-            !focuses(app.keep_focus_in_emptied_notices(true), &close),
+            !focuses(finished(&mut app, id), &close),
             "the popover is closed"
         );
     }

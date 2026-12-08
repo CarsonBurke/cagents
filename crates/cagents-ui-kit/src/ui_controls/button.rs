@@ -128,8 +128,8 @@ impl<'a, Message> Button<'a, Message> {
     }
 
     /// Why the button can't be pressed while it has no press message, such
-    /// as an empty field it would submit: a tooltip says this on hover and
-    /// focus, and it is the button's accessible description. Ignored while
+    /// as an empty field it would submit: a tooltip says this on hover, and
+    /// it is the button's accessible description. Ignored while
     /// the button can be pressed, as is the same code on an
     /// [`IconButton`](super::IconButton).
     pub fn disabled_reason(mut self, reason: impl Into<Cow<'a, str>>) -> Self {
@@ -198,6 +198,10 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             width,
             id,
         } = button;
+        // A button given a reason keeps the reason's tooltip wrapper while
+        // it can be pressed too, so turning disabled doesn't rebuild it and
+        // drop the keyboard from it.
+        let explains = disabled_reason.is_some();
         let disabled_reason = DisabledReason::new(disabled_reason, on_press.is_some());
         // The glyph and label move as one, so they never part. A quiet
         // button led by a glyph reads as a line of text, such as a
@@ -251,7 +255,13 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             button = button.description(description);
         }
         // A text button's label names it, so only a reason has a tooltip.
-        disabled_reason.wrap(button.name(name).into(), std::convert::identity)
+        disabled_reason.wrap(button.name(name).into(), |button| {
+            if explains {
+                crate::interaction::tipless_tooltip(button)
+            } else {
+                button
+            }
+        })
     }
 }
 

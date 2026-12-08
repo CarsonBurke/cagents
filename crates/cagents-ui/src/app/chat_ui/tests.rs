@@ -8883,7 +8883,11 @@ fn permission_settings_add_buttons_say_why_they_are_disabled() {
             .iter()
             .chain(nodes.children())
             .map(|node| node.node())
-            .find(|node| node.label() == Some(name))
+            // The label's text says the name too; the control is the button.
+            .find(|node| {
+                node.label() == Some(name)
+                    && node.role() == iced_accessibility::accesskit::Role::Button
+            })
             .unwrap_or_else(|| panic!("no {name} control"));
         node.description().map(str::to_owned)
     };

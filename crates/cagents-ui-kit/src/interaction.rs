@@ -837,6 +837,22 @@ impl<'a> DisabledReason<'a> {
     }
 }
 
+/// `content` in the tooltip wrapper a [`disabled_tooltip`] puts it in, with
+/// no tip. A control that wraps itself in one only while disabled takes this
+/// while it can be pressed, so its widget tree keeps one shape and the
+/// keyboard stays on it when it greys out.
+pub(crate) fn tipless_tooltip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Tooltip,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// Where a tooltip opens around its control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TipPlacement {
@@ -3840,7 +3856,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             state.tip_suppressed = None;
         }
         let explains_disabled = self.tip.as_ref().is_some_and(|tip| tip.explains_disabled);
+        // A [`tipless_tooltip`] keeps a tooltip's place with nothing to
+        // show, so it never opens, to the pointer or to focus.
+        let has_tip = self.tip.is_some();
         if matches!(self.kind, Kind::Tooltip)
+            && has_tip
             && !explains_disabled
             && ((inside && state.inspect_control)
                 || (state.inspect_focus && state.focus.opens_at().is_some()))
@@ -3859,6 +3879,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             state.inspect_focus = false;
         }
         inside &= explains_disabled || !state.disabled;
+        inside &= has_tip || !matches!(self.kind, Kind::Tooltip);
         // A press acts, so the tip steps aside. A press on a control that is
         // unavailable does nothing, and is when its reason is most wanted.
         if matches!(self.kind, Kind::Tooltip)
@@ -3917,6 +3938,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 let mut focused = false;
                 if let Some(deadline) = state.focus.opens_at().filter(|_| {
                     state.focused
+                        && has_tip
                         && layout.bounds().intersects(viewport)
                         && (explains_disabled || !state.disabled)
                 }) {
@@ -5836,7 +5858,13 @@ mod tests {
             }
             control.into()
         };
+        let opened = TIPS_OPENED.get();
         assert!(!tip_opens(control(true, true), false), "enabled");
+        assert_eq!(
+            TIPS_OPENED.get(),
+            opened,
+            "an enabled button's empty tip counts as no tip opening"
+        );
         assert!(
             !tip_opens(control(false, false), false),
             "disabled without a reason"
