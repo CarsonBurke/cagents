@@ -5046,8 +5046,7 @@ impl Worker {
         let parse_started =
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
-        self.viewport_cache.output_changed(&bytes);
-        self.terminal.vt_write(&bytes);
+        self.viewport_cache.write_output(&mut self.terminal, &bytes);
         if let Some(history) = &self.crash_history {
             self.history_offset = self.history_offset.saturating_add(bytes.len());
             history.consumed(self.history_offset);

@@ -9,7 +9,7 @@ use ghostty_vt::{
     RenderState, Terminal,
     render::{CellIterator, CursorVisualStyle, Dirty, RowIterator},
     style::{Palette, RgbColor as GhosttyRgb, Underline as GhosttyUnderline},
-    terminal::TrackedHistoryRow,
+    terminal::{Mode, TrackedHistoryRow},
 };
 
 use crate::terminal::{
@@ -394,6 +394,83 @@ fn has_file_links(line: &RowSnapshot) -> bool {
 pub(crate) struct ViewportCache {
     window: Option<CachedViewport>,
     last_read: Option<Instant>,
+    mode_sequence: PrivateModeSequence,
+}
+
+#[derive(Default)]
+enum PrivateModeSequence {
+    #[default]
+    Ground,
+    Escape,
+    Csi,
+    Private {
+        parameter: u8,
+        changes_columns: bool,
+    },
+    OtherPrivate,
+}
+
+impl PrivateModeSequence {
+    fn may_change_columns(&mut self, bytes: &[u8]) -> bool {
+        use PrivateModeSequence::*;
+
+        if matches!(self, Ground) && !bytes.contains(&0x1b) && !bytes.contains(&0x9b) {
+            return false;
+        }
+        let mut changes_columns = false;
+        for &byte in bytes {
+            *self = match (&*self, byte) {
+                (_, 0x1b) => Escape,
+                // Ghostty also accepts eight-bit CSI in non-ground states.
+                (_, 0x9b) | (Escape, b'[') => Csi,
+                (Csi, b'?') => Private {
+                    parameter: 0,
+                    changes_columns: false,
+                },
+                // Ghostty executes or ignores these without leaving the CSI.
+                (
+                    Escape | Csi | Private { .. } | OtherPrivate,
+                    0x00..=0x17 | 0x19 | 0x1c..=0x1f | 0x7f,
+                ) => {
+                    continue;
+                }
+                (
+                    Private {
+                        parameter,
+                        changes_columns,
+                    },
+                    b'0'..=b'9',
+                ) => Private {
+                    parameter: parameter.saturating_mul(10).saturating_add(byte - b'0'),
+                    changes_columns: *changes_columns,
+                },
+                (
+                    Private {
+                        parameter,
+                        changes_columns,
+                    },
+                    b';',
+                ) => Private {
+                    parameter: 0,
+                    changes_columns: *changes_columns || matches!(parameter, 3 | 40),
+                },
+                // Restoring a saved DEC mode can also change the width.
+                (
+                    Private {
+                        parameter,
+                        changes_columns: seen,
+                    },
+                    b'h' | b'l' | b'r',
+                ) => {
+                    changes_columns |= *seen || matches!(parameter, 3 | 40);
+                    Ground
+                }
+                (Private { .. } | OtherPrivate, 0x20..=0x3f) => OtherPrivate,
+                _ => Ground,
+            };
+        }
+        changes_columns || matches!(self, Private { .. } | OtherPrivate)
+    }
 }
 
 impl ViewportCache {
@@ -402,13 +479,20 @@ impl ViewportCache {
         self.last_read = None;
     }
 
-    pub(crate) fn output_changed(&mut self, bytes: &[u8]) {
+    pub(crate) fn write_output(&mut self, terminal: &mut Terminal<'static>, bytes: &[u8]) {
+        // DECCOLM can reflow history even if a later command in the same
+        // write restores the original width. Carry a partial CSI separately
+        // from the retained window so it survives a clear or idle expiry.
+        let mode_sequence = self.mode_sequence.may_change_columns(bytes);
+        let mode3_enabled =
+            self.window.is_some() && terminal.mode(Mode::ENABLE_MODE3).unwrap_or(true);
+        terminal.vt_write(bytes);
         if let Some(window) = &mut self.window {
-            // A DEC private mode sequence may reflow history via DECCOLM,
-            // even if a second command restores the original width. A
-            // pending sequence split across writes can change the width once,
-            // which the geometry check on the next read detects.
-            if window.history.is_none() || bytes.contains(&b'?') {
+            if window.history.is_none()
+                || mode_sequence
+                || mode3_enabled
+                || terminal.mode(Mode::ENABLE_MODE3).unwrap_or(true)
+            {
                 self.clear();
             } else {
                 window.current = false;
@@ -739,6 +823,82 @@ fn retained_row_bytes(line: &RowSnapshot, text_bytes: usize) -> usize {
 mod tests {
     use super::*;
     use ghostty_vt::TerminalOptions;
+
+    fn cached_history() -> (
+        Terminal<'static>,
+        VisualResources,
+        ViewportCache,
+        Arc<RenderSnapshot>,
+    ) {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 4,
+            max_scrollback: 1024 * 1024,
+        })
+        .unwrap();
+        terminal.vt_write(b"history\r\n".repeat(40).as_slice());
+        let mut visual = VisualResources::new().unwrap();
+        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let mut cache = ViewportCache::default();
+        let first = cache
+            .capture(&terminal, &live, Some(0), 4, false, false)
+            .unwrap();
+        assert!(cache.window.as_ref().unwrap().history.is_some());
+        (terminal, visual, cache, first)
+    }
+
+    #[test]
+    fn synchronized_output_and_cursor_modes_keep_history_rows_cached() {
+        let (mut terminal, mut visual, mut cache, mut previous) = cached_history();
+        for generation in 2..=3 {
+            cache.write_output(
+                &mut terminal,
+                b"\x1b[?2026;25hhttps://example.test/?q=1\r\n\x1b[?25l\x1b[?2026l",
+            );
+            let live = visual
+                .capture(&terminal, generation, false, None)
+                .unwrap()
+                .unwrap();
+            let captured = cache
+                .capture(&terminal, &live, Some(0), 4, false, false)
+                .unwrap();
+            assert_eq!(captured.generation, generation);
+            assert!(Arc::ptr_eq(&captured.lines[0], &previous.lines[0]));
+            previous = captured;
+        }
+    }
+
+    #[test]
+    fn column_modes_clear_the_cache_even_when_width_is_restored() {
+        let (mut terminal, _, mut cache, _) = cached_history();
+        cache.write_output(&mut terminal, b"\x1b[?25;40h\x1b[?3h\x1b[?3l\x1b[?40l");
+        assert_eq!(terminal.cols().unwrap(), 80);
+        assert!(!terminal.mode(Mode::ENABLE_MODE3).unwrap());
+        assert!(cache.window.is_none());
+
+        let (mut terminal, _, mut cache, _) = cached_history();
+        terminal.vt_write(b"\x1b[?40h");
+        cache.write_output(&mut terminal, b"continued output");
+        assert!(cache.window.is_none());
+    }
+
+    #[test]
+    fn split_private_mode_sequence_clears_a_repopulated_cache() {
+        let (mut terminal, mut visual, mut cache, _) = cached_history();
+        cache.write_output(&mut terminal, b"\x1b[");
+        assert!(cache.window.is_some());
+        cache.write_output(&mut terminal, b"?25;");
+        assert!(cache.window.is_none());
+
+        let live = visual.capture(&terminal, 2, true, None).unwrap().unwrap();
+        cache
+            .capture(&terminal, &live, Some(0), 4, false, false)
+            .unwrap();
+        assert!(cache.window.is_some());
+        cache.write_output(&mut terminal, b"3;25h");
+        assert_eq!(terminal.cols().unwrap(), 80);
+        assert!(cache.window.is_none());
+    }
 
     #[test]
     fn viewport_cache_follows_successive_overlapping_windows() {
