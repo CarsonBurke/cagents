@@ -1713,16 +1713,29 @@ impl LocalHandle {
     /// Answers in the person's place only while the exact request is still
     /// pending, checked by the provider actor itself, in the same order as
     /// the person's own answers.
+    #[cfg(test)]
     pub(crate) fn answer_reviewed(
         &self,
         review: crate::chat::ReviewedAnswer,
     ) -> Result<(), Rejection> {
+        self.enqueue_reviewed(review)?()
+    }
+
+    fn enqueue_reviewed(
+        &self,
+        review: crate::chat::ReviewedAnswer,
+    ) -> Result<impl FnOnce() -> Result<(), Rejection> + use<>, Rejection> {
         if !review.is_consistent() {
             return Err(Rejection::Refused(
                 "A reviewed answer must answer its own request".into(),
             ));
         }
-        self.submit_actor_command(ActorCommand::Reviewed(Box::new(review)))
+        let reply = self.enqueue_actor_command(ActorCommand::Reviewed(Box::new(review)))?;
+        Ok(move || {
+            reply
+                .recv_timeout(COMMAND_ACKNOWLEDGEMENT)
+                .map_err(|_| unacknowledged_command())?
+        })
     }
 
     /// Answers a request the person read outside the conversation only

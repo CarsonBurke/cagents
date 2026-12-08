@@ -2312,17 +2312,26 @@ impl RemoteActor {
             decline_only: false,
         })
     }
-    /// The actor in the helper checks that the request is still pending.
-    pub fn answer_reviewed(&self, review: chat::ReviewedAnswer) -> Result<(), Rejection> {
+    /// Reserve this answer's place without waiting for an unconfirmed input.
+    pub(in crate::chat::runtime) fn reserve_reviewed(
+        &self,
+        review: chat::ReviewedAnswer,
+    ) -> Result<impl FnOnce() -> Result<(), Rejection> + use<>, Rejection> {
         if !review.is_consistent() {
             return Err(Rejection::Refused(
                 "A reviewed answer must answer its own request".into(),
             ));
         }
-        self.enqueue_payload(InputPayload::Reviewed(Box::new(review)))
-            .map_err(Rejection::Refused)?
-            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
-            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+        let reserved = self
+            .reserve_input(InputPayload::Reviewed(Box::new(review)), Duration::ZERO)
+            .map_err(Rejection::Refused)?;
+        let actor = self.clone();
+        Ok(move || {
+            actor
+                .send_reserved(reserved)
+                .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+                .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+        })
     }
     /// The actor in the helper checks that the request is still pending.
     pub fn answer_pending(&self, answer: chat::PendingAnswer) -> Result<(), Rejection> {
