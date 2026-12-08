@@ -496,6 +496,62 @@ fn assert_repaired_resume_prepares(host: &SharedHost, source: &Session) {
     target_os = "macos",
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
+fn an_unretired_owner_from_another_boot_does_not_block_resume() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated("an_unretired_owner_from_another_boot_does_not_block_resume") else {
+        return;
+    };
+    let (host, proof) = setup(&root, "resume-after-stale-owner");
+    let source = retained_claude_source(&root, &proof);
+    let mut earlier_boot = proof.clone();
+    earlier_boot.boot_id = "earlier-boot".into();
+    let earlier_pane = retained_claude_source(&root, &earlier_boot);
+    assert_ne!(earlier_pane.id, source.id);
+    assert_eq!(earlier_pane.launch, source.launch);
+
+    let mut provider = FixtureServer(
+        Command::new("/bin/sleep")
+            .arg("120")
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let process = crate::daemon::holder_registry::Process::read(provider.0.id() as i32).unwrap();
+    provider.0.kill().unwrap();
+    provider.0.wait().unwrap();
+    ended_claude_census(&host, &source, process.clone());
+    ended_claude_census(&host, &earlier_pane, process);
+
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    assert_repaired_resume_prepares(&host, &source);
+
+    // A sibling from an earlier daemon incarnation in this boot may still
+    // write to the conversation.
+    let mut earlier_incarnation = proof.clone();
+    earlier_incarnation.host_incarnation = "earlier-daemon".into();
+    let sibling = retained_claude_source(&root, &earlier_incarnation);
+    assert_ne!(sibling.id, source.id);
+    assert_eq!(sibling.launch, source.launch);
+    let live_process =
+        crate::daemon::holder_registry::Process::read(std::process::id() as i32).unwrap();
+    ended_claude_census(&host, &sibling, live_process);
+    let refusal = process_inner(&host, 0, ClientRequest::ChatPrepareResume { source })
+        .expect_err("a live writer from an earlier daemon incarnation must block resume");
+    assert_eq!(refusal.code, ProtocolErrorCode::TerminalUnavailable);
+    assert_eq!(
+        refusal.message,
+        "Another registered Claude owner has no completed retirement"
+    );
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn surviving_claude_process_keeps_retry_until_its_owned_process_exits() {
     if crate::retained_fixture::run_isolated() {
         return;

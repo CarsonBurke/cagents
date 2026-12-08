@@ -753,44 +753,47 @@ pub(super) fn prepare_resume_verified_for_start(
     let mut after = None;
     let mut matched = false;
     let mut archived_history = None;
+    // Only this boot can have surviving writers, including writers from
+    // earlier daemon incarnations in this boot.
     loop {
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_for_start(after, 128)?;
+            .native_actor_ownership_page(after, 128, ActorCensus::Boot(&proof.boot_id))?;
         if page.is_empty() {
             break;
         }
         for ownership in page {
             after = Some(ownership.actor());
-            if ownership.source().id != source.id
-                && !super::same_conversation(&ownership.source().launch, &source.launch)
+            let this_pane = ownership.source().id == source.id;
+            if ownership.owner().boot != proof.boot_id
+                || !(this_pane
+                    || super::same_conversation(&ownership.source().launch, &source.launch))
             {
                 continue;
             }
-            if ownership.is_pending() && ownership.source().id != source.id {
+            if ownership.is_pending() && !this_pane {
                 return Err("Pending cleanup intent never grants disk resume authority".into());
             }
             let retirement = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .native_actor_retirement_for_start(ownership.actor())?;
-            if retirement
-                .as_ref()
-                .is_some_and(|receipt| receipt.is_pending())
-                && ownership.source().id != source.id
-            {
-                return Err("Pending cleanup retirement never grants disk resume authority".into());
-            }
-            if ownership.source().id != source.id {
+            if !this_pane {
+                if retirement
+                    .as_ref()
+                    .is_some_and(NativeActorRetirement::is_pending)
+                {
+                    return Err(
+                        "Pending cleanup retirement never grants disk resume authority".into(),
+                    );
+                }
                 // A known second writer is never made safe by this actor's
                 // receipt. Unknown provider identities remain the ordinary
                 // launch admission's responsibility, not an inferred absence.
-                if super::same_conversation(&ownership.source().launch, &source.launch)
-                    && retirement.is_none()
-                    && (ownership.is_pending()
-                        || !Handle::inspect_abandoned_actor(ownership.owner(), &proof)
-                            .map_err(SetupError::Unavailable)?)
+                if retirement.is_none()
+                    && !Handle::inspect_abandoned_actor(ownership.owner(), &proof)
+                        .map_err(SetupError::Unavailable)?
                 {
                     return Err(SetupError::Unavailable(
                         "Another registered Claude owner has no completed retirement".into(),

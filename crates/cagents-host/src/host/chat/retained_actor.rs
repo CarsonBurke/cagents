@@ -3164,7 +3164,11 @@ fn verify_close_ownership(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships(after, 128)?;
+            .native_actor_ownerships_in(
+                after,
+                128,
+                ActorCensus::Allocation(identity.record.terminal),
+            )?;
         if page.is_empty() {
             return Err(
                 "The retained actor has no authenticated durable ownership registration".into(),

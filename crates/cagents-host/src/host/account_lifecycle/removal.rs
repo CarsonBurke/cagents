@@ -1,6 +1,7 @@
 use super::{Home, SharedHost, pending_operation, refusal};
 use crate::{
     agent::Provider,
+    host::model::ActorCensus,
     model::{CardKind, LaunchRecipe},
     terminal_ipc::ProtocolError,
     workspace_model::{ModelEdit, views::Change},
@@ -44,7 +45,7 @@ pub(super) fn ensure_unoccupied(
         let mut after = None;
         loop {
             let owners = registry
-                .native_actor_ownerships(after, 128)
+                .native_actor_ownerships_in(after, 128, ActorCensus::Boot(&proof.boot_id))
                 .map_err(refusal)?;
             if owners.is_empty() {
                 break;
