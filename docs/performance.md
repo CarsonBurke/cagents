@@ -27,7 +27,9 @@ other workspace members build unoptimized, and a native measurement of
 application code roughly doubles. Build a native measurement with
 `CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL=2`, which `scripts/native-evidence` and
 the build gate forward to the build host, and check that Cargo reports
-`[optimized + debuginfo]`. Debug assertions stay on in that build except in
+`[optimized + debuginfo]`. A `--ui-trace` summary from an unoptimized
+application build ends its first line with `[unoptimized application build]`.
+Debug assertions stay on in that build except in
 `wgpu-core`; confirm a renderer or allocator cost on a release build before
 acting on it.
 

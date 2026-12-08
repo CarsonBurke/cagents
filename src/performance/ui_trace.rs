@@ -71,9 +71,18 @@ pub fn enabled() -> bool {
 
 /// Reads the setting before the shell starts, so that its frame clock finds
 /// the observer whichever traced call comes first.
-pub fn install() {
+///
+/// `optimized` says whether the application's own crates were built with
+/// optimization. `dev-runtime` optimizes only dependencies, which roughly
+/// doubles the application's share and can reorder which parts look costly,
+/// so every summary of such a build says so.
+pub fn install(optimized: bool) {
+    UNOPTIMIZED.store(!optimized, std::sync::atomic::Ordering::Relaxed);
     let _ = enabled();
 }
+
+/// Set by [`install`] for a build whose application crates are unoptimized.
+static UNOPTIMIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Times one call until it is dropped.
 #[must_use]
@@ -379,6 +388,9 @@ impl Recorder {
             busy.as_secs_f64() * 1e3,
             100.0 * busy.as_secs_f64() / window.as_secs_f64()
         );
+        if UNOPTIMIZED.load(std::sync::atomic::Ordering::Relaxed) {
+            line.push_str(" [unoptimized application build]");
+        }
         let mut phases: Vec<_> = self.phases.iter().collect();
         phases.sort_by_key(|(phase, _)| **phase);
         for (phase, stat) in phases {
