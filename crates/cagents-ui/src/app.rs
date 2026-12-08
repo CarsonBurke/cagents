@@ -22315,6 +22315,7 @@ impl Drop for Cagents {
         if let Some(session) = &mut self.session {
             session.shutdown();
         }
+        self.pull_request_memory.flush();
         // Reached without the exit path having run - a panic, or a close this
         // application did not drive - so nothing has awaited the reap and the
         // runtime is going away regardless. `shutdown` alone would leave every
