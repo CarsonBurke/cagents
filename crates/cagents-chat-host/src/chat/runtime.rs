@@ -46,7 +46,7 @@ pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
-pub use handle::{Handle, InteractiveTurn};
+pub use handle::{Handle, InteractiveTurn, ProviderState};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -187,13 +187,19 @@ enum IdleClose {
     Default,
     Capacity(DetachedWork),
     AccountSwitch(DetachedWork),
+    Retirement {
+        detached: DetachedWork,
+        expires_at: Duration,
+    },
 }
 
 impl IdleClose {
     fn detached_work(self) -> Option<DetachedWork> {
         match self {
             Self::Default => None,
-            Self::Capacity(detached) | Self::AccountSwitch(detached) => Some(detached),
+            Self::Capacity(detached)
+            | Self::AccountSwitch(detached)
+            | Self::Retirement { detached, .. } => Some(detached),
         }
     }
 }
@@ -240,7 +246,6 @@ enum ActorCommand {
         mode: IdleClose,
         closed: crossbeam_channel::Sender<bool>,
     },
-    FenceIdleClose(u64),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,
@@ -644,6 +649,7 @@ struct Inner {
     observe_next: Arc<AtomicBool>,
     record_observer: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,
+    provider_parked: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
     draining: Arc<AtomicBool>,
@@ -1077,6 +1083,7 @@ impl LocalHandle {
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
+        let provider_parked = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
         #[cfg(target_os = "macos")]
         let completed_descendants = Arc::new(Mutex::new(None));
@@ -1112,6 +1119,7 @@ impl LocalHandle {
             preserve_native: preserve_native.clone(),
             release_native: release_native.clone(),
             retain_cleanup_receipt: retain_cleanup_receipt.clone(),
+            provider_parked: provider_parked.clone(),
             detached_work: detached_work.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
@@ -1175,6 +1183,7 @@ impl LocalHandle {
                     stop,
                     detached_work: detached_work.clone(),
                     retain_cleanup_receipt: retain_cleanup_receipt.clone(),
+                    provider_parked,
                     incoming,
                     wake: reader,
                     notify,
@@ -1915,10 +1924,6 @@ impl LocalHandle {
         }
         self.close()?;
         Ok(true)
-    }
-
-    pub(crate) fn fence_idle_close(&self, generation: u64) -> Result<(), String> {
-        self.ownership_command(ActorCommand::FenceIdleClose(generation))
     }
 
     pub(crate) fn close_if_idle_for_resume(
@@ -3602,6 +3607,7 @@ struct Actor {
     /// What teardown leaves running; see [`ActorCommand::CloseIfIdle`].
     detached_work: Arc<DetachedDecision>,
     retain_cleanup_receipt: Arc<AtomicBool>,
+    provider_parked: Arc<AtomicBool>,
     incoming: crossbeam_channel::Receiver<CommandRequest>,
     wake: UnixStream,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
@@ -5223,26 +5229,44 @@ impl Actor {
                     // work or pending transport. Only a proved idle actor can
                     // return the retryable generation-change receipt.
                     let readiness = self.update_readiness(&state);
+                    let retirement = matches!(mode, IdleClose::Retirement { .. });
+                    let decline = |reason| {
+                        if retirement {
+                            let _ = closed.send(false);
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            let _ = refuse(reason);
+                        }
+                    };
                     if readiness != UpdateReadiness::Idle {
-                        let _ = refuse(idle_close_refusal(readiness, &state));
+                        decline(idle_close_refusal(readiness, &state));
                         continue;
                     }
-                    if matches!(mode, IdleClose::Capacity(_)) {
+                    if retirement || matches!(mode, IdleClose::Capacity(_)) {
                         if state.background_tasks != 0 {
-                            let _ = refuse(
+                            decline(
                                 "The provider reports background tasks that closing would end"
                                     .into(),
                             );
                             continue;
                         }
                         if !state.queued_messages.is_empty() {
-                            let _ = refuse("The provider still has queued messages".into());
+                            decline("The provider still has queued messages".into());
                             continue;
                         }
                         if self.adapter.outcome_pending() || self.adapter.control_pending() {
-                            let _ = refuse("The provider still owes a response".into());
+                            decline("The provider still owes a response".into());
                             continue;
                         }
+                    }
+                    // The boot clock is shared with the daemon. A timed-out
+                    // retirement can still be in either command queue, so
+                    // check its deadline here, immediately before granting it.
+                    if let IdleClose::Retirement { expires_at, .. } = mode
+                        && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
+                    {
+                        decline("Idle provider retirement expired".into());
+                        continue;
                     }
                     let unchanged = state.generation == generation;
                     if unchanged {
@@ -5257,22 +5281,12 @@ impl Actor {
                         {
                             self.retain_cleanup_receipt.store(true, Ordering::Release);
                         }
+                        if retirement {
+                            self.provider_parked.store(true, Ordering::Release);
+                        }
                         self.stop.store(true, Ordering::Release);
                     }
                     let _ = closed.send(unchanged);
-                    let _ = reply.send(Ok(()));
-                    continue;
-                }
-                ActorCommand::FenceIdleClose(generation) => {
-                    // This command runs in the same queue as the close. If a
-                    // close won, the stop check above refuses the fence. If
-                    // the fence won, even a late close uses a stale generation.
-                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if state.generation == generation {
-                        state.generation += 1;
-                        self.resident_dirty = true;
-                        self.dirty = true;
-                    }
                     let _ = reply.send(Ok(()));
                     continue;
                 }

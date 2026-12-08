@@ -197,7 +197,11 @@ while IFS= read -r frame; do
       esac
       id=${frame#*'"request_id":"'}
       id=${id%%'"'*}
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$confirmed"
+      result=$confirmed
+      if [ -e "$HOME/../compact-provider" ]; then
+        result='{"commands":[{"name":"compact","builtin":true}]}'
+      fi
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$result"
       ;;
     *'"type":"control_response"'*)
       # The answer to a permission request raised below finishes its turn;
@@ -231,6 +235,15 @@ while IFS= read -r frame; do
       fi
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
+      case "$frame" in
+        *'"/compact"'*)
+          if [ -e "$HOME/../compact-provider" ]; then
+            printf 'compact\n' >> "$HOME/../compactions"
+            printf '{"type":"system","subtype":"status","status":"compacting"}\n'
+            printf '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual"}}\n'
+          fi
+          ;;
+      esac
       case "$frame" in
         # Records the order queued work reaches the provider; carrying on
         # a turn an update stopped comes first, as 0.
@@ -281,6 +294,9 @@ while IFS= read -r frame; do
           ;;
       esac
       case "$frame" in
+        *START_DETACHED_WORK*)
+          /usr/bin/setsid /bin/sh -c 'printf "%s\n" "$$" > "$1"; exec sleep 30' fixture "$HOME/../detached-pid" </dev/null >/dev/null 2>&1 &
+          ;;
         *BACKGROUND_PERMISSION*)
           # A background subagent asks, then the main turn ends without it.
           printf '{"type":"control_request","request_id":"background-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"

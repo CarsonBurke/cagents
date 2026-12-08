@@ -44,7 +44,10 @@ use crate::{
         },
     },
     chat::{self, runtime::Rejection},
-    host::model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
+    host::{
+        chat::Availability,
+        model::{ClaimOutcome, ConversationClaim, DeliveredFrames, MessageHandoff},
+    },
     model::{MessageId, RunId, TerminalId},
 };
 use std::{
@@ -1922,18 +1925,28 @@ impl Handle {
     /// follow-ups once it no longer does: idle, with a window holding them.
     /// The next time it does, it waits as long again.
     fn forget_yields(&self, host: &SharedHost) {
-        let held: Vec<(TerminalId, chat::runtime::Handle)> = {
+        let held: Vec<(TerminalId, Availability, chat::runtime::Handle)> = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             state
                 .held_followups
                 .keys()
-                .filter_map(|id| Some((*id, state.chats.get(id)?.handle.clone())))
+                .filter_map(|id| {
+                    Some((
+                        *id,
+                        state.chat_availability(*id),
+                        state.chats.get(id)?.handle.clone(),
+                    ))
+                })
                 .collect()
         };
         let waiting: BTreeSet<TerminalId> = held
             .into_iter()
-            .filter(|(_, handle)| handle.takes_courier())
-            .map(|(id, _)| id)
+            .filter(|(_, availability, handle)| match availability {
+                Availability::Running => handle.takes_courier(),
+                Availability::Retiring | Availability::Parked => true,
+                Availability::Exited => false,
+            })
+            .map(|(id, _, _)| id)
             .collect();
         self.0
             .yielding
@@ -2024,7 +2037,8 @@ impl Handle {
         Ok((due, failed))
     }
 
-    /// The live conversations, and the lineage of each.
+    /// The conversations that can take work, including those that can reopen
+    /// a parked provider, and the lineage of each.
     fn conversations(
         &self,
         host: &SharedHost,
@@ -2040,11 +2054,14 @@ impl Handle {
             state
                 .chats
                 .iter()
-                .filter(|(_, record)| !record.handle.is_completed())
-                .map(|(id, record)| Conversation {
-                    id: *id,
-                    handle: record.handle.clone(),
-                    held: state.held_followups.contains_key(id),
+                .filter_map(|(&id, record)| {
+                    let availability = state.chat_availability(id);
+                    (availability != Availability::Exited).then(|| Conversation {
+                        id,
+                        handle: record.handle.clone(),
+                        held: state.held_followups.contains_key(&id),
+                        availability,
+                    })
                 })
                 .collect()
         };
@@ -2141,52 +2158,70 @@ impl Handle {
         lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
         limits: &BTreeMap<TerminalId, UsageLimit>,
     ) -> Result<Delivered, String> {
-        if exact.is_some() {
-            return self.to_conversation(
-                message,
-                recipient,
-                exact,
-                chats,
-                lineages,
-                limits,
-                Waits::PASS,
-            );
-        }
-        let returned = match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
-            Ok(AgentDelivery::Conversation(_)) => false,
-            Ok(AgentDelivery::Returned(_)) => true,
-            Ok(AgentDelivery::Managed(receipt)) => {
-                match receipt {
-                    Some(Handoff::Ended { reason, run, .. }) => {
-                        tracing::info!(%reason, %run, message = %message.id, "a message's run ended");
+        let returned = if exact.is_none() {
+            match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
+                Ok(AgentDelivery::Conversation(_)) => false,
+                Ok(AgentDelivery::Returned(_)) => true,
+                Ok(AgentDelivery::Managed(receipt)) => {
+                    match receipt {
+                        Some(Handoff::Ended { reason, run, .. }) => {
+                            tracing::info!(%reason, %run, message = %message.id, "a message's run ended");
+                        }
+                        Some(Handoff::Unknown { reason, run, .. }) => {
+                            tracing::warn!(%reason, %run, message = %message.id, "a message's run ended without proof of delivery");
+                        }
+                        _ => {}
                     }
-                    Some(Handoff::Unknown { reason, run, .. }) => {
-                        tracing::warn!(%reason, %run, message = %message.id, "a message's run ended without proof of delivery");
-                    }
-                    _ => {}
+                    return Ok(Delivered::Elsewhere);
                 }
-                return Ok(Delivered::Elsewhere);
+                Ok(AgentDelivery::Retry(_)) => return Ok(Delivered::Failed),
+                Err(error) => {
+                    tracing::warn!(%error, message = %message.id, "cannot hand a message to its agent");
+                    return Ok(Delivered::Failed);
+                }
             }
-            Ok(AgentDelivery::Retry(_)) => return Ok(Delivered::Failed),
-            Err(error) => {
-                tracing::warn!(%error, message = %message.id, "cannot hand a message to its agent");
-                return Ok(Delivered::Failed);
-            }
+        } else {
+            false
         };
-        Ok(
-            match self.to_conversation(
-                message,
-                recipient,
-                None,
-                chats,
-                lineages,
-                limits,
-                Waits::PASS,
-            )? {
-                Delivered::Elsewhere if returned => Delivered::Failed,
-                delivered => delivered,
-            },
-        )
+        let delivered = self.to_conversation(
+            message,
+            recipient,
+            exact,
+            chats,
+            lineages,
+            limits,
+            Waits::PASS,
+        )?;
+        if !matches!(delivered, Delivered::Elsewhere) {
+            return Ok(delivered);
+        }
+        if let Some(chat) = chats.iter().find(|chat| {
+            matches!(
+                chat.availability,
+                Availability::Retiring | Availability::Parked
+            ) && exact.is_none_or(|id| chat.id == id)
+                && lineages.get(&chat.id) == Some(&recipient)
+                && !limits.contains_key(&chat.id)
+        }) {
+            if chat.held
+                && let Some(until) = self.yields(chat.id, super::now())
+            {
+                return Ok(Delivered::Yields(until));
+            }
+            // Keep exact feedback pending, so the next pass retargets it
+            // through the reopened conversation's lineage.
+            if chat.availability == Availability::Parked
+                && let Err(error) = super::reopen_parked(host, chat.id, &chat.handle)
+            {
+                tracing::warn!(%error, message = %message.id, "cannot reopen a parked conversation for its message");
+            }
+            return Ok(Delivered::Failed);
+        }
+        Ok(if returned {
+            Delivered::Failed
+        } else {
+            delivered
+        })
     }
 
     /// Gives `message`, with every other message waiting for its recipient,
@@ -2210,7 +2245,8 @@ impl Handle {
         let Some((chat, entry)) = chats
             .iter()
             .filter(|chat| {
-                exact.is_none_or(|id| chat.id == id)
+                chat.availability == Availability::Running
+                    && exact.is_none_or(|id| chat.id == id)
                     && lineages.get(&chat.id) == Some(&recipient)
                     && !limits.contains_key(&chat.id)
             })
@@ -2646,6 +2682,7 @@ fn refusal_waits(handle: &chat::runtime::Handle, entry: chat::runtime::CourierEn
 struct Conversation {
     id: TerminalId,
     handle: chat::runtime::Handle,
+    availability: Availability,
     /// Whether a window holds follow-ups the person wrote for its next turn.
     held: bool,
 }

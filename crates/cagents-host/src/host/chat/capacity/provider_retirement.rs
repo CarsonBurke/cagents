@@ -1,31 +1,23 @@
 //! Stop idle providers whose next managed prompt can reopen the same conversation.
 use super::*;
-use crate::daemon::owned_children::DetachedWork;
 use crate::host::{account_lifecycle, agent_execution, service};
+use std::collections::BTreeMap;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
-const RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const UNKNOWN_CACHE_IDLE: Duration = Duration::from_secs(30 * 60);
 
 pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
     let host = Arc::downgrade(host);
-    let mut pending = Vec::new();
-    service::spawn("cagents-provider-retirement", CHECK_INTERVAL, move || {
+    let mut retry_at = BTreeMap::new();
+    service::periodic("cagents-provider-retirement", CHECK_INTERVAL, move || {
         let Some(host) = host.upgrade() else {
-            pending.clear();
             return service::Next::Stop;
         };
         if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
-            pending.clear();
             return service::Next::Stop;
         }
-        collect(&host, agent_execution::now(), &mut pending);
-        drop(host);
-        thread::sleep(if pending.is_empty() {
-            CHECK_INTERVAL
-        } else {
-            RETRY_INTERVAL
-        });
+        collect(&host, agent_execution::now(), &mut retry_at);
         service::Next::Continue
     })?;
     Ok(())
@@ -59,7 +51,7 @@ fn candidate(state: &HostState, id: TerminalId, record: &Record, now: u64) -> Op
         return None;
     }
     let candidate = spare(state, id, record)?;
-    if !candidate.handle.supports_idle_close_fence()
+    if !candidate.handle.supports_provider_retirement()
         || candidate.handle.confirmed_session_id().is_none()
         || candidate.handle.failure().is_some()
     {
@@ -77,14 +69,10 @@ fn serving(state: &HostState) -> bool {
     !state.shutting_down && state.startup_state() == crate::terminal_ipc::StartupState::Ready
 }
 
-fn collect(host: &SharedHost, now: u64, pending: &mut Vec<Retirement>) {
+fn collect(host: &SharedHost, now: u64, retry_at: &mut BTreeMap<TerminalId, Instant>) {
     let gate = crate::host::client::control_gate(host);
-    pending.retain(|retirement| {
-        let Some(_control) = gate.try_shared() else {
-            return true;
-        };
-        !retirement.resolved()
-    });
+    let tick = Instant::now();
+    retry_at.retain(|_, retry| *retry > tick);
     let (candidates, registry) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(registry) = state.execution_registry.clone().filter(|_| serving(&state)) else {
@@ -93,6 +81,7 @@ fn collect(host: &SharedHost, now: u64, pending: &mut Vec<Retirement>) {
         let candidates = state
             .chats
             .iter()
+            .filter(|(id, _)| !retry_at.contains_key(id))
             .filter_map(|(&id, record)| candidate(&state, id, record, now))
             .collect::<Vec<_>>();
         (candidates, registry)
@@ -106,12 +95,12 @@ fn collect(host: &SharedHost, now: u64, pending: &mut Vec<Retirement>) {
         {
             return;
         }
+        let id = spare.id;
         let Some(retirement) = Retirement::reserve(host, &registry, spare, now) else {
             continue;
         };
-        pending.push(retirement);
-        if pending.last().is_some_and(Retirement::close) {
-            pending.pop();
+        if !retirement.close(host) {
+            retry_at.insert(id, Instant::now() + RETRY_BACKOFF);
         }
     }
 }
@@ -161,55 +150,24 @@ impl Retirement {
         })
     }
 
-    /// False keeps the reservation. The helper can execute an authenticated
-    /// close after its RPC disconnects, so accept sends as queued until the
-    /// close completes or the actor invalidates its exact generation.
-    fn close(&self) -> bool {
+    fn close(&self, host: &SharedHost) -> bool {
         let id = self.spare.id;
+        let detached = agent_execution::detached_work_on_close(host, id);
         match self
             .spare
             .handle
-            .try_stop_if_idle(self.spare.generation, DetachedWork::Spare)
+            .try_retire_idle_provider(self.spare.generation, detached)
         {
-            Ok(closed) => {
-                if closed {
-                    tracing::info!(chat = %id, "retired an idle Claude provider");
-                }
+            Ok(true) => {
+                tracing::info!(chat = %id, "retired an idle Claude provider");
                 true
             }
+            Ok(false) => false,
             Err(error) => {
                 tracing::debug!(chat = %id, %error, "idle provider close was not confirmed");
-                self.resolved()
+                false
             }
         }
-    }
-
-    fn resolved(&self) -> bool {
-        let handle = &self.spare.handle;
-        // An absent helper cannot act on a late RPC. Release our fence so
-        // the ordinary lost-owner path can inspect its custody and receipts.
-        if let Some(identity) = handle.actor_identity() {
-            use crate::daemon::holder_registry::Process;
-            let holder = identity.record.holder;
-            match Process::read(holder.pid) {
-                Ok(current) if current != holder => return true,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-                _ => {}
-            }
-        }
-        if !handle.is_completed() {
-            if handle.fence_idle_close(self.spare.generation).is_ok() {
-                return true;
-            }
-            let _ = handle.refresh_retained_state();
-        }
-        if !handle.is_completed() || handle.owns_work() {
-            return false;
-        }
-        // The provider can already be gone while its helper is still
-        // committing the final publication a resume needs.
-        handle.decide_detached_work(DetachedWork::Spare);
-        handle.close().is_ok()
     }
 }
 
@@ -259,7 +217,7 @@ mod tests {
         let handle = host.lock().unwrap().chats[&source.id].handle.clone();
         assert_eq!(handle.requests().len(), 1);
 
-        collect(&host, u64::MAX, &mut Vec::new());
+        collect(&host, u64::MAX, &mut BTreeMap::new());
         let requests = handle.requests();
         let [request] = requests.as_slice() else {
             panic!("the pending permission changed: {requests:?}");
@@ -283,6 +241,130 @@ mod tests {
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_timed_out_retirement_releases_the_chat_and_cannot_close_it_late() {
+        use crate::pinned_process::PinnedProcess;
+
+        struct ContinueHelper(PinnedProcess);
+        impl Drop for ContinueHelper {
+            fn drop(&mut self) {
+                let _ = self.0.signal(libc::SIGCONT);
+            }
+        }
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let holder = handle.actor_identity().unwrap().record.holder;
+        let provider = handle.provider_process().unwrap();
+        let helper = ContinueHelper(PinnedProcess::open(holder.pid as u32).unwrap());
+        assert!(holder.is_current());
+        assert!(helper.0.signal(libc::SIGSTOP).unwrap());
+        let status_file = format!("/proc/{}/status", holder.pid);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !std::fs::read_to_string(&status_file)
+            .unwrap()
+            .contains("State:\tT")
+        {
+            assert!(Instant::now() < until, "the helper did not stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let mut retry_at = BTreeMap::new();
+        collect(&host, u64::MAX, &mut retry_at);
+        {
+            let state = host.lock().unwrap();
+            assert!(!state.chat_spawning.contains_key(&source.id));
+            assert!(!state.retiring_providers.contains(&source.id));
+            assert!(state.chat_availability(source.id) == super::super::Availability::Retiring);
+        }
+        assert!(agent_execution::begin_courier_work(&host, source.id, &handle).is_none());
+        assert!(retry_at[&source.id] > Instant::now() + CHECK_INTERVAL);
+        let _courier = agent_execution::mailbox::Courier::start(&host).unwrap();
+        let (followup, start) = agent_execution::prompt(
+            &host,
+            &authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Continue after the timed-out retirement".into(),
+                idempotency_key: "after-retirement-timeout".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(start, Start::Queued { behind: None });
+        drop(helper);
+
+        assert_eq!(settled(&host, followup.run.id).state, State::Succeeded);
+        assert!(provider.is_current(), "an expired request stopped Claude");
+        assert!(
+            host.lock().unwrap().chat_availability(source.id)
+                == super::super::Availability::Running
+        );
+        collect(&host, u64::MAX, &mut retry_at);
+        assert!(provider.is_current(), "retried before the chat's backoff");
+        crate::host::chat::process(&host, 17, ClientRequest::ChatAttach { session: source })
+            .unwrap();
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn retirement_reaps_work_detached_by_an_unattended_agent() {
+        use crate::agent_execution::Origin;
+        use crate::daemon::holder_registry::Process;
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        request.prompt = "START_DETACHED_WORK".into();
+        let registry = agent_execution::registry(&host).unwrap();
+        let accepted = registry
+            .lock()
+            .unwrap()
+            .submit_agent(&Origin::Browser, &request, agent_execution::now())
+            .unwrap();
+        agent_execution::dispatch_accepted(&host, accepted.clone()).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        let pid_file = path.parent().unwrap().join("detached-pid");
+        let until = Instant::now() + Duration::from_secs(5);
+        let detached = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+            {
+                break Process::read(pid).unwrap();
+            }
+            assert!(Instant::now() < until, "the detached fixture did not start");
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        collect(&host, u64::MAX, &mut BTreeMap::new());
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .provider_parked()
+        );
+        assert!(
+            detached.reaped(),
+            "unattended detached work outlived retirement"
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
     #[test]
     fn a_prompt_racing_an_idle_close_reopens_the_same_conversation_once() {
         if isolated_retained() {
@@ -300,9 +382,9 @@ mod tests {
         let process = handle.provider_process().unwrap();
         let expiry = deadline(handle.finished_at().unwrap(), None);
         let registry = agent_execution::registry(&host).unwrap();
-        let mut pending = Vec::new();
+        let mut retry_at = BTreeMap::new();
 
-        collect(&host, expiry - 1, &mut pending);
+        collect(&host, expiry - 1, &mut retry_at);
         assert!(process.is_current());
         // Even a hidden pane can send to its attachment at any moment.
         let window = 17;
@@ -314,7 +396,7 @@ mod tests {
             },
         )
         .unwrap();
-        collect(&host, expiry, &mut pending);
+        collect(&host, expiry, &mut retry_at);
         assert!(process.is_current());
         crate::host::chat::process(
             &host,
@@ -325,12 +407,12 @@ mod tests {
         {
             let gate = agent_execution::start_gate(&host, accepted.agent.id);
             let _starting = gate.lock().unwrap();
-            collect(&host, expiry, &mut pending);
+            collect(&host, expiry, &mut retry_at);
             assert!(process.is_current());
         }
         {
             let work = agent_execution::begin_courier_work(&host, source.id, &handle).unwrap();
-            collect(&host, expiry, &mut pending);
+            collect(&host, expiry, &mut retry_at);
             assert!(process.is_current());
             work.finish(false);
         }
@@ -355,7 +437,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(start, Start::Queued { behind: None });
-        assert!(retirement.close());
+        assert!(retirement.close(&host));
         assert!(handle.is_completed(), "idle provider kept its slot");
         assert!(process.reaped(), "idle provider was left behind");
         drop(retirement);
@@ -376,6 +458,189 @@ mod tests {
                 2
             );
         }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn a_parked_author_gets_exact_feedback_posted_during_and_after_retirement() {
+        use crate::{
+            agent::ActivityState,
+            agent_execution::{Lineage, mailbox::State as MessageState},
+            candidates::{Author, FeedbackDelivery},
+            model::MessageId,
+        };
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(root.join("capture-user-frames"), "").unwrap();
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let registry = agent_execution::registry(&host).unwrap();
+        let author = Author {
+            session: source.id,
+            lineage: registry
+                .lock()
+                .unwrap()
+                .session_lineage(source.id)
+                .unwrap()
+                .unwrap_or(Lineage(source.id)),
+            channel: None,
+            transcript_item: None,
+        };
+        let send = |text: &str| {
+            let key = uuid::Uuid::new_v4();
+            let message = MessageId::from_uuid(key);
+            assert_eq!(
+                agent_execution::candidates::deliver_author(&host, &author, key, text.into())
+                    .unwrap(),
+                FeedbackDelivery::Sent { message },
+            );
+            message
+        };
+        let spare = {
+            let state = host.lock().unwrap();
+            candidate(&state, source.id, &state.chats[&source.id], u64::MAX).unwrap()
+        };
+        let retirement = Retirement::reserve(&host, &registry, spare, u64::MAX).unwrap();
+        let during = "Candidate A\n\nPlease confirm feedback sent while retiring.";
+        let first = send(during);
+        assert!(retirement.close(&host));
+        drop(retirement);
+
+        let sessions = agent_execution::live_sessions(&host);
+        let parked = sessions
+            .iter()
+            .find(|session| session.id == source.id)
+            .unwrap();
+        assert_eq!(parked.state, ActivityState::Idle);
+        assert!(!parked.exited);
+        assert!(!parked.chat.as_ref().unwrap().provider_running());
+        let after = "Candidate A\n\nPlease confirm feedback sent after retirement.";
+        let second = send(after);
+        for id in [first, second] {
+            assert_eq!(
+                registry.lock().unwrap().message(id).unwrap().unwrap().state,
+                MessageState::Pending,
+            );
+        }
+
+        let _courier = agent_execution::mailbox::Courier::start(&host).unwrap();
+        let received_by = Instant::now() + Duration::from_secs(10);
+        let successor = loop {
+            let received = {
+                let store = registry.lock().unwrap();
+                [first, second].map(|id| store.message(id).unwrap().unwrap())
+            };
+            if received
+                .iter()
+                .all(|message| message.state == MessageState::Delivered)
+            {
+                assert_eq!(received[0].to.session, received[1].to.session);
+                let captured = std::fs::read_to_string(root.join("user-frames")).unwrap();
+                if captured.lines().count() >= 3 {
+                    break received[0].to.session.unwrap();
+                }
+            }
+            assert!(
+                Instant::now() < received_by,
+                "the parked author did not receive both messages"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_ne!(successor, source.id);
+        let (reopened, _) = confirmed_conversation(&host, &path, &accepted);
+        assert_eq!(reopened.id, successor);
+        assert_eq!(
+            reopened.launch.session_id.as_deref(),
+            Some(conversation.as_str())
+        );
+        let captured = std::fs::read_to_string(root.join("user-frames")).unwrap();
+        let messages: Vec<serde_json::Value> = captured
+            .lines()
+            .skip(1)
+            .map(|frame| serde_json::from_str(frame).unwrap())
+            .collect();
+        assert_eq!(messages.len(), 2);
+        for (message, expected) in messages.iter().zip([during, after]) {
+            assert_eq!(message["origin"]["kind"], "human");
+            assert_eq!(
+                message["message"]["content"],
+                serde_json::json!([{"type": "text", "text": expected}]),
+            );
+        }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn a_compaction_reopens_a_parked_provider() {
+        use crate::agent_execution::{CompactionState, Operation, Reply};
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(root.join("compact-provider"), "").unwrap();
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        collect(&host, u64::MAX, &mut BTreeMap::new());
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle
+                .provider_parked()
+        );
+
+        let _courier = agent_execution::mailbox::Courier::start(&host).unwrap();
+        let Reply::TrackedCompaction(compaction) = agent_execution::process(
+            &host,
+            authority.clone(),
+            Operation::CompactTracked(source.id.to_string()),
+        )
+        .unwrap() else {
+            panic!("the daemon did not return a tracked compaction");
+        };
+        let request = compaction.request.unwrap();
+        let finished_by = Instant::now() + Duration::from_secs(10);
+        loop {
+            let Reply::TrackedCompaction(compaction) = agent_execution::process(
+                &host,
+                authority.clone(),
+                Operation::CompactionStatus(request),
+            )
+            .unwrap() else {
+                panic!("the daemon did not return the compaction status");
+            };
+            match compaction.compaction.state {
+                CompactionState::Completed => break,
+                CompactionState::Queued | CompactionState::Submitted => {}
+                state => panic!("the reopened provider did not compact: {state:?}"),
+            }
+            assert!(
+                Instant::now() < finished_by,
+                "the reopened provider did not compact"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (reopened, _) = confirmed_conversation(&host, &path, &accepted);
+        assert_ne!(reopened.id, source.id);
+        assert_eq!(
+            reopened.launch.session_id.as_deref(),
+            Some(conversation.as_str())
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("compactions")).unwrap(),
+            "compact\n"
+        );
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 }

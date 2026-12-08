@@ -110,6 +110,29 @@ pub(super) struct Record {
     pub(super) returning_terminal: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Availability {
+    Running,
+    Retiring,
+    Parked,
+    Exited,
+}
+
+impl Availability {
+    pub(super) fn of(handle: &Handle, retiring: bool) -> Self {
+        if retiring {
+            return Self::Retiring;
+        }
+        use chat::runtime::ProviderState;
+        match handle.provider_state() {
+            ProviderState::Running => Self::Running,
+            ProviderState::Retiring => Self::Retiring,
+            ProviderState::Parked => Self::Parked,
+            ProviderState::Exited => Self::Exited,
+        }
+    }
+}
+
 /// Snapshot the identities of running actors, paging readers and pending transitions.
 pub(super) fn hosted_transcript_sessions(
     host: &SharedHost,

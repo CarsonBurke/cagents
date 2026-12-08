@@ -2,6 +2,7 @@
 //! after releasing it.
 
 use super::SharedHost;
+use crate::host::chat::Availability;
 use crate::{
     agent::{ActivityState, Provider},
     agent_execution::directory::Surface,
@@ -41,6 +42,7 @@ enum Worker {
     Chat {
         provider: Provider,
         handle: Handle,
+        retiring: bool,
     },
     Terminal {
         /// The conversation's name, which the provider reports.
@@ -63,6 +65,7 @@ impl Hosted {
                 worker: Worker::Chat {
                     provider: record.session.launch.provider,
                     handle: record.handle.clone(),
+                    retiring: state.retiring_providers.contains(id),
                 },
             });
         }
@@ -89,8 +92,13 @@ impl Hosted {
 
     fn project(self, include_stopped: bool) -> Option<Live> {
         match self.worker {
-            Worker::Chat { provider, handle } => {
-                let exited = !handle.provider_running();
+            Worker::Chat {
+                provider,
+                handle,
+                retiring,
+            } => {
+                let availability = Availability::of(&handle, retiring);
+                let exited = availability == Availability::Exited;
                 if exited && !include_stopped {
                     return None;
                 }
@@ -100,10 +108,9 @@ impl Hosted {
                     provider: Some(provider),
                     title: handle.title(),
                     terminal_title: None,
-                    state: if exited {
-                        ActivityState::Idle
-                    } else {
-                        handle.activity()
+                    state: match availability {
+                        Availability::Running => handle.activity(),
+                        _ => ActivityState::Idle,
                     },
                     directory: self.directory,
                     exited,

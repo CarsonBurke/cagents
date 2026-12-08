@@ -8,8 +8,8 @@ use super::{
 };
 use crate::{
     agent_execution::{
-        Accepted, Agent, Authority, Destination, HostedSession, Origin, Run, Start, State, Submit,
-        Surface, Update,
+        Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Run, Start, State,
+        Submit, Surface, Update,
     },
     chat::{self, Command, PromptMode},
     model::{AgentId, RunId, TerminalId},
@@ -432,8 +432,8 @@ fn provider(
     if host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .retiring_providers
-        .contains(&session.id)
+        .chat_availability(session.id)
+        == super::chat::Availability::Retiring
     {
         return Ok(Some(Provider::Busy(None)));
     }
@@ -680,7 +680,7 @@ fn resume(
     registry: &SharedRegistry,
     agent: &Agent,
     source: &chat::Session,
-) -> Result<(), String> {
+) -> Result<chat::Session, String> {
     // The start below opens the agent's directory and runs the provider only
     // there. Asking first refuses a directory that changed before anything
     // about the conversation is prepared, and says why.
@@ -706,7 +706,71 @@ fn resume(
         );
         return Err("The reopened conversation did not take over the agent".into());
     }
-    Ok(())
+    Ok(session)
+}
+
+/// Restarts a parked provider for work addressed to its conversation, without
+/// submitting a managed run. The caller can retry when the exact attachment
+/// or the agent's start gate is already changing hands.
+fn reopen_parked(
+    host: &SharedHost,
+    id: TerminalId,
+    expected: &chat::runtime::Handle,
+) -> Result<Option<(TerminalId, chat::runtime::Handle)>, String> {
+    use super::chat::Availability;
+
+    let registry = registry(host)?;
+    let agent = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        match store.agent_for_session(id)? {
+            Some(agent) => agent,
+            None => store
+                .lineage_agent(store.session_lineage(id)?.unwrap_or(Lineage(id)))?
+                .ok_or("The parked conversation no longer has an open agent")?,
+        }
+    };
+    let gate = start_gate(host, agent.id);
+    let Ok(_start) = gate.try_lock() else {
+        return Ok(None);
+    };
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = store.agent(agent.id)?;
+    let Some(HostedSession::Chat(source)) = &agent.session else {
+        return Err("The parked conversation no longer has a native agent".into());
+    };
+    if agent.closed {
+        return Err("The parked conversation's agent has closed".into());
+    }
+    if source.id != id {
+        // A prompt may have reopened the exact conversation first. Queued
+        // work can follow that successor, but not a different conversation.
+        if source.launch.provider != crate::agent::Provider::Claude
+            || source.launch.session_id != expected.confirmed_session_id()
+            || !store.session_predecessors(source.id)?.contains(&id)
+        {
+            return Err("The parked conversation's agent now runs a different conversation".into());
+        }
+        drop(store);
+        return Ok(live_chat(host, source).map(|handle| (source.id, handle)));
+    }
+    drop(store);
+    let parked = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.chats.get(&id).map_or_else(
+            || expected.provider_parked(),
+            |record| {
+                state.chat_availability(id) == Availability::Parked
+                    && record.handle.same_attachment(expected)
+            },
+        )
+    };
+    if !parked {
+        return Ok(None);
+    }
+    let successor = resume(host, &registry, &agent, source)?;
+    let handle = live_chat(host, &successor)
+        .ok_or("The reopened conversation's provider is no longer running")?;
+    Ok(Some((successor.id, handle)))
 }
 
 /// Stops what the agent is doing so the prompt queued behind it goes next:
@@ -1871,7 +1935,7 @@ pub(super) fn begin_courier_work(
     handle: &chat::runtime::Handle,
 ) -> Option<WorkAttempt> {
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.retiring_providers.contains(&chat) {
+    if state.chat_availability(chat) == super::chat::Availability::Retiring {
         return None;
     }
     begin_work_locked(&mut state, chat, handle)
@@ -2062,7 +2126,7 @@ fn adopt_successor(
         .agent(agent.id)?;
     let predecessor_ended = ended_with_its_daemon(host, &registry, &agent, predecessor, successor)?;
     let can_reattach = chat::is_upgrade_recovery(predecessor, successor);
-    let changed = {
+    let (changed, parked) = {
         // Closes outside the dispatch gate reserve the chat before taking
         // this registry lock for retirement preflight.
         let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2087,10 +2151,21 @@ fn adopt_successor(
             store.stop_agent_process(&HostedSession::Chat(predecessor.clone()), now())?;
         }
         let changed = store.adopt_successor(predecessor, successor)?;
+        let mut parked = None;
         if changed {
             // The successor may have taken work before the durable binding.
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.idle_adoptions.insert(successor.id, work);
+            if predecessor.id != successor.id
+                && !state.chat_spawning.contains_key(&predecessor.id)
+                && state.chats.get(&predecessor.id).is_some_and(|record| {
+                    record.handle.provider_parked()
+                        && crate::agent_execution::same_chat_process(&record.session, predecessor)
+                })
+            {
+                parked = state.remove_chat(predecessor.id);
+                state.inventory_changed();
+            }
             if can_reattach
                 && restart.is_current(&state)
                 && successor.launch.session_id.is_some()
@@ -2110,8 +2185,12 @@ fn adopt_successor(
                 }
             }
         }
-        changed
+        (changed, parked)
     };
+    if parked.is_some() {
+        drop(parked);
+        super::state::retire_unattached_upgrade_chat(host, predecessor.id);
+    }
     if changed {
         announce(host, &registry);
     }

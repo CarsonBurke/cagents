@@ -1,6 +1,7 @@
 //! Candidate actions that need an authenticated or hosted session.
 
 use super::{SharedHost, caller, registry};
+use crate::host::chat::Availability;
 use crate::{
     account::{AccountId, probe},
     agent::Provider,
@@ -84,7 +85,7 @@ pub(in crate::host) fn statuses(
 ) -> HashMap<TerminalId, SessionStatus> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     ids.map(|id| {
-        let status = if session_running(&state, id) {
+        let status = if session_surface(&state, id).is_some() {
             SessionStatus::Running
         } else {
             SessionStatus::Ended
@@ -97,32 +98,37 @@ pub(in crate::host) fn statuses(
 /// The session that now runs the authoring agent: the original, or the one
 /// that resumed its conversation after a daemon restart or a reopen.
 pub(in crate::host) fn live_author(host: &SharedHost, author: &Author) -> Option<TerminalId> {
-    let succession = registry(host)
-        .ok()
-        .and_then(|registry| {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .lineage_succession(author.lineage)
-                .ok()
-        })
+    let registry = registry(host).ok();
+    let store = registry
+        .as_ref()
+        .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+    let succession = store
+        .as_ref()
+        .and_then(|store| store.lineage_succession(author.lineage).ok())
         .unwrap_or_default();
+    author_target(host, author, succession).map(|(id, _)| id)
+}
+
+fn author_target(
+    host: &SharedHost,
+    author: &Author,
+    succession: Vec<TerminalId>,
+) -> Option<(TerminalId, Surface)> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     std::iter::once(author.session)
         .chain(succession)
-        .find(|id| session_running(&state, *id))
+        .find_map(|id| session_surface(&state, id).map(|surface| (id, surface)))
 }
 
-fn session_running(state: &super::HostState, id: TerminalId) -> bool {
-    state.chats.get(&id).map_or_else(
-        || {
-            state
-                .terminals
-                .get(&id)
-                .is_some_and(|record| !record.handle.is_completed())
-        },
-        |record| record.provider_running(),
-    )
+fn session_surface(state: &super::HostState, id: TerminalId) -> Option<Surface> {
+    if state.chats.contains_key(&id) {
+        return (state.chat_availability(id) != Availability::Exited).then_some(Surface::Chat);
+    }
+    state
+        .terminals
+        .get(&id)
+        .is_some_and(|record| !record.handle.is_completed())
+        .then_some(Surface::Terminal)
 }
 
 pub(in crate::host) fn deliver_author(
@@ -179,19 +185,18 @@ pub(in crate::host) fn deliver_author(
                 .into(),
         );
     }
-    let Some(session) = live_author(host, author) else {
+    // Keep recipient selection and posting on the same side of a managed
+    // successor's adoption, which also takes the registry lock.
+    let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((session, surface)) =
+        author_target(host, author, store.lineage_succession(author.lineage)?)
+    else {
         return Err(
             "The authoring session has stopped. Resume it, or send the feedback to a new session."
                 .into(),
         );
     };
-    let native = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .contains_key(&session);
-    let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if native {
+    if surface == Surface::Chat {
         // A native conversation takes the person's text as their own prompt.
         store.post_exact_user_message(&message, session)?;
     } else {
