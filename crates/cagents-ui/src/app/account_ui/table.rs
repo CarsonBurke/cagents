@@ -1630,16 +1630,14 @@ fn account_cell<'a>(
         None => crate::ui_controls::fade_text(row_name.clone()).into(),
     };
     let mut badges: Vec<Element<'a, Message>> = Vec::new();
-    let several = state
-        .of(account.account.provider)
-        .filter(|other| listed(state, other))
-        .take(2)
-        .count()
-        > 1;
-    if several && state.registry.is_default(&account.account) && renaming.is_none() {
-        badges.push(crate::ui_controls::badge(
-            "Default",
-            design::Tone::Themed(design::muted_color),
+    if let Some((label, why)) = app
+        .starts_new_work(account.account.provider)
+        .and_then(|starts| starts.tag(&account.id))
+        && renaming.is_none()
+    {
+        badges.push(crate::interaction::tooltip(
+            crate::ui_controls::badge(label, design::Tone::Themed(design::muted_color)),
+            why,
         ));
     }
     if let Some((_, _, repository)) = project
@@ -2190,7 +2188,11 @@ fn menu<'a>(
     } else {
         let binds_shells = account::home_variable(account.account.provider).is_some();
         let mut items: Vec<Element<'a, Message>> = Vec::new();
-        if state.login_conflict(account).is_none() && !state.registry.is_default(&account.account) {
+        // While cagents chooses the account, the one it starts on can still
+        // be set as the default, to stay on it.
+        let chosen_default = state.registry.is_default(&account.account)
+            && !state.registry.automatic(account.account.provider);
+        if state.login_conflict(account).is_none() && !chosen_default {
             items.push(
                 crate::ui_controls::popover_item(
                     Icon::Check,
@@ -4045,5 +4047,44 @@ pub(in crate::app) mod tests {
             !shown.iter().any(|text| text.starts_with("Most to spare")),
             "{shown:?}"
         );
+    }
+
+    /// The account new work starts on is tagged for how it was chosen: a
+    /// default the reader set, or the one cagents starts on while it
+    /// chooses, so neither reads as the advice beside it.
+    #[test]
+    fn the_account_new_work_starts_on_says_who_chose_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let first = app.account_ui.add_managed_fixture(Provider::Claude, 401);
+        app.account_ui.add_managed_fixture(Provider::Claude, 402);
+        let texts = |app: &Cagents| {
+            let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+            rendered_texts(
+                group(app, Provider::Claude, &layout, None),
+                1_400.0 - 2.0 * GUTTER,
+            )
+        };
+
+        let starts = app.starts_new_work(Provider::Claude).unwrap();
+        let resolved = app.default_account(Provider::Claude).id();
+        assert_eq!(
+            starts.tag(&resolved).map(|(label, _)| label),
+            Some("Starts new work")
+        );
+        assert!(starts.tag(&first).is_none() || resolved == first);
+        assert!(!texts(&app).contains(&"Default".to_owned()));
+
+        let mut registry = app.account_ui.registry.clone();
+        registry.set_default(&app.account_ui.account(&first).unwrap().account);
+        app.account_ui.set_registry(registry);
+        let starts = app.starts_new_work(Provider::Claude).unwrap();
+        assert_eq!(starts.tag(&first).map(|(label, _)| label), Some("Default"));
+        let shown = texts(&app);
+        assert_eq!(
+            shown.iter().filter(|text| *text == "Default").count(),
+            1,
+            "{shown:?}"
+        );
+        assert!(!shown.contains(&"Starts new work".to_owned()), "{shown:?}");
     }
 }

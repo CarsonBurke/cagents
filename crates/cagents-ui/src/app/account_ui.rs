@@ -761,15 +761,18 @@ impl State {
         })
     }
 
-    fn account_origin(&self, account: &AccountState) -> &'static str {
+    /// Where an account's login lives, under its name in the switcher. The
+    /// system login is named for its CLI, as the pane names it, rather than
+    /// a "default" that need not be the account new work starts on.
+    fn account_origin(&self, account: &AccountState) -> Cow<'static, str> {
         if account.account.registry_key().is_none() && !account.account.is_brokered() {
-            "System default"
+            format!("{}'s own login", probe::cli_name(account.account.provider)).into()
         } else if account.account.is_linked() {
-            "Linked account"
+            "Linked account".into()
         } else if account.account.is_brokered() {
-            "Provider account"
+            "Provider account".into()
         } else {
-            "Managed account"
+            "Managed account".into()
         }
     }
 
@@ -2469,6 +2472,28 @@ fn window_row_at(
         TipRow::new(window.label.clone(), "Refilled").detail("since the last check")
     } else {
         window_row(window, mode, unix_seconds(now))
+    }
+}
+
+/// The account new work starts on, for its tag in the pane and switcher.
+pub(super) struct StartsNewWork {
+    account: AccountId,
+    /// Whether cagents chooses it, and moves on once it runs out, rather
+    /// than the reader having set it as the default.
+    automatic: bool,
+}
+
+impl StartsNewWork {
+    /// `id`'s tag and what it means, if new work starts on it.
+    pub(super) fn tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
+        (&self.account == id).then_some(if self.automatic {
+            (
+                "Starts new work",
+                "New conversations start on this account until it runs out; cagents then moves them to another. Set an account as the default to stay on it.",
+            )
+        } else {
+            ("Default", "New conversations start on this account.")
+        })
     }
 }
 
@@ -6870,6 +6895,25 @@ impl Cagents {
         })
     }
 
+    /// Which of `provider`'s accounts new work outside a project starts on,
+    /// and whether the reader chose it or cagents does, where there is a
+    /// choice of accounts to make.
+    pub(super) fn starts_new_work(&self, provider: Provider) -> Option<StartsNewWork> {
+        let state = &self.account_ui;
+        let choices = state
+            .of(provider)
+            .filter(|account| table::listed(state, account))
+            .take(2)
+            .count();
+        if choices < 2 {
+            return None;
+        }
+        Some(StartsNewWork {
+            account: self.default_account(provider).id(),
+            automatic: state.registry.automatic(provider),
+        })
+    }
+
     /// The account `provider` starts new work on outside a project.
     pub(super) fn default_account(&self, provider: Provider) -> Account {
         let preferred = self
@@ -7458,6 +7502,7 @@ impl Cagents {
         // The account the pane names as having the most to spare, so the
         // two agree.
         let next_up = self.most_to_spare(provider);
+        let starts = self.starts_new_work(provider);
         let rows: Vec<Element<'a, Message>> = state
             .of(provider)
             .filter(|account| state.shown_in_switcher(account))
@@ -7500,30 +7545,44 @@ impl Cagents {
                         .edge(crate::ui_controls::FadeEdge::Middle)
                         .width(Length::Fill)
                         .into();
-                let name = if let Some(next) = next_up.filter(|next| next.account == account.id) {
-                    widget::row::with_children(vec![
-                        name,
-                        // Why, as the pane's caption says it, so the tag
-                        // does not sit unexplained above a forecast that
-                        // runs the account out.
-                        crate::interaction::tooltip(
-                            design::caption("Most to spare")
-                                .wrapping(cosmic::iced::widget::text::Wrapping::None),
-                            next.caption(state.forecasts.accounts.get(&account.id)),
-                        ),
-                    ])
+                // Which account new work starts on, and which has the most
+                // to spare, each named the same as in the pane, so the two
+                // are not mistaken for one another.
+                let mut tags = Vec::new();
+                if let Some((label, why)) =
+                    starts.as_ref().and_then(|starts| starts.tag(&account.id))
+                {
+                    tags.push(crate::interaction::tooltip(
+                        design::caption(label).wrapping(cosmic::iced::widget::text::Wrapping::None),
+                        why,
+                    ));
+                }
+                if let Some(next) = next_up.filter(|next| next.account == account.id) {
+                    // Why, as the pane's caption says it, so the tag does
+                    // not sit unexplained above a forecast that runs the
+                    // account out.
+                    tags.push(crate::interaction::tooltip(
+                        design::caption("Most to spare")
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                        next.caption(state.forecasts.accounts.get(&account.id)),
+                    ));
+                }
+                let name = if tags.is_empty() {
+                    name
+                } else {
+                    widget::row::with_children(
+                        std::iter::once(name).chain(tags).collect::<Vec<_>>(),
+                    )
                     .spacing(space::S)
                     .align_y(Alignment::Center)
                     .into()
-                } else {
-                    name
                 };
                 items.push(
                     widget::column::with_children(vec![
                         name,
                         widget::row::with_children(vec![
                             crate::ui_controls::FadeText::caption(
-                                state.account_origin(account).to_owned(),
+                                state.account_origin(account).into_owned(),
                             )
                             .width(Length::Fill)
                             .into(),
@@ -12286,7 +12345,7 @@ mod app_tests {
         assert_eq!(app.account_ui.account_origin(state), "Linked account");
         assert!(app.account_ui.shown_in_switcher(state));
         let system = AccountState::new(Account::system(Provider::Codex));
-        assert_eq!(app.account_ui.account_origin(&system), "System default");
+        assert_eq!(app.account_ui.account_origin(&system), "Codex's own login");
         assert_eq!(
             app.account_ui.display_name(state),
             "home-0 · expected@example.com"
@@ -14232,7 +14291,10 @@ mod app_tests {
                             assert!(previous.plan.is_some() && previous.credits.is_some());
                             assert!(state.usage().identity.is_some() && state.usage().present);
                             assert!(app.account_ui.shown_in_switcher(state));
-                            assert_eq!(app.account_ui.account_origin(state), "System default");
+                            assert_eq!(
+                                app.account_ui.account_origin(state),
+                                format!("{}'s own login", probe::cli_name(provider))
+                            );
                             assert!(app.provider_chip(provider, finished, false).is_some());
                             assert!(
                                 chip(state, "Fixture system", finished, AccountUsageDisplay::Left)
