@@ -1078,7 +1078,9 @@ existing administrator configuration and permissions as they are.
 The daemon's Work board keeps each open project's Git facts current without
 running Git while nothing happens. The Git watcher sees Git's bookkeeping in
 every worktree (its `HEAD`, index, refs, and the worktree list), a few
-directories each. Within a budget of 8192 directory watches it also watches
+directories each. Each monitor on Linux budgets a quarter of the user's
+inotify watch limit, up to 32,768 directories, with an 8,192-directory fallback.
+Within that budget it also watches
 the files of the worktrees a session runs in and of the primary checkout,
 then those with uncommitted changes or work in the last three hours. A scan
 follows an event and reads only what it moved: the worktree list after a
@@ -1103,8 +1105,9 @@ transcript reads: what an idle daemon costs follows how often it runs code.
 `scripts/measure-work-polling BIN_DIR [WORKTREES] [SECONDS] [ACTIVE]
 [DIRECTORIES]` builds a private fixture from a matched `cagents` and
 `cagentsd`: a project of WORKTREES worktrees (default 250) with DIRECTORIES
-tracked directories each (default 40), which it checks exceeds the watch
-budget, and ACTIVE (default 3) freshly edited worktrees. It first reports the
+tracked directories each (default 40), and ACTIVE (default 3) freshly edited
+worktrees. Choose enough directories to exceed the daemon's watch budget
+when measuring polling. The script first reports the
 load: when every checkout had a status, when the daemon held all the watches
 it then kept, and the Git commands and CPU until the daemon settled. Then it
 counts the Git commands and `git status` reads the daemon starts and the CPU
