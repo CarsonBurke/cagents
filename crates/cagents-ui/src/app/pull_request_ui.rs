@@ -8,6 +8,9 @@
 use super::*;
 
 mod conversation;
+mod memory;
+
+pub(super) use memory::Memory as PullRequestMemory;
 
 pub(super) use conversation::{Phase as WorkPhase, WorkKey};
 // The inspected conversation's chats label their links from the same list.
@@ -25,25 +28,40 @@ pub enum Action {
         url: Url,
     },
     /// Show this work's changes and files in `card`'s inspector.
-    Choose { card: CardId, key: WorkKey },
+    Choose {
+        card: CardId,
+        key: WorkKey,
+    },
     /// Open one check's details page.
     OpenCheck(Url),
     /// Open a listed pull request in the browser.
     OpenInBrowser(Url),
     /// Show this work's changes in `card`'s inspector, from its row's menu.
-    ShowChanges { card: CardId, key: WorkKey },
+    ShowChanges {
+        card: CardId,
+        key: WorkKey,
+    },
     /// Put a row's link, branch or path on the clipboard.
-    Copy { text: String, notice: String },
+    Copy {
+        text: String,
+        notice: String,
+    },
     /// Open a row's worktree in the file manager, or in a device window,
     /// in the device's files.
     OpenFolder(PathBuf),
     /// Open the page of the candidate filed from a row's worktree.
     OpenCandidate(crate::candidates::CandidateId),
+    /// Save the conversations' lists remembered since the last save.
+    SaveMemory,
+    MemorySaved(Result<(), String>),
 }
 
 impl Action {
     pub(super) fn allowed_while_modal(&self) -> bool {
-        matches!(self, Self::Conversation(..))
+        matches!(
+            self,
+            Self::Conversation(..) | Self::SaveMemory | Self::MemorySaved(..)
+        )
     }
 }
 
@@ -216,13 +234,28 @@ impl Cagents {
                 }
                 // The conversation's chat labels its links from the same list
                 // rather than watching it a second time.
+                let mut remembered = Task::none();
                 if let ConversationWatch::Listed { conversation, .. } = watch {
                     self.label_chat_pull_request_links(conversation);
+                    // Its chats label from the same list after a restart,
+                    // until an inspector lists it again.
+                    if let Some(list) = self.pull_request_inspector.conversation_list(conversation)
+                        && self.pull_request_memory.remember(conversation, list)
+                    {
+                        remembered = self.pull_request_memory.save_soon();
+                    }
                 }
                 self.place_inspected_work();
                 // Its Work rows link to the candidates filed from their
                 // worktrees.
-                self.freshen_candidates()
+                Task::batch([remembered, self.freshen_candidates()])
+            }
+            Action::SaveMemory => self.pull_request_memory.save(),
+            Action::MemorySaved(result) => {
+                if let Err(error) = result {
+                    tracing::warn!(%error, "Remembered pull request lists could not be saved");
+                }
+                Task::none()
             }
             Action::Choose { card, key } => self.show_work(card, key, true),
             Action::ShowChanges { card, key } => {

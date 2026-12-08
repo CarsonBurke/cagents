@@ -11,6 +11,9 @@
 mod chat_terminal_handoff;
 #[path = "../crates/cagents-window-store/src/persistence/project_owners.rs"]
 mod project_owners;
+#[cfg(feature = "ui")]
+#[path = "../crates/cagents-window-store/src/persistence/pull_request_memory.rs"]
+mod pull_request_memory;
 #[path = "../crates/cagents-window-store/src/persistence/refusal.rs"]
 mod refusal;
 #[cfg(feature = "ui")]

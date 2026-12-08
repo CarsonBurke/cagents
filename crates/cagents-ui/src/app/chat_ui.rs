@@ -9791,6 +9791,9 @@ struct LabelSources {
     watched: bool,
     /// The revision of what the chat's tool calls named.
     tooled: u64,
+    /// The revision of what was remembered of the conversation's list,
+    /// which may come after the chat first labels its links.
+    remembered: u64,
 }
 
 /// A name belongs to the actor and provider conversation that supplied it.
@@ -9844,6 +9847,7 @@ impl Cagents {
         let watched = self.listed_watched_conversations();
         drop(watched_part);
         let stale_part = part(Phase::Projection, "labels stale chats");
+        let memory = &self.pull_request_memory;
         let stale = self
             .cards
             .iter()
@@ -9856,6 +9860,7 @@ impl Cagents {
                         conversation,
                         watched: watched.contains(&conversation),
                         tooled: runtime.pull_request_tooled.revision(),
+                        remembered: memory.revision(conversation),
                     };
                     let lapsed = runtime
                         .pull_request_inspected
@@ -9910,10 +9915,17 @@ impl Cagents {
         // A list the inspector took before this runtime existed, or while it
         // was parked, is still the latest for its conversation.
         let conversation = runtime.session.id;
-        if let Some(list) = self.pull_request_inspector.conversation_list(conversation) {
+        // Otherwise what was listed for it last, before a restart perhaps,
+        // labels it until an inspector lists it again.
+        if let Some(list) = self
+            .pull_request_inspector
+            .conversation_list(conversation)
+            .cloned()
+            .or_else(|| self.pull_request_memory.list(conversation, now))
+        {
             runtime
                 .pull_request_inspected
-                .accept(conversation, list, now);
+                .accept(conversation, &list, now);
         }
         runtime.pull_request_inspected.lapse(now);
         let labels = self
@@ -9945,6 +9957,7 @@ impl Cagents {
         );
         let watched = self.inspector_watches(conversation);
         let now = unix_ms();
+        let memory = &self.pull_request_memory;
         let changed = self
             .cards
             .iter_mut()
@@ -9960,6 +9973,7 @@ impl Cagents {
                             conversation,
                             watched,
                             tooled: runtime.pull_request_tooled.revision(),
+                            remembered: memory.revision(conversation),
                         },
                     )),
                 _ => None,

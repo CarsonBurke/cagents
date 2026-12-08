@@ -13159,6 +13159,52 @@ fn a_chat_awaiting_admission_still_reads_its_work() {
     assert!(app.inspector_watches(conversation));
 }
 
+/// A chat labels the pull requests its conversation named from what was
+/// last listed for it, before any inspector lists it again and whether or
+/// not one is open, even when that comes after the chat first labelled its
+/// links (#7242).
+#[test]
+fn a_chat_labels_its_links_from_its_last_list_before_any_inspector() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    let conversation = chat_runtime(&app, card).session.id;
+    let label = |app: &Cagents, number: u64| {
+        chat_runtime(app, card).pull_request_labels.label(
+            &crate::github_identity::PullRequestKey::from_url(&format!(
+                "https://github.com/acme/widgets/pull/{number}"
+            ))
+            .unwrap(),
+        )
+    };
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    assert!(
+        !label(&app, 22)
+            .tip("https://github.com/acme/widgets/pull/22")
+            .contains("measure the inspector")
+    );
+
+    let mut list = pull_request_links::fixture::fixture_list();
+    list.repository = None;
+    list.generated_at_unix_ms = unix_ms();
+    assert!(app.pull_request_memory.remember(conversation, &list));
+    assert!(!app.inspector_watches(conversation));
+    // The chat labelled its links before the list came, and labels them
+    // again from it, as it would from a list read after it first showed.
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    assert!(
+        label(&app, 22)
+            .tip("https://github.com/acme/widgets/pull/22")
+            .contains("measure the inspector")
+    );
+    // Nobody is reading it, so it claims no state that could have changed.
+    assert_eq!(label(&app, 22).glyph, None);
+    assert_eq!(
+        label(&app, 21).glyph,
+        Some(crate::sidebar::WorktreePullRequestState::Merged)
+    );
+}
+
 #[test]
 fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
