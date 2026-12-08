@@ -2600,7 +2600,9 @@ fn update_workspace_viewport(
         // control the person chose where it is. The workspace's own request
         // would focus the pane's control regardless.
         // Reading a pane moves nothing; the owner answers it before this.
-        WorkspaceViewportEvent::PointerScrolled(_) => (ViewportUpdate::unchanged(), false),
+        WorkspaceViewportEvent::PointerScrolled(_) | WorkspaceViewportEvent::PointerRested(_) => {
+            (ViewportUpdate::unchanged(), false)
+        }
         WorkspaceViewportEvent::PointerEntered(card) => {
             let update = workspace
                 .focus_without_scrolling(card)
@@ -5229,6 +5231,14 @@ struct HoverFocus {
     /// A field outside the strip, such as sidebar search, kept the keyboard
     /// when the pointer entered, so typing goes there rather than the pane.
     keyboard_outside: bool,
+    /// The pointer stayed on the pane for [`workspace_widget::HOVER_REST`]:
+    /// it stopped there to read rather than passing over it, so the pane is
+    /// where the person was when they leave by a shortcut. It is still not
+    /// chosen: it is not read, nor where a new pane opens.
+    rested: bool,
+    /// The pane to come back to while the pointer only passes over this one:
+    /// the last one chosen or rested on.
+    remembered: Option<CardId>,
 }
 
 pub struct Cagents {
@@ -10772,18 +10782,39 @@ impl Cagents {
             WorkspaceViewportEvent::PointerEntered(card)
                 if self.workspace.focused() == Some(card) && previous != Some(card) =>
             {
-                let explicit = match self.hover_focus {
-                    Some(hover) if Some(hover.card) == previous => hover.explicit,
-                    _ => previous,
+                let (explicit, remembered) = match self.hover_focus {
+                    Some(hover) if Some(hover.card) == previous => (
+                        hover.explicit,
+                        if hover.rested {
+                            previous
+                        } else {
+                            hover.remembered
+                        },
+                    ),
+                    _ => (previous, previous),
                 };
                 // Coming back to the pane last chosen leaves it chosen.
                 self.hover_focus = (explicit != Some(card)).then_some(HoverFocus {
                     card,
                     explicit,
                     keyboard_outside: false,
+                    rested: false,
+                    remembered,
                 });
             }
             WorkspaceViewportEvent::PointerFocused { .. } => self.hover_focus = None,
+            // Parking the pointer on a pane while typing elsewhere, such
+            // as in sidebar search, is not stopping there to read it.
+            WorkspaceViewportEvent::PointerRested(card) => {
+                let focused = self.workspace.focused();
+                if let Some(hover) = &mut self.hover_focus
+                    && hover.card == card
+                    && focused == Some(card)
+                    && !hover.keyboard_outside
+                {
+                    hover.rested = true;
+                }
+            }
             _ => {}
         }
     }
@@ -10792,6 +10823,19 @@ impl Cagents {
     /// it. Such a pane is neither where a new pane opens nor read.
     fn hover_focused(&self, card: CardId) -> bool {
         self.hover_focus.is_some_and(|hover| hover.card == card)
+    }
+
+    /// The pane whose rest would change what is remembered: the one holding
+    /// focus only because the pointer entered it, while the keyboard is in
+    /// it and it has not been rested on yet.
+    fn rest_wanted(&self) -> Option<CardId> {
+        self.hover_focus
+            .filter(|hover| {
+                !hover.rested
+                    && !hover.keyboard_outside
+                    && self.workspace.focused() == Some(hover.card)
+            })
+            .map(|hover| hover.card)
     }
 
     /// The pane a new pane opens after when nothing more specific opened it:
@@ -10806,16 +10850,16 @@ impl Cagents {
     }
 
     /// The pane to come back to in the strip shown now: the one last
-    /// clicked, typed in or focused by a command. A pane the pointer only
-    /// crossed, such as on its way to the sidebar, is not where the person
-    /// was. The focused pane stands in for a chosen one that is closing or
+    /// clicked, typed in, focused by a command or rested on. A pane the
+    /// pointer only crossed, such as on its way to the sidebar, is not where
+    /// the person was. The focused pane stands in for a chosen one that is closing or
     /// has been scrolled out of sight: coming back restores the strip's
     /// scroll position too, and the pane in focus there should be on screen.
     pub(super) fn remembered_focus(&self) -> Option<CardId> {
         let focused = self.workspace.focused();
         match self.hover_focus {
-            Some(hover) if Some(hover.card) == focused => hover
-                .explicit
+            Some(hover) if Some(hover.card) == focused && !hover.rested => hover
+                .remembered
                 .filter(|&card| {
                     self.workspace.visibility(card) == Some(VisibilityClass::Visible)
                         && !self.closes_out_of_sight(card)
@@ -18703,6 +18747,7 @@ impl Application for Cagents {
                         move |event| Message::Viewport { generation, event }
                     },
                     reads_on_scroll: |id| self.reads_on_scroll(id),
+                    rests_on: self.rest_wanted(),
                 },
             )
         };
@@ -19835,6 +19880,7 @@ impl Cagents {
             Message::HoverKeyboardHeldOutside(card) => {
                 if let Some(hover) = self.hover_focus.as_mut().filter(|hover| hover.card == card) {
                     hover.keyboard_outside = true;
+                    hover.rested = false;
                 }
                 Task::none()
             }
@@ -20495,12 +20541,19 @@ impl Cagents {
                     WorkspaceViewportEvent::PointerFocused { .. }
                         | WorkspaceViewportEvent::PointerEntered(_)
                         | WorkspaceViewportEvent::PointerScrolled(_)
+                        | WorkspaceViewportEvent::PointerRested(_)
                 ) && self.workspace_inputs_blocked()
                 {
                     return Task::none();
                 }
                 if let WorkspaceViewportEvent::PointerScrolled(card) = event {
                     return self.read_scrolled_pane(card);
+                }
+                // A rest changes only which pane is remembered, which
+                // nothing derived reads, so it returns before any projection.
+                if let WorkspaceViewportEvent::PointerRested(_) = event {
+                    self.note_viewport_focus(event, self.workspace.focused());
+                    return Task::none();
                 }
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
                     && (!self.settings.focus_follows_mouse

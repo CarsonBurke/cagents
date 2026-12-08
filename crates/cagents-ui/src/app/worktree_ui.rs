@@ -2605,6 +2605,84 @@ mod tests {
         assert_eq!(app.remembered_focus(), Some(chosen.id));
     }
 
+    /// A pane the pointer stops on to read is remembered as one chosen is,
+    /// while one it only crosses on the way out is not. Workspace home keeps
+    /// no channel or worktree record, so the window's saved focus is what it
+    /// comes back to after a restart, and that follows the same rule.
+    #[test]
+    fn home_and_rested_panes_are_remembered_and_crossed_panes_are_not() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.settings.focus_follows_mouse = true;
+        let [chosen, read, crossed, parked] = std::array::from_fn(|_| terminal("/scratch"));
+        app.durable = Arc::new(WorkspaceState {
+            cards: vec![
+                chosen.clone(),
+                read.clone(),
+                crossed.clone(),
+                parked.clone(),
+            ]
+            .into(),
+            focused: Some(chosen.id),
+            ..WorkspaceState::default()
+        });
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        // The first two panes show, the second only in part.
+        app.workspace.resize_viewport(1_000.0);
+        assert_eq!(app.active_workspace, None);
+        let viewport = |app: &mut Cagents, event| {
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event,
+            }));
+        };
+        viewport(
+            &mut app,
+            WorkspaceViewportEvent::PointerFocused {
+                card: chosen.id,
+                primary: true,
+            },
+        );
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
+        assert_eq!(app.workspace.focused(), Some(crossed.id));
+        assert_eq!(app.durable.focused, Some(crossed.id));
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.focused, Some(chosen.id));
+
+        let saved = serde_json::to_string(&*saved).unwrap();
+        let mut restarted = super::super::tests::context_inspector_test_app(false);
+        restarted.durable = Arc::new(serde_json::from_str(&saved).unwrap());
+        let _ = restarted.restore_workspace_scope(true, None);
+        assert_eq!(restarted.active_workspace, None);
+        assert_eq!(restarted.workspace.focused(), Some(chosen.id));
+
+        // Passing over a pane does not make it the one to come back to;
+        // stopping on it does.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(read.id));
+        assert_eq!(app.remembered_focus(), Some(chosen.id));
+        assert_eq!(app.rest_wanted(), Some(read.id));
+        viewport(&mut app, WorkspaceViewportEvent::PointerRested(read.id));
+        assert_eq!(app.remembered_focus(), Some(read.id));
+        assert_eq!(app.rest_wanted(), None, "a pane is rested on once");
+        // Nor does a rest reported for a pane the pointer has since left.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
+        viewport(&mut app, WorkspaceViewportEvent::PointerRested(read.id));
+        assert_eq!(app.workspace.focused(), Some(crossed.id));
+        assert_eq!(app.remembered_focus(), Some(read.id));
+        assert_eq!(app.persistent_workspace().focused, Some(read.id));
+        // A rest remembers the pane without choosing it: news there stays
+        // unread, and new panes still open beside the pane last clicked.
+        assert_eq!(app.placement_anchor(), Some(chosen.id));
+
+        // Parking the pointer on a pane while typing elsewhere, such as in
+        // sidebar search, is not stopping there to read it.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(parked.id));
+        drop(app.update(Message::HoverKeyboardHeldOutside(parked.id)));
+        assert_eq!(app.rest_wanted(), None);
+        viewport(&mut app, WorkspaceViewportEvent::PointerRested(parked.id));
+        assert_eq!(app.workspace.focused(), Some(parked.id));
+        assert_eq!(app.remembered_focus(), Some(read.id));
+    }
+
     #[test]
     fn closing_last_channel_card_keeps_empty_scope_available_for_new_cards() {
         let mut app = super::super::tests::context_inspector_test_app(false);
@@ -3158,6 +3236,7 @@ mod tests {
                 workspace_widget::Events {
                     viewport: |_| (),
                     reads_on_scroll: |_| false,
+                    rests_on: None,
                 },
             )
         };
