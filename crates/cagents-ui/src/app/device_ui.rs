@@ -4547,13 +4547,13 @@ impl State {
             .to_string_lossy();
         Some(format!("Waiting to go to {folder}…"))
     }
-    /// A read can be abandoned; a write or Git change must be seen through.
     /// Whether it asks where to create a worktree, in place of anything
     /// else it would show.
     pub(super) fn asks_for_worktree(&self) -> bool {
         self.worktree_source.is_some()
     }
 
+    /// A read can be abandoned; a write or Git change must be seen through.
     pub(super) fn can_close(&self) -> bool {
         !self.busy
             || self.image.is_some()

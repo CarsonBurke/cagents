@@ -13,8 +13,10 @@ use std::sync::atomic::AtomicU64;
 static NEXT_READ: AtomicU64 = AtomicU64::new(1);
 /// The focus identity of the control that leaves the comparison.
 const LEAVE_ID: &str = "device-dialog.comparison.leave";
-/// Below this width the comparison's choices wrap under the way out.
-const NARROW_WIDTH: f32 = 640.0;
+/// About how wide a character of a button's label is, generously, and the
+/// padding around it, for whether the comparison's actions fit in a row.
+const BUTTON_ADVANCE: f32 = 8.0;
+const BUTTON_PADDING: f32 = 2.0 * space::L;
 
 /// A copy in conflict, compared with the device's version in the device
 /// dialog, in place of its tools.
@@ -200,15 +202,14 @@ impl Cagents {
     /// Where the keyboard goes once a choice about the copy `chose` took its
     /// banner from the device dialog: the first choice of the banner that
     /// took its place among those `waiting` showed, or, with none left, the
-    /// dialog's directory field; beside a comparison, its way out. Nowhere
-    /// while the banner stays.
+    /// dialog's directory field. Nowhere while the banner stays, or for a
+    /// copy that had none.
     fn device_copy_focus_after(&self, chose: uuid::Uuid, waiting: &[uuid::Uuid]) -> Option<String> {
-        if !self.device_ui.open || !self.device_copy_choices(chose).is_empty() {
+        if !self.device_ui.open
+            || !waiting.contains(&chose)
+            || !self.device_copy_choices(chose).is_empty()
+        {
             return None;
-        }
-        // Beside a comparison, the banners wait behind its way out.
-        if self.device_copy_comparison_shown() {
-            return Some(LEAVE_ID.to_owned());
         }
         let banner = |&id: &uuid::Uuid| {
             if id == chose {
@@ -328,22 +329,27 @@ impl Cagents {
         } else {
             "Back"
         };
+        let choices = self.device_copy_conflict_choices(comparison.id);
+        // About how wide the buttons are: their labels and padding, and the
+        // gaps between them.
+        let actions_width = std::iter::once(leave)
+            .chain(choices.iter().map(|(label, ..)| label.as_str()))
+            .map(|label| label.chars().count() as f32 * BUTTON_ADVANCE + BUTTON_PADDING)
+            .sum::<f32>()
+            + 3.0 * space::S;
         let leave = crate::ui_controls::button::secondary(leave)
             .id(widget::Id::new(LEAVE_ID))
             .on_press(Message::DeviceCopy(Event::CloseComparison))
             .into();
-        let choices = self
-            .device_copy_conflict_choices(comparison.id)
-            .into_iter()
-            .map(|(label, name, message, _)| {
-                crate::ui_controls::button::secondary(label)
-                    .name(name)
-                    .on_press(message)
-                    .into()
-            });
+        let choices = choices.into_iter().map(|(label, name, message, _)| {
+            crate::ui_controls::button::secondary(label)
+                .name(name)
+                .on_press(message)
+                .into()
+        });
         // Where the choices fit beside it, the way out stands apart from
         // them; in a narrow window they wrap under it.
-        let actions: Element<'_, Message> = if width >= NARROW_WIDTH {
+        let actions: Element<'_, Message> = if actions_width <= width - 2.0 * space::L {
             widget::row::with_children(
                 std::iter::once(leave)
                     .chain(std::iter::once(
@@ -727,8 +733,7 @@ mod tests {
 
     /// A choice that takes its banner from the dialog moves the keyboard to
     /// the next banner's first choice, then, with none left, to the
-    /// directory field, or to the way out of the comparison it was made
-    /// beside. A banner that stays keeps it.
+    /// directory field. A banner that stays keeps it.
     #[tokio::test]
     async fn a_choice_in_a_banner_moves_the_keyboard_on() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -753,15 +758,22 @@ mod tests {
             Some(device_ui::DIRECTORY_ID)
         );
 
+        // Chosen in a comparison asked from the dialog, which returns to
+        // its banners.
         let (compared, _c) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
         let (beside, _d) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
         round(&mut app, Message::DeviceCopy(Event::Compare(compared))).await;
         let waiting = app.device_copies_waiting();
-        round(&mut app, Message::DeviceCopy(Event::KeepDevice(beside))).await;
-        assert!(app.device_copy_comparison_shown());
+        round(&mut app, Message::DeviceCopy(Event::KeepDevice(compared))).await;
+        assert!(app.device_ui.open && app.device_ui.comparison.is_none());
         assert_eq!(
-            app.device_copy_focus_after(beside, &waiting).as_deref(),
-            Some(LEAVE_ID)
+            app.device_copy_focus_after(compared, &waiting),
+            Some(banner_choice_id(beside, "compare"))
+        );
+        assert_eq!(
+            app.device_copy_focus_after(compared, &[]),
+            None,
+            "a copy without a banner had no choice there"
         );
     }
 
