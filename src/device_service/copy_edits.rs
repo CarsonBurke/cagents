@@ -42,6 +42,11 @@ pub struct Record {
     /// the device may hold one of them, after a window that sent it closed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub submitted: Vec<String>,
+    /// The [`digest`] of the text the person set aside for the device's
+    /// version: an app still holding it may save it back, which asks again
+    /// rather than sending it over the version kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<String>,
 }
 
 /// What [`Record::submitted`] keeps of a text sent to the device.
@@ -125,6 +130,7 @@ pub fn prepare(
             revision,
         },
         submitted: Vec::new(),
+        set_aside: None,
     };
     if record.base.text.as_bytes() != bytes {
         replace(copy, record.base.text.as_bytes()).map_err(local)?;

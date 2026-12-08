@@ -12,7 +12,7 @@ pub(super) fn device_label(name: &str) -> &str {
     if name == "local" { "This device" } else { name }
 }
 
-mod diff;
+pub(super) mod diff;
 
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
@@ -472,6 +472,9 @@ pub(super) struct State {
     image: Option<ImageRequest>,
     /// A Changes row's diff, shown in place of the dialog's tools.
     diff: Option<diff::Diff>,
+    /// A device file copy's two versions in conflict, shown in place of the
+    /// dialog's tools and of a diff.
+    pub(super) comparison: Option<super::device_copy::Comparison>,
     linked_file: Option<PathBuf>,
     linked_fragment: Option<String>,
     pub(super) notice: Option<String>,
@@ -807,6 +810,7 @@ impl Default for State {
             directory_read: None,
             image: None,
             diff: None,
+            comparison: None,
             linked_file: None,
             linked_fragment: None,
             notice: None,
@@ -1909,7 +1913,8 @@ impl Cagents {
             );
             return Task::none();
         }
-        // Closing the dialog, or showing anything else in it, closes a diff.
+        // Closing the dialog, or showing anything else in it, closes a diff
+        // and a comparison.
         if matches!(
             &action,
             Action::Close
@@ -1921,6 +1926,7 @@ impl Cagents {
                 | Action::ChooseProject
         ) {
             self.device_ui.diff = None;
+            self.device_ui.comparison = None;
         }
         let operation = match action {
             Action::Menu(_) => unreachable!("device menu handled above"),
@@ -3548,6 +3554,9 @@ impl Cagents {
         if let Some(source) = &state.worktree_source {
             return self.device_branch_worktree_layout(source);
         }
+        if let Some(comparison) = self.device_copy_comparison_layout(size) {
+            return comparison;
+        }
         if let Some(diff) = self.device_diff_layout(size) {
             return diff;
         }
@@ -3713,6 +3722,9 @@ impl Cagents {
                 ),
             ));
         }
+        // Copies of device files waiting on the person, whose choices the
+        // window's notices behind the dialog can't offer.
+        rows.extend(self.device_copy_banners());
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
         }
