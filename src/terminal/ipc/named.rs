@@ -377,7 +377,10 @@ impl Operation for PhoneWatching {
 
 /// How long a [`PhoneWatching`] report that the phone is watching holds
 /// without being renewed. The bridge renews it while the phone keeps talking,
-/// which the app does at least every 10 seconds while it shows the computer.
+/// which the app does at least every 10 seconds while it shows the computer,
+/// however busy the connection is. An app from before that renews only while
+/// the computer is quiet, so on a busy connection its watch lapses and it is
+/// woken as if it weren't watching, as before this report existed.
 pub const PHONE_WATCHING_LEASE: std::time::Duration = std::time::Duration::from_secs(45);
 
 /// The longest [`PhoneWatching::phone`] the daemon takes.
