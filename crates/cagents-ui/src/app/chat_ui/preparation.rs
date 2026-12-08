@@ -269,6 +269,11 @@ struct SharedData {
     place: Place,
     // Actual request/canonical allocations are destroyed before this lease.
     lease: Arc<Lease>,
+    /// How long, in microseconds, this input's last parse took, or 0 before
+    /// its first. Each parse of a growing answer takes at least as long as
+    /// the one before, so an update does not wait for one this says will
+    /// outlast its budget; see [`State::settle_staged`].
+    parsed_in: AtomicU64,
 }
 impl std::ops::Deref for Shared {
     type Target = SharedData;
@@ -622,6 +627,7 @@ impl State {
                     canonical: Mutex::default(),
                     cancelled: AtomicBool::new(false),
                     lease,
+                    parsed_in: AtomicU64::new(0),
                 })),
             },
         ));
@@ -1006,6 +1012,7 @@ impl State {
                     })),
                     cancelled: AtomicBool::new(false),
                     lease,
+                    parsed_in: AtomicU64::new(0),
                 })),
             },
         );
@@ -1119,14 +1126,23 @@ impl State {
                     handoff.fill(result);
                 }
             });
-            handed.push((id.clone(), entry.run, handoff));
+            let expected = Duration::from_micros(entry.shared.parsed_in.load(Ordering::Relaxed));
+            handed.push((id.clone(), entry.run, handoff, expected));
         }
         let deadline = std::time::Instant::now() + budget;
         handed
             .into_iter()
-            .map(|(id, run, handoff)| {
+            .map(|(id, run, handoff, expected)| {
                 let left = deadline.saturating_duration_since(std::time::Instant::now());
-                match handoff.wait(left) {
+                // A parse that took longer than what is left last time takes
+                // longer still now: waiting for it would hold the update for
+                // the whole budget and still leave it to arrive on its own.
+                let ready = if expected > left {
+                    None
+                } else {
+                    handoff.wait(left)
+                };
+                match ready {
                     Some(result) => Settled::Ready(id, run, Ready::new(result)),
                     None => Settled::Pending(cosmic::task::future(async move {
                         let result = handoff.arrival().await;
@@ -2130,6 +2146,7 @@ async fn run(shared: Arc<Shared>) -> Result<Prepared, String> {
 }
 
 fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, String> {
+    let started = std::time::Instant::now();
     let permit = permit.into();
     reclaim_before_work()?;
     let request = shared
@@ -2284,6 +2301,8 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
     }
     pull_request_links::deduplicate(&mut links);
     let reasoning = super::reasoning::Preview::of(&item.content);
+    let parsed_in = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    shared.parsed_in.store(parsed_in.max(1), Ordering::Relaxed);
     Ok(Prepared {
         request,
         parsed,

@@ -20498,7 +20498,12 @@ impl Cagents {
                         if runtime.snapshot.exited {
                             runtime.side_question_stopped();
                         }
+                        let settle_part = crate::performance::ui_trace::part(
+                            crate::performance::ui_trace::Phase::Update,
+                            "wake settle",
+                        );
                         let settled = runtime.settle_streaming_answer();
+                        drop(settle_part);
                         // First hydration can load historical provider errors
                         // never classified in this window. Current Snapshot/
                         // Local rejection handoff is recorded by refresh itself.
