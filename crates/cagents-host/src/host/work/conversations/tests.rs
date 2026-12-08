@@ -3283,6 +3283,39 @@ fn a_reworked_pull_request_its_author_pushed_to_from_elsewhere_stays_the_work() 
 }
 
 #[test]
+fn a_pull_request_a_worktree_builds_on_is_read_as_often_as_one_worked_on() {
+    let (watched, facts, mut observed) = rework("OPEN", 6);
+    // #3 was read two minutes ago: due again if worked on, not if merely
+    // mentioned.
+    observed.get_mut(&key("me", 3)).unwrap().checked =
+        Instant::now().checked_sub(Duration::from_secs(120));
+    let conversation = TerminalId::new();
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts)))]);
+    let mut state = State {
+        watched: BTreeMap::from([(conversation, watched)]),
+        observed,
+        ..State::default()
+    };
+    let due = |state: &State| {
+        state
+            .due_lookups(&[conversation], &facts)
+            .0
+            .into_iter()
+            .filter_map(|(relation, lookup)| match lookup {
+                Lookup::PullRequest(key) => Some((relation, key.number)),
+                Lookup::Branch { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(due(&state).is_empty());
+    state.heads = contains(bases::Containment::Answered {
+        ahead: 1,
+        behind: 0,
+    });
+    assert_eq!(due(&state), [(Relation::Edited, 3)]);
+}
+
+#[test]
 fn a_branch_is_not_another_pull_request_s_work_without_that_pull_request_s_own_commits() {
     let alone = (vec![(3, Relation::Mentioned)], vec![None]);
     // None of its commits beyond the default branch are #3's.

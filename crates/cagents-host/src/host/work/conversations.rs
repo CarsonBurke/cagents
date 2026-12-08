@@ -257,23 +257,39 @@ impl State {
                 facts.project.as_ref().and_then(ProjectFacts::repository),
                 &self.observed,
             );
+            // A pull request a worktree builds on is worked on there, however
+            // the conversation named it, and is read as often.
+            let built_on = bases::built_on(
+                &bases::candidates(watched, facts, &self.observed, &self.branches),
+                &self.heads,
+            )
+            .into_values()
+            .map(|(key, _)| key)
+            .collect::<BTreeSet<_>>();
             for (reference, aggregate) in ranked(watched) {
                 // A bare number that means another repository's pull
                 // request, or none, asks nothing and spends no lookup.
+                let resolved = resolve(reference, facts, &self.branches);
                 if bare_elsewhere(reference, &elsewhere)
                     || matches!(reference, Reference::Bare { .. })
-                        && !matches!(resolve(reference, facts, &self.branches), Resolved::Key(_))
+                        && !matches!(resolved, Resolved::Key(_))
                 {
                     continue;
                 }
-                let worked_on = aggregate.relation.worked_on();
+                let relation = match &resolved {
+                    Resolved::Key(key) if built_on.contains(key) => {
+                        aggregate.relation.min(Relation::Edited)
+                    }
+                    _ => aggregate.relation,
+                };
+                let worked_on = relation.worked_on();
                 if !worked_on {
                     mentions += 1;
                     if mentions > MENTIONS_LOOKED_UP {
                         break;
                     }
                 }
-                let lookup = match resolve(reference, facts, &self.branches) {
+                let lookup = match resolved {
                     Resolved::Key(key) => {
                         let current = facts
                             .project
@@ -318,8 +334,8 @@ impl State {
                     Resolved::Nothing => continue,
                 };
                 match lookups.iter_mut().find(|(_, known)| *known == lookup) {
-                    Some((relation, _)) => *relation = (*relation).min(aggregate.relation),
-                    None => lookups.push((aggregate.relation, lookup)),
+                    Some((known, _)) => *known = (*known).min(relation),
+                    None => lookups.push((relation, lookup)),
                 }
             }
         }
