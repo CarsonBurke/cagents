@@ -54,7 +54,7 @@ impl PullRequestMemoryStore {
 
     /// The lists kept, newest first, up to [`MAX_LOADED_BYTES`] in all.
     pub fn load(&self) -> Result<Vec<RememberedList>> {
-        self.with(|connection| {
+        self.with(DEFAULT_BUSY_TIMEOUT, |connection| {
             let mut statement = connection.prepare(
                 "SELECT conversation, listed_at, list FROM lists
                  ORDER BY listed_at DESC LIMIT ?1",
@@ -94,17 +94,38 @@ impl PullRequestMemoryStore {
     /// older than the one kept for its conversation, as another window may
     /// have written since, leaves the newer one.
     pub fn save(&self, lists: &[RememberedList]) -> Result<()> {
-        self.save_with_refreshes(lists, &[])
+        self.save_with_refreshes(lists, &[], DEFAULT_BUSY_TIMEOUT)
     }
 
-    /// Also keeps timing-only refreshes, provided another window hasn't
-    /// saved a newer list than the one each refresh began from.
-    pub fn save_with_refreshes(
+    /// On exit, save pending lists and timing refreshes if the store is free.
+    /// A refresh only replaces the list if it has not advanced since the
+    /// refresh began.
+    pub fn flush(
         &self,
         lists: &[RememberedList],
         refreshes: &[(RememberedList, u64)],
     ) -> Result<()> {
-        self.with(|connection| {
+        match self.save_with_refreshes(lists, refreshes, Duration::ZERO) {
+            Err(StoreError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _)))
+                if matches!(
+                    error.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn save_with_refreshes(
+        &self,
+        lists: &[RememberedList],
+        refreshes: &[(RememberedList, u64)],
+        busy_timeout: Duration,
+    ) -> Result<()> {
+        self.with(busy_timeout, |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
@@ -149,12 +170,15 @@ impl PullRequestMemoryStore {
         matches!(error, StoreError::UnsupportedSchema { .. })
     }
 
-    fn with<T>(&self, work: impl Fn(&mut Connection) -> Result<T>) -> Result<T> {
+    fn with<T>(
+        &self,
+        busy_timeout: Duration,
+        work: impl Fn(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
         let path = &self.path;
         let lock = open_private_append_file(&sqlite_sidecar_path(path, ".lock"))?;
-        // An unresponsive window must not hold up a cache flush on exit
-        // indefinitely. Bound this wait as SQLite bounds its own lock waits.
-        let deadline = Instant::now() + DEFAULT_BUSY_TIMEOUT;
+        // Use the same wait policy for the file lock and SQLite locks.
+        let deadline = Instant::now() + busy_timeout;
         loop {
             match lock.try_lock() {
                 Ok(()) => break,
@@ -166,7 +190,7 @@ impl PullRequestMemoryStore {
         }
         let recovered = sqlite_sidecar_path(path, ".recovered");
         let using_recovered = recovered.try_exists()?;
-        let run = |path: &Path| work(&mut open(path)?);
+        let run = |path: &Path| work(&mut open(path, busy_timeout)?);
         match run(if using_recovered { &recovered } else { path }) {
             Err(error) if corrupt(&error) => {
                 tracing::warn!(%error, "Recreating corrupt pull request memory store");
@@ -202,7 +226,7 @@ fn corrupt(error: &StoreError) -> bool {
     )
 }
 
-fn open(path: &Path) -> Result<Connection> {
+fn open(path: &Path, busy_timeout: Duration) -> Result<Connection> {
     prepare_private_database(path)?;
     let connection = Connection::open_with_flags(
         crate::secure_file::sqlite_path(path),
@@ -211,7 +235,7 @@ fn open(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
+    connection.busy_timeout(busy_timeout)?;
     let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > SCHEMA {
         return Err(StoreError::UnsupportedSchema {
@@ -219,7 +243,7 @@ fn open(path: &Path) -> Result<Connection> {
             supported: SCHEMA,
         });
     }
-    configure_connection(&connection, DEFAULT_BUSY_TIMEOUT)?;
+    configure_connection(&connection, busy_timeout)?;
     enforce_sqlite_sidecars(path)?;
     if found == 0 {
         connection.execute_batch(
@@ -282,6 +306,56 @@ mod tests {
         let relisted = list(conversation, 20, "{}");
         store.save(std::slice::from_ref(&relisted)).unwrap();
         assert_eq!(store.load().unwrap(), [relisted]);
+    }
+
+    #[test]
+    fn flush_persists_a_refresh_when_uncontended() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = PullRequestMemoryStore::at(directory.path().join("memory.sqlite3"));
+        let conversation = TerminalId::new();
+        store.save(&[list(conversation, 10, "original")]).unwrap();
+        let refreshed = list(conversation, 20, "new read times");
+        store.flush(&[], &[(refreshed.clone(), 10)]).unwrap();
+        assert_eq!(store.load().unwrap(), [refreshed]);
+    }
+
+    #[test]
+    fn flush_skips_a_held_file_lock_without_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let store = PullRequestMemoryStore::at(&path);
+        let original = list(TerminalId::new(), 10, "original");
+        store.save(std::slice::from_ref(&original)).unwrap();
+        let lock = open_private_append_file(&sqlite_sidecar_path(&path, ".lock")).unwrap();
+        lock.try_lock().unwrap();
+        let refreshes = [(list(original.conversation, 20, "new read times"), 10)];
+
+        let started = Instant::now();
+        store.flush(&[], &refreshes).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(lock);
+        assert_eq!(store.load().unwrap(), [original]);
+    }
+
+    #[test]
+    fn flush_skips_a_busy_sqlite_writer_without_waiting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let store = PullRequestMemoryStore::at(&path);
+        let original = list(TerminalId::new(), 10, "original");
+        store.save(std::slice::from_ref(&original)).unwrap();
+        // An older window can write without acquiring the file lock.
+        let mut legacy = open(&path, DEFAULT_BUSY_TIMEOUT).unwrap();
+        let transaction = legacy
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let refreshes = [(list(original.conversation, 20, "new read times"), 10)];
+
+        let started = Instant::now();
+        store.flush(&[], &refreshes).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        transaction.rollback().unwrap();
+        assert_eq!(store.load().unwrap(), [original]);
     }
 
     #[test]
@@ -353,7 +427,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("memory.sqlite3");
-        let legacy = open(&path).unwrap();
+        let legacy = open(&path, DEFAULT_BUSY_TIMEOUT).unwrap();
         let conversation = TerminalId::new();
         legacy
             .execute(
@@ -372,7 +446,7 @@ mod tests {
         let store = PullRequestMemoryStore::at(&path);
         let first_attempt = Cell::new(true);
         let count: u64 = store
-            .with(|connection| {
+            .with(DEFAULT_BUSY_TIMEOUT, |connection| {
                 if first_attempt.replace(false) {
                     return Err(rusqlite::Error::SqliteFailure(
                         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
