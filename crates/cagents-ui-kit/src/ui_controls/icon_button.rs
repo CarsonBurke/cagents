@@ -10,7 +10,7 @@ use cosmic::{
 
 use crate::{
     design::{self, Tone, space},
-    interaction::{TipBody, disabled_tooltip, tooltip},
+    interaction::{DisabledReason, TipBody, disabled_tooltip, tooltip},
 };
 
 /// How large an icon target is.
@@ -252,12 +252,10 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .height(scale.target())
             .padding(0)
             .on_press_maybe(on_press);
-        let disabled_reason = disabled_reason.filter(|_| !enabled);
+        let disabled_reason = DisabledReason::new(disabled_reason, enabled);
         if let Some(description) = disabled_reason
-            .as_deref()
-            .filter(|reason| *reason != name)
-            .map(str::to_owned)
-            .or_else(|| label.description())
+            .description(&name)
+            .or_else(|| label.description().map(Cow::Owned))
         {
             button = button.description(description);
         }
@@ -273,11 +271,13 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         // as more chosen than the selected control.
         // A reason given for a disabled control is what its tooltip says
         // then; one kept a Tab stop says why through its label.
-        match disabled_reason {
-            Some(reason) => disabled_tooltip(button, reason),
-            None if focus_stop && !enabled => disabled_tooltip(button, label),
-            None => tooltip(button, label),
-        }
+        disabled_reason.wrap(button, |button| {
+            if focus_stop && !enabled {
+                disabled_tooltip(button, label)
+            } else {
+                tooltip(button, label)
+            }
+        })
     }
 }
 

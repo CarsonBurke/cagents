@@ -49,6 +49,13 @@ const QUICK_OPEN_ROW_HEIGHT: f32 = 40.0;
 const QUICK_OPEN_ROW_SPACING: f32 = 2.0;
 /// The toolbar control that opens the notices.
 const NOTICES_CONTROL_ID: &str = "ceditor.notices";
+/// The notices popover's own close button, where the keyboard goes when the
+/// command it was on goes away.
+const NOTICES_CLOSE_ID: &str = "ceditor.notices.close";
+/// Why a preference can't be saved, or settings reset, while the settings
+/// file that failed to load stays unwritten.
+const SETTINGS_UNWRITABLE: &str =
+    "The settings file couldn't be read, so preferences can't be saved until it is repaired.";
 
 mod checkout;
 mod notification_ui;
@@ -2394,10 +2401,7 @@ impl Editor {
 
     fn save_settings(&mut self, reset: bool) -> Task<Message> {
         if !self.settings_writable {
-            self.notice = Some(
-                "Settings could not be loaded; repair the settings file before saving preferences."
-                    .into(),
-            );
+            self.notice = Some(SETTINGS_UNWRITABLE.into());
             return Task::none();
         }
         // Preference changes are low frequency. One ordered atomic write avoids
@@ -2483,9 +2487,26 @@ impl Editor {
         ])
     }
 
+    /// Whether there is a notice to show and dismiss.
+    fn has_notices(&self) -> bool {
+        self.notice.is_some() || self.tabs.iter().any(|tab| tab.lsp_error.is_some())
+    }
+
+    /// The last notice cleared on its own while the popover was open, which
+    /// takes "Dismiss notices" away with it. The keyboard on it would be left
+    /// nowhere, so the popover's close button, where opening it puts the
+    /// keyboard, takes it; focus already elsewhere, such as in the editor,
+    /// stays there.
+    fn keep_focus_in_emptied_notices(&self, had_notices: bool) -> Task<Message> {
+        if !(had_notices && self.notices_open && !self.has_notices()) {
+            return Task::none();
+        }
+        cagents_ui_kit::workspace_widget::focus_if_unheld(widget::Id::new(NOTICES_CLOSE_ID))
+            .map(cosmic::Action::App)
+    }
+
     fn notices_control(&self) -> Option<Element<'_, Message>> {
-        let has_notices =
-            self.notice.is_some() || self.tabs.iter().any(|tab| tab.lsp_error.is_some());
+        let has_notices = self.has_notices();
         if !has_notices && !self.notices_open {
             return None;
         }
@@ -2537,7 +2558,7 @@ impl Editor {
                     icon_button(Icon::Close, "Close notices")
                         .chord(Some("Escape"))
                         .on_press(Message::DismissNotices(widget::Id::new(NOTICES_CONTROL_ID)))
-                        .id(widget::Id::new("ceditor.notices.close"))
+                        .id(widget::Id::new(NOTICES_CLOSE_ID))
                         .into(),
                 ])
                 .align_y(iced::Alignment::Center)
@@ -3525,6 +3546,7 @@ impl Application for Editor {
             });
         }
         self.tab_history.observe(self.active);
+        let had_notices = self.has_notices();
         let previous_tabs = (self.active, self.tabs.len());
         let was_refresh_visible = self.can_refresh_visible();
         let navigation_changed = matches!(
@@ -5037,10 +5059,8 @@ impl Application for Editor {
                     }
                     if !self.modal_open() {
                         self.notices_open = true;
-                        return iced::widget::operation::focus(widget::Id::new(
-                            "ceditor.notices.close",
-                        ))
-                        .map(cosmic::Action::App);
+                        return iced::widget::operation::focus(widget::Id::new(NOTICES_CLOSE_ID))
+                            .map(cosmic::Action::App);
                     }
                     Task::none()
                 }
@@ -5202,6 +5222,7 @@ impl Application for Editor {
             self.can_refresh_visible() && (previous_tabs.0 != self.active || !was_refresh_visible);
         Task::batch([
             task,
+            self.keep_focus_in_emptied_notices(had_notices),
             self.notification_focus(),
             self.open_requested_review(),
             // Only a change of the active tab is revealed: closing another
@@ -5803,7 +5824,10 @@ impl Editor {
                             "Restore default editor preferences and keyboard shortcuts. Open files and saved tabs are preserved.",
                             ui_controls::button::destructive("Reset all settings")
                                 .instead("Confirm reset all settings", self.settings_reset_confirm)
-                                .on_press(Message::ResetSettings)
+                                .on_press_maybe(
+                                    self.settings_writable.then_some(Message::ResetSettings),
+                                )
+                                .disabled_reason(SETTINGS_UNWRITABLE)
                                 .into(),
                         ),
                     ],
@@ -6804,6 +6828,50 @@ mod tests {
         );
         assert!(app.checkout_view().is_some());
         assert!(app.checkout_journal.is_none());
+    }
+
+    /// Whether the open dialog's control named `name` is announced as
+    /// disabled, and its description.
+    fn dialog_control(app: &Editor, name: &str) -> (bool, Option<String>) {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = cagents_ui_kit::ui_controls::accessibility_probe::headless_renderer();
+        let mut view = app.dialog().expect("a dialog is open");
+        let mut tree = Tree::new(view.as_widget());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, 800.0)),
+        );
+        let nodes =
+            view.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .map(|node| node.node())
+            .find(|node| node.label() == Some(name))
+            .map(|node| (node.is_disabled(), node.description().map(str::to_owned)))
+            .unwrap_or_else(|| panic!("no {name} control"))
+    }
+
+    /// Reset all settings writes the settings file, so while that file can't
+    /// be written it is disabled and says why, as saving a preference does.
+    #[test]
+    fn reset_all_settings_says_why_it_is_disabled_while_settings_are_unwritable() {
+        let mut app = editor();
+        app.settings_open = true;
+        app.settings_category = SettingsCategory::General;
+        assert!(!app.settings_writable);
+        assert_eq!(
+            dialog_control(&app, "Reset all settings"),
+            (true, Some(SETTINGS_UNWRITABLE.to_owned()))
+        );
+        drop(app.update(Message::ResetSettings));
+        assert!(!app.settings_reset_confirm);
+
+        app.settings_writable = true;
+        assert_eq!(dialog_control(&app, "Reset all settings"), (false, None));
     }
 
     /// The accessible names of the open dialog's controls.
@@ -8645,11 +8713,9 @@ mod tests {
         assert!(app.tab(id).unwrap().pending_fragment.is_none());
     }
 
-    /// Escape or Close closes the notices back on their control, rather
-    /// than leaving the keyboard nowhere; a press outside leaves it where
-    /// the press put it.
-    #[test]
-    fn dismissing_the_notices_returns_to_their_control() {
+    /// Whether `task` focuses `control`, as the window would carry it out
+    /// with `control` mounted and unfocused.
+    fn focuses(task: Task<Message>, control: &widget::Id) -> bool {
         use iced::advanced::widget::operation::{Focusable, Outcome};
         use iced::futures::{FutureExt, StreamExt};
         struct Control(bool);
@@ -8664,26 +8730,32 @@ mod tests {
                 self.0 = false;
             }
         }
-        let control = widget::Id::new(NOTICES_CONTROL_ID);
-        let focuses = |task: Task<Message>| {
-            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
-                return false;
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            return false;
+        };
+        let mut asked = Control(false);
+        while let Some(Some(action)) = stream.next().now_or_never() {
+            let iced::runtime::Action::Widget(mut operation) = action else {
+                continue;
             };
-            let mut asked = Control(false);
-            while let Some(Some(action)) = stream.next().now_or_never() {
-                let iced::runtime::Action::Widget(mut operation) = action else {
-                    continue;
-                };
-                loop {
-                    operation.focusable(Some(&control), iced::Rectangle::default(), &mut asked);
-                    match operation.finish() {
-                        Outcome::Chain(next) => operation = next,
-                        _ => break,
-                    }
+            loop {
+                operation.focusable(Some(control), iced::Rectangle::default(), &mut asked);
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
                 }
             }
-            asked.0
-        };
+        }
+        asked.0
+    }
+
+    /// Escape or Close closes the notices back on their control, rather
+    /// than leaving the keyboard nowhere; a press outside leaves it where
+    /// the press put it.
+    #[test]
+    fn dismissing_the_notices_returns_to_their_control() {
+        let control = widget::Id::new(NOTICES_CONTROL_ID);
+        let focuses = |task| focuses(task, &control);
 
         let mut app = editor();
         app.notice = Some("boom".into());
@@ -8702,6 +8774,40 @@ mod tests {
         drop(app.update(Message::Notices));
         assert!(!focuses(app.update(Message::CloseNotices)), "outside");
         assert!(!app.notices_open);
+    }
+
+    /// When the last notice clears on its own while the popover is open,
+    /// "Dismiss notices" goes, and the keyboard that was on it lands on the
+    /// popover's close button rather than nowhere. While a notice remains,
+    /// or once the popover is closed, focus is left alone.
+    #[test]
+    fn the_keyboard_moves_to_close_when_dismiss_notices_goes() {
+        let close = widget::Id::new(NOTICES_CLOSE_ID);
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        let mut tabs = Vec::new();
+        for _ in 0..2 {
+            drop(app.update(Message::NewTab));
+            let id = app.active.unwrap();
+            app.tab_mut(id).unwrap().lsp_error = Some("server exited".into());
+            tabs.push(id);
+        }
+        drop(app.update(Message::Notices));
+        assert!(app.notices_open);
+        assert!(
+            !focuses(app.update(Message::CloseTab(tabs[0])), &close),
+            "a notice is left, and Dismiss notices with it"
+        );
+        assert!(app.has_notices());
+        assert!(focuses(app.update(Message::CloseTab(tabs[1])), &close));
+        assert!(!app.has_notices());
+        assert!(app.notices_open, "the popover stays open on No notices");
+
+        let mut closed = configured(&tempfile::tempdir().unwrap());
+        drop(closed.update(Message::NewTab));
+        let id = closed.active.unwrap();
+        closed.tab_mut(id).unwrap().lsp_error = Some("server exited".into());
+        assert!(!focuses(closed.update(Message::CloseTab(id)), &close));
     }
 
     #[test]

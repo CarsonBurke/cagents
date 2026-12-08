@@ -14,7 +14,10 @@ use cosmic::{
     widget,
 };
 
-use crate::design::{self, space};
+use crate::{
+    design::{self, space},
+    interaction::DisabledReason,
+};
 
 /// How much of the surface's attention a button asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +41,9 @@ pub struct Button<'a, Message> {
     weight: Weight,
     name: Option<Cow<'a, str>>,
     description: Option<Cow<'a, str>>,
+    /// What the tooltip says, and the description announces, while the
+    /// button can't be pressed.
+    disabled_reason: Option<Cow<'a, str>>,
     icon: Option<widget::icon::Handle>,
     on_press: Option<Message>,
     width: Length,
@@ -88,6 +94,7 @@ impl<'a, Message> Button<'a, Message> {
             weight,
             name: None,
             description: None,
+            disabled_reason: None,
             icon: None,
             on_press: None,
             width: Length::Shrink,
@@ -117,6 +124,16 @@ impl<'a, Message> Button<'a, Message> {
     /// why a disabled button can't be pressed.
     pub fn description(mut self, description: impl Into<Cow<'a, str>>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// Why the button can't be pressed while it has no press message, such
+    /// as an empty field it would submit: a tooltip says this on hover and
+    /// focus, and it is the button's accessible description. Ignored while
+    /// the button can be pressed, as is the same code on an
+    /// [`IconButton`](super::IconButton).
+    pub fn disabled_reason(mut self, reason: impl Into<Cow<'a, str>>) -> Self {
+        self.disabled_reason = Some(reason.into());
         self
     }
 
@@ -175,11 +192,13 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             weight,
             name,
             description,
+            disabled_reason,
             icon,
             on_press,
             width,
             id,
         } = button;
+        let disabled_reason = DisabledReason::new(disabled_reason, on_press.is_some());
         // The glyph and label move as one, so they never part. A quiet
         // button led by a glyph reads as a line of text, such as a
         // disclosure, so the room kept for a longer label trails it; any
@@ -219,7 +238,6 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 .center_x(width)
                 .center_y(Length::Fill),
         )
-        .name(name.unwrap_or(label))
         .class(style(weight))
         .padding([0.0, space::M])
         .width(width)
@@ -228,10 +246,12 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
         if let Some(id) = id {
             button = button.id(id);
         }
-        if let Some(description) = description {
+        let name = name.unwrap_or(label);
+        if let Some(description) = disabled_reason.description(&name).or(description) {
             button = button.description(description);
         }
-        button.into()
+        // A text button's label names it, so only a reason has a tooltip.
+        disabled_reason.wrap(button.name(name).into(), std::convert::identity)
     }
 }
 
@@ -666,6 +686,70 @@ mod tests {
                 "centered while amend is {amend}: {leading} before, {trailing} after"
             );
         }
+    }
+
+    /// A disabled button's reason is its description, in place of one it was
+    /// given, and only while it can't be pressed; one that repeats the name
+    /// isn't said twice.
+    #[test]
+    fn a_disabled_reason_describes_the_button_only_while_disabled() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let announced = |button: Button<'static, ()>| {
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut element: Element<'static, ()> = button.into();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(400.0, 80.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let node = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .map(|node| node.node().clone())
+                .find(|node| node.label().is_some())
+                .expect("a named button");
+            (
+                node.label().map(str::to_owned),
+                node.description().map(str::to_owned),
+            )
+        };
+        let reason = "Type a rule first";
+        for constructor in [
+            primary as fn(&'static str) -> Button<'static, ()>,
+            secondary,
+            destructive,
+            quiet,
+        ] {
+            let button = |enabled: bool| {
+                constructor("Add rule")
+                    .description("Adds it to this conversation")
+                    .disabled_reason(reason)
+                    .on_press_maybe(enabled.then_some(()))
+            };
+            assert_eq!(
+                announced(button(false)),
+                (Some("Add rule".into()), Some(reason.into()))
+            );
+            assert_eq!(
+                announced(button(true)),
+                (
+                    Some("Add rule".into()),
+                    Some("Adds it to this conversation".into())
+                )
+            );
+        }
+        assert_eq!(
+            announced(quiet("Saving…").disabled_reason("Saving…")),
+            (Some("Saving…".into()), None)
+        );
     }
 
     #[test]

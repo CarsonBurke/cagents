@@ -804,6 +804,39 @@ pub fn disabled_tooltip<'a, Message: 'a>(
     .into()
 }
 
+/// Why a control can't be pressed, kept only while it can't: the
+/// [`disabled_tooltip`] it shows then instead of hiding its tip, and its
+/// accessible description. The kit's icon and text buttons both take one, so
+/// a reason reads and announces the same on either.
+pub(crate) struct DisabledReason<'a>(Option<Cow<'a, str>>);
+
+impl<'a> DisabledReason<'a> {
+    /// `reason` while the control has no press message; nothing once it can
+    /// be pressed, when the reason no longer holds.
+    pub(crate) fn new(reason: Option<Cow<'a, str>>, enabled: bool) -> Self {
+        Self(reason.filter(|_| !enabled))
+    }
+
+    /// The description it gives a control named `name`: none where it would
+    /// only say the name again, as a busy "Opening agent…" control's would.
+    pub(crate) fn description(&self, name: &str) -> Option<Cow<'a, str>> {
+        self.0.clone().filter(|reason| reason != name)
+    }
+
+    /// `control` in the tooltip that says the reason, while there is one;
+    /// otherwise `control` as `otherwise` wraps it.
+    pub(crate) fn wrap<Message: 'a>(
+        self,
+        control: Element<'a, Message>,
+        otherwise: impl FnOnce(Element<'a, Message>) -> Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        match self.0 {
+            Some(reason) => disabled_tooltip(control, reason),
+            None => otherwise(control),
+        }
+    }
+}
+
 /// Where a tooltip opens around its control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TipPlacement {
@@ -5707,7 +5740,13 @@ mod tests {
                 &bounds,
             );
         }
-        tree.state.downcast_ref::<State>().tip_open
+        // A control without a tooltip has none to open.
+        match &tree.state {
+            tree::State::Some(state) => state
+                .downcast_ref::<State>()
+                .is_some_and(|state| state.tip_open),
+            tree::State::None => false,
+        }
     }
 
     /// A tooltip that names a control hides on a disabled one, whose name is
@@ -5771,6 +5810,33 @@ mod tests {
             tip_opens(control(true, true), false),
             "a reason doesn't hide the name"
         );
+        assert!(
+            !tip_opens(control(false, false), false),
+            "disabled without a reason"
+        );
+        for press in [false, true] {
+            assert!(
+                tip_opens(control(false, true), press),
+                "disabled with a reason (pressed: {press})"
+            );
+        }
+    }
+
+    /// A text button has no tooltip while it can be pressed, as its label
+    /// names it; while disabled, a reason given for it shows, even after a
+    /// press, which is when it is wanted.
+    #[test]
+    fn a_disabled_text_button_shows_its_reason() {
+        use crate::ui_controls::button;
+        let control = |enabled: bool, reason: bool| -> Element<'static, u8> {
+            let mut control = button::secondary("Add rule for this conversation")
+                .on_press_maybe(enabled.then_some(1));
+            if reason {
+                control = control.disabled_reason("Type a rule first");
+            }
+            control.into()
+        };
+        assert!(!tip_opens(control(true, true), false), "enabled");
         assert!(
             !tip_opens(control(false, false), false),
             "disabled without a reason"

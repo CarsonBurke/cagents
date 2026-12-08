@@ -893,13 +893,18 @@ impl Cagents {
                         .then(|| action(Command::Relaunch)),
                 );
             // Disabled rather than hidden, so the pane still says why.
-            controls.push(match (plan, wait_reason) {
-                (Err(reason), _) => relaunch.description(reason).into(),
-                (Ok(_), Some(reason)) if allows_command(&entry.authority, Command::Relaunch) => {
-                    crate::interaction::disabled_tooltip(relaunch.description(reason), reason)
+            controls.push(
+                match (plan, wait_reason) {
+                    (Err(reason), _) => relaunch.disabled_reason(reason),
+                    (Ok(_), Some(reason))
+                        if allows_command(&entry.authority, Command::Relaunch) =>
+                    {
+                        relaunch.disabled_reason(reason)
+                    }
+                    _ => relaunch,
                 }
-                _ => relaunch.into(),
-            });
+                .into(),
+            );
         }
         let can_create_terminal = allows_command(&entry.authority, Command::NewTerminal);
         let new_terminal =
@@ -911,10 +916,8 @@ impl Cagents {
                         .then(|| action(Command::NewTerminal)),
                 );
         let new_terminal = match wait_reason {
-            Some(reason) if can_create_terminal => {
-                crate::interaction::disabled_tooltip(new_terminal.description(reason), reason)
-            }
-            _ => new_terminal.into(),
+            Some(reason) if can_create_terminal => new_terminal.disabled_reason(reason),
+            _ => new_terminal,
         };
         controls.extend([
             crate::ui_controls::button::secondary("Open another folder…")
@@ -925,7 +928,7 @@ impl Cagents {
                         .then(|| action(Command::Folder)),
                 )
                 .into(),
-            new_terminal,
+            new_terminal.into(),
             crate::ui_controls::button::secondary("Close")
                 .instead("Checking…", !self.close_control_enabled(card))
                 .id(control_id("close"))
