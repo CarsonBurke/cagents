@@ -175,14 +175,15 @@ mod tests {
                 }
                 repository.insert(name.into(), found.unwrap_or_default());
             }
+            let failed = !errors.is_empty();
             let mut body = serde_json::json!({"data": {"repository": repository}});
-            if !errors.is_empty() {
+            if failed {
                 body["errors"] = errors.into();
             }
             Ok(ProcessOutput {
                 // gh exits nonzero when GraphQL reports any error.
-                success: errors.is_empty(),
-                exit_code: Some(i32::from(!errors.is_empty())),
+                success: !failed,
+                exit_code: Some(i32::from(failed)),
                 signal: None,
                 stdout: body.to_string().into_bytes(),
                 stderr: vec![],
