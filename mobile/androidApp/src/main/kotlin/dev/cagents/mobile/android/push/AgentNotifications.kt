@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.service.notification.StatusBarNotification
 import dev.cagents.mobile.android.ConversationLinks
 import dev.cagents.mobile.android.MainActivity
@@ -32,6 +33,12 @@ class AgentNotifications(
     private val lockScreen: () -> LockScreenContent = { LockScreenContent.AsSystemDecides },
 ) {
     private val manager = context.getSystemService(NotificationManager::class.java)
+
+    /** An agent's notification as just posted, under [id]. */
+    private class Recent(val key: String, val id: Int, val notification: Notification)
+
+    /** Agents' notifications posted moments ago, which Android may not list yet. */
+    private val settling = Settling<Recent>(SETTLE_MILLIS) { SystemClock.elapsedRealtime() }
 
     /** Makes the channels, or renames them for an update; the system keeps the person's choices. */
     fun createChannels() {
@@ -150,6 +157,8 @@ class AgentNotifications(
         manager.activeNotifications
             .filter { it.id in AGENTS_IDS || it.id in CHROME || it.id == UNKNOWN }
             .forEach { manager.cancel(it.tag, it.id) }
+        settling.current().keys.forEach { tag -> AGENTS_IDS.forEach { manager.cancel(tag, it) } }
+        settling.clear()
         store.shown = emptySet()
     }
 
@@ -167,52 +176,78 @@ class AgentNotifications(
      * updated in place: Android drops updates past a few a second from one
      * app, which would leave some showing their full text on the lock
      * screen, but never drops a new notification.
+     *
+     * It also repairs any left under the other rule's ID, as when the
+     * process died partway through a switch, so it runs whenever the app
+     * comes to the foreground too.
      */
     @Synchronized
     fun applyLockScreen() {
         val content = lockScreen()
         val active = manager.activeNotifications
-        active.filter { it.id == agentId(content.other()) }.forEach { posted ->
-            val rebuilt = Notification.Builder.recoverBuilder(context, posted.notification)
+        val other = agentId(content.other())
+        val listed = active.filter { it.id == other }.associate { it.tag to it.notification }
+        // Posted under the other rule moments ago, as by a quick toggle back.
+        val unlisted = settling.current()
+            .filter { (tag, recent) -> recent.id == other && tag !in listed }
+            .mapValues { it.value.notification }
+        (listed + unlisted).forEach { (tag, notification) ->
+            val rebuilt = Notification.Builder.recoverBuilder(context, notification)
                 .setOnlyAlertOnce(true)
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 .onLockScreen(content)
-            manager.notify(posted.tag, agentId(content), rebuilt.build())
-            manager.cancel(posted.tag, posted.id)
+                .build()
+            manager.notify(tag, agentId(content), rebuilt)
+            manager.cancel(tag, other)
+            rebuilt.extras.getString(KEY)?.let { settling.posted(tag, Recent(it, agentId(content), rebuilt)) }
         }
         val showing = agentsShowing(active)
         val computers = showing.keys + active.filter { it.id in CHROME }.mapNotNull { it.tag }
         computers.forEach { reconcile(it, showing[it].orEmpty(), content) }
     }
 
-    /** [computer]'s agents' notifications showing now; another computer's are taken down. */
+    /**
+     * [computer]'s agents' notifications showing now, including those just
+     * posted that Android doesn't list yet; another computer's are taken down.
+     */
     private fun posted(computer: String): List<PostedAlert> {
         val prefix = "$computer/"
         val active = manager.activeNotifications
-        return active.filter { it.id in AGENTS_IDS }.mapNotNull { posted ->
+        val listed = active.filter { it.id in AGENTS_IDS }.mapNotNull { posted ->
             val tag = posted.tag.orEmpty()
             val key = posted.notification.extras.getString(KEY)
             if (!tag.startsWith(prefix) || key == null) {
                 manager.cancel(posted.tag, posted.id)
+                settling.gone(tag)
                 return@mapNotNull null
             }
             PostedAlert(tag.removePrefix(prefix), key)
-        }.also {
-            active
-                .filter { (it.id in CHROME || it.id == UNKNOWN) && it.tag != computer }
-                .forEach { manager.cancel(it.tag, it.id) }
         }
+        active
+            .filter { (it.id in CHROME || it.id == UNKNOWN) && it.tag != computer }
+            .forEach { manager.cancel(it.tag, it.id) }
+        val sessions = listed.mapTo(HashSet()) { it.session }
+        val unlisted = settling.current().mapNotNull { (tag, recent) ->
+            tag.takeIf { it.startsWith(prefix) }
+                ?.removePrefix(prefix)
+                ?.takeIf { it !in sessions }
+                ?.let { PostedAlert(it, recent.key) }
+        }
+        return listed + unlisted
     }
 
-    /** The sessions whose notifications show, by computer. */
+    /** The sessions whose notifications show, by computer, including those just posted. */
     private fun agentsShowing(active: Array<StatusBarNotification>): Map<String, Set<String>> =
-        active.filter { it.id in AGENTS_IDS }
-            .mapNotNull { posted -> posted.tag?.split('/', limit = 2)?.takeIf { it.size == 2 } }
+        (active.filter { it.id in AGENTS_IDS }.mapNotNull { it.tag } + settling.current().keys)
+            .mapNotNull { tag -> tag.split('/', limit = 2).takeIf { it.size == 2 } }
             .groupBy({ it[0] }, { it[1] })
             .mapValues { it.value.toSet() }
 
-    private fun cancelAgent(computer: String, session: String) =
-        AGENTS_IDS.forEach { manager.cancel(tag(computer, session), it) }
+    private fun cancelAgent(computer: String, session: String) {
+        val tag = tag(computer, session)
+        AGENTS_IDS.forEach { manager.cancel(tag, it) }
+        settling.gone(tag)
+    }
 
     private fun post(computer: String, post: AlertPost, content: LockScreenContent, quiet: Boolean) {
         val alert = post.alert
@@ -246,6 +281,7 @@ class AgentNotifications(
         val tag = tag(computer, session.id)
         manager.notify(tag, agentId(content), notification)
         manager.cancel(tag, agentId(content.other()))
+        settling.posted(tag, Recent(alert.key, agentId(content), notification))
     }
 
     /**
@@ -312,12 +348,17 @@ class AgentNotifications(
             LOCKED_NOTICE,
             builder(AGENTS)
                 .setContentTitle(NEEDS_YOU)
+                // Unlocked, it sits beside the agents' own notifications;
+                // this says why.
+                .setContentText("The app lock keeps details off the lock screen.")
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setGroup("locked/$computer")
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(openApp())
-                .setAutoCancel(true)
+                // It goes with the agents' notifications, not when tapped:
+                // the app coming to the foreground would only post it again.
+                .setAutoCancel(false)
                 .build(),
         )
     }
@@ -361,6 +402,9 @@ class AgentNotifications(
         private val CHROME = setOf(SUMMARY, LOCKED_NOTICE)
 
         private const val KEY = "dev.cagents.mobile.alert"
+
+        /** Longer than Android holds a new notification back for its notification assistant. */
+        private const val SETTLE_MILLIS = 2_000L
         private const val NEEDS_YOU = AgentsChrome.NEEDS_YOU
 
         fun tag(computer: String, session: String) = "$computer/$session"

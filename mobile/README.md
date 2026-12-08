@@ -224,9 +224,9 @@ Each notification names the agent and what it asks. With the app lock on, a
 phone locked with a PIN, pattern or password shows only "An agent needs you"
 on its lock screen, whatever Android's lock-screen setting says, and the full
 notifications once it is unlocked. The agents' notifications are secret
-there, and a separate one says only "An agent needs you"; it stays in the
-shade after unlocking, doesn't alert, and goes away with the agents'
-notifications. With the app lock off, Android's setting decides: where it
+there, and a separate one says "An agent needs you" and that the app lock
+keeps details off the lock screen; it stays in the shade after unlocking,
+doesn't alert, and goes away with the agents' notifications. With the app lock off, Android's setting decides: where it
 hides sensitive content, the lock screen shows "An agent needs you"; its
 default shows the full notification. Turning the app lock on or off shows the
 notifications already posted under the new rule, without alerting again. Opening

@@ -119,10 +119,11 @@ class AppGraph(private val app: Application) {
                 // Notifications may have been blocked or allowed meanwhile.
                 push.recheck()
                 // Or some opened or dismissed from the shade, which leaves
-                // a summary or the app lock's notice to take down.
+                // a summary or the app lock's notice to take down, or some
+                // left under the other lock-screen rule by a switch cut short.
                 scope.launch {
                     try {
-                        agentNotifications.reconcile()
+                        agentNotifications.applyLockScreen()
                     } catch (e: RuntimeException) {
                         Log.w("cagents-push", "Couldn't bring the notifications in line", e)
                     }
