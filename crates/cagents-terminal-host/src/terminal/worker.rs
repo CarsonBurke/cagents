@@ -17,10 +17,13 @@ mod pty_reader;
 mod pty_reader_tests;
 mod scrollback_compression;
 mod search;
+mod viewport;
 mod visual;
 
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
 use pty_reader::Reader;
+pub use viewport::ViewportAnchor;
+use viewport::{ViewportAnchors, ViewportPosition};
 
 use std::{
     cell::{Cell, RefCell},
@@ -212,7 +215,7 @@ enum Command {
     Key(KeyInput),
     Mouse(MouseInput),
     ReadViewport {
-        offset: Option<u64>,
+        position: ViewportPosition,
         /// `None` reads as many rows as the terminal has.
         rows: Option<u16>,
         share_rows: bool,
@@ -1181,13 +1184,13 @@ impl PublishedState {
                         return Ok(());
                     }
                     Command::ReadViewport {
-                        offset,
+                        position,
                         rows,
                         reply,
                         ..
                     } => {
                         let _ = reply.send(Ok(history.snapshot_at(
-                            offset,
+                            position.offset(),
                             rows,
                             self.published_generation.load(Ordering::Acquire),
                         )));
@@ -1927,7 +1930,13 @@ impl TerminalHandle {
         rows: Option<u16>,
         shown: bool,
     ) -> Result<Arc<RenderSnapshot>, String> {
-        self.viewport_snapshot_admitted(offset, rows, shown, false, || ())
+        self.read_viewport(
+            ViewportPosition::Absolute(offset),
+            rows,
+            shown,
+            false,
+            || (),
+        )
     }
 
     /// `shown` says the host has asked this worker to show the terminal.
@@ -1940,7 +1949,19 @@ impl TerminalHandle {
     /// the worker, not while it waits for the frame.
     pub fn viewport_snapshot_admitted<A>(
         &self,
-        offset: Option<u64>,
+        anchor: Option<Arc<ViewportAnchor>>,
+        rows: Option<u16>,
+        shown: bool,
+        share_rows: bool,
+        admit: impl FnOnce() -> A,
+    ) -> Result<Arc<RenderSnapshot>, String> {
+        let position = anchor.map_or(ViewportPosition::Absolute(None), ViewportPosition::Anchored);
+        self.read_viewport(position, rows, shown, share_rows, admit)
+    }
+
+    fn read_viewport<A>(
+        &self,
+        position: ViewportPosition,
         rows: Option<u16>,
         shown: bool,
         share_rows: bool,
@@ -1956,7 +1977,7 @@ impl TerminalHandle {
         // published screen is the one from before the terminal was hidden.
         let current = !shown || self.inner.published.presents(&published);
         let default_view = drawn
-            && offset.is_none()
+            && matches!(position, ViewportPosition::Absolute(None))
             && rows.is_none_or(|rows| rows == published.rows)
             && published.scroll.offset == published.scroll.max_offset();
         if current && default_view {
@@ -1965,7 +1986,7 @@ impl TerminalHandle {
         let (reply, receive) = crossbeam_channel::bounded(1);
         let admission = admit();
         let queued = self.try_command(Command::ReadViewport {
-            offset,
+            position,
             rows,
             share_rows,
             reply,
@@ -3620,7 +3641,7 @@ struct InputHandoff {
 }
 
 struct ViewportRead {
-    offset: Option<u64>,
+    position: ViewportPosition,
     rows: Option<u16>,
     share_rows: bool,
     reply: Sender<Result<Arc<RenderSnapshot>, String>>,
@@ -3670,6 +3691,7 @@ struct Worker {
     generation: u64,
     capture_dirty: bool,
     viewport_cache: visual::ViewportCache,
+    viewport_anchors: ViewportAnchors,
     viewport_reads: Vec<ViewportRead>,
     force_capture: bool,
     /// When a capture was first withheld for the synchronized update still in
@@ -4309,6 +4331,7 @@ impl Worker {
             generation: 0,
             capture_dirty: false,
             viewport_cache: visual::ViewportCache::default(),
+            viewport_anchors: ViewportAnchors::default(),
             viewport_reads: Vec::new(),
             force_capture: false,
             synchronized_since: None,
@@ -4635,6 +4658,7 @@ impl Worker {
             {
                 self.refresh_resume_hint(true);
             } else if self.last_foreground_observation.elapsed() >= self.foreground_poll {
+                self.viewport_anchors.forget_dead();
                 self.observe_foreground();
             }
             self.publish_input_settling(carried_command.is_some());
@@ -4873,6 +4897,12 @@ impl Worker {
                 holder::MAX_SCREEN,
             );
             if let Ok(history) = &history {
+                if matches!(
+                    self.terminal.active_screen(),
+                    Ok(ghostty_vt::screen::Screen::Primary)
+                ) {
+                    self.viewport_anchors.freeze(history.omitted);
+                }
                 let generation = self
                     .published
                     .published_generation
@@ -5149,7 +5179,7 @@ impl Worker {
             }
 
             Command::ReadViewport {
-                offset,
+                position,
                 rows,
                 share_rows,
                 reply,
@@ -5162,18 +5192,18 @@ impl Worker {
                     let _ = reply.send(if self.visual.is_none() {
                         Ok(base)
                     } else {
-                        visual::capture_viewport(
-                            &self.terminal,
-                            &base,
-                            offset,
-                            rows.unwrap_or(base.rows),
-                        )
-                        .map_err(|error| error.to_string())
+                        let rows = rows.unwrap_or(base.rows);
+                        self.viewport_anchors
+                            .resolve(&self.terminal, &position, rows)
+                            .and_then(|offset| {
+                                visual::capture_viewport(&self.terminal, &base, offset, rows)
+                            })
+                            .map_err(|error| error.to_string())
                     });
                     return false;
                 }
                 self.viewport_reads.push(ViewportRead {
-                    offset,
+                    position,
                     rows,
                     share_rows,
                     reply,
@@ -5918,14 +5948,19 @@ impl Worker {
             .is_some_and(|visual| visual.can_reuse_published_rows(&base));
         for request in std::mem::take(&mut self.viewport_reads) {
             let rows = request.rows.unwrap_or(base.rows);
-            let result = self.viewport_cache.capture(
-                &self.terminal,
-                &base,
-                request.offset,
-                rows,
-                request.share_rows,
-                reuse_published,
-            );
+            let result = self
+                .viewport_anchors
+                .resolve(&self.terminal, &request.position, rows)
+                .and_then(|offset| {
+                    self.viewport_cache.capture(
+                        &self.terminal,
+                        &base,
+                        offset,
+                        rows,
+                        request.share_rows,
+                        reuse_published,
+                    )
+                });
             let _ = request
                 .reply
                 .send(result.map_err(|error| error.to_string()));

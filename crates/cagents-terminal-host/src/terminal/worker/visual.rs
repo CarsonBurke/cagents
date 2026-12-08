@@ -9,7 +9,7 @@ use ghostty_vt::{
     RenderState, Terminal,
     render::{CellIterator, CursorVisualStyle, Dirty, RowIterator},
     style::{Palette, RgbColor as GhosttyRgb, Underline as GhosttyUnderline},
-    terminal::{Mode, TrackedHistoryRow},
+    terminal::{Mode, Point, PointCoordinate, TrackedGridRef},
 };
 
 use crate::terminal::{
@@ -340,8 +340,8 @@ impl CachedViewport {
 }
 
 struct HistorySpan {
-    first: TrackedHistoryRow,
-    last: TrackedHistoryRow,
+    first: TrackedGridRef,
+    last: TrackedGridRef,
 }
 
 impl HistorySpan {
@@ -354,26 +354,28 @@ impl HistorySpan {
             || scroll.len == 0
             || end >= capture.history_end
             || terminal.has_failed_resize()
-            || terminal
-                .mode(ghostty_vt::terminal::Mode::ENABLE_MODE3)
-                .ok()?
+            || terminal.mode(Mode::ENABLE_MODE3).ok()?
             || capture.frame.lines.iter().any(|line| has_file_links(line))
         {
             return None;
         }
+        let track = |row: u64| {
+            terminal
+                .track_grid_ref(Point::History(PointCoordinate {
+                    x: 0,
+                    y: row.try_into().ok()?,
+                }))
+                .ok()
+        };
         Some(Self {
-            first: terminal
-                .track_history_row(scroll.offset.try_into().ok()?)
-                .ok()?,
-            last: terminal
-                .track_history_row((end - 1).try_into().ok()?)
-                .ok()?,
+            first: track(scroll.offset)?,
+            last: track(end - 1)?,
         })
     }
 
     fn start(&self, len: u64, history_end: u64) -> Option<u64> {
-        let start = u64::from(self.first.position().ok()??);
-        let last = u64::from(self.last.position().ok()??);
+        let start = u64::from(self.first.history_row().ok()??);
+        let last = u64::from(self.last.history_row().ok()??);
         (start + len == last + 1 && last + 1 < history_end).then_some(start)
     }
 }

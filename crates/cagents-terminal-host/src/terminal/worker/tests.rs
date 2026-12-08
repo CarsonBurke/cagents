@@ -1221,7 +1221,7 @@ fn a_host_reveal_reaches_a_worker_whose_command_queue_is_full() {
     let (reply, read) = crossbeam_channel::bounded(0);
     handle
         .try_command(Command::ReadViewport {
-            offset: None,
+            position: ViewportPosition::Absolute(None),
             rows: None,
             share_rows: false,
             reply,
@@ -2900,7 +2900,7 @@ fn read_worker_viewport(
 ) -> Arc<RenderSnapshot> {
     let (reply, result) = crossbeam_channel::bounded(1);
     assert!(!worker.handle_command(Command::ReadViewport {
-        offset,
+        position: ViewportPosition::Absolute(offset),
         rows: Some(rows),
         share_rows,
         reply
@@ -3040,7 +3040,7 @@ fn independent_viewport_can_read_a_dirty_parser_without_ack_deadlock() {
     assert!(worker.capture_dirty);
     let (reply, receive) = crossbeam_channel::bounded(1);
     worker.handle_command(Command::ReadViewport {
-        offset: Some(0),
+        position: ViewportPosition::Absolute(Some(0)),
         rows: Some(10),
         share_rows: false,
         reply,
@@ -3068,7 +3068,7 @@ fn independent_viewport_waits_for_the_complete_synchronized_frame() {
     worker.process_output(b"\x1b[?2026h\x1b[H\x1b[2Jpartial".to_vec());
     let (reply, receive) = crossbeam_channel::bounded(1);
     worker.handle_command(Command::ReadViewport {
-        offset: Some(0),
+        position: ViewportPosition::Absolute(Some(0)),
         rows: Some(10),
         share_rows: false,
         reply,
@@ -3101,7 +3101,7 @@ fn assert_waiting_read_settled_by(handoff: impl FnOnce(&mut Worker) -> Option<St
     worker.process_output(b"\x1b[?2026h\x1b[H\x1b[2Jpartial".to_vec());
     let (read, answer) = crossbeam_channel::bounded(1);
     worker.handle_command(Command::ReadViewport {
-        offset: Some(0),
+        position: ViewportPosition::Absolute(Some(0)),
         rows: Some(10),
         share_rows: false,
         reply: read,
@@ -6274,7 +6274,7 @@ fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing(
     // an update never waits for one.
     let (read, _) = crossbeam_channel::bounded(1);
     worker.viewport_reads.push(ViewportRead {
-        offset: None,
+        position: ViewportPosition::Absolute(None),
         rows: None,
         share_rows: false,
         reply: read,
@@ -6339,7 +6339,7 @@ fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing(
     // A handoff names a pending read of the screen before control.
     let (read, _) = crossbeam_channel::bounded(1);
     worker.viewport_reads.push(ViewportRead {
-        offset: None,
+        position: ViewportPosition::Absolute(None),
         rows: None,
         share_rows: false,
         reply: read,
