@@ -37,6 +37,10 @@ pub struct Snapshot {
     /// taken against, so a shared-ref change can tell whether those counts
     /// still hold without re-reading any worktree's status.
     tracks: HashMap<WorktreeId, TrackedPair>,
+    /// The commits each checkout's branch is at on the remotes, as their
+    /// remote-tracking branches say, once the refs have been read: a push
+    /// moves them without moving the head.
+    pushed: Option<HashMap<WorktreeId, BTreeSet<String>>>,
     archived: Arc<ArchivedPrs>,
 }
 
@@ -821,6 +825,9 @@ impl Cagents {
                 status_reads: HashMap::new(),
                 heads: loaded.head_repositories.clone(),
                 tracks: HashMap::new(),
+                // Where branches stood when last read, so a push just before
+                // this reload is still seen.
+                pushed: old.as_ref().and_then(|old| old.snapshot.pushed.clone()),
                 archived: Arc::default(),
             },
             generation,
@@ -1464,7 +1471,9 @@ fn read_local_snapshot(
     // worktree keeps its recorded changes and recounts at most the one
     // comparison that moved. Failing to read the refs falls back to the
     // status reads, which stay authoritative.
-    let refs = if change.references {
+    // The first read also learns where each branch stands on the remotes,
+    // so the push after it is seen.
+    let refs = if change.references || snapshot.pushed.is_none() {
         snapshot
             .worktrees
             .iter()
@@ -1474,6 +1483,14 @@ fn read_local_snapshot(
     } else {
         None
     };
+    match &refs {
+        Some(refs) => note_pushes(&mut snapshot, refs),
+        // Refs this repository won't list now are tried again when they
+        // move, not on every read.
+        None => {
+            snapshot.pushed.get_or_insert_default();
+        }
+    }
     let mut recounted: HashMap<(String, String), (u64, u64)> = HashMap::new();
     let mut vanished = HashSet::new();
     let mut changed_worktrees = change.worktrees;
@@ -1667,6 +1684,58 @@ fn read_local_snapshot(
         error,
         failed_worktrees,
     })
+}
+
+/// Records where each checkout's branch stands on the remotes, and marks the
+/// pull request lookup of each one that moved since due: a push leaves the
+/// head where it was, so only the remote-tracking branch shows it.
+fn note_pushes(snapshot: &mut Snapshot, refs: &crate::repository::RefListing) {
+    // A remote's default branch moves with everyone's merges, and pull
+    // requests seldom come from it, so its moves are no news.
+    let defaults = refs
+        .remote_heads
+        .iter()
+        .filter_map(|head| {
+            head.target
+                .as_str()
+                .strip_prefix("refs/remotes/")?
+                .strip_prefix(head.remote.as_str())?
+                .strip_prefix('/')
+                .map(str::to_owned)
+        })
+        .collect::<HashSet<_>>();
+    let pushed = snapshot
+        .worktrees
+        .iter()
+        .filter_map(|(record, _)| {
+            let branch = record.branch.as_deref()?.strip_prefix("refs/heads/")?;
+            if defaults.contains(branch) {
+                return None;
+            }
+            let at = refs
+                .remote
+                .iter()
+                .filter(|remote| remote.branch == branch)
+                .map(|remote| remote.oid.to_string())
+                .collect::<BTreeSet<_>>();
+            Some((record.id, at))
+        })
+        .collect::<HashMap<_, _>>();
+    if let Some(previous) = &snapshot.pushed {
+        for (record, _) in &snapshot.worktrees {
+            if let (Some(before), Some(now)) = (previous.get(&record.id), pushed.get(&record.id))
+                && before != now
+                && let Some(branch) = record
+                    .branch
+                    .as_deref()
+                    .and_then(|branch| branch.strip_prefix("refs/heads/"))
+                && let Some(head_repository) = snapshot.heads.get(&record.id)
+            {
+                super::worktree_pr_pushed(head_repository, branch);
+            }
+        }
+    }
+    snapshot.pushed = Some(pushed);
 }
 
 /// Settles one worktree from the shared refs alone, when they prove its
@@ -2046,6 +2115,7 @@ mod tests {
             status_reads,
             heads: HashMap::new(),
             tracks: HashMap::new(),
+            pushed: None,
             archived: Arc::default(),
         }
     }
@@ -2162,6 +2232,7 @@ mod tests {
             unavailable_checkouts: BTreeSet::new(),
             status_reads: HashMap::new(),
             tracks: HashMap::new(),
+            pushed: None,
             archived: Arc::default(),
         };
         let mut listed = previous
@@ -2417,6 +2488,7 @@ mod tests {
                 status_reads,
                 heads: HashMap::new(),
                 tracks: HashMap::new(),
+                pushed: None,
                 archived: Arc::default(),
             },
             seed,
@@ -3585,13 +3657,13 @@ mod tests {
         // A merged pull request stays its commit's: however much later, a
         // refresh proves it again without asking GitHub.
         fs::write(&executable, "#!/bin/sh\nexit 1\n").unwrap();
-        for ((repository, ..), (at, ..)) in
-            super::super::WORKTREE_PR_CACHE.lock().unwrap().iter_mut()
+        for ((repository, ..), lookup) in super::super::WORKTREE_PR_CACHE.lock().unwrap().iter_mut()
         {
             if *repository == key {
-                *at = at
+                lookup.answered = lookup
+                    .answered
                     .checked_sub(super::super::WORKTREE_PR_CLOSED_TTL)
-                    .unwrap_or(*at);
+                    .unwrap_or(lookup.answered);
             }
         }
         let again = attached_worktree_pull_requests(
@@ -4213,6 +4285,127 @@ mod tests {
             }));
             assert_eq!(attached_number(&app), expected);
         }
+    }
+
+    /// A push, or a change the listing shows to a pull request from the
+    /// branch at another commit, asks GitHub about that branch at its next
+    /// refresh rather than when its answer ages out, and about no other.
+    #[test]
+    fn a_push_or_a_listed_change_asks_about_that_branch_alone() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let (snapshot, _, work, feature_worktree) = two_worktree_clone(root);
+        // A commit the feature branch has not pushed yet.
+        fs::write(feature_worktree.join("tracked.txt"), "local\n").unwrap();
+        git(&feature_worktree, &["commit", "-am", "local"]);
+        let key = GitHubRepoKey::new(
+            "github.com",
+            None,
+            "acme",
+            format!("pushed-{}", snapshot.worktrees[0].0.id),
+        )
+        .unwrap();
+        let read = |snapshot: Snapshot, references| {
+            let mut snapshot = read_local(
+                ProjectId::new(),
+                snapshot,
+                git_watch::Change {
+                    topology: true,
+                    references,
+                    ..Default::default()
+                },
+                CancellationToken::default(),
+            )
+            .unwrap()
+            .0;
+            // Both branches come from the repository GitHub knows, which a
+            // local path remote cannot name.
+            snapshot.heads = snapshot
+                .worktrees
+                .iter()
+                .map(|(record, _)| (record.id, key.clone()))
+                .collect();
+            snapshot
+        };
+        // The first read learns where the branches stand on the remotes,
+        // though no ref moved.
+        let snapshot = read(snapshot, false);
+        let asked = root.join("asked");
+        let executable = root.join("gh");
+        fs::write(
+            &executable,
+            // GitHub's batched branch lookup, finding nothing, with each
+            // request's branches noted on a line.
+            r#"#!/bin/sh
+out= branches=
+for arg do
+    case $arg in
+        b[0-9]*=*)
+            out="$out\"${arg%%=*}\":{\"nodes\":[]},"
+            branches="$branches ${arg#*=}"
+            ;;
+    esac
+done
+[ -z "$branches" ] || echo "${branches# }" >> "$(dirname "$0")/asked"
+printf '{"data":{"repository":{%s}}}\n' "${out%,}"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let resolve = |snapshot: &Snapshot, recent: &[crate::github::PullRequest]| {
+            attached_worktree_pull_requests(
+                &GitHubService::system(&executable),
+                &key,
+                &snapshot.worktrees,
+                recent,
+                &snapshot.heads,
+                &CancellationToken::default(),
+            );
+            let requests = fs::read_to_string(&asked).unwrap_or_default();
+            let _ = fs::remove_file(&asked);
+            requests
+                .lines()
+                .map(|line| {
+                    let mut branches = line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+                    branches.sort();
+                    branches
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(resolve(&snapshot, &[]), [["feature", "main"]]);
+        assert!(resolve(&snapshot, &[]).is_empty());
+        // The feature branch is pushed: its head stays, its remote-tracking
+        // branch catches up.
+        git(&feature_worktree, &["push", "origin", "feature"]);
+        let snapshot = read(snapshot, true);
+        assert_eq!(resolve(&snapshot, &[]), [["feature"]]);
+        assert!(resolve(&snapshot, &[]).is_empty());
+        // Fetching what the remotes already had is no push.
+        git(&work, &["fetch", "origin"]);
+        let snapshot = read(snapshot, true);
+        assert!(resolve(&snapshot, &[]).is_empty());
+
+        // Someone changes a pull request from main at another commit than
+        // the checkout's after main was last asked about.
+        let opened = crate::github::PullRequest {
+            head_ref_name: "main".into(),
+            head_ref_oid: "b".repeat(40),
+            updated_at: jiff::Timestamp::now().to_string(),
+            head_repository: Some(crate::github::GitHubHeadRepository {
+                name: key.name.clone(),
+            }),
+            head_repository_owner: Some(crate::github::GitHubActor {
+                login: "acme".into(),
+                name: None,
+                is_bot: false,
+            }),
+            ..crate::github::fixture_pull_request(9)
+        };
+        let recent = [opened];
+        assert_eq!(resolve(&snapshot, &recent), [["main"]]);
+        // Answered since it changed, it stands.
+        assert!(resolve(&snapshot, &recent).is_empty());
     }
 
     #[test]
@@ -5163,6 +5356,7 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
             status_reads: HashMap::new(),
             heads: loaded.head_repositories,
             tracks: HashMap::new(),
+            pushed: None,
             archived: Arc::default(),
         };
         assert_eq!(snapshot.worktrees.len(), 3);

@@ -2689,15 +2689,40 @@ pub struct LoadedRepository {
 /// A branch's pull request, and when and as whom it was read.
 type BranchPullRequest = (crate::github::PullRequest, Option<crate::work::Read>);
 type WorktreePrCacheKey = (GitHubRepoKey, GitHubRepoKey, String, String);
-/// When each lookup was answered, when a refresh last needed it, and what
-/// it found.
-type WorktreePrLookup = (Instant, Instant, Option<BranchPullRequest>);
+
+/// A branch lookup's answer.
+struct WorktreePrLookup {
+    /// When GitHub answered.
+    answered: Instant,
+    /// When a refresh last needed it.
+    used: Instant,
+    /// The newest change the listing showed, when the lookup was asked, to a
+    /// pull request from the branch at another commit than the checkout's.
+    listed: Option<jiff::Timestamp>,
+    found: Option<BranchPullRequest>,
+}
 static WORKTREE_PR_CACHE: LazyLock<Mutex<HashMap<WorktreePrCacheKey, WorktreePrLookup>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKTREE_PR_LOOKUP_LOCK: Mutex<()> = Mutex::new(());
+/// How many pushes of each branch have been seen, so an answer asked for
+/// before one is not kept as the answer after it.
+static WORKTREE_PR_PUSHES: LazyLock<Mutex<HashMap<(GitHubRepoKey, String), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn worktree_pr_pushes(head_repository: &GitHubRepoKey, branch: &str) -> u64 {
+    WORKTREE_PR_PUSHES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(head_repository.clone(), branch.to_owned()))
+        .copied()
+        .unwrap_or_default()
+}
 /// How long an open pull request, whose state can still change, or a
-/// branch's lack of one stands. A new pull request is the newest, so the
-/// listing shows it before a lookup would.
+/// branch's lack of one stands when nothing local says otherwise. A new pull
+/// request at the checkout's commit is the newest, so the listing shows it
+/// before a lookup would. A push asks again at once
+/// ([`worktree_pr_pushed`]), as does a change the listing shows to one at
+/// another commit.
 const WORKTREE_PR_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// How long a closed pull request stands: someone may reopen it without a
@@ -2707,15 +2732,40 @@ const WORKTREE_PR_CLOSED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 /// that has gone or whose pull request the listing now shows.
 const WORKTREE_PR_UNUSED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Whether a branch lookup still stands. A merged pull request found at a
-/// commit stays that commit's: a later change moves the commit.
-fn worktree_pr_current(at: Instant, found: Option<&BranchPullRequest>) -> bool {
+fn worktree_pr_merged(lookup: &WorktreePrLookup) -> bool {
+    lookup
+        .found
+        .as_ref()
+        .is_some_and(|(pr, _)| pr.work_state() == crate::work::PullRequestState::Merged)
+}
+
+/// Whether a branch lookup still stands by age. A merged pull request found
+/// at a commit stays that commit's: a later change moves the commit.
+fn worktree_pr_current(lookup: &WorktreePrLookup) -> bool {
     use crate::work::PullRequestState;
-    match found.map(|(pr, _)| pr.work_state()) {
+    let age = lookup.answered.elapsed();
+    match lookup.found.as_ref().map(|(pr, _)| pr.work_state()) {
         Some(PullRequestState::Merged) => true,
-        Some(PullRequestState::Closed) => at.elapsed() < WORKTREE_PR_CLOSED_TTL,
-        Some(PullRequestState::Open) | None => at.elapsed() < WORKTREE_PR_CACHE_TTL,
+        Some(PullRequestState::Closed) => age < WORKTREE_PR_CLOSED_TTL,
+        Some(PullRequestState::Open) | None => age < WORKTREE_PR_CACHE_TTL,
     }
+}
+
+/// A branch was pushed, or its remote-tracking branch otherwise moved:
+/// whatever GitHub said of its pull request may have changed, so its next
+/// refresh asks again. A merged answer stands, being its commit's.
+pub(crate) fn worktree_pr_pushed(head_repository: &GitHubRepoKey, branch: &str) {
+    *WORKTREE_PR_PUSHES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry((head_repository.clone(), branch.to_owned()))
+        .or_default() += 1;
+    WORKTREE_PR_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(_, head, name, _), lookup| {
+            head != head_repository || name != branch || worktree_pr_merged(lookup)
+        });
 }
 
 /// A historical association is authoritative only for the worktree and local
@@ -2845,11 +2895,24 @@ fn attached_worktree_pull_requests(
     let mut cache = WORKTREE_PR_CACHE.lock().unwrap_or_else(|p| p.into_inner());
     // Merged ones never expire, so a lookup goes once no project's refresh
     // has needed it for a while.
-    cache.retain(|_, (at, used, found)| {
-        worktree_pr_current(*at, found.as_ref()) && used.elapsed() < WORKTREE_PR_UNUSED_TTL
+    cache.retain(|_, lookup| {
+        worktree_pr_current(lookup) && lookup.used.elapsed() < WORKTREE_PR_UNUSED_TTL
     });
     let mut refresh = ArchivedPrRefresh::default();
     let mut ask = Vec::new();
+    // The newest change the listing shows to a pull request from each
+    // branch. One at the checkout's commit matched above, so these are at
+    // another commit, or ambiguous.
+    let listed = missing
+        .iter()
+        .map(|(branch, _, _, head_repository, _)| {
+            recent
+                .iter()
+                .filter(|pr| pr.head_ref_name == *branch && pr.belongs_to_head(head_repository))
+                .filter_map(|pr| pr.updated_at.parse::<jiff::Timestamp>().ok())
+                .max()
+        })
+        .collect::<Vec<_>>();
     for (index, (branch, oid, _, head_repository, ids)) in missing.iter().enumerate() {
         match cache.get_mut(&(
             key.clone(),
@@ -2857,11 +2920,13 @@ fn attached_worktree_pull_requests(
             branch.clone(),
             oid.clone(),
         )) {
-            Some((_, used, found)) => {
-                *used = Instant::now();
-                refresh.associate(found.as_ref(), oid, ids);
+            // A pull request the listing shows changed since: ask again,
+            // unless the answer is a merged one, which stays its commit's.
+            Some(lookup) if worktree_pr_merged(lookup) || listed[index] <= lookup.listed => {
+                lookup.used = Instant::now();
+                refresh.associate(lookup.found.as_ref(), oid, ids);
             }
-            None => ask.push(index),
+            _ => ask.push(index),
         }
     }
     drop(cache);
@@ -2879,10 +2944,14 @@ fn attached_worktree_pull_requests(
             }
         })
         .collect::<Vec<_>>();
+    let pushes = heads
+        .iter()
+        .map(|head| worktree_pr_pushes(&head.head_repository, &head.branch))
+        .collect::<Vec<_>>();
     let reading = crate::github::Reading::start();
     let answers = github.resolve_branch_heads(key, &heads, cancellation);
     let read = reading.finish();
-    for (index, answer) in ask.into_iter().zip(answers) {
+    for ((index, answer), pushes) in ask.into_iter().zip(answers).zip(pushes) {
         let (branch, oid, path, head_repository, ids) = &missing[index];
         let found = match answer {
             crate::github::BranchPullRequest::Found(pr) => (pr.head_ref_oid == *oid
@@ -2904,6 +2973,10 @@ fn attached_worktree_pull_requests(
             }
         };
         refresh.associate(found.as_ref(), oid, ids);
+        // Pushed while GitHub was answering: the next refresh asks again.
+        if worktree_pr_pushes(head_repository, branch) != pushes {
+            continue;
+        }
         WORKTREE_PR_CACHE
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2914,7 +2987,15 @@ fn attached_worktree_pull_requests(
                     branch.clone(),
                     oid.clone(),
                 ),
-                (Instant::now(), Instant::now(), found),
+                {
+                    let now = Instant::now();
+                    WorktreePrLookup {
+                        answered: now,
+                        used: now,
+                        listed: listed[index],
+                        found,
+                    }
+                },
             );
     }
     refresh.sorted()
