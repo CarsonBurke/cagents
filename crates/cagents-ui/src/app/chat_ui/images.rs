@@ -5,6 +5,7 @@ mod canvas;
 pub(super) mod clipboard;
 pub(super) mod figure;
 pub(super) use cagents_ui_transcript::chat_ui::image_preview as preview;
+mod stored_copy;
 pub(super) mod tiles;
 #[cfg(test)]
 pub(in crate::app) use cagents_ui_transcript::chat_ui::image_decode::bytes_handle;
@@ -56,6 +57,13 @@ pub(in crate::app) enum External {
     Url(Url),
     /// A file on the device a device window works on, copied here first.
     Device(PathBuf),
+    /// An image the app stores itself, read through its receipt on the
+    /// device this window works on when `remote`, and copied to this
+    /// computer's cache first. Its snapshot path is never handed on.
+    Stored {
+        reference: chat::ImageReference,
+        remote: bool,
+    },
 }
 
 impl Cagents {
@@ -65,6 +73,78 @@ impl Cagents {
                 Message::ExternalLinkOpened(open_external(url).await)
             }),
             External::Device(path) => self.open_device_file_in_system(path),
+            External::Stored { reference, remote } => {
+                self.open_stored_image_in_system(reference, remote)
+            }
+        }
+    }
+
+    /// Opens an image the app stores itself in another app: reads it
+    /// through its receipt off the UI thread, on the device when `remote`,
+    /// keeps a private copy here and hands that to the system's opener.
+    /// Pressing again while it is on its way starts nothing new.
+    fn open_stored_image_in_system(
+        &mut self,
+        reference: chat::ImageReference,
+        remote: bool,
+    ) -> Task<Message> {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        let digest = reference.sha256.clone();
+        if let Some(notice) = self.stored_image_opens.get(&digest) {
+            // Already on its way: say again how it is going, in case its
+            // notice was dismissed.
+            if let Some(notice) = notice {
+                self.status = Some(notice.clone());
+            }
+            return Task::none();
+        }
+        let label = reference.label();
+        // Reading from the device can take a moment; this computer's own
+        // store answers before a notice could be read.
+        let notice = remote.then(|| {
+            let device = crate::device::selected()
+                .map_or_else(|| "the device".to_owned(), |device| device.name.clone());
+            TransientNotice::progress(
+                NoticeKey::StoredImageOpen(digest.clone()),
+                format!("Opening {label} from {device}…"),
+            )
+        });
+        if let Some(notice) = &notice {
+            self.status = Some(notice.clone());
+        }
+        self.stored_image_opens.insert(digest.clone(), notice);
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || stored_copy::keep(&reference, remote))
+                .await
+                .unwrap_or_else(|error| Err(format!("The copy stopped: {error}.")));
+            Message::StoredImageKept {
+                label,
+                digest,
+                result,
+            }
+        })
+    }
+
+    /// A stored image's copy for another app is ready, or why it isn't.
+    pub(in crate::app) fn stored_image_kept(
+        &mut self,
+        label: String,
+        digest: String,
+        result: Result<PathBuf, String>,
+    ) -> Task<Message> {
+        if self.stored_image_opens.remove(&digest).flatten().is_some() {
+            self.resolve_notice(NoticeKey::StoredImageOpen(digest));
+        }
+        match result {
+            Ok(copy) => self.hand_to_system_as(&copy, label, false),
+            Err(error) => {
+                self.status = Some(TransientNotice::error(format!(
+                    "Couldn't open {label} in another app. {error}"
+                )));
+                Task::none()
+            }
         }
     }
 }
@@ -318,16 +398,7 @@ fn managed_with_request(
     if let Err(error) = reference.validate() {
         return Loaded::Failed(error);
     }
-    let bytes = if remote {
-        request(crate::device_service::Operation::ReadImageAsset { reference: reference.clone() })
-            .and_then(|reply| match reply {
-                crate::device_service::Reply::Image(bytes) if bytes.len() <= crate::device_service::MAX_DEVICE_IMAGE_BYTES => Ok(bytes),
-                _ => Err("The selected device did not return a supported image preview. If it runs another cagents version, update it from the device banner or with `cagents device update`.".into()),
-            })
-    } else {
-        chat::attachment_assets::read(reference, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
-    };
-    match bytes {
+    match managed_bytes(reference, remote, request) {
         Ok(bytes) => match decode_handle(
             &bytes,
             budget(),
@@ -345,6 +416,26 @@ fn managed_with_request(
             "Cannot preview {} on its originating device: {error}",
             reference.label()
         )),
+    }
+}
+/// The encoded bytes of the managed image `reference` names, from its
+/// receipt in this computer's store or, when `remote`, the device's. A UI
+/// path hint never takes part.
+fn managed_bytes(
+    reference: &chat::ImageReference,
+    remote: bool,
+    request: impl FnOnce(
+        crate::device_service::Operation,
+    ) -> Result<crate::device_service::Reply, String>,
+) -> Result<Vec<u8>, String> {
+    if remote {
+        request(crate::device_service::Operation::ReadImageAsset { reference: reference.clone() })
+            .and_then(|reply| match reply {
+                crate::device_service::Reply::Image(bytes) if bytes.len() <= crate::device_service::MAX_DEVICE_IMAGE_BYTES => Ok(bytes),
+                _ => Err("The selected device did not return this image in a form this version reads. If it runs another cagents version, update it from the device banner or with `cagents device update`.".into()),
+            })
+    } else {
+        chat::attachment_assets::read(reference, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
     }
 }
 /// A draft attachment's full-size pixels, for the viewer the composer's
@@ -886,7 +977,9 @@ struct Entry {
     id: String,
     /// The mounted image this entry may borrow previews from.
     row: Option<RowTarget>,
-    managed: bool,
+    /// The app's own stored image this picture is, read only through its
+    /// receipt. Its path is then a hint that authorizes nothing.
+    stored: Option<chat::ImageReference>,
     path: String,
     label: String,
     /// The transcript's preview, drawn until the whole picture is read.
@@ -916,7 +1009,7 @@ impl Entry {
         Some(Self {
             id: runtime.cache_key(item).to_owned(),
             row: Some(runtime.row_target(item)),
-            managed: reference.is_some(),
+            stored: reference.clone(),
             path: if Path::new(path).is_absolute() || path.starts_with("data:image/") {
                 path.clone()
             } else {
@@ -939,7 +1032,7 @@ impl Entry {
     /// The entry's literal file path, for Copy image path. Managed snapshot
     /// paths are non-authority hints and inline data has no path.
     fn file_path(&self) -> Option<String> {
-        if self.managed {
+        if self.stored.is_some() {
             return None;
         }
         clipboard::local_file(&self.path).map(|path| path.to_string_lossy().into_owned())
@@ -1009,7 +1102,7 @@ impl Gallery {
             entries: vec![Entry {
                 id: "file".into(),
                 row: None,
-                managed: false,
+                stored: None,
                 // Keep non-UTF8 filenames and literal URL characters exact.
                 path: Url::from_file_path(&path)
                     .map(|url| url.to_string())
@@ -1059,7 +1152,7 @@ impl Gallery {
             entries: vec![Entry {
                 id: "attachment".into(),
                 row: None,
-                managed: true,
+                stored: attachment.reference.clone(),
                 path: String::new(),
                 label: attachment.label(),
                 preview: None,
@@ -1427,14 +1520,17 @@ impl Gallery {
     pub(in crate::app) fn url(&self) -> Option<Url> {
         match self.external()? {
             External::Url(url) => Some(url),
-            External::Device(_) => None,
+            External::Device(_) | External::Stored { .. } => None,
         }
     }
     fn entry_external(&self, entry: &Entry) -> Option<External> {
-        // Managed snapshot paths are non-authority hints. The in-app viewer
-        // owns verified pixels; never hand an unverified hint to another app.
-        if entry.managed {
-            return None;
+        // Managed snapshot paths are non-authority hints: another app gets
+        // a copy of the verified bytes, never the hint.
+        if let Some(reference) = &entry.stored {
+            return Some(External::Stored {
+                reference: reference.clone(),
+                remote: self.remote,
+            });
         }
         let path = &entry.path;
         let file = if Path::new(path).is_absolute() {
@@ -1589,11 +1685,7 @@ impl Gallery {
         let open_externally: Element<'_, Message> =
             crate::ui_controls::icon_button(Icon::PopOut, "Open in another app")
                 .on_press_maybe(self.external().map(|_| action(Action::ImageExternal(host))))
-                .disabled_reason(if entry.managed {
-                    STORED_COPY
-                } else {
-                    NO_EXTERNAL_FILE
-                })
+                .disabled_reason(NO_EXTERNAL_FILE)
                 .into();
         let toolbar = vec![
             navigation,
@@ -1697,13 +1789,9 @@ fn primary_chord(key: &str) -> String {
     format!("{}+{key}", crate::settings::ModifierNames::CURRENT.primary)
 }
 
-/// Why Open in another app can't be pressed: the picture came inside the
-/// conversation or the draft, or from a path the viewer can't hand on.
+/// Why Open in another app can't be pressed: the picture came inline, with
+/// no file or stored copy, or from a path the viewer can't hand on.
 const NO_EXTERNAL_FILE: &str = "This image has no file another app can open";
-/// Why an image the app stores itself, such as a conversation's picture or a
-/// draft's attachment, doesn't open in another app: its path is only a hint,
-/// and the app hands on no file it hasn't verified.
-const STORED_COPY: &str = "Cagents keeps its own copy of this image, which opens only here";
 
 /// The zoom range, relative to the picture fitted to the viewer.
 const MIN_ZOOM: f32 = 0.1;
@@ -2270,7 +2358,7 @@ mod tests {
         );
         assert!(remote.entries[0].label.contains("FW16 fixture"));
         let local = Gallery::file(path.clone(), None, handle.clone());
-        assert!(!remote.entries[0].managed && !local.entries[0].managed);
+        assert!(remote.entries[0].stored.is_none() && local.entries[0].stored.is_none());
         assert_eq!(local.url().unwrap().to_file_path().unwrap(), path);
 
         use std::os::unix::ffi::OsStringExt;
@@ -2408,12 +2496,88 @@ mod tests {
             cached.image = bytes_handle(backend_bytes);
             runtime.cache.insert(item.id.clone(), cached);
             let gallery = Gallery::new(runtime, &item.id).unwrap();
-            assert!(gallery.entries[0].managed);
             assert!(
                 gallery.url().is_none(),
                 "verified internal pixels must never authorize a coincident external hint"
             );
+            // Another app gets a copy of the receipt's bytes, which names
+            // no path at all.
+            assert_eq!(
+                gallery.external(),
+                Some(External::Stored {
+                    reference: backend_image.reference.clone().unwrap(),
+                    remote: false,
+                })
+            );
         });
+    }
+
+    /// A stored image's kept copy goes to the system's opener under the
+    /// image's own label; a copy that couldn't be kept says why.
+    #[test]
+    fn a_kept_stored_image_opens_its_copy_and_a_failure_says_why() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+        app.system_url_opener =
+            cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+        let copy = PathBuf::from("/cache/opened-images/picture.png");
+        let task = app.stored_image_kept("Image 3".into(), "0".repeat(64), Ok(copy.clone()));
+        let messages = crate::app::tests::current_thread_runtime().block_on(async {
+            use iced::futures::StreamExt;
+            let mut messages = Vec::new();
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                        messages.push(message);
+                    }
+                }
+            }
+            messages
+        });
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [Url::from_file_path(&copy).unwrap()]
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::SystemFileOpened { name, in_dialog: false, result: Ok(()) }] if name == "Image 3"
+        ));
+
+        // A picture read from the device says so until its copy is kept,
+        // and pressing again meanwhile starts nothing new.
+        let reference = chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            number: 3,
+            device: uuid::Uuid::new_v4(),
+            name: "sketch.png".into(),
+            sha256: "1".repeat(64),
+            extension: "png".into(),
+        };
+        let digest = reference.sha256.clone();
+        drop(app.open_stored_image_in_system(reference.clone(), true));
+        let progress = app.status.clone().expect("a progress notice");
+        assert_eq!(
+            progress.key,
+            Some(crate::app::NoticeKey::StoredImageOpen(digest.clone()))
+        );
+        assert!(progress.message.starts_with("Opening Image 3 from "));
+        app.status = None;
+        drop(app.open_stored_image_in_system(reference, true));
+        assert_eq!(app.stored_image_opens.len(), 1, "one open at a time");
+        assert_eq!(app.status, Some(progress), "the dismissed notice returns");
+        drop(app.stored_image_kept(
+            "Image 3".into(),
+            digest,
+            Err("It doesn't match the image the conversation stored.".into()),
+        ));
+        assert!(app.stored_image_opens.is_empty());
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some(
+                "Couldn't open Image 3 in another app. It doesn't match the image the conversation stored."
+            )
+        );
+        assert!(opened.lock().unwrap().len() == 1, "nothing else opens");
     }
 
     #[test]
@@ -2503,7 +2667,7 @@ mod tests {
         let entry = |id: &str| Entry {
             id: id.into(),
             row: None,
-            managed: false,
+            stored: None,
             path: format!("/fixture/{id}.png"),
             label: id.into(),
             preview: None,
@@ -2553,8 +2717,23 @@ mod tests {
             Some(External::Device("/fixture/a.png".into())),
             "a remote path is the device's file, copied here to open"
         );
-        gallery.entries[0].managed = true;
-        assert_eq!(gallery.external(), None, "a managed hint never opens");
+        let reference = chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            number: 1,
+            device: uuid::Uuid::new_v4(),
+            name: "a.png".into(),
+            sha256: "0".repeat(64),
+            extension: "png".into(),
+        };
+        gallery.entries[0].stored = Some(reference.clone());
+        assert_eq!(
+            gallery.external(),
+            Some(External::Stored {
+                reference,
+                remote: true
+            }),
+            "a stored image opens from its receipt, read on its device, never its hint"
+        );
     }
     #[test]
     fn a_suspended_attachment_returns_pixels_and_rejects_an_older_read() {
@@ -2635,7 +2814,7 @@ mod tests {
         let entry = |id: &str| Entry {
             id: id.into(),
             row: None,
-            managed: false,
+            stored: None,
             path: format!("/fixture/{id}.png"),
             label: id.into(),
             preview: Some(pixels()),

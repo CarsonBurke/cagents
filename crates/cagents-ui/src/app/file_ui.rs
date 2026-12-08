@@ -265,13 +265,23 @@ impl Cagents {
     }
 
     fn hand_to_system(&mut self, path: &Path, in_dialog: bool) -> Task<Message> {
+        self.hand_to_system_as(path, file_name(path), in_dialog)
+    }
+
+    /// [`Self::hand_to_system`] for a file a failure calls `name`, such as
+    /// a copy whose own name means nothing to the person opening it.
+    pub(super) fn hand_to_system_as(
+        &mut self,
+        path: &Path,
+        name: String,
+        in_dialog: bool,
+    ) -> Task<Message> {
         let Ok(url) = Url::from_file_path(path) else {
             self.status = Some(TransientNotice::error(
                 "The link does not name a local file",
             ));
             return Task::none();
         };
-        let name = file_name(path);
         let opened = self.system_url_opener.open(url);
         cosmic::task::future(async move {
             Message::SystemFileOpened {
