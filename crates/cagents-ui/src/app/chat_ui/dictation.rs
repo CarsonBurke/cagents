@@ -75,6 +75,14 @@ pub(in crate::app) struct Shared {
     installed: Vec<&'static str>,
 }
 
+impl Shared {
+    /// The key that started the session, while it is held: its release
+    /// ends push-to-talk, whatever has the keyboard then.
+    pub(in crate::app) fn held_key(&self) -> Option<keyboard::key::Physical> {
+        self.held.map(|(key, _)| key)
+    }
+}
+
 impl Default for Shared {
     fn default() -> Self {
         Self {

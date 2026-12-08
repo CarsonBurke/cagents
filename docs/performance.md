@@ -666,6 +666,65 @@ resolution, layout, accessibility projection and allocation. After the change,
 the remaining title-churn time is mostly the same view, layout and render work
 that each title causes; `sync_chrome` is about 0.2% of samples.
 
+## Keys that reach update
+
+Every message to `update` rebuilds every window's view, whatever the message
+did. Most keys are taken by a focused text field, and a field's own message
+already rebuilds for the edit, so the window's `KeyEvent` for the same key,
+and for its release, rebuilt it twice more for nothing. `app/key_filter.rs`
+leaves such keys in the subscription's filter, before they become messages.
+A key a widget took is still delivered when it has Ctrl, Alt or Super held,
+when it isn't a typing key (Escape, Tab, Enter and the function keys always
+arrive), and while `Cagents::key_interest` says something answers captured
+keys: a dialog, palette, chrome popup, browser menu or workspace preview, a
+chat picker that owns the keyboard, or the hovered pane that a key would
+focus. Releases arrive for modifiers, while one of those holds the keyboard,
+and while dictation holds its key. Modifier changes always arrive. `update` publishes that interest after each message; until the
+UI has handled a key the filter let through, the filter lets every key
+through, so a key that opens a popup cannot leave the next one to a stale
+interest. A key that opens one and a key it should answer, in the same batch
+of window events, can still be decided on the interest before either.
+
+`CAGENTS_PROJECTION_ORACLE` checks the filter as well. The filter then lets
+every key through, and each key it would have left out must answer nothing:
+no task, a projection of `Unchanged`, and no change to hover focus,
+modifiers, tab history, dictation or the escape answer. A key that did
+something fails the unit test that sent it, or natively logs to the
+`cagents::key_filter` target.
+
+The workload is the `realistic` seed at 1600x1000 under `--ui-trace` on fw16
+(`dev-runtime`), comparing `7930c11cb` with the change for issue #7163. A
+quiet phase types 91 keys at 100 ms intervals with `wtype -d 100` into a
+finished conversation's composer while nothing streams. Then three fixture
+Claude agents stream long replies (about 800 characters a second each), one
+shown, and the run types 242 keys at 100 ms intervals, 127 at 40 ms and four
+77-key sentences at the harness's 4 ms. Key latency is `ui-trace latency key
+press`, from the window's key handling to the next presented frame. Each
+column is one run; the streaming runs were repeated with the sides' order
+swapped.
+
+| Quiet typing, 91 keys | Before | After |
+| --- | --- | --- |
+| `KeyEvent` updates | 184 | 3 |
+| Views rebuilt per second | 14.8 | 7.3 |
+| Key latency p50 / p95 / max | 20.8 / 54.4 / 73.0 ms | 18.5 / 29.3 / 39.3 ms |
+
+| Streaming, one shown | Before | After |
+| --- | --- | --- |
+| `KeyEvent` updates, 242 keys at 100 ms | 522, 532 | 10, 3 |
+| Key latency p50 / p95, 100 ms | 24.3 / 79.3, 36.7 / 52.2 ms | 35.8 / 57.0, 32.6 / 54.5 ms |
+| Key latency p50 / p95, 40 ms | 116.5 / 224.9, 25.9 / 45.1 ms | 37.4 / 74.3, 65.8 / 504.3 ms |
+| Key latency p95, 4 ms | 441.2, 359.0 ms | 827.5, 533.8 ms |
+
+While a conversation streams, its `ChatUi(Wake)` messages rebuild the view
+about 33 times a second, and the UI thread is about 80% busy, with frame work
+around 30 to 40 ms. A key's rebuilds join the ones streaming causes, so
+removing them changes key latency less than the run-to-run spread. At 4 ms
+a key, faster than any typist, the UI can't keep up either way: each key
+event costs about 2.5 ms of widget event handling, about 2 ms of it in the
+sidebar, and no frame is presented until the backlog drains. Without the
+`KeyEvent` messages those stretches are longer, as in all three runs (#7248).
+
 ## Workspace model edits
 
 A pane edit in one window reaches every other window as a model edge. The
