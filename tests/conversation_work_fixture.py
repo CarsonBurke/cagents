@@ -231,5 +231,18 @@ class ConversationWork(unittest.TestCase):
                          "https://github.com/octo-org/fixture-app")
 
 
+    def test_octocat_pushing_to_47_moves_its_head_somewhere_not_fetched(self):
+        self.helper()
+        project = self.fixture / "project"
+        self.helper(arguments=("--author-pushed",))
+        listed = self.gh("pr", "list", "--state", "all", "--json", "number,headRefOid")
+        head = next(row["headRefOid"] for row in listed if row["number"] == 47)
+        self.assertNotEqual(head, self.git(project, "rev-parse", "origin/octo/numbered-pages"))
+        missing = subprocess.run(["git", "-C", str(project), "cat-file", "-e", head],
+                                 env={**os.environ, **QUIET_GIT}, capture_output=True)
+        self.assertEqual(missing.returncode, 1, "the new head is not fetched here")
+        # The rest of the forge is as it was.
+        self.assertEqual(len(listed), 7)
+
 if __name__ == "__main__":
     unittest.main()

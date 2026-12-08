@@ -18046,6 +18046,14 @@
           {
             "Option": "U64"
           }
+        ],
+        [
+          "head_comparison",
+          {
+            "Option": {
+              "Container": "cagents::work::HeadComparison"
+            }
+          }
         ]
       ]
     },
@@ -18130,6 +18138,18 @@
           {
             "Option": "U64"
           }
+        ]
+      ]
+    },
+    "cagents::work::HeadComparison": {
+      "Struct": [
+        [
+          "unpushed",
+          "Bool"
+        ],
+        [
+          "unpulled",
+          "Bool"
         ]
       ]
     },

@@ -9,7 +9,7 @@ use super::{
     PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS,
     QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
     ServerEnvelope, TERMINAL_LINEAGE_PROTOCOL, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS,
+    WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -83,6 +83,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         SIDE_QUESTIONS,
     ),
     ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
+    (
+        "cagents::work::ConversationWorktree",
+        &["head_comparison"],
+        WORKTREE_HEAD_COMPARISON,
+    ),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
     (
         "cagents::workspace_model::WorkspaceModel",

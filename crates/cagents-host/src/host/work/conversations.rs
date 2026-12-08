@@ -128,9 +128,9 @@ struct State {
     /// The line totals of edited worktrees' uncommitted changes, by path,
     /// with the status they were measured at.
     measured: BTreeMap<PathBuf, Measured>,
-    /// Whether edited worktrees' commits build on open pull requests'
-    /// heads, by (pull request head, worktree head).
-    contained: BTreeMap<(String, String), bases::Containment>,
+    /// How edited worktrees' commits compare with open pull requests'
+    /// heads.
+    heads: bases::Heads,
     /// Lookups that failed in a row, and when the last did; while GitHub
     /// cannot be reached, lookups back off rather than retry every pass.
     failures: u32,
@@ -142,13 +142,13 @@ impl State {
     /// Reconcile after I/O against live and recent watches.
     fn prune_caches(&mut self) {
         let has_lookups = !self.observed.is_empty() || !self.branches.is_empty();
-        if !has_lookups && self.measured.is_empty() && self.contained.is_empty() {
+        if !has_lookups && self.measured.is_empty() && self.heads.is_empty() {
             return;
         }
         let mut pull_requests = BTreeSet::new();
         let mut branches = BTreeSet::new();
         let mut measured = BTreeSet::new();
-        let mut contained = BTreeSet::new();
+        let mut questions = Vec::new();
         let now = Instant::now();
         for watched in self.watched.values() {
             if watched.watchers.is_empty()
@@ -181,17 +181,13 @@ impl State {
                 }
                 keep(&Reference::CurrentBranch { directory: None });
             }
-            if !self.contained.is_empty() {
-                contained.extend(
-                    bases::candidates(watched, facts, &self.observed, &self.branches)
-                        .iter()
-                        .map(bases::Candidate::pair)
-                        .chain(
-                            bases::own_questions(watched, facts, &self.observed, &self.branches)
-                                .into_iter()
-                                .map(|(_, pair)| pair),
-                        ),
-                );
+            if !self.heads.is_empty() {
+                questions.extend(bases::questions(
+                    watched,
+                    facts,
+                    &self.observed,
+                    &self.branches,
+                ));
             }
             if let Some(project) = &facts.project {
                 for (worktree, _) in edited(watched, project) {
@@ -207,6 +203,8 @@ impl State {
                 }
             }
         }
+        self.heads.retain(&questions);
+        drop(questions);
         // Beyond what a watch names, the most recently read are kept: a chat
         // opened again later lists them at once, by their last read, while
         // they are asked about again.
@@ -228,7 +226,6 @@ impl State {
         self.branches.retain(|key, _| branches.contains(key));
         self.measured
             .retain(|path, _| measured.contains(path.as_path()));
-        self.contained.retain(|pair, _| contained.contains(pair));
     }
 
     fn lookup_retry(&self) -> Option<Instant> {
@@ -1047,7 +1044,7 @@ impl Handle {
             observed,
             branches,
             measured,
-            contained,
+            heads,
             forge_error,
             ..
         } = &mut *state;
@@ -1062,7 +1059,7 @@ impl Handle {
             branches,
             forge_error.clone(),
             measured,
-            contained,
+            heads,
         );
         let mut comparable = list.clone();
         comparable.generated_at_unix_ms = 0;
@@ -1384,7 +1381,7 @@ impl Handle {
             observed,
             branches,
             measured,
-            contained,
+            heads,
             forge_error,
             ..
         } = &mut *state;
@@ -1404,7 +1401,7 @@ impl Handle {
                 branches,
                 forge_error.clone(),
                 measured,
-                contained,
+                heads,
             );
             let mut comparable = list.clone();
             comparable.generated_at_unix_ms = 0;
@@ -1578,18 +1575,26 @@ impl Handle {
 
     /// Asks Git whether each edited worktree whose branch heads no pull
     /// request builds on an open one the conversation named, as [`bases`]
-    /// describes, and whether an open pull request's head holds the commit
-    /// of the worktree listed with it. Answers are kept by commit, so only a
-    /// new commit on either side is asked about.
+    /// describes, and how the commit of each worktree listed with an open
+    /// pull request compares with its head. Answers are kept by commit, so
+    /// only a new commit on either side is asked about. A head Git does not
+    /// have is noted as such, and the newest it has is asked about instead.
     fn relate(
         &self,
         conversations: &[TerminalId],
         facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
     ) -> bool {
-        let due = {
-            let state = self.conversations();
+        struct Due {
+            priority: u64,
+            pair: (String, String),
+            path: PathBuf,
+            key: PullRequestKeyOrd,
+        }
+        let mut due = {
+            let mut state = self.conversations();
+            let state = &mut *state;
             let now = Instant::now();
-            let mut wanted = BTreeMap::new();
+            let mut questions = Vec::new();
             for conversation in conversations {
                 let (Some(watched), Some(Some(facts))) =
                     (state.watched.get(conversation), facts.get(conversation))
@@ -1599,28 +1604,51 @@ impl Handle {
                 if watched.watchers.is_empty() {
                     continue;
                 }
-                let built_on = bases::candidates(watched, facts, &state.observed, &state.branches)
-                    .into_iter()
-                    .map(|candidate| (candidate.path, candidate.pair()));
-                let own = bases::own_questions(watched, facts, &state.observed, &state.branches);
-                for (path, pair) in built_on.chain(own) {
-                    // The same commit holds itself; Git need not say so.
-                    if pair.0 != pair.1
-                        && state
-                            .contained
-                            .get(&pair)
-                            .is_none_or(|known| known.due(now))
+                questions.extend(bases::questions(
+                    watched,
+                    facts,
+                    &state.observed,
+                    &state.branches,
+                ));
+            }
+            state.heads.note_here(&questions);
+            let mut due: BTreeMap<(String, String), Due> = BTreeMap::new();
+            for question in &questions {
+                for pair in state.heads.pairs(question) {
+                    if state
+                        .heads
+                        .contained
+                        .get(&pair)
+                        .is_none_or(|known| known.due(now))
                     {
-                        wanted.entry(pair).or_insert_with(|| path.to_path_buf());
+                        let entry = due.entry(pair.clone()).or_insert_with(|| Due {
+                            priority: question.priority,
+                            pair,
+                            path: question.path.to_path_buf(),
+                            key: question.key.clone(),
+                        });
+                        entry.priority = entry.priority.max(question.priority);
                     }
                 }
             }
-            wanted
+            let mut due = due.into_values().collect::<Vec<_>>();
+            // The user's own pull requests, then those named most recently.
+            due.sort_by_key(|due| std::cmp::Reverse(due.priority));
+            due
         };
-        let more = due.len() > BASES_PER_PASS;
+        due.reverse();
         let git = crate::repository::RepositoryService::system("git");
         let census = super::census::Census::new(&git);
-        for ((pull_request_head, head), path) in due.into_iter().take(BASES_PER_PASS) {
+        let mut asked = 0;
+        while asked < BASES_PER_PASS
+            && let Some(Due {
+                pair: (pull_request_head, head),
+                path,
+                key,
+                ..
+            }) = due.pop()
+        {
+            asked += 1;
             let answer = match census.revision_divergence(
                 &path,
                 &pull_request_head,
@@ -1631,13 +1659,42 @@ impl Handle {
                     ahead: divergence.ahead,
                     behind: divergence.behind,
                 },
-                Err(_) => bases::Containment::Unanswered(Instant::now()),
+                Err(_) => bases::Containment::Unanswered {
+                    at: Instant::now(),
+                    absent: census
+                        .has_object(&path, &pull_request_head, &self.0.cancellation)
+                        .is_ok_and(|here| !here),
+                },
             };
-            self.conversations()
-                .contained
-                .insert((pull_request_head, head), answer);
+            let mut state = self.conversations();
+            let heads = &mut state.heads;
+            match answer {
+                bases::Containment::Answered { .. } => {
+                    heads.here.insert(key, pull_request_head.clone());
+                }
+                // Asked about next, so the list need not wait a pass to
+                // compare the worktree with the newest head here.
+                bases::Containment::Unanswered { absent: true, .. } => {
+                    if let Some(earlier) = heads.here.get(&key)
+                        && *earlier != pull_request_head
+                        && *earlier != head
+                        && !heads
+                            .contained
+                            .contains_key(&(earlier.clone(), head.clone()))
+                    {
+                        due.push(Due {
+                            priority: u64::MAX,
+                            pair: (earlier.clone(), head.clone()),
+                            path: path.clone(),
+                            key: key.clone(),
+                        });
+                    }
+                }
+                bases::Containment::Unanswered { .. } => {}
+            }
+            heads.contained.insert((pull_request_head, head), answer);
         }
-        more
+        !due.is_empty()
     }
 
     /// GitHub answered a listing after failing, so the outage lookups backed
@@ -2265,7 +2322,7 @@ fn assemble(
     branches: &BTreeMap<(RepoKeyOrd, String), BranchLookup>,
     forge_error: Option<String>,
     measured: &BTreeMap<PathBuf, Measured>,
-    contained: &BTreeMap<(String, String), bases::Containment>,
+    heads: &bases::Heads,
 ) -> ConversationPullRequests {
     let project = facts.and_then(|facts| facts.project.as_ref());
     let repository = project.and_then(ProjectFacts::repository).cloned();
@@ -2337,7 +2394,7 @@ fn assemble(
     let built_on = facts.map_or_else(BTreeMap::new, |facts| {
         bases::built_on(
             &bases::candidates(watched, facts, observed, branches),
-            contained,
+            heads,
         )
     });
     for (key, edit) in built_on.values() {
@@ -2450,7 +2507,7 @@ fn assemble(
     let forge_error = project
         .and_then(|project| project.forge_error.clone())
         .or(forge_error);
-    let worktrees = facts
+    let mut worktrees = facts
         .zip(project)
         .map_or_else(Vec::new, |(facts, project)| {
             edited_worktrees(watched, project, measured, |worktree| {
@@ -2482,7 +2539,8 @@ fn assemble(
             })
         });
     // An open pull request's head lacking a commit of the worktree it is
-    // listed with has work not pushed to it, as a rework not pushed yet has.
+    // listed with has work not pushed to it, as a rework not pushed yet has,
+    // and one with a commit the worktree lacks has work not pulled here.
     // Without a worktree here, nothing local is missing from it.
     for (_, row) in &mut pull_requests {
         let Some(pull_request) = row.pull_request.as_mut() else {
@@ -2491,30 +2549,36 @@ fn assemble(
         let own = repository
             .as_ref()
             .is_some_and(|repository| repository.same_repository(&row.repository));
-        let worktree = own
+        let listed = own
             .then(|| {
                 worktrees
-                    .iter()
+                    .iter_mut()
                     .find(|worktree| worktree.pull_request == Some(row.number))
             })
-            .flatten()
+            .flatten();
+        let comparison = listed
+            .as_deref()
             .zip(project)
             .and_then(|(listed, project)| {
-                project
+                if pull_request.state != crate::work::PullRequestState::Open {
+                    return None;
+                }
+                let worktree = project
                     .local
                     .as_deref()?
                     .worktrees
                     .iter()
-                    .find(|worktree| worktree.path == listed.path)
+                    .find(|worktree| worktree.path == listed.path)?;
+                let key = PullRequestKeyOrd {
+                    repository: RepoKeyOrd::from(&row.repository),
+                    number: row.number,
+                };
+                bases::head_comparison(worktree, &key, &pull_request.head_oid, project, heads)
             });
-        pull_request.contains_local_head = match (worktree, project) {
-            (Some(worktree), Some(project))
-                if pull_request.state == crate::work::PullRequestState::Open =>
-            {
-                bases::pushed(worktree, &pull_request.head_oid, project, contained).unwrap_or(true)
-            }
-            _ => true,
-        };
+        pull_request.contains_local_head = !comparison.is_some_and(|compared| compared.unpushed);
+        if let Some(listed) = listed {
+            listed.head_comparison = comparison;
+        }
     }
     ConversationPullRequests {
         generated_at_unix_ms: now_unix_ms(),
@@ -2561,6 +2625,7 @@ fn edited_worktrees(
                 worktree.created_at_unix_ms,
             )
             .map(|activity| activity.at_unix_ms),
+            head_comparison: None,
         })
         .collect()
 }

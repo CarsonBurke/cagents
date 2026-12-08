@@ -290,6 +290,21 @@ pub fn unpushed_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
 /// What [`unpushed_glyph`] says.
 pub const UNPUSHED_LABEL: &str = "Commits not pushed to the pull request";
 
+/// A pull request holding commits its worktree does not have yet, such as
+/// its author's since the worktree was made: the download glyph, since
+/// pulling them is what brings the two together.
+pub fn unpulled_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
+    named_glyph(
+        Icon::Download,
+        design::muted_icon_color,
+        size,
+        UNPULLED_LABEL.to_owned(),
+    )
+}
+
+/// What [`unpulled_glyph`] says.
+pub const UNPULLED_LABEL: &str = "Pull request has commits not pulled here";
+
 #[cfg(test)]
 mod tests {
     use super::*;

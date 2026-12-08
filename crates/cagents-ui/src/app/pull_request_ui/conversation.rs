@@ -920,29 +920,61 @@ fn finished_state(
         .map(crate::sidebar::WorktreePullRequestState::from_work)
 }
 
-/// Whether the worktree listed with an open pull request holds commits the
-/// pull request does not have yet, as a rework not pushed yet does.
-fn unpushed(row: &ConversationPullRequest, worktree: Option<&ConversationWorktree>) -> bool {
-    worktree.is_some()
-        && row.pull_request.as_ref().is_some_and(|pull_request| {
-            pull_request.state == crate::work::PullRequestState::Open
-                && !pull_request.contains_local_head
-        })
+/// How the worktree listed with an open pull request differs from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadMark {
+    /// It holds commits the pull request lacks, as a rework not pushed yet
+    /// does.
+    Unpushed,
+    /// The pull request holds commits it lacks, as after its author pushed
+    /// again.
+    Unpulled,
+}
+
+impl HeadMark {
+    fn of(row: &ConversationPullRequest, worktree: Option<&ConversationWorktree>) -> Vec<Self> {
+        let open = row
+            .pull_request
+            .as_ref()
+            .is_some_and(|pull_request| pull_request.state == crate::work::PullRequestState::Open);
+        let comparison = worktree
+            .filter(|_| open)
+            .and_then(|worktree| worktree.head_comparison)
+            .unwrap_or_default();
+        [
+            comparison.unpushed.then_some(Self::Unpushed),
+            comparison.unpulled.then_some(Self::Unpulled),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unpushed => crate::ui_controls::UNPUSHED_LABEL,
+            Self::Unpulled => crate::ui_controls::UNPULLED_LABEL,
+        }
+    }
+
+    fn glyph<'a>(self) -> Element<'a, Action> {
+        match self {
+            Self::Unpushed => crate::ui_controls::unpushed_glyph(design::COMPACT_ICON_SIZE),
+            Self::Unpulled => crate::ui_controls::unpulled_glyph(design::COMPACT_ICON_SIZE),
+        }
+    }
 }
 
 /// An open pull request's checks and review as glyphs, as the board marks
-/// them, and its worktree's commits not pushed to it, each with what it says
-/// in words.
+/// them, after how its worktree differs from it, each with what it says in
+/// words.
 fn pull_request_marks<'a>(
     row: &ConversationPullRequest,
     worktree: Option<&ConversationWorktree>,
 ) -> Vec<(Element<'a, Action>, String)> {
-    let mut marks = Vec::with_capacity(3);
-    if unpushed(row, worktree) {
-        marks.push((
-            crate::ui_controls::unpushed_glyph(design::COMPACT_ICON_SIZE),
-            crate::ui_controls::UNPUSHED_LABEL.to_owned(),
-        ));
+    let mut marks = Vec::with_capacity(4);
+    for mark in HeadMark::of(row, worktree) {
+        marks.push((mark.glyph(), mark.label().to_owned()));
     }
     let Some(pull_request) = row
         .pull_request
@@ -1083,9 +1115,12 @@ fn row_parts<'a>(
                 None => folder(&worktree.path),
             });
             let mut number_detail = pull_request_detail(list, row);
-            if unpushed(row, worktree) {
-                number_detail.insert(0, crate::ui_controls::UNPUSHED_LABEL.to_owned());
-            }
+            number_detail.splice(
+                0..0,
+                HeadMark::of(row, worktree)
+                    .into_iter()
+                    .map(|mark| mark.label().to_owned()),
+            );
             let joined = |tip: Vec<String>| (!tip.is_empty()).then(|| tip.join("\n"));
             let (label_tip, faint_tip) = match faint {
                 Some(_) => (folder, joined(number_detail.clone())),
@@ -1848,6 +1883,7 @@ mod tests {
             diff: None,
             pull_request,
             last_activity_unix_ms: None,
+            head_comparison: None,
         }
     }
 
@@ -1910,6 +1946,7 @@ mod tests {
         };
         let edited = |path: &str, pull_request, changed: u64| ConversationWorktree {
             last_activity_unix_ms: Some(changed),
+            head_comparison: None,
             ..worktree(path, pull_request)
         };
         let mut merged = row(35, Relation::Updated);
@@ -2678,9 +2715,13 @@ mod tests {
         let mut merged = open.clone();
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
         assert!(pull_request_marks(&merged, None).is_empty());
-        // Its worktree's commits not on it lead, while it is open.
-        let reworked = worktree("/rework", Some(1));
-        open.pull_request.as_mut().unwrap().contains_local_head = false;
+        // How its worktree differs from it leads, while it is open: commits
+        // not pushed to it, then its own not pulled here.
+        let mut reworked = worktree("/rework", Some(1));
+        reworked.head_comparison = Some(crate::work::HeadComparison {
+            unpushed: true,
+            unpulled: true,
+        });
         let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
             .into_iter()
             .map(|(_, said)| said)
@@ -2689,6 +2730,7 @@ mod tests {
             said,
             [
                 "Commits not pushed to the pull request",
+                "Pull request has commits not pulled here",
                 "Checks: 1 failing, 2 passed",
                 "Changes requested"
             ]
@@ -2698,7 +2740,16 @@ mod tests {
         assert!(pull_request_marks(&merged, Some(&reworked)).is_empty());
         open.checks.clear();
         open.pull_request.as_mut().unwrap().review = None;
-        open.pull_request.as_mut().unwrap().contains_local_head = true;
+        reworked.head_comparison = Some(crate::work::HeadComparison {
+            unpushed: false,
+            unpulled: true,
+        });
+        let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
+            .into_iter()
+            .map(|(_, said)| said)
+            .collect();
+        assert_eq!(said, ["Pull request has commits not pulled here"]);
+        reworked.head_comparison = Some(crate::work::HeadComparison::default());
         assert!(pull_request_marks(&open, Some(&reworked)).is_empty());
     }
 

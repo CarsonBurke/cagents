@@ -267,6 +267,22 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         Ok(matching.is_some())
     }
 
+    /// Whether the object `oid` is here, so Git can answer about it, rather
+    /// than only on the forge, as a push from elsewhere is until fetched.
+    pub(super) fn has_object(
+        &self,
+        repository: &Path,
+        oid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let matching = self
+            .git
+            .query(repository, ["cat-file", "-e", "--end-of-options", oid])
+            .local_objects()
+            .matching(cancellation)?;
+        Ok(matching.is_some())
+    }
+
     /// The current branch's exact bytes, including an unborn branch. A
     /// detached head has no branch; unlike status, this read never decodes
     /// the ref name for display.
