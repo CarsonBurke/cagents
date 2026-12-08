@@ -165,7 +165,7 @@ mod tests {
                 let found = self
                     .pull_requests
                     .iter()
-                    .find(|pr| pr["number"].to_string() == number)
+                    .find(|pr| pr["number"].as_u64() == number.parse().ok())
                     .cloned();
                 if found.is_none() {
                     errors.push(serde_json::json!({
