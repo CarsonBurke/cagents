@@ -3,15 +3,21 @@
 
 import os
 from pathlib import Path
+import sys
+
+sys.dont_write_bytecode = True
+# Native evidence can run this source before the checkout that added it is
+# built. In that case its installed helper is beside the other fixture tools.
+tool_root = (Path(__file__).resolve().parents[2] if "__file__" in globals()
+             else Path(os.environ["CAGENTS_EVIDENCE_FIXTURE"]))
+sys.path.insert(0, str(tool_root / "scripts"))
+from fixture_home import require_fixture_home
 
 
 def main():
-    root = Path(os.environ["CAGENTS_EVIDENCE_FIXTURE"])
-    marker = root.parent / ".cagents-fixture-root"
-    if root.resolve() != root or marker.is_symlink() or not marker.is_file():
-        raise SystemExit("Run inside a marked native evidence fixture.")
+    root = require_fixture_home("CAGENTS_EVIDENCE_FIXTURE")
     home = root / "devices" / "fixture-device" / "home"
-    if home.resolve() != home or not home.is_dir():
+    if require_fixture_home("fixture device home", home) != home or not home.is_dir():
         raise SystemExit("The fixture device home is missing or redirected.")
 
     folder = home / "large-folder"
