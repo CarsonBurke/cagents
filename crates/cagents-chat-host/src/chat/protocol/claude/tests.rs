@@ -12455,7 +12455,7 @@ fn model_effort_is_applied_only_after_successful_model_change() {
 }
 
 #[test]
-fn a_refused_settings_restore_keeps_the_start_unready_and_the_full_overlay_for_retry() {
+fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
     let saved = ResumeSettings {
         model: Some("sonnet".into()),
         permission_mode: Some("acceptEdits".into()),
@@ -12469,8 +12469,9 @@ fn a_refused_settings_restore_keeps_the_start_unready_and_the_full_overlay_for_r
         resumed: true,
         settings: saved.clone(),
     };
+    let session_id = identity.session_id.clone();
     let mut adapter = Claude {
-        session_id: Some(identity.session_id.clone()),
+        session_id: Some(session_id.clone()),
         resumed: true,
         prepared_identity: Some(identity),
         restore_settings: saved.controls(),
@@ -12480,36 +12481,72 @@ fn a_refused_settings_restore_keeps_the_start_unready_and_the_full_overlay_for_r
     let model = adapter
         .receive(reply(
             start.writes[0]["request_id"].as_str().unwrap(),
-            json!({}),
+            json!({"model":"launch-model","claude_code_version":"2.1.286"}),
         ))
         .unwrap();
-    let flags = adapter
-        .receive(reply(
-            model.writes[0]["request_id"].as_str().unwrap(),
-            json!({}),
-        ))
+    assert_eq!(model.writes[0]["request"]["model"], "sonnet");
+    let refused = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"error","request_id":model.writes[0]["request_id"],"error":"Model unavailable"
+        }}))
         .unwrap();
-    let refused = adapter.receive(json!({"type":"control_response","response":{"subtype":"error","request_id":flags.writes[0]["request_id"],"error":"Settings refused"}})).unwrap();
-    assert!(
-        refused
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::Error { fatal: true, .. }))
-    );
+    assert!(matches!(refused.events.as_slice(), [Event::Item(Item {
+            content: ItemContent::Delivery { kind: DeliveryKind::Notice, summary, .. },
+            ..
+        })] if summary == "Claude could not restore the previous model"));
+    assert_eq!(adapter.selected.as_deref(), Some("launch-model"));
     assert!(adapter.initialization_pending());
-    assert!(
-        adapter
-            .send_prompt(
-                "Use the saved settings".into(),
-                Vec::new(),
-                PromptMode::Send
-            )
-            .is_err()
-    );
     assert_eq!(
         adapter.stopped_claude_settings().unwrap().controls(),
         saved.controls()
     );
+
+    assert_eq!(
+        refused.writes[0]["request"]["subtype"],
+        "apply_flag_settings"
+    );
+    let mode = adapter
+        .receive(reply(
+            refused.writes[0]["request_id"].as_str().unwrap(),
+            json!({}),
+        ))
+        .unwrap();
+    assert_eq!(mode.writes[0]["request"]["mode"], "acceptEdits");
+    let ready = adapter
+        .receive(reply(
+            mode.writes[0]["request_id"].as_str().unwrap(),
+            json!({}),
+        ))
+        .unwrap();
+    assert!(ready.events.contains(&Event::Ready(true)));
+    assert!(ready.events.contains(&Event::Session {
+        id: session_id.clone(),
+        title: None,
+    }));
+    assert!(!adapter.initialization_pending());
+    let applied = adapter.stopped_claude_settings().unwrap();
+    assert_eq!(applied.model, None);
+    assert_eq!(applied.flags, saved.flags);
+    assert_eq!(applied.permission_mode, saved.permission_mode);
+
+    let prompt = adapter
+        .send_prompt(
+            "Continue the conversation".into(),
+            Vec::new(),
+            PromptMode::Send,
+        )
+        .unwrap();
+    let user = &prompt.writes[0];
+    assert_eq!(user["type"], "user");
+    assert_eq!(user["session_id"], session_id);
+    assert_eq!(
+        user["message"]["content"][0]["text"],
+        "Continue the conversation"
+    );
+    let started = adapter
+        .receive(json!({"type":"command_lifecycle","command_uuid":user["uuid"],"state":"started"}))
+        .unwrap();
+    assert!(started.events.contains(&Event::TurnStartConfirmed));
 }
 
 #[test]

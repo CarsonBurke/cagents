@@ -6669,13 +6669,23 @@ impl Claude {
                     .is_some_and(|request| request.id == id);
                 if string(response, "subtype") == "error" {
                     if restoring_settings {
-                        step.events.push(Event::Error {
-                            message: format!(
-                                "Claude could not restore a conversation setting: {}",
-                                string(response, "error")
-                            ),
-                            fatal: true,
-                        });
+                        let control = string(&request, "subtype");
+                        let setting = match control {
+                            "set_model" => "model",
+                            "set_permission_mode" => "permission mode",
+                            _ => "runtime settings",
+                        };
+                        tracing::warn!(
+                            control,
+                            error = %string(response, "error"),
+                            "Claude refused a saved setting during resume"
+                        );
+                        step.events.push(Event::Item(notice_item(
+                            format!("restore-setting:{id}"),
+                            &format!("Claude could not restore the previous {setting}"),
+                            "The conversation continues with the launch defaults for the settings Claude could not restore.".into(),
+                        )));
+                        self.restore_next_setting(&mut step)?;
                         return Ok(step);
                     }
                     if send_now {
