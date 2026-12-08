@@ -85,13 +85,12 @@ for theme in ${THEMES:-light dark}; do
     await 'second@invalid' --timeout 10
     sleep 2
     shot popover keep-pointer
-    # Its pop-out button, the icon at the right end of its "Codex" title row,
-    # opens the pane. The popover's height depends on what the account
-    # reports, so the row is found from the title. The popover's left edge is
-    # fixed, and the text reader sometimes joins the provider icon to the
-    # title, so only the title's height is read from it.
-    popout=$(locate 'text.endswith("Codex") and x < 400 and y > 300' '312, y + h / 2 + 8')
-    "$ne" drive click "${popout:-312,561}" >/dev/null
+    # Its pop-out button, the icon at the right end of its title row, opens
+    # the pane. The popover's height and left edge follow what the account
+    # reports and where its chip sits, so the button is found from the plan
+    # badge beside it, a fixed distance to its left.
+    popout=$(locate 'text == "Plus" and x < 400 and y > 300' 'x + w / 2 + 63, y + h / 2')
+    "$ne" drive click "${popout:-300,470}" >/dev/null
     await 'Add account' --timeout 15
     sleep 2
     shot pane
