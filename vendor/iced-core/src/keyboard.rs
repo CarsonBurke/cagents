@@ -2,10 +2,12 @@
 pub mod key;
 
 mod event;
+mod held;
 mod location;
 mod modifiers;
 
 pub use event::Event;
+pub use held::Held;
 pub use key::Key;
 pub use location::Location;
 pub use modifiers::Modifiers;

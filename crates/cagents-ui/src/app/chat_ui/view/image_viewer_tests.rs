@@ -1486,3 +1486,72 @@ fn space_on_a_focused_command_that_cannot_act_does_nothing() {
     }
     assert!(at_limit, "Enter zooms in up to the limit");
 }
+
+/// Enter held on Close closes the viewer once, and the repeats that follow
+/// reach the composer it hands the keyboard to without sending the draft
+/// there (#7283). The composer's own next Enter still sends.
+#[test]
+fn enter_held_on_close_leaves_the_draft_unsent() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.chat_enter_sends = true;
+    let (card, target) = viewing_one(&mut app);
+    app.chat_runtime_mut(target).unwrap().composer = text_editor::Content::with_text("Ship it");
+    let enter =
+        || crate::app::tests::KeyPress::named(Named::Enter).code(keyboard::key::Code::Enter);
+    let release = keyboard::Event::KeyReleased {
+        key: keyboard::Key::Named(Named::Enter),
+        modified_key: keyboard::Key::Named(Named::Enter),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+    };
+    let sends = |messages: &[Message]| {
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::Submit(..))))
+    };
+
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(viewer_focus(card));
+    window.tab_to("Close image");
+    let (messages, captured) = window.key(enter().event());
+    assert!(captured && !sends(&messages), "{messages:?}");
+    let tree = window.into_tree();
+    for message in messages {
+        drop(app.update(message));
+    }
+    assert!(app.image_viewer(ViewerHost::Pane(target)).is_none());
+
+    // Closing gives the composer the keyboard while Enter is still down.
+    let mut window = Window::with_tree(app.chat_view(card), tree);
+    window.focus(card_control_id(card, "chat-composer"));
+    for _ in 0..3 {
+        let (messages, _) = window.key(enter().repeat(true).event());
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Ship it");
+    window.key(release);
+    let (messages, _) = window.key(enter().event());
+    assert!(
+        sends(&messages),
+        "the composer's own Enter sends: {messages:?}"
+    );
+}
+
+/// A held Tab that reaches the composer moves on past it, as through any
+/// other control: only the keys the composer would act on are held back.
+#[test]
+fn a_held_tab_moves_on_past_the_composer() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("session"));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(composer.clone());
+    let tab = crate::app::tests::KeyPress::named(Named::Tab)
+        .code(keyboard::key::Code::Tab)
+        .repeat(true)
+        .event();
+    let (messages, captured) = window.key(tab);
+    assert!(!captured && messages.is_empty(), "{messages:?}");
+    assert_ne!(window.focused().and_then(|(id, _)| id), Some(composer));
+}
