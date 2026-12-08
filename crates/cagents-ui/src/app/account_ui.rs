@@ -2581,7 +2581,7 @@ impl StartsNewWork {
         (&self.account == id).then_some(if self.automatic {
             (
                 "Used for new chats",
-                "New conversations start on this account until it runs out; after that they start on another. Set an account as the default to stay on it.",
+                "New conversations start on this account until it runs out; then cagents picks another. Set an account as the default to stay on it.",
             )
         } else {
             ("Default", "New conversations start on this account.")

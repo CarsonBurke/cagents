@@ -389,11 +389,17 @@ fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, wid
         .map(|x| Point::new(x, (baseline - GAP).min(top(x) - 4.0)))
         .find(|at| at.y >= ceiling)
         .unwrap_or_else(|| {
-            let x = if inside(right) {
-                right
-            } else {
-                left.clamp(0.0, (size.width - width).max(0.0))
-            };
+            // On the baseline, a clear side still beats one that crosses.
+            let x = [right, left]
+                .into_iter()
+                .find(|x| clear(*x))
+                .unwrap_or_else(|| {
+                    if inside(right) {
+                        right
+                    } else {
+                        left.clamp(0.0, (size.width - width).max(0.0))
+                    }
+                });
             Point::new(x, baseline - GAP)
         })
 }
@@ -672,6 +678,8 @@ mod tests {
         high.observed = vec![vec![(6_000, 1.0), (6_900, 1.0)]];
         let at = run_out_label(plot, size, &high, marker, width);
         assert_eq!(at.y, plot.y(0.0) - 6.0, "{at:?}");
+        // Still on the side clear of the reset.
+        assert!(at.x + width < marker, "{at:?}");
 
         // In a chart too narrow for either side to be clear, they stay
         // inside it, on the baseline.

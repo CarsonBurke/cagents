@@ -1692,8 +1692,8 @@ fn account_cell<'a>(
             (false, Some(other)) => subtitle.push(format!("{email}, also recorded as {other}")),
         }
     }
-    let own = format!("{}'s own login", probe::cli_name(account.account.provider));
     if account.account.is_system() {
+        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
         // An unnamed system login is already named for where it lives.
         if row_name != own {
             subtitle.push(own);
@@ -2934,17 +2934,20 @@ pub(in crate::app) mod tests {
                     1,
                     "{provider:?} {width}: both listed rows preserve the selected default"
                 );
-                let login = format!("{}'s own login", probe::cli_name(provider));
-                // Every width explains the failure beneath the row and keeps
-                // the account's original login context.
+                // Every width explains the failure beneath the row, and the
+                // row named for its login is not told so twice.
                 assert!(
                     labels.contains(
                         &"Last check failed: The provider returned no usable quota. Use Check now to try again."
                     ),
                     "{provider:?} {width}: {labels:?}"
                 );
-                assert!(
-                    labels.iter().any(|label| label.contains(login.as_str())),
+                assert_eq!(
+                    labels
+                        .iter()
+                        .filter(|label| label.contains(own.as_str()))
+                        .count(),
+                    1,
                     "{provider:?} {width}: {labels:?}"
                 );
                 assert_eq!(
@@ -4073,6 +4076,12 @@ pub(in crate::app) mod tests {
         // While cagents chooses, the system login it starts on is tagged
         // for that, and no account reads as a default.
         let system = Account::system(Provider::Claude).id();
+        // Listed, as a system login is once its CLI reports usage.
+        app.account_ui
+            .account_mut(&system)
+            .unwrap()
+            .usage_for_test()
+            .present = true;
         assert_eq!(app.default_account(Provider::Claude).id(), system);
         let starts = app.starts_new_work(Provider::Claude).unwrap();
         assert_eq!(
@@ -4080,7 +4089,12 @@ pub(in crate::app) mod tests {
             Some("Used for new chats")
         );
         assert!(starts.tag(&first).is_none());
-        assert!(!texts(&app).contains(&"Default".to_owned()));
+        let shown = texts(&app);
+        assert!(!shown.contains(&"Default".to_owned()), "{shown:?}");
+        assert!(
+            shown.contains(&"Used for new chats".to_owned()),
+            "{shown:?}"
+        );
 
         let mut registry = app.account_ui.registry.clone();
         registry.set_default(&app.account_ui.account(&first).unwrap().account);
