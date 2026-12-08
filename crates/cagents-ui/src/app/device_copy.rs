@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const QUIET: Duration = Duration::from_millis(400);
 /// How long a copy whose watch couldn't be armed waits to try again.
 const WATCH_RETRY: Duration = Duration::from_secs(10);
+/// A lock release produces no file notification, even with a directory watch.
+const LEFT_COPY_INTERVAL: Duration = Duration::from_secs(15);
 /// How many times in a row a save is sent again from a device file whose
 /// change lost nothing, before it counts as failed.
 const MAX_RESENDS: u8 = 3;
@@ -42,8 +44,7 @@ pub(super) struct EditedCopy {
     resends: u8,
     /// The watch is down, and the window's notices say so.
     unwatched: bool,
-    /// Keeps the sweep and other windows off the copy while this one
-    /// watches it.
+    /// Keeps other windows off the copy while this one watches it.
     _hold: Arc<std::fs::File>,
 }
 
@@ -310,6 +311,42 @@ fn watch(
         .boxed()
 }
 
+/// Looks at startup and again while the window is running. A scan never
+/// overlaps the previous one, and empty scans need no application update.
+fn left_copies(
+    scan: impl Fn() -> Vec<copy_edits::Left> + Clone + Send + 'static,
+    interval: Duration,
+) -> impl cosmic::iced::futures::Stream<Item = Event> {
+    use cosmic::iced::futures::SinkExt;
+    cosmic::iced::stream::channel(1, async move |mut output| {
+        loop {
+            if let Ok(left) = tokio::task::spawn_blocking(scan.clone()).await
+                && !left.is_empty()
+            {
+                let left = left
+                    .into_iter()
+                    .map(|left| LeftCopy {
+                        copy: left.copy,
+                        writable: Writable {
+                            record: left.record,
+                            hold: Arc::new(left.hold),
+                        },
+                    })
+                    .collect();
+                if output.send(Event::Left(left)).await.is_err() {
+                    return;
+                }
+            }
+            tokio::time::sleep(interval).await;
+        }
+    })
+}
+
+fn watch_left(&device: &&'static str) -> cosmic::iced::futures::stream::BoxStream<'static, Event> {
+    use cosmic::iced::futures::StreamExt;
+    left_copies(move || copy_edits::left(device), LEFT_COPY_INTERVAL).boxed()
+}
+
 /// Sends `content` from `record`'s base, and, when the device refuses it or
 /// doesn't answer, judges what happened by what the device file now holds.
 /// `record` counts `content` among its submissions, kept in the copy's
@@ -436,37 +473,13 @@ impl Cagents {
     }
 
     pub(super) fn device_copy_subscription(&self) -> Subscription<Message> {
-        Subscription::batch(self.device_copies.iter().map(|(&id, copy)| {
+        let copies = self.device_copies.iter().map(|(&id, copy)| {
             Subscription::run_with((id, copy.copy.clone()), watch).map(Message::DeviceCopy)
-        }))
-    }
-
-    /// Takes over the copies earlier windows on this device left with
-    /// edits the device hasn't taken. Each watch's first read sends them.
-    pub(super) fn take_over_left_device_copies() -> Task<Message> {
-        let Some(device) = crate::device::selected() else {
-            return Task::none();
-        };
-        let device = device.name.clone();
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    copy_edits::left(&device)
-                        .into_iter()
-                        .map(|left| LeftCopy {
-                            copy: left.copy,
-                            writable: Writable {
-                                record: left.record,
-                                hold: Arc::new(left.hold),
-                            },
-                        })
-                        .collect()
-                })
-                .await
-                .unwrap_or_default()
-            },
-            |left| cosmic::Action::App(Message::DeviceCopy(Event::Left(left))),
-        )
+        });
+        let left = crate::device::selected().map(|device| {
+            Subscription::run_with(device.name.as_str(), watch_left).map(Message::DeviceCopy)
+        });
+        Subscription::batch(copies.chain(left))
     }
 
     /// Reports on the copy `id`'s saves where its open was reported: in the
@@ -996,6 +1009,43 @@ pub(super) mod tests {
             copy,
             writable,
         }
+    }
+
+    #[tokio::test]
+    async fn a_running_window_takes_over_a_copy_when_its_owner_closes() {
+        let test = writable("/remote/project", "notes.md", "original");
+        let folder = folder(&test.copy);
+        copy_edits::save_record(folder, &test.writable.record).unwrap();
+        let device = test.writable.record.device.clone();
+        let cache = folder.parent().unwrap().to_owned();
+        let (checked, checks) = async_channel::bounded(1);
+        let recovery = left_copies(
+            move || {
+                let left = copy_edits::left_in(&cache, &device);
+                let _ = checked.try_send(left.len());
+                left
+            },
+            Duration::from_millis(10),
+        );
+        cosmic::iced::futures::pin_mut!(recovery);
+        let mut next = recovery.next();
+        tokio::select! {
+            result = checks.recv() => assert_eq!(result.unwrap(), 0),
+            event = &mut next => panic!("a held copy must not be recovered: {event:?}"),
+        }
+
+        drop(test.writable);
+        std::fs::write(&test.copy, "saved after closing").unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("the running window finds the edit")
+            .unwrap();
+        let mut app = app();
+        drop(app.update(Message::DeviceCopy(event)));
+        let recovered = app.device_copies.values().next().unwrap();
+        assert_eq!(recovered.copy, test.copy);
+        assert_eq!(recovered.record.base.text, "original");
+        assert!(copy_edits::hold(folder).is_err(), "the new window owns it");
     }
 
     /// A revision other than any test copy's.
