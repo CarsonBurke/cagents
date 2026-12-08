@@ -796,7 +796,9 @@ prepare_fixture() {
     # SSH reaches only the devices under devices/, each a second daemon on
     # this computer: save a device whose host is `fixture-device`.
     install -m 755 "$tool_root/tests/fixtures/fixture-ssh.sh" "$fixture/bin/ssh"
-    mkdir -p "$fixture/devices/fixture-device/home"
+    # Its own Claude home, as a computer someone signed in on has: without
+    # one, a chat on the device can't start its provider.
+    mkdir -p "$fixture/devices/fixture-device/home/.claude"
     install_codex
     install_acp
     install_omp

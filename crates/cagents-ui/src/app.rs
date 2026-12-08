@@ -25,6 +25,7 @@ mod permission_review_ui;
 use cagents_terminal_client::{HostedTerminalHandle, TerminalSurface};
 use cagents_ui_terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
+mod computer_wake;
 mod context_sections;
 mod daemon_health_ui;
 mod daemon_recovery;
@@ -4680,6 +4681,8 @@ pub enum Message {
     GitUi(git_ui::Action),
     NotificationUi(notification_ui::Action),
     DaemonHealth(crate::daemon_health::State),
+    /// This computer woke after sleeping this long (see `computer_wake`).
+    ComputerWoke(std::time::Duration),
     /// The desktop's text-cursor blink, or `None` once it states none.
     CursorBlink(Option<cosmic::iced::advanced::text::Blink>),
     DaemonHealthUi(daemon_health_ui::Action),
@@ -18400,6 +18403,7 @@ impl Application for Cagents {
             part!("notice expiry", self.notice_expiry_subscription()),
             part!("moved pane notice", self.pane_follow_subscription()),
             Subscription::run(crate::daemon_health::stream).map(Message::DaemonHealth),
+            part!("computer wake", self.computer_wake_subscription()),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
             Subscription::run(crate::code_fence::updates).map(|()| Message::MarkdownFencesReady),
             part!("refresh", self.refresh_subscription()),
@@ -21764,6 +21768,7 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Message::ComputerWoke(slept) => self.computer_woke(slept),
             Message::DaemonHealth(health) => {
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
