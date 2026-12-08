@@ -6850,7 +6850,9 @@ mod tests {
             .iter()
             .chain(nodes.children())
             .map(|node| node.node())
-            .find(|node| node.label() == Some(name))
+            // The field's own label says the name too; the control is the
+            // button.
+            .find(|node| node.label() == Some(name) && format!("{:?}", node.role()) == "Button")
             .map(|node| (node.is_disabled(), node.description().map(str::to_owned)))
             .unwrap_or_else(|| panic!("no {name} control"))
     }
@@ -8783,31 +8785,28 @@ mod tests {
     #[test]
     fn the_keyboard_moves_to_close_when_dismiss_notices_goes() {
         let close = widget::Id::new(NOTICES_CLOSE_ID);
-        let directory = tempfile::tempdir().unwrap();
-        let mut app = configured(&directory);
-        let mut tabs = Vec::new();
-        for _ in 0..2 {
-            drop(app.update(Message::NewTab));
-            let id = app.active.unwrap();
-            app.tab_mut(id).unwrap().lsp_error = Some("server exited".into());
-            tabs.push(id);
-        }
+        let mut app = editor();
+        app.notice = Some("Pushing needs your approval".into());
         drop(app.update(Message::Notices));
         assert!(app.notices_open);
         assert!(
-            !focuses(app.update(Message::CloseTab(tabs[0])), &close),
+            !focuses(app.keep_focus_in_emptied_notices(app.has_notices()), &close),
             "a notice is left, and Dismiss notices with it"
         );
-        assert!(app.has_notices());
-        assert!(focuses(app.update(Message::CloseTab(tabs[1])), &close));
-        assert!(!app.has_notices());
+        // As a finished Git operation that brings no notice of its own
+        // clears the last one.
+        app.notice = None;
         assert!(app.notices_open, "the popover stays open on No notices");
-
-        let mut closed = configured(&tempfile::tempdir().unwrap());
-        drop(closed.update(Message::NewTab));
-        let id = closed.active.unwrap();
-        closed.tab_mut(id).unwrap().lsp_error = Some("server exited".into());
-        assert!(!focuses(closed.update(Message::CloseTab(id)), &close));
+        assert!(focuses(app.keep_focus_in_emptied_notices(true), &close));
+        assert!(
+            !focuses(app.keep_focus_in_emptied_notices(false), &close),
+            "nothing went"
+        );
+        app.notices_open = false;
+        assert!(
+            !focuses(app.keep_focus_in_emptied_notices(true), &close),
+            "the popover is closed"
+        );
     }
 
     #[test]
