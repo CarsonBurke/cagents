@@ -3216,6 +3216,7 @@ pub struct Startup {
     first_frame_probe: bool,
     bootstrap: Bootstrap,
     window_view: Option<WindowView>,
+    pull_request_memory: pull_request_ui::PullRequestMemory,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -5552,6 +5553,9 @@ pub struct Cagents {
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
     pull_request_inspector: pull_request_ui::State,
+    /// What each conversation's pull requests were last listed as, which
+    /// labels its chats until an inspector lists it again.
+    pull_request_memory: pull_request_ui::PullRequestMemory,
     sidebar_state: SidebarState,
     active_workspace: Option<PathBuf>,
     read_only_history_workspace: Option<PathBuf>,
@@ -5888,6 +5892,7 @@ impl Cagents {
                 first_frame_probe,
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
+                pull_request_memory: Default::default(),
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
@@ -5915,10 +5920,17 @@ impl Cagents {
                 None
             }
         };
+        // A window that keeps no state records nothing for the others.
+        let pull_request_memory = if bootstrap.session.is_some() {
+            pull_request_ui::PullRequestMemory::opening()
+        } else {
+            Default::default()
+        };
         Ok(Startup {
             first_frame_probe,
             bootstrap,
             window_view,
+            pull_request_memory,
         })
     }
 
@@ -18251,6 +18263,7 @@ impl Application for Cagents {
                         .is_some_and(|view| view.projects_sidebar_collapsed),
                 ),
             pull_request_inspector: pull_request_ui::State::default(),
+            pull_request_memory: startup.pull_request_memory,
             active_workspace: None,
             read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
@@ -18466,6 +18479,7 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
             app.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
+            app.pull_request_memory.load(),
         ];
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());

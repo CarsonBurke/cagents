@@ -13159,6 +13159,158 @@ fn a_chat_awaiting_admission_still_reads_its_work() {
     assert!(app.inspector_watches(conversation));
 }
 
+/// A chat labels the pull requests its conversation named from what was
+/// last listed for it, before any inspector lists it again and whether or
+/// not one is open, even when that comes after the chat first labelled its
+/// links (#7242).
+#[test]
+fn a_chat_labels_its_links_from_its_last_list_before_any_inspector() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    let conversation = chat_runtime(&app, card).session.id;
+    let label = |app: &Cagents, number: u64| {
+        chat_runtime(app, card).pull_request_labels.label(
+            &crate::github_identity::PullRequestKey::from_url(&format!(
+                "https://github.com/acme/widgets/pull/{number}"
+            ))
+            .unwrap(),
+        )
+    };
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    assert!(
+        !label(&app, 22)
+            .tip("https://github.com/acme/widgets/pull/22")
+            .contains("measure the inspector")
+    );
+
+    let mut list = pull_request_links::fixture::fixture_list();
+    list.repository = None;
+    list.generated_at_unix_ms = unix_ms();
+    // What the store held arrives after the first frame.
+    drop(app.update(Message::PullRequestUi(
+        crate::app::pull_request_ui::Action::MemoryLoaded(Ok(vec![(
+            conversation,
+            Arc::new(list.clone()),
+        )])),
+    )));
+    assert!(!app.inspector_watches(conversation));
+    // The chat labelled its links before the list came, and labels them
+    // again from it, as it would from a list read after it first showed.
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    let titled = |app: &Cagents| {
+        label(app, 22)
+            .tip("https://github.com/acme/widgets/pull/22")
+            .contains("measure the inspector")
+    };
+    assert!(titled(&app));
+    // Nobody is reading it, so it claims no state that could have changed.
+    assert_eq!(label(&app, 22).glyph, None);
+    assert_eq!(
+        label(&app, 21).glyph,
+        Some(crate::sidebar::WorktreePullRequestState::Merged)
+    );
+
+    // An inspector opened on a daemon that has only begun reading the
+    // conversation again, as after it restarts too, names nothing yet; the
+    // links keep their labels rather than flashing back to plain text.
+    app.open_pane_inspector_now(card);
+    let listed = |list: crate::work::ConversationPullRequests, revision| {
+        Message::PullRequestUi(crate::app::pull_request_ui::Action::Conversation(
+            crate::app::pull_request_ui::ConversationWatch::Listed {
+                conversation,
+                revision,
+                list: Arc::new(list),
+                first: revision == 1,
+            },
+        ))
+    };
+    let unread = crate::work::ConversationPullRequests {
+        generated_at_unix_ms: unix_ms(),
+        repository: None,
+        pull_requests: Vec::new(),
+        transcript: crate::work::TranscriptCoverage::Pending,
+        forge_error: None,
+        worktrees: Vec::new(),
+    };
+    drop(app.update(listed(unread, 1)));
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    assert!(titled(&app));
+    // Once it has read them, its list labels them, states included.
+    let mut read = list.clone();
+    read.generated_at_unix_ms = unix_ms() + 1;
+    let row = read
+        .pull_requests
+        .iter_mut()
+        .find(|row| row.number == 22)
+        .and_then(|row| row.pull_request.as_mut())
+        .unwrap();
+    row.title = "Read again by the inspector".into();
+    drop(app.update(listed(read, 2)));
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    assert!(
+        label(&app, 22)
+            .tip("https://github.com/acme/widgets/pull/22")
+            .contains("Read again by the inspector")
+    );
+    assert_eq!(
+        label(&app, 22).glyph,
+        Some(crate::sidebar::WorktreePullRequestState::Open)
+    );
+}
+
+/// An inspector that lists a conversation before the store is read, as one
+/// opened at once after a restart, names nothing yet; the chat still labels
+/// from what the store held when it comes (#7242).
+#[test]
+fn a_chat_labels_from_the_store_read_after_its_inspector_listed_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1600.0);
+    let card = live_chat(&mut app, Some("session"));
+    let conversation = chat_runtime(&app, card).session.id;
+    app.open_pane_inspector_now(card);
+    let unread = crate::work::ConversationPullRequests {
+        generated_at_unix_ms: unix_ms(),
+        repository: None,
+        pull_requests: Vec::new(),
+        transcript: crate::work::TranscriptCoverage::Pending,
+        forge_error: None,
+        worktrees: Vec::new(),
+    };
+    drop(app.update(Message::PullRequestUi(
+        crate::app::pull_request_ui::Action::Conversation(
+            crate::app::pull_request_ui::ConversationWatch::Listed {
+                conversation,
+                revision: 1,
+                list: Arc::new(unread),
+                first: true,
+            },
+        ),
+    )));
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    let titled = |app: &Cagents| {
+        chat_runtime(app, card)
+            .pull_request_labels
+            .label(
+                &crate::github_identity::PullRequestKey::from_url(
+                    "https://github.com/acme/widgets/pull/22",
+                )
+                .unwrap(),
+            )
+            .tip("https://github.com/acme/widgets/pull/22")
+            .contains("measure the inspector")
+    };
+    assert!(!titled(&app));
+    let mut list = pull_request_links::fixture::fixture_list();
+    list.repository = None;
+    list.generated_at_unix_ms = unix_ms();
+    drop(app.update(Message::PullRequestUi(
+        crate::app::pull_request_ui::Action::MemoryLoaded(Ok(vec![(conversation, Arc::new(list))])),
+    )));
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    assert!(titled(&app));
+}
+
 #[test]
 fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
