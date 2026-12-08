@@ -893,7 +893,7 @@ fn pull_request_detail(
         let lines =
             crate::repository::line_change_counts(Some(diff.additions), Some(diff.deletions));
         if !lines.is_empty() {
-            detail.push(format!("{lines} in the pull request"));
+            detail.push(format!("{lines} lines in the pull request"));
         }
     }
     if let Some(list) = list
@@ -921,48 +921,19 @@ fn finished_state(
 }
 
 /// How the worktree listed with an open pull request differs from it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeadMark {
-    /// It holds commits the pull request lacks, as a rework not pushed yet
-    /// does.
-    Unpushed,
-    /// The pull request holds commits it lacks, as after its author pushed
-    /// again.
-    Unpulled,
-}
-
-impl HeadMark {
-    fn of(row: &ConversationPullRequest, worktree: Option<&ConversationWorktree>) -> Vec<Self> {
-        let open = row
-            .pull_request
-            .as_ref()
-            .is_some_and(|pull_request| pull_request.state == crate::work::PullRequestState::Open);
-        let comparison = worktree
-            .filter(|_| open)
-            .and_then(|worktree| worktree.head_comparison)
-            .unwrap_or_default();
-        [
-            comparison.unpushed.then_some(Self::Unpushed),
-            comparison.unpulled.then_some(Self::Unpulled),
-        ]
-        .into_iter()
-        .flatten()
-        .collect()
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Unpushed => crate::ui_controls::UNPUSHED_LABEL,
-            Self::Unpulled => crate::ui_controls::UNPULLED_LABEL,
-        }
-    }
-
-    fn glyph<'a>(self) -> Element<'a, Action> {
-        match self {
-            Self::Unpushed => crate::ui_controls::unpushed_glyph(design::COMPACT_ICON_SIZE),
-            Self::Unpulled => crate::ui_controls::unpulled_glyph(design::COMPACT_ICON_SIZE),
-        }
-    }
+fn head_marks(
+    row: &ConversationPullRequest,
+    worktree: Option<&ConversationWorktree>,
+) -> Vec<crate::ui_controls::HeadMark> {
+    let open = row
+        .pull_request
+        .as_ref()
+        .is_some_and(|pull_request| pull_request.state == crate::work::PullRequestState::Open);
+    worktree
+        .filter(|_| open)
+        .and_then(|worktree| worktree.head_comparison)
+        .map(crate::ui_controls::HeadMark::of)
+        .unwrap_or_default()
 }
 
 /// An open pull request's checks and review as glyphs, as the board marks
@@ -973,8 +944,11 @@ fn pull_request_marks<'a>(
     worktree: Option<&ConversationWorktree>,
 ) -> Vec<(Element<'a, Action>, String)> {
     let mut marks = Vec::with_capacity(4);
-    for mark in HeadMark::of(row, worktree) {
-        marks.push((mark.glyph(), mark.label().to_owned()));
+    for mark in head_marks(row, worktree) {
+        marks.push((
+            mark.glyph(design::COMPACT_ICON_SIZE),
+            mark.label().to_owned(),
+        ));
     }
     let Some(pull_request) = row
         .pull_request
@@ -1117,7 +1091,7 @@ fn row_parts<'a>(
             let mut number_detail = pull_request_detail(list, row);
             number_detail.splice(
                 0..0,
-                HeadMark::of(row, worktree)
+                head_marks(row, worktree)
                     .into_iter()
                     .map(|mark| mark.label().to_owned()),
             );
@@ -2719,8 +2693,8 @@ mod tests {
         // not pushed to it, then its own not pulled here.
         let mut reworked = worktree("/rework", Some(1));
         reworked.head_comparison = Some(crate::work::HeadComparison {
-            unpushed: true,
-            unpulled: true,
+            unpushed: Some(true),
+            unpulled: Some(true),
         });
         let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
             .into_iter()
@@ -2740,9 +2714,10 @@ mod tests {
         assert!(pull_request_marks(&merged, Some(&reworked)).is_empty());
         open.checks.clear();
         open.pull_request.as_mut().unwrap().review = None;
+        // Not known to be unpushed is not marked so.
         reworked.head_comparison = Some(crate::work::HeadComparison {
-            unpushed: false,
-            unpulled: true,
+            unpushed: None,
+            unpulled: Some(true),
         });
         let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
             .into_iter()
@@ -2795,23 +2770,23 @@ mod tests {
         );
         assert_eq!(
             parts.faint_tip.as_deref(),
-            Some("+120 −30 in the pull request")
+            Some("+120 −30 lines in the pull request")
         );
         assert!(parts.uncommitted_mark, "its worktree's changes are a mark");
         assert_eq!(
             parts.described(work, false, false),
             "Show Change 9, draft, #9, Checks: 1 running, Review required, \
-             2 uncommitted changes, +8 −17, +120 −30 in the pull request"
+             2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
         assert_eq!(
             parts.described(work, true, false),
             "Change 9, draft, #9, shown below, press to list its checks, \
-             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 in the pull request"
+             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
         assert_eq!(
             parts.described(work, true, true),
             "Change 9, draft, #9, shown below, press to hide its checks, \
-             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 in the pull request"
+             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
 
         // A merged one lists no checks, so pressing it unfolds nothing.

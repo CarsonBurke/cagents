@@ -1127,6 +1127,7 @@ mod tests {
             column: Column::Active,
             derived: Column::Active,
             pinned: true,
+            head_comparison: None,
         }
     }
 

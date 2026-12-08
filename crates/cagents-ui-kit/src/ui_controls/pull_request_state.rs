@@ -305,6 +305,45 @@ pub fn unpulled_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
 /// What [`unpulled_glyph`] says.
 pub const UNPULLED_LABEL: &str = "Pull request has commits not pulled here";
 
+/// How a worktree differs from its open pull request, as every list marks
+/// it, before the pull request's checks and review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadMark {
+    /// It holds commits the pull request lacks, as a rework not pushed yet
+    /// does.
+    Unpushed,
+    /// The pull request holds commits it lacks, as after its author pushed
+    /// again.
+    Unpulled,
+}
+
+impl HeadMark {
+    /// What `comparison` says for certain, in the order lists show it.
+    pub fn of(comparison: crate::work::HeadComparison) -> Vec<Self> {
+        [
+            comparison.unpushed().then_some(Self::Unpushed),
+            comparison.unpulled().then_some(Self::Unpulled),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unpushed => UNPUSHED_LABEL,
+            Self::Unpulled => UNPULLED_LABEL,
+        }
+    }
+
+    pub fn glyph<'a, Message: 'a>(self, size: u16) -> Element<'a, Message> {
+        match self {
+            Self::Unpushed => unpushed_glyph(size),
+            Self::Unpulled => unpulled_glyph(size),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

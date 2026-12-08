@@ -2577,7 +2577,7 @@ fn assemble(
                 };
                 bases::head_comparison(worktree, &key, &pull_request.head_oid, project, heads)
             });
-        pull_request.contains_local_head = !comparison.is_some_and(|compared| compared.unpushed);
+        pull_request.contains_local_head = !comparison.is_some_and(|compared| compared.unpushed());
         if let Some(listed) = listed {
             listed.head_comparison = comparison;
         }

@@ -13580,6 +13580,7 @@ impl PullRequestSurfaces {
             column: crate::work::Column::InReview,
             derived: crate::work::Column::InReview,
             pinned: false,
+            head_comparison: None,
         };
         drop(
             self.app

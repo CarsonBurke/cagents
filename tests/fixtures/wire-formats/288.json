@@ -18145,11 +18145,15 @@
       "Struct": [
         [
           "unpushed",
-          "Bool"
+          {
+            "Option": "Bool"
+          }
         ],
         [
           "unpulled",
-          "Bool"
+          {
+            "Option": "Bool"
+          }
         ]
       ]
     },
@@ -18260,6 +18264,14 @@
         [
           "pinned",
           "Bool"
+        ],
+        [
+          "head_comparison",
+          {
+            "Option": {
+              "Container": "cagents::work::HeadComparison"
+            }
+          }
         ]
       ]
     },

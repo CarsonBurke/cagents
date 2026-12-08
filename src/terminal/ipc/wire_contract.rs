@@ -88,6 +88,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["head_comparison"],
         WORKTREE_HEAD_COMPARISON,
     ),
+    (
+        "cagents::work::Item",
+        &["head_comparison"],
+        WORKTREE_HEAD_COMPARISON,
+    ),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
     (
         "cagents::workspace_model::WorkspaceModel",

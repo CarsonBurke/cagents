@@ -463,6 +463,13 @@ pub struct Item {
     pub column: Column,
     pub derived: Column,
     pub pinned: bool,
+    /// How the card's commit compares with its open pull request's head, as
+    /// far as Git here can say.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_worktree_head_comparison"
+    )]
+    pub head_comparison: Option<HeadComparison>,
 }
 
 impl Item {
@@ -731,12 +738,22 @@ pub struct ConversationWorktree {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HeadComparison {
     /// It has commits the pull request's head lacks: committed here, not
-    /// pushed to it.
-    pub unpushed: bool,
+    /// pushed to it. `None` while that is not known.
+    pub unpushed: Option<bool>,
     /// The pull request's head has commits it lacks: pushed by someone else,
     /// or from elsewhere, and not pulled here. A head Git here does not have
-    /// yet is one.
-    pub unpulled: bool,
+    /// yet is one. `None` while that is not known.
+    pub unpulled: Option<bool>,
+}
+
+impl HeadComparison {
+    pub fn unpushed(&self) -> bool {
+        self.unpushed == Some(true)
+    }
+
+    pub fn unpulled(&self) -> bool {
+        self.unpulled == Some(true)
+    }
 }
 
 /// Lines a change adds and removes.
@@ -1062,6 +1079,7 @@ mod tests {
             column: Column::InProgress,
             derived: Column::InProgress,
             pinned: false,
+            head_comparison: None,
         }
     }
 

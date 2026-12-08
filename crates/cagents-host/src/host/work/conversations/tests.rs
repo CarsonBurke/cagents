@@ -3145,7 +3145,10 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
             .unwrap()
             .contains_local_head;
         let comparison = list.worktrees[0].head_comparison;
-        assert_eq!(held, !comparison.is_some_and(|compared| compared.unpushed));
+        assert_eq!(
+            held,
+            !comparison.is_some_and(|compared| compared.unpushed())
+        );
         comparison
     };
     // Unknown is not claimed either way.
@@ -3157,16 +3160,25 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
     };
     let comparison = |unpushed, unpulled| Some(crate::work::HeadComparison { unpushed, unpulled });
     let answered = |ahead, behind| answer(bases::Containment::Answered { ahead, behind });
-    assert_eq!(compared(&answered(2, 0)), comparison(true, false));
-    assert_eq!(compared(&answered(0, 3)), comparison(false, true));
-    assert_eq!(compared(&answered(2, 3)), comparison(true, true));
+    assert_eq!(
+        compared(&answered(2, 0)),
+        comparison(Some(true), Some(false))
+    );
+    assert_eq!(
+        compared(&answered(0, 3)),
+        comparison(Some(false), Some(true))
+    );
+    assert_eq!(
+        compared(&answered(2, 3)),
+        comparison(Some(true), Some(true))
+    );
     // #1's head is not here, pushed from elsewhere: it has commits not
     // pulled, and what was not pushed is unknown.
     let absent = answer(bases::Containment::Unanswered {
         at: Instant::now(),
         absent: true,
     });
-    assert_eq!(compared(&absent), comparison(false, true));
+    assert_eq!(compared(&absent), comparison(None, Some(true)));
     // A failure that says nothing claims nothing.
     let failed = answer(bases::Containment::Unanswered {
         at: Instant::now(),
@@ -3230,8 +3242,8 @@ fn a_reworked_pull_request_its_author_pushed_to_from_elsewhere_stays_the_work() 
     assert_eq!(
         list.worktrees[0].head_comparison,
         Some(crate::work::HeadComparison {
-            unpushed: true,
-            unpulled: true,
+            unpushed: Some(true),
+            unpulled: Some(true),
         })
     );
     // Both pairs stay asked about, and kept, while `newer` is not here.
@@ -3278,8 +3290,8 @@ fn a_reworked_pull_request_its_author_pushed_to_from_elsewhere_stays_the_work() 
     assert_eq!(
         list.worktrees[0].head_comparison,
         Some(crate::work::HeadComparison {
-            unpushed: false,
-            unpulled: true,
+            unpushed: Some(false),
+            unpulled: Some(true),
         })
     );
 }
@@ -3401,8 +3413,8 @@ fn git_is_asked_about_a_moved_head_then_what_stands_in_for_it() {
     assert_eq!(
         list.worktrees[0].head_comparison,
         Some(crate::work::HeadComparison {
-            unpushed: false,
-            unpulled: true,
+            unpushed: Some(false),
+            unpulled: Some(true),
         })
     );
 }

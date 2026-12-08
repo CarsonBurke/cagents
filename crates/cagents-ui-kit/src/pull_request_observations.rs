@@ -208,6 +208,17 @@ impl Observations {
         let shown = Arc::make_mut(&mut board);
         for (index, pull_request) in newer {
             let item = &mut shown.items[index];
+            // A head read since the scan was not compared with the card's
+            // commit.
+            if item
+                .pull_request
+                .as_ref()
+                .is_some_and(|scanned| scanned.head_oid != pull_request.head_oid)
+            {
+                item.head_comparison = item
+                    .head_comparison
+                    .map(|_| crate::work::HeadComparison::default());
+            }
             item.pull_request = Some(PullRequest {
                 // With no branch here, a merge leaves nothing behind.
                 contains_local_head: pull_request.contains_local_head || item.head.is_none(),
@@ -509,6 +520,7 @@ mod tests {
                 column: crate::work::Column::InReview,
                 derived: crate::work::Column::InReview,
                 pinned: false,
+                head_comparison: None,
             }],
             linear_unavailable: None,
         });

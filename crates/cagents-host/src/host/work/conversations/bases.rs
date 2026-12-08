@@ -337,9 +337,9 @@ pub(super) fn ask(
 }
 
 /// How the worktree's commit compares with the head of `key` at
-/// `pull_request_head`. Whether it was pushed is as the board's scan read
-/// it for the user's own pull requests, else as Git answered here; `None`
-/// until either has said something.
+/// `pull_request_head`: as the board's scan read it for the user's own pull
+/// requests, so the two agree, else as Git answered here; `None` until
+/// either has said something.
 pub(super) fn head_comparison(
     worktree: &crate::host::work::scan::Worktree,
     key: &PullRequestKeyOrd,
@@ -349,21 +349,18 @@ pub(super) fn head_comparison(
 ) -> Option<crate::work::HeadComparison> {
     let head = worktree.head.as_ref()?.oid.as_str();
     let compared = heads.compare(key, head, pull_request_head);
-    let scanned = project.local.as_deref().and_then(|local| {
-        local
-            .ancestry
-            .get(&(head.to_owned(), pull_request_head.to_owned()))
-    });
-    let unpushed = scanned
+    let pair = (head.to_owned(), pull_request_head.to_owned());
+    let local = project.local.as_deref();
+    let unpushed = local
+        .and_then(|local| local.ancestry.get(&pair))
         .map(|held| !held)
         .or(compared.ahead.map(|ahead| ahead > 0));
-    if unpushed.is_none() && compared.behind.is_none() {
-        return None;
-    }
-    Some(crate::work::HeadComparison {
-        unpushed: unpushed.unwrap_or(false),
-        unpulled: compared.behind.unwrap_or(false),
-    })
+    let unpulled = local
+        .and_then(|local| local.behind.get(&pair))
+        .copied()
+        .or(compared.behind);
+    (unpushed.is_some() || unpulled.is_some())
+        .then_some(crate::work::HeadComparison { unpushed, unpulled })
 }
 
 /// One question for Git: how the worktree at `path`, whose head is `head`,
