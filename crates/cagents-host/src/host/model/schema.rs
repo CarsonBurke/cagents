@@ -238,6 +238,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     require_open_layout(&tx, version)?;
     for step in (target + 1..=version).rev() {
         match step {
+            51 => tx
+                .execute_batch("ALTER TABLE channels DROP COLUMN internal;")
+                .map_err(|error| error.to_string())?,
             50 => tx
                 .execute_batch(&format!(
                     "DROP INDEX view_operations_by_scope; {}",
@@ -507,6 +510,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FORTY_EIGHT: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FORTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FIFTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -547,6 +551,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         48 => &FORTY_EIGHT,
         49 => &FORTY_NINE,
         50 => &FIFTY,
+        51 => &FIFTY_ONE,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1502,7 +1507,7 @@ mod tests {
             // Schema 48 indexes the allocations a pane has held.
             // Schema 49 records the sequence of each active project close.
             // Schema 50 indexes the retained actor census by allocation and
-            // boot.
+            // boot. Schema 51 marks a channel internal.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1606,6 +1611,7 @@ mod tests {
             for (table, added) in [
                 ("automation_firings", ", previous_firing TEXT"),
                 ("channels", ", checkout TEXT"),
+                ("channels", ", internal INTEGER NOT NULL DEFAULT 0"),
                 ("messages", ", delivery_claim BLOB"),
                 ("messages", ", exact_recipient TEXT"),
                 ("native_actor_ownerships", census_allocation.as_str()),
@@ -2095,7 +2101,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-            48, 49, 50,
+            48, 49, 50, 51,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

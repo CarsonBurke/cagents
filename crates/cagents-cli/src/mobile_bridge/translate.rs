@@ -62,7 +62,8 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
             let mut newest_first = model
                 .channels
                 .iter()
-                .filter(|channel| channel.repository == project.repository)
+                // An automation's own channel isn't the person's to open.
+                .filter(|channel| channel.repository == project.repository && !channel.internal)
                 .collect::<Vec<_>>();
             newest_first.sort_by_key(|channel| std::cmp::Reverse(channel.ordinal));
             let mut order = model

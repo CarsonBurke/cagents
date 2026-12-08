@@ -546,6 +546,7 @@ fn model(
                 title_source: Default::default(),
                 ordinal: 1,
                 checkout: None,
+                internal: false,
             })
             .collect(),
         views: vec![View::empty(active), view],

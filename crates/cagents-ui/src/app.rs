@@ -13300,11 +13300,7 @@ impl Cagents {
             Some(CardRuntime::Accounts) => self.accounts_pane(),
             Some(CardRuntime::Automations) if self.commands.shown() => self.command_pane_view(),
             Some(CardRuntime::Automations) => widget::column::with_children(vec![
-                widget::container(
-                    self.permission_reviewer
-                        .view()
-                        .map(Message::PermissionReviewer),
-                )
+                widget::container(self.permission_reviewer_view())
                 .padding(iced::Padding {
                     top: space::M,
                     right: space::L,

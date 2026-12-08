@@ -124,15 +124,7 @@ impl Request {
         reading: Option<&RequestReading>,
     ) -> Option<RequestSummary> {
         let line = reading.and_then(|reading| reading.line.as_ref());
-        let Read { text, more, whole } = match self.kind {
-            RequestKind::Question => question(self),
-            RequestKind::Approval => match line {
-                Some(line) => stated(line, directory),
-                None => approval(self, directory),
-            },
-            RequestKind::Plan => Read::part(first_line(scanned(&self.description)), 0),
-            RequestKind::Consent => Read::part(String::new(), 0),
-        };
+        let Read { text, more, whole } = self.reading(directory, line);
         let (text, whole) = if text.is_empty() {
             (fallback(self), false)
         } else {
@@ -158,6 +150,38 @@ impl Request {
             token: self.token(),
             quick: self.quick_answers(whole, read),
         })
+    }
+
+    /// The first line of what [`Self::summary`] reads, at most
+    /// [`SUMMARY_CHARS`] characters and cut with an ellipsis: what a record
+    /// of the request keeps. A longer command's later lines are left out,
+    /// since a record outlasts the conversation and they may hold what it
+    /// should not keep. Empty when the request says nothing a line can carry.
+    pub fn headline(&self) -> String {
+        let text = self.reading(None, None).text;
+        let text = if text.is_empty() {
+            fallback(self)
+        } else {
+            text
+        };
+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let first = lines.next().unwrap_or_default();
+        let ending = if lines.next().is_some() { "…" } else { "" };
+        presentation::line_ending_with(first, ending, SUMMARY_CHARS)
+    }
+
+    /// What the request's line reads, from the provider's own `line` for an
+    /// approval when it gave one.
+    fn reading(&self, directory: Option<&Path>, line: Option<&ApprovalLine>) -> Read {
+        match self.kind {
+            RequestKind::Question => question(self),
+            RequestKind::Approval => match line {
+                Some(line) => stated(line, directory),
+                None => approval(self, directory),
+            },
+            RequestKind::Plan => Read::part(first_line(scanned(&self.description)), 0),
+            RequestKind::Consent => Read::part(String::new(), 0),
+        }
     }
 
     /// Whether nothing in the request is hidden when shown as text: no

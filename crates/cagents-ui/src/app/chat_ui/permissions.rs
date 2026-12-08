@@ -133,7 +133,15 @@ impl Runtime {
         }
         controls
     }
-    pub(super) fn permissions_view(&self, enabled: bool, width: f32) -> Element<'_, Message> {
+    /// The conversation's permissions popover. `permission_reviewer` says
+    /// whether the Permission reviewer answers its approvals, as the
+    /// transcript's prompts say.
+    pub(super) fn permissions_view<'a>(
+        &'a self,
+        enabled: bool,
+        width: f32,
+        permission_reviewer: Option<crate::permission_review_ui::SessionReview>,
+    ) -> Element<'a, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
         let mut content = vec![
@@ -211,7 +219,9 @@ impl Runtime {
                 None,
                 enabled,
                 view::RequestSurface::Permissions,
-                None,
+                permission_reviewer
+                    .as_ref()
+                    .map(|review| (review.prompt(&request.id), review.error.clone())),
             ));
         }
         self.denial_inputs.borrow_mut().retain(|id, _| {

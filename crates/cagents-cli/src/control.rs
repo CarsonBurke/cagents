@@ -2868,10 +2868,16 @@ fn close_project(
             .cloned()
             .collect::<Vec<_>>();
         channels.sort_by(|left, right| right.ordinal.cmp(&left.ordinal));
-        if !channels.is_empty() && !confirmed {
-            let listed = channels
+        // An automation's internal channel goes with the project, but it
+        // holds none of the person's work, so it asks no confirmation.
+        let shown = channels
+            .iter()
+            .filter(|channel| !channel.internal)
+            .collect::<Vec<_>>();
+        if !shown.is_empty() && !confirmed {
+            let listed = shown
                 .iter()
-                .map(channel_line)
+                .map(|channel| channel_line(channel))
                 .collect::<Vec<_>>()
                 .join("\n");
             return Err(AppError {
@@ -2879,9 +2885,9 @@ fn close_project(
                 message: format!(
                     "closing `{}` deletes {} channel(s) in every window; pass --yes to confirm:\n{listed}",
                     repository.display(),
-                    channels.len(),
+                    shown.len(),
                 ),
-                details: Some(json!({ "channels": channels })),
+                details: Some(json!({ "channels": shown })),
             });
         }
         match client.edit_workspace_model(ModelEdit::CloseConfirmedProject {
@@ -2903,7 +2909,12 @@ fn close_project(
     let human = project
         .iter()
         .map(project_line)
-        .chain(channels.iter().map(channel_line))
+        .chain(
+            channels
+                .iter()
+                .filter(|channel| !channel.internal)
+                .map(channel_line),
+        )
         .collect::<Vec<_>>()
         .join("\n");
     Ok(CommandOutput {
@@ -3160,7 +3171,14 @@ fn channel_output(
                 })
                 .collect::<Vec<_>>();
             channels.sort_by(|left, right| right.ordinal.cmp(&left.ordinal));
-            let human = channel_list_human(&channels);
+            // The table is what a window's sidebar shows, so an automation's
+            // internal channel stays out of it; the JSON keeps it, marked.
+            let shown = channels
+                .iter()
+                .copied()
+                .filter(|channel| !channel.internal)
+                .collect::<Vec<_>>();
+            let human = channel_list_human(&shown);
             Ok(CommandOutput {
                 command: "channel.list",
                 data: json!({ "channels": channels, "sequence": model.sequence }),
@@ -4538,6 +4556,7 @@ mod tests {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         };
         let human = channel_list_human(&[&channel]);
         assert_eq!(human.lines().count(), 2);
@@ -4982,6 +5001,7 @@ mod tests {
                     title,
                     ordinal: 4,
                     checkout: None,
+                    internal: false,
                 }],
                 closed_projects: Vec::new(),
                 views: Vec::new(),
@@ -5934,6 +5954,7 @@ mod tests {
                     title: (*title).to_owned(),
                     ordinal: *ordinal,
                     checkout: None,
+                    internal: false,
                 })
                 .collect(),
             closed_projects: Vec::new(),

@@ -1345,6 +1345,7 @@ fn refused_optimistic_channel_title_is_restored_by_equal_authoritative_read() {
                 title_source: ChannelTitleSource::Prompt,
                 ordinal: 1,
                 checkout: None,
+                internal: false,
             }],
             views: vec![View {
                 scope: Scope::Channel(channel),

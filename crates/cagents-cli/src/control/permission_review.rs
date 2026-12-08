@@ -120,7 +120,7 @@ fn describe(decision: &Decision) -> String {
         "{} {} {}: {}",
         decision.session,
         decision.outcome.label(),
-        decision.prompt,
+        decision.asked(),
         decision.reason
     );
     if let Some(action) = &decision.action {

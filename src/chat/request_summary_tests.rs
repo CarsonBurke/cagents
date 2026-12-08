@@ -46,6 +46,30 @@ fn a_claude_command_reads_as_the_tool_and_its_command() {
     assert_eq!((read.id.as_str(), read.token), ("request", bash.token()));
 }
 
+/// A record keeps a command's first line, and marks what it left out.
+#[test]
+fn a_headline_keeps_only_a_commands_first_line() {
+    let bash = request(
+        RequestKind::Approval,
+        "Claude: Bash",
+        "Deploy\n\n```sh\ncd site &&\n  TOKEN=hunter2 ./deploy\n```",
+    );
+    assert_eq!(bash.headline(), "Bash: cd site && …");
+    let one = request(
+        RequestKind::Approval,
+        "Claude: Bash",
+        "Test\n\n```sh\ncargo test\n```",
+    );
+    assert_eq!(one.headline(), "Bash: cargo test");
+    let long = request(
+        RequestKind::Approval,
+        "Claude: Bash",
+        &format!("Echo\n\n```sh\necho {}\n```", "a".repeat(400)),
+    );
+    assert_eq!(long.headline().chars().count(), SUMMARY_CHARS);
+    assert_eq!(request(RequestKind::Consent, "", "").headline(), "");
+}
+
 #[test]
 fn a_claude_edit_names_its_file_inside_the_session_directory() {
     let edit = request(

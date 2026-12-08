@@ -5566,6 +5566,7 @@ fn shared(id: ChannelId, repository: &Path, title: &str, ordinal: u32) -> ModelC
         title: title.to_owned(),
         ordinal,
         checkout: None,
+        internal: false,
     }
 }
 

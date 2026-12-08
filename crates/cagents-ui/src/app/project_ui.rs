@@ -2825,7 +2825,15 @@ impl Cagents {
     pub(super) fn project_dialog_view(&self) -> Option<Element<'_, Message>> {
         let workspace_hold = self.workspace_write_hold_reason();
         if let Some(removal) = &self.project_ui.remove_dialog {
-            let count = removal.channels.len() + removal.local_channels.len();
+            // The removal deletes an automation's internal channel too, but
+            // the person never sees it, so it isn't counted.
+            let internal = self.internal_channels();
+            let count = removal
+                .channels
+                .iter()
+                .filter(|id| !internal.contains(id))
+                .count()
+                + removal.local_channels.len();
             let detail = if count == 0 {
                 "No channels are attached to this project.".to_owned()
             } else {
@@ -4308,6 +4316,7 @@ pub(in crate::app) mod tests {
                 title_source: Default::default(),
                 ordinal: 1,
                 checkout: None,
+                internal: false,
             });
 
             let (queued, publisher) = crate::app::workspace_model_sync::model_channel();
@@ -4541,6 +4550,7 @@ pub(in crate::app) mod tests {
                 title_source: Default::default(),
                 ordinal: 1,
                 checkout: None,
+                internal: false,
             };
             app.workspace_model.channels.push(row(confirmed));
             drop(app.handle_project_action(Action::Command {

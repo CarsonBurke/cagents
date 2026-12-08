@@ -1849,6 +1849,7 @@ fn accepted_first_prompt_keeps_default_channel_pane_across_empty_reads() {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         });
         app.workspace_model.views.push(View {
             revision: 1,

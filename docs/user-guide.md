@@ -909,6 +909,14 @@ it or has left it for you, and offers **Turn off for this session**, which
 holds for the sessions that resume it. Only you can change these settings; an agent's
 request is refused.
 
+Its card on the Automations pane lists the open sessions it is turned off
+for, each with a switch to turn it back on. The card's decisions name the
+session, what the prompt asked, such as the command, and when; select one to
+open its session, and **Show all decisions** for the rest of its history. The
+reviewer's own sessions, which read its instructions and other sessions'
+prompts, run in a channel of their own that no list of channels shows, and
+they don't appear on the Work board.
+
 ## Saved commands
 
 A saved command is instructions you start an agent on again and again, such as

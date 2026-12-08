@@ -299,6 +299,7 @@ fn fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         })
         .collect();
     app.shared_views
@@ -447,6 +448,7 @@ fn channel_move_fixture_with_kind(kind: Option<CardKind>) -> (Cagents, ChannelId
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         })
         .collect();
     let mut source_view = View::empty(source);
@@ -2789,6 +2791,7 @@ fn desktop_inventory_fixture() -> (Cagents, crate::workspace_model::WorkspaceMod
             title_source: Default::default(),
             ordinal: index,
             checkout: None,
+            internal: false,
         });
         let scope = Scope::Channel(id);
         model.views.push(View::empty(scope.clone()));
@@ -3593,6 +3596,7 @@ fn a_rename_of_a_channel_this_window_lacks_reconciles_in_full() {
         title_source: Default::default(),
         ordinal: 30,
         checkout: None,
+        internal: false,
     });
     drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
     Arc::make_mut(&mut app.durable)
@@ -12132,6 +12136,7 @@ fn publish_home_channel(app: &mut Cagents, id: ChannelId, title: &str) {
             title_source: crate::model::ChannelTitleSource::Prompt,
             ordinal: 9,
             checkout: None,
+            internal: false,
         });
     let project_id = app
         .sidebar_model

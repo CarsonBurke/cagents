@@ -553,6 +553,7 @@ fn projects_and_channels_follow_the_desktop_sidebar_order() {
         title_source: Default::default(),
         ordinal,
         checkout: checkout.map(PathBuf::from),
+        internal: false,
     };
     let old = channel("/p/app", "old", 1, None);
     let arranged = channel("/p/app", "arranged", 2, Some("/p/app-wt/feature"));
