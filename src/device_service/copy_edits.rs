@@ -1,0 +1,731 @@
+//! A device file opened in this computer's app that saves back to the device.
+//!
+//! [`super::file_download`] keeps the copy. When the device file is text the
+//! device's editor can save, [`prepare`] makes the copy writable from the
+//! revision the device read it at, its [`Base`], and the window watches it:
+//! each save there goes to the device through the editor's fenced write,
+//! which the device refuses when its file no longer is that base.
+//!
+//! A writable copy's folder keeps a [`Record`] of the device file and its
+//! base from the moment it becomes writable, so a save made where no window
+//! watches, after the window closed or before it noticed, is still known to
+//! be unsent: the copy differs from its base. The window holds a lock on the
+//! folder while it watches it. The sweep of old copies keeps a folder that is
+//! locked or holds an unsent edit, and a later window on the same device
+//! takes such a copy over and sends its edit.
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+
+use super::editor::Loaded;
+use crate::fs_safety::FileRevision;
+
+/// The device file a copy derives from: its text when the copy was taken or
+/// last saved, and that file's revision, which a save must still find.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Base {
+    pub text: String,
+    pub revision: FileRevision,
+}
+
+/// What a writable copy's folder records of the device file it saves to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    /// The device's name, as the window on it knows the device.
+    pub device: String,
+    /// The device folder and the file's name in it, as the device's editor
+    /// reads and writes them.
+    pub root: PathBuf,
+    pub path: PathBuf,
+    pub base: Base,
+    /// The [`digest`]s of texts sent from this base whose answer hasn't come:
+    /// the device may hold one of them, after a window that sent it closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub submitted: Vec<String>,
+}
+
+/// What [`Record::submitted`] keeps of a text sent to the device.
+pub fn digest(text: &str) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(text.as_bytes()))
+}
+
+/// The record's name in its copy's folder.
+const RECORD: &str = ".cagents-device-file.json";
+
+/// Why a copy stays read-only, for the person who opened it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadOnly {
+    /// Not text the device's editor saves: binary, not UTF-8, or too large.
+    NotText,
+    /// The device runs a cagents that can't fence a save.
+    Outdated,
+    /// The device couldn't read the file as its editor would.
+    Unreadable(String),
+    /// This computer couldn't make the copy writable or lock it.
+    Local(String),
+}
+
+/// A copy made writable, its record, and the lock on its folder that keeps
+/// the sweep and other windows away while this window watches it.
+#[derive(Debug)]
+pub struct Editable {
+    pub record: Record,
+    pub hold: std::fs::File,
+}
+
+/// The device folder and name the device's editor knows the file `path` by,
+/// for a path whose every component is a name. One with `.` or `..` could
+/// resolve on the device to another file than the one these name.
+pub fn editor_path(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir)
+        || !components.all(|component| matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some((path.parent()?.to_owned(), PathBuf::from(path.file_name()?)))
+}
+
+/// Makes `copy` of the device file `path` on `device` writable when the
+/// device's editor can save that file. `read` reads it as the device's
+/// editor does, with its revision. A file that changed since the copy was
+/// taken is what the copy then holds, since nothing has opened it yet.
+pub fn prepare(
+    copy: &Path,
+    device: &str,
+    path: &Path,
+    read: impl FnOnce(&Path, &Path) -> Result<Loaded, String>,
+) -> Result<Editable, ReadOnly> {
+    use std::os::unix::fs::PermissionsExt;
+    let local = |error: std::io::Error| ReadOnly::Local(error.to_string());
+    let length = std::fs::metadata(copy).map_err(local)?.len();
+    if length > super::MAX_TEXT_BYTES {
+        return Err(ReadOnly::NotText);
+    }
+    let bytes = std::fs::read(copy).map_err(local)?;
+    if super::decode_editor_text(bytes.clone()).is_err() {
+        return Err(ReadOnly::NotText);
+    }
+    let (root, name) = editor_path(path).ok_or_else(|| {
+        ReadOnly::Unreadable("its path has `.` or `..` in it, so open it from its folder".into())
+    })?;
+    let loaded = read(&root, &name).map_err(ReadOnly::Unreadable)?;
+    let revision = loaded.revision.ok_or(ReadOnly::Outdated)?;
+    let folder = copy
+        .parent()
+        .ok_or_else(|| ReadOnly::Local("the copy has no folder".into()))?;
+    let hold = hold(folder).map_err(local)?;
+    let record = Record {
+        device: device.to_owned(),
+        root,
+        path: name,
+        base: Base {
+            text: loaded.text,
+            revision,
+        },
+        submitted: Vec::new(),
+    };
+    save_record(folder, &record).map_err(local)?;
+    if record.base.text.as_bytes() != bytes {
+        replace(copy, record.base.text.as_bytes()).map_err(local)?;
+    }
+    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o600)).map_err(local)?;
+    Ok(Editable { record, hold })
+}
+
+/// Writes `bytes` to a new file beside `path`, whole and on disk, and names it.
+fn stage(path: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let folder = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let staged = folder.join(format!(".cagents-{}", uuid::Uuid::new_v4().simple()));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)?;
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    match written {
+        Ok(()) => Ok(staged),
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            Err(error)
+        }
+    }
+}
+
+/// Writes `bytes` to `path` in one step, as an editor saving it would, so
+/// nothing reading it sees half of them.
+fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let staged = stage(path, bytes)?;
+    let renamed = std::fs::rename(&staged, path);
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    renamed
+}
+
+/// Replaces the copy's content with `bytes`, for the app showing it to read
+/// whole.
+pub fn replace(copy: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_whole(copy, bytes)
+}
+
+/// Swaps the files `one` and `other` name, in one step.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn exchange(one: &Path, other: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let one = std::ffi::CString::new(one.as_os_str().as_bytes())?;
+    let other = std::ffi::CString::new(other.as_os_str().as_bytes())?;
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    #[cfg(target_os = "linux")]
+    let exchanged = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            one.as_ptr(),
+            libc::AT_FDCWD,
+            other.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    // SAFETY: as above; RENAME_SWAP is Darwin's atomic exchange.
+    #[cfg(target_os = "macos")]
+    let exchanged = unsafe {
+        libc::renameatx_np(
+            libc::AT_FDCWD,
+            one.as_ptr(),
+            libc::AT_FDCWD,
+            other.as_ptr(),
+            libc::RENAME_SWAP,
+        )
+    };
+    if exchanged == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn exchange(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Replaces the copy's content with `bytes` only while it holds what `holds`
+/// accepts, or answers what it holds instead and leaves it be. A save the
+/// app makes up to the moment the copy is replaced is never lost: the copy
+/// swaps with the new content in one step, and when `holds` refuses what it
+/// held, the newest save goes back in its place. A file that holds the
+/// person's content is only removed once another holds it, and a failure
+/// after the first swap names where it is.
+pub fn replace_holding(
+    copy: &Path,
+    bytes: &[u8],
+    holds: impl Fn(&[u8]) -> bool,
+) -> std::io::Result<Result<(), Vec<u8>>> {
+    let staged = stage(copy, bytes)?;
+    let discard = |answer| {
+        let _ = std::fs::remove_file(&staged);
+        answer
+    };
+    match exchange(&staged, copy) {
+        Ok(()) => {}
+        // A file system that can't swap two files: look, then replace.
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+            ) =>
+        {
+            let now = match std::fs::read(copy) {
+                Ok(now) => now,
+                Err(error) => return discard(Err(error)),
+            };
+            if !holds(&now) {
+                return discard(Ok(Err(now)));
+            }
+            return match std::fs::rename(&staged, copy) {
+                Ok(()) => Ok(Ok(())),
+                Err(error) => discard(Err(error)),
+            };
+        }
+        Err(error) => return discard(Err(error)),
+    }
+    // From here `staged` may hold the person's content: it stays on failure.
+    let kept = |error: std::io::Error| {
+        tracing::warn!(staged = %staged.display(), %error, "kept a device file copy's content beside it");
+        std::io::Error::new(
+            error.kind(),
+            format!(
+                "{error}; what the copy held is kept in {}",
+                staged.display()
+            ),
+        )
+    };
+    let displaced = std::fs::read(&staged).map_err(kept)?;
+    if holds(&displaced) {
+        return discard(Ok(Ok(())));
+    }
+    exchange(&staged, copy).map_err(kept)?;
+    // `staged` now holds what the copy held after the first swap: `bytes`,
+    // or a save made since, which is newer than `displaced` and goes back.
+    let since = std::fs::read(&staged).map_err(kept)?;
+    if since == bytes {
+        return discard(Ok(Err(displaced)));
+    }
+    exchange(&staged, copy).map_err(kept)?;
+    discard(Ok(Err(since)))
+}
+
+/// Keeps `record` in `folder`, a copy's, as what its device file now is.
+pub fn save_record(folder: &Path, record: &Record) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec(record).map_err(std::io::Error::other)?;
+    write_whole(&folder.join(RECORD), &bytes)
+}
+
+/// `folder`'s record: none for a copy that was never writable, or an error
+/// for one that is there but this build can't read, such as a newer
+/// cagents's.
+fn stored_record(folder: &Path) -> std::io::Result<Option<Record>> {
+    match std::fs::read(folder.join(RECORD)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(std::io::Error::other),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_record(folder: &Path) -> Option<Record> {
+    stored_record(folder).ok().flatten()
+}
+
+/// Locks `folder`, a copy's, for as long as the answer is held, or says why
+/// it can't: another window holds it, or the folder is gone.
+pub fn hold(folder: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::File::open(folder)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "another window is watching this copy",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// The copy `record` describes in `folder`.
+fn copy_in(folder: &Path, record: &Record) -> PathBuf {
+    folder.join(super::file_download::local_name(&record.path))
+}
+
+/// Whether `folder`'s copy holds an edit its device file doesn't: it differs
+/// from the base its record keeps. A copy that can't be read counts, since
+/// what it holds isn't known, but one that is gone holds nothing to send.
+fn unsent(folder: &Path, record: &Record) -> bool {
+    match std::fs::read(copy_in(folder, record)) {
+        Ok(bytes) => bytes != record.base.text.as_bytes(),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Removes `folder`, a copy's, unless a window watches it or it holds an edit
+/// its device file doesn't. A record this build can't read may describe
+/// such an edit, so its folder stays too. Locked while it goes, so no window
+/// takes it over meanwhile.
+pub(super) fn remove_unless_kept(folder: &Path) {
+    let Ok(_hold) = hold(folder) else {
+        return;
+    };
+    let kept = match stored_record(folder) {
+        Ok(None) => false,
+        Ok(Some(record)) => unsent(folder, &record),
+        Err(_) => true,
+    };
+    if !kept {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// A copy a window that closed left with an edit its device file doesn't
+/// hold.
+#[derive(Debug)]
+pub struct Left {
+    pub copy: PathBuf,
+    pub record: Record,
+    pub hold: std::fs::File,
+}
+
+/// The copies in `directory` with edits for `device` that no window watches,
+/// each locked for the caller, which watches them from now on.
+pub fn left_in(directory: &Path, device: &str) -> Vec<Left> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut left = Vec::new();
+    for entry in entries.flatten() {
+        let folder = entry.path();
+        if uuid::Uuid::try_parse(&entry.file_name().to_string_lossy()).is_err() {
+            continue;
+        }
+        let Some(record) = read_record(&folder).filter(|record| record.device == device) else {
+            continue;
+        };
+        let Ok(hold) = hold(&folder) else {
+            continue;
+        };
+        let copy = copy_in(&folder, &record);
+        if copy.is_file() && unsent(&folder, &record) {
+            left.push(Left { copy, record, hold });
+        }
+    }
+    left
+}
+
+/// [`left_in`] this computer's cache.
+#[cfg(feature = "ui")]
+pub fn left(device: &str) -> Vec<Left> {
+    super::file_download::local_directory()
+        .map(|directory| left_in(&directory, device))
+        .unwrap_or_default()
+}
+
+/// What a save the device refused, or didn't answer, came to, judged by the
+/// device file as the device's editor reads it afterwards.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The device file holds what was sent: the save happened.
+    Saved(Base),
+    /// The device file changed in a way that loses nothing when the copy's
+    /// edit is written over it: only its revision changed, or it holds an
+    /// earlier save of this copy whose answer was lost. Send again from it.
+    Resend(Base),
+    /// The device file is still the base: the save didn't happen.
+    Unsaved,
+    /// Something else changed the device file.
+    Conflict(Base),
+}
+
+/// Judges a save of `sent` from `base` by `observed`, the device file read
+/// after it. `submitted` says whether a text is one this copy sent earlier
+/// without hearing back since its last confirmed save.
+pub fn reconcile(
+    base: &Base,
+    sent: &str,
+    submitted: impl Fn(&str) -> bool,
+    observed: Base,
+) -> Outcome {
+    if observed.text == sent {
+        Outcome::Saved(observed)
+    } else if observed.text == base.text {
+        if observed.revision == base.revision {
+            Outcome::Unsaved
+        } else {
+            Outcome::Resend(observed)
+        }
+    } else if submitted(&observed.text) {
+        Outcome::Resend(observed)
+    } else {
+        Outcome::Conflict(observed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn revision(path: &Path) -> FileRevision {
+        FileRevision::of(&std::fs::File::open(path).unwrap()).unwrap()
+    }
+
+    fn copy_in_new_folder(directory: &Path, text: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = directory.join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir(&folder).unwrap();
+        let copy = folder.join("notes.md");
+        std::fs::write(&copy, text).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o400)).unwrap();
+        copy
+    }
+
+    fn loaded(text: &str, revision: Option<FileRevision>) -> Loaded {
+        Loaded {
+            text: text.into(),
+            revision,
+        }
+    }
+
+    #[test]
+    fn a_text_copy_becomes_writable_from_what_the_device_reads_now() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "as snapshotted");
+        let at = revision(&copy);
+        let editable = prepare(&copy, "fw16", Path::new("/w/notes.md"), |root, path| {
+            assert_eq!((root, path), (Path::new("/w"), Path::new("notes.md")));
+            Ok(loaded("changed since", Some(at)))
+        })
+        .unwrap();
+        assert_eq!(editable.record.base.text, "changed since");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "changed since");
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let folder = copy.parent().unwrap();
+        assert!(hold(folder).is_err(), "the window holds a watched copy");
+        drop(editable);
+        assert!(hold(folder).is_ok());
+    }
+
+    #[test]
+    fn copies_the_device_cant_save_stay_read_only() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let device = Path::new("/w/notes.md");
+        let binary = copy_in_new_folder(directory.path(), "a\0b");
+        let unread = |_: &Path, _: &Path| -> Result<Loaded, String> { panic!("not read") };
+        assert_eq!(
+            prepare(&binary, "fw16", device, unread).unwrap_err(),
+            ReadOnly::NotText
+        );
+        let text = copy_in_new_folder(directory.path(), "text");
+        let old = prepare(&text, "fw16", device, |_, _| Ok(loaded("text", None)));
+        assert_eq!(old.unwrap_err(), ReadOnly::Outdated);
+        let refused = prepare(&text, "fw16", device, |_, _| {
+            Err("not a regular file".into())
+        });
+        assert_eq!(
+            refused.unwrap_err(),
+            ReadOnly::Unreadable("not a regular file".into())
+        );
+        let dotted = prepare(&text, "fw16", Path::new("/w/link/../notes.md"), unread);
+        assert!(matches!(dotted, Err(ReadOnly::Unreadable(_))));
+        assert!(std::fs::OpenOptions::new().write(true).open(&text).is_err());
+    }
+
+    /// A copy whose edit no window has sent, even one saved after the
+    /// window closed, survives the sweep and goes to the next window on
+    /// its device; one that matches its device file is swept as any copy.
+    #[test]
+    fn the_sweep_keeps_a_copy_with_unsent_edits_for_the_next_window() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "original");
+        let at = revision(&copy);
+        let editable = prepare(&copy, "fw16", Path::new("/w/notes.md"), |_, _| {
+            Ok(loaded("original", Some(at)))
+        })
+        .unwrap();
+        let folder = copy.parent().unwrap().to_owned();
+        remove_unless_kept(&folder);
+        assert!(copy.exists(), "a watched copy is kept");
+        assert!(left_in(directory.path(), "fw16").is_empty());
+        drop(editable);
+
+        std::fs::write(&copy, "edited after the window closed").unwrap();
+        remove_unless_kept(&folder);
+        assert!(copy.exists(), "an unsent edit is kept");
+        assert!(left_in(directory.path(), "other").is_empty());
+        let left = settled(|| {
+            let left = left_in(directory.path(), "fw16");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].copy, copy);
+        assert_eq!(left[0].record.base.text, "original");
+        assert!(
+            left_in(directory.path(), "fw16").is_empty(),
+            "one window takes it over"
+        );
+        drop(left);
+
+        std::fs::write(&copy, "original").unwrap();
+        swept(&folder);
+        assert!(!folder.exists(), "a copy that matches its device file goes");
+    }
+
+    #[test]
+    fn replacing_a_copy_renames_new_content_into_place() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "old");
+        replace(&copy, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_dir(copy.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    /// The device's version takes the copy's place only while the copy
+    /// holds what the person chose against; a save made before then stays.
+    #[test]
+    fn replacing_a_copy_keeps_a_save_it_was_not_chosen_against() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "mine");
+        let folder = copy.parent().unwrap();
+        assert_eq!(
+            replace_holding(&copy, b"theirs", |held| held == b"mine").unwrap(),
+            Ok(())
+        );
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "theirs");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+
+        std::fs::write(&copy, "saved since").unwrap();
+        assert_eq!(
+            replace_holding(&copy, b"newer", |held| held == b"theirs").unwrap(),
+            Err(b"saved since".to_vec())
+        );
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "saved since");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+
+        // A save landing while the device's version is in place, the
+        // newest, is what the copy keeps.
+        let saved_during = |_: &[u8]| {
+            std::fs::write(&copy, "saved during").unwrap();
+            false
+        };
+        assert_eq!(
+            replace_holding(&copy, b"newest", saved_during).unwrap(),
+            Err(b"saved during".to_vec())
+        );
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "saved during");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    }
+
+    /// A folder whose copy is gone holds no edit to keep, and a record from
+    /// before sends were recorded still reads.
+    #[test]
+    fn the_sweep_removes_a_folder_whose_copy_is_gone() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "original");
+        let at = revision(&copy);
+        let editable = prepare(&copy, "fw16", Path::new("/w/notes.md"), |_, _| {
+            Ok(loaded("original", Some(at)))
+        })
+        .unwrap();
+        let folder = copy.parent().unwrap().to_owned();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.join(RECORD)).unwrap()).unwrap();
+        assert!(stored.get("submitted").is_none());
+        stored["submitted"] = serde_json::json!([digest("sent")]);
+        let record: Record = serde_json::from_value(stored).unwrap();
+        assert_eq!(record.submitted, [digest("sent")]);
+        drop(editable);
+
+        std::fs::remove_file(&copy).unwrap();
+        swept(&folder);
+        assert!(!folder.exists());
+    }
+
+    /// A child another test forks shares a copy's lock until it execs, so a
+    /// lock just let go can still be taken for a moment; the sweep and the
+    /// next window skip the copy then and take it later.
+    fn settled<T>(mut attempt: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(value) = attempt() {
+                return value;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the copy's lock stayed taken"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A record this build can't read, from a newer cagents or one that
+    /// broke, may describe an unsent edit: its folder outlasts the sweep,
+    /// and no window takes it over.
+    #[test]
+    fn the_sweep_keeps_a_folder_whose_record_it_cannot_read() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(directory.path(), "edited");
+        let folder = copy.parent().unwrap().to_owned();
+        std::fs::write(
+            folder.join(RECORD),
+            br#"{"version":2,"device":"fw16","edits":[]}"#,
+        )
+        .unwrap();
+        remove_unless_kept(&folder);
+        assert!(copy.exists(), "an unreadable record keeps its copy");
+        assert!(left_in(directory.path(), "fw16").is_empty());
+
+        std::fs::write(folder.join(RECORD), b"{").unwrap();
+        remove_unless_kept(&folder);
+        assert!(copy.exists(), "a broken record keeps its copy");
+
+        // A copy that was never writable has no record and goes.
+        std::fs::remove_file(folder.join(RECORD)).unwrap();
+        swept(&folder);
+        assert!(!folder.exists());
+    }
+
+    /// Sweeps `folder` once nothing shares its lock.
+    fn swept(folder: &Path) {
+        settled(|| {
+            remove_unless_kept(folder);
+            (!folder.exists()).then_some(())
+        });
+    }
+
+    #[test]
+    fn the_editor_knows_a_file_by_its_folder_and_name() {
+        assert_eq!(
+            editor_path(Path::new("/w/project/notes.md")),
+            Some(("/w/project".into(), "notes.md".into()))
+        );
+        assert_eq!(editor_path(Path::new("/")), None);
+        assert_eq!(editor_path(Path::new("relative.md")), None);
+        assert_eq!(
+            editor_path(Path::new("/w/./notes.md")),
+            Some(("/w".into(), "notes.md".into())),
+            "Path drops a `.` mid-path"
+        );
+        assert_eq!(editor_path(Path::new("/w/x/../notes.md")), None);
+    }
+
+    #[test]
+    fn a_refused_or_unanswered_save_is_judged_by_the_device_file_after_it() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        std::fs::write(&first, "").unwrap();
+        std::fs::write(&second, "").unwrap();
+        let (at, later) = (revision(&first), revision(&second));
+        let base = Base {
+            text: "base".into(),
+            revision: at,
+        };
+        let observed = |text: &str, revision| Base {
+            text: text.into(),
+            revision,
+        };
+        let never = |_: &str| false;
+        assert_eq!(
+            reconcile(&base, "edit", never, observed("edit", later)),
+            Outcome::Saved(observed("edit", later))
+        );
+        assert_eq!(
+            reconcile(&base, "edit", never, observed("base", at)),
+            Outcome::Unsaved
+        );
+        assert_eq!(
+            reconcile(&base, "edit", never, observed("base", later)),
+            Outcome::Resend(observed("base", later)),
+            "a change to its revision alone loses nothing"
+        );
+        assert_eq!(
+            reconcile(
+                &base,
+                "edit 2",
+                |text| text == "edit",
+                observed("edit", later)
+            ),
+            Outcome::Resend(observed("edit", later)),
+            "an earlier save whose answer was lost"
+        );
+        assert_eq!(
+            reconcile(&base, "edit", never, observed("theirs", later)),
+            Outcome::Conflict(observed("theirs", later))
+        );
+    }
+}

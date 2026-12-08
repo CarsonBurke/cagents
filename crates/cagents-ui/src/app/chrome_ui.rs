@@ -2998,6 +2998,10 @@ fn notice_retry_close_id(id: u64) -> String {
     format!("chrome.notices.retry-close.{id}")
 }
 
+fn notice_device_copy_id(id: u64, choice: &str) -> String {
+    format!("chrome.notices.device-copy.{choice}.{id}")
+}
+
 fn notice_copy_id(id: u64) -> String {
     format!("chrome.notices.copy.{id}")
 }
@@ -3137,6 +3141,11 @@ impl Cagents {
                     ring.push(Cow::Owned(notice_dismiss_id(entry.id)));
                     if entry.worktree_close_retry().is_some() {
                         ring.push(Cow::Owned(notice_retry_close_id(entry.id)));
+                    }
+                    if let Some(NoticeKey::DeviceCopy(copy)) = entry.notice.key {
+                        ring.extend(self.device_copy_choices(copy).into_iter().map(
+                            |(_, _, _, choice)| Cow::Owned(notice_device_copy_id(entry.id, choice)),
+                        ));
                     }
                     if super::command_text::trailing_command(&entry.notice.message).is_some() {
                         ring.push(Cow::Owned(notice_copy_id(entry.id)));
@@ -4387,6 +4396,31 @@ impl Cagents {
                     widget::Id::new(notice_retry_close_id(entry.id)),
                     Message::RetrySharedWorktreeClose(entry.id),
                 ));
+            }
+            if let Some(NoticeKey::DeviceCopy(copy)) = entry.notice.key {
+                let choices = self.device_copy_choices(copy);
+                if !choices.is_empty() {
+                    // The choices wrap rather than squeeze one another in
+                    // the notice's narrow column.
+                    extra.push(
+                        widget::flex_row(
+                            choices
+                                .into_iter()
+                                .map(|(label, name, message, choice)| {
+                                    super::notice_surface_action(
+                                        severity,
+                                        label,
+                                        name,
+                                        widget::Id::new(notice_device_copy_id(entry.id, choice)),
+                                        message,
+                                    )
+                                })
+                                .collect(),
+                        )
+                        .spacing(space::XS as u16)
+                        .into(),
+                    );
+                }
             }
             if let Some(trailing) = &trailing {
                 extra.push(super::notice_command(

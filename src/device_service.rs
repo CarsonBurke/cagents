@@ -38,6 +38,8 @@ impl ReadRefusal {
 }
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub mod copy_edits;
 pub mod editor;
 pub mod file_download;
 pub mod file_upload;
@@ -905,8 +907,9 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
     decode_editor_text(bytes)
 }
 
-#[cfg(feature = "host")]
-fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
+/// The text the device's editor reads `bytes` as, or why it can't edit them.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() as u64 > MAX_TEXT_BYTES {
         return Err(ReadRefusal::TooLarge.message().into());
     }

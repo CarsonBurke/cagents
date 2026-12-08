@@ -9,7 +9,9 @@
 //! from it with the snapshot's length and SHA-256 digest, so a file the agent
 //! rewrites meanwhile still arrives whole, as it was when the window asked.
 //! The window writes the parts to a private, read-only copy here and checks
-//! the digest before handing the copy to the system's opener.
+//! the digest before handing the copy to the system's opener. A text copy
+//! the device's editor can save becomes writable, and its saves go back to
+//! the device: see [`super::copy_edits`].
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -421,7 +423,7 @@ pub const LOCAL_RETENTION: std::time::Duration = std::time::Duration::from_secs(
 /// The name a copy is kept under: the device file's own, so the app that
 /// opens it shows it, or `file` when that isn't a usable name.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
-fn local_name(path: &std::path::Path) -> std::ffi::OsString {
+pub(super) fn local_name(path: &std::path::Path) -> std::ffi::OsString {
     use std::os::unix::ffi::OsStrExt;
     match path.file_name() {
         Some(name)
@@ -435,7 +437,8 @@ fn local_name(path: &std::path::Path) -> std::ffi::OsString {
 }
 
 /// Removes copies kept longer than [`LOCAL_RETENTION`] from `directory`.
-/// Each copy is a folder named by its download, which goes whole.
+/// Each copy is a folder named by its download, which goes whole, unless
+/// [`super::copy_edits`] keeps it.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 fn sweep(directory: &std::path::Path, now: std::time::SystemTime) {
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -454,7 +457,9 @@ fn sweep(directory: &std::path::Path, now: std::time::SystemTime) {
             now.duration_since(modified).unwrap_or_default() >= LOCAL_RETENTION
         });
         if metadata.is_dir() && expired {
-            let _ = std::fs::remove_dir_all(entry.path());
+            // Not one a window still watches, or one holding an edit that
+            // hasn't reached the device.
+            super::copy_edits::remove_unless_kept(&entry.path());
         }
     }
 }
@@ -487,8 +492,8 @@ pub(super) fn keep_copy_in(
         .map_err(storage)?;
     let copy = folder.join(local_name(path));
     let kept = (|| {
-        // Read-only from the start: the app it opens in may not change it,
-        // which would only change this computer's copy.
+        // Read-only from the start: only a copy the device can take edits
+        // back from becomes writable, through `copy_edits::prepare`.
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -524,7 +529,7 @@ pub fn keep_copy(
 }
 
 #[cfg(feature = "ui")]
-fn local_directory() -> Result<PathBuf, String> {
+pub(super) fn local_directory() -> Result<PathBuf, String> {
     Ok(crate::instance::project_dirs()
         .ok_or("This computer has no cache folder to keep the file in.")?
         .cache_dir()
