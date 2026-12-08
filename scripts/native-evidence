@@ -394,7 +394,9 @@ main_build_of() {
 write_build_record() {
     local target=$1 checkout=$2 zig=$3 cargo_bin=$4 revision=$5 lane=$6 origin=${7:-} record
     record=$(mktemp -- "$target/.evidence-source.XXXXXXXX") || die "could not stage the build record in $target"
-    if ! printf '%s\n' "$checkout" "$zig" "$cargo_bin" "$revision" "lane $lane" "$origin" >"$record" ||
+    local provenance="lane $lane"
+    [ -z "$origin" ] || provenance+=$'\n'"$origin"
+    if ! printf '%s\n' "$checkout" "$zig" "$cargo_bin" "$revision" "$provenance" >"$record" ||
         ! mv -f -- "$record" "$target/evidence-source"; then
         rm -f -- "$record"
         die "could not write the build record in $target"
