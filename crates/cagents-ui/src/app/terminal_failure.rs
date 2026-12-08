@@ -2270,6 +2270,23 @@ mod tests {
     /// Every button the pane renders, as assistive technology reads it: its
     /// label, whether it is enabled, and its description.
     fn rendered_buttons(app: &Cagents, card: CardId) -> Vec<(String, bool, Option<String>)> {
+        rendered_nodes(app, card)
+            .into_iter()
+            .filter(|(role, ..)| *role == iced_accessibility::accesskit::Role::Button)
+            .map(|(_, label, enabled, description)| (label, enabled, description))
+            .collect()
+    }
+    /// Every labelled node the pane renders, as assistive technology reads
+    /// it: its role, label, whether it is enabled, and its description.
+    fn rendered_nodes(
+        app: &Cagents,
+        card: CardId,
+    ) -> Vec<(
+        iced_accessibility::accesskit::Role,
+        String,
+        bool,
+        Option<String>,
+    )> {
         use cosmic::iced::Size;
         use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
         let renderer = crate::app::tests::headless_renderer();
@@ -2288,10 +2305,10 @@ mod tests {
             .root()
             .iter()
             .chain(nodes.children())
-            .filter(|entry| entry.node().role() == iced_accessibility::accesskit::Role::Button)
             .filter_map(|entry| {
                 let node = entry.node();
                 Some((
+                    node.role(),
                     node.label()?.to_owned(),
                     !node.is_disabled(),
                     node.description().map(str::to_owned),
@@ -2310,11 +2327,10 @@ mod tests {
         assert!(retries.len() <= 1, "one {name} button");
         retries.into_iter().next()
     }
-    /// A Restart the device refused leaves an ended terminal that failed. Its
-    /// failure view replaces the final screen, so the ended footer's Restart
-    /// and diagnostics aren't drawn beside it: their named controls would
-    /// repeat in one widget tree, which lost a button's state and panicked
-    /// the next draw.
+    /// A Restart the device refused leaves an ended terminal that failed.
+    /// Its failure view offers Close, the next attempt and the diagnostics,
+    /// so the ended footer under it doesn't offer them again; it still says
+    /// how the process ended.
     #[test]
     fn a_refused_restart_of_an_ended_terminal_draws_each_control_once() {
         let (mut app, card, _) = app_and_session();
@@ -2346,6 +2362,16 @@ mod tests {
         assert!(
             !buttons.iter().any(|button| button == "Restart"),
             "{buttons:?}"
+        );
+        let labels: Vec<_> = rendered_nodes(&app, card)
+            .into_iter()
+            .map(|(_, label, ..)| label)
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("exited with code 3")),
+            "the footer still says how the process ended: {labels:?}"
         );
     }
     #[test]

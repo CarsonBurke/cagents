@@ -7047,6 +7047,46 @@ fn an_older_device_can_only_attach_an_exact_live_terminal_on_its_original_daemon
     }
 }
 
+/// A Restart refused for an ended terminal leaves a failed pane over the
+/// final screen. The failure view draws Copy details and Open transcript
+/// folder under their named ids, and the ended footer used to draw the same
+/// diagnostics again: the duplicate named ids shared one widget state, which
+/// left a button stateless and panicked the next draw. The footer under a
+/// failed pane keeps only how the process ended and its saved output.
+#[test]
+fn a_refused_restart_draws_the_failed_pane_and_its_footer() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.durable.cards[0].id;
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(3),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    app.set_exposure(card, Exposure::Visible);
+    app.cards.insert(card, CardRuntime::Completed);
+    let diagnostics = card_control_id(card, "failure.copy").to_string();
+    assert!(
+        widget_id_counts(&mut app.view()).contains_key(&diagnostics),
+        "the ended footer has to draw its diagnostics before the refusal"
+    );
+    draw_frames(&mut app, 2, |app, frame| {
+        if frame == 0 {
+            app.fail_runtime(card, "The device refused the Restart".into());
+        }
+    });
+    let mounted = widget_id_counts(&mut app.view());
+    assert_eq!(mounted.get(&diagnostics), Some(&1), "{mounted:?}");
+    assert!(
+        !mounted.contains_key(&card_control_id(card, "ended.relaunch").to_string()),
+        "the failure view offers the next attempt: {mounted:?}"
+    );
+}
+
 /// Retry of a shared pane in a device window leaves the decision to the
 /// device: a terminal lost with a live proof is recovered by the device's
 /// daemon, which launches the replacement from the pane's captured source,
