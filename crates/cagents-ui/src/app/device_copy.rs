@@ -4,7 +4,7 @@
 //! version to keep when the device file changed meanwhile. See
 //! `device_service::copy_edits` for the copy's record and its lifetime.
 use super::*;
-use crate::device_service::copy_edits::{self, Base, Outcome, Record};
+use crate::device_service::copy_edits::{self, Base, Record, Sent};
 use notify::Watcher as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,18 +83,6 @@ impl Change {
             Self::Unwatched(_) => None,
         }
     }
-}
-
-/// What a save came to, judged on the device.
-#[derive(Clone, Debug)]
-pub enum Sent {
-    Saved {
-        base: Base,
-        durability: Option<String>,
-    },
-    Resend(Base),
-    Failed(String),
-    Conflict(Base),
 }
 
 /// What putting the device's version in place of the copy's came to.
@@ -312,78 +300,17 @@ fn watch(
 
 /// Sends `content` from `record`'s base, and, when the device refuses it or
 /// doesn't answer, judges what happened by what the device file now holds.
-/// `record` counts `content` among its submissions, kept in the copy's
-/// folder before it goes, since its answer may never come; the record keeps
-/// a new base once the device has one.
+/// Bind the copy's write-back to the window's selected device.
 fn send(copy: &Path, record: &Record, content: &str) -> Sent {
-    let keep = |record: &Record| {
-        if let Err(error) = copy_edits::save_record(folder(copy), record) {
-            tracing::warn!(%error, "could not record a device file copy's saves");
-        }
-    };
-    keep(record);
-    let saved = crate::device_service::request_versioned_editor_save(
-        crate::device_service::Operation::Write {
-            root: record.root.clone(),
-            path: record.path.clone(),
-            expected: record.base.text.clone(),
-            content: content.to_owned(),
-        },
-        Some(record.base.revision),
-    );
-    let rebase = |base: &Base| {
-        keep(&Record {
-            base: base.clone(),
-            submitted: Vec::new(),
-            ..record.clone()
-        });
-    };
-    let failure = match saved {
-        Ok(saved) => {
-            let base = Base {
-                text: content.to_owned(),
-                revision: saved
-                    .revision
-                    .expect("a versioned save answers its revision"),
-            };
-            rebase(&base);
-            return Sent::Saved {
-                base,
-                durability: saved.durability_error,
-            };
-        }
-        Err(failure) => failure.message,
-    };
-    let observed = match crate::device_service::request_editor_read(
-        record.root.clone(),
-        record.path.clone(),
-    ) {
-        Ok(crate::device_service::editor::Loaded {
-            text,
-            revision: Some(revision),
-        }) => Base { text, revision },
-        _ => return Sent::Failed(failure),
-    };
-    match copy_edits::reconcile(
-        &record.base,
+    use crate::device_service::{request_editor_read, request_editor_write};
+
+    copy_edits::send(
+        copy,
+        record,
         content,
-        |text| record.submitted.contains(&copy_edits::digest(text)),
-        observed,
-    ) {
-        Outcome::Saved(base) => {
-            rebase(&base);
-            Sent::Saved {
-                base,
-                durability: None,
-            }
-        }
-        Outcome::Resend(base) => {
-            rebase(&base);
-            Sent::Resend(base)
-        }
-        Outcome::Unsaved => Sent::Failed(failure),
-        Outcome::Conflict(base) => Sent::Conflict(base),
-    }
+        |request| request_editor_write(request).map_err(|failure| failure.message),
+        request_editor_read,
+    )
 }
 
 /// Puts `device`'s text in place of the copy while the copy still holds
