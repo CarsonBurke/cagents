@@ -3245,13 +3245,18 @@ impl Cagents {
     }
 
     /// Puts the keyboard on the choice `choice` of the notice about the
-    /// device file copy `copy`, while the notices popup shows it: a choice
-    /// that replaced its notice took the control the keyboard was on.
+    /// device file copy `copy`, while the notices popup or the device
+    /// dialog's banner shows it: a choice that replaced its notice took the
+    /// control the keyboard was on.
     pub(super) fn focus_device_copy_choice(
         &mut self,
         copy: uuid::Uuid,
         choice: &str,
     ) -> Task<Message> {
+        if self.device_ui.open {
+            let id = super::device_copy::banner_choice_id(copy, choice);
+            return iced::widget::operation::focus(widget::Id::new(id)).map(cosmic::Action::App);
+        }
         if self.chrome_ui.popup != Some(Popup::Notices) {
             return Task::none();
         }

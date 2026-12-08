@@ -42,6 +42,11 @@ pub struct Record {
     /// the device may hold one of them, after a window that sent it closed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub submitted: Vec<String>,
+    /// The [`digest`] of the text the person set aside for the device's
+    /// version: an app still holding it may save it back, which asks again
+    /// rather than sending it over the version kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<String>,
 }
 
 /// What [`Record::submitted`] keeps of a text sent to the device.
@@ -125,6 +130,7 @@ pub fn prepare(
             revision,
         },
         submitted: Vec::new(),
+        set_aside: None,
     };
     if record.base.text.as_bytes() != bytes {
         replace(copy, record.base.text.as_bytes()).map_err(local)?;
@@ -353,11 +359,11 @@ pub fn discard(copy: &Path) -> std::io::Result<bool> {
     // A record without its copy describes nothing to take over, so one left
     // behind only keeps the folder.
     let _ = std::fs::remove_file(folder.join(RECORD));
-    match std::fs::remove_dir(folder) {
-        Ok(()) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(true),
-        Err(error) => Err(error),
-    }
+    // The copy is gone, so whatever keeps the folder keeps no edit.
+    Ok(
+        std::fs::remove_dir(folder)
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound),
+    )
 }
 
 /// A copy a window that closed left with an edit its device file doesn't
