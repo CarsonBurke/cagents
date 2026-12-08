@@ -401,6 +401,7 @@ mod tests {
         .unwrap()
     }
 
+    #[track_caller]
     fn glyph(terminal: &Terminal<'_>, x: u16, y: u32) -> char {
         let cell = terminal
             .grid_ref(Point::Active(PointCoordinate { x, y }))
@@ -447,7 +448,7 @@ mod tests {
         );
         drop(daemon);
 
-        let detached = b"h\x1b[?2004h\xe7\x95";
+        let detached = b"h\x1b[H\x1b[?2004h\xe7\x95";
         let successor = History::open(holder.fd().try_clone_to_owned().unwrap()).unwrap();
         let mut parser = terminal();
         let (parsed, _, unread) = successor.replay(&mut parser).unwrap();
