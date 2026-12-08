@@ -17,6 +17,11 @@ pub(super) struct Viewport {
     /// acknowledged the frame it was last sent. Its acknowledgement brings it
     /// the current screen.
     pub owed: bool,
+    /// Whether the subscriber attached with no grid and has acknowledged
+    /// nothing since. Its client may still carry the acknowledgement mark of
+    /// an attachment this daemon never saw, as one to a daemon that has since
+    /// restarted: see [`HostState::adopt_acknowledgement_floor`].
+    pub fresh: bool,
 }
 impl Viewport {
     /// Numbers a new presentation of `source`, always above the last one.
@@ -92,8 +97,12 @@ impl HostState {
         // views and still-connected views: the replacement connection can
         // attach before the old socket unregisters. Numbered below that
         // watermark, the client would acknowledge none of its frames, and a
-        // redraw sends nothing more to a subscriber that has not.
-        let after = if after == 0 || after == crate::terminal_ipc::SUPPRESS_GRID_REPLAY {
+        // redraw sends nothing more to a subscriber that has not. A daemon
+        // that restarted retained no watermark; the client's first
+        // acknowledgement sets the floor instead (see
+        // `adopt_acknowledgement_floor`).
+        let fresh = after == 0 || after == crate::terminal_ipc::SUPPRESS_GRID_REPLAY;
+        let after = if fresh {
             let retained = self
                 .terminals
                 .get(&id)
@@ -109,6 +118,7 @@ impl HostState {
         };
         let view = self.viewport_mut(client, id);
         view.revision = view.revision.max(after.saturating_add(1));
+        view.fresh = fresh;
     }
     pub(super) fn retain_presentation_watermark(&mut self, client: ClientId, id: TerminalId) {
         if let Some(view) = self.subscriptions.viewports.get(&(client, id))
@@ -270,6 +280,23 @@ impl HostState {
         id: TerminalId,
         generation: u64,
     ) -> Result<RedrawAcknowledgement, ProtocolError> {
+        self.attached_terminal(client, id)?;
+        if let Some(in_flight) = self.adopt_acknowledgement_floor(client, id, generation) {
+            // The frame in flight returns its credit, and the subscriber is
+            // owed the current screen, numbered above its floor and full:
+            // what it holds is unknown here.
+            let handle = self.redraw_ack_handle(client, id, in_flight)?;
+            let source = self.redraw_source(client, id, in_flight);
+            if let Some(view) = self.subscriptions.viewports.get_mut(&(client, id)) {
+                view.acknowledged = view.acknowledged.max(in_flight);
+                view.owed = false;
+            }
+            return Ok(RedrawAcknowledgement {
+                handle,
+                source,
+                owed: true,
+            });
+        }
         let handle = self.redraw_ack_handle(client, id, generation)?;
         let source = self.redraw_source(client, id, generation);
         let sent = self.subscriptions.sent.get_mut(&(client, id)).map(|sent| {
@@ -299,6 +326,59 @@ impl HostState {
             source,
             owed,
         })
+    }
+    /// A subscriber that attached with no grid starts with fresh
+    /// acknowledgement state here, but its client keeps the highest
+    /// generation it ever acknowledged, and acknowledges again only once it
+    /// draws a higher one. A daemon that restarted since, and so retained no
+    /// watermark for the terminal, numbers its frames from the bottom again:
+    /// the client's first acknowledgement then names a generation this
+    /// daemon never published, and it would acknowledge nothing more until
+    /// the frames passed its old mark, receiving none meanwhile.
+    ///
+    /// So an acknowledgement above anything published here is taken as the
+    /// client's floor: frames after it are numbered above it. The view stays
+    /// fresh until an acknowledgement of what it was sent is accepted, since
+    /// a client whose UI had not drawn its newest frame when the daemon went
+    /// away holds a generation above its mark, and acknowledges it later.
+    ///
+    /// Returns the generation of the frame in flight, which the client drops
+    /// as below its own and never acknowledges, when the floor was adopted.
+    /// What the subscriber holds is unknown, so the next frame is full.
+    fn adopt_acknowledgement_floor(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        generation: u64,
+    ) -> Option<u64> {
+        let Subscriptions {
+            viewports, sent, ..
+        } = &mut self.subscriptions;
+        let view = viewports.get_mut(&(client, id))?;
+        if !view.fresh {
+            return None;
+        }
+        if generation <= view.revision {
+            // Only an acknowledgement of what this daemon sent the client
+            // ends the floor. A view numbered above the other subscribers'
+            // can also cover the client's old mark, below a frame it holds.
+            if sent
+                .get(&(client, id))
+                .is_some_and(|sent| generation >= sent.snapshot.generation)
+            {
+                view.fresh = false;
+            }
+            return None;
+        }
+        // Numbering stays clear of the replay-suppression cursor.
+        if generation >= crate::terminal_ipc::SUPPRESS_GRID_REPLAY - 1 {
+            return None;
+        }
+        view.revision = generation + 1;
+        Some(sent.get_mut(&(client, id)).map_or(0, |sent| {
+            sent.queued = false;
+            sent.snapshot.generation
+        }))
     }
     fn notify_viewport(&mut self, client: ClientId, id: TerminalId) {
         let generation = self.presentation_revision(client, id);
