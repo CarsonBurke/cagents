@@ -107,6 +107,7 @@ impl ControlClient {
         } else {
             write_frame(&mut self.stream, &request.wire())?;
         }
+        self.requests_written += 1;
         loop {
             let (frame, frame_bytes) = if let Some(deadline) = deadline {
                 read_counted(DeadlineReader::new(&mut self.stream, deadline))

@@ -247,6 +247,7 @@ impl ControlClient {
             protocol: policy.protocol(),
             capabilities,
             next_request_id: client.next_request_id,
+            requests_written: 0,
             observed: VecDeque::new(),
             observed_model: VecDeque::new(),
             #[cfg(feature = "ui")]

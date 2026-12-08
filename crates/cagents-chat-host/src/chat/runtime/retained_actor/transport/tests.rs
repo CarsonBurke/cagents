@@ -4424,3 +4424,50 @@ fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
             .steers_courier
     );
 }
+
+/// The helper sends how its provider reads each pending request, so a
+/// retained conversation offers one-tap answers as a local one does; a
+/// helper that predates sending them offers none.
+#[test]
+fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "toolu_1".into(),
+        title: "Claude: Bash".into(),
+        description: "```sh\ncargo test\n```".into(),
+        fields: Vec::new(),
+        actions: vec![choice("allow"), choice("deny")],
+    };
+    let reading = chat::RequestReading {
+        line: Some(chat::ApprovalLine {
+            tool: "Bash".into(),
+            target: chat::ApprovalTarget::Command("cargo test".into()),
+            whole: true,
+        }),
+        answers: std::collections::BTreeMap::from([
+            ("allow".to_string(), chat::PlainAnswer::Allow),
+            ("deny".to_string(), chat::PlainAnswer::Refuse),
+        ]),
+    };
+    let mut resident = RemoteActor::fixture().state().as_ref().clone();
+    resident.requests = vec![request.clone()];
+    resident.request_readings =
+        std::collections::BTreeMap::from([(request.id.clone(), reading.clone())]);
+    let sent = serde_json::to_value(&resident).unwrap();
+    let received: Resident = serde_json::from_value(sent.clone()).unwrap();
+    assert_eq!(received.request_readings.get("toolu_1"), Some(&reading));
+    let summary = request
+        .summary(None, received.request_readings.get("toolu_1"))
+        .unwrap();
+    assert_eq!(summary.quick.len(), 2);
+
+    let mut old = sent;
+    old.as_object_mut().unwrap().remove("request_readings");
+    let received: Resident = serde_json::from_value(old).unwrap();
+    assert!(received.request_readings.is_empty());
+}

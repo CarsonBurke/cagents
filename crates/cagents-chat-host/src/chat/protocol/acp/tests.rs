@@ -1302,22 +1302,39 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     );
     assert_eq!(acp.plain_answer(&request, "never"), None);
     assert_eq!(acp.plain_answer(&request, "cancel"), None);
-    // An edit's summary doesn't show its patch, so it offers nothing in one
-    // tap.
-    let edit = request
-        .summary_read_by(None, |action| acp.plain_answer(&request, action))
-        .unwrap();
-    assert!(edit.quick.is_empty());
-    // The same options on a request whose summary is all of it.
-    let command = crate::chat::Request {
+    // An agent's request is its own text, never stated as a line, so even
+    // one that holds a command block offers nothing in one tap.
+    let reading = |request: &crate::chat::Request| crate::chat::RequestReading {
+        line: acp.approval_line(request),
+        answers: request
+            .actions
+            .iter()
+            .filter_map(|action| {
+                acp.plain_answer(request, &action.id)
+                    .map(|reading| (action.id.clone(), reading))
+            })
+            .collect(),
+    };
+    let fenced = crate::chat::Request {
         title: "Run".into(),
         description: "```sh\nls\n```".into(),
         ..request.clone()
     };
-    let quick = command
-        .summary_read_by(None, |action| acp.plain_answer(&command, action))
-        .unwrap()
-        .quick;
+    for asked in [&request, &fenced] {
+        assert_eq!(acp.approval_line(asked), None);
+        let read = reading(asked);
+        assert!(asked.summary(None, Some(&read)).unwrap().quick.is_empty());
+    }
+    // Were one stated whole, the options' kinds would choose its answers.
+    let stated = crate::chat::RequestReading {
+        line: Some(crate::chat::ApprovalLine {
+            tool: "Run".into(),
+            target: crate::chat::ApprovalTarget::Command("ls".into()),
+            whole: true,
+        }),
+        ..reading(&fenced)
+    };
+    let quick = fenced.summary(None, Some(&stated)).unwrap().quick;
     assert_eq!(
         quick
             .iter()

@@ -2156,10 +2156,22 @@ impl LocalHandle {
     ) -> Option<crate::chat::RequestSummary> {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         let request = state.requests.first()?;
-        let readings = state.plain_answers.get(&request.id);
-        request.summary_read_by(directory, |action| {
-            readings.and_then(|readings| readings.get(action).copied())
-        })
+        request.summary(directory, state.request_readings.get(&request.id))
+    }
+    /// How the provider read `action` of the pending request `request_id`
+    /// when it asked it.
+    pub(crate) fn plain_answer(
+        &self,
+        request_id: &str,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .request_readings
+            .get(request_id)?
+            .answers
+            .get(action)
+            .copied()
     }
 
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
@@ -5011,11 +5023,31 @@ impl Actor {
                         continue;
                     }
                     // Nor a plan approved into a mode that edits unasked.
-                    if let Command::Answer { action, .. } = &answer
-                        && !expected.answers_alone(action)
-                    {
-                        let _ = refuse(crate::chat::ANSWER_LASTING.into());
-                        continue;
+                    if let Command::Answer { action, .. } = &answer {
+                        if !expected.answers_alone(action) {
+                            let _ = refuse(crate::chat::ANSWER_LASTING.into());
+                            continue;
+                        }
+                        // Only allowing or refusing this one request, as the
+                        // provider reads the action: never one that ends
+                        // the turn or that it reads neither way. A reading
+                        // the provider gave when it asked and no longer
+                        // gives is for a request it has let go of.
+                        if self.adapter.plain_answer(&expected, action).is_none() {
+                            let forgotten = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .request_readings
+                                .get(&expected.id)
+                                .is_some_and(|reading| reading.answers.contains_key(action));
+                            let _ = refuse(if forgotten {
+                                crate::chat::REVIEW_SUPERSEDED.into()
+                            } else {
+                                crate::chat::ANSWER_NOT_PLAIN.into()
+                            });
+                            continue;
+                        }
                     }
                     (None, answer)
                 }
@@ -6486,10 +6518,11 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
-        // How the provider reads each action, kept while the request waits,
-        // so a one-tap answer is chosen by what it gives, not by its ID.
+        // How the provider reads the request, kept while it waits, so a
+        // one-tap answer is chosen by what it gives, not by its ID, for a
+        // request the provider says its line shows whole.
         if let Event::Request(request) = &event {
-            let readings = request
+            let answers = request
                 .actions
                 .iter()
                 .filter_map(|action| {
@@ -6498,13 +6531,17 @@ impl Actor {
                         .map(|reading| (action.id.clone(), reading))
                 })
                 .collect();
-            state.plain_answers.insert(request.id.clone(), readings);
+            let reading = crate::chat::RequestReading {
+                line: self.adapter.approval_line(request),
+                answers,
+            };
+            state.request_readings.insert(request.id.clone(), reading);
         }
         apply_projected_event(state, &mut self.indices, event, preview_observed);
-        if !state.plain_answers.is_empty() {
+        if !state.request_readings.is_empty() {
             let requests = &state.requests;
             state
-                .plain_answers
+                .request_readings
                 .retain(|id, _| requests.iter().any(|request| &request.id == id));
         }
         name_changed

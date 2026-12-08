@@ -6001,14 +6001,21 @@ pub(super) fn answer_pending(
         .find(|request| request.token() == token)
         .ok_or_else(gone)?;
     // Refused here as well as by the conversation, so that a refused answer
-    // never wakes a stopped one.
+    // never wakes a stopped one, and so that a retained helper that predates
+    // reading its answers plainly takes none.
     let lasting = !expected.answers_alone(&action);
+    let plain = handle.plain_answer(&expected.id, &action).is_some();
     let answer = expected
         .complete_answer(action, answers)
         .map_err(|error| error_with(ProtocolErrorCode::InvalidRequest, error.to_string()))?;
     if lasting {
         return Err(pending_refusal(chat::runtime::Rejection::Refused(
             chat::ANSWER_LASTING.into(),
+        )));
+    }
+    if !plain {
+        return Err(pending_refusal(chat::runtime::Rejection::Refused(
+            chat::ANSWER_NOT_PLAIN.into(),
         )));
     }
     let pending = chat::PendingAnswer {
@@ -6024,7 +6031,8 @@ pub(super) fn answer_pending(
 
 /// How a conversation's refusal of an answer given outside it reads to the
 /// sender: a request no longer pending as read is gone, a lasting or wider
-/// permission is not admitted, and an answer not given is retryable
+/// permission, or an action that neither allows nor refuses the request, is
+/// not admitted, and an answer not given is retryable
 /// `TerminalUnavailable`. One the conversation took without confirming is
 /// `TerminalUnavailable` that is not retryable: it may have been given.
 fn pending_refusal(rejection: chat::runtime::Rejection) -> ProtocolError {
@@ -6035,7 +6043,9 @@ fn pending_refusal(rejection: chat::runtime::Rejection) -> ProtocolError {
             chat::REVIEW_SUPERSEDED,
             false,
         ),
-        Rejection::Refused(reason) if reason == chat::ANSWER_LASTING => {
+        Rejection::Refused(reason)
+            if reason == chat::ANSWER_LASTING || reason == chat::ANSWER_NOT_PLAIN =>
+        {
             error_with(ProtocolErrorCode::NotAdmitted, reason)
         }
         Rejection::Refused(reason) => retryable_unavailable(reason),

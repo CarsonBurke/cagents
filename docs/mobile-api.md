@@ -478,13 +478,20 @@ down:
 - an approval offers allowing it once and refusing it once, as the agent
   itself reads its answers: never a lasting permission or refusal, nor
   one that also stops the agent's turn. An approval without both offers
-  neither.
+  neither. Only an approval the daemon reads from the call itself can show
+  whole: a command Codex asks to run as written in the session's own
+  directory, a command Claude Code asks to run as written in its shell,
+  whose directory a previous `cd` may have changed, or a Claude Code tool
+  call whose single argument is text. What the agent wrote around it,
+  such as its reason, never makes a summary whole.
 - a question with one field and at most two short choices, none described
   further, offers each choice. Claude Code describes every choice of its
   questions, so they offer nothing.
 
-Anything else, such as a plan, a form or a command cut short, offers
-nothing: open the conversation to answer it.
+Anything else, such as a plan, a form, a command cut short or one asked
+with more than its text (to run outside the sandbox, in the background,
+for longer than usual or in another directory, say), offers nothing: open
+the conversation to answer it.
 
 The bridge offers the feature only when the computer's cagents daemon
 takes such answers and names the requests it takes them for (its
@@ -497,8 +504,10 @@ checked as `conversation.answer` is, and refused when the answer can no
 longer reach the request the person read:
 
 - `not_found` when the request was already answered, withdrawn or changed;
-- `not_allowed` for a lasting permission, or a plan approved into a mode
-  that edits without asking, which only the conversation can give;
+- `not_allowed` for a lasting permission, a plan approved into a mode
+  that edits without asking, or an action that neither allows nor refuses
+  the request once as the agent reads it, such as one that also stops the
+  agent's turn, which only the conversation can give;
 - `unavailable` when the session couldn't take the answer in time, such
   as while it restarts. The answer was not given.
 - `outcome_unknown` when the session took the answer but didn't confirm it
