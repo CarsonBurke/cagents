@@ -14,7 +14,10 @@ use crate::work::{ConversationPullRequest, ConversationPullRequests, Read, Trans
 use cagents_ui_transcript::chat_ui::pull_request_links::{
     conversation_read_at, named_failing_check, same_conversation_link,
 };
-use std::{cell::RefCell, sync::Weak};
+use std::{
+    cell::RefCell,
+    sync::{Mutex, Weak},
+};
 
 /// How long after a list changes it is saved: the daemon lists a
 /// conversation again as each of its pull requests is read, and those are
@@ -122,7 +125,13 @@ pub struct Saved {
 struct Save {
     store: Arc<PullRequestMemoryStore>,
     lists: Vec<PendingList>,
-    failure: std::sync::OnceLock<Option<StoreFailure>>,
+    state: Mutex<SaveState>,
+}
+
+enum SaveState {
+    Pending,
+    Finished(Option<StoreFailure>),
+    TakenForFlush,
 }
 
 struct PendingList {
@@ -133,15 +142,20 @@ struct PendingList {
 
 impl Save {
     fn run(&self) -> Option<StoreFailure> {
-        self.failure
-            .get_or_init(|| {
-                self.store
-                    .save(&encoded(&self.lists))
-                    .err()
-                    .as_ref()
-                    .map(StoreFailure::of)
-            })
-            .clone()
+        let mut state = self.state.lock().unwrap();
+        match &*state {
+            SaveState::Pending => {}
+            SaveState::Finished(failure) => return failure.clone(),
+            SaveState::TakenForFlush => return None,
+        }
+        let failure = self
+            .store
+            .save(&encoded(&self.lists))
+            .err()
+            .as_ref()
+            .map(StoreFailure::of);
+        *state = SaveState::Finished(failure.clone());
+        failure
     }
 }
 
@@ -366,7 +380,7 @@ impl Memory {
         let save = Arc::new(Save {
             store,
             lists,
-            failure: Default::default(),
+            state: Mutex::new(SaveState::Pending),
         });
         self.saving = Some(save.clone());
         cosmic::task::future(async move {
@@ -409,14 +423,22 @@ impl Memory {
 
     /// Final best-effort save, part of the app's last-chance persistence.
     pub(in crate::app) fn flush(&mut self) {
+        let mut lists = Vec::new();
         if let Some(save) = self.saving.take() {
-            self.finish_save(
-                save.run(),
-                save.lists.iter().map(|pending| pending.conversation),
-            );
+            // Treat a running local save as contention, even if it is still
+            // encoding. Its older snapshot could otherwise write after ours.
+            let Ok(mut state) = save.state.try_lock() else {
+                return;
+            };
+            let conversations = save.lists.iter().map(|pending| pending.conversation);
+            match std::mem::replace(&mut *state, SaveState::TakenForFlush) {
+                SaveState::Pending => lists = encoded(&save.lists),
+                SaveState::Finished(failure) => self.finish_save(failure, conversations),
+                SaveState::TakenForFlush => {}
+            }
         }
         if let Some(store) = self.store.clone() {
-            let lists = self.take_unsaved();
+            lists.extend(self.take_unsaved().iter().filter_map(encode));
             let refreshes = std::mem::take(&mut self.unflushed)
                 .into_iter()
                 .filter_map(|(conversation, previous)| {
@@ -425,7 +447,7 @@ impl Memory {
                 })
                 .collect::<Vec<_>>();
             if (!lists.is_empty() || !refreshes.is_empty())
-                && let Err(error) = store.save_with_refreshes(&encoded(&lists), &refreshes)
+                && let Err(error) = store.flush(&lists, &refreshes)
             {
                 self.give_up_on(&StoreFailure::of(&error));
             }
@@ -906,6 +928,50 @@ mod tests {
                 .review,
             Some(Review::Approved)
         );
+    }
+
+    #[test]
+    fn quitting_with_a_queued_save_keeps_its_original_listing_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(PullRequestMemoryStore::at(
+            directory.path().join("memory.sqlite3"),
+        ));
+        let mut memory = Memory {
+            store: Some(store.clone()),
+            ..Memory::default()
+        };
+        let (conversation, new_conversation) = (TerminalId::new(), TerminalId::new());
+        let mut listed = list(1, vec![row(7, "https://github.com/owner/repo/pull/7")]);
+        assert!(memory.remember(conversation, &listed));
+        assert!(memory.remember(new_conversation, &listed));
+        drop(memory.save());
+        let queued = memory.saving.clone().unwrap();
+
+        listed.generated_at_unix_ms = 2;
+        listed.pull_requests[0]
+            .pull_request
+            .as_mut()
+            .unwrap()
+            .review = Some(Review::Approved);
+        let newer = encode(&PendingList {
+            conversation,
+            listed_at: 2,
+            list: Arc::new(listed),
+        })
+        .unwrap();
+        store.save(std::slice::from_ref(&newer)).unwrap();
+        assert!(!memory.remember(conversation, &list(3, vec![unread(7)])));
+
+        memory.flush();
+        let written = store.load().unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written[0], newer);
+        assert_eq!(written[1].conversation, new_conversation);
+        assert_eq!(written[1].listed_at_unix_ms, 1);
+        assert!(matches!(
+            *queued.state.lock().unwrap(),
+            SaveState::TakenForFlush
+        ));
     }
 
     #[test]
