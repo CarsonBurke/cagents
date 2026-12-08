@@ -727,18 +727,21 @@ sidebar, and no frame is presented until the backlog drains. Without the
 
 For #7248, a sidebar row that finds its own focus, and has no focus, hover,
 menu or drag, returns early for key presses and releases that don't move
-focus. That cut each key event's widget cost about five times, from 2.2 to
-3.8 ms to 0.4 to 0.9 ms. Focus-moving keys still reach every row, because a
+focus. That cut each key event's widget cost about five times, from 2.2–3.8
+ms to 0.4–0.9 ms. Focus-moving keys still reach every row, because a
 focus-following tooltip watches for them while it has no focus. Modifier
 changes still reach every row too, since clicks use them.
 
 #7294 also tried holding a backlog of input until a frame had shown the part
-already handled, about 8 ms of it at a time. Counting the held keys' wait,
-that made a 4 ms-a-key burst while a chat streamed worse (p95 241 to 462 ms,
-against 213 to 321 ms), and no hold ever happened at typing speed. A
-streaming window's events cost about 0.9 ms each, so such a burst exceeds the
-thread whatever the order, and holding only adds waiting. The event loop
-handles a window's input in one go again (#7293).
+already handled, about 8 ms of it at a time. The figures here come from a
+build whose key latency also counts the time a held key waited, so they
+aren't comparable with the table above. For a 4 ms-a-key burst while a chat
+streamed, p95 was 436 and 241 ms with the hold, and 462 ms with its budget
+sized to the frame time, against 213, 321 and 259 ms without it. The runs
+overlap, but the hold didn't help on balance, and no hold ever happened at
+typing speed. A streaming window's events cost about 0.9 ms each, so such a
+burst needs more time than the UI thread has, however its events are
+ordered. The event loop handles a window's input in one go again (#7293).
 
 ## Workspace model edits
 
