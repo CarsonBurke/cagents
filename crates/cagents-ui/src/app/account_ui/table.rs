@@ -48,6 +48,10 @@ pub(in crate::app) struct Table {
     /// A provider home to link, and the path entered so far.
     pub(in crate::app) link: Option<(Provider, String)>,
     pub(in crate::app) linking: bool,
+    /// The provider whose accounts alone are shown, or every provider's.
+    pub(in crate::app) filter: Option<Provider>,
+    /// How far back and ahead the pooled charts reach.
+    pub(in crate::app) range: forecast::ChartRange,
 }
 
 impl Table {
@@ -545,10 +549,9 @@ pub(super) fn view(app: &Cagents) -> Element<'_, Message> {
     crate::ui_controls::responsive(move |size| table(app, size.width)).into()
 }
 
-/// The providers the pane has a group for, and the layout their columns
-/// share at `width`.
-fn table_layout(state: &State, width: f32) -> (Vec<Provider>, Layout) {
-    let providers: Vec<Provider> = Account::REPORTED
+/// The providers the pane has a group for, filter aside.
+fn grouped_providers(state: &State) -> Vec<Provider> {
+    Account::REPORTED
         .into_iter()
         .filter(|provider| state.uses(*provider))
         .filter(|provider| {
@@ -558,7 +561,42 @@ fn table_layout(state: &State, width: f32) -> (Vec<Provider>, Layout) {
                 || state.of(*provider).any(|account| listed(state, account))
                 || (*provider == Provider::Omp && state.omp_problem().is_some())
         })
-        .collect();
+        .collect()
+}
+
+/// Each of `providers` that lists accounts, and how many: the filter's
+/// choices.
+fn provider_counts(state: &State, providers: &[Provider]) -> Vec<(Provider, usize)> {
+    providers
+        .iter()
+        .map(|provider| {
+            let count = state
+                .of(*provider)
+                .filter(|account| listed(state, account))
+                .count();
+            (*provider, count)
+        })
+        .filter(|(_, count)| *count > 0)
+        .collect()
+}
+
+/// The provider the pane shows alone: the one the reader picked, while it
+/// still lists accounts and another provider does too, so there is a
+/// filter to undo it.
+fn shown_filter(state: &State, counts: &[(Provider, usize)]) -> Option<Provider> {
+    state
+        .table
+        .filter
+        .filter(|only| counts.len() > 1 && counts.iter().any(|(provider, _)| provider == only))
+}
+
+/// The providers the pane has a group for under its filter, and the layout
+/// their columns share at `width`.
+fn table_layout(state: &State, width: f32) -> (Vec<Provider>, Layout) {
+    let mut providers = grouped_providers(state);
+    if let Some(only) = shown_filter(state, &provider_counts(state, &providers)) {
+        providers.retain(|provider| *provider == only);
+    }
     let layout = layout_of(width, &shown_columns(state, &providers));
     (providers, layout)
 }
@@ -566,12 +604,16 @@ fn table_layout(state: &State, width: f32) -> (Vec<Provider>, Layout) {
 fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     let state = &app.account_ui;
     let (providers, layout) = table_layout(state, width);
+    let every = grouped_providers(state);
+    let counts = provider_counts(state, &every);
+    let filtered = shown_filter(state, &counts).is_some();
     let project = app.accounts_project();
     let mut sections: Vec<Element<'_, Message>> = vec![toolbar(
         state,
         &layout,
         app.codex_browser_busy(),
-        &providers,
+        &every,
+        &counts,
         project,
     )];
     if let Some((provider, path)) = &state.table.link {
@@ -580,7 +622,8 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     for provider in providers {
         sections.push(group(app, provider, &layout, project));
     }
-    if let Some(turned_off) = turned_off(state) {
+    // Under a filter the pane is about one provider's accounts.
+    if !filtered && let Some(turned_off) = turned_off(state) {
         sections.push(turned_off);
     }
     widget::scrollable(
@@ -607,6 +650,7 @@ fn toolbar<'a>(
     layout: &Layout,
     browser_busy: bool,
     providers: &[Provider],
+    counts: &[(Provider, usize)],
     project: Option<(crate::model::ProjectId, &str, &Path)>,
 ) -> Element<'a, Message> {
     let action = |action| Message::AccountUi(action);
@@ -709,7 +753,55 @@ fn toolbar<'a>(
         header.push(iced::widget::Space::new().height(space::M).into());
         header.push(controls);
     }
+    // One provider's accounts need no filter.
+    if counts.len() > 1 {
+        header.push(iced::widget::Space::new().height(space::M).into());
+        header.push(provider_chips(counts, shown_filter(state, counts)));
+    }
     widget::column::with_children(header).into()
+}
+
+/// The filter's chips: every provider's accounts, or one provider's, each
+/// with how many it lists.
+fn provider_chips<'a>(
+    counts: &[(Provider, usize)],
+    shown: Option<Provider>,
+) -> Element<'a, Message> {
+    let chip = |label: &'static str, count: usize, choice: Option<Provider>, name: String| {
+        let selected = shown == choice;
+        widget::button::custom(
+            widget::row::with_children(vec![
+                design::body(label)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .into(),
+                crate::ui_controls::count_badge(count.to_string(), Default::default()),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
+        )
+        .name(name)
+        .selected(selected)
+        .padding([space::XXS, space::S])
+        .class(crate::ui_controls::control_style(selected, None))
+        .on_press(Message::AccountUi(Action::Filter(choice)))
+        .into()
+    };
+    let total = counts.iter().map(|(_, count)| count).sum();
+    let mut chips = vec![chip(
+        "All",
+        total,
+        None,
+        format!("Show every provider's accounts ({total})"),
+    )];
+    chips.extend(counts.iter().map(|(provider, count)| {
+        chip(
+            provider.label(),
+            *count,
+            Some(*provider),
+            format!("Show only {} accounts ({count})", provider.label()),
+        )
+    }));
+    crate::ui_controls::segmented_controls(chips)
 }
 
 /// Which account the selected project uses for each provider it chose one
@@ -1092,7 +1184,19 @@ fn group<'a>(
         .count();
     let pools = tightest_pools(state, provider, pools, fit);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
-    if let Some(summary) = pool_summary(app, provider) {
+    // A provider with no weekly pool, such as one whose accounts report only
+    // a session window, still names the account with the most to spare.
+    if let Some(summary) = pool_summary(app, provider, layout.stacked).or_else(|| {
+        most_to_spare(app, provider).map(|next| {
+            widget::container(widget::row::with_children(vec![
+                iced::widget::Space::new().width(Length::Fill).into(),
+                next,
+            ]))
+            .padding([space::M, space::M])
+            .width(Length::Fill)
+            .into()
+        })
+    }) {
         lines.push(summary);
         lines.push(design::horizontal_rule());
     }
@@ -1679,8 +1783,14 @@ fn usage_cell<'a>(
 const POOL_CHART_HEIGHT: f32 = 168.0;
 
 /// What a provider's accounts have left this week together, how fast it
-/// drains, and what runs out first: the card's lead, above its accounts.
-fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, Message>> {
+/// drains, what runs out first, and which account has the most to spare:
+/// the card's lead, above its accounts. A `stacked` card puts that account
+/// under the pool's figures rather than beside them.
+fn pool_summary<'a>(
+    app: &'a Cagents,
+    provider: Provider,
+    stacked: bool,
+) -> Option<Element<'a, Message>> {
     let state = &app.account_ui;
     let forecast = state.forecasts.providers.get(&provider)?;
     let pool = &forecast.pool;
@@ -1707,7 +1817,7 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
     ])
     .spacing(space::S)
     .align_y(Alignment::Center);
-    let mut parts: Vec<Element<'a, Message>> = vec![
+    let mut figures: Vec<Element<'a, Message>> = vec![
         headline.into(),
         widget::container(crate::ui_controls::budget_bar(
             figure.fraction,
@@ -1722,33 +1832,72 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
         if outlook.warning {
             text = text.class(cosmic::theme::Text::Custom(design::warning_text));
         }
-        parts.push(text.into());
+        figures.push(text.into());
     }
-    match &forecast.chart {
-        Some(chart) => parts.push(
-            widget::container(crate::ui_controls::usage_chart(
-                chart.clone(),
-                POOL_CHART_HEIGHT,
-            ))
-            .padding([space::S, 0.0, 0.0, 0.0])
+    let next = most_to_spare(app, provider);
+    let mut parts: Vec<Element<'a, Message>> = Vec::new();
+    match next {
+        Some(next) if !stacked => parts.push(
+            widget::row::with_children(vec![
+                widget::column::with_children(figures)
+                    .spacing(space::S)
+                    .width(Length::Fill)
+                    .into(),
+                next,
+            ])
+            .spacing(space::L)
             .into(),
         ),
+        next => {
+            parts.extend(figures);
+            parts.extend(next);
+        }
+    }
+    match &forecast.chart {
+        Some(chart) => {
+            parts.push(
+                widget::container(crate::ui_controls::usage_chart(
+                    chart.clone(),
+                    POOL_CHART_HEIGHT,
+                ))
+                .padding([space::S, 0.0, 0.0, 0.0])
+                .into(),
+            );
+            parts.push(
+                widget::row::with_children(vec![
+                    iced::widget::Space::new().width(Length::Fill).into(),
+                    chart_range(state.table.range),
+                ])
+                .into(),
+            );
+        }
         None => {
             // An old history is not a new one: say when these accounts
             // were last read, rather than that their history starts now.
             let caption = match forecast.latest_reading {
                 Some(at) => format!(
-                    "No readings in the last 3 days; last checked {}. The chart fills in as cagents checks these accounts.",
+                    "No readings in the last {} days; last checked {}. The chart fills in as cagents checks these accounts.",
+                    state.forecasts.range.seconds() / 86_400,
                     account::format_local_moment(at as i64, now as i64)
                 ),
                 None => "History starts now. The chart fills in as cagents checks these accounts."
                     .to_owned(),
             };
-            parts.push(
-                design::caption(caption)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            let caption = design::caption(caption)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill);
+            parts.push(caption.into());
+            // Older readings may fall within the other range, so the
+            // choice stays where there are any.
+            if forecast.latest_reading.is_some() {
+                parts.push(
+                    widget::row::with_children(vec![
+                        iced::widget::Space::new().width(Length::Fill).into(),
+                        chart_range(state.table.range),
+                    ])
                     .into(),
-            );
+                );
+            }
         }
     }
     Some(
@@ -1756,6 +1905,53 @@ fn pool_summary<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, 
             .padding([space::M, space::M])
             .width(Length::Fill)
             .into(),
+    )
+}
+
+/// The account with the most to spare, and why: advice for a reader who
+/// leaves the account to cagents.
+fn most_to_spare<'a>(app: &'a Cagents, provider: Provider) -> Option<Element<'a, Message>> {
+    let state = &app.account_ui;
+    let next = app.most_to_spare(provider)?;
+    let account = state.account(&next.account)?;
+    let words = widget::column::with_children(vec![
+        design::body(format!("Most to spare: {}", state.name(account, false)))
+            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+        design::caption(next.caption(state.forecasts.accounts.get(&next.account)))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .into(),
+    ])
+    .spacing(space::XXS);
+    Some(
+        widget::container(crate::interaction::tooltip(
+            words,
+            "Of the accounts work can start on, it has the most allowance left for the time until its reset.",
+        ))
+        .max_width(360.0)
+        .into(),
+    )
+}
+
+/// How far back and ahead the pooled charts reach, to pick from.
+fn chart_range<'a>(range: forecast::ChartRange) -> Element<'a, Message> {
+    crate::ui_controls::segmented_controls(
+        forecast::ChartRange::ALL
+            .into_iter()
+            .map(|choice| {
+                let selected = choice == range;
+                widget::button::custom(
+                    design::caption(choice.label())
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                )
+                .name(format!("Chart {} back and ahead", choice.label()))
+                .selected(selected)
+                .padding([space::XXS, space::S])
+                .class(crate::ui_controls::control_style(selected, None))
+                .on_press(Message::AccountUi(Action::ChartRange(choice)))
+                .into()
+            })
+            .collect(),
     )
 }
 
@@ -2563,6 +2759,43 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
+    fn the_provider_filter_hides_other_groups_while_there_is_a_choice() {
+        let mut state = State {
+            accounts: vec![
+                account_with(Provider::Claude, 1, None),
+                account_with(Provider::Claude, 2, None),
+                account_with(Provider::Codex, 3, None),
+            ],
+            ..State::default()
+        };
+        let every = providers_for_test(&state);
+        assert!(every.contains(&Provider::Claude) && every.contains(&Provider::Codex));
+        let counts = provider_counts(&state, &grouped_providers(&state));
+        assert_eq!(counts, [(Provider::Claude, 2), (Provider::Codex, 1)]);
+        state.table.filter = Some(Provider::Codex);
+        assert_eq!(providers_for_test(&state), [Provider::Codex]);
+        // A pick that lists nothing filters nothing, rather than leaving an
+        // empty pane with no chip to undo it.
+        state.table.filter = Some(Provider::Muse);
+        assert_eq!(providers_for_test(&state), every);
+        // Nor does a pick once its provider is the only one with accounts.
+        state.table.filter = Some(Provider::Claude);
+        state
+            .accounts
+            .retain(|account| account.account.provider == Provider::Claude);
+        assert_eq!(
+            providers_for_test(&state),
+            grouped_providers(&state),
+            "one provider's accounts leave no choice to filter by"
+        );
+        // The pick is kept, so a provider that briefly lists nothing (a
+        // system account between checks) does not cost the reader it.
+        assert_eq!(state.table.filter, Some(Provider::Claude));
+        state.accounts.push(account_with(Provider::Codex, 3, None));
+        assert_eq!(providers_for_test(&state), [Provider::Claude]);
+    }
+
+    #[test]
     fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
         let state = State {
             accounts: vec![
@@ -3116,7 +3349,7 @@ pub(in crate::app) mod tests {
             let state = &app.account_ui;
             let (providers, layout) = table_layout(state, 900.0);
             rendered_texts(
-                toolbar(state, &layout, false, &providers, Some(project)),
+                toolbar(state, &layout, false, &providers, &[], Some(project)),
                 900.0 - 2.0 * GUTTER,
             )
         };
@@ -3758,5 +3991,59 @@ pub(in crate::app) mod tests {
             resets_at: Some(unix_seconds(now) as u64 + 86_400),
         });
         assert!(shows_lasts(&app));
+    }
+
+    /// The advice names an account only while cagents chooses one, and a
+    /// provider with no weekly pool still shows it, with its reason.
+    #[test]
+    fn the_most_to_spare_advice_shows_only_while_cagents_chooses_the_account() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let id = app.account_ui.add_managed_fixture(Provider::Claude, 301);
+        let mut forecasts = forecast::Forecasts::default();
+        forecasts.next_up.insert(
+            Provider::Claude,
+            forecast::NextUp {
+                account: id.clone(),
+                remaining_basis_points: 6_000,
+                window_remaining_basis_points: 4_300,
+                window: crate::account::routing::ScoredWindow::Session,
+            },
+        );
+        app.account_ui.forecasts = Arc::new(forecasts);
+        let texts = |app: &Cagents| {
+            let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+            rendered_texts(
+                group(app, Provider::Claude, &layout, None),
+                1_400.0 - 2.0 * GUTTER,
+            )
+        };
+        let account = app.account_ui.account(&id).unwrap();
+        let advice = format!("Most to spare: {}", app.account_ui.name(account, false));
+        let shown = texts(&app);
+        assert!(shown.contains(&advice), "{shown:?}");
+        assert!(
+            shown.contains(&"60% left with 43% of its session to go".to_owned()),
+            "{shown:?}"
+        );
+
+        // Nor is an account archived since the forecast named it.
+        let mut archived = app.account_ui.registry.clone();
+        let key = account.account.registry_key().unwrap();
+        assert!(archived.archive_duplicate(key, &Account::system(Provider::Claude)));
+        let kept = std::mem::replace(&mut app.account_ui.registry, archived);
+        assert!(app.most_to_spare(Provider::Claude).is_none());
+        app.account_ui.registry = kept;
+        let account = app.account_ui.account(&id).unwrap();
+
+        // Choosing a default account leaves nothing to advise on.
+        let mut registry = app.account_ui.registry.clone();
+        registry.set_default(&account.account);
+        app.account_ui.set_registry(registry);
+        assert!(app.most_to_spare(Provider::Claude).is_none());
+        let shown = texts(&app);
+        assert!(
+            !shown.iter().any(|text| text.starts_with("Most to spare")),
+            "{shown:?}"
+        );
     }
 }
