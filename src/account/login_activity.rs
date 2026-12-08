@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(all(test, any(feature = "ui", feature = "host")))]
+pub(super) const FIXTURE_ENV: &str = "CAGENTS_LOGIN_HISTORY_FIXTURE";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProcessKind {
@@ -410,6 +413,10 @@ mod receipts {
     }
 
     fn installation() -> Option<Store> {
+        // Unit tests also launch providers outside an isolated instance.
+        // Only the end-to-end receipt fixture supplies its own storage.
+        #[cfg(test)]
+        std::env::var_os(super::FIXTURE_ENV)?;
         project_dirs().map(|dirs| Store(dirs.cache_dir().join(DIRECTORY)))
     }
 

@@ -2543,10 +2543,11 @@ mod tests {
 
     #[test]
     fn login_history_connects_a_provider_to_its_signed_out_observation() {
-        use super::super::{login_activity::ProcessKind, login_history};
-
-        const CHILD: &str = "CAGENTS_LOGIN_HISTORY_FIXTURE";
-        let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
+        use super::super::{
+            login_activity::{FIXTURE_ENV, ProcessKind},
+            login_history,
+        };
+        let Some(root) = std::env::var_os(FIXTURE_ENV).map(PathBuf::from) else {
             let fixture = tempfile::tempdir().unwrap();
             let root = fixture.path();
             let bin = root.join("bin");
@@ -2564,7 +2565,7 @@ mod tests {
                     "account::probe::tests::login_history_connects_a_provider_to_its_signed_out_observation",
                 ])
                 .env_clear()
-                .env(CHILD, root)
+                .env(FIXTURE_ENV, root)
                 .env("HOME", root)
                 .env("XDG_DATA_HOME", root.join("data"))
                 .env("XDG_CACHE_HOME", root.join("cache"))
