@@ -18,6 +18,7 @@ import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.StoredLockPreferences
 import dev.cagents.mobile.android.lock.hasScreenLock
 import dev.cagents.mobile.android.push.AgentNotifications
+import dev.cagents.mobile.android.push.LockScreenContent
 import dev.cagents.mobile.android.push.PushRegistrar
 import dev.cagents.mobile.android.push.PushStore
 import dev.cagents.mobile.android.ssh.HostKeyStore
@@ -30,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.bouncycastle.jce.provider.BouncyCastleProvider
@@ -80,7 +82,7 @@ class AppGraph(private val app: Application) {
     /** Conversations the app's own notifications ask to open, on the paired computer. */
     val conversationLinks = ConversationLinks { settings.settings.value.computerId }
     val pushStore = PushStore(app)
-    val agentNotifications = AgentNotifications(app, pushStore)
+    val agentNotifications = AgentNotifications(app, pushStore) { LockScreenContent.of(lock.enabled.value) }
     /** Notifications' registration with the push distributor and the computer. */
     val push = PushRegistrar(app, scope, pushStore, agentNotifications, settings.settings, controller)
 
@@ -116,6 +118,16 @@ class AppGraph(private val app: Application) {
                 inForeground = true
                 // Notifications may have been blocked or allowed meanwhile.
                 push.recheck()
+                // Or some opened or dismissed from the shade, which leaves
+                // a summary or the app lock's notice to take down, or some
+                // left under the other lock-screen rule by a switch cut short.
+                scope.launch {
+                    try {
+                        agentNotifications.applyLockScreen()
+                    } catch (e: RuntimeException) {
+                        Log.w("cagents-push", "Couldn't bring the notifications in line", e)
+                    }
+                }
                 lock.onForeground()
                 controller.setForeground(true, connect = settings.settings.value.isComplete)
             }
@@ -151,6 +163,16 @@ class AppGraph(private val app: Application) {
 
         agentNotifications.createChannels()
         push.start()
+        // What shows on the lock screen follows the app lock, for what is already posted too.
+        scope.launch {
+            lock.enabled.drop(1).collect {
+                try {
+                    agentNotifications.applyLockScreen()
+                } catch (e: RuntimeException) {
+                    Log.w("cagents-push", "Couldn't show notifications under the app lock's rule", e)
+                }
+            }
+        }
         // While the app shows the computer live, what no longer needs the person comes down.
         scope.launch {
             controller.state
