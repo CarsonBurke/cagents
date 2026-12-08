@@ -2,6 +2,7 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.protocol.Catalog
+import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.ConversationUpdate
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
@@ -40,6 +41,52 @@ class ConversationTest {
         assertEquals(listOf("a" to "Earlier", "b" to "On it, done."), next.texts)
         assertEquals(9L, next.items[1].at)
         assertSame(held.items[0], next.items[0], "an untouched item stays the same object, so it isn't drawn again")
+    }
+
+    @Test
+    fun steeringKeepsTheEarlierAnswerStreamingUntilTheTurnEnds() {
+        val busy = ConversationState(busy = true)
+        var held = Conversation(s).apply(
+            ConversationUpdate(s, reset = true, state = busy, items = listOf(text("answer", "Steps:\n-"))),
+        ).conversation
+        assertEquals("answer", held.streamingTextId)
+
+        val steer = Item("steer", Role.User, ItemBody.Text("Keep it short"))
+        held = held.apply(ConversationUpdate(s, state = busy, order = listOf("answer", "steer"), items = listOf(steer))).conversation
+        assertEquals("answer", held.streamingTextId, "the steer arrived ahead of the next answer delta")
+
+        held = held.apply(ConversationUpdate(s, state = busy, appends = listOf(TextAppend("answer", 8, " first")))).conversation
+        assertEquals("answer", held.streamingTextId)
+        assertEquals("Steps:\n- first", (held.items.first().body as ItemBody.Text).text)
+        assertEquals(null, held.apply(ConversationUpdate(s)).conversation.streamingTextId)
+    }
+
+    @Test
+    fun onlyNewAssistantProseCanStartStreamingInTheNextTurn() {
+        val busy = ConversationState(busy = true)
+        val next = Item("prompt", Role.User, ItemBody.Text("Next question"))
+        val thought = Item("thinking", Role.Assistant, ItemBody.Text("Checking", thinking = true))
+        var held = loaded(text("old", "Done"))
+        held = held.apply(ConversationUpdate(s, state = busy)).conversation
+        assertEquals(null, held.streamingTextId, "the turn is busy before its prompt arrives")
+        held = held.apply(ConversationUpdate(s, state = busy, items = listOf(next))).conversation
+        assertEquals(null, held.streamingTextId)
+        held = held.apply(ConversationUpdate(s, state = busy, items = listOf(text("answer", "On it")))).conversation
+        assertEquals("answer", held.streamingTextId)
+        held = held.apply(ConversationUpdate(s, state = busy, items = listOf(thought))).conversation
+        assertEquals(null, held.streamingTextId, "the newer agent item ended the prose")
+    }
+
+    @Test
+    fun aBusySnapshotEndingInAUserMessageWaitsForAProseUpdate() {
+        val busy = ConversationState(busy = true)
+        val prompt = Item("prompt", Role.User, ItemBody.Text("Keep it short"))
+        val held = Conversation(s).apply(
+            ConversationUpdate(s, reset = true, state = busy, items = listOf(text("answer", "Steps:"), prompt)),
+        ).conversation
+        assertEquals(null, held.streamingTextId)
+        val next = held.apply(ConversationUpdate(s, state = busy, appends = listOf(TextAppend("answer", 6, "\n-")))).conversation
+        assertEquals("answer", next.streamingTextId)
     }
 
     @Test
