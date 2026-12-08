@@ -67,6 +67,7 @@ fn renderer(cached: &CachedItem, target: Target, find: Option<&str>) -> Renderer
         target,
         palette: cached.fences.palette(cosmic::theme::is_dark()),
         presentation: cached.presentation,
+        flow_revision: cached.flow_revision,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
         reader_context: cached.reader_context.clone(),
@@ -106,6 +107,7 @@ pub(super) fn content_view(
         target,
         palette: cached.fences.palette(cosmic::theme::is_dark()),
         presentation: cached.presentation,
+        flow_revision: cached.flow_revision,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
         reader_context: cached.reader_context.clone(),
@@ -156,6 +158,7 @@ fn renderer_for_test(cached: &CachedItem, items: &[markdown::Item], target: Targ
         target,
         palette: cached.fences.palette(cosmic::theme::is_dark()),
         presentation: cached.presentation,
+        flow_revision: cached.flow_revision,
         flow_cache: cached.flow_cache.clone(),
         reader_memory: cached.reader_memory.clone(),
         reader_context: cached.reader_context.clone(),
@@ -189,6 +192,8 @@ struct Renderer {
     palette: syntax_fences::Palette,
     /// The item's [presentation](CachedItem::presentation).
     presentation: u64,
+    /// The item's [flow revision](CachedItem::flow_revision).
+    flow_revision: u64,
     dark: bool,
 }
 
@@ -223,6 +228,7 @@ impl Renderer {
             figures: self.figures.clone(),
             palette: self.palette.clone(),
             presentation: self.presentation,
+            flow_revision: self.flow_revision,
             dark: self.dark,
         }
     }
@@ -267,6 +273,8 @@ impl Renderer {
             // What its links, copy buttons and scroll memory act on.
             self.target,
             self.presentation,
+            // The full-context layouts its paragraphs and fences draw from.
+            self.flow_revision,
             settings.text_size.0.to_bits(),
             settings.style.font,
             &self.find,
@@ -1167,6 +1175,15 @@ mod tests {
         assert_ne!(recoloured[1], after[1], "a recoloured fence is drawn again");
         assert_eq!(recoloured[0], after[0], "text without a fence is kept");
         assert_eq!(recoloured[2..], after[2..]);
+
+        // A full-context layout arriving for the item is drawn by every
+        // block, as a kept block lays out from the one it was built with.
+        cached.flow_revision = CachedItem::next_revision();
+        let reflowed = keys(&cached);
+        assert!(
+            reflowed.iter().zip(&recoloured).all(|(new, old)| new != old),
+            "a layout that arrives builds the blocks again"
+        );
     }
 
     #[test]
