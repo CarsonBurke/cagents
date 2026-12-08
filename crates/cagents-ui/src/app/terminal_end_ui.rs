@@ -466,11 +466,15 @@ impl Cagents {
     }
 
     /// The footer an ended terminal shows under its final screen: how the
-    /// process ended, when, and what can be done next.
+    /// process ended, when, and what can be done next. Under a failed pane,
+    /// or one a Retry is checking, the pane's own controls already offer
+    /// Close, the next attempt and the diagnostics, so the footer keeps only
+    /// how the process ended and its saved output.
     pub(super) fn ended_terminal_footer<'a>(
         &self,
         card: CardId,
         session: &TerminalSession,
+        pane_offers_actions: bool,
     ) -> Element<'a, Message> {
         let report = terminal_end_report(session);
         let relaunch = self.terminal_relaunch(card, session);
@@ -502,62 +506,67 @@ impl Cagents {
                     .id(card_control_id(card, "ended.output")),
             ));
         }
-        actions.push(
-            crate::ui_controls::button::secondary("Close")
-                .id(card_control_id(card, "ended.close"))
-                .name(format!("Close {}", terminal_process_name(session)))
-                .on_press(Message::CloseCard(card))
-                .into(),
-        );
-        // The final screen keeps keyboard focus, and Enter there presses
-        // this; the tooltip is where that is said without crowding the row.
-        actions.push(crate::interaction::tooltip(
-            crate::ui_controls::button::primary(relaunch.label())
-                .keep_room_for(
-                    self.terminal_relaunch_may_open_conversation(card, session)
-                        .then_some(TerminalRelaunch::OpenConversation.label()),
-                )
-                .id(card_control_id(card, "ended.relaunch"))
-                .on_press(relaunch.message(card)),
-            crate::interaction::RichTip::new(relaunch.explanation(session)).shortcut("Enter"),
-        ));
+        if !pane_offers_actions {
+            actions.push(
+                crate::ui_controls::button::secondary("Close")
+                    .id(card_control_id(card, "ended.close"))
+                    .name(format!("Close {}", terminal_process_name(session)))
+                    .on_press(Message::CloseCard(card))
+                    .into(),
+            );
+            // The final screen keeps keyboard focus, and Enter there presses
+            // this; the tooltip is where that is said without crowding the row.
+            actions.push(crate::interaction::tooltip(
+                crate::ui_controls::button::primary(relaunch.label())
+                    .keep_room_for(
+                        self.terminal_relaunch_may_open_conversation(card, session)
+                            .then_some(TerminalRelaunch::OpenConversation.label()),
+                    )
+                    .id(card_control_id(card, "ended.relaunch"))
+                    .on_press(relaunch.message(card)),
+                crate::interaction::RichTip::new(relaunch.explanation(session)).shortcut("Enter"),
+            ));
+        }
 
-        widget::container(
-            widget::column::with_children(vec![
-                widget::row::with_children(vec![
-                    widget::container(summary)
-                        .width(Length::Fill)
-                        .clip(true)
-                        .into(),
-                    widget::row::with_children(actions)
-                        .spacing(space::S)
-                        .align_y(Alignment::Center)
-                        .into(),
-                ])
-                .spacing(space::L)
-                .align_y(Alignment::Center)
-                .into(),
-                self.terminal_diagnostic_controls(card),
+        let mut rows: Vec<Element<'a, Message>> = vec![
+            widget::row::with_children(vec![
+                widget::container(summary)
+                    .width(Length::Fill)
+                    .clip(true)
+                    .into(),
+                widget::row::with_children(actions)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into(),
             ])
-            .spacing(space::S),
-        )
-        .padding([space::S, space::L])
-        .width(Length::Fill)
-        // A narrow card gives the summary up first, then clips the actions
-        // rather than spilling them over its neighbour.
-        .clip(true)
-        .class(cosmic::theme::Container::custom(|theme| {
-            widget::container::Style {
-                background: Some(iced::Background::Color(design::raised(theme))),
-                border: iced::Border {
-                    color: design::hairline(theme),
-                    width: design::BORDER_WIDTH,
+            .spacing(space::L)
+            .align_y(Alignment::Center)
+            .into(),
+        ];
+        // The pane's own controls draw the same named diagnostics; drawn
+        // twice in one tree, their state would be shared between both.
+        if !pane_offers_actions {
+            rows.push(self.terminal_diagnostic_controls(card));
+        }
+
+        widget::container(widget::column::with_children(rows).spacing(space::S))
+            .padding([space::S, space::L])
+            .width(Length::Fill)
+            // A narrow card gives the summary up first, then clips the actions
+            // rather than spilling them over its neighbour.
+            .clip(true)
+            .class(cosmic::theme::Container::custom(|theme| {
+                widget::container::Style {
+                    background: Some(iced::Background::Color(design::raised(theme))),
+                    border: iced::Border {
+                        color: design::hairline(theme),
+                        width: design::BORDER_WIDTH,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
-        .into()
+                }
+            }))
+            .into()
     }
 
     /// What an ended card shows where its final screen would be, while the
@@ -956,7 +965,7 @@ mod tests {
                 app.terminal_relaunch(card, &session) == TerminalRelaunch::OpenConversation,
                 owned
             );
-            let footer = app.ended_terminal_footer(card, &session);
+            let footer = app.ended_terminal_footer(card, &session, false);
             super::super::dialog_ui::tests::action_geometry(
                 footer,
                 iced::Size::new(900.0, 200.0),

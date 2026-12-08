@@ -7047,6 +7047,110 @@ fn an_older_device_can_only_attach_an_exact_live_terminal_on_its_original_daemon
     }
 }
 
+/// A Restart refused for an ended terminal leaves a failed pane over the
+/// final screen. The failure view draws Copy details and Open transcript
+/// folder under their named ids, and the ended footer used to draw the same
+/// diagnostics again: the duplicate named ids shared one widget state, which
+/// left a button stateless and panicked the next draw. The footer under a
+/// failed pane keeps only how the process ended and its saved output.
+#[test]
+fn a_refused_restart_draws_the_failed_pane_and_its_footer() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.durable.cards[0].id;
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(3),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    app.set_exposure(card, Exposure::Visible);
+    app.cards.insert(card, CardRuntime::Completed);
+    let diagnostics = card_control_id(card, "failure.copy").to_string();
+    assert!(
+        widget_id_counts(&mut app.view()).contains_key(&diagnostics),
+        "the ended footer has to draw its diagnostics before the refusal"
+    );
+    draw_frames(&mut app, 2, |app, frame| {
+        if frame == 0 {
+            app.fail_runtime(card, "The device refused the Restart".into());
+        }
+    });
+    let mounted = widget_id_counts(&mut app.view());
+    assert_eq!(mounted.get(&diagnostics), Some(&1), "{mounted:?}");
+    assert!(
+        !mounted.contains_key(&card_control_id(card, "ended.relaunch").to_string()),
+        "the failure view offers the next attempt: {mounted:?}"
+    );
+}
+
+/// Which route a start takes. In a device window, Retry of a terminal lost
+/// with a live proof goes to the device's recovery, which launches the
+/// replacement from a shared pane's captured source. An ended one is
+/// reconciled from the window, whose launch of a shared pane goes through the
+/// capture-checked shared spawn on the daemon the window uses, the device's.
+/// This checks the route only: `shared` stands for `attaches_as_shared`,
+/// and the capture itself is decided separately from `pane_is_shared`.
+#[test]
+fn a_shared_device_retry_is_decided_by_the_device() {
+    let CardKind::Terminal(live) = restored_live_terminal("/bin/sh").kind else {
+        unreachable!()
+    };
+    let mut ended = live.clone();
+    ended.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(3),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    let ended = fresh_terminal_relaunch(&ended).unwrap();
+    assert!(matches!(
+        terminal_start_mode(&ended),
+        Ok(TerminalStartMode::Spawn(_))
+    ));
+
+    let route = |session, shared, retry, reserved, device| {
+        terminal_start_route(session, shared, retry, reserved, device)
+    };
+    // Retry of a shared pane on a device.
+    assert_eq!(
+        route(&live, true, true, false, true),
+        TerminalStartRoute::Device
+    );
+    assert_eq!(
+        route(&ended, true, true, false, true),
+        TerminalStartRoute::Reconcile
+    );
+    // Opening a shared pane attaches the terminal its view's daemon hosts,
+    // and a reserved save completes there, on any computer.
+    for device in [false, true] {
+        assert_eq!(
+            route(&live, true, false, false, device),
+            TerminalStartRoute::Shared
+        );
+        assert_eq!(
+            route(&ended, true, true, true, device),
+            TerminalStartRoute::Shared
+        );
+    }
+    // A window-local pane on a device is the device's to recover too, and
+    // on this computer every Retry is reconciled here.
+    assert_eq!(
+        route(&live, false, false, false, true),
+        TerminalStartRoute::Device
+    );
+    for shared in [false, true] {
+        assert_eq!(
+            route(&live, shared, true, false, false),
+            TerminalStartRoute::Reconcile
+        );
+    }
+}
+
 /// All saved owners, including plain shells, use one metadata-only lane.
 #[test]
 fn restored_agents_attach_one_at_a_time_after_visible_cards_start() {

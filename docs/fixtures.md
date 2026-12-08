@@ -479,6 +479,28 @@ a cut link does once SSH notices, and refuses new ones while it exists.
 `freeze` instead stops open connections carrying anything either way until it
 is removed, as a link that silently drops packets would.
 
+The device's private runtime directory hides this computer's systemd user
+manager, so its daemon starts outside a user scope, and a terminal check
+after a daemon restart can't rule out another `sshd-session` on this account,
+which a real device reached over SSH can. Its terminals' scopes don't depend
+on this: they are always created through this computer's manager at
+`/run/user/$UID/systemd/private`. To check recovery as a device with a user
+manager would, create `devices/fixture-device/user-manager` before the
+device's daemon starts. The device's daemon then starts in a transient scope
+of this computer's manager too, until it exits, whether `stop` or
+`--fresh-daemon` ends it. Anything on the device that runs
+`systemctl --user` reaches this computer's manager while the marker exists.
+Only on a device without a user manager does the refusal stand, as #7017
+tracks.
+
+Whenever the fixture's leftover processes are ended, the user-manager scopes
+they ran in are checked afterwards: on `stop`, when a session finishes, and
+before each session starts. A scope that lingers empty is stopped, and the
+check fails if it survives or its stop times out. A scope that still holds a
+process fails the check and is named, without being stopped. The check never
+touches the scope it or its caller runs in, or a unit no fixture process was
+seen in.
+
 To drop a file-save reply after the write reaches disk, create
 `devices/fixture-device/drop-after-published-file` before opening the
 device. Write the file's path relative to that device on the first line

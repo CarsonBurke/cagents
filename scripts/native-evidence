@@ -975,6 +975,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import subprocess
 import sys
 import time
 
@@ -1030,7 +1031,105 @@ def fixture_processes(task, excluded, owned=None):
     return sorted(found)
 
 
+def user_scope(pid):
+    """The user manager's scope holding `pid`, if it is in one."""
+    try:
+        cgroup = Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return None
+    manager = f"user@{os.getuid()}.service"
+    for line in cgroup.splitlines():
+        parts = line.partition("::")[2].split("/")
+        if manager in parts:
+            start = parts.index(manager) + 1
+            for index, part in enumerate(parts[start:], start):
+                if part.endswith(".scope"):
+                    return part, "/sys/fs/cgroup" + "/".join(parts[: index + 1])
+    return None
+
+
+def occupied(directory):
+    """Whether any process is left anywhere under a cgroup directory."""
+    try:
+        return any(
+            Path(root, "cgroup.procs").read_text().strip()
+            for root, _, _ in os.walk(directory)
+        )
+    except FileNotFoundError:
+        return False
+
+
+def systemctl(*arguments, timeout=20):
+    return subprocess.run(
+        ["systemctl", "--user", *arguments],
+        env={"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def loaded(unit, timeout=20):
+    """Whether the user manager still knows `unit`. A query that gets no
+    answer, because it timed out or systemctl couldn't run, counts as loaded,
+    so a scope is never reported gone without an answer."""
+    try:
+        state = systemctl("show", "--property=LoadState", "--value", unit, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return True
+    return state.returncode == 0 and state.stdout.strip() not in ("", "not-found")
+
+
+def settle_scopes(scopes, foreign):
+    """Fixture processes run in transient user-manager scopes, which systemd
+    collects once they are empty. Check each scope that held one is gone.
+    Only an empty one is stopped, and never a unit no fixture process was seen
+    in. A scope that still holds a process is reported, not stopped: whatever
+    runs there outlived the fixture's cleanup."""
+    if not scopes or not Path(f"/run/user/{os.getuid()}/systemd/private").exists():
+        return
+    # The scope this check or its caller runs in, such as an agent's own
+    # session, holds a fixture process only because it started one.
+    left = sorted(scope for scope in scopes if scope not in foreign)
+    # Each query waits at most until the deadline, so a slow manager can't
+    # stretch the wait past it.
+    deadline = time.monotonic() + 5
+    while left and time.monotonic() < deadline:
+        still = []
+        for unit, path in left:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or loaded(unit, timeout=remaining):
+                still.append((unit, path))
+        left = still
+        if left:
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+    busy = [unit for unit, path in left if occupied(path)]
+    problems = [f"{unit} still runs processes" for unit in busy]
+    for unit, path in left:
+        if unit in busy:
+            continue
+        print("removing leftover fixture scope:", unit, flush=True)
+        try:
+            systemctl("stop", unit)
+            systemctl("reset-failed", unit)
+        except subprocess.TimeoutExpired:
+            problems.append(f"{unit} stop timed out")
+            continue
+        if loaded(unit):
+            problems.append(f"{unit} survived stop")
+    if problems:
+        raise RuntimeError(f"fixture scopes outlived cleanup: {'; '.join(problems)}")
+
+
 def settle(task, excluded):
+    foreign = {scope for pid in excluded if (scope := user_scope(pid)) is not None}
+    scopes = set()
+    settle_processes(task, excluded, scopes)
+    settle_scopes(scopes, foreign)
+
+
+def settle_processes(task, excluded, scopes):
     owned = {}
     poller = select.poll()
     try:
@@ -1046,6 +1145,8 @@ def settle(task, excluded):
                     print("ending leftover fixture processes:", *found, flush=True)
                 for pid in found:
                     poller.register(owned[pid], select.POLLIN)
+                    if (scope := user_scope(pid)) is not None:
+                        scopes.add(scope)
                 for pid in [*pending, *found]:
                     try:
                         signal.pidfd_send_signal(owned[pid], signum)
