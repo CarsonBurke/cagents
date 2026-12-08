@@ -1288,7 +1288,25 @@ fn a_one_tap_answer_is_sent_as_offered() {
             choice("deny", "Deny"),
         ],
     };
-    let summary = request.summary(None).unwrap();
+    // As Claude's adapter reads it: the command it runs, and its actions
+    // by ID.
+    let reading = chat::RequestReading {
+        line: Some(chat::ApprovalLine {
+            tool: "Bash".into(),
+            target: chat::ApprovalTarget::Command("cargo test".into()),
+            whole: true,
+        }),
+        answers: request
+            .actions
+            .iter()
+            .filter_map(|action| {
+                request
+                    .plain_answer_by_id(&action.id)
+                    .map(|reading| (action.id.clone(), reading))
+            })
+            .collect(),
+    };
+    let summary = request.summary(None, Some(&reading)).unwrap();
     assert_eq!(summary.quick.len(), 2);
     let chat_id = TerminalId::new();
     for quick in summary.quick {

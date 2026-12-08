@@ -471,14 +471,19 @@ down:
 - an approval offers allowing it once and refusing it once, as the agent
   itself reads its answers: never a lasting permission or refusal, nor
   one that also stops the agent's turn. An approval without both offers
-  neither.
+  neither. Only an approval the daemon reads from the call itself can show
+  whole: a command Claude Code or Codex asks to run as written in the
+  session's own directory, or a Claude Code tool call with a single
+  argument. What the agent wrote around it, such as its reason, never
+  makes a summary whole.
 - a question with one field and at most two short choices, none described
   further, offers each choice. Claude Code describes every choice of its
   questions, so they offer nothing.
 
 Anything else, such as a plan, a form, a command cut short or one asked
-with more than its text (to run outside the sandbox or in the background,
-say), offers nothing: open the conversation to answer it.
+with more than its text (to run outside the sandbox, in the background,
+for longer than usual or in another directory, say), offers nothing: open
+the conversation to answer it.
 
 The bridge offers the feature only when the computer's cagents daemon
 takes such answers and names the requests it takes them for (its

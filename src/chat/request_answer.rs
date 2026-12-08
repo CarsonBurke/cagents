@@ -31,7 +31,7 @@ pub struct QuickAnswer {
 /// the turn go on. An action that does anything more, such as remembering
 /// its answer or ending the turn, has no plain reading and is never offered
 /// in one tap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlainAnswer {
     Allow,
     Refuse,

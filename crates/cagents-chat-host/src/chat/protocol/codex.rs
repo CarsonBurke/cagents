@@ -82,6 +82,23 @@ const COMMAND_APPROVAL_CONVEYED: [&str; 12] = [
     "proposedNetworkPolicyAmendments",
 ];
 
+/// What a command approval carries beyond what its command and working
+/// directory convey; see [`COMMAND_APPROVAL_CONVEYED`]. `kind: "command"`
+/// is what running the command already says.
+fn command_approval_details(params: &Value) -> serde_json::Map<String, Value> {
+    params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| {
+            !value.is_null()
+                && !COMMAND_APPROVAL_CONVEYED.contains(&key.as_str())
+                && !(key.as_str() == "kind" && *value == "command")
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 const MAX_PENDING: usize = 128;
 const MAX_EARLY_TURNS: usize = 8;
 const MAX_MODELS: usize = 512;
@@ -2992,19 +3009,8 @@ impl Codex {
                     params["cwd"].as_str().unwrap_or("(not supplied)")
                 );
                 // Everything else the request carries is shown after where
-                // the command would run, so a summary of the command alone
-                // never stands for a request that asks for more.
-                let details: serde_json::Map<String, Value> = params
-                    .as_object()
-                    .into_iter()
-                    .flatten()
-                    .filter(|(key, value)| {
-                        !value.is_null()
-                            && !COMMAND_APPROVAL_CONVEYED.contains(&key.as_str())
-                            && !(key.as_str() == "kind" && *value == "command")
-                    })
-                    .map(|(key, value)| (key.clone(), value.clone()))
-                    .collect();
+                // the command would run.
+                let details = command_approval_details(params);
                 if !details.is_empty() {
                     description.push('\n');
                     description.push_str(&crate::chat::readable::value(&Value::Object(details)));
@@ -3297,6 +3303,33 @@ impl Adapter for Codex {
             RequestKind::Permissions => choice["scope"] != "turn",
             RequestKind::Elicitation | RequestKind::Questions => false,
         }
+    }
+
+    /// A command approval reads as `Run: <command>`, whole when it asks
+    /// nothing beyond running that command in the session's own working
+    /// directory: a relative command means something else elsewhere.
+    fn approval_line(&self, request: &crate::chat::Request) -> Option<crate::chat::ApprovalLine> {
+        let retained = self.requests.get(&request.id)?;
+        if retained.frame["method"] != "item/commandExecution/requestApproval" {
+            return None;
+        }
+        let params = &retained.frame["params"];
+        let command = params["command"]
+            .as_str()
+            .filter(|command| !command.trim().is_empty())?;
+        let here = params["cwd"]
+            .as_str()
+            .is_some_and(|cwd| std::path::Path::new(cwd) == self.cwd);
+        // A child agent's request keeps the name of the agent asking.
+        let asker = request
+            .title
+            .strip_suffix("Command approval")
+            .unwrap_or_default();
+        Some(crate::chat::ApprovalLine {
+            tool: format!("{asker}Run"),
+            target: crate::chat::ApprovalTarget::Command(command.to_owned()),
+            whole: here && command_approval_details(params).is_empty(),
+        })
     }
 
     fn plain_answer(

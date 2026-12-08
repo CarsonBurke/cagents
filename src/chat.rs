@@ -26,8 +26,8 @@ mod request_answer;
 mod request_summary;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
-    CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION, CODEX_QUESTION_WAITING, QUESTION_WAITING,
-    RequestSummary, SUMMARY_CHARS,
+    ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
+    CODEX_QUESTION_WAITING, QUESTION_WAITING, RequestReading, RequestSummary, SUMMARY_CHARS,
 };
 
 /// Grace periods shared with clients that must wait for confirmed teardown.
@@ -2598,13 +2598,12 @@ pub struct Snapshot {
     #[serde(default)]
     pub text_copy_sources: TextCopySources,
     pub requests: Vec<Request>,
-    /// The provider's plain reading of each pending request's actions, by
-    /// request and action ID, kept by the conversation that reads them; an
-    /// action without one is never offered in one tap. See [`PlainAnswer`].
+    /// How the provider reads each pending request, by request ID, kept by
+    /// the conversation that reads them; a request without one offers no
+    /// answer in one tap. See [`RequestReading`].
     #[serde(skip)]
     #[doc(hidden)]
-    pub plain_answers:
-        std::collections::BTreeMap<String, std::collections::BTreeMap<String, PlainAnswer>>,
+    pub request_readings: std::collections::BTreeMap<String, RequestReading>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,

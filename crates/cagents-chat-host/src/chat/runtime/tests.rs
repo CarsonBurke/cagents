@@ -6824,18 +6824,19 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
     });
     let request = snapshot.requests[0].clone();
     // The agent's refusal is named `cancel`; its kind, not its ID, makes it
-    // the one-tap refusal, and the lasting option is never offered.
+    // the plain refusal, and the lasting option reads neither way. An
+    // agent's request states no line, so it offers nothing in one tap.
     assert_eq!(
-        snapshot.plain_answers.get(&request.id),
-        Some(&BTreeMap::from([
-            ("cancel".to_string(), crate::chat::PlainAnswer::Refuse),
-            ("proceed_once".to_string(), crate::chat::PlainAnswer::Allow),
-        ]))
+        snapshot.request_readings.get(&request.id),
+        Some(&crate::chat::RequestReading {
+            line: None,
+            answers: BTreeMap::from([
+                ("cancel".to_string(), crate::chat::PlainAnswer::Refuse),
+                ("proceed_once".to_string(), crate::chat::PlainAnswer::Allow),
+            ]),
+        })
     );
-    for quick in handle.request_summary(None).unwrap().quick {
-        assert_eq!(quick.declines, quick.action == "cancel", "{quick:?}");
-        assert_ne!(quick.action, "proceed_always");
-    }
+    assert!(handle.request_summary(None).unwrap().quick.is_empty());
     let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
         answer: Command::Answer {
             request_id: expected.id.clone(),
@@ -6884,7 +6885,7 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
     let answered = until(&handle, |snapshot| {
         !snapshot.busy && snapshot.requests.is_empty()
     });
-    assert!(answered.plain_answers.is_empty());
+    assert!(answered.request_readings.is_empty());
     // Sent again, as by a retry, it finds nothing to answer.
     assert!(matches!(
         handle.answer_pending(answer(request.clone(), "proceed_once")),
@@ -6972,6 +6973,193 @@ fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
     assert_eq!(handle.snapshot(None).unwrap().requests, [plan()]);
     handle.answer_pending(answer("approve:manual")).unwrap();
     until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
+/// An adapter that asks what `inner` asked and reads it as `inner` does,
+/// answering any request itself, for an actor test that needs a provider's
+/// own reading without its process.
+struct Asking {
+    inner: Box<dyn Adapter>,
+    asked: Vec<super::super::Request>,
+    /// Requests `inner` is made to let go of before it is asked again.
+    forget: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Adapter for Asking {
+    fn initialize(&mut self) -> Result<Step, String> {
+        let mut events = vec![Event::Ready(true)];
+        events.extend(self.asked.iter().cloned().map(Event::Request));
+        events.push(Event::Waiting(true));
+        Ok(Step {
+            events,
+            ..Default::default()
+        })
+    }
+    fn command(&mut self, command: Command) -> Result<Step, String> {
+        let Command::Answer { request_id, .. } = command else {
+            return Ok(Step::default());
+        };
+        Ok(Step {
+            events: vec![
+                Event::RequestResolved { id: request_id },
+                Event::Waiting(false),
+            ],
+            ..Default::default()
+        })
+    }
+    fn receive(&mut self, _: Value) -> Result<Step, String> {
+        Ok(Step::default())
+    }
+    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
+        self.inner.answer_lasts(request_id, action)
+    }
+    fn plain_answer(
+        &self,
+        request: &super::super::Request,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        if self.forget.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.inner.plain_answer(request, action)
+    }
+    fn approval_line(&self, request: &super::super::Request) -> Option<crate::chat::ApprovalLine> {
+        self.inner.approval_line(request)
+    }
+}
+
+/// A Codex adapter attached to `parent-exact`, without its process, and the
+/// request it shows for `params` asked with `method`.
+fn codex_asked(
+    directory: &std::path::Path,
+    method: &str,
+    params: Value,
+) -> (Box<dyn Adapter>, super::super::Request) {
+    let mut adapter = codex_child_name_adapter(directory);
+    let hello = adapter.initialize().unwrap();
+    let initialized = adapter
+        .receive(json!({"id":hello.writes[0]["id"],"result":{
+            "codexHome":directory.to_str().unwrap(),"userAgent":"codex-answer-fixture"
+        }}))
+        .unwrap();
+    let attach = initialized
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/resume")
+        .unwrap();
+    adapter
+        .receive(json!({"id":attach["id"],"result":{
+            "thread":{"id":"parent-exact","status":{"type":"idle"}},
+            "initialTurnsPage":{"data":[],"nextCursor":null}
+        }}))
+        .unwrap();
+    let mut params = params;
+    params["threadId"] = json!("parent-exact");
+    params["turnId"] = json!("turn");
+    params["itemId"] = json!("item");
+    let step = adapter
+        .receive(json!({"id": 41, "method": method, "params": params}))
+        .unwrap();
+    let request = step
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    (adapter, request)
+}
+
+fn pending_answer(expected: &super::super::Request, action: &str) -> crate::chat::PendingAnswer {
+    crate::chat::PendingAnswer {
+        answer: Command::Answer {
+            request_id: expected.id.clone(),
+            action: action.into(),
+            answers: Vec::new(),
+        },
+        expected: expected.clone(),
+        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
+    }
+}
+
+fn asking(
+    inner: Box<dyn Adapter>,
+    asked: &super::super::Request,
+) -> (LocalHandle, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let forget = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut adapter = Asking {
+        inner,
+        asked: vec![asked.clone()],
+        forget: forget.clone(),
+    };
+    let spec = json_lines_spec(Vec::new(), "/bin/cat");
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| {
+        snapshot.waiting && !snapshot.requests.is_empty()
+    });
+    (handle, forget)
+}
+
+/// Codex grants a permission for the rest of the turn, past this one
+/// request, so only refusing it is answered outside the conversation.
+#[test]
+fn a_codex_grant_for_the_turn_is_not_answered_outside_its_conversation() {
+    let directory = tempfile::tempdir().unwrap();
+    let (codex, request) = codex_asked(
+        directory.path(),
+        "item/permissions/requestApproval",
+        json!({"permissions": {"network": true}}),
+    );
+    let (handle, _) = asking(codex, &request);
+    assert!(handle.request_summary(None).unwrap().quick.is_empty());
+    assert!(matches!(
+        handle.answer_pending(pending_answer(&request, "grant-session")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LASTING
+    ));
+    assert!(matches!(
+        handle.answer_pending(pending_answer(&request, "grant-turn")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_NOT_PLAIN
+    ));
+    handle
+        .answer_pending(pending_answer(&request, "deny"))
+        .unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
+/// A Codex command run as asked in the session's directory is offered in
+/// one tap; once Codex lets go of the request, an answer to it finds it
+/// gone rather than not allowed.
+#[test]
+fn a_codex_command_is_answered_by_its_reading_until_codex_lets_it_go() {
+    let directory = tempfile::tempdir().unwrap();
+    let (codex, request) = codex_asked(
+        directory.path(),
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": directory.path()}),
+    );
+    let (handle, forget) = asking(codex, &request);
+    let summary = handle.request_summary(Some(directory.path())).unwrap();
+    assert_eq!(summary.summary, "Run: cargo fetch");
+    assert_eq!(
+        summary
+            .quick
+            .iter()
+            .map(|quick| quick.action.as_str())
+            .collect::<Vec<_>>(),
+        ["accept", "decline"]
+    );
+    assert!(matches!(
+        handle.answer_pending(pending_answer(&request, "cancel")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_NOT_PLAIN
+    ));
+    forget.store(true, std::sync::atomic::Ordering::Release);
+    assert!(matches!(
+        handle.answer_pending(pending_answer(&request, "accept")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
+    ));
 }
 
 fn json_lines_spec(arguments: Vec<String>, program: &str) -> ProcessSpec {

@@ -6001,14 +6001,21 @@ pub(super) fn answer_pending(
         .find(|request| request.token() == token)
         .ok_or_else(gone)?;
     // Refused here as well as by the conversation, so that a refused answer
-    // never wakes a stopped one.
+    // never wakes a stopped one, and so that a retained helper that predates
+    // reading its answers plainly takes none.
     let lasting = !expected.answers_alone(&action);
+    let plain = handle.plain_answer(&expected.id, &action).is_some();
     let answer = expected
         .complete_answer(action, answers)
         .map_err(|error| error_with(ProtocolErrorCode::InvalidRequest, error.to_string()))?;
     if lasting {
         return Err(pending_refusal(chat::runtime::Rejection::Refused(
             chat::ANSWER_LASTING.into(),
+        )));
+    }
+    if !plain {
+        return Err(pending_refusal(chat::runtime::Rejection::Refused(
+            chat::ANSWER_NOT_PLAIN.into(),
         )));
     }
     let pending = chat::PendingAnswer {
