@@ -53,17 +53,23 @@ pub enum Action {
     OpenCandidate(crate::candidates::CandidateId),
     /// What the store held of the conversations' lists, read after the
     /// first frame.
-    MemoryLoaded(Result<memory::Loaded, String>),
+    MemoryLoaded(Result<memory::Loaded, memory::StoreFailure>),
     /// Save the conversations' lists remembered since the last save.
     SaveMemory,
-    MemorySaved(Result<(), String>),
+    MemorySaved(memory::Saved),
 }
 
 /// The list a chat of `conversation` labels from: the inspector's while it
-/// names the conversation's pull requests; otherwise the newer of the one
-/// the chat already took and the one remembered, so a list that names
-/// nothing yet, or an older one, never takes labels away; otherwise the
-/// inspector's.
+/// names the conversation's pull requests, as remembered when its rows
+/// GitHub couldn't be read for keep what was remembered of them; otherwise
+/// the newer of the one the chat already took and the one remembered, so a
+/// list that names nothing yet, or an older one, never takes labels away;
+/// otherwise the inspector's.
+///
+/// A list read in full that names nothing, as when the conversation's only
+/// references slide out of a partial read, doesn't clear labels either: the
+/// daemon reports such a list just as it does one for a conversation that
+/// has no ID yet, so the two can't be told apart until it says which (#7287).
 pub(super) fn labelling_list(
     inspector: Option<&Arc<crate::work::ConversationPullRequests>>,
     taken: &cagents_ui_transcript::chat_ui::pull_request_links::Inspected,
@@ -71,7 +77,15 @@ pub(super) fn labelling_list(
     remembered: Option<Arc<crate::work::ConversationPullRequests>>,
 ) -> Option<Arc<crate::work::ConversationPullRequests>> {
     if let Some(listed) = inspector.filter(|list| names_pull_requests(list)) {
-        return Some(listed.clone());
+        // `Memory::remember` took this list first, filling those rows.
+        let filled = remembered.filter(|remembered| {
+            remembered.generated_at_unix_ms == listed.generated_at_unix_ms
+                && listed
+                    .pull_requests
+                    .iter()
+                    .any(|row| row.pull_request.is_none())
+        });
+        return Some(filled.unwrap_or_else(|| listed.clone()));
     }
     let taken = taken
         .list()
@@ -286,20 +300,10 @@ impl Cagents {
                 // worktrees.
                 Task::batch([remembered, self.freshen_candidates()])
             }
-            Action::MemoryLoaded(loaded) => {
-                match loaded {
-                    Ok(loaded) => self.pull_request_memory.loaded(loaded),
-                    Err(error) => self.pull_request_memory.store_failed(&error),
-                }
-                Task::none()
-            }
+            Action::MemoryLoaded(Ok(loaded)) => self.pull_request_memory.loaded(loaded),
+            Action::MemoryLoaded(Err(failure)) => self.pull_request_memory.load_failed(failure),
             Action::SaveMemory => self.pull_request_memory.save(),
-            Action::MemorySaved(result) => {
-                if let Err(error) = result {
-                    self.pull_request_memory.store_failed(&error);
-                }
-                Task::none()
-            }
+            Action::MemorySaved(saved) => self.pull_request_memory.saved(saved),
             Action::Choose { card, key } => self.show_work(card, key, true),
             Action::ShowChanges { card, key } => {
                 let show = self.show_work(card, key, false);

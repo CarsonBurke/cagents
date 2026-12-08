@@ -130,6 +130,24 @@ impl PullRequestMemoryStore {
         })
     }
 
+    /// Whether `error` leaves the store unusable for the rest of the run:
+    /// one another build made, or a file that isn't a database. A busy or
+    /// locked store, a full disk or a refused file may serve a later
+    /// request, as [`Self::load`] and [`Self::save`] open afresh after any
+    /// error.
+    pub fn unusable_after(error: &StoreError) -> bool {
+        use rusqlite::ErrorCode;
+
+        match error {
+            StoreError::UnsupportedSchema { .. } | StoreError::MutexPoisoned => true,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _)) => matches!(
+                error.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ),
+            _ => false,
+        }
+    }
+
     fn with<T>(&self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
         let mut connection = self
             .connection
@@ -257,9 +275,30 @@ mod tests {
             .unwrap()
             .pragma_update(None, "user_version", SCHEMA + 1)
             .unwrap();
-        assert!(matches!(
-            PullRequestMemoryStore::at(&path).load(),
-            Err(StoreError::UnsupportedSchema { .. })
-        ));
+        let refused = PullRequestMemoryStore::at(&path).load().unwrap_err();
+        assert!(matches!(refused, StoreError::UnsupportedSchema { .. }));
+        assert!(PullRequestMemoryStore::unusable_after(&refused));
+    }
+
+    #[test]
+    fn a_busy_or_full_store_is_asked_again() {
+        let failure = |code| {
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                None,
+            ))
+        };
+        for code in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_FULL,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+        ] {
+            assert!(!PullRequestMemoryStore::unusable_after(&failure(code)));
+        }
+        assert!(PullRequestMemoryStore::unusable_after(&failure(
+            rusqlite::ffi::SQLITE_NOTADB
+        )));
     }
 }
