@@ -749,6 +749,121 @@ fn a_new_rate_limit_ends_an_outage_but_a_near_reset_backs_off() {
     }
 }
 
+#[test]
+fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
+    use crate::repository::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
+    };
+
+    /// Answers the batched query with every asked number but 13, an issue,
+    /// and `gh pr view` with the one pull request asked.
+    #[derive(Default)]
+    struct Forge(Mutex<Vec<String>>);
+    impl ProcessExecutor for Forge {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            _: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let arguments = command
+                .arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            self.0.lock().unwrap().push(arguments.join(" "));
+            let pull_request = |number: u64| {
+                serde_json::json!({
+                    "number": number, "title": format!("PR {number}"), "state": "MERGED",
+                    "isDraft": false, "headRefName": format!("b{number}"), "headRefOid": "abc",
+                    "baseRefName": "main", "updatedAt": "2026-11-01T00:00:00Z",
+                    "url": format!("https://github.com/me/repo/pull/{number}"),
+                    "headRepository": {"name": "repo", "owner": {"login": "me"}},
+                    "headRepositoryOwner": {"login": "me"},
+                })
+            };
+            let stdout = if arguments.first().map(String::as_str) == Some("api") {
+                let mut repository = serde_json::Map::new();
+                let mut errors = Vec::new();
+                for (name, number) in arguments
+                    .iter()
+                    .filter_map(|argument| argument.split_once('='))
+                    .filter(|(name, _)| name.starts_with('p') && name[1..].parse::<u8>().is_ok())
+                {
+                    let number = number.parse::<u64>().unwrap();
+                    if number == 13 {
+                        errors.push(
+                            serde_json::json!({"type": "NOT_FOUND", "path": ["repository", name]}),
+                        );
+                        repository.insert(name.into(), serde_json::Value::Null);
+                    } else {
+                        repository.insert(name.into(), pull_request(number));
+                    }
+                }
+                let mut body = serde_json::json!({"data": {"repository": repository}});
+                if !errors.is_empty() {
+                    body["errors"] = errors.into();
+                }
+                body
+            } else {
+                pull_request(arguments[2].parse().unwrap())
+            };
+            let success = stdout.get("errors").is_none();
+            Ok(ProcessOutput {
+                success,
+                exit_code: Some(i32::from(!success)),
+                signal: None,
+                stdout: stdout.to_string().into_bytes(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    let forge = Arc::new(Forge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    // More mentions than single reads in a pass, and one pull request the
+    // conversation worked on.
+    let lookups = (10..30)
+        .map(|number| (Relation::Mentioned, Lookup::PullRequest(key("me", number))))
+        .chain([(Relation::Pushed, Lookup::PullRequest(key("me", 7)))]);
+    polling::with_scope("conversation-batched-mentions-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(commands.len(), 2, "{commands:#?}");
+    assert!(commands[0].contains("query CagentsPullRequestsByNumber("));
+    // What the conversation worked on is still read with its checks.
+    assert!(commands[1].starts_with("pr view 7 "));
+    let state = work.conversations();
+    assert_eq!(state.observed.len(), 21);
+    assert!(state.observed[&key("me", 13)].missing);
+    for number in (10..30).filter(|&number| number != 13) {
+        let read = &state.observed[&key("me", number)];
+        assert_eq!(
+            read.pull_request.as_ref().unwrap().state,
+            PullRequestState::Merged
+        );
+        assert!(read.observed_at_unix_ms.is_some());
+    }
+    assert!(state.forge_error.is_none());
+}
+
+#[test]
+fn reads_no_watch_names_are_kept_up_to_a_limit_newest_first() {
+    let mut state = State::default();
+    let now = Instant::now();
+    for number in 0..KEPT_OBSERVED as u64 + 10 {
+        let mut read = observed_now(&listed(number, "b", "MERGED"), 1, None);
+        read.checked = Some(now + Duration::from_millis(number));
+        state.observed.insert(key("me", number), read);
+    }
+    state.prune_caches();
+    assert_eq!(state.observed.len(), KEPT_OBSERVED);
+    assert!(!state.observed.contains_key(&key("me", 9)));
+    assert!(state.observed.contains_key(&key("me", 10)));
+}
+
 /// A transcript file in a directory owned by its test.
 struct Transcript {
     path: PathBuf,
@@ -2105,9 +2220,15 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
         assert!(
             state.watched[&closing_chat]
                 .references
-                .contains_key(&Reference::PullRequest(closing_pr))
+                .contains_key(&Reference::PullRequest(closing_pr.clone()))
         );
-        assert_eq!(state.observed.keys().collect::<Vec<_>>(), [&shared_pr]);
+        // A read no watch names is kept, so the chat lists it at once when
+        // it is watched again; the branch, which says nothing by itself,
+        // goes.
+        assert_eq!(
+            state.observed.keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([&closing_pr, &shared_pr])
+        );
         assert_eq!(state.branches.keys().collect::<Vec<_>>(), [&shared_branch]);
     }
     assert!(closing_snapshot.upgrade().is_none());
@@ -2117,17 +2238,13 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
     );
     work.unwatch_conversation(2);
     work.conversation_pass(&host, &mut files);
-    assert_eq!(
-        work.conversations().observed.keys().collect::<Vec<_>>(),
-        [&shared_pr]
-    );
     work.conversations()
         .watched
         .get_mut(&remaining_chat)
         .unwrap()
         .unwatched_since = Some(Instant::now() - KEPT_UNWATCHED);
     work.conversation_pass(&host, &mut files);
-    assert!(work.conversations().observed.is_empty());
+    assert_eq!(work.conversations().observed.len(), 2);
     assert!(work.conversations().branches.is_empty());
     drop(work);
 

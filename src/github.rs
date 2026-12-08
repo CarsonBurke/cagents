@@ -30,6 +30,7 @@ pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+mod numbered;
 pub mod polling;
 pub use crate::github_status as pr_status;
 pub mod review_actions;
@@ -41,6 +42,7 @@ mod work;
 pub use authored::AuthoredPullRequests;
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{Revalidation, checks_settling};
+pub use numbered::{NumberedPullRequest, PULL_REQUEST_NUMBER_BATCH};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
 pub use sidebar::{
