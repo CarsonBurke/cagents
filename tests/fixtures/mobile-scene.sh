@@ -281,7 +281,7 @@ JSON
 {"type":"control_request","request_id":"m-flags-@TURN@","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"m-flags-tool-@TURN@","input":{"command":"./scripts/soak --target staging --minutes 9","description":"Run the staging soak test","timeout":600000,"dangerouslyDisableSandbox":true,"run_in_background":true}}}
 {"_sleep":3600}
 JSON
-    chat billing-service "Soak test" "Soak-test the staging billing API"
+    chat billing-service "Stripe webhooks" "Soak-test the staging billing API"
     rm -f -- "$frames"
 }
 
