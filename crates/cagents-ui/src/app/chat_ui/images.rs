@@ -74,49 +74,74 @@ impl Cagents {
             }),
             External::Device(path) => self.open_device_file_in_system(path),
             External::Stored { reference, remote } => {
-                let label = reference.label();
-                // Reading from the device can take a moment; this computer's
-                // own store answers before a notice could be read.
-                let notice = remote.then(|| {
-                    let id = uuid::Uuid::new_v4();
-                    let device = crate::device::selected()
-                        .map_or_else(|| "the device".to_owned(), |device| device.name.clone());
-                    self.status = Some(TransientNotice::progress(
-                        NoticeKey::StoredImageOpen(id),
-                        format!("Opening {label} from {device}…"),
-                    ));
-                    id
-                });
-                cosmic::task::future(async move {
-                    let result =
-                        tokio::task::spawn_blocking(move || stored_copy::keep(&reference, remote))
-                            .await
-                            .unwrap_or_else(|error| Err(format!("the copy stopped: {error}")));
-                    Message::StoredImageKept {
-                        label,
-                        notice,
-                        result,
-                    }
-                })
+                self.open_stored_image_in_system(reference, remote)
             }
         }
+    }
+
+    /// Opens an image the app stores itself in another app: reads it
+    /// through its receipt off the UI thread, on the device when `remote`,
+    /// keeps a private copy here and hands that to the system's opener.
+    /// Pressing again while it is on its way starts nothing new.
+    fn open_stored_image_in_system(
+        &mut self,
+        reference: chat::ImageReference,
+        remote: bool,
+    ) -> Task<Message> {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        let digest = reference.sha256.clone();
+        if let Some(notice) = self.stored_image_opens.get(&digest) {
+            // Already on its way: say again how it is going, in case its
+            // notice was dismissed.
+            if let Some(notice) = notice {
+                self.status = Some(notice.clone());
+            }
+            return Task::none();
+        }
+        let label = reference.label();
+        // Reading from the device can take a moment; this computer's own
+        // store answers before a notice could be read.
+        let notice = remote.then(|| {
+            let device = crate::device::selected()
+                .map_or_else(|| "the device".to_owned(), |device| device.name.clone());
+            TransientNotice::progress(
+                NoticeKey::StoredImageOpen(digest.clone()),
+                format!("Opening {label} from {device}…"),
+            )
+        });
+        if let Some(notice) = &notice {
+            self.status = Some(notice.clone());
+        }
+        self.stored_image_opens.insert(digest.clone(), notice);
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || stored_copy::keep(&reference, remote))
+                .await
+                .unwrap_or_else(|error| Err(format!("The copy stopped: {error}.")));
+            Message::StoredImageKept {
+                label,
+                digest,
+                result,
+            }
+        })
     }
 
     /// A stored image's copy for another app is ready, or why it isn't.
     pub(in crate::app) fn stored_image_kept(
         &mut self,
         label: String,
-        notice: Option<uuid::Uuid>,
+        digest: String,
         result: Result<PathBuf, String>,
     ) -> Task<Message> {
-        if let Some(id) = notice {
-            self.resolve_notice(NoticeKey::StoredImageOpen(id));
+        if self.stored_image_opens.remove(&digest).flatten().is_some() {
+            self.resolve_notice(NoticeKey::StoredImageOpen(digest));
         }
         match result {
             Ok(copy) => self.hand_to_system_as(&copy, label, false),
             Err(error) => {
                 self.status = Some(TransientNotice::error(format!(
-                    "Couldn't open {label} in another app: {error}"
+                    "Couldn't open {label} in another app. {error}"
                 )));
                 Task::none()
             }
@@ -407,7 +432,7 @@ fn managed_bytes(
         request(crate::device_service::Operation::ReadImageAsset { reference: reference.clone() })
             .and_then(|reply| match reply {
                 crate::device_service::Reply::Image(bytes) if bytes.len() <= crate::device_service::MAX_DEVICE_IMAGE_BYTES => Ok(bytes),
-                _ => Err("The selected device did not return a supported image preview. If it runs another cagents version, update it from the device banner or with `cagents device update`.".into()),
+                _ => Err("The selected device did not return this image in a form this version reads. If it runs another cagents version, update it from the device banner or with `cagents device update`.".into()),
             })
     } else {
         chat::attachment_assets::read(reference, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
@@ -1764,8 +1789,8 @@ fn primary_chord(key: &str) -> String {
     format!("{}+{key}", crate::settings::ModifierNames::CURRENT.primary)
 }
 
-/// Why Open in another app can't be pressed: the picture came inside the
-/// conversation or the draft, or from a path the viewer can't hand on.
+/// Why Open in another app can't be pressed: the picture came inline, with
+/// no file or stored copy, or from a path the viewer can't hand on.
 const NO_EXTERNAL_FILE: &str = "This image has no file another app can open";
 
 /// The zoom range, relative to the picture fitted to the viewer.
@@ -2496,7 +2521,7 @@ mod tests {
         app.system_url_opener =
             cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
         let copy = PathBuf::from("/cache/opened-images/picture.png");
-        let task = app.stored_image_kept("Image 3".into(), None, Ok(copy.clone()));
+        let task = app.stored_image_kept("Image 3".into(), "0".repeat(64), Ok(copy.clone()));
         let messages = crate::app::tests::current_thread_runtime().block_on(async {
             use iced::futures::StreamExt;
             let mut messages = Vec::new();
@@ -2518,20 +2543,38 @@ mod tests {
             [Message::SystemFileOpened { name, in_dialog: false, result: Ok(()) }] if name == "Image 3"
         ));
 
-        let id = uuid::Uuid::new_v4();
-        app.status = Some(TransientNotice::progress(
-            crate::app::NoticeKey::StoredImageOpen(id),
-            "Opening Image 3 from the device…",
-        ));
+        // A picture read from the device says so until its copy is kept,
+        // and pressing again meanwhile starts nothing new.
+        let reference = chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            number: 3,
+            device: uuid::Uuid::new_v4(),
+            name: "sketch.png".into(),
+            sha256: "1".repeat(64),
+            extension: "png".into(),
+        };
+        let digest = reference.sha256.clone();
+        drop(app.open_stored_image_in_system(reference.clone(), true));
+        let progress = app.status.clone().expect("a progress notice");
+        assert_eq!(
+            progress.key,
+            Some(crate::app::NoticeKey::StoredImageOpen(digest.clone()))
+        );
+        assert!(progress.message.starts_with("Opening Image 3 from "));
+        app.status = None;
+        drop(app.open_stored_image_in_system(reference, true));
+        assert_eq!(app.stored_image_opens.len(), 1, "one open at a time");
+        assert_eq!(app.status, Some(progress), "the dismissed notice returns");
         drop(app.stored_image_kept(
             "Image 3".into(),
-            Some(id),
-            Err("it doesn't match the image the conversation stored.".into()),
+            digest,
+            Err("It doesn't match the image the conversation stored.".into()),
         ));
+        assert!(app.stored_image_opens.is_empty());
         assert_eq!(
             app.status.as_ref().map(|notice| notice.message.as_str()),
             Some(
-                "Couldn't open Image 3 in another app: it doesn't match the image the conversation stored."
+                "Couldn't open Image 3 in another app. It doesn't match the image the conversation stored."
             )
         );
         assert!(opened.lock().unwrap().len() == 1, "nothing else opens");

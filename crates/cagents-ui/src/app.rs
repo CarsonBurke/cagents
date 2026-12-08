@@ -491,9 +491,9 @@ enum NoticeKey {
     /// Saving this copy of a device file, open in this computer's app, back
     /// to the device.
     DeviceCopy(uuid::Uuid),
-    /// Opening an image the app stores itself, read from the device, in
-    /// another app.
-    StoredImageOpen(uuid::Uuid),
+    /// Opening the image the app stores itself with this digest, read
+    /// from the device, in another app.
+    StoredImageOpen(String),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
@@ -4505,10 +4505,10 @@ pub enum Message {
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
     /// A copy of an image the app stores itself was kept for another app to
-    /// open, or why it wasn't: the image's label and its progress notice.
+    /// open, or why it wasn't: the image's label and digest.
     StoredImageKept {
         label: String,
-        notice: Option<uuid::Uuid>,
+        digest: String,
         result: Result<PathBuf, String>,
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
@@ -5506,6 +5506,9 @@ pub struct Cagents {
     /// Device files open in this computer's app whose saves go back to the
     /// device.
     device_copies: HashMap<uuid::Uuid, device_copy::EditedCopy>,
+    /// Images the app stores itself being copied for another app, by
+    /// digest, with the progress notice of one read from the device.
+    stored_image_opens: HashMap<String, Option<TransientNotice>>,
     /// Compositor scale, before the user's interface scale multiplier.
     window_scale_factor: f32,
     /// Starts at an estimate, because the pane density and the strip's viewport
@@ -18206,6 +18209,7 @@ impl Application for Cagents {
             system_url_opener: file_manager::SystemUrlOpener::default(),
             device_file_opens: HashMap::new(),
             device_copies: HashMap::new(),
+            stored_image_opens: HashMap::new(),
             window_scale_factor,
             window_width: 1_600.0,
             window_height: 900.0,
@@ -21091,9 +21095,9 @@ impl Cagents {
             Message::DeviceCopy(event) => self.update_device_copy(event),
             Message::StoredImageKept {
                 label,
-                notice,
+                digest,
                 result,
-            } => self.stored_image_kept(label, notice, result),
+            } => self.stored_image_kept(label, digest, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),

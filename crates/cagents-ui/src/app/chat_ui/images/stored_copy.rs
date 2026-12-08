@@ -27,7 +27,7 @@ pub(super) fn keep(reference: &chat::ImageReference, remote: bool) -> Result<Pat
     reference.validate()?;
     let bytes = managed_bytes(reference, remote, crate::device_service::request)?;
     let directory = crate::instance::project_dirs()
-        .ok_or("This computer has no cache folder to keep the image in.")?
+        .ok_or("This computer has no cache folder to keep a copy in.")?
         .cache_dir()
         .join(DIRECTORY);
     keep_in(&directory, reference, &bytes, SystemTime::now())
@@ -48,23 +48,24 @@ fn keep_in(
     let limit = crate::device_service::MAX_DEVICE_IMAGE_BYTES;
     if bytes.len() > limit {
         return Err(format!(
-            "it is larger than the {} MiB an image may be.",
+            "It is larger than the {} MiB an image may be.",
             limit / (1024 * 1024)
         ));
     }
     let digest = format!("{:x}", sha2::Sha256::digest(bytes));
     if digest != reference.sha256 {
-        return Err("it doesn't match the image the conversation stored.".into());
+        return Err("It doesn't match the image the conversation stored.".into());
     }
     let extension = match image::guess_format(bytes) {
         Ok(image::ImageFormat::Png) => "png",
         Ok(image::ImageFormat::Jpeg) => "jpg",
         Ok(image::ImageFormat::Gif) => "gif",
         Ok(image::ImageFormat::WebP) => "webp",
-        _ => return Err("it isn't a PNG, JPEG, GIF or WebP image.".into()),
+        _ => return Err("It isn't a PNG, JPEG, GIF or WebP image.".into()),
     };
-    let storage =
-        |error: std::io::Error| format!("couldn't keep a copy in {}: {error}", directory.display());
+    let storage = |error: std::io::Error| {
+        format!("Couldn't keep a copy in {}: {error}.", directory.display())
+    };
     crate::secure_file::prepare_private_directory(directory).map_err(storage)?;
     let copy = directory.join(format!("{digest}.{extension}"));
     if holds(&copy, bytes) {
@@ -79,12 +80,16 @@ fn keep_in(
     Ok(copy)
 }
 
-/// Whether `copy` is a file of ours holding exactly `bytes`. One the app
-/// that opened it replaced or changed is written again.
+/// Whether `copy` is a read-only file of ours holding exactly `bytes`. One
+/// the app that opened it replaced, changed or made writable is written
+/// again.
 fn holds(copy: &Path, bytes: &[u8]) -> bool {
-    std::fs::symlink_metadata(copy)
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() == bytes.len() as u64)
-        && std::fs::read(copy).is_ok_and(|held| held == bytes)
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::symlink_metadata(copy).is_ok_and(|metadata| {
+        metadata.is_file()
+            && metadata.permissions().mode() & 0o777 == 0o400
+            && metadata.len() == bytes.len() as u64
+    }) && std::fs::read(copy).is_ok_and(|held| held == bytes)
 }
 
 /// Writes `bytes` to a new read-only file beside `copy`, then puts it in
@@ -244,6 +249,22 @@ mod tests {
         std::fs::write(&again, b"edited").unwrap();
         let restored = keep_in(cache.path(), &reference, &bytes, later).unwrap();
         assert_eq!(std::fs::read(&restored).unwrap(), bytes);
+        assert_eq!(mode(&restored), 0o400);
+        // Nor one changed in place with the same length,
+        use std::os::unix::fs::PermissionsExt;
+        let set_mode = |mode| {
+            std::fs::set_permissions(&restored, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let mut flipped = bytes.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        set_mode(0o600);
+        std::fs::write(&restored, &flipped).unwrap();
+        set_mode(0o400);
+        keep_in(cache.path(), &reference, &bytes, later).unwrap();
+        assert_eq!(std::fs::read(&restored).unwrap(), bytes);
+        // or the same bytes made writable to others.
+        set_mode(0o644);
+        keep_in(cache.path(), &reference, &bytes, later).unwrap();
         assert_eq!(mode(&restored), 0o400);
         // Nor does a link put in its place.
         std::fs::remove_file(&restored).unwrap();
