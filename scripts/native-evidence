@@ -307,6 +307,15 @@ zig_executable() (
         -e 's/^[[:space:]]*\.zig_exe[[:space:]]*=[[:space:]]*"\([^"]*\)",\{0,1\}[[:space:]]*$/\1/p'
 )
 
+build_manifest() {
+    local checkout=$1 revision=$2 package=$3
+    if [ -n "$revision" ]; then
+        git -C "$checkout" show "$revision:crates/$package/Cargo.toml" 2>/dev/null
+    else
+        cat -- "$checkout/crates/$package/Cargo.toml" 2>/dev/null
+    fi
+}
+
 # What `build` compiles, and all a session's cargo accepts, for the lane in $1:
 # browserless, integrated for the UI with the embedded browser, or cef for
 # that UI with the CEF browser host beside it, in the
@@ -315,19 +324,19 @@ zig_executable() (
 # before side may predate any option. A real-runner test fails if they drift.
 # Older checkouts build the CLI, daemon or UI from the root package.
 build_arguments() {
-    local lane=${1:-browserless} checkout=${2:-.} ui
+    local lane=${1:-browserless} checkout=${2:-.} revision=${3:-} ui manifest
     local common='--locked --profile dev-runtime --no-default-features --features'
-    if [ -e "$checkout/crates/cagents-cli/Cargo.toml" ]; then
+    if build_manifest "$checkout" "$revision" cagents-cli >/dev/null; then
         printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents'
     else
         printf '%s\n' "$common development --bin cagents"
     fi
-    if [ -e "$checkout/crates/cagents-host/Cargo.toml" ]; then
+    if build_manifest "$checkout" "$revision" cagents-host >/dev/null; then
         printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-host --features development --bin cagentsd'
     else
         printf '%s\n' "$common development,host --bin cagentsd"
     fi
-    if [ -e "$checkout/crates/cagents-ui/Cargo.toml" ]; then
+    if manifest=$(build_manifest "$checkout" "$revision" cagents-ui); then
         ui='--locked --profile dev-runtime -p cagents-ui --features development'
         [ "$lane" = browserless ] || ui+=',integrated-browser'
     elif [ "$lane" != browserless ]; then
@@ -337,7 +346,7 @@ build_arguments() {
     fi
     printf '%s\n' "$ui --bin cagents-ui"
     # Dictation's helper, beside the UI that starts it, once the UI does.
-    if grep -qs '^cagents-dictate *=' "$checkout/crates/cagents-ui/Cargo.toml"; then
+    if grep -q '^cagents-dictate *=' <<<"$manifest"; then
         printf '%s\n' '--locked --profile dev-runtime -p cagents-dictate --features engine --bin cagents-dictate'
     fi
     if [ "$lane" = cef ]; then
@@ -383,9 +392,11 @@ main_build_of() {
 }
 
 write_build_record() {
-    local target=$1 checkout=$2 zig=$3 cargo_bin=$4 revision=$5 lane=$6 record
+    local target=$1 checkout=$2 zig=$3 cargo_bin=$4 revision=$5 lane=$6 origin=${7:-} record
     record=$(mktemp -- "$target/.evidence-source.XXXXXXXX") || die "could not stage the build record in $target"
-    if ! printf '%s\n' "$checkout" "$zig" "$cargo_bin" "$revision" "lane $lane" >"$record" ||
+    local provenance="lane $lane"
+    [ -z "$origin" ] || provenance+=$'\n'"$origin"
+    if ! printf '%s\n' "$checkout" "$zig" "$cargo_bin" "$revision" "$provenance" >"$record" ||
         ! mv -f -- "$record" "$target/evidence-source"; then
         rm -f -- "$record"
         die "could not write the build record in $target"
@@ -456,17 +467,41 @@ take_built() {
     fi
     [ "$(source_state "$checkout")" = "$revision" ] ||
         die "$checkout changed while its executables were taken; build it again"
-    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" browserless
+    local origin=
+    [ "$how" != copy ] || origin=sentinel
+    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" browserless "$origin"
     exec 7>&-
 }
 
+# Reuse the copy a previous pair took from the sentinel even if the sentinel
+# has since evicted its own copy. A separately compiled build has no marker.
+reuse_main_build() (
+    local side=$1 checkout=$2 zig=$3 cargo_bin=$4 target=$5 executable
+    local -a recorded
+    lock_build_side "$side"
+    [ -d "$target" ] || return 1
+    exec 8<"$target"
+    [ -f "$target/evidence-source" ] || return 1
+    mapfile -t recorded <"$target/evidence-source" || return 1
+    [ "${recorded[6]-}" = sentinel ] &&
+        [ "${recorded[0]}" = "$checkout" ] &&
+        [ "${recorded[1]}" = "$zig" ] &&
+        [ "${recorded[2]}" = "$cargo_bin" ] &&
+        [ "${recorded[3]}"$'\n'"${recorded[4]}" = "$(source_state "$checkout")" ] || return 1
+    while IFS= read -r executable; do
+        [ -f "$target/dev-runtime/$executable" ] && [ -x "$target/dev-runtime/$executable" ] || return 1
+    done < <(built_executables "$checkout")
+    printf 'reused %s at %s from this task\n' "$side" "${recorded[3]}"
+)
+
 cmd_build() {
-    local side=${1:-} checkout=${2:-} lane=browserless executables=''
+    local side=${1:-} checkout=${2:-} lane=browserless executables='' reuse_main=false
     require_side "$side"
     [ -n "$checkout" ] || die 'build needs a checkout' 2
     shift 2
     while [ "$#" -gt 0 ]; do
         case $1 in
+            --reuse-main) reuse_main=true; shift ;;
             --integrated) lane=integrated; shift ;;
             --cef) lane=cef; shift ;;
             --executables)
@@ -522,6 +557,10 @@ cmd_build() {
             rmdir -- "$executables" 2>/dev/null || :
         fi
         printf 'took %s at %s from %s\n' "$side" "$(git -C "$checkout" rev-parse HEAD)" "$executables"
+        return
+    fi
+    if [ "$reuse_main" = true ] && [ "$lane" = browserless ] && ! build_environment_changed &&
+        reuse_main_build "$side" "$checkout" "$zig" "${cargo_path%/*}" "$target"; then
         return
     fi
     local prebuilt
@@ -2288,7 +2327,7 @@ cmd_status() {
 # What build compiles, for builds made elsewhere: in the caller's own checkout
 # by native-evidence-remote, and of main by scripts/main-build-sentinel.
 if [ "${1:-}" = __build-arguments ]; then
-    build_arguments
+    build_arguments browserless . "${2:-}"
     exit 0
 fi
 
