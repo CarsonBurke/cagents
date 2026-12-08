@@ -45,7 +45,8 @@ pub(super) struct EditedCopy {
     /// The watch is down, and the window's notices say so.
     unwatched: bool,
     /// Keeps other windows off the copy while this one watches it.
-    _hold: Arc<std::fs::File>,
+    /// Mutating workers keep their own reference if the window closes.
+    hold: Arc<std::fs::File>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,15 +315,22 @@ fn watch(
 /// Looks at startup and again while the window is running. A scan never
 /// overlaps the previous one, and empty scans need no application update.
 fn left_copies(
-    scan: impl Fn() -> Vec<copy_edits::Left> + Clone + Send + 'static,
+    mut scan: impl FnMut() -> Vec<copy_edits::Left> + Send + 'static,
     interval: Duration,
 ) -> impl cosmic::iced::futures::Stream<Item = Event> {
     use cosmic::iced::futures::SinkExt;
     cosmic::iced::stream::channel(1, async move |mut output| {
         loop {
-            if let Ok(left) = tokio::task::spawn_blocking(scan.clone()).await
-                && !left.is_empty()
-            {
+            let Ok((next, left)) = tokio::task::spawn_blocking(move || {
+                let left = scan();
+                (scan, left)
+            })
+            .await
+            else {
+                return;
+            };
+            scan = next;
+            if !left.is_empty() {
                 let left = left
                     .into_iter()
                     .map(|left| LeftCopy {
@@ -344,7 +352,8 @@ fn left_copies(
 
 fn watch_left(&device: &&'static str) -> cosmic::iced::futures::stream::BoxStream<'static, Event> {
     use cosmic::iced::futures::StreamExt;
-    left_copies(move || copy_edits::left(device), LEFT_COPY_INTERVAL).boxed()
+    let mut recovery = copy_edits::Recovery::new(device);
+    left_copies(move || recovery.scan_local(), LEFT_COPY_INTERVAL).boxed()
 }
 
 /// Sends `content` from `record`'s base, and, when the device refuses it or
@@ -466,7 +475,7 @@ impl Cagents {
                 dirty: false,
                 resends: 0,
                 unwatched: false,
-                _hold: writable.hold,
+                hold: writable.hold,
             },
         );
         id
@@ -730,9 +739,11 @@ impl Cagents {
         }
         let path = copy.copy.clone();
         let record = copy.record.clone();
+        let hold = Arc::clone(&copy.hold);
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
+                    let _hold = hold;
                     let sent = send(&path, &record, &content);
                     (content, sent)
                 })
@@ -841,11 +852,15 @@ impl Cagents {
         // The copy as the person chose against it: a save since stays.
         let chosen_against = copy.local.digest();
         let path = copy.copy.clone();
+        let hold = Arc::clone(&copy.hold);
         Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || keep_device(&path, record, chosen_against))
-                    .await
-                    .unwrap_or_else(|error| Replaced::Failed(error.to_string()))
+                tokio::task::spawn_blocking(move || {
+                    let _hold = hold;
+                    keep_device(&path, record, chosen_against)
+                })
+                .await
+                .unwrap_or_else(|error| Replaced::Failed(error.to_string()))
             },
             move |replaced| cosmic::Action::App(Message::DeviceCopy(Event::Replaced(id, replaced))),
         )
@@ -910,9 +925,11 @@ impl Cagents {
         };
         let path = copy.copy.clone();
         let record = copy.record.clone();
+        let hold = Arc::clone(&copy.hold);
         Task::perform(
             async move {
                 let _ = tokio::task::spawn_blocking(move || {
+                    let _hold = hold;
                     copy_edits::save_record(folder(&path), &record)
                 })
                 .await;
