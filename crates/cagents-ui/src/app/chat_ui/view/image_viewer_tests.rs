@@ -6,7 +6,7 @@ use super::super::tests::{chat_runtime, draft_chat, live_chat, task_focuses};
 use super::*;
 use crate::app::chat_ui::test_support::{laid_out, texts};
 use crate::app::dialog_ui::tests::{key_control, key_press};
-use images::{Gallery, ViewerHost, viewer_focus};
+use images::{External, Gallery, ViewerHost, viewer_focus};
 use keyboard::key::Named;
 
 /// Shows `count` more decoded images in `runtime`'s transcript, after any it
@@ -948,20 +948,36 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
     ] {
         assert!(!find(&shown, label).1, "{label} is enabled: {shown:?}");
     }
-    // A draft's attachment is the app's own stored copy, which it hands to
-    // no other app, and the control says so instead of looking broken.
-    let attachment = Gallery::attachment(
+    // A draft's attachment the app stores itself opens in another app from
+    // a copy of its verified bytes.
+    chat::attachment_assets::with_test_image(|stored| {
+        let attachment = Gallery::attachment(
+            None,
+            stored.clone(),
+            iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+        );
+        assert!(matches!(
+            attachment.external(),
+            Some(External::Stored { reference, .. }) if Some(&reference) == stored.reference.as_ref()
+        ));
+        let (_, disabled, _) = find(&buttons(&attachment, runtime.target), "Open in another app");
+        assert!(!disabled, "a stored image opens in another app");
+    });
+    // A draft's image with no stored copy has only the draft's path, which
+    // it hands to no other app, and the control says so instead of looking
+    // broken.
+    let fileless = Gallery::attachment(
         None,
         chat::Attachment::file("/fixture/picture.png"),
         iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
     );
-    assert!(attachment.external().is_none());
+    assert!(fileless.external().is_none());
     let (_, disabled, description) =
-        find(&buttons(&attachment, runtime.target), "Open in another app");
+        find(&buttons(&fileless, runtime.target), "Open in another app");
     assert!(disabled);
     assert_eq!(
         description.as_deref(),
-        Some("Cagents keeps its own copy of this image, which opens only here")
+        Some("This image has no file another app can open")
     );
 }
 

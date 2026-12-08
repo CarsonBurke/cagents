@@ -10230,7 +10230,7 @@ fn a_jump_into_stale_diagnostics_is_refused() {
 }
 
 /// A current-thread Tokio runtime, entered or blocked on by the test.
-fn current_thread_runtime() -> tokio::runtime::Runtime {
+pub(super) fn current_thread_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

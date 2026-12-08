@@ -491,6 +491,9 @@ enum NoticeKey {
     /// Saving this copy of a device file, open in this computer's app, back
     /// to the device.
     DeviceCopy(uuid::Uuid),
+    /// Opening an image the app stores itself, read from the device, in
+    /// another app.
+    StoredImageOpen(uuid::Uuid),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
@@ -4501,6 +4504,13 @@ pub enum Message {
     /// A device file's copy, open in this computer's app, changed, or its
     /// save back to the device came to something.
     DeviceCopy(device_copy::Event),
+    /// A copy of an image the app stores itself was kept for another app to
+    /// open, or why it wasn't: the image's label and its progress notice.
+    StoredImageKept {
+        label: String,
+        notice: Option<uuid::Uuid>,
+        result: Result<PathBuf, String>,
+    },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<(), String>),
@@ -21079,6 +21089,11 @@ impl Cagents {
             }
             Message::DeviceFileFetched(id, result) => self.device_file_fetched(id, result),
             Message::DeviceCopy(event) => self.update_device_copy(event),
+            Message::StoredImageKept {
+                label,
+                notice,
+                result,
+            } => self.stored_image_kept(label, notice, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
