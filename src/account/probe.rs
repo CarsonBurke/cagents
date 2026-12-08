@@ -9,7 +9,7 @@
 //! private endpoint. The provider CLI still owns login and credential refresh.
 //!
 //! A probe runs on the async runtime, never the interface thread. It is
-//! bounded in time ([`TIMEOUT`]) and in how much output it will read
+//! bounded in time and in how much output it will read
 //! ([`OUTPUT_LIMIT`]); the CLI's stderr is discarded; and nothing it was sent
 //! or printed, nor its environment, is logged, because those carry the
 //! account's identity. The child is started in its own process group and the
@@ -52,7 +52,7 @@ mod reset_contract_tests;
 mod reset_transport;
 pub use reset_consume::consume;
 
-/// How long a probe may take in total.
+/// The standard deadline for one provider read or a bounded account operation.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of a CLI's stdout a probe reads before giving up on it.
 pub const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
@@ -138,15 +138,23 @@ pub use super::observations::{Outcome, cli_name};
 /// [`STALE_AFTER`] is returned instead of probing again, as is one whose
 /// inputs have not changed, for a provider that reports no usage figures
 /// (see [`inputs`]). Explicit refreshes
-/// wait for an in-flight reader within [`TIMEOUT`], then take a fresh reading:
+/// wait for an in-flight reader within the provider's deadline and take a fresh reading:
 /// a read that started before a reset cannot establish its resulting state.
 pub async fn run(account: Account, cache: Option<Cache>, force: bool) -> Outcome {
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
     if force {
-        run_forced(account, cache, second_home, TIMEOUT).await
+        let timeout = probe_timeout(account.provider, Reuse::Never);
+        run_forced(account, cache, second_home, timeout).await
     } else {
         run_reading(account, cache, Reuse::Reading, second_home, None).await
     }
+}
+
+/// Refreshes one account inside a caller's budget for several account reads.
+#[cfg(feature = "host")]
+pub async fn run_with_standard_deadline(account: Account, cache: Option<Cache>) -> Outcome {
+    let second_home = second_home(&account, &|name| std::env::var(name).ok());
+    run_forced(account, cache, second_home, TIMEOUT).await
 }
 
 /// Asks who is signed in to `account`, for callers that use only the
@@ -168,6 +176,16 @@ enum Reuse {
     Reading,
     /// Any recent answer, for a caller that uses only the identity.
     Login,
+}
+
+fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
+    // Full Claude reads have two serial CLI stages. Identity comparisons
+    // inside account lifecycle requests keep their standard deadline.
+    if provider == Provider::Claude && reuse != Reuse::Login {
+        2 * TIMEOUT
+    } else {
+        TIMEOUT
+    }
 }
 
 async fn run_forced(
@@ -235,7 +253,8 @@ async fn run_reading(
         }) => (program, key, lock, fingerprint),
         Err(_) => return Outcome::Failed("The probe could not be prepared".into()),
     };
-    let probe_deadline = Instant::now() + TIMEOUT;
+    let timeout = probe_timeout(account.provider, reuse);
+    let probe_deadline = Instant::now() + timeout;
     let result_deadline = force_deadline.map_or(probe_deadline, |limit| limit.min(probe_deadline));
     let probed = tokio::time::timeout_at(
         probe_deadline,
@@ -254,7 +273,7 @@ async fn run_reading(
             return Outcome::Failed(format!(
                 "{} did not answer within {} seconds",
                 cli_name(account.provider),
-                TIMEOUT.as_secs()
+                timeout.as_secs()
             ));
         }
     };
@@ -1563,8 +1582,8 @@ fn logout_command(
     Ok(command)
 }
 
-/// Claude Code: `claude auth status --json` for the identity, and the
-/// stream-json `get_usage` control request for the limits, concurrently.
+/// Claude Code: `claude auth status --json` for the identity, then the
+/// stream-json `get_usage` control request for the limits.
 ///
 /// The usage session starts with no setting sources, no MCP servers, no
 /// slash commands and no session persistence: it only ever answers two
@@ -1690,7 +1709,7 @@ async fn read_claude_cli(
     let mut status = command_with_path(account, program, search_path);
     status.args(["auth", "status", "--json"]);
     let usage = claude_usage_command(account, program, search_path);
-    join_claude(run_json(status), claude_usage(usage)).await
+    read_claude_observations(run_json(status), claude_usage(usage)).await
 }
 
 fn claude_usage_command(account: &Account, program: &Path, search_path: Option<&OsStr>) -> Command {
@@ -1845,11 +1864,18 @@ fn dispute(
         })
 }
 
-async fn join_claude(
+async fn read_claude_observations(
     status: impl std::future::Future<Output = Result<Observed<Value>, String>>,
     usage: impl std::future::Future<Output = Result<ClaudeSession, String>>,
 ) -> Result<Probed, String> {
-    let (status, usage) = tokio::join!(status, usage);
+    // Both commands use the same provider home. Let the status process exit
+    // and clean up its process group before the usage process starts.
+    let status = tokio::time::timeout(TIMEOUT, status)
+        .await
+        .map_err(|_| "Claude Code did not report sign-in status in time".to_owned())?;
+    let usage = tokio::time::timeout(TIMEOUT, usage)
+        .await
+        .unwrap_or_else(|_| Err("Claude Code did not report usage in time".to_owned()));
     finish_claude_probe(status, usage)
 }
 
@@ -2353,7 +2379,7 @@ pub mod collector_fixture {
                         .await
                         .expect("fixture close gate must be released");
                 });
-                join_claude(status, usage).await?
+                read_claude_observations(status, usage).await?
             }
             Frames::Codex {
                 quota,
@@ -2816,6 +2842,57 @@ mod tests {
         assert!(future.poll(&mut context).is_pending());
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_full_claude_read_budgets_both_serial_observations() {
+        let slow_answer = TIMEOUT - Duration::from_secs(1);
+        for (timeout, completes) in [
+            (probe_timeout(Provider::Claude, Reuse::Reading), true),
+            (probe_timeout(Provider::Claude, Reuse::Never), true),
+            (probe_timeout(Provider::Claude, Reuse::Login), false),
+            (TIMEOUT, false),
+        ] {
+            let status = async {
+                tokio::time::sleep(slow_answer).await;
+                observed_json(br#"{"loggedIn":false}"#, || 1)
+            };
+            let usage = async {
+                tokio::time::sleep(slow_answer).await;
+                Ok(ClaudeSession {
+                    catalog: None,
+                    usage: Observed {
+                        value: Err("Not logged in".into()),
+                        observed_at: 2,
+                    },
+                })
+            };
+            let result =
+                tokio::time::timeout(timeout, read_claude_observations(status, usage)).await;
+            if completes {
+                assert_eq!(
+                    result.unwrap().unwrap().snapshot.status,
+                    UsageStatus::NeedsLogin
+                );
+            } else {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(probe_timeout(Provider::Codex, Reuse::Reading), TIMEOUT);
+        let stalled = read_claude_observations(std::future::pending(), async {
+            panic!("usage must not start after auth times out")
+        })
+        .await;
+        assert!(matches!(stalled, Err(message) if message.contains("sign-in status")));
+
+        let signed_out = read_claude_observations(
+            async { observed_json(br#"{"loggedIn":false}"#, || 1) },
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(signed_out.snapshot.status, UsageStatus::NeedsLogin);
+        assert_eq!(signed_out.snapshot.observed_at, 1);
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn claude_matched_usage_keeps_observation_through_auth_and_close() {
         for signed_in in [true, false] {
@@ -2843,8 +2920,10 @@ mod tests {
             let (auth_ready, auth_wait) = tokio::sync::oneshot::channel::<()>();
             let (close_ready, close_wait) = tokio::sync::oneshot::channel::<()>();
             let auth_clock = &clock;
+            let auth_finished = &std::cell::Cell::new(false);
             let status = async move {
                 auth_wait.await.unwrap();
+                auth_finished.set(true);
                 observed_json(
                     &serde_json::to_vec(&json!({"loggedIn": signed_in,
                         "email": "user@example.com", "subscriptionType": "max"}))
@@ -2852,10 +2931,14 @@ mod tests {
                     || auth_clock.get(),
                 )
             };
-            let usage = after_close(Ok(ClaudeSession { catalog, usage }), async {
-                close_wait.await.unwrap();
-            });
-            let mut completion = Box::pin(join_claude(status, usage));
+            let usage = async {
+                assert!(auth_finished.get(), "usage must wait for auth");
+                after_close(Ok(ClaudeSession { catalog, usage }), async {
+                    close_wait.await.unwrap();
+                })
+                .await
+            };
+            let mut completion = Box::pin(read_claude_observations(status, usage));
             assert_pending(completion.as_mut());
             clock.set(30);
             auth_ready.send(()).unwrap();
@@ -3172,7 +3255,7 @@ mod tests {
                 let usage = after_close(Ok(ClaudeSession { catalog, usage }), async {
                     close_wait.await.unwrap();
                 });
-                let mut completion = Box::pin(join_claude(auth, usage));
+                let mut completion = Box::pin(read_claude_observations(auth, usage));
                 assert_pending(completion.as_mut());
                 clock.set(30);
                 auth_ready.send(()).unwrap();
@@ -3375,22 +3458,39 @@ sleep 30
     }
 
     #[tokio::test]
-    async fn a_signed_out_claude_asks_for_a_login() {
+    async fn a_signed_out_claude_finishes_auth_before_reading_its_catalog() {
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("claude");
         std::fs::write(
             &script,
-            "#!/bin/sh\nif [ \"$1\" = auth ]; then echo '{\"loggedIn\": false}'; exit 1; fi\nexit 1\n",
+            r#"#!/bin/sh
+auth_pid="${0%/*}/auth-pid"
+if [ "$1" = auth ]; then
+  printf '%s\n' "$$" > "$auth_pid"
+  echo '{"loggedIn": false}'
+  exit 1
+fi
+IFS= read -r pid < "$auth_pid" || exit 2
+if kill -0 "$pid" 2>/dev/null; then exit 3; fi
+IFS= read -r init
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"cagents-usage-initialize","response":{"models":[{"value":"opus"}]}}}'
+IFS= read -r usage
+echo '{"type":"control_response","response":{"subtype":"error","request_id":"cagents-usage","error":"Not logged in"}}'
+"#,
         )
         .unwrap();
         make_executable(&script);
         let Probed {
-            identity, snapshot, ..
+            identity,
+            snapshot,
+            catalog,
+            ..
         } = probe_claude(&Account::system(Provider::Claude), &script)
             .await
             .unwrap();
         assert!(identity.is_none());
         assert_eq!(snapshot.status, UsageStatus::NeedsLogin);
+        assert_eq!(catalog.unwrap().catalog.models.len(), 1);
     }
 
     #[tokio::test]
