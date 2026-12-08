@@ -492,7 +492,9 @@ history, plus a bounded list of emulator resizes and scrollback clears. The
 replacement daemon replays it from launch or from the last planned handover.
 It draws that history without repeating replies or bells, then processes
 the bytes the holder read while detached and resumes reading the same PTY.
-The shared history lives only as long as the holder.
+The shared history lives only as long as the holder. If the daemon dies
+after parsing a terminal query but before writing its reply, recovery does
+not resend that reply, since the child may already have received it.
 
 When the budget runs out, the holder cannot replay a byte suffix from the
 middle of an escape sequence or after a mode change. The pane marks the

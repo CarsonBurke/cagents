@@ -4382,6 +4382,12 @@ impl Worker {
         #[cfg(not(any(test, feature = "test-support")))]
         let retained = self.holder.commit_adoption().err();
         let mut retained = retained;
+        if retained.is_none() && self.applied_parser_size != self.current_size {
+            // A daemon can die between resizing the PTY and its parser.
+            // Replay the original geometry first, then match the live PTY
+            // before processing any unread or detached output.
+            self.resize(self.current_size);
+        }
         if retained.is_none()
             && let Some(start) = self.reader.as_mut().and_then(|reader| reader.start.take())
             && start.send(()).is_err()
