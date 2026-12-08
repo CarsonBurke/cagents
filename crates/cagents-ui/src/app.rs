@@ -4510,7 +4510,7 @@ pub enum Message {
     StoredImageKept {
         label: String,
         digest: String,
-        result: Result<PathBuf, String>,
+        result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
     },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,

@@ -523,16 +523,19 @@ fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
     assert_ne!(serial, resume);
     assert_eq!(shown_item, item);
 
-    drop(app.handle_chat_ui(Action::ViewerLoaded(
-        host,
-        resume,
-        item.clone(),
-        images::Loaded::Ready(iced::widget::image::Handle::from_rgba(
-            1,
-            1,
-            vec![255, 0, 0, 255],
+    drop(
+        app.handle_chat_ui(Action::ViewerLoaded(
+            host,
+            resume,
+            item.clone(),
+            images::Loaded::Ready(iced::widget::image::Handle::from_rgba(
+                1,
+                1,
+                vec![255, 0, 0, 255],
+            ))
+            .into(),
         )),
-    )));
+    );
     assert_eq!(shown(&app, target), None);
 
     let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![32, 128, 0, 255]);
@@ -541,7 +544,7 @@ fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
         host,
         serial,
         item,
-        images::Loaded::Ready(handle),
+        images::Loaded::Ready(handle).into(),
     )));
     assert_eq!(
         shown(&app, target),
@@ -569,7 +572,7 @@ fn a_whole_picture_waiting_for_memory_displaces_other_panes_previews_first() {
         host,
         serial,
         id,
-        images::Loaded::Deferred(images::Pressure::on_pixels(4)),
+        images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
     ))));
     assert!(
         chat_runtime(&app, other).cache[&elsewhere].image.is_none(),
@@ -962,6 +965,21 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
         ));
         let (_, disabled, _) = find(&buttons(&attachment, runtime.target), "Open in another app");
         assert!(!disabled, "a stored image opens in another app");
+        // One whose stored copy the viewer couldn't read couldn't be given
+        // to another app either, and the control says why.
+        let mut unreadable = attachment;
+        std::fs::remove_file(&stored.path).unwrap();
+        unreadable.read_again_here();
+        assert!(unreadable.external().is_none());
+        let (_, disabled, description) =
+            find(&buttons(&unreadable, runtime.target), "Open in another app");
+        assert!(disabled);
+        assert_eq!(
+            description.as_deref(),
+            Some("Its stored copy is missing or has changed")
+        );
+        let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Copy image");
+        assert!(disabled);
     });
     // A draft's image with no stored copy has only the draft's path, which
     // it hands to no other app, and the control says so instead of looking
