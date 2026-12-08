@@ -676,6 +676,7 @@ pub struct State<Highlighter: text::Highlighter> {
     pending_edit: Option<Action>,
     pending_paste: clipboard::PendingText,
     content_id: usize,
+    held: keyboard::Held,
 }
 
 #[derive(Debug, Clone)]
@@ -762,6 +763,7 @@ where
             pending_edit: None,
             pending_paste: clipboard::PendingText::default(),
             content_id: self.content.id,
+            held: keyboard::Held::default(),
         })
     }
 
@@ -949,6 +951,16 @@ where
                 }
             }
             _ => {}
+        }
+
+        // A key held down on the control that gave this editor focus keeps
+        // repeating here: a held Enter would send or break lines in a draft
+        // its press never reached.
+        if let Event::Keyboard(key) = event
+            && !state.held.admits(key, state.focus.is_some())
+        {
+            shell.capture_event();
+            return;
         }
 
         if let Some(update) = Update::from_event(

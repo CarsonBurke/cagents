@@ -1628,6 +1628,16 @@ pub fn update<'a, Message: Clone + 'static>(
         return;
     }
 
+    // A key held down on the control that gave this input focus keeps
+    // repeating here: a held Enter would submit a field its press never
+    // reached.
+    if let Event::Keyboard(key) = event
+        && !state.held.admits(key, state.is_focused())
+    {
+        shell.capture_event();
+        return;
+    }
+
     match event {
         Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
             if let Some(pos) = cursor.position_over(layout.bounds()) {
@@ -3121,6 +3131,7 @@ pub struct State {
     context_menu_position: Option<iced_core::Point>,
     pub(crate) menu_bar_state: crate::widget::menu::MenuBarState,
     pub(crate) pending_action: crate::widget::text_context_menu::PendingAction,
+    held: keyboard::Held,
 }
 
 impl std::fmt::Debug for State {
@@ -3218,6 +3229,7 @@ impl State {
             context_menu_position: None,
             menu_bar_state: crate::widget::menu::MenuBarState::default(),
             pending_action: crate::widget::text_context_menu::pending_action(),
+            held: keyboard::Held::default(),
         }
     }
 

@@ -773,6 +773,7 @@ pub struct State {
     is_hovered: bool,
     is_pressed: bool,
     is_focused: bool,
+    held: keyboard::Held,
 }
 
 impl State {
@@ -889,16 +890,20 @@ pub fn update<'a, Message: Clone>(
             shell.capture_event();
             return;
         }
-        Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => {
-            if let Some(on_press) = on_press {
-                let state = state();
-                if state.is_focused && *key == keyboard::Key::Named(keyboard::key::Named::Enter) {
-                    let msg = (on_press)(layout.virtual_offset(), layout.bounds());
-
-                    shell.publish(msg);
-                    shell.capture_event();
-                    return;
+        Event::Keyboard(key_event) => {
+            let state = state();
+            // A held Enter presses only the button it went down on, not the
+            // one its press handed focus to.
+            let admitted = state.held.admits(key_event, state.is_focused);
+            if let Some(on_press) = on_press
+                && let keyboard::Event::KeyPressed { key, .. } = key_event
+                && state.is_focused
+                && *key == keyboard::Key::Named(keyboard::key::Named::Enter)
+            {
+                if admitted {
+                    shell.publish((on_press)(layout.virtual_offset(), layout.bounds()));
                 }
+                shell.capture_event();
             }
         }
         Event::Mouse(mouse::Event::CursorMoved { .. })

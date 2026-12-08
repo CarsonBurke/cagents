@@ -160,3 +160,16 @@ independently in its parent column without copying the layout below it.
 Ordinary layout construction continues to store descendants in a vector.
 The chat UI's retained-layout tests cover reuse and recomputation at a
 different width.
+
+## Held keys belong to the control they went down on
+
+`keyboard::Held` remembers the key a control saw go down while it had focus,
+until that key is released. `Held::admits` refuses a repeat of any other key:
+a key pressed on one control that moved focus, as Enter on the image viewer's
+Close hands the composer the keyboard, keeps repeating at the new focus, and a
+held Enter there sent the draft (cagents #7283). The vendored text editor, and
+libcosmic's text input and button, consult it before acting on a key. The
+`keyboard::held` unit tests cover the rule, and
+`enter_held_on_close_leaves_the_draft_unsent` in crates/cagents-ui covers the
+viewer. Remove this when upstream widgets ignore repeats they did not see
+pressed.
