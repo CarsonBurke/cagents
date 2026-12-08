@@ -13,7 +13,7 @@ fn wait_until(mut condition: impl FnMut() -> bool, reason: &str) {
     }
 }
 
-pub(super) fn isolated_retained() -> bool {
+pub(in crate::host) fn isolated_retained() -> bool {
     isolated_retained_case(false)
 }
 

@@ -13,6 +13,14 @@ use std::collections::BTreeMap;
 #[derive(Clone)]
 pub struct Handle(Owner);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderState {
+    Running,
+    Retiring,
+    Parked,
+    Exited,
+}
+
 /// The observed parent turn on one exact actor, used by delayed interrupts.
 pub struct InteractiveTurn {
     actor: LocalHandle,
@@ -688,7 +696,36 @@ impl Handle {
     /// Whether this attachment runs a provider. Saved history readers stay
     /// resident, and completed providers can still own other work.
     pub fn provider_running(&self) -> bool {
-        !self.is_read_only_history() && !self.is_completed()
+        matches!(
+            self.provider_state(),
+            ProviderState::Running | ProviderState::Retiring
+        )
+    }
+
+    pub fn provider_state(&self) -> ProviderState {
+        match &self.0 {
+            Owner::Remote(remote) => {
+                let retirement_unconfirmed = remote.retirement_unconfirmed();
+                let state = remote.state();
+                if state.completed {
+                    if state.provider_parked {
+                        ProviderState::Parked
+                    } else {
+                        ProviderState::Exited
+                    }
+                } else if state.provider_parked
+                    || (state.failure.is_none() && retirement_unconfirmed)
+                {
+                    ProviderState::Retiring
+                } else {
+                    ProviderState::Running
+                }
+            }
+            Owner::Local(local) if !local.is_read_only_history() && !local.is_completed() => {
+                ProviderState::Running
+            }
+            Owner::Local(_) => ProviderState::Exited,
+        }
     }
     pub fn resident_generation(&self) -> u64 {
         match &self.0 {
@@ -720,6 +757,25 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.try_stop_if_idle(generation, detached),
             Owner::Remote(remote) => remote.try_stop_if_idle(generation, detached),
+        }
+    }
+    pub fn supports_provider_retirement(&self) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.supports_provider_retirement())
+    }
+
+    /// A completed provider that its helper deliberately parked while idle.
+    pub fn provider_parked(&self) -> bool {
+        self.provider_state() == ProviderState::Parked
+    }
+
+    pub fn try_retire_idle_provider(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<bool, String> {
+        match &self.0 {
+            Owner::Remote(remote) => remote.try_retire_idle_provider(generation, detached),
+            Owner::Local(_) => Ok(false),
         }
     }
     pub fn usage(&self) -> chat::Usage {

@@ -380,6 +380,8 @@ pub(crate) struct HostState {
     /// Work sent to each resident instance, including before agent adoption.
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
+    /// Conditional provider closes awaiting a definitive outcome.
+    pub(super) retiring_providers: BTreeSet<TerminalId>,
     pub(super) execution_startups: BTreeMap<
         crate::model::AgentId,
         (
@@ -537,6 +539,15 @@ impl Drop for PreparedTerminalInput {
 }
 
 impl HostState {
+    /// Whether this conversation is available for work, including one that
+    /// will reopen its provider when the next work arrives.
+    pub(super) fn chat_availability(&self, id: TerminalId) -> super::chat::Availability {
+        use super::chat::Availability;
+        self.chats.get(&id).map_or(Availability::Exited, |record| {
+            Availability::of(&record.handle, self.retiring_providers.contains(&id))
+        })
+    }
+
     /// Publishes metadata from the chat `id`, just put in `chats`.
     pub(super) fn chat_added(&self, id: TerminalId) {
         if let (Some(work), Some(record)) = (&self.work, self.chats.get(&id)) {
@@ -570,6 +581,11 @@ impl HostState {
             return false;
         }
         self.chat_spawning.remove(&source.id);
+        if self.retiring_providers.remove(&source.id)
+            && let Some(courier) = &self.mailbox
+        {
+            courier.wake();
+        }
         if !self.chat_releases.remove(&source.id)
             && self
                 .chats
@@ -649,6 +665,7 @@ impl HostState {
             reopened_runs: std::collections::VecDeque::new(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
+            retiring_providers: BTreeSet::new(),
             execution_startups: BTreeMap::new(),
             model_watchers: BTreeSet::new(),
             #[cfg(target_os = "linux")]

@@ -2,7 +2,7 @@
 //! This proves one predecessor closed; ordinary launch/account and concurrent
 //! conversation admission still run for the new pane and its new writer.
 use super::{Handle, Provider, Session, SharedHost};
-use crate::chat::protocol::SetupError;
+use crate::chat::protocol::{SetupError, claude::ResumeSettings};
 use crate::{
     account::scope::LaunchAccountScope,
     daemon::holder_registry::{OriginalRole, Record},
@@ -27,6 +27,77 @@ fn same_scope(left: &LaunchAccountScope, right: &LaunchAccountScope) -> bool {
         && left.canonical_home == right.canonical_home
         && left.device == right.device
         && left.inode == right.inode
+}
+
+/// A prepared successor carries the same issued recipe. Get its private
+/// overlay from the authenticated final receipt of the closest predecessor
+/// that confirmed this exact conversation and selected this physical home.
+pub(super) fn settings_for_successor(
+    host: &SharedHost,
+    session: &Session,
+    launch: &crate::chat::Launch,
+    proof: &HostSessionProof,
+) -> Result<Option<ResumeSettings>, SetupError> {
+    if !crate::chat::is_unstarted_resume_successor(session) {
+        return Ok(None);
+    }
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return Ok(None);
+    };
+    let predecessors = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_predecessors(session.id)
+        .map_err(SetupError::Unavailable)?;
+    for predecessor in predecessors {
+        let owners = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_actor_owners_of(predecessor)
+            .map_err(SetupError::Unavailable)?;
+        for (owner, retired) in owners.into_iter().rev() {
+            if !retired || owner.boot != proof.boot_id {
+                continue;
+            }
+            let crate::chat::runtime::RetirementInspection::Verified(verified) =
+                Handle::inspect_retained_retirement(&owner, proof)
+                    .map_err(SetupError::Unavailable)?
+            else {
+                continue;
+            };
+            let receipt = verified.receipt();
+            if !receipt.installed
+                || receipt.confirmed_session != session.launch.session_id
+                || !std::iter::once(&receipt.source)
+                    .chain(&receipt.previous_sources)
+                    .any(|source| crate::chat::is_retained_resume_successor(source, session))
+            {
+                continue;
+            }
+            if verified.claude_settings().is_some() {
+                let scope = receipt.launch_account_scope.as_ref().map_err(
+                    |_| "Claude conversation settings have no captured account identity",
+                )?;
+                let selected = LaunchAccountScope::resolve_for_start(
+                    Provider::Claude,
+                    &launch.recipe.working_directory,
+                    &launch.recipe.arguments,
+                    |name| {
+                        launch
+                            .recipe
+                            .environment
+                            .get(name)
+                            .map(std::ffi::OsString::from)
+                    },
+                )?;
+                if !same_scope(scope, &selected) {
+                    return Err("The Claude conversation settings belong to a different physical account home".into());
+                }
+            }
+            return Ok(verified.claude_settings().cloned());
+        }
+    }
+    Ok(None)
 }
 
 // Evidence is projected only from a VerifiedRetirement on the production path.

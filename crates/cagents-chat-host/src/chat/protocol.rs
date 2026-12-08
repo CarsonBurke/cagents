@@ -737,6 +737,10 @@ pub trait Adapter: Send {
         None
     }
 
+    fn stopped_claude_settings(&self) -> Option<claude::ResumeSettings> {
+        None
+    }
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {
@@ -762,6 +766,10 @@ pub trait Adapter: Send {
     /// as the acknowledgement of an interrupt sent before its result arrived.
     /// Closing keeps reading while the outcome is pending.
     fn outcome_pending(&self) -> bool {
+        false
+    }
+    /// A user operation outside the parent turn still awaits the provider.
+    fn control_pending(&self) -> bool {
         false
     }
     /// The first pending outcome that can settle without another frame.

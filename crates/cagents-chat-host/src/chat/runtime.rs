@@ -46,7 +46,7 @@ pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
-pub use handle::{Handle, InteractiveTurn};
+pub use handle::{Handle, InteractiveTurn, ProviderState};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -187,13 +187,19 @@ enum IdleClose {
     Default,
     Capacity(DetachedWork),
     AccountSwitch(DetachedWork),
+    Retirement {
+        detached: DetachedWork,
+        expires_at: Duration,
+    },
 }
 
 impl IdleClose {
     fn detached_work(self) -> Option<DetachedWork> {
         match self {
             Self::Default => None,
-            Self::Capacity(detached) | Self::AccountSwitch(detached) => Some(detached),
+            Self::Capacity(detached)
+            | Self::AccountSwitch(detached)
+            | Self::Retirement { detached, .. } => Some(detached),
         }
     }
 }
@@ -643,8 +649,10 @@ struct Inner {
     observe_next: Arc<AtomicBool>,
     record_observer: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,
+    provider_parked: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
+    stopped_claude_settings: Arc<Mutex<Option<super::protocol::claude::ResumeSettings>>>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -1060,6 +1068,7 @@ impl LocalHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let exited_recovery_queue = Arc::new(Mutex::new(None));
+        let stopped_claude_settings = Arc::new(Mutex::new(None));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let stopped_antigravity_policy = Arc::new(Mutex::new(None));
@@ -1076,6 +1085,7 @@ impl LocalHandle {
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
+        let provider_parked = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
         #[cfg(target_os = "macos")]
         let completed_descendants = Arc::new(Mutex::new(None));
@@ -1098,6 +1108,7 @@ impl LocalHandle {
             stop: stop.clone(),
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
+            stopped_claude_settings: stopped_claude_settings.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -1111,6 +1122,7 @@ impl LocalHandle {
             preserve_native: preserve_native.clone(),
             release_native: release_native.clone(),
             retain_cleanup_receipt: retain_cleanup_receipt.clone(),
+            provider_parked: provider_parked.clone(),
             detached_work: detached_work.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
@@ -1174,6 +1186,7 @@ impl LocalHandle {
                     stop,
                     detached_work: detached_work.clone(),
                     retain_cleanup_receipt: retain_cleanup_receipt.clone(),
+                    provider_parked,
                     incoming,
                     wake: reader,
                     notify,
@@ -1483,6 +1496,8 @@ impl LocalHandle {
                 // unproved process might still consume its own queue.
                 if had_provider && direct_closed && native_closed && !preserve_holder {
                     actor.recover_exited_queue(&exited_recovery_queue);
+                    *stopped_claude_settings.lock().unwrap_or_else(|p| p.into_inner()) =
+                        actor.adapter.stopped_claude_settings();
                 }
                 if let Some(reply) = actor.courier_reply.take() {
                     let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
@@ -2487,6 +2502,14 @@ impl LocalHandle {
     fn exited_recovery_queue(&self) -> Option<Arc<[super::QueuedMessage]>> {
         self.0
             .exited_recovery_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn stopped_claude_settings(&self) -> Option<super::protocol::claude::ResumeSettings> {
+        self.0
+            .stopped_claude_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -3597,6 +3620,7 @@ struct Actor {
     /// What teardown leaves running; see [`ActorCommand::CloseIfIdle`].
     detached_work: Arc<DetachedDecision>,
     retain_cleanup_receipt: Arc<AtomicBool>,
+    provider_parked: Arc<AtomicBool>,
     incoming: crossbeam_channel::Receiver<CommandRequest>,
     wake: UnixStream,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
@@ -5218,14 +5242,43 @@ impl Actor {
                     // work or pending transport. Only a proved idle actor can
                     // return the retryable generation-change receipt.
                     let readiness = self.update_readiness(&state);
+                    let retirement = matches!(mode, IdleClose::Retirement { .. });
+                    let decline = |reason| {
+                        if retirement {
+                            let _ = closed.send(false);
+                            let _ = reply.send(Ok(()));
+                        } else {
+                            let _ = refuse(reason);
+                        }
+                    };
                     if readiness != UpdateReadiness::Idle {
-                        let _ = refuse(idle_close_refusal(readiness, &state));
+                        decline(idle_close_refusal(readiness, &state));
                         continue;
                     }
-                    if matches!(mode, IdleClose::Capacity(_)) && state.background_tasks != 0 {
-                        let _ = refuse(
-                            "The provider reports background tasks that closing would end".into(),
-                        );
+                    if retirement || matches!(mode, IdleClose::Capacity(_)) {
+                        if state.background_tasks != 0 {
+                            decline(
+                                "The provider reports background tasks that closing would end"
+                                    .into(),
+                            );
+                            continue;
+                        }
+                        if !state.queued_messages.is_empty() {
+                            decline("The provider still has queued messages".into());
+                            continue;
+                        }
+                        if self.adapter.outcome_pending() || self.adapter.control_pending() {
+                            decline("The provider still owes a response".into());
+                            continue;
+                        }
+                    }
+                    // The boot clock is shared with the daemon. A timed-out
+                    // retirement can still be in either command queue, so
+                    // check its deadline here, immediately before granting it.
+                    if let IdleClose::Retirement { expires_at, .. } = mode
+                        && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
+                    {
+                        decline("Idle provider retirement expired".into());
                         continue;
                     }
                     let unchanged = state.generation == generation;
@@ -5240,6 +5293,9 @@ impl Actor {
                             )
                         {
                             self.retain_cleanup_receipt.store(true, Ordering::Release);
+                        }
+                        if retirement {
+                            self.provider_parked.store(true, Ordering::Release);
                         }
                         self.stop.store(true, Ordering::Release);
                     }

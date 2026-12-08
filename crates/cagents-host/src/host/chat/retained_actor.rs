@@ -2460,7 +2460,7 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<bool, chat::protocol::SetupError> {
-    let target = {
+    let (target, ending) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(record) = state.chats.get(&source.id) else {
             return Ok(false);
@@ -2479,7 +2479,14 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
                 "The retained actor does not recognize this exact cleanup descriptor".into(),
             );
         }
-        super::CloseTarget::from_record(record)
+        (
+            super::CloseTarget::from_record(record),
+            if record.handle.provider_parked() {
+                Ending::ReopeningParked
+            } else {
+                Ending::Stopped
+            },
+        )
     };
     close_with_target(
         host,
@@ -2487,7 +2494,7 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
         None,
         Some(&target),
         None,
-        Ending::Stopped,
+        ending,
         restart_close_scope(host, source.id),
     )
     .map_err(chat::protocol::SetupError::Unavailable)?;
@@ -3244,20 +3251,25 @@ enum Ending {
     /// A daemon stop ended it: the agent keeps its pane and channel, and its
     /// final attention stays, so the conversation resumes in place.
     Stopped,
+    /// The already parked resident remains the conversation's logical
+    /// attachment until a successor commits its adoption.
+    ReopeningParked,
 }
 
 impl Ending {
     fn preflight(self, host: &SharedHost, source: &Session) -> Result<(), String> {
         match self {
             Self::Closed => super::super::agent_execution::preflight_retirement(host, source),
-            Self::Stopped => Ok(()),
+            Self::Stopped | Self::ReopeningParked => Ok(()),
         }
     }
 
     fn end(self, host: &SharedHost, source: &Session) -> Result<(), String> {
         match self {
             Self::Closed => super::super::agent_execution::retired(host, source),
-            Self::Stopped => super::super::agent_execution::stopped(host, source),
+            Self::Stopped | Self::ReopeningParked => {
+                super::super::agent_execution::stopped(host, source)
+            }
         }
     }
 }
@@ -3831,6 +3843,9 @@ fn remove_closed_resident(
                     .into(),
             );
         }
+        if ending == Ending::ReopeningParked {
+            return Ok(());
+        }
         if let Some((terminal, _)) = paired {
             state.retire_terminal(terminal.id);
         }
@@ -3857,7 +3872,9 @@ fn remove_closed_resident(
         if let Some(notifications) = &state.notifications {
             match ending {
                 Ending::Closed => notifications.retire(source.id),
-                Ending::Stopped => notifications.clear_session_waiting(source.id),
+                Ending::Stopped | Ending::ReopeningParked => {
+                    notifications.clear_session_waiting(source.id)
+                }
             }
         }
         state.inventory_changed();
@@ -4089,7 +4106,9 @@ fn close_verified_unattached(
         if let Some(notifications) = &state.notifications {
             match ending {
                 Ending::Closed => notifications.retire(requested.id),
-                Ending::Stopped => notifications.clear_session_waiting(requested.id),
+                Ending::Stopped | Ending::ReopeningParked => {
+                    notifications.clear_session_waiting(requested.id)
+                }
             }
         }
         state.inventory_changed();

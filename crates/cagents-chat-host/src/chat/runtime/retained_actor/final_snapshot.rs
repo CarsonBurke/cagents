@@ -26,6 +26,7 @@ pub enum RetirementInspection {
 #[derive(Debug)]
 pub struct VerifiedRetirement {
     receipt: Box<RetirementReceipt>,
+    claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
     queued_messages: Option<Vec<chat::QueuedMessage>>,
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
@@ -33,6 +34,10 @@ pub struct VerifiedRetirement {
 impl VerifiedRetirement {
     pub fn receipt(&self) -> &RetirementReceipt {
         &self.receipt
+    }
+
+    pub fn claude_settings(&self) -> Option<&crate::chat::protocol::claude::ResumeSettings> {
+        self.claude_settings.as_ref()
     }
 
     /// The immutable final queue is replayable only by an exact issued
@@ -87,6 +92,8 @@ struct Receipt {
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     confirmed_session: Option<String>,
     snapshot: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
     #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     detached_cleanup_proved: bool,
@@ -132,6 +139,7 @@ pub(super) fn save(
     snapshot: &Snapshot,
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
+    claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
     #[cfg(target_os = "macos")] detached_cleanup_proved: bool,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(&Receipt {
@@ -144,6 +152,7 @@ pub(super) fn save(
         launch_account_scope: scope.cloned().map_err(str::to_owned),
         confirmed_session: confirmed_session.map(str::to_owned),
         snapshot: snapshot.clone(),
+        claude_settings,
         #[cfg(target_os = "macos")]
         detached_cleanup_proved,
         compacted: false,
@@ -506,13 +515,14 @@ fn inspect_retirement_with_proof(
         AttachmentProof::SavedSameBoot => &saved.receipt.proof,
     };
     validate_retirement(&saved, record, proof, expected_identity)?;
-    let final_receipt = read_receipt(&saved.receipt.identity.record)?;
+    let mut final_receipt = read_receipt(&saved.receipt.identity.record)?;
     validate_retired_publication(&final_receipt, &saved.receipt)?;
     if registry::retirement_pending(record).map_err(|error| error.to_string())? {
         return Ok(RetirementInspection::ExitedUnproved);
     }
     Ok(RetirementInspection::Verified(VerifiedRetirement {
         receipt: Box::new(saved.receipt),
+        claude_settings: final_receipt.claude_settings.take(),
         queue_digest: final_receipt.queue_digest,
         queue_confirmed: final_receipt.queue_confirmed,
         queued_messages: final_receipt.final_queue(),
@@ -856,6 +866,7 @@ pub mod fixture {
             &snapshot,
             None,
             false,
+            None,
             #[cfg(target_os = "macos")]
             true,
         )
@@ -956,6 +967,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            claude_settings: None,
         };
         assert!(validate_publication(&live, &identity, &proof, &source).is_err());
         identity.record.root = reaped_process();
@@ -1049,6 +1061,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            claude_settings: None,
         };
         let make = || RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1146,6 +1159,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            claude_settings: None,
         };
         let retired = RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1413,6 +1427,7 @@ os.waitpid(pid,0)
                 &snapshot,
                 None,
                 false,
+                None,
                 false,
             )
             .unwrap();
@@ -1434,6 +1449,7 @@ os.waitpid(pid,0)
             &snapshot,
             Some(recovery_digest),
             false,
+            None,
             #[cfg(target_os = "macos")]
             true,
         )
@@ -1658,6 +1674,7 @@ os.waitpid(pid,0)
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            claude_settings: None,
         };
         save_at(&path, &serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert_eq!(

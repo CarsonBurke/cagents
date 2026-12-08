@@ -6,6 +6,7 @@ use crate::{
         Authority, Compaction, CompactionState, Lineage, TrackedCompaction, directory::UsageLimit,
     },
     chat::runtime::{CompactionOwner, Handle as Conversation, IdleCompaction, Rejection},
+    host::chat::Availability,
     model::TerminalId,
 };
 use std::{
@@ -27,6 +28,7 @@ pub(super) struct Receipt {
 /// A compaction belongs to the exact live conversation the caller selected.
 #[derive(Clone)]
 pub(super) struct Pending {
+    session: TerminalId,
     conversation: Conversation,
     request: Uuid,
     /// The requesting connection has finished its first attempt. Only the
@@ -181,6 +183,15 @@ pub(in crate::host::agent_execution) fn status(
 }
 
 impl Handle {
+    pub(in crate::host) fn has_pending_compaction(&self, session: TerminalId) -> bool {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.compactions.contains_key(&session)
+            || state
+                .compactions
+                .values()
+                .any(|pending| pending.session == session)
+    }
+
     fn request_compaction(
         &self,
         host: &SharedHost,
@@ -189,14 +200,24 @@ impl Handle {
         limited: bool,
         tracked: bool,
     ) -> Result<TrackedCompaction, String> {
-        let request = {
+        let pending = {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-            let existing = state.compactions.get(&session);
-            if existing.is_some_and(|pending| !pending.conversation.same_attachment(conversation)) {
-                return Err("A compaction is still queued for the previous conversation".into());
-            }
-            let existing = existing.map(|pending| pending.request);
-            let request = existing.unwrap_or_else(Uuid::new_v4);
+            let existing = state.compactions.get(&session).or_else(|| {
+                state
+                    .compactions
+                    .values()
+                    .find(|pending| pending.session == session)
+            });
+            let request = match existing {
+                Some(pending) if pending.conversation.same_attachment(conversation) => {
+                    pending.request
+                }
+                Some(_) => {
+                    return Err("A compaction is still queued for the previous conversation".into());
+                }
+                None => Uuid::new_v4(),
+            };
+            let coalesced = existing.is_some();
             if tracked {
                 state
                     .compaction_receipts
@@ -216,7 +237,7 @@ impl Handle {
                     },
                 );
             }
-            if existing.is_some() {
+            if coalesced {
                 if tracked && let Some(receipt) = state.compaction_receipts.get_mut(&request) {
                     receipt.created = Instant::now();
                 }
@@ -226,17 +247,17 @@ impl Handle {
                     CompactionState::Queued,
                 ));
             }
-            state.compactions.insert(
+            let pending = Pending {
                 session,
-                Pending {
-                    conversation: conversation.clone(),
-                    request,
-                    deferred: false,
-                },
-            );
-            request
+                conversation: conversation.clone(),
+                request,
+                deferred: false,
+            };
+            state.compactions.insert(session, pending.clone());
+            pending
         };
-        let (result, _) = self.try_compact(host, session, conversation, limited, request);
+        let request = pending.request;
+        let (result, _) = self.try_compact(host, session, &pending, limited);
         self.record_compaction(session, request, &result);
         if matches!(result, Ok(CompactionState::Queued)) {
             // The actor may have become idle during our first attempt.
@@ -289,9 +310,8 @@ impl Handle {
                 self.try_compact(
                     host,
                     session,
-                    &pending.conversation,
-                    limits.contains_key(&session),
-                    pending.request,
+                    &pending,
+                    limits.contains_key(&pending.session),
                 )
             }) else {
                 // Upgrade-fence release wakes the shared courier; otherwise
@@ -316,35 +336,77 @@ impl Handle {
     fn try_compact(
         &self,
         host: &SharedHost,
-        session: TerminalId,
-        conversation: &Conversation,
+        original: TerminalId,
+        pending: &Pending,
         limited: bool,
-        request: Uuid,
     ) -> (Result<CompactionState, String>, Option<u64>) {
         use CompactionState::{Queued, Submitted, Unconfirmed, Unsupported};
-        let held = {
+        let Pending {
+            session,
+            conversation,
+            request,
+            ..
+        } = pending;
+        let (availability, held) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if !state.chats.get(&session).is_some_and(|record| {
-                record.provider_running() && record.handle.same_attachment(conversation)
-            }) {
-                return (
-                    Err("The session's provider is no longer running".into()),
-                    None,
-                );
-            }
-            state.held_followups.contains_key(&session)
+            let availability = state
+                .chats
+                .get(session)
+                .filter(|record| record.handle.same_attachment(conversation))
+                .map_or(Availability::Exited, |_| state.chat_availability(*session));
+            (availability, state.held_followups.contains_key(session))
         };
+        if availability == Availability::Exited && !conversation.provider_parked() {
+            return (
+                Err("The session's provider is no longer running".into()),
+                None,
+            );
+        }
         if conversation.compact_support() == Some(false) {
             return (Ok(Unsupported), None);
         }
-        if limited || !conversation.takes_courier() {
+        if limited
+            || availability == Availability::Retiring
+            || (availability == Availability::Running && !conversation.takes_courier())
+        {
             return (Ok(Queued), None);
         }
-        if held && let Some(until) = self.yields(session, super::super::now()) {
+        if availability != Availability::Running && !pending.deferred {
+            return (Ok(Queued), None);
+        }
+        if held && let Some(until) = self.yields(*session, super::super::now()) {
             return (Ok(Queued), Some(until));
         }
-        let work = super::super::begin_work(host, session, conversation);
-        let result = match conversation.try_tracked_compaction(request) {
+        if availability != Availability::Running {
+            let (session, conversation) =
+                match super::super::reopen_parked(host, *session, conversation) {
+                    Ok(Some(reopened)) => reopened,
+                    Ok(None) => {
+                        return (
+                            Ok(Queued),
+                            Some(
+                                super::super::now().saturating_add(super::RETRY.as_millis() as u64),
+                            ),
+                        );
+                    }
+                    Err(reason) => return (Err(reason), None),
+                };
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(pending) = state.compactions.get_mut(&original) {
+                pending.session = session;
+                pending.conversation = conversation.clone();
+            }
+            if let Some(receipt) = state.compaction_receipts.get_mut(request) {
+                receipt.owner = conversation.compaction_owner();
+            }
+            // Recheck held follow-ups, readiness and usage limits against the
+            // successor before dispatching.
+            return (Ok(Queued), Some(super::super::now()));
+        }
+        let Some(work) = super::super::begin_courier_work(host, *session, conversation) else {
+            return (Ok(Queued), None);
+        };
+        let result = match conversation.try_tracked_compaction(*request) {
             Ok(IdleCompaction::Submitted) => Ok(Submitted),
             Ok(IdleCompaction::Busy) => Ok(Queued),
             Ok(IdleCompaction::Retry) => {

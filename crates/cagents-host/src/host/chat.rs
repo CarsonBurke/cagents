@@ -110,6 +110,29 @@ pub(super) struct Record {
     pub(super) returning_terminal: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Availability {
+    Running,
+    Retiring,
+    Parked,
+    Exited,
+}
+
+impl Availability {
+    pub(super) fn of(handle: &Handle, retiring: bool) -> Self {
+        if retiring {
+            return Self::Retiring;
+        }
+        use chat::runtime::ProviderState;
+        match handle.provider_state() {
+            ProviderState::Running => Self::Running,
+            ProviderState::Retiring => Self::Retiring,
+            ProviderState::Parked => Self::Parked,
+            ProviderState::Exited => Self::Exited,
+        }
+    }
+}
+
 /// Snapshot the identities of running actors, paging readers and pending transitions.
 pub(super) fn hosted_transcript_sessions(
     host: &SharedHost,
@@ -3276,12 +3299,25 @@ fn start_publishing(
         &process_launch.recipe.unset_environment,
         false,
     )?;
+    let claude_settings = if !saved_history_only && source.is_none() && restart_launch.is_none() {
+        retained_resume::settings_for_successor(
+            host,
+            &requested_source,
+            &process_launch,
+            &allocator,
+        )
+        .map_err(setup_error)?
+    } else {
+        None
+    };
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
         chat::protocol::create_for_antigravity_login_resume(&process_launch, policy)
+    } else if let Some(settings) = claude_settings {
+        chat::protocol::claude::create_with_resume_settings(&process_launch, settings)
     } else if process_launch.provider == Provider::Antigravity
         && direct_resume.is_none()
         && (restart_launch.is_some() || requested_source.proof.as_ref() == Some(&allocator))
