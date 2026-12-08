@@ -552,11 +552,18 @@ impl Cagents {
              replaces {device}'s."
         );
         Some(match (&copy.state, &copy.local) {
-            (State::Conflict(_), _) if copy.local_discarded => TransientNotice::warning(format!(
-                "This computer's app saved {name} again with the edits you discarded, so \
-                     they weren't sent to {device}. {choose}"
-            ))
-            .with_details(location),
+            // An app that saved the discarded edits again likely still
+            // holds them in what it saves next, so that asks too.
+            (State::Conflict(device), _)
+                if copy.record.set_aside.is_some() && *device == copy.record.base =>
+            {
+                TransientNotice::warning(format!(
+                    "This computer's app saved {name} again after you discarded your edits for \
+                     {device}'s version, so it wasn't sent to {device}. {choose}",
+                    device = copy.record.device
+                ))
+                .with_details(location)
+            }
             (State::Conflict(_), _) => TransientNotice::warning(format!(
                 "{name} changed on {device} since this computer's copy was opened or last \
                  saved, so your edits weren't saved there. {choose}"
@@ -875,19 +882,6 @@ impl Cagents {
                 let recorded = self.record_device_copy(id);
                 Task::batch([recorded, self.leave_device_copy_comparison(id, false)])
             }
-            // Asked about the edits the person discarded, which aren't what
-            // it holds now: the device didn't change, so this goes as any
-            // other save does.
-            (State::Conflict(device), Change::Text(text))
-                if !copy.local_discarded
-                    && copy.record.set_aside.is_some()
-                    && device == copy.record.base =>
-            {
-                copy.state = State::Idle;
-                self.resolve_notice(NoticeKey::DeviceCopy(id));
-                let left = self.leave_device_copy_comparison(id, false);
-                Task::batch([self.send_device_copy(id, text), left])
-            }
             // Asked again with what the copy now holds, or when its notice
             // was dismissed or expired.
             (State::Conflict(_), _) => {
@@ -1186,15 +1180,18 @@ impl Cagents {
                 // An editor holding the edit in memory saves it again unless
                 // it reloads; the system's opener doesn't say which app that
                 // is. Such a save asks again. A warning stays until read.
-                self.report_device_copy(
-                    id,
-                    TransientNotice::warning(format!(
-                        "Kept {device_name}'s version of {name} and discarded your edits. If \
-                         this computer's app still shows them, reload it there; saving them \
-                         again asks you again before they go to {device_name}."
-                    )),
-                    false,
-                );
+                let warning = TransientNotice::warning(format!(
+                    "Kept {device_name}'s version of {name} and discarded your edits. If this \
+                     computer's app still shows them, reload it there; saving them again asks \
+                     you again before they go to {device_name}."
+                ));
+                // Said in the dialog too, if the choice was made there, and
+                // kept in the window's notices for once it closes.
+                let in_dialog = copy.in_dialog && self.device_ui.open;
+                self.report_device_copy(id, warning.clone(), false);
+                if in_dialog {
+                    self.status = Some(warning.with_key(NoticeKey::DeviceCopy(id)));
+                }
                 self.settle_device_copy(id)
             }
             // Asked again, with what the copy holds now.
@@ -1930,8 +1927,8 @@ pub(super) mod tests {
         let notice = in_window(&app, id).unwrap();
         assert!(
             notice.message.starts_with(
-                "This computer's app saved first again with the edits you discarded, so they \
-                 weren't sent to the device."
+                "This computer's app saved first again after you discarded your edits for the \
+                 device's version, so it wasn't sent to the device."
             ),
             "{}",
             notice.message
@@ -1951,8 +1948,9 @@ pub(super) mod tests {
         assert_eq!(copy.state, State::Sending);
         assert_eq!(copy.record.set_aside, None);
 
-        // Anything else saved goes too, and lets them go after it, whether
-        // or not they asked again first: the device didn't change.
+        // Anything else saved goes, and lets them go after it; but once
+        // asked, what the app saves next still waits for the answer: it
+        // likely still holds them.
         for asked in [false, true] {
             let test = writable("/remote/project", "second", "original");
             let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
@@ -1964,15 +1962,21 @@ pub(super) mod tests {
                 changed(&mut app, id, "mine");
                 assert!(matches!(state(&app, id), State::Conflict(_)));
             }
-            changed(&mut app, id, "mine, rewritten");
+            changed(&mut app, id, "mine, and more");
             let copy = &app.device_copies[&id];
-            assert_eq!(copy.state, State::Sending, "asked first: {asked}");
-            assert_eq!(copy.record.set_aside, None);
-            assert!(
-                !in_window(&app, id)
-                    .is_some_and(|notice| notice.message.starts_with("This computer's app saved")),
-                "no longer asked"
-            );
+            if asked {
+                assert!(matches!(copy.state, State::Conflict(_)), "still asked");
+                assert!(
+                    in_window(&app, id)
+                        .unwrap()
+                        .message
+                        .starts_with("This computer's app saved second again"),
+                    "and says why"
+                );
+            } else {
+                assert_eq!(copy.state, State::Sending);
+                assert_eq!(copy.record.set_aside, None);
+            }
         }
     }
 

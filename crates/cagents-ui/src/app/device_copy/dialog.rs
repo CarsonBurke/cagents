@@ -10,9 +10,10 @@ use std::sync::atomic::AtomicU64;
 /// Reads outlive the comparison that asked for them, so each belongs to this
 /// process rather than to one dialog.
 static NEXT_READ: AtomicU64 = AtomicU64::new(1);
-/// About what the comparison's two-line explanation takes, which its
-/// scrolled region leaves it.
-const EXPLANATION_HEIGHT: f32 = 48.0;
+/// About how wide a character of the comparison's explanation is, and how
+/// tall its lines are, for the room its scrolled region leaves it.
+const EXPLANATION_ADVANCE: f32 = 7.5;
+const EXPLANATION_LINE_HEIGHT: f32 = 20.0;
 /// The focus identity of the control that leaves the comparison.
 const LEAVE_ID: &str = "device-dialog.comparison.leave";
 
@@ -133,8 +134,8 @@ impl Cagents {
     }
 
     /// Leaves the copy's comparison, if the dialog shows it, for what the
-    /// dialog showed before; a dialog the comparison opened closes once the
-    /// person `chose`. One that ended by itself stays, to say so.
+    /// dialog showed before, which says so unless the person `chose`; a
+    /// dialog the comparison opened closes.
     pub(super) fn leave_device_copy_comparison(
         &mut self,
         id: uuid::Uuid,
@@ -149,7 +150,7 @@ impl Cagents {
             return Task::none();
         }
         let comparison = self.device_ui.comparison.take().expect("just found");
-        if !chose {
+        if !chose && !comparison.opened_dialog {
             if let Some(copy) = self.device_copies.get(&id) {
                 self.device_ui.notice = Some(format!(
                     "{} now holds {}'s version, so there's nothing to choose.",
@@ -216,12 +217,14 @@ impl Cagents {
                 .into(),
         ])
         .spacing(space::XXS);
-        let explanation = design::body(format!(
+        let explanation = format!(
             "Lines marked + are only in this computer's copy, and lines marked − only in \
              {device}'s version. Keeping {device}'s version loses the + lines; saving this \
              computer's version loses the − lines."
-        ))
-        .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+        );
+        let explanation_len = explanation.chars().count();
+        let explanation =
+            design::body(explanation).wrapping(iced::widget::text::Wrapping::WordOrGlyph);
         let width = size.width.min(diff::MAX_WIDTH);
         let body_width = (width - 2.0 * space::L - design::SCROLLBAR_GUTTER).max(1.0);
         let body: Element<'_, Message> = match (&copy.local, &comparison.prepared) {
@@ -259,7 +262,13 @@ impl Cagents {
                         .into()
                 }),
         );
-        let height = (size.height - diff::CHROME_HEIGHT - EXPLANATION_HEIGHT - space::M).max(120.0);
+        // About how many lines the explanation wraps to at this width.
+        let lines = (explanation_len as f32 * EXPLANATION_ADVANCE / (width - 2.0 * space::L))
+            .ceil()
+            .max(1.0);
+        let height =
+            (size.height - diff::CHROME_HEIGHT - lines * EXPLANATION_LINE_HEIGHT - space::M)
+                .max(120.0);
         Some(dialog_ui::surface(
             widget::column::with_children(vec![
                 header.into(),
@@ -429,6 +438,21 @@ mod tests {
         round(&mut app, Message::DeviceCopy(Event::KeepLocal(id))).await;
         assert!(app.device_ui.comparison.is_none());
         assert!(!app.device_ui.open, "closed, as it was");
+
+        // So does keeping the device's version, and a conflict that ends by
+        // itself.
+        let (id, _test) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        round(&mut app, Message::DeviceCopy(Event::Compare(id))).await;
+        round(&mut app, Message::DeviceCopy(Event::KeepDevice(id))).await;
+        assert!(!app.device_ui.open);
+        let (id, _test) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        round(&mut app, Message::DeviceCopy(Event::Compare(id))).await;
+        round(
+            &mut app,
+            Message::DeviceCopy(Event::Changed(id, Change::Text("one\ntheirs\n".into()))),
+        )
+        .await;
+        assert!(!app.device_ui.open);
     }
 
     /// While the device dialog is open, a copy waiting on the person shows
@@ -461,9 +485,31 @@ mod tests {
         assert!(app.device_ui.open, "back to the dialog");
         assert_eq!(app.device_copy_banners().len(), 1, "still waiting");
 
-        // Keeping the device's version, chosen in the banner, answers there.
+        // Ended by itself while compared, the conflict says so where it was.
+        let (other, _other) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
+        round(&mut app, Message::DeviceCopy(Event::Compare(other))).await;
+        round(
+            &mut app,
+            Message::DeviceCopy(Event::Changed(other, Change::Text("one\ntheirs\n".into()))),
+        )
+        .await;
+        assert!(app.device_ui.comparison.is_none());
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("notes.txt now holds the device's version, so there's nothing to choose.")
+        );
+
+        // Keeping the device's version, chosen in the banner, answers there,
+        // and in the window's notices for once Device closes.
         round(&mut app, Message::DeviceCopy(Event::KeepDevice(id))).await;
         assert!(app.device_copy_banners().is_empty());
+        assert!(
+            app.status
+                .iter()
+                .chain(app.notices.recent().map(|entry| &entry.notice))
+                .any(|notice| notice.key == Some(NoticeKey::DeviceCopy(id))
+                    && notice.message.contains("reload it there"))
+        );
         assert!(
             app.device_ui
                 .notice
