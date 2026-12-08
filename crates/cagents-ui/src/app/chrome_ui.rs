@@ -3236,6 +3236,41 @@ impl Cagents {
         self.focus_popup_control(ring)
     }
 
+    /// The control the open popup's keyboard is on.
+    #[cfg(test)]
+    pub(super) fn focused_popup_control(&self) -> Option<String> {
+        let ring = self.popup_focus_ring(self.chrome_ui.popup?);
+        ring.get(self.chrome_ui.focus_index)
+            .map(|id| id.to_string())
+    }
+
+    /// Puts the keyboard on the choice `choice` of the notice about the
+    /// device file copy `copy`, while the notices popup shows it: a choice
+    /// that replaced its notice took the control the keyboard was on.
+    pub(super) fn focus_device_copy_choice(
+        &mut self,
+        copy: uuid::Uuid,
+        choice: &str,
+    ) -> Task<Message> {
+        if self.chrome_ui.popup != Some(Popup::Notices) {
+            return Task::none();
+        }
+        let Some(entry) = self
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceCopy(copy)))
+        else {
+            return Task::none();
+        };
+        let target = notice_device_copy_id(entry.id, choice);
+        let ring = self.popup_focus_ring(Popup::Notices);
+        let Some(index) = ring.iter().position(|id| *id == target) else {
+            return Task::none();
+        };
+        self.chrome_ui.focus_index = index;
+        self.focus_popup_control(ring)
+    }
+
     /// Focuses the ring's control at `focus_index`, or its last one when the
     /// ring has shrunk under it.
     fn focus_popup_control(&mut self, ring: Vec<Cow<'static, str>>) -> Task<Message> {
