@@ -753,6 +753,35 @@ fn write_with_sync(
     })
 }
 
+/// Picks a retained root and the canonical path used for the save lock.
+#[cfg(feature = "host")]
+fn editor_write_root(root: &std::path::Path) -> std::io::Result<(crate::fs_safety::Root, PathBuf)> {
+    let opened = crate::fs_safety::Root::open(root)?;
+    let canonical = root.canonicalize()?;
+    Ok((opened, canonical))
+}
+
+/// The directory selected by the lock must still have the same name and
+/// identity. A symlink used to reach it can move without changing either.
+#[cfg(feature = "host")]
+fn verify_editor_write_root(
+    root: &crate::fs_safety::Root,
+    canonical: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let named = std::fs::metadata(canonical)?;
+    let retained = root.metadata()?;
+    if (retained.dev(), retained.ino()) != (named.dev(), named.ino())
+        || canonical.canonicalize()? != canonical
+    {
+        return Err(std::io::Error::other(
+            "the device folder changed before saving",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "host")]
 fn write_editor_text(
     root: &std::path::Path,
@@ -762,20 +791,25 @@ fn write_editor_text(
     content: &str,
     sync_parent: impl FnOnce(&crate::fs_safety::Root) -> std::io::Result<()>,
 ) -> Result<editor::Saved, String> {
-    use crate::fs_safety;
-    let canonical_root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let lock = mutation_lock(canonical_root.join(path));
+    let (root, canonical) = editor_write_root(root).map_err(|error| error.to_string())?;
+    let lock = mutation_lock(canonical.join(path));
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     if content.len() as u64 > MAX_TEXT_BYTES {
         return Err(ReadRefusal::TooLarge.message().into());
     }
-    let root = fs_safety::Root::open(root).map_err(|error| error.to_string())?;
-    verify_editor_text(&root, path, expected, revision)?;
+    let verify_root =
+        || verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string());
+    let verify_file = || verify_editor_text(&root, path, expected, revision);
+    verify_root()?;
+    verify_file()?;
     let published = crate::repository::editor_file::publish_replacement(
         &root,
         path,
         content.as_bytes(),
-        || verify_editor_text(&root, path, expected, revision),
+        || {
+            verify_file()?;
+            verify_root()
+        },
         sync_parent,
     )?;
     // Rename can change ctime. Report the installed descriptor's revision
@@ -3466,6 +3500,68 @@ mod tests {
     }
 
     #[test]
+    fn a_device_save_retains_the_folder_selected_for_its_lock() {
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original/project");
+        let elsewhere = directory.path().join("elsewhere/project");
+        for (root, text) in [(&original, "first"), (&elsewhere, "second")] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("draft.txt"), text).unwrap();
+        }
+        let alias = directory.path().join("alias");
+        symlink("original", &alias).unwrap();
+        let path = Path::new("draft.txt");
+        assert!(
+            editor_write_root(&alias).is_err(),
+            "a final symlink is refused"
+        );
+        let (selected, canonical) = editor_write_root(&alias.join("project")).unwrap();
+        let (_, direct) = editor_write_root(&original).unwrap();
+        assert_eq!(canonical, direct, "both callers use the same save lock");
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink("elsewhere", &alias).unwrap();
+        let lock = mutation_lock(canonical.join(path));
+        let _guard = lock.lock().unwrap();
+        verify_editor_write_root(&selected, &canonical).unwrap();
+        let (_, revision) = read_editor_text(&selected, path).unwrap();
+        crate::repository::editor_file::publish_replacement(
+            &selected,
+            path,
+            b"saved",
+            || verify_editor_text(&selected, path, "first", Some(revision)),
+            crate::fs_safety::sync_directory,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(original.join(path)).unwrap(),
+            "saved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join(path)).unwrap(),
+            "second"
+        );
+    }
+
+    #[test]
+    fn a_save_refuses_a_root_moved_outside_its_lock_path() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original");
+        let moved = directory.path().join("moved");
+        std::fs::create_dir(&original).unwrap();
+        let (selected, canonical) = editor_write_root(&original).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        // Even an alias to the same directory now names a different lock.
+        symlink(&moved, &original).unwrap();
+        assert!(verify_editor_write_root(&selected, &canonical).is_err());
+    }
+
+    #[test]
     fn published_save_reports_unconfirmed_durability_and_accepts_the_new_baseline() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("file");
@@ -3633,6 +3729,45 @@ pub fn request_versioned_editor_save(
     operation: Operation,
     revision: Option<crate::fs_safety::FileRevision>,
 ) -> Result<editor::Saved, FileSaveFailure> {
+    let Operation::Write {
+        root,
+        path,
+        expected,
+        content,
+    } = operation
+    else {
+        return Err(FileSaveFailure {
+            message: "This request is not a device file save.".into(),
+            outcome_unknown: false,
+        });
+    };
+    let revision = revision.ok_or_else(|| FileSaveFailure {
+        message: "Reload this file from the device before saving.".into(),
+        outcome_unknown: false,
+    })?;
+    let saved = request_editor_write(editor::Request::Write {
+        root,
+        path,
+        expected,
+        revision,
+        content,
+    })?;
+    if saved.revision.is_some() {
+        Ok(saved)
+    } else {
+        Err(FileSaveFailure {
+            message: saved.durability_error.unwrap_or_else(|| {
+                "Could not confirm the revision after saving on the device.".into()
+            }),
+            outcome_unknown: true,
+        })
+    }
+}
+
+/// A publication can be confirmed even if its response cannot name the
+/// resulting revision. Write-back reads it again and keeps any sync warning.
+#[cfg(feature = "ui")]
+pub fn request_editor_write(request: editor::Request) -> Result<editor::Saved, FileSaveFailure> {
     use crate::terminal_ipc::capabilities::Capability;
 
     let unasked = |message: String| FileSaveFailure {
@@ -3645,31 +3780,8 @@ pub fn request_versioned_editor_save(
             "Update the selected device's cagents daemon before saving this file.".into(),
         ));
     }
-    let Operation::Write {
-        root,
-        path,
-        expected,
-        content,
-    } = operation
-    else {
-        return Err(unasked("This request is not a device file save.".into()));
-    };
-    let revision = revision
-        .ok_or_else(|| unasked("Reload this file from the device before saving.".into()))?;
-    match client.device_editor_operation(editor::Request::Write {
-        root,
-        path,
-        expected,
-        revision,
-        content,
-    }) {
-        Ok(Some(editor::Reply::Saved(saved))) if saved.revision.is_some() => Ok(saved),
-        Ok(Some(editor::Reply::Saved(saved))) => Err(FileSaveFailure {
-            message: saved.durability_error.unwrap_or_else(|| {
-                "Could not confirm the revision after saving on the device.".into()
-            }),
-            outcome_unknown: true,
-        }),
+    match client.device_editor_operation(request) {
+        Ok(Some(editor::Reply::Saved(saved))) => Ok(saved),
         Ok(None) => Err(unasked(
             "This device does not support versioned file saves.".into(),
         )),

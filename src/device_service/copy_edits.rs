@@ -459,6 +459,94 @@ pub fn left_in(cache: &Path, device: &str) -> Vec<Left> {
     Recovery::new(device).scan(cache)
 }
 
+/// What a save came to, judged on the device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Saved {
+        base: Base,
+        durability: Option<String>,
+    },
+    Resend(Base),
+    Failed(String),
+    Conflict(Base),
+}
+
+/// Records the submission before the write and reconciles an incomplete or
+/// missing reply with a fresh device revision. The caller holds the copy lock.
+pub fn send(
+    copy: &Path,
+    record: &Record,
+    content: &str,
+    write: impl FnOnce(super::editor::Request) -> Result<super::editor::Saved, String>,
+    read: impl FnOnce(PathBuf, PathBuf) -> Result<Loaded, String>,
+) -> Sent {
+    let folder = copy.parent().unwrap_or(copy);
+    let keep = |record: &Record| {
+        if let Err(error) = save_record(folder, record) {
+            tracing::warn!(%error, "could not record a device file copy's saves");
+        }
+    };
+    keep(record);
+    let rebase = |base: &Base| {
+        keep(&Record {
+            base: base.clone(),
+            submitted: Vec::new(),
+            ..record.clone()
+        });
+    };
+    let (failure, durability) = match write(super::editor::Request::Write {
+        root: record.root.clone(),
+        path: record.path.clone(),
+        expected: record.base.text.clone(),
+        revision: record.base.revision,
+        content: content.to_owned(),
+    }) {
+        Ok(saved) => {
+            if let Some(revision) = saved.revision {
+                let base = Base {
+                    text: content.to_owned(),
+                    revision,
+                };
+                rebase(&base);
+                return Sent::Saved {
+                    base,
+                    durability: saved.durability_error,
+                };
+            }
+            let failure = saved.durability_error.clone().unwrap_or_else(|| {
+                "Could not confirm the revision after saving on the device.".into()
+            });
+            (failure, saved.durability_error)
+        }
+        Err(failure) => (failure, None),
+    };
+    let Ok(Loaded {
+        text,
+        revision: Some(revision),
+    }) = read(record.root.clone(), record.path.clone())
+    else {
+        return Sent::Failed(failure);
+    };
+    let observed = Base { text, revision };
+    match reconcile(
+        &record.base,
+        content,
+        |text| record.submitted.contains(&digest(text)),
+        observed,
+    ) {
+        Outcome::Saved(base) => {
+            rebase(&base);
+            Sent::Saved { base, durability }
+        }
+        Outcome::Resend(base) => {
+            rebase(&base);
+            Sent::Resend(base)
+        }
+        Outcome::Unsaved => Sent::Failed(failure),
+        Outcome::Conflict(base) => Sent::Conflict(base),
+    }
+}
+
 /// What a save the device refused, or didn't answer, came to, judged by the
 /// device file as the device's editor reads it afterwards.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -749,6 +837,171 @@ mod tests {
             "Path drops a `.` mid-path"
         );
         assert_eq!(editor_path(Path::new("/w/x/../notes.md")), None);
+    }
+
+    #[cfg(feature = "host")]
+    fn read_device(root: PathBuf, path: PathBuf) -> Result<Loaded, String> {
+        use super::super::editor::{Reply, Request, execute};
+        let Reply::Read(loaded) = execute(Request::Read { root, path })? else {
+            panic!("expected an editor read reply");
+        };
+        Ok(loaded)
+    }
+
+    #[cfg(feature = "host")]
+    fn write_device(
+        request: super::super::editor::Request,
+    ) -> Result<super::super::editor::Saved, String> {
+        use super::super::editor::{Reply, execute};
+        let Reply::Saved(saved) = execute(request)? else {
+            panic!("expected an editor save reply");
+        };
+        Ok(saved)
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn send_reconciles_real_device_files_and_preserves_the_copy_record() {
+        #[derive(Clone, Copy, Debug)]
+        enum ReplyCase {
+            LostAfterSave,
+            PublishedWithoutRevision,
+            EarlierSubmission,
+            Unsaved,
+            Conflict,
+        }
+        for case in [
+            ReplyCase::LostAfterSave,
+            ReplyCase::PublishedWithoutRevision,
+            ReplyCase::EarlierSubmission,
+            ReplyCase::Unsaved,
+            ReplyCase::Conflict,
+        ] {
+            let device = tempfile::tempdir_in("/var/tmp").unwrap();
+            let path = device.path().join("notes.md");
+            std::fs::write(&path, "original").unwrap();
+            let cache = tempfile::tempdir_in("/var/tmp").unwrap();
+            let copy = copy_in_new_folder(cache.path(), "original");
+            let Editable {
+                mut record,
+                hold: _hold,
+            } = prepare(&copy, "fixture", &path, |root, path| {
+                read_device(root.to_owned(), path.to_owned())
+            })
+            .unwrap();
+            let folder = copy.parent().unwrap();
+            let failure = "the device did not answer the save";
+            let warning = "the parent directory did not sync";
+            let content = "latest draft";
+            std::fs::write(&copy, content).unwrap();
+            record.submitted = vec![digest("earlier draft"), digest(content)];
+            let outcome = send(
+                &copy,
+                &record,
+                content,
+                |request| {
+                    assert_eq!(read_record(folder).unwrap(), record, "{case:?}");
+                    match case {
+                        ReplyCase::LostAfterSave => {
+                            write_device(request)?;
+                        }
+                        ReplyCase::PublishedWithoutRevision => {
+                            let mut saved = write_device(request)?;
+                            saved.revision = None;
+                            saved.durability_error = Some(warning.into());
+                            return Ok(saved);
+                        }
+                        ReplyCase::EarlierSubmission => {
+                            std::fs::write(&path, "earlier draft").unwrap()
+                        }
+                        ReplyCase::Unsaved => {}
+                        ReplyCase::Conflict => std::fs::write(&path, "other editor").unwrap(),
+                    }
+                    Err(failure.into())
+                },
+                read_device,
+            );
+
+            let observed = |text: &str| Base {
+                text: text.into(),
+                revision: revision(&path),
+            };
+            let expected = match case {
+                ReplyCase::LostAfterSave => Sent::Saved {
+                    base: observed(content),
+                    durability: None,
+                },
+                ReplyCase::PublishedWithoutRevision => Sent::Saved {
+                    base: observed(content),
+                    durability: Some(warning.into()),
+                },
+                ReplyCase::EarlierSubmission => Sent::Resend(observed("earlier draft")),
+                ReplyCase::Unsaved => Sent::Failed(failure.into()),
+                ReplyCase::Conflict => Sent::Conflict(observed("other editor")),
+            };
+            assert_eq!(outcome, expected, "{case:?}");
+            let mut persisted = record;
+            if let Sent::Saved { base, .. } | Sent::Resend(base) = outcome {
+                persisted.base = base;
+                persisted.submitted.clear();
+            }
+            assert_eq!(read_record(folder).unwrap(), persisted, "{case:?}");
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), content);
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_left_behind_copy_can_write_through_its_recovered_record() {
+        let device = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = device.path().join("notes.md");
+        std::fs::write(&path, "original").unwrap();
+        let cache = tempfile::tempdir_in("/var/tmp").unwrap();
+        let copy = copy_in_new_folder(cache.path(), "original");
+        let owner = prepare(&copy, "fixture", &path, |root, path| {
+            read_device(root.to_owned(), path.to_owned())
+        })
+        .unwrap();
+        drop(owner);
+        std::fs::write(&copy, "draft from the closed window").unwrap();
+
+        let mut abandoned = settled(|| {
+            let left = left_in(cache.path(), "fixture");
+            (!left.is_empty()).then_some(left)
+        });
+        assert_eq!(abandoned.len(), 1);
+        let mut claimed = abandoned.pop().unwrap();
+        assert_eq!(claimed.copy, copy);
+        let content = std::fs::read_to_string(&claimed.copy).unwrap();
+        claimed.record.submitted.push(digest(&content));
+        let result = send(
+            &claimed.copy,
+            &claimed.record,
+            &content,
+            write_device,
+            read_device,
+        );
+        assert!(
+            matches!(
+                result,
+                Sent::Saved {
+                    durability: None,
+                    ..
+                }
+            ),
+            "{result:?}"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        let folder = copy.parent().unwrap();
+        let persisted = read_record(folder).unwrap();
+        assert_eq!(persisted.base.text, content);
+        assert!(persisted.submitted.is_empty());
+        drop(claimed);
+        settled(|| hold(folder).ok());
+        assert!(
+            left_in(cache.path(), "fixture").is_empty(),
+            "a completed copy needs no further handoff"
+        );
     }
 
     #[test]
