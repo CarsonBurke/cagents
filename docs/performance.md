@@ -281,10 +281,15 @@ into a command buffer), `submit` (handing it to the GPU queue) and `swap`
 drew. Where `cpu` falls short of `total`, the thread was blocked, as on the
 GPU or the compositor, or preempted on a loaded host; see
 `vendor/iced-graphics/README.cagents.md`.
-Each key press, not counting repeats, logs `ui-trace latency key press MS`,
-the time from the shell handing the key to the window until the next frame
-is presented. A key that changes nothing visible reports the wait for
-whatever frame comes next, so read it for keys that type or move.
+`ui-trace latency key press queued MS` measures from winit delivering a key
+press to the shell until the first frame presented after the shell dispatches
+the key's input batch. It includes the time spent waiting in the shell's queue.
+`ui-trace latency key press MS` measures from when the key reaches the
+window's traced widget tree until the next presentation. Both omit repeats.
+The queued line covers winit key presses, including ones handled by an overlay
+before reaching the traced widgets. Read both for keys that type or move.
+A key that changes nothing visible still reports the wait for the next frame
+on any surface.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
 the lines go to its `logs/ui-SIDE.log`. Without the variable a scope reads one
 flag, and other builds compile the trace out.
