@@ -66,11 +66,19 @@ impl Failure {
             Self::Stopped(_) => "The copy stopped before it finished".into(),
         }
     }
+    /// What the person can do about it, as a sentence with no full stop.
+    pub(in crate::app) fn recovery(&self) -> Option<&'static str> {
+        match self {
+            Self::Unreadable(unreadable) => unreadable.recovery(),
+            Self::Altered => Some("Attach the image again"),
+            _ => None,
+        }
+    }
     /// What the store, device, filesystem or runtime said, for a notice's
     /// details, when it says more than the reason.
     pub(in crate::app) fn detail(&self) -> Option<&str> {
         match self {
-            Self::Unreadable(unreadable) => Some(unreadable.detail()),
+            Self::Unreadable(unreadable) => unreadable.detail(),
             Self::Cache(detail) | Self::Stopped(detail) => Some(detail),
             Self::TooLarge(_) | Self::Altered | Self::NotImage => None,
         }

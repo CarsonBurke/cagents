@@ -136,19 +136,26 @@ impl Cagents {
         result: Result<PathBuf, StoredCopyFailure>,
     ) -> Task<Message> {
         if self.stored_image_opens.remove(&digest).flatten().is_some() {
-            self.resolve_notice(NoticeKey::StoredImageOpen(digest));
+            self.resolve_notice(NoticeKey::StoredImageOpen(digest.clone()));
         }
         match result {
             Ok(copy) => self.hand_to_system_as(&copy, label, false),
             Err(failure) => {
+                let recovery = failure
+                    .recovery()
+                    .map_or_else(String::new, |recovery| format!(" {recovery}."));
                 let notice = TransientNotice::error(format!(
-                    "Couldn't open {label} in another app. {}.",
+                    "Couldn't open {label} in another app. {}.{recovery}",
                     failure.reason()
                 ));
                 self.status = Some(match failure.detail() {
                     Some(detail) => notice.with_details(detail),
                     None => notice,
                 });
+                // A viewer showing the image no longer offers it.
+                if let StoredCopyFailure::Unreadable(unreadable) = &failure {
+                    self.stored_image_unreadable(&digest, unreadable);
+                }
                 Task::none()
             }
         }
@@ -532,9 +539,36 @@ impl Unreadable {
             Cause::Unexpected(device) => format!("{device} sent a reply this version can't use"),
         }
     }
-    /// What the store or device said, for a notice's details.
-    pub(in crate::app) fn detail(&self) -> &str {
-        &self.detail
+    /// What the person can do about it, as a sentence with no full stop.
+    pub(in crate::app) fn recovery(&self) -> Option<&'static str> {
+        use chat::attachment_assets::ReadErrorKind;
+        match self.cause {
+            Cause::Store(
+                ReadErrorKind::Invalid | ReadErrorKind::Foreign | ReadErrorKind::Missing,
+            ) => Some("Attach the image again"),
+            _ => None,
+        }
+    }
+    /// What the store or device said, for a notice's details, when it says
+    /// more than [`Self::reason`] and [`Self::recovery`]: the store's own
+    /// words for its other refusals only restate them.
+    pub(in crate::app) fn detail(&self) -> Option<&str> {
+        use chat::attachment_assets::ReadErrorKind;
+        match self.cause {
+            Cause::Store(ReadErrorKind::Storage) | Cause::Device(_) | Cause::Unexpected(_) => {
+                Some(&self.detail)
+            }
+            Cause::Store(_) => None,
+        }
+    }
+    /// The store's answer for a stored copy that is gone or changed.
+    #[cfg(test)]
+    pub(in crate::app) fn missing(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            cause: Cause::Store(chat::attachment_assets::ReadErrorKind::Missing),
+            detail: format!("{label} has changed or is missing. Attach the image again."),
+        }
     }
     /// The viewer's caption for it.
     fn preview(&self) -> String {
@@ -1399,6 +1433,13 @@ impl Gallery {
             .into_iter()
             .map(Some)
             .collect();
+        // A stored image found unreadable stays withheld from other apps
+        // when its entry is rebuilt, until a read of it says otherwise.
+        let unreadable: Vec<_> = old
+            .iter()
+            .flatten()
+            .filter_map(|entry| Some((entry.stored.clone()?, entry.unreadable.clone()?)))
+            .collect();
         let mut shown = old[self.selected].take();
         let run_for = |entry: &Entry| {
             entry
@@ -1468,7 +1509,31 @@ impl Gallery {
                 }
             }
         }
+        for entry in &mut entries {
+            if entry.unreadable.is_none()
+                && entry.full.is_none()
+                && let Some(stored) = &entry.stored
+            {
+                entry.unreadable = unreadable
+                    .iter()
+                    .find(|(reference, _)| reference == stored)
+                    .map(|(_, unreadable)| unreadable.clone());
+            }
+        }
         self.entries = entries;
+    }
+    /// Its entries for the stored image `digest` names no longer offer it
+    /// to another app, for `unreadable`'s reason.
+    fn unreadable(&mut self, digest: &str, unreadable: &Unreadable) {
+        for entry in &mut self.entries {
+            if entry
+                .stored
+                .as_ref()
+                .is_some_and(|reference| reference.sha256 == digest)
+            {
+                entry.unreadable = Some(unreadable.clone());
+            }
+        }
     }
     /// Keep the source and selection while returning the pane's pixel budget.
     fn suspend(&mut self) {
@@ -2026,6 +2091,26 @@ impl Cagents {
                 _ => None,
             },
             ViewerHost::Dialog => self.chat_ui.image_dialog.as_ref(),
+        }
+    }
+    /// Every open viewer stops offering the stored image `digest` names to
+    /// another app, for the reason its copy couldn't be read, until a read
+    /// of it finds it.
+    fn stored_image_unreadable(&mut self, digest: &str, unreadable: &Unreadable) {
+        let panes = self.cards.values_mut().filter_map(|card| match card {
+            CardRuntime::Chat(runtime) => runtime.image_viewer.as_mut(),
+            _ => None,
+        });
+        let parked = self
+            .chat_ui
+            .parked
+            .values_mut()
+            .filter_map(|runtime| runtime.image_viewer.as_mut());
+        for gallery in panes
+            .chain(parked)
+            .chain(self.chat_ui.image_dialog.as_mut())
+        {
+            gallery.unreadable(digest, unreadable);
         }
     }
     fn image_viewer_mut(&mut self, host: ViewerHost) -> Option<&mut Gallery> {
@@ -2778,7 +2863,7 @@ mod tests {
         assert_eq!(
             app.status.as_ref().map(|notice| notice.message.as_str()),
             Some(
-                "Couldn't open Image 3 in another app. It doesn't match the image the conversation stored."
+                "Couldn't open Image 3 in another app. It doesn't match the image the conversation stored. Attach the image again."
             )
         );
         assert_eq!(
