@@ -140,29 +140,38 @@ fn spinner_stroke(size: f32) -> f32 {
     (size / 8.0).max(2.0)
 }
 
-/// How many layers draw the comet's fading tail.
+/// The fewest layers that draw the comet's fading tail.
 ///
 /// Each layer is an arc ending at the head, starting one step further along
-/// the tail than the last, so the opacity the layers stack up to rises in
-/// steps of about a pixel and a half on the largest indicator, below what the
-/// renderer's filtering of a turning image leaves visible. Stacking rather
-/// than abutting segments keeps the tail free of the hairline seams that
-/// anti-aliased neighbouring edges leave.
-const SPINNER_TAIL_LAYERS: u16 = 24;
+/// the tail than the last. Stacking rather than abutting segments keeps the
+/// tail free of the hairline seams that anti-aliased neighbouring edges
+/// leave. A larger spinner takes a layer per logical pixel of its arc (see
+/// [`spinner_tail_layers`]), so the opacity rises in steps no longer than a
+/// pixel or two even on a HiDPI display.
+const SPINNER_TAIL_MIN_LAYERS: u16 = 24;
+
+/// How many layers draw the tail of a comet whose stroke runs `radius`
+/// pixels from its centre: one per logical pixel of the arc, and never fewer
+/// than [`SPINNER_TAIL_MIN_LAYERS`]. They are rasterized once per size,
+/// scale and tone, so the count costs nothing per frame.
+fn spinner_tail_layers(radius: f32) -> u16 {
+    let length = crate::design::SPINNER_ARC_SPAN * std::f32::consts::TAU * radius;
+    (length.ceil() as u16).max(SPINNER_TAIL_MIN_LAYERS)
+}
 
 /// How the tail's opacity rises toward the head: its opacity a fraction `t`
 /// of the way from the tail's end is `t` to this power. Above one, the fade
 /// concentrates the ink near the head, which is what makes the arc read as
-/// moving rather than as a ring with a gap.
-const SPINNER_TAIL_EASE: f32 = 1.3;
+/// moving rather than as a ring with a gap; kept near one, so the tail still
+/// gives a row-icon-sized spinner its weight.
+const SPINNER_TAIL_EASE: f32 = 1.15;
 
 /// The opacity of each tail layer, from the tail's end to the head, such that
 /// the layers stacked over a point `k` steps along the arc reach
 /// `((k + 1) / layers)^ease`. The last layer, the head, is opaque.
-fn spinner_tail_opacities() -> impl Iterator<Item = f32> {
-    let layers = f32::from(SPINNER_TAIL_LAYERS);
-    (1..=SPINNER_TAIL_LAYERS).scan(0.0_f32, move |below, step| {
-        let target = (f32::from(step) / layers).powf(SPINNER_TAIL_EASE);
+fn spinner_tail_opacities(layers: u16) -> impl Iterator<Item = f32> {
+    (1..=layers).scan(0.0_f32, move |below, step| {
+        let target = (f32::from(step) / f32::from(layers)).powf(SPINNER_TAIL_EASE);
         let opacity = if target >= 1.0 {
             1.0
         } else {
@@ -196,8 +205,9 @@ fn spinner_svg(size: f32) -> cosmic::iced::advanced::svg::Handle {
     let mut document = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}"><g fill="none" stroke="black" stroke-width="{stroke}">"#
     );
-    for (step, opacity) in spinner_tail_opacities().enumerate() {
-        let reach = span * (1.0 - step as f32 / f32::from(SPINNER_TAIL_LAYERS));
+    let layers = spinner_tail_layers(radius);
+    for (step, opacity) in spinner_tail_opacities(layers).enumerate() {
+        let reach = span * (1.0 - step as f32 / f32::from(layers));
         let (x, y) = point(-reach);
         let large = u8::from(reach > 0.5);
         // Only the head, the last and opaque layer, is round: a round end
@@ -1010,20 +1020,25 @@ mod tests {
     /// head, without any layer asking for an impossible opacity.
     #[test]
     fn the_tail_layers_stack_to_the_eased_ramp() {
-        let opacities: Vec<f32> = spinner_tail_opacities().collect();
-        assert_eq!(opacities.len(), usize::from(SPINNER_TAIL_LAYERS));
-        assert_eq!(opacities.last(), Some(&1.0), "the head is opaque");
-        let mut stacked = 0.0_f32;
-        for (step, opacity) in opacities.iter().enumerate() {
-            assert!((0.0..=1.0).contains(opacity), "layer {step}: {opacity}");
-            stacked = 1.0 - (1.0 - stacked) * (1.0 - opacity);
-            let expected =
-                ((step + 1) as f32 / f32::from(SPINNER_TAIL_LAYERS)).powf(SPINNER_TAIL_EASE);
-            assert!(
-                (stacked - expected).abs() < 1e-4,
-                "{step} steps along the tail stack to {stacked}, not {expected}"
-            );
+        for layers in [SPINNER_TAIL_MIN_LAYERS, spinner_tail_layers(22.5)] {
+            let opacities: Vec<f32> = spinner_tail_opacities(layers).collect();
+            assert_eq!(opacities.len(), usize::from(layers));
+            assert_eq!(opacities.last(), Some(&1.0), "the head is opaque");
+            let mut stacked = 0.0_f32;
+            for (step, opacity) in opacities.iter().enumerate() {
+                assert!((0.0..=1.0).contains(opacity), "layer {step}: {opacity}");
+                stacked = 1.0 - (1.0 - stacked) * (1.0 - opacity);
+                let expected = ((step + 1) as f32 / f32::from(layers)).powf(SPINNER_TAIL_EASE);
+                assert!(
+                    (stacked - expected).abs() < 1e-4,
+                    "{step} of {layers} steps along the tail stack to {stacked}, not {expected}"
+                );
+            }
         }
+        // A spinner too small to need more keeps the floor; a large one takes
+        // a layer per pixel of its arc.
+        assert_eq!(spinner_tail_layers(4.0), SPINNER_TAIL_MIN_LAYERS);
+        assert!(spinner_tail_layers(22.5) > SPINNER_TAIL_MIN_LAYERS);
     }
 
     /// The comet in either theme: a head in the spinner's full tone, a tail
