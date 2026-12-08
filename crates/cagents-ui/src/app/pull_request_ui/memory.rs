@@ -15,6 +15,8 @@ use crate::work::{
     Check, CheckState, ConversationPullRequest, ConversationPullRequests, TranscriptCoverage,
 };
 
+use std::{cell::RefCell, sync::Weak};
+
 /// How long after a list changes it is saved: the daemon lists a
 /// conversation again as each of its pull requests is read, and those are
 /// saved together.
@@ -34,29 +36,54 @@ pub(in crate::app) struct Remembered {
     pub(super) listed_at: u64,
     pub(super) list: Arc<ConversationPullRequests>,
     revision: u64,
-    /// The current inspector list with unread rows filled for its chats.
-    with_unread: std::cell::OnceCell<Arc<ConversationPullRequests>>,
+    /// The inspector list with unread rows filled from each chat's prior list.
+    with_unread: RefCell<Vec<FilledList>>,
+}
+
+struct FilledList {
+    listed: Weak<ConversationPullRequests>,
+    taken: Option<Weak<ConversationPullRequests>>,
+    list: Arc<ConversationPullRequests>,
 }
 
 impl Remembered {
     pub(super) fn with_unread(
         &self,
-        listed: &ConversationPullRequests,
-        taken: Option<&ConversationPullRequests>,
+        listed: &Arc<ConversationPullRequests>,
+        taken: Option<&Arc<ConversationPullRequests>>,
     ) -> Arc<ConversationPullRequests> {
-        self.with_unread
-            .get_or_init(|| {
-                let taken =
-                    taken.filter(|taken| taken.generated_at_unix_ms < listed.generated_at_unix_ms);
-                if taken.is_none() && self.list.generated_at_unix_ms == listed.generated_at_unix_ms
-                {
-                    return self.list.clone();
-                }
-                let mut list = kept(listed);
-                fill_unread(&mut list, &[taken, Some(&self.list)]);
-                Arc::new(list)
-            })
-            .clone()
+        let taken = taken.filter(|taken| {
+            taken.generated_at_unix_ms <= listed.generated_at_unix_ms && !Arc::ptr_eq(taken, listed)
+        });
+        if taken.is_none() && self.list.generated_at_unix_ms == listed.generated_at_unix_ms {
+            return self.list.clone();
+        }
+        let source = Arc::downgrade(listed);
+        let prior = taken.map(Arc::downgrade);
+        let mut cache = self.with_unread.borrow_mut();
+        cache.retain(|filled| {
+            filled.listed.ptr_eq(&source)
+                && (filled
+                    .taken
+                    .as_ref()
+                    .is_none_or(|taken| taken.strong_count() > 0)
+                    || Arc::strong_count(&filled.list) > 1)
+        });
+        if let Some(filled) = cache.iter().find(|filled| {
+            (filled.taken.as_ref().map(Weak::as_ptr) == taken.map(Arc::as_ptr))
+                || taken.is_some_and(|taken| Arc::ptr_eq(taken, &filled.list))
+        }) {
+            return filled.list.clone();
+        }
+        let mut list = kept(listed);
+        fill_unread(&mut list, &[taken.map(AsRef::as_ref), Some(&self.list)]);
+        let list = Arc::new(list);
+        cache.push(FilledList {
+            listed: source,
+            taken: prior,
+            list: list.clone(),
+        });
+        list
     }
 }
 
@@ -591,6 +618,8 @@ mod tests {
     use super::*;
     use crate::work::{Check, ConversationPullRequest, PullRequest, PullRequestState, Relation};
 
+    use cagents_ui_transcript::chat_ui::pull_request_links::Inspected;
+
     fn repository() -> GitHubRepoKey {
         GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap()
     }
@@ -999,6 +1028,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(labelled.pull_requests[1].observed_at_unix_ms, Some(2));
+    }
+
+    #[test]
+    fn chats_of_one_conversation_reuse_only_their_own_filled_lists() {
+        let conversation = TerminalId::new();
+        let mut memory = Memory::default();
+        let mut first = Inspected::default();
+        let mut second = Inspected::default();
+        for (inspected, title, observed_at) in [
+            (&mut first, "First chat", 1),
+            (&mut second, "Second chat", 2),
+        ] {
+            let mut known = row(7, "https://github.com/owner/repo/pull/7");
+            known.pull_request.as_mut().unwrap().title = title.into();
+            known.observed_at_unix_ms = Some(observed_at);
+            inspected.accept(conversation, &Arc::new(list(2, vec![known])), 2);
+        }
+
+        let listed = Arc::new(list(3, vec![unread(7)]));
+        assert!(memory.remember(conversation, &listed));
+        let held = memory.list(conversation, 3);
+        let label = |inspected: &Inspected| {
+            labelling_list(Some(&listed), inspected, conversation, held).unwrap()
+        };
+        for (inspected, title) in [(&mut first, "First chat"), (&mut second, "Second chat")] {
+            let filled = label(inspected);
+            assert_eq!(
+                filled.pull_requests[0].pull_request.as_ref().unwrap().title,
+                title
+            );
+            assert!(Arc::ptr_eq(&filled, &label(inspected)));
+            inspected.accept(conversation, &filled, 3);
+            assert!(Arc::ptr_eq(&filled, &label(inspected)));
+        }
     }
 
     fn failure(unusable: bool) -> Saved {

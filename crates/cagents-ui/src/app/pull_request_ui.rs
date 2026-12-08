@@ -90,7 +90,7 @@ pub(super) fn labelling_list(
         });
         return Some(filled.map_or_else(
             || listed.clone(),
-            |held| held.with_unread(listed, taken.map(AsRef::as_ref)),
+            |held| held.with_unread(listed, taken),
         ));
     }
     match (taken, remembered) {
