@@ -251,10 +251,8 @@ impl Cagents {
     pub(super) fn rejoin_lost_terminals_after_wake(&mut self) -> Task<Message> {
         let task = self.rejoin_lost_terminals_again();
         self.rejoining_terminals.woke = true;
-        if !self.rejoining_terminals.in_flight.is_empty() {
-            // The round arms its own look once it ends.
-            return task;
-        }
+        // Armed even while this round is under way: it may bring back the
+        // panes it asked for while others the sleep cut haven't given up yet.
         Task::batch([task, self.arm_terminal_rejoin(AGAIN[0])])
     }
 
