@@ -376,6 +376,8 @@ struct Observed {
     pull_request: Option<PullRequest>,
     /// What it changes and its head's checks, as last read with it.
     detail: Detail,
+    /// The branch its head is pushed to.
+    head_branch: Option<bases::Branch>,
     observed_at_unix_ms: Option<u64>,
     /// When it merged or closed, when GitHub said.
     finished_at_unix_ms: Option<u64>,
@@ -1600,16 +1602,9 @@ impl Handle {
         conversations: &[TerminalId],
         facts: &BTreeMap<TerminalId, Option<Arc<Facts>>>,
     ) -> bool {
-        struct Due {
-            priority: u64,
-            pair: (String, String),
-            path: PathBuf,
-            key: PullRequestKeyOrd,
-        }
-        let mut due = {
+        let due = {
             let mut state = self.conversations();
             let state = &mut *state;
-            let now = Instant::now();
             let mut questions = Vec::new();
             for conversation in conversations {
                 let (Some(watched), Some(Some(facts))) =
@@ -1628,89 +1623,19 @@ impl Handle {
                 ));
             }
             state.heads.note_here(&questions);
-            let mut due: BTreeMap<(String, String), Due> = BTreeMap::new();
-            for question in &questions {
-                for pair in state.heads.pairs(question) {
-                    if state
-                        .heads
-                        .contained
-                        .get(&pair)
-                        .is_none_or(|known| known.due(now))
-                    {
-                        let entry = due.entry(pair.clone()).or_insert_with(|| Due {
-                            priority: question.priority,
-                            pair,
-                            path: question.path.to_path_buf(),
-                            key: question.key.clone(),
-                        });
-                        entry.priority = entry.priority.max(question.priority);
-                    }
-                }
-            }
-            let mut due = due.into_values().collect::<Vec<_>>();
-            // The user's own pull requests, then those named most recently.
-            due.sort_by_key(|due| std::cmp::Reverse(due.priority));
-            due
+            state.heads.due(&questions, Instant::now())
         };
-        due.reverse();
         let git = crate::repository::RepositoryService::system("git");
-        let census = super::census::Census::new(&git);
-        let mut asked = 0;
-        while asked < BASES_PER_PASS
-            && let Some(Due {
-                pair: (pull_request_head, head),
-                path,
-                key,
-                ..
-            }) = due.pop()
-        {
-            asked += 1;
-            let answer = match census.revision_divergence(
-                &path,
-                &pull_request_head,
-                &head,
-                &self.0.cancellation,
-            ) {
-                Ok(divergence) => bases::Containment::Answered {
-                    ahead: divergence.ahead,
-                    behind: divergence.behind,
-                },
-                Err(_) => bases::Containment::Unanswered {
-                    at: Instant::now(),
-                    absent: census
-                        .has_object(&path, &pull_request_head, &self.0.cancellation)
-                        .is_ok_and(|here| !here),
-                },
-            };
-            let mut state = self.conversations();
-            let heads = &mut state.heads;
-            match answer {
-                bases::Containment::Answered { .. } => {
-                    heads.here.insert(key, pull_request_head.clone());
-                }
-                // Asked about next, so the list need not wait a pass to
-                // compare the worktree with the newest head here.
-                bases::Containment::Unanswered { absent: true, .. } => {
-                    if let Some(earlier) = heads.here.get(&key)
-                        && *earlier != pull_request_head
-                        && *earlier != head
-                        && !heads
-                            .contained
-                            .contains_key(&(earlier.clone(), head.clone()))
-                    {
-                        due.push(Due {
-                            priority: u64::MAX,
-                            pair: (earlier.clone(), head.clone()),
-                            path: path.clone(),
-                            key: key.clone(),
-                        });
-                    }
-                }
-                bases::Containment::Unanswered { .. } => {}
-            }
-            heads.contained.insert((pull_request_head, head), answer);
-        }
-        !due.is_empty()
+        let mut asking = Asking {
+            git: &git,
+            cancellation: &self.0.cancellation,
+        };
+        bases::ask(
+            due,
+            BASES_PER_PASS,
+            &mut asking,
+            |asked, answer, fetched| self.conversations().heads.record(asked, answer, fetched),
+        )
     }
 
     /// GitHub answered a listing after failing, so the outage lookups backed
@@ -2111,6 +2036,63 @@ impl Detail {
     }
 }
 
+/// Git here, as [`bases::ask`] asks it.
+struct Asking<'a> {
+    git: &'a crate::repository::RepositoryService,
+    cancellation: &'a crate::repository::CancellationToken,
+}
+
+impl bases::Git for Asking<'_> {
+    fn containment(
+        &mut self,
+        path: &Path,
+        pull_request_head: &str,
+        head: &str,
+    ) -> bases::Containment {
+        let census = super::census::Census::new(self.git);
+        match census.revision_divergence(path, pull_request_head, head, self.cancellation) {
+            Ok(divergence) => bases::Containment::Answered {
+                ahead: divergence.ahead,
+                behind: divergence.behind,
+            },
+            Err(_) => bases::Containment::Unanswered {
+                at: Instant::now(),
+                absent: census
+                    .has_object(path, pull_request_head, self.cancellation)
+                    .is_ok_and(|here| !here),
+            },
+        }
+    }
+
+    fn fetched(&mut self, path: &Path, branch: &bases::Branch) -> Option<String> {
+        let remotes = self.git.remotes(path, self.cancellation).ok()?;
+        let refnames = remotes
+            .iter()
+            .filter(|remote| {
+                [remote.fetch_url.as_deref(), remote.push_url.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(crate::github::remote_repository_key)
+                    .any(|key| key.same_repository(&branch.repository))
+            })
+            .map(|remote| format!("refs/remotes/{}/{}", remote.name, branch.name))
+            .collect::<Vec<_>>();
+        if refnames.is_empty() {
+            return None;
+        }
+        let patterns = refnames.iter().map(String::as_str).collect::<Vec<_>>();
+        let tips = super::census::Census::new(self.git)
+            .ref_tips(path, &patterns, self.cancellation)
+            .ok()?;
+        // As the first remote naming the repository has it.
+        refnames.iter().find_map(|refname| {
+            tips.iter()
+                .find(|tip| tip.refname.as_os_str() == std::ffi::OsStr::new(refname))
+                .map(|tip| tip.oid.clone())
+        })
+    }
+}
+
 fn observed_now(
     found: &crate::github::PullRequest,
     at_unix_ms: u64,
@@ -2122,6 +2104,10 @@ fn observed_now(
             ..found.to_work(false)
         }),
         detail: Detail::of(found),
+        head_branch: found.head_repository_key().map(|repository| bases::Branch {
+            repository,
+            name: found.head_ref_name.clone(),
+        }),
         observed_at_unix_ms: Some(at_unix_ms),
         finished_at_unix_ms: finished_at(found),
         checked: Some(Instant::now()),

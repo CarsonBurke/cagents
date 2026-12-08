@@ -14,7 +14,10 @@ use super::{
     BranchLookup, Edit, Facts, Newest, Observed, ProjectFacts, Resolved, Watched, bare_elsewhere,
     edited, newest, numbered_elsewhere, resolve,
 };
-use crate::pull_request_signals::{PullRequestKeyOrd, Reference, RepoKeyOrd};
+use crate::{
+    github_identity::GitHubRepoKey,
+    pull_request_signals::{PullRequestKeyOrd, Reference, RepoKeyOrd},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -63,6 +66,10 @@ pub(super) struct Heads {
     /// one, so a worktree is compared with this one meanwhile: the pull
     /// request stays its work, and what it has not pushed stays known.
     pub(super) here: BTreeMap<PullRequestKeyOrd, String>,
+    /// Each pull request's branch as a remote here last fetched it, read
+    /// while its head is not here. A push of the worktree's commits to that
+    /// branch from here moves it, so what it holds was pushed.
+    pub(super) fetched: BTreeMap<PullRequestKeyOrd, String>,
 }
 
 /// A worktree's commit against a pull request's head, as far as Git here
@@ -100,35 +107,121 @@ impl Heads {
         }
         let absent = matches!(answer, Some(Containment::Unanswered { absent: true, .. }));
         Compared {
-            ahead: self.earlier(key, pull_request_head).and_then(|earlier| {
-                if earlier == head {
-                    Some(0)
-                } else {
-                    self.contained
-                        .get(&(earlier.to_owned(), head.to_owned()))?
-                        .ahead()
-                }
-            }),
+            // The fewest of its commits any of them lacks: none, when one
+            // holds them all.
+            ahead: self
+                .standing_in(key, pull_request_head)
+                .filter_map(|standing| {
+                    if standing == head {
+                        Some(0)
+                    } else {
+                        self.contained
+                            .get(&(standing.to_owned(), head.to_owned()))?
+                            .ahead()
+                    }
+                })
+                .min(),
             behind: absent.then_some(true),
         }
     }
 
-    /// The pairs Git is asked about for `question`: its own, and, while
-    /// Git does not have the pull request's head, the newest head it has.
+    /// The pairs Git is asked about for `question`: its own, and, until Git
+    /// has answered that, those for the commits standing in for the pull
+    /// request's head.
     pub(super) fn pairs(&self, question: &Question<'_>) -> Vec<(String, String)> {
         let pair = question.pair();
-        let absent = matches!(
+        let answered = matches!(
             self.contained.get(&pair),
-            Some(Containment::Unanswered { absent: true, .. })
+            Some(Containment::Answered { .. })
         );
-        let earlier = absent
-            .then(|| self.earlier(&question.key, question.pull_request_head))
-            .flatten()
-            .map(|earlier| (earlier.to_owned(), question.head.to_owned()));
+        let standing_in = self
+            .standing_in(&question.key, question.pull_request_head)
+            .filter(|_| !answered)
+            .map(|standing| (standing.to_owned(), question.head.to_owned()))
+            .collect::<Vec<_>>();
         std::iter::once(pair)
-            .chain(earlier)
+            .chain(standing_in)
             .filter(|(pull_request_head, head)| pull_request_head != head)
             .collect()
+    }
+
+    /// What Git is to be asked about for `questions` at `now`, each pair
+    /// once, the first to ask last.
+    pub(super) fn due(&self, questions: &[Question<'_>], now: Instant) -> Vec<Due> {
+        let mut due: BTreeMap<(String, String), Due> = BTreeMap::new();
+        for question in questions {
+            let own = question.pair();
+            for pair in self.pairs(question) {
+                if self
+                    .contained
+                    .get(&pair)
+                    .is_some_and(|known| !known.due(now))
+                {
+                    continue;
+                }
+                let branch = (pair == own).then(|| question.branch.clone()).flatten();
+                let entry = due.entry(pair.clone()).or_insert_with(|| Due {
+                    priority: question.priority,
+                    pair,
+                    path: question.path.to_path_buf(),
+                    key: question.key.clone(),
+                    branch: None,
+                });
+                entry.priority = entry.priority.max(question.priority);
+                if entry.branch.is_none() {
+                    entry.branch = branch;
+                }
+            }
+        }
+        let mut due = due.into_values().collect::<Vec<_>>();
+        // The user's own pull requests, then those named most recently.
+        due.sort_by_key(|due| due.priority);
+        due
+    }
+
+    /// Keeps Git's `answer` for `asked`, and the tip of its pull request's
+    /// branch as `fetched` here when that was read. Returns what to ask
+    /// about next because of it: while the pull request's head is not here,
+    /// how the worktree compares with what stands in for it.
+    pub(super) fn record(
+        &mut self,
+        asked: &Due,
+        answer: Containment,
+        fetched: Option<String>,
+    ) -> Vec<Due> {
+        let (pull_request_head, head) = &asked.pair;
+        let mut next = Vec::new();
+        match answer {
+            Containment::Answered { .. } => {
+                self.here
+                    .insert(asked.key.clone(), pull_request_head.clone());
+                self.fetched.remove(&asked.key);
+            }
+            Containment::Unanswered { absent: true, .. } => {
+                if asked.branch.is_some() {
+                    match fetched {
+                        Some(tip) => self.fetched.insert(asked.key.clone(), tip),
+                        None => self.fetched.remove(&asked.key),
+                    };
+                }
+                next.extend(
+                    self.standing_in(&asked.key, pull_request_head)
+                        .filter(|standing| standing != head)
+                        .map(|standing| (standing.to_owned(), head.clone()))
+                        .filter(|pair| !self.contained.contains_key(pair))
+                        .map(|pair| Due {
+                            priority: u64::MAX,
+                            pair,
+                            path: asked.path.clone(),
+                            key: asked.key.clone(),
+                            branch: None,
+                        }),
+                );
+            }
+            Containment::Unanswered { .. } => {}
+        }
+        self.contained.insert(asked.pair.clone(), answer);
+        next
     }
 
     /// Notes each of `questions` whose pull request's head Git here has.
@@ -153,6 +246,7 @@ impl Heads {
             .map(|question| &question.key)
             .collect::<BTreeSet<_>>();
         self.here.retain(|key, _| keys.contains(key));
+        self.fetched.retain(|key, _| keys.contains(key));
         let pairs = questions
             .iter()
             .flat_map(|question| self.pairs(question))
@@ -161,15 +255,85 @@ impl Heads {
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.contained.is_empty() && self.here.is_empty()
+        self.contained.is_empty() && self.here.is_empty() && self.fetched.is_empty()
     }
 
-    fn earlier(&self, key: &PullRequestKeyOrd, pull_request_head: &str) -> Option<&str> {
-        self.here
+    /// The commits here that stand in for `key`'s head at
+    /// `pull_request_head` while Git has not answered for it: its newest
+    /// earlier head, and its branch as last fetched.
+    fn standing_in<'a>(
+        &'a self,
+        key: &PullRequestKeyOrd,
+        pull_request_head: &'a str,
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        let earlier = self.here.get(key).map(String::as_str);
+        let fetched = self
+            .fetched
             .get(key)
             .map(String::as_str)
-            .filter(|earlier| *earlier != pull_request_head)
+            .filter(move |fetched| Some(*fetched) != earlier);
+        earlier
+            .into_iter()
+            .chain(fetched)
+            .filter(move |standing| *standing != pull_request_head)
     }
+}
+
+/// A pair Git is to be asked about: (pull request head, worktree head) for
+/// the worktree at `path` and `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Due {
+    pub priority: u64,
+    pub pair: (String, String),
+    pub path: PathBuf,
+    pub key: PullRequestKeyOrd,
+    /// The pull request's branch, read when Git does not have its head.
+    pub branch: Option<Branch>,
+}
+
+/// A pull request's head branch: the repository it is pushed to, and its
+/// name there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Branch {
+    pub repository: GitHubRepoKey,
+    pub name: String,
+}
+
+/// What [`ask`] asks Git.
+pub(super) trait Git {
+    /// How the worktree at `path`, at `head`, compares with
+    /// `pull_request_head`.
+    fn containment(&mut self, path: &Path, pull_request_head: &str, head: &str) -> Containment;
+    /// The tip of `branch` as a remote here last fetched it.
+    fn fetched(&mut self, path: &Path, branch: &Branch) -> Option<String>;
+}
+
+/// Asks `git` about at most `limit` of `due`, the last first, and has
+/// `record` keep each answer; what that brings up is asked about next.
+/// Returns whether any is left for another pass.
+pub(super) fn ask(
+    mut due: Vec<Due>,
+    limit: usize,
+    git: &mut impl Git,
+    mut record: impl FnMut(&Due, Containment, Option<String>) -> Vec<Due>,
+) -> bool {
+    for _ in 0..limit {
+        let Some(asked) = due.pop() else {
+            break;
+        };
+        let answer = git.containment(&asked.path, &asked.pair.0, &asked.pair.1);
+        let fetched = match (&answer, &asked.branch) {
+            (Containment::Unanswered { absent: true, .. }, Some(branch)) => {
+                git.fetched(&asked.path, branch)
+            }
+            _ => None,
+        };
+        for next in record(&asked, answer, fetched) {
+            due.retain(|queued| queued.pair != next.pair);
+            due.push(next);
+        }
+    }
+    !due.is_empty()
 }
 
 /// How the worktree's commit compares with the head of `key` at
@@ -210,6 +374,7 @@ pub(super) struct Question<'a> {
     pub key: PullRequestKeyOrd,
     pub head: &'a str,
     pub pull_request_head: &'a str,
+    pub branch: Option<Branch>,
     /// Which to ask first: the higher, the sooner.
     pub priority: u64,
 }
@@ -250,6 +415,7 @@ pub(super) struct Candidate<'a> {
     pub edit: Edit,
     pub key: PullRequestKeyOrd,
     pub pull_request_head: &'a str,
+    pub branch: Option<Branch>,
     /// When the conversation last named the pull request.
     pub named: u64,
 }
@@ -261,6 +427,7 @@ impl<'a> Candidate<'a> {
             key: self.key.clone(),
             head: self.head,
             pull_request_head: self.pull_request_head,
+            branch: self.branch.clone(),
             priority: self.named,
         }
     }
@@ -284,7 +451,7 @@ pub(super) fn candidates<'a>(
     };
     let own = RepoKeyOrd::from(repository);
     let elsewhere = numbered_elsewhere(watched, Some(repository), observed);
-    let mut named: BTreeMap<PullRequestKeyOrd, (&'a str, u64)> = BTreeMap::new();
+    let mut named: BTreeMap<PullRequestKeyOrd, (&'a str, Option<Branch>, u64)> = BTreeMap::new();
     for (reference, aggregate) in &watched.references {
         if bare_elsewhere(reference, &elsewhere) {
             continue;
@@ -298,8 +465,10 @@ pub(super) fn candidates<'a>(
         let Some(head) = open_head(project, &key, observed) else {
             continue;
         };
-        let entry = named.entry(key).or_insert((head, aggregate.seen));
-        entry.1 = entry.1.max(aggregate.seen);
+        let entry = named
+            .entry(key)
+            .or_insert_with_key(|key| (head, head_branch(project, key, observed), aggregate.seen));
+        entry.2 = entry.2.max(aggregate.seen);
     }
     if named.is_empty() {
         return Vec::new();
@@ -327,13 +496,14 @@ pub(super) fn candidates<'a>(
         .flat_map(|(path, head, ahead_of_base, edit)| {
             named
                 .iter()
-                .map(move |(key, (pull_request_head, named))| Candidate {
+                .map(move |(key, (pull_request_head, branch, named))| Candidate {
                     path,
                     head,
                     ahead_of_base,
                     edit,
                     key: key.clone(),
                     pull_request_head,
+                    branch: branch.clone(),
                     named: *named,
                 })
         })
@@ -395,6 +565,22 @@ pub(super) fn open_head<'a>(
     (!head.is_empty()).then_some(head)
 }
 
+/// The branch `key`'s head is pushed to, as last read.
+fn head_branch(
+    project: &ProjectFacts,
+    key: &PullRequestKeyOrd,
+    observed: &BTreeMap<PullRequestKeyOrd, Observed>,
+) -> Option<Branch> {
+    match newest(Some(project), key, observed)? {
+        Newest::Listed(found) => Some(Branch {
+            repository: found.head_repository_key()?,
+            name: found.head_ref_name.clone(),
+        }),
+        Newest::Observed(observation, _) => observation.head_branch.clone(),
+    }
+    .filter(|branch| !branch.name.is_empty())
+}
+
 /// How each edited worktree whose branch heads an open pull request of its
 /// own compares with that pull request's head, asked before any other.
 fn own_questions<'a>(
@@ -413,6 +599,7 @@ fn own_questions<'a>(
             let pull_request_head = open_head(project, &key, observed)?;
             Some(Question {
                 path: worktree.path.as_path(),
+                branch: head_branch(project, &key, observed),
                 key,
                 head: worktree.head.as_ref()?.oid.as_str(),
                 pull_request_head,

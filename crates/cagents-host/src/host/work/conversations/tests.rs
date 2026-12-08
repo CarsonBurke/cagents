@@ -3025,6 +3025,7 @@ fn contains(answer: bases::Containment) -> bases::Heads {
     bases::Heads {
         contained: BTreeMap::from([(("theirs".to_owned(), "mine".to_owned()), answer)]),
         here: BTreeMap::new(),
+        fetched: BTreeMap::new(),
     }
 }
 
@@ -3152,6 +3153,7 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
     let answer = |answer| bases::Heads {
         contained: BTreeMap::from([(("abc".to_owned(), "local".to_owned()), answer)]),
         here: BTreeMap::new(),
+        fetched: BTreeMap::new(),
     };
     let comparison = |unpushed, unpulled| Some(crate::work::HeadComparison { unpushed, unpulled });
     let answered = |ahead, behind| answer(bases::Containment::Answered { ahead, behind });
@@ -3280,6 +3282,178 @@ fn a_reworked_pull_request_its_author_pushed_to_from_elsewhere_stays_the_work() 
             unpulled: true,
         })
     );
+}
+
+fn pair(pull_request_head: &str, head: &str) -> (String, String) {
+    (pull_request_head.to_owned(), head.to_owned())
+}
+
+/// #3 as [`rework`] has it, its author since having pushed `newer`, which
+/// is not here, and the rework having been compared with `theirs`.
+fn moved() -> (
+    (Watched, Facts, BTreeMap<PullRequestKeyOrd, Observed>),
+    bases::Heads,
+) {
+    let mut reworked = rework("OPEN", 6);
+    let mut heads = bases::Heads::default();
+    heads.here.insert(key("me", 3), "theirs".to_owned());
+    heads.contained.insert(
+        pair("theirs", "mine"),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 0,
+        },
+    );
+    reworked.2 = BTreeMap::from([(key("me", 3), read_at(3, "newer", "OPEN"))]);
+    (reworked, heads)
+}
+
+#[derive(Default)]
+struct Git {
+    answers: BTreeMap<(String, String), bases::Containment>,
+    fetched: Option<String>,
+    asked: Vec<(String, String)>,
+}
+
+impl bases::Git for Git {
+    fn containment(&mut self, _: &Path, pull_request_head: &str, head: &str) -> bases::Containment {
+        let asked = pair(pull_request_head, head);
+        self.asked.push(asked.clone());
+        self.answers
+            .get(&asked)
+            .copied()
+            .unwrap_or(bases::Containment::Unanswered {
+                at: Instant::now(),
+                absent: true,
+            })
+    }
+
+    fn fetched(&mut self, _: &Path, branch: &bases::Branch) -> Option<String> {
+        assert_eq!(branch.name, "their-branch");
+        self.fetched.clone()
+    }
+}
+
+#[test]
+fn a_moved_head_not_asked_about_yet_keeps_what_stands_in_for_it() {
+    let (moved, mut heads) = moved();
+    let (watched, facts, observed) = &moved;
+    let questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    // Pruned between reading `newer` and asking Git about it.
+    heads.retain(&questions);
+    assert!(heads.contained.contains_key(&pair("theirs", "mine")));
+    drop(questions);
+    let list = rework_list(&moved, &heads);
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+}
+
+#[test]
+fn git_is_asked_about_a_moved_head_then_what_stands_in_for_it() {
+    let (moved, mut heads) = moved();
+    // Pruned before, as when a pass ran out of questions.
+    heads.contained.clear();
+    let (watched, facts, observed) = &moved;
+    let questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    let due = heads.due(&questions, Instant::now());
+    assert_eq!(
+        due.iter().map(|due| &due.pair).collect::<Vec<_>>(),
+        [&pair("newer", "mine"), &pair("theirs", "mine")]
+    );
+    // The rework was since pushed to #3's branch from here.
+    let mut git = Git {
+        answers: BTreeMap::from([
+            (
+                pair("theirs", "mine"),
+                bases::Containment::Answered {
+                    ahead: 1,
+                    behind: 0,
+                },
+            ),
+            (
+                pair("pushed", "mine"),
+                bases::Containment::Answered {
+                    ahead: 0,
+                    behind: 0,
+                },
+            ),
+        ]),
+        fetched: Some("pushed".to_owned()),
+        ..Git::default()
+    };
+    let more = bases::ask(due, 8, &mut git, |asked, answer, fetched| {
+        heads.record(asked, answer, fetched)
+    });
+    assert!(!more);
+    assert_eq!(
+        git.asked,
+        [
+            pair("theirs", "mine"),
+            pair("newer", "mine"),
+            pair("pushed", "mine")
+        ]
+    );
+    drop(questions);
+    let list = rework_list(&moved, &heads);
+    assert_eq!(list.worktrees[0].pull_request, Some(3));
+    assert_eq!(
+        list.worktrees[0].head_comparison,
+        Some(crate::work::HeadComparison {
+            unpushed: false,
+            unpulled: true,
+        })
+    );
+}
+
+#[test]
+fn git_is_asked_the_user_s_own_first_each_pair_once_and_a_few_a_pass() {
+    let due = |priority, pull_request_head: &str| bases::Due {
+        priority,
+        pair: pair(pull_request_head, "mine"),
+        path: PathBuf::from("/w/app/.worktrees/rework"),
+        key: key("me", 3),
+        branch: None,
+    };
+    let (_, heads) = moved();
+    let ask = |limit| {
+        let mut heads = bases::Heads {
+            here: heads.here.clone(),
+            ..bases::Heads::default()
+        };
+        let mut git = Git::default();
+        // `newer` is not here, so `theirs` is asked about next, once.
+        let more = bases::ask(
+            vec![due(1, "theirs"), due(2, "other"), due(u64::MAX, "newer")],
+            limit,
+            &mut git,
+            |asked, answer, fetched| heads.record(asked, answer, fetched),
+        );
+        (git.asked, more)
+    };
+    assert_eq!(
+        ask(8),
+        (
+            vec![
+                pair("newer", "mine"),
+                pair("theirs", "mine"),
+                pair("other", "mine")
+            ],
+            false
+        )
+    );
+    assert_eq!(ask(1), (vec![pair("newer", "mine")], true));
+    // Of questions, the user's own pull requests' go first.
+    let (moved, _) = moved();
+    let (watched, facts, observed) = &moved;
+    let mut questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    let mut own = questions[0].clone();
+    own.pull_request_head = "own";
+    own.priority = u64::MAX;
+    questions.push(own);
+    let due = bases::Heads::default().due(&questions, Instant::now());
+    assert_eq!(due.last().unwrap().pair, pair("own", "mine"));
 }
 
 #[test]
@@ -3420,4 +3594,63 @@ fn of_two_pull_requests_a_branch_builds_on_the_nearest_is_its_work() {
             .iter()
             .any(|row| row.number == 3 && row.relation == Relation::Mentioned)
     );
+}
+
+#[test]
+fn git_here_says_a_head_is_absent_and_reads_the_branch_its_remote_fetched() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let run = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(arguments)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let base = run(&["rev-parse", "HEAD"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "mine"]);
+    let mine = run(&["rev-parse", "HEAD"]);
+    run(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+    run(&["remote", "add", "fork", "git@github.com:octo/repo.git"]);
+    run(&["update-ref", "refs/remotes/origin/their-branch", &base]);
+    run(&["update-ref", "refs/remotes/fork/their-branch", &mine]);
+    let git = crate::repository::RepositoryService::system("git");
+    let cancellation = crate::repository::CancellationToken::new();
+    let mut asking = Asking {
+        git: &git,
+        cancellation: &cancellation,
+    };
+    use bases::Git as _;
+    assert_eq!(
+        asking.containment(path, &base, &mine),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 0,
+        }
+    );
+    let absent = "4747474747474747474747474747474747474747";
+    assert!(matches!(
+        asking.containment(path, absent, &mine),
+        bases::Containment::Unanswered { absent: true, .. }
+    ));
+    let branch = |owner: &str| bases::Branch {
+        repository: crate::github_identity::GitHubRepoKey::new("github.com", None, owner, "repo")
+            .unwrap(),
+        name: "their-branch".to_owned(),
+    };
+    // Only a remote naming the branch's repository says what it holds.
+    assert_eq!(asking.fetched(path, &branch("octo")), Some(mine));
+    assert_eq!(asking.fetched(path, &branch("someone")), None);
 }
