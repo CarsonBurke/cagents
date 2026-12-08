@@ -116,13 +116,12 @@ const ORDINAL_STRIDE: i64 = 1 << 32;
 const ORDINAL_LIMIT: i64 = i64::MAX / 2;
 /// Matches `journal_size_limit`: the WAL bytes retained between writes.
 const WAL_LIMIT: u64 = 1024 * 1024;
-/// The heap page cache. Reads of the database file go through the mapping
-/// below, so this holds written pages and pages read back from the WAL.
+/// The heap page cache. The file lives in the runtime directory, normally
+/// memory, so every cached page is a second copy of one. Writes fill the
+/// cache to this size and it stays full while the chat is open; long text is
+/// read straight from overflow pages and barely uses it. SQLite's caches
+/// share one process-wide limit, the sum of every open store's size.
 const PAGE_CACHE_BYTES: i64 = 1024 * 1024;
-/// How much of the database file reads map. The file is in memory already,
-/// so a mapped page costs address space rather than a copy. Past this size,
-/// reads fall back to the page cache.
-const MMAP_BYTES: i64 = 256 * 1024 * 1024;
 /// The serialized item carries identity only, so it is not pageable and must stay small.
 const METADATA_LIMIT: usize = 64 * 1024;
 /// An identity string a provider can make arbitrarily long is trimmed to this
@@ -715,11 +714,7 @@ impl Store {
                     }
                 }
             } else {
-                // The cache lives in the runtime directory, which is memory,
-                // so reads map its pages rather than copying them into a heap
-                // page cache that would hold a second copy of each. The page
-                // cache is left for pages being written and read from the WAL.
-                db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-{}; PRAGMA mmap_size={MMAP_BYTES}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
+                db.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-{}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
             }
             db.execute_batch("CREATE TABLE items(id TEXT PRIMARY KEY, ordinal INTEGER UNIQUE NOT NULL, metadata BLOB NOT NULL, len0 INTEGER NOT NULL, len1 INTEGER NOT NULL, len2 INTEGER NOT NULL, spans BLOB NOT NULL);
                 CREATE TABLE chunks(id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE, field INTEGER NOT NULL, position INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(id,field,position));").map_err(|e| e.to_string())?;
@@ -821,6 +816,12 @@ impl Store {
         {
             let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
+    }
+    /// Returns what an idle chat holds in memory besides the file itself: the
+    /// WAL, and the page cache, whose pages are copies of the file's.
+    fn settle(&self) {
+        self.release_wal();
+        let _ = self.db.execute_batch("PRAGMA shrink_memory");
     }
     fn exists(&self, id: &str) -> Result<bool, StoreError> {
         self.db
@@ -2135,9 +2136,10 @@ impl Store {
                 return Ok(out);
             }
             event @ Event::TurnFinished { .. } => {
-                // Between turns nothing writes, so the WAL's retained megabyte
-                // would sit in memory for as long as the chat stays idle.
-                self.release_wal();
+                // An idle chat rarely writes, so the WAL's retained megabyte
+                // and the page cache would otherwise sit in memory until its
+                // next turn.
+                self.settle();
                 out.push(event);
                 return Ok(out);
             }
@@ -3518,7 +3520,6 @@ mod tests {
         for (pragma, expected) in [
             ("synchronous", 1),
             ("cache_size", -PAGE_CACHE_BYTES / 1024),
-            ("mmap_size", MMAP_BYTES),
             ("wal_autocheckpoint", 256),
             ("journal_size_limit", WAL_LIMIT as i64),
         ] {
@@ -3547,51 +3548,44 @@ mod tests {
         i64::from(current)
     }
 
-    /// The cache file is already in memory, so a heap page cache full of its
-    /// pages is a second copy of them.
     #[test]
-    fn reading_a_long_transcript_does_not_copy_it_into_the_page_cache() {
-        let root = tempfile::tempdir().unwrap();
-        let mut store = Store::at(root.path().to_owned()).unwrap();
-        let body = "a long transcript's text 🦀\n".repeat(64 * 1024 / 28);
-        let items = (16 << 20) / body.len();
-        for item in 0..items {
-            store
-                .apply(Event::Item(history_item(&item.to_string(), &body)))
-                .unwrap();
-        }
-        store.release_wal();
-        let mut read = 0;
-        for item in 0..items {
-            read += store
-                .field(&item.to_string(), 0, 0, body.len())
-                .unwrap()
-                .len();
-        }
-        assert_eq!(read, items * body.len());
-        let cached = page_cache_bytes(&store);
-        eprintln!("page cache after reading {read} bytes: {cached} bytes");
-        assert!(
-            cached <= PAGE_CACHE_BYTES + PAGE_CACHE_BYTES / 4,
-            "{cached}"
-        );
-    }
-
-    #[test]
-    fn a_finished_turn_empties_the_wal() {
+    fn a_finished_turn_empties_the_wal_and_the_page_cache() {
         let root = tempfile::tempdir().unwrap();
         let mut store = Store::at(root.path().to_owned()).unwrap();
         store
             .apply(Event::Item(history_item("answer", &"text ".repeat(4096))))
             .unwrap();
         assert!(wal_bytes(&store) > 0);
-        store
-            .apply(Event::TurnFinished {
-                key: None,
-                outcome: crate::notifications::Kind::Succeeded,
+        let finished = || Event::TurnFinished {
+            key: None,
+            outcome: crate::notifications::Kind::Succeeded,
+        };
+        // A reader's snapshot keeps the WAL; finishing the turn still succeeds.
+        let reader = Connection::open(store.directory.join("transcript.sqlite")).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM chunks", [], |row| {
+                row.get::<_, i64>(0)
             })
             .unwrap();
+        let events = store.apply(finished()).unwrap();
+        assert!(matches!(events.as_slice(), [Event::TurnFinished { .. }]));
+        assert!(wal_bytes(&store) > 0);
+        drop(reader);
+        store
+            .apply(Event::Item(history_item(
+                "more",
+                &"more ".repeat(256 * 1024),
+            )))
+            .unwrap();
+        let written = page_cache_bytes(&store);
+        let events = store.apply(finished()).unwrap();
+        assert!(matches!(events.as_slice(), [Event::TurnFinished { .. }]));
         assert_eq!(wal_bytes(&store), 0);
+        let settled = page_cache_bytes(&store);
+        eprintln!("page cache: {written} bytes after writing, {settled} after the turn");
+        assert!(settled < written, "{settled} >= {written}");
+        assert!(settled <= 64 * 1024, "{settled}");
         assert_copy(&store, "answer", &"text ".repeat(4096));
     }
 
