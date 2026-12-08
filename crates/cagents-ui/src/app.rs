@@ -10966,7 +10966,7 @@ impl Cagents {
     /// in the durable state.
     pub(super) fn remembered_focus(&self) -> Option<CardId> {
         let focused = self.workspace.focused();
-        let is_open = |&card| {
+        let is_open = |&card: &CardId| {
             self.card_state(card)
                 .is_some_and(|state| state.existence.is_open())
         };
