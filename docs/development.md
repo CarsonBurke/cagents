@@ -3287,14 +3287,14 @@ focuses the pane it ends over. To park the pointer before a shot, use
 `drive hover 1,1`: it ends on the title bar, over no pane. Parking it over a
 pane focuses that pane and moves the tab highlight there, but new panes still
 open beside the one you clicked, so it can look as if a click didn't focus
-anything. `drive wait TEXT` and `drive click TEXT` match one target that
-`drive observe` reads off the screen. When the harness reads the screen by
-OCR, as it does when the app's accessibility tree is unreachable, a title of
-several words, such as a chat's in the sidebar, can read as one target per
-word. So wait for and click one distinctive word of it, such as
-`Long` for a chat titled "Long chat", or click the coordinates `drive --json
-observe` gives. When a wait might fail, save `drive observe` and a `shot`
-before the step exits, so the failed run shows what was on screen.
+anything. `drive wait TEXT` and `drive click TEXT` look up accessible names on the
+session's private AT-SPI bus first. When a name is missing from the tree, the
+harness reads the screen and joins adjacent words on the same line, so use
+the full label, for example `drive click 'Long chat'`. A click checks once.
+A wait checks until its deadline. A lookup that fails lists the closest
+labels it saw with their references and positions. Use `drive --json
+observe` to inspect the labels and coordinates or `drive --observer ocr
+observe` to check what the fallback reads.
 
 To capture a theme in a steps file, set `app_theme` in the fixture's
 settings.toml and relaunch the app, which reads it only at startup. The daemon
@@ -3352,10 +3352,18 @@ scripts/native-evidence stop
   [sentinel](#watching-main-after-merges) has built compiles nothing: the
   host copies its executables. It builds only the tips it checks, usually one
   commit in each burst of merges, and keeps the six newest; `ls
-  ~/.local/state/cagents-main-sentinel/builds` on the host lists them. If the
-  commit you started from isn't one, capture the before side from the nearest
-  of them instead, provided nothing merged between the two touches what your
-  change affects, and name that revision as the before side.
+  ~/.local/state/cagents-main-sentinel/builds` on the host lists them.
+  For a browserless `pair` with default compiler settings, a `--before`
+  revision uses the nearest cached commit on the same ancestry when the
+  commits between them leave every path in the after-side patch untouched.
+  The patch is measured from the merge base of the requested before and
+  after revisions. The cache entry must contain the executables for the
+  current runner's build arguments. If no safe entry is available, the requested
+  revision is built. `pair` prints the pin and records the requested and
+  built commits in `sources.tsv`. Retrying the same task, before ref and after
+  snapshot reuses the pin even if the ref moves. If the task still has the
+  sentinel executables, it uses them even after the sentinel evicts its copy.
+  Use a new task to select a fresh baseline for the same inputs.
   Any other checkout builds through its own `scripts/cargo-gate`, in its own
   build slot and target as `mise run dev` does, so what you already built for
   the change is reused while that slot is free; the three executables then go from here to the task,
