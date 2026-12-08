@@ -1078,25 +1078,14 @@ impl crate::account::remote::Reservation for Reservation {
     }
 }
 
-/// How many times a sweep asks again about a home whose check was refused by
-/// something busy - a window holding the registry lock, another probe of the
-/// same provider, a reservation that overlaps it.
-const RESTORE_ATTEMPTS: u32 = 3;
-const RESTORE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
-/// How often the daemon looks for homes the account list has lost since it
-/// last looked. A look is two directory listings and a registry read; only a
-/// home not yet examined is asked about.
-const RESTORE_SCAN: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// How long a requested restore waits out other control operations - the
 /// retirement of the start its account refused, typically - before saying the
 /// daemon is busy.
 const RESTORE_ADMISSION: std::time::Duration = std::time::Duration::from_secs(5);
-/// How long it waits for another restore of the same home - the daemon's own
-/// sweep, or another window - to finish. Once that one has listed the home,
-/// this one answers without asking the provider; if it did not, this one
-/// still asks twice, and the whole answer must reach the window before its
-/// request deadline.
+/// How long it waits for another window's restore of the same home. If the
+/// other restore lists the home, this one answers without a provider check.
+/// Otherwise there must still be time to check both the home and the system
+/// login before the request deadline.
 const RESTORE_OVERLAP: std::time::Duration = std::time::Duration::from_secs(
     crate::control::DEVICE_OPERATION_DEADLINE.as_secs()
         - 2 * crate::account::probe::TIMEOUT.as_secs()
@@ -1111,16 +1100,11 @@ const ENROLLMENT_PATIENCE: std::time::Duration = std::time::Duration::from_secs(
 /// while the daemon is busy. Each try makes and withdraws a directory.
 const ENROLLMENT_ATTEMPTS: usize = 3;
 
-/// The most sweeps a home whose check did not finish - its provider timed
-/// out, say - is passed over before it is asked about again.
-const RESTORE_BACKOFF_LIMIT: u32 = 64;
-
 /// Reserves a requested restore. The chat asks for one as soon as a start is
 /// refused, alongside its own cleanup of that start, so a busy control gate
 /// is waited out rather than reported, as is another restore of the same
-/// home already asking its provider: the restore changes nothing until the
-/// provider confirms the login, so arriving a moment later is harmless, and
-/// once the other one has listed the home this one reports it registered.
+/// home already asking its provider. Once the other request lists the home,
+/// this one reports that it is registered.
 pub(super) fn reserve_restore(
     host: &SharedHost,
     operation: &crate::account::remote::Operation,
@@ -1157,169 +1141,36 @@ pub(super) fn reserve_restore(
     }
 }
 
-/// Keeps the managed homes a lost or reset account list no longer names
-/// usable, so their accounts and the conversations pinned to them work
-/// without any manual step: at startup, and when the list loses rows while
-/// the daemon runs.
-///
-/// Each home is verified by asking its provider CLI, so this runs on its own
-/// thread, one home at a time, each under its own reservation and through
-/// the same operation an explicit restore uses. A home that was examined and
-/// left alone - its provider reports no login, say - is not asked about again
-/// by this daemon; an explicit restore still can. One whose check did not
-/// finish is asked about again after a number of sweeps that doubles each
-/// time; so is one whose check panicked.
-pub(super) fn restore_unregistered_homes(
+/// Retries writing the release markers that keep abandoned homes from being
+/// restored if the registry is later lost. Unlisted homes are only probed
+/// when a caller requests restoration of a specific account.
+pub(super) fn repair_released_home_markers(
     host: std::sync::Weak<super::state::HostLock>,
 ) -> std::io::Result<()> {
     use super::service::Next;
-    let mut sweep = RestoreSweep::default();
-    super::service::periodic("cagents-account-restore", RESTORE_SCAN, move || {
-        if restore_pass(&host, &mut sweep) {
-            Next::Continue
-        } else {
+    let interval = std::time::Duration::from_secs(60);
+    super::service::periodic("cagents-account-releases", interval, move || {
+        if host.strong_count() == 0 || !repair_released_home_markers_pass() {
             Next::Stop
+        } else {
+            Next::Continue
         }
     })
     .map(drop)
 }
 
-/// What the sweep remembers between passes.
-#[derive(Default)]
-pub(super) struct RestoreSweep {
-    /// Homes examined and left as they are.
-    pub(super) examined: BTreeSet<(crate::agent::Provider, uuid::Uuid)>,
-    /// Homes whose check did not finish: how many times in a row, and how
-    /// many more sweeps pass them over.
-    pub(super) deferred: BTreeMap<(crate::agent::Provider, uuid::Uuid), (u32, u32)>,
-}
-
-impl RestoreSweep {
-    /// Whether this pass skips the home, counting the pass if so.
-    fn defers(&mut self, home: (crate::agent::Provider, uuid::Uuid)) -> bool {
-        if self.examined.contains(&home) {
-            return true;
-        }
-        match self.deferred.get_mut(&home) {
-            Some((_, remaining)) if *remaining > 0 => {
-                *remaining -= 1;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn unfinished(&mut self, home: (crate::agent::Provider, uuid::Uuid)) {
-        let (failures, remaining) = self.deferred.entry(home).or_default();
-        *failures = failures.saturating_add(1);
-        *remaining = 1u32
-            .checked_shl(*failures - 1)
-            .unwrap_or(u32::MAX)
-            .min(RESTORE_BACKOFF_LIMIT);
-    }
-}
-
-/// One sweep. `false` once the daemon has stopped.
-pub(super) fn restore_pass(
-    host: &std::sync::Weak<super::state::HostLock>,
-    sweep: &mut RestoreSweep,
-) -> bool {
+/// One repair pass. Returns false when this installation has no account store.
+pub(super) fn repair_released_home_markers_pass() -> bool {
     let (Some(store), Some(homes)) = (
         Store::installation(),
         crate::account::home::Homes::installation(),
     ) else {
         return false;
     };
-    let registry = match store.load_for_restore(&homes) {
-        Ok(registry) if !registry.is_newer() => registry,
-        Ok(_) => return host.strong_count() > 0,
-        Err(error) => {
-            tracing::debug!(%error, "the account list could not be read to restore lost accounts");
-            return host.strong_count() > 0;
-        }
-    };
-    for (provider, key, _) in homes.unregistered(&registry) {
-        if registry.is_released(key) {
-            // The marker is still missing. Keep excluding this home even
-            // if the list disappears before backfill can mark it.
-            sweep.examined.insert((provider, key));
-            continue;
-        }
-        if sweep.defers((provider, key)) {
-            continue;
-        }
-        let operation = crate::account::remote::Operation::Restore { provider, key };
-        for attempt in 1..=RESTORE_ATTEMPTS {
-            // Never keep a stopping daemon's state alive, not even while the
-            // provider is being asked: the reservation holds only its token.
-            let Some(strong) = host.upgrade() else {
-                return false;
-            };
-            // A home whose restore panics is passed over like one whose check
-            // did not finish, so it cannot keep the homes after it waiting.
-            let result = super::service::contain("account restore", || {
-                let reservation = Reservation::for_operation(&strong, &operation);
-                drop(strong);
-                reservation
-                    .map_err(|error| crate::account::remote::RestoreFailure::from(error.message))
-                    .and_then(|reservation| {
-                        crate::account::remote::restore_installation_home(
-                            &reservation,
-                            provider,
-                            key,
-                        )
-                    })
-            });
-            let result = match result {
-                Ok(result) => result,
-                Err(panicked) => {
-                    sweep.unfinished((provider, key));
-                    tracing::error!(
-                        provider = provider.executable(),
-                        %key,
-                        %panicked,
-                        "an unlisted account home could not be checked"
-                    );
-                    break;
-                }
-            };
-            match result {
-                Ok(restored) => {
-                    sweep.deferred.remove(&(provider, key));
-                    tracing::info!(
-                        provider = provider.executable(),
-                        %key,
-                        restored = ?restored.restored,
-                        "restored an account the account list had lost"
-                    );
-                    break;
-                }
-                Err(failure) if failure.settled => {
-                    sweep.deferred.remove(&(provider, key));
-                    sweep.examined.insert((provider, key));
-                    tracing::info!(
-                        provider = provider.executable(),
-                        %key,
-                        reason = %failure.error,
-                        "an unlisted account home was left unchanged"
-                    );
-                    break;
-                }
-                Err(failure) if attempt == RESTORE_ATTEMPTS => {
-                    sweep.unfinished((provider, key));
-                    tracing::debug!(
-                        provider = provider.executable(),
-                        %key,
-                        reason = %failure.error,
-                        "an unlisted account home could not be checked yet"
-                    );
-                    break;
-                }
-                Err(_) => std::thread::sleep(RESTORE_RETRY),
-            }
-        }
+    if let Err(error) = store.load_for_restore(&homes) {
+        tracing::debug!(%error, "could not repair released account markers");
     }
-    host.strong_count() > 0
+    true
 }
 
 /// Caller already owns shared admission through its ensuing startup/write.
@@ -2392,24 +2243,6 @@ pub(crate) mod tests {
                 .unwrap_err(),
             "A window has not established directory protection"
         );
-    }
-    #[test]
-    fn a_home_whose_restore_check_keeps_failing_is_asked_about_less_often() {
-        let home = (Provider::Claude, uuid::Uuid::new_v4());
-        let mut sweep = RestoreSweep::default();
-        let mut asked = Vec::new();
-        for pass in 0..200 {
-            if !sweep.defers(home) {
-                asked.push(pass);
-                sweep.unfinished(home);
-            }
-        }
-        let gaps: Vec<_> = asked.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        assert_eq!(&gaps[..7], [2, 3, 5, 9, 17, 33, 65]);
-        assert!(gaps[7..].iter().all(|gap| *gap == 65), "{gaps:?}");
-        sweep.examined.insert(home);
-        sweep.deferred.clear();
-        assert!(sweep.defers(home), "a settled home is not asked again");
     }
     #[test]
     fn empty_codex_home_never_proves_foreign_home_for_a_reserved_working_directory() {

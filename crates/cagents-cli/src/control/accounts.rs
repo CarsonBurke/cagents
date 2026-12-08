@@ -13,6 +13,7 @@ mod preferences;
 pub(super) mod reference;
 mod removal;
 mod reset;
+mod restore;
 
 pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
     match command {
@@ -21,6 +22,7 @@ pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
             "Using a reset from a hosted session requires --yes after the person asks you to spend it",
         )),
         AccountCommand::Link { .. }
+        | AccountCommand::Restore { .. }
         | AccountCommand::Default { .. }
         | AccountCommand::Remove { .. }
         | AccountCommand::RemovalPlan { .. }
@@ -45,6 +47,7 @@ pub(super) fn execute(command: AccountCommand) -> Result<CommandOutput, AppError
             return reset::execute(account.id, scope, reset_id, yes, idempotency_key);
         }
         AccountCommand::Link { provider, home } => return link::execute(provider, home),
+        AccountCommand::Restore { provider, key } => return restore::execute(provider, key),
         AccountCommand::Default {
             provider,
             selection,
@@ -584,6 +587,10 @@ mod hosted_tests {
             (vec!["reset", "claude/system"], Some("confirmation")),
             (
                 vec!["link", "claude", "/fixture/home"],
+                Some("permission_denied"),
+            ),
+            (
+                vec!["restore", "claude", "e5302f95-86a0-4ee5-8eca-fb38bb7d8e33"],
                 Some("permission_denied"),
             ),
             (
