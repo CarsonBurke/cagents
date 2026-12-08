@@ -270,9 +270,10 @@ struct SharedData {
     // Actual request/canonical allocations are destroyed before this lease.
     lease: Arc<Lease>,
     /// How long, in microseconds, this input's last parse took, or 0 before
-    /// its first. Each parse of a growing answer takes at least as long as
-    /// the one before, so an update does not wait for one this says will
-    /// outlast its budget; see [`State::settle_staged`].
+    /// its first. A growing answer's parses mostly take longer as it grows,
+    /// so an update only polls one this says will outlast its budget; see
+    /// [`State::settle_staged`]. Every run overwrites it, so one slow parse
+    /// skips at most one wait.
     parsed_in: AtomicU64,
 }
 impl std::ops::Deref for Shared {
