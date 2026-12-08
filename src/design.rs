@@ -68,12 +68,14 @@ pub const COMPACT_ICON_SIZE: u16 = 12;
 /// or breathes reads as progress the shell cannot actually measure.
 pub const SPINNER_PERIOD: std::time::Duration = std::time::Duration::from_millis(1_200);
 
-/// How much of the circle the spinner's arc covers, in turns.
+/// How much of the circle the spinner's arc covers, head to faded tail, in
+/// turns.
 ///
-/// The gap is what makes the rotation legible - a closed ring looks static
-/// however fast it spins - and three quarters leaves the arc heavy enough to
-/// read at row-icon size.
-pub const SPINNER_ARC_SPAN: f32 = 0.75;
+/// The tail fades to nothing, so the arc's visible weight sits in its leading
+/// half; the span is long enough that the fade reads as a smooth gradient
+/// rather than a short dash, and short enough to leave a clear gap before the
+/// head, which is what makes the rotation legible.
+pub const SPINNER_ARC_SPAN: f32 = 0.85;
 
 /// The radial budget gauge: a ring the height of a status-line row, with its
 /// percentage set beside it.
