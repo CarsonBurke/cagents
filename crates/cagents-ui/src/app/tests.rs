@@ -12641,6 +12641,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         observed_run: None,
         released_repository_navigation: HashMap::new(),
         keyboard_owed: None,
+        escape_answered: false,
         hover_focus: None,
         reported_title_save: ReportedTitleSave::default(),
         lifecycle_sweep_destination: None,

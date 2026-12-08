@@ -5391,6 +5391,10 @@ pub struct Cagents {
     /// was focused, which takes the keyboard once it is; see
     /// [`Cagents::focus_pane_keyboard`].
     keyboard_owed: Option<CardId>,
+    /// Whether a surface, such as an account popover or the image dialog,
+    /// has just answered an Escape on its own, so the key reaching the
+    /// window after is spent rather than answered a second time.
+    escape_answered: bool,
     /// The pane focus-follows-mouse gave focus to, and the pane the person
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     hover_focus: Option<HoverFocus>,
@@ -10990,6 +10994,13 @@ impl Cagents {
     /// palette's own field answers, a step with nowhere to go. Typing
     /// reaches those at input rate.
     fn key_event(&mut self, event: keyboard::Event, captured: bool) -> (Task<Message>, Projection) {
+        // A surface answered this Escape before the window saw it: running
+        // the chain too would answer it twice, such as by closing the menu
+        // whose question an account popover withdrew, or the Files dialog
+        // the image viewer just closed back to.
+        if std::mem::take(&mut self.escape_answered) && is_escape_press(&event) {
+            return (Task::none(), Projection::Unchanged);
+        }
         // An open page menu has every key until it closes.
         #[cfg(feature = "integrated-browser")]
         if let Some(task) = self.browser_menu_key(&event) {
@@ -11054,13 +11065,6 @@ impl Cagents {
         event: keyboard::Event,
         captured: bool,
     ) -> (Task<Message>, Projection) {
-        // An account popover's surface answered this Escape before the
-        // window saw it: running the chain too would answer it twice, such
-        // as by closing the menu whose question it withdrew, or cancelling
-        // a rename beneath it.
-        if std::mem::take(&mut self.account_ui.escape_answered) && is_escape_press(&event) {
-            return (Task::none(), Projection::Unchanged);
-        }
         // Letting go of a dictation shortcut held down ends push-to-talk,
         // whatever has the keyboard now.
         if let keyboard::Event::KeyReleased { physical_key, .. } = &event
@@ -18387,6 +18391,7 @@ impl Application for Cagents {
             observed_run: None,
             released_repository_navigation: HashMap::new(),
             keyboard_owed: None,
+            escape_answered: false,
             hover_focus: None,
             reported_title_save: ReportedTitleSave::default(),
             lifecycle_sweep_destination: None,

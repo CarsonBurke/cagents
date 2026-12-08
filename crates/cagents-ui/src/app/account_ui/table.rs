@@ -3675,7 +3675,7 @@ pub(in crate::app) mod tests {
             app.account_ui.table.rename.is_some(),
             "and the rename beneath it carries on"
         );
-        assert!(!app.account_ui.escape_answered, "the key is spent once");
+        assert!(!app.escape_answered, "the key is spent once");
     }
 
     #[test]

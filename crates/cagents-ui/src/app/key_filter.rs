@@ -309,7 +309,7 @@ impl KeyState {
             workspace_cycle_modifiers: app.workspace_cycle_modifiers,
             tab_history: format!("{:?}", app.tab_history),
             dictation_held: app.chat_ui.dictation.held_key(),
-            escape_answered: app.account_ui.escape_answered,
+            escape_answered: app.escape_answered,
             keyboard_owed: app.keyboard_owed,
         }
     }
