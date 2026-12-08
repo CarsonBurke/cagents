@@ -27,6 +27,8 @@ use cagents::{
     repository::{CancellationToken, RepositoryService, WorktreeRecord},
 };
 
+mod index;
+
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 cagents::test_binary_setup!();
@@ -640,17 +642,28 @@ impl Project {
             let remote = filesystem(&record.path)
                 .map_err(|error| error.to_string())?
                 .omits_events();
+            let index_path = git_dir.join("index");
             let index = if filesystem(&git_dir)
                 .map_err(|error| error.to_string())?
                 .reports_rewrites()
             {
-                FileIdentity::of(&git_dir.join("index"))
+                FileIdentity::of(&index_path)
             } else {
                 None
             };
-            let census = match old
-                .filter(|old| index.is_some() && old.index == index && old.git_dir == git_dir)
-            {
+            let census = match old.filter(|old| {
+                old.git_dir == git_dir
+                    && old.interest.watches_files()
+                    && index.is_some_and(|identity| {
+                        old.index == index
+                            || index::matches_census(
+                                &index_path,
+                                identity,
+                                record.head_oid.as_deref(),
+                                &old.census,
+                            )
+                    })
+            }) {
                 Some(old) => old.census.clone(),
                 None => {
                     let paths = git
@@ -3155,7 +3168,7 @@ mod tests {
     }
 
     #[test]
-    fn replans_find_git_directories_without_git_and_read_only_rewritten_indexes() {
+    fn replans_use_git_only_for_indexes_with_a_new_census() {
         let directory = tempfile::tempdir().unwrap();
         let directory = directory.path().canonicalize().unwrap();
         let (common, records) = repository(&directory);
@@ -3192,10 +3205,35 @@ mod tests {
             assert!(Arc::ptr_eq(&worktree.census, &old.census));
         }
 
-        // Staging rewrites one index, and only that one is read again.
+        // Staging a content edit replaces the index and keeps its census.
+        std::fs::write(other.join("src/main.rs"), "edited").unwrap();
+        git(&other, &["add", "src/main.rs"]);
+        let edited = read(Some(&again)).unwrap();
+        assert!(recording.take().is_empty());
+        for (now, before) in edited.worktrees.iter().zip(&again.worktrees) {
+            assert!(Arc::ptr_eq(&now.census, &before.census));
+            assert_eq!(now.index != before.index, now.root == other);
+        }
+
+        // A rename keeps the entry count and still needs a new census.
+        git(&other, &["mv", "src/main.rs", "src/lib.rs"]);
+        let renamed = read(Some(&edited)).unwrap();
+        assert_eq!(recording.take(), ["ls-files"]);
+        let renamed_other = renamed
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.root == other)
+            .unwrap();
+        assert_eq!(renamed_other.tracks(&other.join("src/main.rs")), None);
+        assert_eq!(
+            renamed_other.tracks(&other.join("src/lib.rs")),
+            Some(Tracked::File)
+        );
+
+        // Adding a path also reads just the one index.
         std::fs::write(other.join("README.md"), "").unwrap();
         git(&other, &["add", "README.md"]);
-        let staged = read(Some(&again)).unwrap();
+        let staged = read(Some(&renamed)).unwrap();
         assert_eq!(recording.take(), ["ls-files"]);
         let staged_other = staged
             .worktrees
@@ -3207,10 +3245,63 @@ mod tests {
             Some(Tracked::File)
         );
 
+        // A path becoming a gitlink has the same name and entry count, but
+        // the worktree now needs to poll for changes inside that submodule.
+        let head = records
+            .iter()
+            .find_map(|record| record.head_oid.as_deref())
+            .unwrap();
+        let gitlink = format!("160000,{head},README.md");
+        git(&other, &["update-index", "--cacheinfo", &gitlink]);
+        let with_gitlink = read(Some(&staged)).unwrap();
+        assert_eq!(recording.take(), ["ls-files"]);
+        let with_gitlink = with_gitlink
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.root == other)
+            .unwrap();
+        assert!(with_gitlink.census.submodules);
+        assert!(with_gitlink.polling.is_some());
+
         // A marker Git would not follow either is left to Git to explain.
         std::fs::write(linked.join(".git"), "not a marker\n").unwrap();
         assert!(read(Some(&staged)).is_err());
         assert!(recording.take().contains(&"rev-parse".to_owned()));
+    }
+
+    #[test]
+    fn indexes_requiring_git_fall_back_to_a_census_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().canonicalize().unwrap();
+        let (common, records) = repository(&directory);
+        let linked = directory.join("linked");
+        let recording = Arc::new(Recording::default());
+        let service = RepositoryService::new("git", recording.clone());
+        let read = reader(&service, magic::EXT4, &common, &records);
+        let before = read(None).unwrap();
+        recording.take();
+        let check_fallback = |before: &Project| {
+            let after = read(Some(before)).unwrap();
+            assert_eq!(recording.take(), ["ls-files"]);
+            for (now, old) in after.worktrees.iter().zip(&before.worktrees) {
+                assert!(Arc::ptr_eq(&now.census, &old.census));
+            }
+            after
+        };
+        git(&linked, &["update-index", "--index-version", "4"]);
+        let compressed = check_fallback(&before);
+
+        git(&linked, &["update-index", "--index-version", "2"]);
+        git(
+            &linked,
+            &[
+                "-c",
+                "core.splitIndex=true",
+                "update-index",
+                "--split-index",
+            ],
+        );
+        check_fallback(&compressed);
     }
 
     #[test]

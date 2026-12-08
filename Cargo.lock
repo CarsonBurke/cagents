@@ -1454,6 +1454,7 @@ name = "cagents-git-watch"
 version = "0.0.0"
 dependencies = [
  "cagents",
+ "libc",
  "notify",
  "tempfile",
 ]
