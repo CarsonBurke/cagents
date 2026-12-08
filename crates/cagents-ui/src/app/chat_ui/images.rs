@@ -1558,12 +1558,12 @@ impl Gallery {
         let image = entry
             .shown()
             .map(|handle| ImageRef::Viewer(host, handle.id()));
-        let navigation = self.entries.len() > 1;
         // A lone image has nothing to browse to, so it draws no "1 / 1"
-        // between two arrows that could never be pressed.
-        let mut toolbar = Vec::with_capacity(7);
-        if navigation {
-            toolbar.extend([
+        // between two arrows that could never be pressed. The browsing keeps
+        // its one slot either way, so a picture joining or leaving the gallery
+        // doesn't shift the commands after it and drop their focus.
+        let navigation: Element<'_, Message> = if self.entries.len() > 1 {
+            widget::row::with_children(vec![
                 icon(
                     Icon::ChevronLeft,
                     crate::interaction::RichTip::new("Previous image").shortcut("Left"),
@@ -1579,8 +1579,13 @@ impl Gallery {
                     true,
                     Action::ImageNext(host, true),
                 ),
-            ]);
-        }
+            ])
+            .spacing(step::GAP_S)
+            .align_y(iced::Alignment::Center)
+            .into()
+        } else {
+            iced::widget::Space::new().into()
+        };
         let open_externally: Element<'_, Message> =
             crate::ui_controls::icon_button(Icon::PopOut, "Open in another app")
                 .on_press_maybe(self.external().map(|_| action(Action::ImageExternal(host))))
@@ -1590,7 +1595,8 @@ impl Gallery {
                     NO_EXTERNAL_FILE
                 })
                 .into();
-        toolbar.extend([
+        let toolbar = vec![
+            navigation,
             iced::widget::Space::new().width(Length::Fill).into(),
             crate::ui_controls::toolbar_actions(vec![
                 crate::ui_controls::icon_button(
@@ -1613,7 +1619,7 @@ impl Gallery {
                 true,
                 Action::CloseImage(host),
             ),
-        ]);
+        ];
         // Tab reaches each command in turn, and Space presses the focused
         // one as Enter does; the arrows stay the viewer's.
         let toolbar = crate::interaction::space_presses(

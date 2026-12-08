@@ -1042,6 +1042,46 @@ impl<'a> Window<'a> {
         }
     }
 
+    /// `element` laid out over the widget state a previous window left, as
+    /// the next frame's view is, so focus carries over where the tree
+    /// matches.
+    fn with_tree(
+        mut element: Element<'a, Message>,
+        mut tree: iced::advanced::widget::Tree,
+    ) -> Self {
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(900.0, 700.0);
+        element.as_widget_mut().diff(&mut tree);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(iced::Size::ZERO, size),
+        );
+        Self {
+            element,
+            tree,
+            node,
+            renderer,
+            viewport: iced::Rectangle::with_size(size),
+        }
+    }
+
+    /// The widget state, for the next frame's window.
+    fn into_tree(self) -> iced::advanced::widget::Tree {
+        self.tree
+    }
+
+    /// Tabs forward until the button named `name` holds focus.
+    fn tab_to(&mut self, name: &str) {
+        for _ in 0..16 {
+            if self.focused_name().as_deref() == Some(name) {
+                return;
+            }
+            self.tab(false);
+        }
+        panic!("Tab never reaches {name}");
+    }
+
     fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
         self.element.as_widget_mut().operate(
             &mut self.tree,
@@ -1360,4 +1400,73 @@ fn tab_walks_the_dialog_viewer_toolbar() {
         window.passes(key_press(Named::ArrowRight)),
         "the arrows stay the viewer's"
     );
+}
+
+/// The viewer of a reply's lone picture, before any other joins it.
+fn viewing_one(app: &mut Cagents) -> (CardId, Target) {
+    let card = live_chat(app, Some("session"));
+    let target = chat_runtime(app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    runtime.visible.store(true, Ordering::Relaxed);
+    let (id, _) = show_images(runtime, 1).pop().unwrap();
+    drop(app.update(Message::ChatUi(Action::OpenImage(target, id.into()))));
+    (card, target)
+}
+
+/// A picture joining the gallery while a command holds focus adds the
+/// browsing arrows without taking that focus, so Tab carries on from it.
+#[test]
+fn a_focused_command_keeps_focus_as_the_gallery_grows() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = viewing_one(&mut app);
+    let host = ViewerHost::Pane(target);
+    let mut window = Window::new(app.chat_view(card));
+    assert!(!window.toolbar().iter().any(|name| name == "Next image"));
+    window.focus(viewer_focus(card));
+    window.tab_to("Zoom in");
+    let tree = window.into_tree();
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    show_images(runtime, 1);
+    images::sync(runtime);
+    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 2));
+    let mut window = Window::with_tree(app.chat_view(card), tree);
+    assert!(window.toolbar().iter().any(|name| name == "Next image"));
+    assert_eq!(window.focused_name().as_deref(), Some("Zoom in"));
+    window.tab(false);
+    assert_eq!(window.focused_name().as_deref(), Some("Close image"));
+}
+
+/// A focused command that can no longer act, such as Zoom in at its limit,
+/// takes the Space pressed on it without acting or typing it into the draft.
+#[test]
+fn space_on_a_focused_command_that_cannot_act_does_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, _) = viewing_one(&mut app);
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(viewer_focus(card));
+    window.tab_to("Zoom in");
+    let mut tree = window.into_tree();
+    let mut at_limit = false;
+    for _ in 0..64 {
+        let mut window = Window::with_tree(app.chat_view(card), tree);
+        if !window.toolbar().iter().any(|name| name == "Zoom in") {
+            assert!(
+                window.focused().is_some(),
+                "Zoom in keeps focus at its limit"
+            );
+            let (messages, captured) = window.key(crate::app::dialog_ui::tests::space());
+            assert!(captured && messages.is_empty(), "{messages:?}");
+            at_limit = true;
+            break;
+        }
+        assert_eq!(window.focused_name().as_deref(), Some("Zoom in"));
+        let (messages, _) = window.key(key_press(Named::Enter));
+        tree = window.into_tree();
+        for message in messages {
+            drop(app.update(message));
+        }
+    }
+    assert!(at_limit, "Enter zooms in up to the limit");
 }
