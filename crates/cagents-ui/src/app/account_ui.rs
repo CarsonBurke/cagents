@@ -467,7 +467,6 @@ impl State {
         }
         self.table
             .forget_missing(|id| self.accounts.iter().any(|state| &state.id == id));
-        table::forget_unshown_filter(self);
         self.discovery_manual.retain(|id, owner| {
             self.accounts
                 .iter()
@@ -847,7 +846,6 @@ impl State {
         {
             self.table.link = None;
         }
-        table::forget_unshown_filter(self);
         true
     }
 
@@ -6854,7 +6852,16 @@ impl Cagents {
         {
             return None;
         }
-        self.account_ui.forecasts.next_up.get(&provider)
+        // The forecast is a tick old at most; an account archived or found
+        // in conflict since then is no longer one work can start on.
+        let state = &self.account_ui;
+        state.forecasts.next_up.get(&provider).filter(|next| {
+            state.account(&next.account).is_some_and(|account| {
+                table::listed(state, account)
+                    && state.listed(account)
+                    && state.login_conflict(account).is_none()
+            })
+        })
     }
 
     /// The account `provider` starts new work on outside a project.
@@ -7444,7 +7451,7 @@ impl Cagents {
         let state = &self.account_ui;
         // The account the pane names as having the most to spare, so the
         // two agree.
-        let next_up = self.most_to_spare(provider).map(|next| &next.account);
+        let next_up = self.most_to_spare(provider);
         let rows: Vec<Element<'a, Message>> = state
             .of(provider)
             .filter(|account| state.shown_in_switcher(account))
@@ -7487,12 +7494,17 @@ impl Cagents {
                         .edge(crate::ui_controls::FadeEdge::Middle)
                         .width(Length::Fill)
                         .into();
-                let name = if next_up == Some(&account.id) {
+                let name = if let Some(next) = next_up.filter(|next| next.account == account.id) {
                     widget::row::with_children(vec![
                         name,
-                        design::caption("Most to spare")
-                            .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                            .into(),
+                        // Why, as the pane's caption says it, so the tag
+                        // does not sit unexplained above a forecast that
+                        // runs the account out.
+                        crate::interaction::tooltip(
+                            design::caption("Most to spare")
+                                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                            next.caption(state.forecasts.accounts.get(&account.id)),
+                        ),
                     ])
                     .spacing(space::S)
                     .align_y(Alignment::Center)

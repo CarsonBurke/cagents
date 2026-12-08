@@ -36,6 +36,7 @@ limits() { # HOME-relative Codex home, 5-hour % used, weekly % used
 figures() {
     local used
     read -ra used <<<"${CODEX_FIGURES:-95 20 10 70}"
+    [ "${#used[@]}" -eq 4 ] || { echo "CODEX_FIGURES takes four numbers, not '${CODEX_FIGURES:-}'" >&2; exit 2; }
     limits .codex "${used[0]}" "${used[1]}"
     limits "$alternate" "${used[2]}" "${used[3]}"
 }

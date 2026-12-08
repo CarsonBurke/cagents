@@ -580,16 +580,6 @@ fn provider_counts(state: &State, providers: &[Provider]) -> Vec<(Provider, usiz
         .collect()
 }
 
-/// Lets go of a filter whose provider no longer has a chip, so it does not
-/// come back by surprise once the provider lists accounts again.
-pub(super) fn forget_unshown_filter(state: &mut State) {
-    if state.table.filter.is_some()
-        && shown_filter(state, &provider_counts(state, &grouped_providers(state))).is_none()
-    {
-        state.table.filter = None;
-    }
-}
-
 /// The provider the pane shows alone: the one the reader picked, while it
 /// still lists accounts and another provider does too, so there is a
 /// filter to undo it.
@@ -1194,7 +1184,16 @@ fn group<'a>(
         .count();
     let pools = tightest_pools(state, provider, pools, fit);
     let mut lines: Vec<Element<'a, Message>> = Vec::new();
-    if let Some(summary) = pool_summary(app, provider, layout.stacked) {
+    // A provider with no weekly pool, such as one whose accounts report only
+    // a session window, still names the account with the most to spare.
+    if let Some(summary) = pool_summary(app, provider, layout.stacked).or_else(|| {
+        most_to_spare(app, provider).map(|next| {
+            widget::container(next)
+                .padding([space::M, space::M])
+                .width(Length::Fill)
+                .into()
+        })
+    }) {
         lines.push(summary);
         lines.push(design::horizontal_rule());
     }
@@ -1881,11 +1880,20 @@ fn pool_summary<'a>(
                 None => "History starts now. The chart fills in as cagents checks these accounts."
                     .to_owned(),
             };
-            parts.push(
-                design::caption(caption)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .into(),
-            );
+            let caption = design::caption(caption)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .width(Length::Fill);
+            // Older readings may fall within the other range, so the
+            // choice stays where there are any.
+            parts.push(match forecast.latest_reading {
+                Some(_) => {
+                    widget::row::with_children(vec![caption.into(), chart_range(state.table.range)])
+                        .spacing(space::L)
+                        .align_y(Alignment::Center)
+                        .into()
+                }
+                None => caption.into(),
+            });
         }
     }
     Some(
@@ -2776,10 +2784,11 @@ pub(in crate::app) mod tests {
             grouped_providers(&state),
             "one provider's accounts leave no choice to filter by"
         );
-        // And the pick is let go of, so it does not come back once another
-        // provider lists accounts again.
-        forget_unshown_filter(&mut state);
-        assert_eq!(state.table.filter, None);
+        // The pick is kept, so a provider that briefly lists nothing (a
+        // system account between checks) does not cost the reader it.
+        assert_eq!(state.table.filter, Some(Provider::Claude));
+        state.accounts.push(account_with(Provider::Codex, 3, None));
+        assert_eq!(providers_for_test(&state), [Provider::Claude]);
     }
 
     #[test]
@@ -3978,5 +3987,50 @@ pub(in crate::app) mod tests {
             resets_at: Some(unix_seconds(now) as u64 + 86_400),
         });
         assert!(shows_lasts(&app));
+    }
+
+    /// The advice names an account only while cagents chooses one, and a
+    /// provider with no weekly pool still shows it, with its reason.
+    #[test]
+    fn the_most_to_spare_advice_shows_only_while_cagents_chooses_the_account() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let id = app.account_ui.add_managed_fixture(Provider::Claude, 301);
+        let mut forecasts = forecast::Forecasts::default();
+        forecasts.next_up.insert(
+            Provider::Claude,
+            forecast::NextUp {
+                account: id.clone(),
+                remaining_basis_points: 6_000,
+                window_remaining_basis_points: 4_300,
+                window: crate::account::routing::ScoredWindow::Session,
+            },
+        );
+        app.account_ui.forecasts = Arc::new(forecasts);
+        let texts = |app: &Cagents| {
+            let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+            rendered_texts(
+                group(app, Provider::Claude, &layout, None),
+                1_400.0 - 2.0 * GUTTER,
+            )
+        };
+        let account = app.account_ui.account(&id).unwrap();
+        let advice = format!("Most to spare: {}", app.account_ui.name(account, false));
+        let shown = texts(&app);
+        assert!(shown.contains(&advice), "{shown:?}");
+        assert!(
+            shown.contains(&"60% left with 43% of its session to go".to_owned()),
+            "{shown:?}"
+        );
+
+        // Choosing a default account leaves nothing to advise on.
+        let mut registry = app.account_ui.registry.clone();
+        registry.set_default(&account.account);
+        app.account_ui.set_registry(registry);
+        assert!(app.most_to_spare(Provider::Claude).is_none());
+        let shown = texts(&app);
+        assert!(
+            !shown.iter().any(|text| text.starts_with("Most to spare")),
+            "{shown:?}"
+        );
     }
 }

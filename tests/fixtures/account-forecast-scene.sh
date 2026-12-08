@@ -50,7 +50,7 @@ locate() { # condition point: the point, from the first run read on screen
 for run in json.load(sys.stdin)["runs"]:
     text, x, y, w, h = run["text"].strip(), run["x"], run["y"], run["width"], run["height"]
     if eval(sys.argv[1]):
-        print("%d,%d" % eval(sys.argv[2]))
+        print(",".join("%d" % value for value in eval(sys.argv[2])))
         break' "$1" "$2" || :
 }
 relaunch() { # theme
@@ -103,12 +103,15 @@ for theme in ${THEMES:-light dark}; do
     fi
     # Where this side has them: a week either side of now, from the toggle
     # under the chart, whose unselected half the text reader may not read.
-    week=$(locate '"days" in text and x > 1200' 'x + 66, y + h / 2')
-    if [ -n "$week" ]; then
-        "$ne" drive click "$week" >/dev/null
+    # The halves' labels are as wide as each other, so the second's centre
+    # is a label and its button's padding to the right of the first's.
+    toggle=$(locate "\"days\" in text and x > $width - 300" 'x + w / 2, y + h / 2, w')
+    if [ -n "$toggle" ]; then
+        IFS=, read -r x y w <<<"$toggle"
+        "$ne" drive click "$((x + w + 17)),$y" >/dev/null
         sleep 1
         shot pane-week
-        "$ne" drive click "$(( ${week%%,*} - 50 )),${week##*,}" >/dev/null
+        "$ne" drive click "$x,$y" >/dev/null
     fi
     # Then only the Codex card, by its provider chip.
     chip=$(locate 'text.startswith("Codex") and y < 140' 'x + w / 2, y + h / 2')

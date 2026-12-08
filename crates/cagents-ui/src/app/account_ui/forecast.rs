@@ -86,7 +86,9 @@ impl NextUp {
             }
         };
         let caveat = match window.map(|window| window.verdict) {
-            Some(Verdict::RunsOut { .. }) => ", but its recent pace runs it out first",
+            Some(Verdict::RunsOut { .. }) => {
+                ", but at its recent pace it runs out before its reset"
+            }
             Some(Verdict::MayRunOut { .. }) => ", but it may run out at its fastest recent pace",
             _ => "",
         };
