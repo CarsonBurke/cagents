@@ -166,15 +166,21 @@ fn open(path: &Path) -> Result<Connection> {
             supported: SCHEMA,
         });
     }
-    connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS lists (
-            conversation TEXT PRIMARY KEY NOT NULL,
-            listed_at INTEGER NOT NULL,
-            list TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS lists_by_age ON lists (listed_at);
-        PRAGMA user_version = 1;",
-    )?;
+    // Only a new store is written to here, so opening one another window
+    // holds doesn't wait for its lock.
+    if found == 0 {
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS lists (
+                conversation TEXT PRIMARY KEY NOT NULL,
+                listed_at INTEGER NOT NULL,
+                list TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS lists_by_age ON lists (listed_at);
+            PRAGMA user_version = 1;
+            COMMIT;",
+        )?;
+    }
     enforce_private_database(path)?;
     enforce_sqlite_sidecars(path)?;
     Ok(connection)

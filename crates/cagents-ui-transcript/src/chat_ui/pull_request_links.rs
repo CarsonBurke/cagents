@@ -765,6 +765,11 @@ impl Inspected {
         self.conversation
     }
 
+    /// The list taken, if any.
+    pub fn list(&self) -> Option<&Arc<ConversationPullRequests>> {
+        self.list.as_ref()
+    }
+
     /// Takes the list the inspector holds for `conversation`, which keeps
     /// their order, and reports whether what it says of the links changed.
     /// One of another conversation replaces whatever was taken.

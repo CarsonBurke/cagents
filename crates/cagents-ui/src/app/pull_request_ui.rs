@@ -10,7 +10,7 @@ use super::*;
 mod conversation;
 mod memory;
 
-pub(super) use memory::Memory as PullRequestMemory;
+pub(super) use memory::{Memory as PullRequestMemory, names_pull_requests};
 
 pub(super) use conversation::{Phase as WorkPhase, WorkKey};
 // The inspected conversation's chats label their links from the same list.
@@ -51,16 +51,51 @@ pub enum Action {
     OpenFolder(PathBuf),
     /// Open the page of the candidate filed from a row's worktree.
     OpenCandidate(crate::candidates::CandidateId),
+    /// What the store held of the conversations' lists, read after the
+    /// first frame.
+    MemoryLoaded(Result<memory::Loaded, String>),
     /// Save the conversations' lists remembered since the last save.
     SaveMemory,
     MemorySaved(Result<(), String>),
+}
+
+/// The list a chat of `conversation` labels from: the inspector's while it
+/// names the conversation's pull requests; otherwise the newer of the one
+/// the chat already took and the one remembered, so a list that names
+/// nothing yet, or an older one, never takes labels away; otherwise the
+/// inspector's.
+pub(super) fn labelling_list(
+    inspector: Option<&Arc<crate::work::ConversationPullRequests>>,
+    taken: &cagents_ui_transcript::chat_ui::pull_request_links::Inspected,
+    conversation: TerminalId,
+    remembered: Option<Arc<crate::work::ConversationPullRequests>>,
+) -> Option<Arc<crate::work::ConversationPullRequests>> {
+    if let Some(listed) = inspector.filter(|list| names_pull_requests(list)) {
+        return Some(listed.clone());
+    }
+    let taken = taken
+        .list()
+        .filter(|list| taken.conversation() == Some(conversation) && names_pull_requests(list));
+    match (taken, remembered) {
+        (Some(taken), Some(remembered))
+            if remembered.generated_at_unix_ms > taken.generated_at_unix_ms =>
+        {
+            Some(remembered)
+        }
+        (Some(taken), _) => Some(taken.clone()),
+        (None, Some(remembered)) => Some(remembered),
+        (None, None) => inspector.cloned(),
+    }
 }
 
 impl Action {
     pub(super) fn allowed_while_modal(&self) -> bool {
         matches!(
             self,
-            Self::Conversation(..) | Self::SaveMemory | Self::MemorySaved(..)
+            Self::Conversation(..)
+                | Self::MemoryLoaded(..)
+                | Self::SaveMemory
+                | Self::MemorySaved(..)
         )
     }
 }
@@ -236,24 +271,32 @@ impl Cagents {
                 // rather than watching it a second time.
                 let mut remembered = Task::none();
                 if let ConversationWatch::Listed { conversation, .. } = watch {
-                    self.label_chat_pull_request_links(conversation);
                     // Its chats label from the same list after a restart,
-                    // until an inspector lists it again.
+                    // until an inspector lists it again. Remembered first,
+                    // so the chats label once, from both.
                     if let Some(list) = self.pull_request_inspector.conversation_list(conversation)
                         && self.pull_request_memory.remember(conversation, list)
                     {
                         remembered = self.pull_request_memory.save_soon();
                     }
+                    self.label_chat_pull_request_links(conversation);
                 }
                 self.place_inspected_work();
                 // Its Work rows link to the candidates filed from their
                 // worktrees.
                 Task::batch([remembered, self.freshen_candidates()])
             }
+            Action::MemoryLoaded(loaded) => {
+                match loaded {
+                    Ok(loaded) => self.pull_request_memory.loaded(loaded),
+                    Err(error) => self.pull_request_memory.store_failed(&error),
+                }
+                Task::none()
+            }
             Action::SaveMemory => self.pull_request_memory.save(),
             Action::MemorySaved(result) => {
                 if let Err(error) = result {
-                    tracing::warn!(%error, "Remembered pull request lists could not be saved");
+                    self.pull_request_memory.store_failed(&error);
                 }
                 Task::none()
             }

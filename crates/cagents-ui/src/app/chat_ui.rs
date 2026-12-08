@@ -9913,16 +9913,15 @@ impl Cagents {
             runtime.pull_request_inspected = pull_request_links::Inspected::default();
         }
         // A list the inspector took before this runtime existed, or while it
-        // was parked, is still the latest for its conversation.
+        // was parked, is still the latest for its conversation; otherwise
+        // what was listed for it last, before a restart perhaps.
         let conversation = runtime.session.id;
-        // Otherwise what was listed for it last, before a restart perhaps,
-        // labels it until an inspector lists it again.
-        if let Some(list) = self
-            .pull_request_inspector
-            .conversation_list(conversation)
-            .cloned()
-            .or_else(|| self.pull_request_memory.list(conversation, now))
-        {
+        if let Some(list) = pull_request_ui::labelling_list(
+            self.pull_request_inspector.conversation_list(conversation),
+            &runtime.pull_request_inspected,
+            conversation,
+            self.pull_request_memory.list(conversation, now),
+        ) {
             runtime
                 .pull_request_inspected
                 .accept(conversation, &list, now);
@@ -9944,7 +9943,7 @@ impl Cagents {
     /// Labels `conversation`'s chats from the list the inspector now holds for
     /// it, so they never watch the conversation themselves.
     pub(super) fn label_chat_pull_request_links(&mut self, conversation: TerminalId) {
-        let Some(list) = self
+        let Some(listed) = self
             .pull_request_inspector
             .conversation_list(conversation)
             .cloned()
@@ -9958,24 +9957,37 @@ impl Cagents {
         let watched = self.inspector_watches(conversation);
         let now = unix_ms();
         let memory = &self.pull_request_memory;
+        let remembered = memory.list(conversation, now);
         let changed = self
             .cards
             .iter_mut()
             .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) if runtime.session.id == conversation => runtime
-                    .pull_request_inspected
-                    .accept(conversation, &list, now)
-                    .then_some((
-                        *card,
-                        LabelSources {
-                            board,
-                            worktrees,
-                            conversation,
-                            watched,
-                            tooled: runtime.pull_request_tooled.revision(),
-                            remembered: memory.revision(conversation),
-                        },
-                    )),
+                CardRuntime::Chat(runtime) if runtime.session.id == conversation => {
+                    pull_request_ui::labelling_list(
+                        Some(&listed),
+                        &runtime.pull_request_inspected,
+                        conversation,
+                        remembered.clone(),
+                    )
+                    .filter(|list| {
+                        runtime
+                            .pull_request_inspected
+                            .accept(conversation, list, now)
+                    })
+                    .map(|_| {
+                        (
+                            *card,
+                            LabelSources {
+                                board,
+                                worktrees,
+                                conversation,
+                                watched,
+                                tooled: runtime.pull_request_tooled.revision(),
+                                remembered: memory.revision(conversation),
+                            },
+                        )
+                    })
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();

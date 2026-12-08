@@ -21,19 +21,15 @@ const KEPT_FOR_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Rows kept of one conversation's list, in its order: worked-on first.
 const KEPT_ROWS: usize = 500;
 
-/// One conversation's list, read from the store only when a chat of it
-/// first asks.
-enum Held {
-    Stored(String),
-    Read(Option<Arc<ConversationPullRequests>>),
-}
+/// The remembered lists the store held, decoded.
+pub type Loaded = Vec<(TerminalId, Arc<ConversationPullRequests>)>;
 
 #[derive(Default)]
 pub(in crate::app) struct Memory {
     store: Option<Arc<PullRequestMemoryStore>>,
     /// Each conversation's list, with the revision it took when it came
     /// here, which its chats compare to know to label again.
-    lists: HashMap<TerminalId, (u64, Held)>,
+    lists: HashMap<TerminalId, (u64, Arc<ConversationPullRequests>)>,
     revision: u64,
     /// Conversations whose list changed since the last save.
     unsaved: HashSet<TerminalId>,
@@ -50,36 +46,67 @@ impl std::fmt::Debug for Memory {
     }
 }
 
+/// Whether `list` says which pull requests its conversation named: one
+/// taken before the daemon read the transcript, as just after it restarts,
+/// names nothing yet, which says nothing against an earlier list.
+pub(in crate::app) fn names_pull_requests(list: &ConversationPullRequests) -> bool {
+    matches!(
+        list.transcript,
+        TranscriptCoverage::Complete | TranscriptCoverage::Partial
+    ) && !list.pull_requests.is_empty()
+}
+
 impl Memory {
-    /// The shared store, in the data directory, with what it holds. Run
-    /// before the window's event loop starts; each list is decoded only
-    /// when its conversation's chat first labels from it.
-    pub(in crate::app) fn load() -> Self {
+    /// The shared store in the data directory, read later by [`Self::load`].
+    pub(in crate::app) fn opening() -> Self {
         let Some(dirs) = instance::project_dirs() else {
             return Self::default();
         };
-        let store = PullRequestMemoryStore::at(dirs.data_dir().join("pull-request-memory.sqlite3"));
-        let lists = store.load().unwrap_or_else(|error| {
-            tracing::warn!(%error, "Remembered pull request lists could not be read");
-            Vec::new()
-        });
-        Self::holding(Some(Arc::new(store)), lists)
-    }
-
-    fn holding(store: Option<Arc<PullRequestMemoryStore>>, lists: Vec<RememberedList>) -> Self {
-        let mut memory = Self {
-            store,
+        Self {
+            store: Some(Arc::new(PullRequestMemoryStore::at(
+                dirs.data_dir().join("pull-request-memory.sqlite3"),
+            ))),
             ..Self::default()
-        };
-        for remembered in lists {
-            memory.hold(remembered.conversation, Held::Stored(remembered.list));
         }
-        memory
     }
 
-    fn hold(&mut self, conversation: TerminalId, held: Held) {
+    /// Reads and decodes what the store holds off the event loop; chats
+    /// already labelled label again from it when it comes.
+    pub(in crate::app) fn load(&self) -> Task<Message> {
+        let Some(store) = self.store.clone() else {
+            return Task::none();
+        };
+        cosmic::task::future(async move {
+            let loaded = tokio::task::spawn_blocking(move || {
+                store
+                    .load()
+                    .map(|lists| decoded(&lists))
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|loaded| loaded);
+            Message::PullRequestUi(Action::MemoryLoaded(loaded))
+        })
+    }
+
+    /// Takes what the store held, unless this window has since taken a
+    /// newer list for the conversation.
+    pub(in crate::app) fn loaded(&mut self, loaded: Loaded) {
+        for (conversation, list) in loaded {
+            if self
+                .lists
+                .get(&conversation)
+                .is_none_or(|(_, held)| held.generated_at_unix_ms < list.generated_at_unix_ms)
+            {
+                self.hold(conversation, list);
+            }
+        }
+    }
+
+    fn hold(&mut self, conversation: TerminalId, list: Arc<ConversationPullRequests>) {
         self.revision += 1;
-        self.lists.insert(conversation, (self.revision, held));
+        self.lists.insert(conversation, (self.revision, list));
     }
 
     /// Changes whenever what is remembered of `conversation` changes, however
@@ -93,53 +120,52 @@ impl Memory {
     /// What `conversation`'s pull requests were last listed as, unless that
     /// was too long ago to be worth showing.
     pub(in crate::app) fn list(
-        &mut self,
+        &self,
         conversation: TerminalId,
         now: u64,
     ) -> Option<Arc<ConversationPullRequests>> {
-        let (_, held) = self.lists.get_mut(&conversation)?;
-        if let Held::Stored(stored) = held {
-            let list = serde_json::from_str::<ConversationPullRequests>(stored)
-                .ok()
-                .map(|list| kept(&list))
-                .filter(|list| !list.pull_requests.is_empty())
-                .map(Arc::new);
-            *held = Held::Read(list);
-        }
-        let Held::Read(list) = held else {
-            unreachable!("read above")
-        };
-        list.as_ref()
+        self.lists
+            .get(&conversation)
+            .map(|(_, list)| list)
             .filter(|list| now.saturating_sub(list.generated_at_unix_ms) < KEPT_FOR_MS)
             .cloned()
     }
 
     /// Remembers what an inspector just listed for `conversation`, and says
-    /// whether that changed anything worth saving.
+    /// whether that changed anything worth saving. A row GitHub couldn't be
+    /// read for this time keeps what was remembered of it.
     pub(in crate::app) fn remember(
         &mut self,
         conversation: TerminalId,
         list: &ConversationPullRequests,
     ) -> bool {
-        // A list taken before the transcript was read names nothing yet,
-        // which says nothing against what was remembered.
-        if !matches!(
-            list.transcript,
-            TranscriptCoverage::Complete | TranscriptCoverage::Partial
-        ) {
+        if !names_pull_requests(list) {
             return false;
         }
-        let list = kept(list);
+        let mut list = kept(list);
         if list.pull_requests.is_empty() {
             return false;
         }
-        if let Some((_, Held::Read(Some(held)))) = self.lists.get(&conversation)
-            && held.pull_requests == list.pull_requests
-            && held.repository == list.repository
-        {
-            return false;
+        if let Some((_, held)) = self.lists.get(&conversation) {
+            for row in &mut list.pull_requests {
+                if row.pull_request.is_some() {
+                    continue;
+                }
+                if let Some(earlier) = held.pull_requests.iter().find(|earlier| {
+                    earlier.pull_request.is_some()
+                        && earlier.number == row.number
+                        && earlier.repository.same_repository(&row.repository)
+                }) {
+                    row.pull_request = earlier.pull_request.clone();
+                    row.observed_at_unix_ms = earlier.observed_at_unix_ms;
+                    row.checks = earlier.checks.clone();
+                }
+            }
+            if held.pull_requests == list.pull_requests && held.repository == list.repository {
+                return false;
+            }
         }
-        self.hold(conversation, Held::Read(Some(Arc::new(list))));
+        self.hold(conversation, Arc::new(list));
         self.unsaved.insert(conversation);
         true
     }
@@ -181,6 +207,14 @@ impl Memory {
             Message::PullRequestUi(Action::MemorySaved(result))
         })
     }
+
+    /// A store that can't be read or written, as one another build made,
+    /// isn't asked again this run; what is remembered still labels chats.
+    pub(in crate::app) fn store_failed(&mut self, error: &str) {
+        tracing::warn!(%error, "Remembered pull request lists are unavailable");
+        self.store = None;
+        self.unsaved.clear();
+    }
 }
 
 impl Memory {
@@ -188,12 +222,25 @@ impl Memory {
     fn take_unsaved(&mut self) -> Vec<(TerminalId, Arc<ConversationPullRequests>)> {
         std::mem::take(&mut self.unsaved)
             .into_iter()
-            .filter_map(|conversation| match self.lists.get(&conversation) {
-                Some((_, Held::Read(Some(list)))) => Some((conversation, Arc::clone(list))),
-                _ => None,
+            .filter_map(|conversation| {
+                self.lists
+                    .get(&conversation)
+                    .map(|(_, list)| (conversation, Arc::clone(list)))
             })
             .collect()
     }
+}
+
+/// The stored lists this build can read, as they are kept.
+fn decoded(lists: &[RememberedList]) -> Loaded {
+    lists
+        .iter()
+        .filter_map(|remembered| {
+            let list = serde_json::from_str::<ConversationPullRequests>(&remembered.list).ok()?;
+            let list = kept(&list);
+            (!list.pull_requests.is_empty()).then(|| (remembered.conversation, Arc::new(list)))
+        })
+        .collect()
 }
 
 fn encoded(
@@ -342,7 +389,8 @@ mod tests {
             .unwrap();
         assert!(memory.take_unsaved().is_empty());
 
-        let mut restarted = Memory::holding(None, store.load().unwrap());
+        let mut restarted = Memory::default();
+        restarted.loaded(decoded(&store.load().unwrap()));
         let restored = restarted.list(conversation, 5_000).unwrap();
         assert_eq!(restored.pull_requests.len(), 1);
         assert_eq!(restored.pull_requests[0].number, 7);
@@ -362,16 +410,101 @@ mod tests {
         pending.transcript = TranscriptCoverage::Pending;
         assert!(!memory.remember(conversation, &pending));
         assert!(!memory.remember(conversation, &list(1, vec![])));
-        // Nothing to save without a store.
         assert!(memory.list(conversation, 1).is_none());
-        let mut stored = Memory::holding(
-            None,
-            vec![RememberedList {
-                conversation,
-                listed_at_unix_ms: 1,
-                list: "{\"not\": \"a list\"}".into(),
-            }],
+        let stored = decoded(&[RememberedList {
+            conversation,
+            listed_at_unix_ms: 1,
+            list: "{\"not\": \"a list\"}".into(),
+        }]);
+        assert!(stored.is_empty());
+    }
+
+    /// A list read while GitHub failed names the pull requests without
+    /// saying what they are; what was remembered of them stays.
+    #[test]
+    fn a_row_github_failed_to_read_keeps_what_was_remembered() {
+        let conversation = TerminalId::new();
+        let mut memory = Memory::default();
+        assert!(memory.remember(
+            conversation,
+            &list(1, vec![row(7, "https://github.com/owner/repo/pull/7")])
+        ));
+        let mut unread = row(7, "https://github.com/owner/repo/pull/7");
+        unread.pull_request = None;
+        unread.observed_at_unix_ms = None;
+        let mut later = list(
+            2,
+            vec![unread, row(9, "https://github.com/owner/repo/pull/9")],
         );
-        assert!(stored.list(conversation, 1).is_none());
+        later.forge_error = Some("GitHub is unavailable".into());
+        assert!(memory.remember(conversation, &later));
+        let held = memory.list(conversation, 3).unwrap();
+        assert_eq!(
+            held.pull_requests[0].pull_request.as_ref().unwrap().title,
+            "Change 7"
+        );
+        assert_eq!(held.pull_requests[1].number, 9);
+    }
+
+    /// What the store held comes after the window may have taken a newer
+    /// list itself, which it doesn't replace.
+    #[test]
+    fn a_late_load_keeps_a_newer_list_the_window_took() {
+        let (newer, older) = (TerminalId::new(), TerminalId::new());
+        let mut memory = Memory::default();
+        memory.remember(
+            newer,
+            &list(50, vec![row(7, "https://github.com/owner/repo/pull/7")]),
+        );
+        let revision = memory.revision(newer);
+        let stored = |at| {
+            Arc::new(kept(&list(
+                at,
+                vec![row(8, "https://github.com/owner/repo/pull/8")],
+            )))
+        };
+        memory.loaded(vec![(newer, stored(10)), (older, stored(10))]);
+        assert_eq!(memory.revision(newer), revision);
+        assert_eq!(memory.list(newer, 60).unwrap().pull_requests[0].number, 7);
+        assert!(memory.revision(older) > revision);
+        assert_eq!(memory.list(older, 60).unwrap().pull_requests[0].number, 8);
+    }
+
+    /// A chat labels from the inspector's list once it names anything, and
+    /// otherwise never trades what it took for an older or emptier list.
+    #[test]
+    fn a_chat_labels_from_the_newest_list_that_names_its_pull_requests() {
+        let conversation = TerminalId::new();
+        let named = |at| {
+            Arc::new(list(
+                at,
+                vec![row(7, "https://github.com/owner/repo/pull/7")],
+            ))
+        };
+        let mut unread = list(30, Vec::new());
+        unread.transcript = TranscriptCoverage::Pending;
+        let unread = Arc::new(unread);
+        let mut taken = cagents_ui_transcript::chat_ui::pull_request_links::Inspected::default();
+        let chosen = |inspector: Option<&Arc<ConversationPullRequests>>,
+                      taken: &cagents_ui_transcript::chat_ui::pull_request_links::Inspected,
+                      remembered: Option<Arc<ConversationPullRequests>>| {
+            labelling_list(inspector, taken, conversation, remembered)
+                .map(|list| list.generated_at_unix_ms)
+        };
+        // Nothing taken yet: the remembered list, then the inspector's.
+        assert_eq!(chosen(Some(&unread), &taken, Some(named(10))), Some(10));
+        assert_eq!(chosen(Some(&unread), &taken, None), Some(30));
+        assert_eq!(chosen(Some(&named(20)), &taken, Some(named(10))), Some(20));
+        taken.accept(conversation, &named(20), 0);
+        // An unread or absent inspector list keeps what was taken over an
+        // older remembered one, and a newer remembered one replaces it.
+        assert_eq!(chosen(Some(&unread), &taken, Some(named(10))), Some(20));
+        assert_eq!(chosen(None, &taken, Some(named(10))), Some(20));
+        assert_eq!(chosen(None, &taken, Some(named(25))), Some(25));
+        // What was taken for another conversation counts for nothing.
+        let mut elsewhere =
+            cagents_ui_transcript::chat_ui::pull_request_links::Inspected::default();
+        elsewhere.accept(TerminalId::new(), &named(40), 0);
+        assert_eq!(chosen(None, &elsewhere, Some(named(10))), Some(10));
     }
 }

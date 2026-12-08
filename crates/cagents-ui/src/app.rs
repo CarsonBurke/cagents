@@ -5922,7 +5922,7 @@ impl Cagents {
         };
         // A window that keeps no state records nothing for the others.
         let pull_request_memory = if bootstrap.session.is_some() {
-            pull_request_ui::PullRequestMemory::load()
+            pull_request_ui::PullRequestMemory::opening()
         } else {
             Default::default()
         };
@@ -18479,6 +18479,7 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
             app.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
+            app.pull_request_memory.load(),
         ];
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());

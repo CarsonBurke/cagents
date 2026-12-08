@@ -13187,18 +13187,61 @@ fn a_chat_labels_its_links_from_its_last_list_before_any_inspector() {
     let mut list = pull_request_links::fixture::fixture_list();
     list.repository = None;
     list.generated_at_unix_ms = unix_ms();
-    assert!(app.pull_request_memory.remember(conversation, &list));
+    // What the store held arrives after the first frame.
+    drop(app.update(Message::PullRequestUi(
+        crate::app::pull_request_ui::Action::MemoryLoaded(Ok(vec![(
+            conversation,
+            Arc::new(list.clone()),
+        )])),
+    )));
     assert!(!app.inspector_watches(conversation));
     // The chat labelled its links before the list came, and labels them
     // again from it, as it would from a list read after it first showed.
     drop(app.update(Message::ChatUi(Action::Tick)));
-    assert!(
-        label(&app, 22)
+    let titled = |app: &Cagents| {
+        label(app, 22)
             .tip("https://github.com/acme/widgets/pull/22")
             .contains("measure the inspector")
-    );
+    };
+    assert!(titled(&app));
     // Nobody is reading it, so it claims no state that could have changed.
     assert_eq!(label(&app, 22).glyph, None);
+    assert_eq!(
+        label(&app, 21).glyph,
+        Some(crate::sidebar::WorktreePullRequestState::Merged)
+    );
+
+    // An inspector opened on a daemon that has only begun reading the
+    // conversation again, as after it restarts too, names nothing yet; the
+    // links keep their labels rather than flashing back to plain text.
+    app.open_pane_inspector_now(card);
+    let listed = |list: crate::work::ConversationPullRequests, revision| {
+        Message::PullRequestUi(crate::app::pull_request_ui::Action::Conversation(
+            crate::app::pull_request_ui::ConversationWatch::Listed {
+                conversation,
+                revision,
+                list: Arc::new(list),
+                first: revision == 1,
+            },
+        ))
+    };
+    let unread = crate::work::ConversationPullRequests {
+        generated_at_unix_ms: unix_ms(),
+        repository: None,
+        pull_requests: Vec::new(),
+        transcript: crate::work::TranscriptCoverage::Pending,
+        forge_error: None,
+        worktrees: Vec::new(),
+    };
+    drop(app.update(listed(unread, 1)));
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    assert!(titled(&app));
+    // Once it has read them, its list labels them, states included.
+    let mut read = list.clone();
+    read.generated_at_unix_ms = unix_ms() + 1;
+    drop(app.update(listed(read, 2)));
+    drop(app.update(Message::ChatUi(Action::Tick)));
+    assert!(titled(&app));
     assert_eq!(
         label(&app, 21).glyph,
         Some(crate::sidebar::WorktreePullRequestState::Merged)
