@@ -1188,10 +1188,13 @@ fn group<'a>(
     // a session window, still names the account with the most to spare.
     if let Some(summary) = pool_summary(app, provider, layout.stacked).or_else(|| {
         most_to_spare(app, provider).map(|next| {
-            widget::container(next)
-                .padding([space::M, space::M])
-                .width(Length::Fill)
-                .into()
+            widget::container(widget::row::with_children(vec![
+                iced::widget::Space::new().width(Length::Fill).into(),
+                next,
+            ]))
+            .padding([space::M, space::M])
+            .width(Length::Fill)
+            .into()
         })
     }) {
         lines.push(summary);
@@ -1874,7 +1877,7 @@ fn pool_summary<'a>(
             let caption = match forecast.latest_reading {
                 Some(at) => format!(
                     "No readings in the last {} days; last checked {}. The chart fills in as cagents checks these accounts.",
-                    state.table.range.seconds() / 86_400,
+                    state.forecasts.range.seconds() / 86_400,
                     account::format_local_moment(at as i64, now as i64)
                 ),
                 None => "History starts now. The chart fills in as cagents checks these accounts."
@@ -1883,17 +1886,18 @@ fn pool_summary<'a>(
             let caption = design::caption(caption)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .width(Length::Fill);
+            parts.push(caption.into());
             // Older readings may fall within the other range, so the
             // choice stays where there are any.
-            parts.push(match forecast.latest_reading {
-                Some(_) => {
-                    widget::row::with_children(vec![caption.into(), chart_range(state.table.range)])
-                        .spacing(space::L)
-                        .align_y(Alignment::Center)
-                        .into()
-                }
-                None => caption.into(),
-            });
+            if forecast.latest_reading.is_some() {
+                parts.push(
+                    widget::row::with_children(vec![
+                        iced::widget::Space::new().width(Length::Fill).into(),
+                        chart_range(state.table.range),
+                    ])
+                    .into(),
+                );
+            }
         }
     }
     Some(
@@ -4021,6 +4025,15 @@ pub(in crate::app) mod tests {
             shown.contains(&"60% left with 43% of its session to go".to_owned()),
             "{shown:?}"
         );
+
+        // Nor is an account archived since the forecast named it.
+        let mut archived = app.account_ui.registry.clone();
+        let key = account.account.registry_key().unwrap();
+        assert!(archived.archive_duplicate(key, &Account::system(Provider::Claude)));
+        let kept = std::mem::replace(&mut app.account_ui.registry, archived);
+        assert!(app.most_to_spare(Provider::Claude).is_none());
+        app.account_ui.registry = kept;
+        let account = app.account_ui.account(&id).unwrap();
 
         // Choosing a default account leaves nothing to advise on.
         let mut registry = app.account_ui.registry.clone();

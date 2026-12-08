@@ -138,6 +138,9 @@ pub struct Forecasts {
     /// choice. Kept apart from the pools, since a provider whose accounts
     /// report only a session window has no weekly pool but still a choice.
     pub next_up: BTreeMap<Provider, NextUp>,
+    /// The span either side of now the charts were plotted over, which the
+    /// reader's choice runs ahead of until they are plotted again.
+    pub range: ChartRange,
     /// The history file's modification time when it was read, so an
     /// unchanged file is not read again.
     stamp: Option<SystemTime>,
@@ -400,6 +403,7 @@ fn forecast(
         accounts,
         providers,
         next_up: next_ups,
+        range,
         stamp,
         history: history.clone(),
     };

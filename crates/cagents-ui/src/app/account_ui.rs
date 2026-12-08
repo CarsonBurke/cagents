@@ -846,6 +846,15 @@ impl State {
         {
             self.table.link = None;
         }
+        // A provider turned off takes the reader's filter on it with it, so
+        // turning it back on later does not narrow the pane by surprise.
+        if self
+            .table
+            .filter
+            .is_some_and(|provider| !self.uses(provider))
+        {
+            self.table.filter = None;
+        }
         true
     }
 
