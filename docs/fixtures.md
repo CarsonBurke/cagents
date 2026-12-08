@@ -154,9 +154,9 @@ is the fixture's one, so its pull requests then head the device project's
 commits rather than this computer's. Open that project on the device before
 starting the chat there.
 
-It adds four worktrees of the fixture project under `.worktrees/`, gives the
+It adds five worktrees of the fixture project under `.worktrees/`, gives the
 project the remote `https://github.com/octo-org/fixture-app`, turns the
-[forge](#an-offline-github) on with six seeded pull requests, and writes
+[forge](#an-offline-github) on with seven seeded pull requests, and writes
 [`conversation-work/frames.jsonl`](../tests/fixtures/conversation-work/frames.jsonl)
 as the provider's `fixture-frames.jsonl`, with this fixture's paths. Its turn
 replays Claude Code `Edit` and `Bash` calls and their output, in the shape
@@ -169,6 +169,7 @@ Claude Code records them:
 | #44 Count cache misses per locale, **Pushed**, worktree `feat/cache-metrics` | edited it, committed and pushed its branch | merged after `main` was merged into it on GitHub, so its head there is not the worktree's commit; the worktree is shown on its row |
 | #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged |
 | `docs/locale-notes`, a worktree with no pull request | edited `docs/locales.md`, uncommitted | |
+| #47 Page the archive by number, **Edited**, worktree `pr-47-rework` | read it with `gh pr view 47`, added a worktree on a new local branch `pr-47-rework` from its head, edited and committed there without pushing | open, octocat's; its head is the worktree's parent, so the row marks commits not pushed to it |
 | #12 and #29, **Mentioned** | named by URL and by `#29` in prose | merged; closed |
 
 Every Claude turn in the fixture replays the same frames until

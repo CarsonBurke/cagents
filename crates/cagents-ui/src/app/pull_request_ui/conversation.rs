@@ -920,10 +920,30 @@ fn finished_state(
         .map(crate::sidebar::WorktreePullRequestState::from_work)
 }
 
+/// Whether the worktree listed with an open pull request holds commits the
+/// pull request does not have yet, as a rework not pushed yet does.
+fn unpushed(row: &ConversationPullRequest, worktree: Option<&ConversationWorktree>) -> bool {
+    worktree.is_some()
+        && row.pull_request.as_ref().is_some_and(|pull_request| {
+            pull_request.state == crate::work::PullRequestState::Open
+                && !pull_request.contains_local_head
+        })
+}
+
 /// An open pull request's checks and review as glyphs, as the board marks
-/// them, each with what it says in words.
-fn pull_request_marks<'a>(row: &ConversationPullRequest) -> Vec<(Element<'a, Action>, String)> {
-    let mut marks = Vec::with_capacity(2);
+/// them, and its worktree's commits not pushed to it, each with what it says
+/// in words.
+fn pull_request_marks<'a>(
+    row: &ConversationPullRequest,
+    worktree: Option<&ConversationWorktree>,
+) -> Vec<(Element<'a, Action>, String)> {
+    let mut marks = Vec::with_capacity(3);
+    if unpushed(row, worktree) {
+        marks.push((
+            crate::ui_controls::unpushed_glyph(design::COMPACT_ICON_SIZE),
+            crate::ui_controls::UNPUSHED_LABEL.to_owned(),
+        ));
+    }
     let Some(pull_request) = row
         .pull_request
         .as_ref()
@@ -1057,7 +1077,10 @@ fn row_parts<'a>(
             // without a number says them all on its name. Tooltips open
             // below the row, so neither covers the other's text.
             let folder = worktree.map(|worktree| folder(&worktree.path));
-            let number_detail = pull_request_detail(list, row);
+            let mut number_detail = pull_request_detail(list, row);
+            if unpushed(row, worktree) {
+                number_detail.insert(0, crate::ui_controls::UNPUSHED_LABEL.to_owned());
+            }
             let joined = |tip: Vec<String>| (!tip.is_empty()).then(|| tip.join("\n"));
             let (label_tip, faint_tip) = match faint {
                 Some(_) => (folder, joined(number_detail.clone())),
@@ -1074,7 +1097,7 @@ fn row_parts<'a>(
                 number_detail,
                 faint_tip,
                 label_tip,
-                marks: pull_request_marks(row),
+                marks: pull_request_marks(row, worktree),
                 uncommitted: worktree.and_then(uncommitted),
                 uncommitted_mark: true,
                 unlisted: worktree.and_then(|worktree| unlisted(&worktree.path)),
@@ -1610,7 +1633,7 @@ mod tests {
                 state: PullRequestState::Open,
                 draft: false,
                 head_oid: String::new(),
-                contains_local_head: false,
+                contains_local_head: true,
                 checks: None,
                 review: None,
                 updated_at: String::new(),
@@ -2642,17 +2665,36 @@ mod tests {
             check("build", CheckState::Passed),
         ];
         open.pull_request.as_mut().unwrap().review = Some(crate::work::Review::ChangesRequested);
-        let said: Vec<String> = pull_request_marks(&open)
+        let said: Vec<String> = pull_request_marks(&open, None)
             .into_iter()
             .map(|(_, said)| said)
             .collect();
         assert_eq!(said, ["Checks: 1 failing, 2 passed", "Changes requested"]);
         let mut merged = open.clone();
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
-        assert!(pull_request_marks(&merged).is_empty());
+        assert!(pull_request_marks(&merged, None).is_empty());
+        // Its worktree's commits not on it lead, while it is open.
+        let reworked = worktree("/rework", Some(1));
+        open.pull_request.as_mut().unwrap().contains_local_head = false;
+        let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
+            .into_iter()
+            .map(|(_, said)| said)
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "Commits not pushed to the pull request",
+                "Checks: 1 failing, 2 passed",
+                "Changes requested"
+            ]
+        );
+        // Without a worktree here there is nothing local to push.
+        assert_eq!(pull_request_marks(&open, None).len(), 2);
+        assert!(pull_request_marks(&merged, Some(&reworked)).is_empty());
         open.checks.clear();
         open.pull_request.as_mut().unwrap().review = None;
-        assert!(pull_request_marks(&open).is_empty());
+        open.pull_request.as_mut().unwrap().contains_local_head = true;
+        assert!(pull_request_marks(&open, Some(&reworked)).is_empty());
     }
 
     /// A row's accessible name says what its glyphs and number draw, what
