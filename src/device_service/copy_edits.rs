@@ -353,11 +353,11 @@ pub fn discard(copy: &Path) -> std::io::Result<bool> {
     // A record without its copy describes nothing to take over, so one left
     // behind only keeps the folder.
     let _ = std::fs::remove_file(folder.join(RECORD));
-    match std::fs::remove_dir(folder) {
-        Ok(()) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(true),
-        Err(error) => Err(error),
-    }
+    // The copy is gone, so whatever keeps the folder keeps no edit.
+    Ok(
+        std::fs::remove_dir(folder)
+            .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound),
+    )
 }
 
 /// A copy a window that closed left with an edit its device file doesn't
