@@ -4051,12 +4051,14 @@ impl Cagents {
             .spacing(space::M)
             .into(),
         };
-        rows.push(body);
         // The dialog takes the window's height, up to a limit, and its body
         // fills what its controls leave: the file list and the file scroll on
         // their own, and the viewer reaches the dialog's bottom edge.
+        // Status rows belong to the header so a reload does not replace the
+        // body's scrollable or the focused row when a status appears.
+        let header = widget::column::with_children(rows).spacing(space::M);
         dialog_ui::surface(
-            widget::column::with_children(rows)
+            widget::column::with_children([header.into(), body])
                 .spacing(space::M)
                 .height((size.height.min(FILE_DIALOG_MAX_HEIGHT) - 2.0 * space::L).max(240.0)),
             1100.0,
@@ -4979,6 +4981,113 @@ mod tests {
             0..15,
             "the list may now fit a taller viewport"
         );
+    }
+
+    #[test]
+    fn directory_reload_keeps_the_mounted_scroll_position_and_focus() {
+        use iced::advanced::widget::{Operation, operation};
+        use iced::runtime::{UserInterface, user_interface::Cache};
+
+        #[derive(Default)]
+        struct ListState {
+            offset: Option<f32>,
+            focus: Option<widget::Id>,
+        }
+        impl Operation for ListState {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                id: Option<&widget::Id>,
+                _bounds: iced::Rectangle,
+                _content: iced::Rectangle,
+                translation: iced::Vector,
+                _state: &mut dyn operation::Scrollable,
+            ) {
+                if id == Some(&widget::Id::new(FILE_LIST_SCROLL)) {
+                    self.offset = Some(translation.y);
+                }
+            }
+
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                _bounds: iced::Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.focus = id.cloned();
+                }
+            }
+        }
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let path = "/remote/docs";
+        let entries = (0..1_000)
+            .map(|index| crate::device_service::Entry {
+                name: format!("file-{index}.txt"),
+                directory: false,
+                symlink: false,
+            })
+            .collect::<Vec<_>>();
+        app.device_ui.open = true;
+        app.device_ui.path = path.into();
+        app.device_ui
+            .replace_file_entries(path.into(), entries.clone());
+        let offset = FILE_ROWS.top(403);
+        let focus = entry_id("file-407.txt");
+        drop(app.update_device(Action::FilesScrolled {
+            offset,
+            height: 680.0,
+        }));
+
+        let size = iced::Size::new(1200.0, 850.0);
+        let mut renderer = super::super::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            app.device_dialog_layout(size),
+            size,
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to(
+                widget::Id::new(FILE_LIST_SCROLL),
+                iced::widget::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(offset),
+                },
+            ),
+        );
+        ui.operate(&renderer, &mut operation::focusable::focus(focus.clone()));
+        let cache = ui.into_cache();
+
+        drop(app.update_device(Action::Browse));
+        assert!(app.device_ui.busy);
+        let mut ui =
+            UserInterface::build(app.device_dialog_layout(size), size, cache, &mut renderer);
+        let mut during = ListState::default();
+        ui.operate(&renderer, &mut during);
+        assert_eq!(during.offset, Some(offset));
+        assert_eq!(during.focus.as_ref(), Some(&focus));
+        let cache = ui.into_cache();
+
+        drop(app.update_device(Action::Loaded {
+            generation: app.device_ui.generation,
+            result: Ok(Reply::Directory {
+                path: path.into(),
+                entries,
+            }),
+        }));
+        assert!(!app.device_ui.busy);
+        let mut ui =
+            UserInterface::build(app.device_dialog_layout(size), size, cache, &mut renderer);
+        let mut after = ListState::default();
+        ui.operate(&renderer, &mut after);
+        assert_eq!(after.offset, Some(offset));
+        assert_eq!(after.focus, Some(focus));
     }
 
     fn publish_device_project_result(
