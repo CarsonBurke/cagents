@@ -5,13 +5,9 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 
-use super::{
-    Registry,
-    execution::{decode, encode},
-    parse_channel_id, repository_key,
-};
+use super::{Registry, parse_channel_id, repository_key};
 use crate::{
-    agent_execution::{AcceptanceError, Accepted, Agent, Destination, Origin, Placement, Submit},
+    agent_execution::{AcceptanceError, Accepted, Destination, Origin, Placement, Submit},
     model::ChannelId,
 };
 
@@ -46,31 +42,33 @@ fn reviewer_channel_in(
 /// record, whichever shape it was stored in. A channel the person has since
 /// put panes in stays theirs.
 pub(super) fn migrate_internal_channels(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
-    tx.execute_batch("ALTER TABLE channels ADD COLUMN internal INTEGER NOT NULL DEFAULT 0;")
-        .map_err(|error| error.to_string())?;
-    let origin = encode(&reviewer_origin())?;
-    let records = tx
-        .prepare("SELECT record FROM agents WHERE origin = ?1")
-        .and_then(|mut statement| {
-            statement
-                .query_map([origin], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()
-        })
-        .map_err(|error| error.to_string())?;
-    let channels: std::collections::BTreeSet<ChannelId> = records
-        .iter()
-        .filter_map(|record| decode::<Agent>(record).ok()?.channel())
-        .collect();
-    for channel in channels {
+    // A published step reads the records as they were stored at schema 50,
+    // in SQL rather than through today's types, so a later change to an
+    // agent's shape can't make it skip a channel: an agent placed in a
+    // channel holds `"placement":{"Channel":id}`, or an older one the bare
+    // id under `"channel"`.
+    tx.execute(
+        "ALTER TABLE channels ADD COLUMN internal INTEGER NOT NULL DEFAULT 0",
+        [],
+    )
+    .and_then(|_| {
         tx.execute(
-            "UPDATE channels SET internal = 1 WHERE id = ?1 AND NOT EXISTS(
+            "UPDATE channels SET internal = 1
+             WHERE id IN (
+                 SELECT CASE WHEN json_valid(record) THEN COALESCE(
+                     json_extract(record, '$.placement.Channel'),
+                     json_extract(record, '$.channel')) END
+                 FROM agents
+                 WHERE CASE WHEN json_valid(origin)
+                     THEN json_extract(origin, '$.Automation.id') END = ?1)
+             AND NOT EXISTS(
                  SELECT 1 FROM panes JOIN view_scopes ON view_scopes.id = panes.scope
                  WHERE view_scopes.channel = channels.id)",
-            [channel.to_string()],
+            [crate::permission_review::AUTOMATION_ID.to_string()],
         )
-        .map_err(|error| error.to_string())?;
-    }
-    Ok(())
+    })
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 impl Registry {

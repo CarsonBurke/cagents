@@ -4291,6 +4291,9 @@ impl Cagents {
             None => self.reconcile_shared_views(),
         });
         phase.mark("reconcile_shared_views");
+        // A channel marked internal since the sidebar was drawn changes no
+        // channel the window keeps, but its row and selection must go.
+        changed |= self.shows_internal_channel();
         if changed {
             self.refresh_sidebar_channels();
             tasks.push(self.leave_internal_channel());

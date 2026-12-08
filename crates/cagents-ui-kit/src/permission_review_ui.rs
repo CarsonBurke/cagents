@@ -335,7 +335,7 @@ impl State {
                 status.provider.label(),
                 status.ttl_ms / 60_000
             )));
-            if let Some(off) = off_sessions(status, &title) {
+            if let Some(off) = off_sessions(status, &self.session_errors, &title) {
                 content = content.push(off);
             }
             content = content.push(self.decisions(status, &title, now_ms));
@@ -409,18 +409,22 @@ fn set_session(status: &mut Status, session: TerminalId, enabled: bool) {
 }
 
 /// The sessions open here that the reviewer is off for, each with its
-/// switch, so one can be turned back on without waiting for a prompt.
-/// Sessions this window doesn't show, such as closed ones, are left to the
-/// CLI's status.
+/// switch, so one can be turned back on without waiting for a prompt, and
+/// why the last change to it failed, if it did. Sessions this window doesn't
+/// show, such as closed ones, are only counted; the CLI's status names them.
 fn off_sessions<'a>(
     status: &Status,
+    errors: &std::collections::HashMap<TerminalId, String>,
     title: &impl Fn(TerminalId) -> Option<String>,
 ) -> Option<Element<'a, Action>> {
-    let rows: Vec<Element<'a, Action>> = status
-        .disabled_sessions
-        .iter()
-        .filter_map(|session| Some((*session, title(*session)?)))
-        .map(|(session, title)| {
+    let mut elsewhere = 0usize;
+    let mut rows: Vec<Element<'a, Action>> = Vec::new();
+    for session in status.disabled_sessions.iter().copied() {
+        let Some(title) = title(session) else {
+            elsewhere += 1;
+            continue;
+        };
+        rows.push(
             widget::row::with_children(vec![
                 crate::ui_controls::list_row(None, title)
                     .on_press(Action::OpenSession(session))
@@ -432,9 +436,33 @@ fn off_sessions<'a>(
             ])
             .align_y(Alignment::Center)
             .spacing(space::S)
-            .into()
-        })
-        .collect();
+            .into(),
+        );
+        if let Some(error) = errors.get(&session) {
+            rows.push(
+                crate::design::caption(error.clone())
+                    .class(cosmic::theme::Text::Custom(crate::design::destructive_text))
+                    .into(),
+            );
+        }
+    }
+    if elsewhere > 0 {
+        rows.push(
+            crate::design::caption(if rows.is_empty() {
+                format!(
+                    "{elsewhere} session{} not open here",
+                    if elsewhere == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "and {elsewhere} session{} not open here",
+                    if elsewhere == 1 { "" } else { "s" }
+                )
+            })
+            .class(cosmic::theme::Text::Custom(crate::design::muted_text))
+            .into(),
+        );
+    }
     if rows.is_empty() {
         return None;
     }
@@ -466,16 +494,21 @@ fn decision_row<'a>(
             .try_into()
             .unwrap_or(i64::MAX),
     );
-    crate::ui_controls::list_row(
+    let row = crate::ui_controls::list_row(
         None,
-        format!("{}: {}", decision.outcome.label(), decision.asked()),
+        format!("{} · {}", decision.outcome.label(), decision.asked()),
     )
     .caption(caption)
     .trailing(
         crate::design::caption(ago).class(cosmic::theme::Text::Custom(crate::design::muted_text)),
     )
-    .on_press(Action::OpenSession(decision.session))
-    .into()
+    .on_press(Action::OpenSession(decision.session));
+    // The caption is cut to one line; the whole reason is a hover away.
+    if decision.reason.is_empty() || decision.outcome == Outcome::Superseded {
+        row.into()
+    } else {
+        crate::interaction::tooltip(row, decision.reason.clone())
+    }
 }
 
 #[cfg(test)]

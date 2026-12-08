@@ -145,4 +145,68 @@ mod tests {
             "the workspace leaves the channel it can no longer show"
         );
     }
+
+    /// A window restored with the reviewer's channel selected, from before
+    /// the daemon marked it, leaves it on the snapshot that marks it, though
+    /// absorbing the mark changes nothing else the window keeps.
+    #[test]
+    fn a_window_in_the_reviewers_channel_leaves_it_on_the_snapshot_that_marks_it() {
+        let (mut app, person) = super::super::tests::alt_tab_test_app();
+        let reviewer = ChannelId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        let project = durable.channels[0].project_id;
+        durable.channels.push(ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Manual,
+            id: reviewer,
+            project_id: project,
+            title: crate::permission_review::NAME.into(),
+            ordinal: 1,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: None,
+        });
+        durable.active_channel = Some(reviewer);
+        app.refresh_sidebar_channels();
+        assert_eq!(rows(&app).len(), 2, "restored as an ordinary channel");
+
+        let repository = app.sidebar_model.projects[0].repository.clone();
+        let mut model = crate::workspace_model::WorkspaceModel {
+            identity: uuid::Uuid::new_v4(),
+            ..Default::default()
+        };
+        model.projects.push(crate::workspace_model::ModelProject {
+            repository: repository.clone(),
+            name: app.sidebar_model.projects[0].name.clone(),
+            kind: crate::model::ProjectKind::Git,
+            ordinal: 0,
+        });
+        model
+            .channels
+            .extend(app.durable.channels.iter().map(|channel| {
+                crate::workspace_model::ModelChannel {
+                    id: channel.id,
+                    repository: repository.clone(),
+                    title: channel.title.clone(),
+                    title_source: channel.title_source,
+                    ordinal: channel.ordinal,
+                    checkout: None,
+                    internal: false,
+                }
+            }));
+        // Settled on what the daemon published before marking the channel,
+        // so the mark is all the next snapshot changes.
+        app.workspace_model = model.clone().into();
+        drop(app.reconcile_workspace_model());
+        assert_eq!(rows(&app).len(), 2);
+        assert_eq!(app.durable.active_channel, Some(reviewer));
+
+        for channel in &mut model.channels {
+            channel.internal = channel.id == reviewer;
+        }
+        app.workspace_model = model.into();
+        drop(app.reconcile_workspace_model());
+        assert_eq!(rows(&app), vec![person]);
+        assert_eq!(app.durable.active_channel, Some(person));
+    }
 }

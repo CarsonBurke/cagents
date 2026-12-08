@@ -2825,7 +2825,15 @@ impl Cagents {
     pub(super) fn project_dialog_view(&self) -> Option<Element<'_, Message>> {
         let workspace_hold = self.workspace_write_hold_reason();
         if let Some(removal) = &self.project_ui.remove_dialog {
-            let count = removal.channels.len() + removal.local_channels.len();
+            // The removal deletes an automation's internal channel too, but
+            // the person never sees it, so it isn't counted.
+            let internal = self.internal_channels();
+            let count = removal
+                .channels
+                .iter()
+                .filter(|id| !internal.contains(id))
+                .count()
+                + removal.local_channels.len();
             let detail = if count == 0 {
                 "No channels are attached to this project.".to_owned()
             } else {

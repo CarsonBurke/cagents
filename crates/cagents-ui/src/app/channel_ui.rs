@@ -3070,6 +3070,26 @@ impl Cagents {
             .collect()
     }
 
+    /// Whether the window still shows a channel the model now marks
+    /// internal, in a sidebar row or as the channel it is in, as a window
+    /// restored from before the mark does until its first snapshot is
+    /// reconciled: absorbing that channel changes nothing else the window
+    /// keeps, so this alone says the sidebar and selection are out of date.
+    pub(super) fn shows_internal_channel(&self) -> bool {
+        let internal = self.internal_channels();
+        !internal.is_empty()
+            && (self
+                .durable
+                .active_channel
+                .is_some_and(|active| internal.contains(&active))
+                || self
+                    .sidebar_model
+                    .projects
+                    .iter()
+                    .flat_map(|project| &project.channels)
+                    .any(|channel| internal.contains(&channel.id)))
+    }
+
     /// Leaves an internal channel the workspace was left in, such as one
     /// selected before the daemon marked it, for the channel the sidebar
     /// draws beside where its row would be.

@@ -651,7 +651,9 @@ fn public_lists_remain_global_unauthenticated_reads_with_explicit_folder_filter_
                 title_source: Default::default(),
                 ordinal: 99,
                 checkout: None,
-                internal: false,
+                // An automation's channel: listed, marked, in the JSON, but
+                // left out of the table a person reads.
+                internal: true,
             });
             let peer = Peer::new(connected(), move |peer| {
                 if mode == "filtered" {
@@ -695,6 +697,12 @@ fn public_lists_remain_global_unauthenticated_reads_with_explicit_folder_filter_
                     2
                 }
             );
+            if mode != "projects" {
+                assert!(!output.human.contains("other channel"), "{}", output.human);
+            }
+            if mode == "channels" {
+                assert_eq!(rows[0]["internal"], true);
+            }
             assert_eq!(
                 rows[0]["repository"],
                 json!(if mode == "filtered" {
@@ -763,24 +771,34 @@ fn public_path_validation_and_project_confirmation_remain_effective() {
         assert_eq!(error.kind, "repository");
         peer.finished();
     }
-    for has_channels in [false, true] {
+    // A project whose only channels are an automation's internal ones closes
+    // without confirmation, taking them along, and names none of them.
+    for channels in ["none", "internal", "person's"] {
         let mut model = fixture.model.clone();
-        if !has_channels {
-            model.channels.clear();
+        match channels {
+            "none" => model.channels.clear(),
+            "internal" => model
+                .channels
+                .iter_mut()
+                .for_each(|channel| channel.internal = true),
+            _ => {}
         }
         let expected_channels = model.channels.clone();
+        let asks = channels == "person's";
         let repository = fixture.repository.clone();
         let peer = Peer::new(connected(), move |peer| {
             read_model(peer, &model);
             read_model(peer, &model);
-            if !has_channels {
+            if !asks {
                 let request = next(peer);
+                let mut ids = model.channels.clone();
+                ids.sort_by_key(|channel| std::cmp::Reverse(channel.ordinal));
                 assert_eq!(
                     request.request,
                     ClientRequest::EditWorkspaceModel {
                         edit: ModelEdit::CloseConfirmedProject {
                             repository,
-                            channels: Default::default(),
+                            channels: ids.iter().map(|channel| channel.id).collect(),
                         }
                     }
                 );
@@ -799,7 +817,7 @@ fn public_path_validation_and_project_confirmation_remain_effective() {
         let result = dispatch(parse(&args), |mutation| {
             selected(&context, mutation, &peer.socket)
         });
-        if has_channels {
+        if asks {
             let error = result.err().unwrap();
             assert_eq!(error.kind, "confirmation");
             let mut sorted = expected_channels;
@@ -807,7 +825,9 @@ fn public_path_validation_and_project_confirmation_remain_effective() {
             assert_eq!(error.details.unwrap(), json!({"channels": sorted}));
             assert!(error.message.contains("--yes"));
         } else {
-            assert_eq!(result.unwrap().data["closed"], true);
+            let output = result.unwrap();
+            assert_eq!(output.data["closed"], true);
+            assert_eq!(output.human.lines().count(), 1, "{}", output.human);
         }
         peer.finished();
     }
