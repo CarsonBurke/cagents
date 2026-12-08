@@ -125,9 +125,10 @@ impl Cagents {
 
     /// Whether `card`'s pane, in a device window, waits for the device to
     /// come back rather than offering Retry: it lost its connection while
-    /// nothing answers, or is rejoining meanwhile.
+    /// nothing answers, or is rejoining meanwhile. A fenced pane never
+    /// rejoins, so its pane and tab say it is unavailable instead.
     pub(super) fn terminal_waits_to_rejoin(&self, card: CardId) -> bool {
-        if !self.terminal_rejoins_on_a_device() {
+        if !self.terminal_rejoins_on_a_device() || self.shared_views.quarantined.contains(&card) {
             return false;
         }
         let rejoins = &self.rejoining_terminals;
@@ -168,12 +169,12 @@ impl Cagents {
         crate::device::is_remote()
     }
 
-    /// What a pane that waits to rejoin says, in place of its failure.
     /// What a waiting pane, and its tab's tip, say it waits for.
     pub(super) fn terminal_rejoin_title(&self) -> String {
         format!("Waiting for {}", device_name())
     }
 
+    /// What a pane that waits to rejoin says, in place of its failure.
     pub(super) fn terminal_rejoin_view(&self) -> Element<'_, Message> {
         let name = device_name();
         let title = self.terminal_rejoin_title();
@@ -581,6 +582,11 @@ mod tests {
             .expect("a waiting tab says so");
         assert_eq!(waiting.mark, super::super::chrome_ui::TabMark::Own);
         assert_eq!(waiting.label, app.terminal_rejoin_title());
+        // A fenced pane never rejoins: its tab says so, as its card does.
+        app.shared_views.quarantined.insert(card);
+        assert!(!app.terminal_waits_to_rejoin(card));
+        assert_eq!(mark(&app), Some(super::super::chrome_ui::TabMark::Warning));
+        app.shared_views.quarantined.remove(&card);
         let first = app.rejoining_terminals.due.expect("a look is armed");
         assert!(first >= armed + AGAIN[0] && first <= Instant::now() + AGAIN[0]);
 
