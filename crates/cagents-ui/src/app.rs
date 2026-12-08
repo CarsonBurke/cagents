@@ -18457,7 +18457,6 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
             app.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
-            Self::take_over_left_device_copies(),
         ];
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
