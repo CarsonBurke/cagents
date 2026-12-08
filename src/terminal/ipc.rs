@@ -511,8 +511,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// an automation's own sessions, which windows leave out of their lists. No
 /// older client served here can ask the reviewer anything, and one from
 /// before it is sent channels without the mark.
-/// Version 288 appends `ConversationWorktree::head_comparison`; see
-/// `WORKTREE_HEAD_COMPARISON`.
+/// Version 288 appends `ConversationWorktree::head_comparison` and
+/// `Item::head_comparison`, whose `unpushed` and `unpulled` are each unknown
+/// until Git has answered; see `WORKTREE_HEAD_COMPARISON`.
 pub const PROTOCOL_VERSION: u16 = 288;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its

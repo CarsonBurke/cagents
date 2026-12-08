@@ -539,6 +539,62 @@ mod tests {
     }
 
     #[test]
+    fn a_head_read_since_the_board_s_scan_is_not_compared_with_its_card() {
+        let compared = Some(crate::work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: Some(false),
+        });
+        let card = |head_comparison| {
+            Arc::new(Board {
+                generated_at_unix_ms: 1,
+                stale_after_days: 7,
+                projects: Vec::new(),
+                items: vec![Item {
+                    project: "/w".into(),
+                    project_name: "w".into(),
+                    key: crate::work::ItemKey::Branch("retry".into()),
+                    branch: Some("retry".into()),
+                    worktree: None,
+                    head: None,
+                    comparison: None,
+                    dirty: None,
+                    pull_request: Some(row(URL, PullRequestState::Open, 1, 1)),
+                    linear: None,
+                    sessions: Vec::new(),
+                    last_activity: None,
+                    error: None,
+                    column: crate::work::Column::InReview,
+                    derived: crate::work::Column::InReview,
+                    pinned: false,
+                    head_comparison,
+                }],
+                linear_unavailable: None,
+            })
+        };
+        let mut seen = Observations::default();
+        // Read again at the same head: the comparison stands.
+        seen.take_row(&PullRequest {
+            title: "Retry, renamed".into(),
+            ..row(URL, PullRequestState::Open, 2, 2)
+        });
+        let shown = seen.show_board(&card(compared), 1);
+        assert_eq!(shown.items[0].head_comparison, compared);
+        // Its author pushed again: neither side is known until the scan.
+        seen.take_row(&PullRequest {
+            head_oid: "b2".into(),
+            ..row(URL, PullRequestState::Open, 3, 3)
+        });
+        let shown = seen.show_board(&card(compared), 1);
+        assert_eq!(
+            shown.items[0].head_comparison,
+            Some(crate::work::HeadComparison::default())
+        );
+        // A card without one is left without.
+        let shown = seen.show_board(&card(None), 1);
+        assert_eq!(shown.items[0].head_comparison, None);
+    }
+
+    #[test]
     fn the_longest_unread_are_let_go() {
         let mut seen = Observations::default();
         let count = KEPT as u64 + 1;

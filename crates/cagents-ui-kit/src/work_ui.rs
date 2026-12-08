@@ -1614,14 +1614,10 @@ impl State {
                 ));
             }
             if pull_request.state == PullRequestState::Open && item.worktree.is_some() {
-                // A daemon from before the comparison says only whether the
-                // pull request holds the card's commit.
-                let comparison = item.head_comparison.unwrap_or(crate::work::HeadComparison {
-                    unpushed: Some(!pull_request.contains_local_head),
-                    unpulled: None,
-                });
                 marks.extend(
-                    crate::ui_controls::HeadMark::of(comparison)
+                    item.head_comparison
+                        .map(crate::ui_controls::HeadMark::of)
+                        .unwrap_or_default()
                         .into_iter()
                         .map(|mark| mark.glyph(size)),
                 );
@@ -3834,6 +3830,10 @@ mod tests {
             updated_at: String::new(),
             read: None,
         });
+        card.head_comparison = Some(crate::work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: None,
+        });
         card.column = Column::InReview;
         card.derived = Column::InReview;
         let mut landed = item("fix/login", "cagents");
@@ -3859,17 +3859,22 @@ mod tests {
         );
         // As a conversation's Work list marks it: its author pushed again
         // from elsewhere, and nothing of the card's is missing from it.
+        // and before its review.
         let mut moved = card.clone();
         moved.head_comparison = Some(crate::work::HeadComparison {
             unpushed: Some(false),
             unpulled: Some(true),
         });
+        moved.pull_request.as_mut().unwrap().review = Some(crate::work::Review::ChangesRequested);
         connected(&mut state, 2, board(vec![moved.clone(), landed.clone()]));
         let (_, moved_names) = row_words(&state, &moved);
+        let at = |label: &str| moved_names.iter().position(|name| name == label);
+        let unpulled = at(crate::ui_controls::UNPULLED_LABEL);
+        let review = at(crate::ui_controls::review_label(
+            crate::work::Review::ChangesRequested,
+        ));
         assert!(
-            moved_names
-                .iter()
-                .any(|name| name == crate::ui_controls::UNPULLED_LABEL),
+            unpulled.is_some() && review.is_some() && unpulled < review,
             "{moved_names:?}"
         );
         assert!(
@@ -3878,7 +3883,19 @@ mod tests {
                 .any(|name| name == crate::ui_controls::UNPUSHED_LABEL),
             "{moved_names:?}"
         );
-        connected(&mut state, 3, board(vec![card.clone(), landed.clone()]));
+        // What the daemon does not know is not marked either way.
+        let mut unknown = card.clone();
+        unknown.head_comparison = None;
+        connected(&mut state, 3, board(vec![unknown.clone(), landed.clone()]));
+        let (_, unknown_names) = row_words(&state, &unknown);
+        assert!(
+            !unknown_names
+                .iter()
+                .any(|name| name == crate::ui_controls::UNPUSHED_LABEL
+                    || name == crate::ui_controls::UNPULLED_LABEL),
+            "{unknown_names:?}"
+        );
+        connected(&mut state, 4, board(vec![card.clone(), landed.clone()]));
         // Its state and column, which no word on it draws, are in its name.
         assert!(
             names.iter().any(|name| name
