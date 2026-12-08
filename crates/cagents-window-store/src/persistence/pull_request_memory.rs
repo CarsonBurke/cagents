@@ -10,17 +10,20 @@
 //! left out rather than refused.
 
 use std::{
+    fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
 };
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
 use super::{
     DEFAULT_BUSY_TIMEOUT, Result, StoreError, configure_connection, enforce_private_database,
-    enforce_sqlite_sidecars, prepare_private_database,
+    enforce_sqlite_sidecars, prepare_private_database, sqlite_sidecar_path,
 };
 use crate::model::TerminalId;
+use crate::secure_file::open_private_append_file;
 
 const SCHEMA: u32 = 1;
 
@@ -40,20 +43,15 @@ pub struct RememberedList {
     pub list: String,
 }
 
-/// The shared record, opened on first use and kept open: SQLite's locks on
-/// a file are dropped when any descriptor of it closes, so the process keeps
-/// a single connection rather than one per request.
+/// The shared record. A separate lock covers each connection's lifetime so
+/// recovery can replace the database and its sidecars between requests.
 pub struct PullRequestMemoryStore {
     path: PathBuf,
-    connection: Mutex<Option<Connection>>,
 }
 
 impl PullRequestMemoryStore {
     pub fn at(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            connection: Mutex::new(None),
-        }
+        Self { path: path.into() }
     }
 
     /// The lists kept, newest first, up to [`MAX_LOADED_BYTES`] in all.
@@ -130,40 +128,57 @@ impl PullRequestMemoryStore {
         })
     }
 
-    /// Whether `error` leaves the store unusable for the rest of the run:
-    /// one another build made, or a file that isn't a database. A busy or
-    /// locked store, a full disk or a refused file may serve a later
-    /// request, as [`Self::load`] and [`Self::save`] open afresh after any
-    /// error.
+    /// Whether this build must leave the store alone.
     pub fn unusable_after(error: &StoreError) -> bool {
-        use rusqlite::ErrorCode;
+        matches!(error, StoreError::UnsupportedSchema { .. })
+    }
 
-        match error {
-            StoreError::UnsupportedSchema { .. } | StoreError::MutexPoisoned => true,
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _)) => matches!(
+    fn with<T>(&self, work: impl Fn(&mut Connection) -> Result<T>) -> Result<T> {
+        let path = &self.path;
+        let lock = open_private_append_file(&sqlite_sidecar_path(path, ".lock"))?;
+        // An unresponsive window must not hold up a cache flush on exit
+        // indefinitely. Bound this wait as SQLite bounds its own lock waits.
+        let deadline = Instant::now() + DEFAULT_BUSY_TIMEOUT;
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(error) => return Err(io::Error::from(error).into()),
+            }
+        }
+        let run = || work(&mut open(path)?);
+        match run() {
+            Err(error) if corrupt(&error) => {
+                tracing::warn!(%error, "Recreating corrupt pull request memory store");
+                // Remove the database last so an interrupted cleanup can be
+                // retried while the corrupt file is still present.
+                for path in
+                    ["-wal", "-shm", "-journal", ""].map(|suffix| sqlite_sidecar_path(path, suffix))
+                {
+                    match fs::remove_file(path) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                run()
+            }
+            result => result,
+        }
+    }
+}
+
+fn corrupt(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(
                 error.code,
-                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
-            ),
-            _ => false,
-        }
-    }
-
-    fn with<T>(&self, work: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut connection = self
-            .connection
-            .lock()
-            .map_err(|_| super::invalid_state!("pull request memory lock poisoned"))?;
-        if connection.is_none() {
-            *connection = Some(open(&self.path)?);
-        }
-        let result = work(connection.as_mut().expect("opened above"));
-        // An error may have come from the connection itself: open afresh
-        // next time rather than keep using it.
-        if result.is_err() {
-            *connection = None;
-        }
-        result
-    }
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
 }
 
 fn open(path: &Path) -> Result<Connection> {
@@ -175,8 +190,7 @@ fn open(path: &Path) -> Result<Connection> {
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    configure_connection(&connection, DEFAULT_BUSY_TIMEOUT)?;
-    enforce_sqlite_sidecars(path)?;
+    connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
     let found: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if found > SCHEMA {
         return Err(StoreError::UnsupportedSchema {
@@ -184,8 +198,8 @@ fn open(path: &Path) -> Result<Connection> {
             supported: SCHEMA,
         });
     }
-    // Only a new store is written to here, so opening one another window
-    // holds doesn't wait for its lock.
+    configure_connection(&connection, DEFAULT_BUSY_TIMEOUT)?;
+    enforce_sqlite_sidecars(path)?;
     if found == 0 {
         connection.execute_batch(
             "BEGIN IMMEDIATE;
@@ -278,6 +292,38 @@ mod tests {
         let refused = PullRequestMemoryStore::at(&path).load().unwrap_err();
         assert!(matches!(refused, StoreError::UnsupportedSchema { .. }));
         assert!(PullRequestMemoryStore::unusable_after(&refused));
+        let version: u32 = Connection::open(&path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA + 1);
+    }
+
+    #[test]
+    fn load_recreates_a_corrupt_store_and_a_save_survives_reopening_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        fs::write(&path, b"not an SQLite database").unwrap();
+        let store = PullRequestMemoryStore::at(&path);
+        assert_eq!(store.load().unwrap(), []);
+        let remembered = list(TerminalId::new(), 1, "{}");
+        store.save(std::slice::from_ref(&remembered)).unwrap();
+        assert_eq!(
+            PullRequestMemoryStore::at(&path).load().unwrap(),
+            [remembered]
+        );
+    }
+
+    #[test]
+    fn a_filesystem_error_leaves_the_store_in_place_and_allows_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        fs::create_dir(&path).unwrap();
+        let store = PullRequestMemoryStore::at(&path);
+        assert!(matches!(store.load(), Err(StoreError::Io(_))));
+        assert!(path.is_dir());
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(store.load().unwrap(), []);
     }
 
     #[test]
@@ -296,9 +342,9 @@ mod tests {
             rusqlite::ffi::SQLITE_CANTOPEN,
         ] {
             assert!(!PullRequestMemoryStore::unusable_after(&failure(code)));
+            assert!(!corrupt(&failure(code)));
         }
-        assert!(PullRequestMemoryStore::unusable_after(&failure(
-            rusqlite::ffi::SQLITE_NOTADB
-        )));
+        assert!(corrupt(&failure(rusqlite::ffi::SQLITE_NOTADB)));
+        assert!(corrupt(&failure(rusqlite::ffi::SQLITE_CORRUPT)));
     }
 }
