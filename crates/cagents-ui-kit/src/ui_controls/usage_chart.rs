@@ -331,9 +331,10 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
 ///
 /// They go on whichever side of the marker has room and crosses no upright
 /// line (the now hairline, or the projection climbing back at a reset),
-/// the right first, and stay inside the chart where neither side is clear,
-/// as in a popover. They sit just above the baseline, or above whatever
-/// line runs beneath them, so no line strikes through them.
+/// the right first, and sit just above the baseline, or above whatever
+/// line runs beneath them, so no line strikes through them. Where neither
+/// side is clear, as in a popover, they stay on the baseline inside the
+/// chart: lifting them there only meets the lines higher up.
 fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, width: f32) -> Point {
     const GAP: f32 = 6.0;
     let baseline = plot.y(0.0);
@@ -357,16 +358,14 @@ fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, wid
     };
     let right = marker + GAP;
     let left = marker - GAP - width;
-    let x = [right, left]
-        .into_iter()
-        .find(|x| clear(*x))
-        .unwrap_or_else(|| {
-            if inside(right) {
-                right
-            } else {
-                left.clamp(0.0, (size.width - width).max(0.0))
-            }
-        });
+    let Some(x) = [right, left].into_iter().find(|x| clear(*x)) else {
+        let x = if inside(right) {
+            right
+        } else {
+            left.clamp(0.0, (size.width - width).max(0.0))
+        };
+        return Point::new(x, baseline - GAP);
+    };
     // The highest any drawn line reaches across the words' span.
     let lines =
         std::iter::once(data.projected.as_slice()).chain(data.observed.iter().map(Vec::as_slice));
@@ -661,11 +660,12 @@ mod tests {
         assert_eq!(at.y, plot.y(0.0) - 6.0);
 
         // In a chart too narrow for either side to be clear, they stay
-        // inside it.
+        // inside it, on the baseline.
         let narrow = Size::new(200.0, 80.0);
         let plot = Plot::new(narrow, &data);
         let at = run_out_label(plot, narrow, &data, plot.x(7_000), width);
         assert!(at.x >= 0.0 && at.x + width <= narrow.width, "{at:?}");
+        assert_eq!(at.y, plot.y(0.0) - 6.0);
     }
 
     #[test]
