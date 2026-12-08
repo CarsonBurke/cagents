@@ -4179,10 +4179,11 @@ pub enum Message {
     TerminalRejoined {
         card: CardId,
         terminal: TerminalId,
-        result: Result<Box<StartedTerminal>, String>,
+        result: Result<Box<StartedTerminal>, terminal_rejoin::Refused>,
     },
-    /// Look for terminals that lost their connection, after a wake.
-    RejoinLostTerminals,
+    /// The timer armed for this instant to look again for terminals that
+    /// could not reach their daemon fired (see `terminal_rejoin`).
+    TerminalRejoinDue(Instant),
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
     },
@@ -12418,6 +12419,7 @@ impl Cagents {
                             .and_then(TerminalContinuity::live_proof)
                     {
                         self.uncertain_terminal_proofs.insert(card, proof);
+                        self.forget_terminal_rejoin(card);
                     }
                     if operation == "connect to cagents daemon"
                         && let Some(state) = self.card_state(card)
@@ -13364,6 +13366,11 @@ impl Cagents {
             Some(CardRuntime::Failed(_)) if self.unnamed_agent(id).is_some() => self
                 .unnamed_agent_view(id)
                 .expect("an unreachable agent's card has its own state"),
+            // Retry could only fail the same way while nothing answers; the
+            // window's banner says once what can't be reached.
+            Some(CardRuntime::Failed(_)) if self.terminal_waits_to_rejoin(id) => {
+                self.terminal_rejoin_view()
+            }
             Some(CardRuntime::Failed(message)) => widget::container(
                 widget::container(
                     widget::column::with_children(vec![
@@ -13409,6 +13416,8 @@ impl Cagents {
                             }
                         } else if let Some((_, sentence)) = self.update_restore_wait(id) {
                             std::borrow::Cow::Borrowed(sentence)
+                        } else if let Some(sentence) = self.terminal_rejoin_found_no_daemon(id) {
+                            std::borrow::Cow::Owned(sentence)
                         } else if let Some(blocked) = self.blocked_failure(id) {
                             std::borrow::Cow::Borrowed(blocked.reopen.headline())
                         } else if self.chat_capacity_guidance(id).is_some() {
@@ -19526,7 +19535,7 @@ impl Cagents {
                 terminal,
                 result,
             } => self.terminal_rejoined(card, terminal, result),
-            Message::RejoinLostTerminals => self.rejoin_lost_terminals(),
+            Message::TerminalRejoinDue(due) => self.terminal_rejoin_due(due),
             Message::RestoredAgentAttached {
                 card,
                 terminal,
@@ -21900,12 +21909,10 @@ impl Cagents {
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
                 let reattach = self.chat_daemon_health_changed(Instant::now());
-                // So are the terminals that lost their connection to it.
-                let rejoin = if answered_again {
-                    self.rejoin_lost_terminals()
-                } else {
-                    Task::none()
-                };
+                // So are the terminals that lost their connection to it; and
+                // while it is away, they wait for it and look again now and
+                // then.
+                let rejoin = self.terminal_daemon_health_changed(answered_again);
                 let confirmation = if !self.daemon_health_ui.health.unavailable()
                     && self.daemon_health_ui.confirmation
                 {
@@ -22539,8 +22546,19 @@ fn attach_initial_terminal(
 ) -> Result<StartedTerminal, String> {
     let socket =
         crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
-    let mut client =
+    let client =
         crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+    attach_initial_terminal_over(card, source, sender, socket, client)
+}
+
+/// [`attach_initial_terminal`], over a daemon it already reached.
+fn attach_initial_terminal_over(
+    card: CardId,
+    source: TerminalSession,
+    sender: async_channel::Sender<TerminalWakeup>,
+    socket: PathBuf,
+    mut client: crate::control::ControlClient,
+) -> Result<StartedTerminal, String> {
     let proof = client.proof().clone();
     let session = initial_terminal_from_daemon(&source, &mut client)?;
     saved_terminal::attach_existing(

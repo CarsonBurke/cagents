@@ -338,7 +338,7 @@ fn ssh_reason(stderr: &str) -> Option<String> {
     Some(reason[..end].to_owned())
 }
 /// Whether the selected device's no-start bridge found no daemon running.
-pub(crate) fn existing_daemon_missing() -> bool {
+pub fn existing_daemon_missing() -> bool {
     selected_transport(true)
         .and_then(|transport| transport.newest_stream())
         .is_some_and(|stream| stream.failure().daemon_missing)
