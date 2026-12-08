@@ -588,6 +588,12 @@ pub struct Cache {
     login_history_dir: PathBuf,
 }
 
+/// Keeps the logical account and its provider home reserved until publication.
+pub(super) struct ProbeLock {
+    _account: crate::instance::OwnedLock,
+    _home: Option<crate::instance::OwnedLock>,
+}
+
 impl Cache {
     /// The cache of the running installation, or `None` where the platform
     /// offers no cache directory.
@@ -1182,6 +1188,37 @@ impl Cache {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Also excludes differently registered accounts sharing one provider home.
+    /// Keep the logical lock for peers that still use it and homes without a key.
+    pub(super) fn try_account_probe_lock(
+        &self,
+        account: &super::Account,
+        home_key: Option<&str>,
+    ) -> io::Result<Option<ProbeLock>> {
+        use sha2::{Digest, Sha256};
+
+        let Some(account) = self.try_probe_lock(&account.lock_name())? else {
+            return Ok(None);
+        };
+        let home = if let Some(key) = home_key {
+            let name = format!("home-{:x}", Sha256::digest(key));
+            match self.try_probe_lock(&name) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    tracing::debug!(%error, "account home probe lock unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Some(ProbeLock {
+            _account: account,
+            _home: home,
+        }))
     }
 
     fn lock(&self, operation: i32) -> io::Result<crate::instance::OwnedLock> {

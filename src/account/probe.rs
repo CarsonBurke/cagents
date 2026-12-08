@@ -33,7 +33,7 @@ use tokio::{
 
 use super::{
     Account, Identity, UsageSnapshot, UsageSource, UsageStatus,
-    cache::{Cache, Catalog, CatalogObservation, Entry},
+    cache::{Cache, Catalog, CatalogObservation, Entry, ProbeLock},
     schedule::STALE_AFTER,
 };
 use crate::{agent::Provider, chat::Model};
@@ -386,7 +386,7 @@ enum Prepared {
     Probe {
         program: PathBuf,
         key: Option<String>,
-        lock: Option<crate::instance::OwnedLock>,
+        lock: Option<ProbeLock>,
         /// What the answer depends on, taken before the probe starts, so a
         /// change during it makes the next one ask again.
         fingerprint: Option<String>,
@@ -449,7 +449,7 @@ fn prepare(
             fingerprint: None,
         };
     };
-    let lock = match cache.try_probe_lock(&account.lock_name()) {
+    let lock = match cache.try_account_probe_lock(account, key.as_deref()) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => return Prepared::Done(Outcome::Busy),
         // Without a lock directory the probe still runs; it only loses the
@@ -1768,9 +1768,10 @@ pub async fn refresh_claude_catalog(
     version: &str,
 ) -> Result<(), String> {
     let result = tokio::time::timeout(TIMEOUT, async {
+        let key = account.cache_key();
         let _lock = loop {
             if let Some(lock) = cache
-                .try_probe_lock(&account.lock_name())
+                .try_account_probe_lock(account, key.as_deref())
                 .map_err(|error| error.to_string())?
             {
                 break lock;
@@ -3837,6 +3838,69 @@ PATH=/fixture/bin eval "$3"
     fn make_executable(path: &Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_probe_excludes_an_alias_of_its_home_and_keeps_the_legacy_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        let home = directory.path().join("home");
+        let alias = directory.path().join("alias");
+        let unrelated = directory.path().join("unrelated");
+        for directory in [&bin, &home, &unrelated] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        let program = bin.join("codex");
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        make_executable(&program);
+
+        let primary = Account::managed(Provider::Codex, uuid::Uuid::from_u128(1), home);
+        let alias = Account::linked(Provider::Codex, uuid::Uuid::from_u128(2), alias);
+        let unrelated = Account::managed(Provider::Codex, uuid::Uuid::from_u128(3), unrelated);
+        let cache = Cache::at(directory.path().join("cache"));
+        let prepare = |account: &Account| {
+            prepare(
+                account,
+                Some(&cache),
+                Reuse::Never,
+                0,
+                Some(bin.as_os_str()),
+            )
+        };
+        assert_ne!(primary.id(), alias.id());
+        assert_eq!(primary.cache_key(), alias.cache_key());
+
+        let held = prepare(&primary);
+        assert!(matches!(&held, Prepared::Probe { lock: Some(_), .. }));
+        assert!(matches!(prepare(&alias), Prepared::Done(Outcome::Busy)));
+        assert!(matches!(
+            prepare(&unrelated),
+            Prepared::Probe { lock: Some(_), .. }
+        ));
+        assert!(
+            cache
+                .try_probe_lock(&primary.lock_name())
+                .unwrap()
+                .is_none()
+        );
+        assert!(cache.try_probe_lock(&alias.lock_name()).unwrap().is_some());
+        drop(held);
+        assert!(matches!(
+            prepare(&alias),
+            Prepared::Probe { lock: Some(_), .. }
+        ));
+
+        let legacy_only = cache
+            .try_account_probe_lock(&primary, None)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(prepare(&primary), Prepared::Done(Outcome::Busy)));
+        assert!(matches!(
+            prepare(&alias),
+            Prepared::Probe { lock: Some(_), .. }
+        ));
+        drop(legacy_only);
     }
 
     /// Another window's cached answer stands in for a reading only when it
