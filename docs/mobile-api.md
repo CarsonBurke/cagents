@@ -399,6 +399,13 @@ carries no notice. On any wake, connect and read the notices with
 | `d` | `done` | `normal` | An agent finished, when the person asked to hear about that. |
 | `c` | `clear` | `normal` | A notice that woke the phone was read or resolved elsewhere. |
 
+The computer doesn't wake a phone that registered on a connection which has
+`notifications.watch` open, as long as the phone keeps sending requests at
+least every 15 seconds or so, such as `ping`. When that watch or connection
+ends, it wakes the phone once for the notices that arrived meanwhile and are
+still unread, with the kind they call for. It sends no `c` wake for a notice
+read while the phone watched, nor to a phone that wasn't woken for the notice.
+
 Only after an `n` wake should a failed fetch post a generic alert, such as
 “An agent needs you”. Ignore a kind you don't know. A push service may or may
 not collapse undelivered wakes that share a `Topic`, so the phone can receive

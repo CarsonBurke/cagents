@@ -403,6 +403,9 @@ pub(crate) struct HostState {
     notification_watchers: BTreeMap<ClientId, crate::notifications::Presence>,
     mobile_watchers: BTreeMap<ClientId, MobileSubscription>,
     mobile_bridges: BTreeMap<ClientId, MobileBridgeEndpoints>,
+    /// Which paired phones the mobile bridges' connections watch for; push
+    /// wake reads it on its own thread.
+    pub(super) phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
     notification_activation:
         BTreeMap<crate::notifications::Destination, crate::notifications::Target>,
     subscriptions: Subscriptions,
@@ -657,6 +660,7 @@ impl HostState {
             notification_watchers: BTreeMap::new(),
             mobile_watchers: BTreeMap::new(),
             mobile_bridges: BTreeMap::new(),
+            phone_watch: Arc::default(),
             notification_activation: BTreeMap::new(),
             subscriptions: Subscriptions::default(),
             last_viewport_epoch: 0,
@@ -1044,6 +1048,7 @@ impl HostState {
 
     fn forget_mobile_client(&mut self, client: ClientId) {
         self.mobile_watchers.remove(&client);
+        self.phone_watch.forget(client);
         if self.mobile_bridges.remove(&client).is_some() {
             self.mobile_changed(MobileWatch::BridgePresence);
         }

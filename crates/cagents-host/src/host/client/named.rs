@@ -4,8 +4,9 @@ use super::*;
 use crate::terminal_ipc::named::{
     AttachCheckedTerminal, AttachCheckedTerminalReply, ChatAnswerPending, ChatAnswerPendingReply,
     ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
-    NamedEnvelope, Operation, PendingRequestLine, PrepareTerminalTranscript, RecoverTerminal,
-    ReopenObservedProject, ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -374,6 +375,11 @@ fn dispatch(
                 Vec::new(),
             )
         }
+        Some(PhoneWatching::CAPABILITY) => {
+            let report = payload::<PhoneWatching>(frame)?;
+            report_phone_watching(host, client_id, report)?;
+            reply::<PhoneWatching>(frame, proof, PhoneWatchingReply, Vec::new())
+        }
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
             "this connection did not negotiate the requested named operation",
@@ -445,6 +451,32 @@ fn reply<R: Operation>(
     )
     .map(|reply| (reply, extras))
     .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false))
+}
+
+/// Admitted as registering a mobile bridge is: the person's alone, since a
+/// report that a phone is watching keeps it from being woken.
+fn report_phone_watching(
+    host: &SharedHost,
+    client_id: ClientId,
+    report: PhoneWatching,
+) -> Result<(), ProtocolError> {
+    super::super::agent_execution::terminals::admit_person_only(host, client_id)?;
+    if report.phone.is_empty()
+        || report.phone.len() > crate::terminal_ipc::named::MAX_PHONE_FINGERPRINT_BYTES
+    {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "the phone's fingerprint is empty or too long",
+            false,
+        ));
+    }
+    let watch = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .phone_watch
+        .clone();
+    watch.report(client_id, report.phone, report.watching);
+    Ok(())
 }
 
 /// Admitted as a baseline request that acts on one conversation and belongs

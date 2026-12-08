@@ -8,6 +8,7 @@ pub(super) mod mobile_relay;
 pub(super) mod orphaned;
 #[cfg(target_os = "macos")]
 mod osascript;
+pub(super) mod phone_watch;
 #[cfg(target_os = "linux")]
 mod portal;
 mod push_wake;
@@ -905,6 +906,11 @@ impl Broker {
             wake,
         }));
         let shared = Arc::downgrade(&handle.0);
+        let phone_watch = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .phone_watch
+            .clone();
         let host = Arc::downgrade(host);
         let path = journal_path();
         let broker_path = path.clone();
@@ -945,6 +951,7 @@ impl Broker {
                                 journal,
                             },
                             keys,
+                            phone_watch,
                         )
                     })
                     .map_err(|_| tracing::warn!("Phone push wake worker unavailable"))

@@ -119,6 +119,15 @@ connects over SSH, reads the notices and shows them itself. With
 phone too. When you read a notice that woke the phone, on any device, the
 daemon wakes the phone again so that it can withdraw the alert.
 
+While the app is open and showing the computer's notices, it sees them as they
+change, so the daemon doesn't wake the phone. When you leave the app, the
+daemon wakes the phone once for what arrived while it was open and is still
+unread, so the app can alert for it. Notices you read in the app, or while it
+was open, don't wake the phone to withdraw them. If the phone stops answering
+without closing its connection, as when it loses its network, the daemon
+wakes it again within about 45 seconds. Each phone is woken to withdraw only
+the alerts it was woken for.
+
 Each wake is encrypted to the phone (RFC 8291) and says only what kind it is
 (needs you, finished or cleared) beside a random marker. If the app can't reach
 the computer after a wake that says an agent needs you, it shows a generic

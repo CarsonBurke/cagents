@@ -1477,6 +1477,25 @@ impl ControlClient {
         }))
     }
 
+    /// Tells the daemon that this connection serves the paired phone
+    /// `phone`, and whether it watches its notices; see
+    /// [`terminal::ipc::named::PhoneWatching`]. `false` from a daemon that
+    /// didn't negotiate it, which wakes the phone regardless.
+    pub fn report_phone_watching(
+        &mut self,
+        phone: &str,
+        watching: bool,
+    ) -> Result<bool, ControlError> {
+        self.stream
+            .set_read_timeout(Some(io_timeout()))
+            .map_err(ControlError::Configure)?;
+        let request = terminal::ipc::named::PhoneWatching {
+            phone: phone.to_owned(),
+            watching,
+        };
+        Ok(self.request_named(request)?.is_some())
+    }
+
     pub fn acknowledge_notification(&mut self, id: uuid::Uuid) -> Result<(), ControlError> {
         self.accepted(ClientRequest::AcknowledgeNotification { id })
     }

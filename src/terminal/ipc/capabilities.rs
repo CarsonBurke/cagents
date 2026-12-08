@@ -22,6 +22,7 @@ pub enum Capability {
     AttachCheckedTerminal,
     ChatAnswerPending,
     ChatPendingRequests,
+    PhoneWatching,
 }
 
 impl Capability {
@@ -36,6 +37,7 @@ impl Capability {
         Self::AttachCheckedTerminal,
         Self::ChatAnswerPending,
         Self::ChatPendingRequests,
+        Self::PhoneWatching,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -50,6 +52,7 @@ impl Capability {
             Self::AttachCheckedTerminal => "terminal.attach_checked.v1",
             Self::ChatAnswerPending => "chat.answer_pending.v1",
             Self::ChatPendingRequests => "chat.pending_requests.v1",
+            Self::PhoneWatching => "mobile.phone_watching.v1",
         }
     }
 
