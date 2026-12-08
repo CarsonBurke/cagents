@@ -1574,7 +1574,10 @@ impl Gallery {
     }
     fn read_whole(&mut self, host: ViewerHost, patient: bool) -> Task<Message> {
         let entry = &self.entries[self.selected];
-        if self.suspended || entry.full.is_some() || entry.error.is_some() {
+        // Pixels a stored copy found unreadable came with are read again,
+        // so Open can be offered again once the copy is back.
+        let whole = entry.full.is_some() && entry.unreadable.is_none();
+        if self.suspended || whole || entry.error.is_some() {
             return Task::none();
         }
         let Some(source) = self.source() else {

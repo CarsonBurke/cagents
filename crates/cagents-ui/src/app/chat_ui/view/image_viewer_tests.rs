@@ -432,6 +432,11 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
     named(&mut app, Named::ArrowLeft, false);
     assert_eq!(app.image_viewer(host).unwrap().position(), (1, 3));
     assert_eq!(external(&app), None);
+    let (serial, reading) = app.image_viewer(host).unwrap().awaiting();
+    assert!(
+        serial != 0 && reading == images[0].0,
+        "its stored copy is read again despite the whole preview"
+    );
     // An open that does read it offers it again.
     drop(app.stored_image_kept(
         "Image 1".into(),
