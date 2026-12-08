@@ -1045,9 +1045,10 @@ fn not_given(error: ControlError) -> api::Error {
 /// what it says; an answer the session took without confirming, or whose
 /// reply never came, may or may not have been given. Any other
 /// unavailability, such as a daemon draining, refused the answer before the
-/// session saw it.
+/// session saw it, as a failure before the daemon could read it did.
 fn unconfirmed_answer(error: ControlError) -> api::Error {
     match error {
+        ControlError::NotSent(error) => not_given(*error),
         ControlError::Remote {
             code: cagents::terminal::ipc::ProtocolErrorCode::TerminalUnavailable,
             message,

@@ -63,6 +63,25 @@ fn skill_source<'a>(path: &str, others: impl Iterator<Item = &'a str>) -> String
     }
 }
 
+/// What a command approval carries that its command and working directory
+/// convey, or that never widens what accepting it alone allows: the IDs,
+/// when it was asked, the reason given, the command's parsed reading, the
+/// decisions it offers and the lasting rules only a lasting decision adds.
+const COMMAND_APPROVAL_CONVEYED: [&str; 12] = [
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "reason",
+    "command",
+    "cwd",
+    "commandActions",
+    "availableDecisions",
+    "proposedExecpolicyAmendment",
+    "proposedNetworkPolicyAmendments",
+];
+
 const MAX_PENDING: usize = 128;
 const MAX_EARLY_TURNS: usize = 8;
 const MAX_MODELS: usize = 512;
@@ -2972,12 +2991,20 @@ impl Codex {
                         .unwrap_or("(command not supplied)"),
                     params["cwd"].as_str().unwrap_or("(not supplied)")
                 );
-                let details: serde_json::Map<String, Value> =
-                    ["kind", "additionalPermissions", "networkApprovalContext"]
-                        .into_iter()
-                        .filter(|key| !params[*key].is_null())
-                        .map(|key| (key.to_owned(), params[key].clone()))
-                        .collect();
+                // Everything else the request carries is shown after where
+                // the command would run, so a summary of the command alone
+                // never stands for a request that asks for more.
+                let details: serde_json::Map<String, Value> = params
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(key, value)| {
+                        !value.is_null()
+                            && !COMMAND_APPROVAL_CONVEYED.contains(&key.as_str())
+                            && !(key.as_str() == "kind" && *value == "command")
+                    })
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
                 if !details.is_empty() {
                     description.push('\n');
                     description.push_str(&crate::chat::readable::value(&Value::Object(details)));
@@ -3289,8 +3316,9 @@ impl Adapter for Codex {
                 "decline" => PlainAnswer::Refuse,
                 _ => return None,
             },
+            // Any grant outlasts this one request, if only for the turn,
+            // so none reads as allowing it once.
             RequestKind::Permissions if action == "deny" => PlainAnswer::Refuse,
-            RequestKind::Permissions if choice["scope"] == "turn" => PlainAnswer::Allow,
             RequestKind::Permissions => return None,
             RequestKind::Questions => return request.plain_answer_by_id(action),
         };

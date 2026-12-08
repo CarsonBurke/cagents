@@ -941,6 +941,9 @@ fn an_unwatched_answer_parses_with_its_note_and_defaults() {
 enum DaemonAnswer {
     /// Nothing more.
     HandshakeOnly,
+    /// Stops reading before the handshake ends, so no request after it
+    /// can be written.
+    StopsReading,
     /// Reads the answer and closes the connection without replying.
     HangUp,
     /// Reads the answer and replies.
@@ -985,8 +988,14 @@ fn answering_daemon(
                 },
             },
         };
+        if matches!(answer, DaemonAnswer::StopsReading) {
+            stream.shutdown(std::net::Shutdown::Read).unwrap();
+        }
         write_frame(&mut stream, &offer.with_frame(welcome)).unwrap();
-        if matches!(answer, DaemonAnswer::HandshakeOnly) {
+        if matches!(
+            answer,
+            DaemonAnswer::HandshakeOnly | DaemonAnswer::StopsReading
+        ) {
             return None;
         }
         let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
@@ -1039,6 +1048,18 @@ fn answer_unwatched(
     cagents::terminal::ipc::named::ChatAnswerPending,
     api::ServerLine,
 ) {
+    let (asked, told) = try_answer_unwatched(line, answer);
+    (asked.expect("an answer"), told)
+}
+
+/// [`answer_unwatched`], when the daemon may not get the answer.
+fn try_answer_unwatched(
+    line: &str,
+    answer: DaemonAnswer,
+) -> (
+    Option<cagents::terminal::ipc::named::ChatAnswerPending>,
+    api::ServerLine,
+) {
     use cagents::terminal::ipc::capabilities::Capabilities;
     let root = tempfile::tempdir().unwrap();
     let socket = root.path().join("daemon");
@@ -1065,7 +1086,7 @@ fn answer_unwatched(
     let mut bridge = Bridge::new(socket, control, outbox, None);
     // The phone's line is answered later, off the bridge's loop.
     assert_eq!(bridge.handle(line.as_bytes()), None);
-    let asked = answering.join().unwrap().expect("an answer");
+    let asked = answering.join().unwrap();
     let told = match lines
         .outgoing
         .recv_timeout(Duration::from_secs(10))
@@ -1138,6 +1159,19 @@ fn an_unwatched_answer_the_daemon_refuses_reads_as_what_went_wrong() {
             false,
             api::ErrorCode::NotAllowed,
         ),
+        (
+            ProtocolErrorCode::NotAdmitted,
+            chat::ANSWER_NOT_PLAIN,
+            false,
+            api::ErrorCode::NotAllowed,
+        ),
+        // An answer that doesn't fit the request, as the daemon reads it.
+        (
+            ProtocolErrorCode::InvalidRequest,
+            "The answer names an action the request doesn't offer",
+            false,
+            api::ErrorCode::BadRequest,
+        ),
         // Not given.
         (
             ProtocolErrorCode::TerminalUnavailable,
@@ -1201,6 +1235,24 @@ fn an_unwatched_answer_whose_reply_never_comes_may_have_been_given() {
     );
     assert!(
         matches!(&told, api::ServerLine::Error { id: Some(6), error } if error.code == api::ErrorCode::OutcomeUnknown),
+        "{told:?}"
+    );
+}
+
+/// An answer that couldn't be written to the daemon was not given, so it
+/// can be given again.
+#[test]
+fn an_unwatched_answer_the_daemon_never_read_was_not_given() {
+    let chat_id = TerminalId::new();
+    let (asked, told) = try_answer_unwatched(
+        &format!(
+            r#"{{"type":"request","id":7,"op":"request.answer","params":{{"session":"{chat_id}","token":"tok","action":"allow"}}}}"#
+        ),
+        DaemonAnswer::StopsReading,
+    );
+    assert!(asked.is_none());
+    assert!(
+        matches!(&told, api::ServerLine::Error { id: Some(7), error } if error.code == api::ErrorCode::Unavailable),
         "{told:?}"
     );
 }

@@ -2070,6 +2070,52 @@ fn a_permission_request_shows_what_it_asks_to_do_as_a_block() {
     );
 }
 
+/// A command asked with an argument that widens it, or one not known to be
+/// conveyed by the command, shows every argument, so its summary is not
+/// the whole request and offers no one-tap answer.
+#[test]
+fn a_command_with_more_than_its_text_is_not_read_as_the_command_alone() {
+    let read = |input: Value| {
+        let step = Claude::default()
+            .receive(approval("p", "Bash", input))
+            .unwrap();
+        let Event::Request(request) = &step.events[0] else {
+            panic!("{:?}", step.events)
+        };
+        let summary = request.summary(None).unwrap();
+        (request.description.clone(), summary)
+    };
+    // Unset flags and a time limit leave the command whole.
+    let (description, summary) = read(
+        json!({"command":"cargo test","description":"Run the tests","timeout":60000,"dangerouslyDisableSandbox":false,"run_in_background":null}),
+    );
+    assert_eq!(description, "Run the tests\n\n```sh\ncargo test\n```");
+    assert_eq!(summary.summary, "Bash: cargo test");
+    assert!(!summary.quick.is_empty());
+    for (input, sentence) in [
+        (
+            json!({"command":"cargo test","dangerouslyDisableSandbox":true}),
+            Some("The command would run outside the sandbox."),
+        ),
+        (
+            json!({"command":"cargo test","run_in_background":true}),
+            Some("The command would keep running in the background."),
+        ),
+        (json!({"command":"cargo test","sandbox":"none"}), None),
+    ] {
+        let (description, summary) = read(input.clone());
+        assert!(
+            description.contains("```text\ncommand: cargo test\n"),
+            "{description}"
+        );
+        if let Some(sentence) = sentence {
+            assert!(description.starts_with(sentence), "{description}");
+        }
+        assert_eq!(summary.summary, "Bash: cargo test", "{input}");
+        assert!(summary.quick.is_empty(), "{input}");
+    }
+}
+
 #[test]
 fn permission_denials_preserve_exact_input_and_advisory_reason() {
     let mut adapter = Claude::default();

@@ -3755,7 +3755,8 @@ impl ReviewedAnswer {
 /// while `expected`, exactly as they read it, is still pending, refusing it
 /// otherwise with [`REVIEW_SUPERSEDED`]; and only for this one request,
 /// refusing a lasting permission with [`ANSWER_LASTING`], which is given in
-/// the conversation.
+/// the conversation, and any action the provider reads as neither allowing
+/// nor refusing it with [`ANSWER_NOT_PLAIN`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingAnswer {
     pub expected: Request,
@@ -3790,6 +3791,11 @@ fn answers_only(expected: &Request, answer: &Command) -> bool {
 /// unasked.
 pub const ANSWER_LASTING: &str =
     "A lasting permission or a wider permission mode can only be given in the conversation";
+/// Why a [`PendingAnswer`] was refused: its action neither allows nor
+/// refuses this one request as the provider reads it, as one that ends the
+/// turn does.
+pub const ANSWER_NOT_PLAIN: &str =
+    "Only allowing or refusing this one request can be answered outside the conversation";
 /// Why a [`PendingAnswer`] may or may not have reached the provider: the
 /// conversation took it but did not confirm it in time.
 pub const ANSWER_UNCONFIRMED: &str =

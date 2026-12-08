@@ -5171,6 +5171,10 @@ fn an_answer_given_outside_a_conversation_reads_as_what_became_of_it() {
         read(Rejection::Refused(chat::ANSWER_LASTING.into())),
         (ProtocolErrorCode::NotAdmitted, false)
     );
+    assert_eq!(
+        read(Rejection::Refused(chat::ANSWER_NOT_PLAIN.into())),
+        (ProtocolErrorCode::NotAdmitted, false)
+    );
     // Not given, so it can be given again.
     assert_eq!(
         read(Rejection::Refused(chat::ANSWER_LATE.into())),

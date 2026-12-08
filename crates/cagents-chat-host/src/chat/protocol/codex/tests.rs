@@ -10438,6 +10438,43 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
         "item/permissions/requestApproval",
         json!({"permissions": {"network": true}}),
     );
+    // A command said to be one reads as the command, but anything else the
+    // request carries, known or not, is shown after it.
+    let said_command = asked(
+        5,
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": "/work/shop", "kind": "command", "startedAtMs": 1, "commandActions": [], "approvalId": null}),
+    );
+    let elsewhere = asked(
+        6,
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": "/work/shop", "environmentId": "remote"}),
+    );
+    let input = asked(
+        7,
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": "/work/shop", "kind": "writeStdin"}),
+    );
+    let unknown = asked(
+        8,
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": "/work/shop", "sandbox": "none"}),
+    );
+    assert!(
+        elsewhere.description.ends_with("\nenvironmentId: remote"),
+        "{}",
+        elsewhere.description
+    );
+    assert!(
+        unknown.description.ends_with("\nsandbox: none"),
+        "{}",
+        unknown.description
+    );
+    assert!(
+        !said_command.description.contains("kind"),
+        "{}",
+        said_command.description
+    );
     let read = |request: &crate::chat::Request| {
         request
             .actions
@@ -10475,7 +10512,8 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
         reading(&[
             ("deny", Some(PlainAnswer::Refuse)),
             ("grant-session", None),
-            ("grant-turn", Some(PlainAnswer::Allow)),
+            // A grant lasts the turn, past this one request.
+            ("grant-turn", None),
         ])
     );
     let quick = |request: &crate::chat::Request| {
@@ -10501,6 +10539,13 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
         [("accept".to_string(), false), ("decline".to_string(), true)]
     );
     assert!(quick(&cancel_only).is_empty());
+    assert_eq!(
+        quick(&said_command),
+        [("accept".to_string(), false), ("decline".to_string(), true)]
+    );
+    for request in [&elsewhere, &input, &unknown, &permissions] {
+        assert!(quick(request).is_empty(), "{}", request.description);
+    }
     // A request this adapter no longer holds is read as nothing.
     assert_eq!(
         codex.plain_answer(

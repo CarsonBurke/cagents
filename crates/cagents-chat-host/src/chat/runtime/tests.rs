@@ -6938,6 +6938,7 @@ fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
                 choice("approve:manual"),
                 choice("approve:bypassPermissions"),
                 choice("deny"),
+                choice("cancel"),
             ],
         }
     }
@@ -6962,6 +6963,11 @@ fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
     assert!(matches!(
         handle.answer_pending(answer("approve:bypassPermissions")),
         Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LASTING
+    ));
+    // Nor is one that ends the turn rather than refusing the plan.
+    assert!(matches!(
+        handle.answer_pending(answer("cancel")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_NOT_PLAIN
     ));
     assert_eq!(handle.snapshot(None).unwrap().requests, [plan()]);
     handle.answer_pending(answer("approve:manual")).unwrap();

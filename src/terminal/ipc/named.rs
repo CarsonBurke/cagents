@@ -177,7 +177,8 @@ impl Operation for PrepareTerminalTranscript {
 /// person may send it: an agent's connection or authority is refused.
 ///
 /// Refused with `TerminalNotFound` when that request is no longer pending,
-/// `NotAdmitted` for a lasting or wider permission, retryable
+/// `NotAdmitted` for a lasting or wider permission or an action that neither
+/// allows nor refuses the request once, retryable
 /// `TerminalUnavailable` when the answer was not given, and
 /// `TerminalUnavailable` carrying [`crate::chat::ANSWER_UNCONFIRMED`] when the
 /// conversation took it without confirming it.

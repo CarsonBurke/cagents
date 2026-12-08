@@ -7458,15 +7458,26 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
                     .collect::<String>(),
             )
         }
-        (None, "Bash") if !string(input, "command").is_empty() => {
+        (None, "Bash") if !string(input, "command").is_empty() && command_alone(input) => {
             // Claude's own account of the command, where it gave one.
             question.push(string(input, "description").trim());
             question.retain(|sentence| !sentence.is_empty());
             ("sh", string(input, "command").to_owned())
         }
         // Any other tool's arguments read one to a line, as its step shows
-        // them.
-        _ => ("text", crate::chat::readable::value(input)),
+        // them, and so does a command asked with more than its text: a
+        // summary of the command alone would hide what else it is allowed.
+        _ => {
+            if name == "Bash" {
+                question.extend(
+                    BASH_WIDENING
+                        .iter()
+                        .filter(|(key, _)| !absent(&input[key]))
+                        .map(|(_, sentence)| *sentence),
+                );
+            }
+            ("text", crate::chat::readable::value(input))
+        }
     };
     // A call without arguments has nothing to show beneath the question.
     if payload.trim().is_empty() {
@@ -7480,6 +7491,41 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         question.join("\n"),
         payload.trim_end_matches('\n')
     )
+}
+
+/// The arguments of Claude's Bash that its command and Claude's account
+/// of it fully convey: a time limit only ends a command sooner.
+const BASH_CONVEYED: [&str; 3] = ["command", "description", "timeout"];
+
+/// Bash arguments known to widen what a command does, with how the
+/// request says so. Each counts only when set: Claude sends them as
+/// `false` too.
+const BASH_WIDENING: [(&str, &str); 2] = [
+    (
+        "dangerouslyDisableSandbox",
+        "The command would run outside the sandbox.",
+    ),
+    (
+        "run_in_background",
+        "The command would keep running in the background.",
+    ),
+];
+
+/// Whether a Bash call's input is its command and nothing that widens
+/// it. Anything not known to be conveyed, including an argument Claude
+/// adds later, keeps the request from reading as the command alone.
+fn command_alone(input: &Value) -> bool {
+    input.as_object().is_some_and(|input| {
+        input.iter().all(|(key, value)| {
+            BASH_CONVEYED.contains(&key.as_str())
+                || (BASH_WIDENING.iter().any(|(known, _)| known == key) && absent(value))
+        })
+    })
+}
+
+/// An argument given as unset.
+fn absent(value: &Value) -> bool {
+    matches!(value, Value::Null | Value::Bool(false))
 }
 
 fn clean_permission_text(value: &str) -> String {

@@ -6024,7 +6024,8 @@ pub(super) fn answer_pending(
 
 /// How a conversation's refusal of an answer given outside it reads to the
 /// sender: a request no longer pending as read is gone, a lasting or wider
-/// permission is not admitted, and an answer not given is retryable
+/// permission, or an action that neither allows nor refuses the request, is
+/// not admitted, and an answer not given is retryable
 /// `TerminalUnavailable`. One the conversation took without confirming is
 /// `TerminalUnavailable` that is not retryable: it may have been given.
 fn pending_refusal(rejection: chat::runtime::Rejection) -> ProtocolError {
@@ -6035,7 +6036,9 @@ fn pending_refusal(rejection: chat::runtime::Rejection) -> ProtocolError {
             chat::REVIEW_SUPERSEDED,
             false,
         ),
-        Rejection::Refused(reason) if reason == chat::ANSWER_LASTING => {
+        Rejection::Refused(reason)
+            if reason == chat::ANSWER_LASTING || reason == chat::ANSWER_NOT_PLAIN =>
+        {
             error_with(ProtocolErrorCode::NotAdmitted, reason)
         }
         Rejection::Refused(reason) => retryable_unavailable(reason),

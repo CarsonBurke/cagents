@@ -4984,11 +4984,18 @@ impl Actor {
                         continue;
                     }
                     // Nor a plan approved into a mode that edits unasked.
-                    if let Command::Answer { action, .. } = &answer
-                        && !expected.answers_alone(action)
-                    {
-                        let _ = refuse(crate::chat::ANSWER_LASTING.into());
-                        continue;
+                    if let Command::Answer { action, .. } = &answer {
+                        if !expected.answers_alone(action) {
+                            let _ = refuse(crate::chat::ANSWER_LASTING.into());
+                            continue;
+                        }
+                        // Only allowing or refusing this one request, as the
+                        // provider reads the action: never one that ends
+                        // the turn or that it reads neither way.
+                        if self.adapter.plain_answer(&expected, action).is_none() {
+                            let _ = refuse(crate::chat::ANSWER_NOT_PLAIN.into());
+                            continue;
+                        }
                     }
                     (None, answer)
                 }
