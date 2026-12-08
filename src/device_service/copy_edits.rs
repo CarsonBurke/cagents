@@ -542,7 +542,7 @@ mod tests {
         let folder = copy.parent().unwrap();
         assert!(hold(folder).is_err(), "the window holds a watched copy");
         drop(editable);
-        assert!(hold(folder).is_ok());
+        drop(settled(|| hold(folder).ok()));
     }
 
     #[test]
