@@ -252,25 +252,6 @@ fn retained_upgrade_tail(fail_final_save: bool) {
     let identity = handle
         .actor_identity()
         .expect("real execed retained Claude actor");
-    let transcript_root = root
-        .join("cache")
-        .join(crate::instance::storage_name())
-        .join("transcript-caches");
-    let mut caches = fs::read_dir(&transcript_root).unwrap();
-    let transcript = caches
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-        .join("transcript.sqlite");
-    assert!(caches.next().is_none());
-    assert!(transcript.is_file());
-    let runtime_chat = fs::read_dir(&paths.directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|directory| directory.join("actor-journal.sqlite").is_file())
-        .expect("the helper's journal stays in its runtime directory");
-    assert!(!runtime_chat.join("transcript.sqlite").exists());
     let active_proof = Arc::new(std::sync::Mutex::new(first.clone()));
     struct Cleanup {
         owner: Option<crate::daemon::holder_registry::Record>,
@@ -299,6 +280,24 @@ fn retained_upgrade_tail(fail_final_save: bool) {
         owner: Some(identity.record.clone()),
         proof: active_proof.clone(),
     };
+    let transcript_root = root
+        .join("cache")
+        .join(crate::instance::storage_name())
+        .join("transcript-caches");
+    let mut transcripts = fs::read_dir(&transcript_root)
+        .unwrap()
+        .map(|entry| entry.unwrap().path().join("transcript.sqlite"))
+        .filter(|path| path.is_file());
+    let transcript = transcripts
+        .next()
+        .expect("the helper has a disk transcript");
+    assert!(transcripts.next().is_none());
+    let runtime_chat = fs::read_dir(&paths.directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|directory| directory.join("actor-journal.sqlite").is_file())
+        .expect("the helper's journal stays in its runtime directory");
+    assert!(!runtime_chat.join("transcript.sqlite").exists());
     let registry = super::super::agent_execution::registry(&host).unwrap();
     let source = host.lock().unwrap().chats[&id].session.clone();
     registry
