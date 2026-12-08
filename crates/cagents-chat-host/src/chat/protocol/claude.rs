@@ -5460,6 +5460,9 @@ impl Adapter for Claude {
     fn outcome_pending(&self) -> bool {
         !self.deferred_attention.is_empty()
     }
+    fn control_pending(&self) -> bool {
+        !self.controls.is_empty()
+    }
     fn outcome_deadline(&self) -> Option<Instant> {
         self.deferred_attention
             .values()

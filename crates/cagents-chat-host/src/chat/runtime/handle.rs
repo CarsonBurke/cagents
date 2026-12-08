@@ -722,6 +722,18 @@ impl Handle {
             Owner::Remote(remote) => remote.try_stop_if_idle(generation, detached),
         }
     }
+    /// Older retained helpers can close conditionally but cannot prove an
+    /// unacknowledged close is fenced. Keep those providers running on a timer.
+    pub fn supports_idle_close_fence(&self) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.supports_idle_close_fence())
+    }
+
+    pub fn fence_idle_close(&self, generation: u64) -> Result<(), String> {
+        match &self.0 {
+            Owner::Remote(remote) => remote.fence_idle_close(generation),
+            Owner::Local(local) => local.fence_idle_close(generation),
+        }
+    }
     pub fn usage(&self) -> chat::Usage {
         match &self.0 {
             Owner::Local(local) => local.usage(),

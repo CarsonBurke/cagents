@@ -6,7 +6,9 @@ mod observation_retry;
 mod owned_late_decision;
 mod pane_move;
 mod resume;
+pub(in crate::host) use resume::confirmed_conversation;
 mod retained_automation;
+pub(in crate::host) use retained_automation::isolated_retained;
 mod transcript;
 mod working_directory;
 
@@ -1972,7 +1974,7 @@ pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
     )
 }
 
-fn settled(host: &SharedHost, run: RunId) -> Run {
+pub(in crate::host) fn settled(host: &SharedHost, run: RunId) -> Run {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let run = registry(host)

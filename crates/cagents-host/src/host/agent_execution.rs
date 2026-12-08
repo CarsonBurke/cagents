@@ -429,6 +429,14 @@ fn provider(
         // dispatch states its own refusal.
         return Ok(None);
     };
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retiring_providers
+        .contains(&session.id)
+    {
+        return Ok(Some(Provider::Busy(None)));
+    }
     if registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -1795,6 +1803,10 @@ struct WorkState {
 pub(super) struct ChatWork(Arc<Mutex<WorkState>>);
 
 impl ChatWork {
+    pub(super) fn has_pending(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).pending != 0
+    }
+
     pub(super) fn is_idle(&self) -> bool {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         // A close may beat the dispatcher's receipt. Until the attempt
@@ -1848,17 +1860,36 @@ pub(super) fn begin_work(
     handle: &chat::runtime::Handle,
 ) -> WorkAttempt {
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(record) = state
+    begin_work_locked(&mut state, chat, handle).unwrap_or_default()
+}
+
+/// Reserve the attempt before a courier claims messages or admits a compaction.
+/// Retirement checks this count under the same host lock as its close fence.
+pub(super) fn begin_courier_work(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Option<WorkAttempt> {
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.retiring_providers.contains(&chat) {
+        return None;
+    }
+    begin_work_locked(&mut state, chat, handle)
+}
+
+fn begin_work_locked(
+    state: &mut HostState,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Option<WorkAttempt> {
+    let record = state
         .chats
         .get(&chat)
-        .filter(|record| record.handle.same_attachment(handle))
-    else {
-        return WorkAttempt::default();
-    };
+        .filter(|record| record.handle.same_attachment(handle))?;
     let instance = record.execution_instance;
     let work = state.chat_work(chat, instance);
     work.0.lock().unwrap_or_else(|p| p.into_inner()).pending += 1;
-    WorkAttempt(Some(work))
+    Some(WorkAttempt(Some(work)))
 }
 
 pub(super) fn submit_work(

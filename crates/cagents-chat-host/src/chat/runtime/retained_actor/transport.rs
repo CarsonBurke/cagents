@@ -49,6 +49,7 @@ const CAPABILITY: &str = registry::RETAINED_CLAUDE_CAPABILITY;
 const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 #[cfg(target_os = "macos")]
 const SCOPED_CLOSE: &str = "retained-close-scope-1";
+const IDLE_CLOSE_FENCE: &str = "retained-idle-close-fence-1";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the serve loop checks admitted inputs for completion.
 const INPUT_COMPLETION_POLL: Duration = Duration::from_millis(20);
@@ -3298,6 +3299,18 @@ impl RemoteActor {
     ) -> Result<bool, String> {
         self.try_close_if_idle_with(json!([generation, detached == DetachedWork::Spare]))
     }
+    pub(in crate::chat::runtime) fn supports_idle_close_fence(&self) -> bool {
+        self.0.identity.record.build.as_ref().is_some_and(|build| {
+            build
+                .capabilities
+                .iter()
+                .any(|capability| capability == IDLE_CLOSE_FENCE)
+        })
+    }
+
+    pub(in crate::chat::runtime) fn fence_idle_close(&self, generation: u64) -> Result<(), String> {
+        self.call("fence_idle_close", json!([generation]))
+    }
     fn try_close_if_idle_with(&self, args: Value) -> Result<bool, String> {
         let require_exact = args.get(1).and_then(Value::as_bool) != Some(true);
         let publication = match self.call("try_close_if_idle", self.close_args(args, require_exact))
@@ -3854,6 +3867,7 @@ impl Server {
                 .map_err(|error| error.to_string())?;
             let mut build = registry::BuildIdentity::current(Kind::Native);
             build.capabilities.push(CAPABILITY.into());
+            build.capabilities.push(IDLE_CLOSE_FENCE.into());
             build.capabilities.push(STARTUP_EXIT_CAPABILITY.into());
             build
                 .capabilities
@@ -4389,6 +4403,7 @@ impl Server {
                     | "close_if_idle"
                     | "close_if_idle_for_resume"
                     | "try_close_if_idle"
+                    | "fence_idle_close"
                     | "relocate_directory"
                     | "update_source"
             )
@@ -4909,6 +4924,10 @@ impl Server {
                 let (generation,) = decode!((u64,));
                 value!(self.close_if_idle_for_resume(generation, IdleClose::Default)?)
             }
+            "fence_idle_close" => {
+                let (generation,) = decode!((u64,));
+                value!(self.actor.fence_idle_close(generation)?)
+            }
             "close_if_idle_for_resume" | "try_close_if_idle" => {
                 // `[generation, spare]` decides what the provider leaves
                 // running, as `close` does. A daemon that sends only the
@@ -5087,6 +5106,9 @@ impl Server {
         #[cfg(target_os = "macos")]
         self.ensure_close_scope(detached.unwrap_or(DetachedWork::Stop))?;
         if self.closed_snapshot.is_none() {
+            if matches!(mode, IdleClose::Capacity(_)) && !self.pending.is_empty() {
+                return Err("Retained provider input still awaits acknowledgement".into());
+            }
             let closed = match mode {
                 IdleClose::Default => self.actor.try_close_if_idle(generation)?,
                 IdleClose::Capacity(detached) => {

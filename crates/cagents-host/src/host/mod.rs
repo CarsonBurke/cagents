@@ -1905,6 +1905,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     if let Err(error) = chat::history_retirement::start(&host) {
         tracing::warn!(%error, "Automatic history reader retirement is unavailable");
     }
+    if let Err(error) = chat::capacity::provider_retirement::start(&host) {
+        tracing::warn!(%error, "Automatic idle provider retirement is unavailable");
+    }
     // Restoring a checkpoint above may hold the host for as long as its
     // inventory takes; from here on a hold that long is a deadlock.
     let mut stall_watch = match host.watch(lock::STALL_LIMIT) {

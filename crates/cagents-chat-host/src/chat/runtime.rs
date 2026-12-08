@@ -240,6 +240,7 @@ enum ActorCommand {
         mode: IdleClose,
         closed: crossbeam_channel::Sender<bool>,
     },
+    FenceIdleClose(u64),
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,
@@ -1914,6 +1915,10 @@ impl LocalHandle {
         }
         self.close()?;
         Ok(true)
+    }
+
+    pub(crate) fn fence_idle_close(&self, generation: u64) -> Result<(), String> {
+        self.ownership_command(ActorCommand::FenceIdleClose(generation))
     }
 
     pub(crate) fn close_if_idle_for_resume(
@@ -5222,11 +5227,22 @@ impl Actor {
                         let _ = refuse(idle_close_refusal(readiness, &state));
                         continue;
                     }
-                    if matches!(mode, IdleClose::Capacity(_)) && state.background_tasks != 0 {
-                        let _ = refuse(
-                            "The provider reports background tasks that closing would end".into(),
-                        );
-                        continue;
+                    if matches!(mode, IdleClose::Capacity(_)) {
+                        if state.background_tasks != 0 {
+                            let _ = refuse(
+                                "The provider reports background tasks that closing would end"
+                                    .into(),
+                            );
+                            continue;
+                        }
+                        if !state.queued_messages.is_empty() {
+                            let _ = refuse("The provider still has queued messages".into());
+                            continue;
+                        }
+                        if self.adapter.outcome_pending() || self.adapter.control_pending() {
+                            let _ = refuse("The provider still owes a response".into());
+                            continue;
+                        }
                     }
                     let unchanged = state.generation == generation;
                     if unchanged {
@@ -5244,6 +5260,19 @@ impl Actor {
                         self.stop.store(true, Ordering::Release);
                     }
                     let _ = closed.send(unchanged);
+                    let _ = reply.send(Ok(()));
+                    continue;
+                }
+                ActorCommand::FenceIdleClose(generation) => {
+                    // This command runs in the same queue as the close. If a
+                    // close won, the stop check above refuses the fence. If
+                    // the fence won, even a late close uses a stale generation.
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if state.generation == generation {
+                        state.generation += 1;
+                        self.resident_dirty = true;
+                        self.dirty = true;
+                    }
                     let _ = reply.send(Ok(()));
                     continue;
                 }

@@ -764,6 +764,10 @@ pub trait Adapter: Send {
     fn outcome_pending(&self) -> bool {
         false
     }
+    /// A user operation outside the parent turn still awaits the provider.
+    fn control_pending(&self) -> bool {
+        false
+    }
     /// The first pending outcome that can settle without another frame.
     fn outcome_deadline(&self) -> Option<Instant> {
         None

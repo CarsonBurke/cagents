@@ -380,6 +380,8 @@ pub(crate) struct HostState {
     /// Work sent to each resident instance, including before agent adoption.
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
+    /// Conditional provider closes awaiting a definitive outcome.
+    pub(super) retiring_providers: BTreeSet<TerminalId>,
     pub(super) execution_startups: BTreeMap<
         crate::model::AgentId,
         (
@@ -570,6 +572,11 @@ impl HostState {
             return false;
         }
         self.chat_spawning.remove(&source.id);
+        if self.retiring_providers.remove(&source.id)
+            && let Some(courier) = &self.mailbox
+        {
+            courier.wake();
+        }
         if !self.chat_releases.remove(&source.id)
             && self
                 .chats
@@ -649,6 +656,7 @@ impl HostState {
             reopened_runs: std::collections::VecDeque::new(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
+            retiring_providers: BTreeSet::new(),
             execution_startups: BTreeMap::new(),
             model_watchers: BTreeSet::new(),
             #[cfg(target_os = "linux")]

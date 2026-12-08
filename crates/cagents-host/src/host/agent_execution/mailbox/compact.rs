@@ -181,6 +181,15 @@ pub(in crate::host::agent_execution) fn status(
 }
 
 impl Handle {
+    pub(in crate::host) fn has_pending_compaction(&self, session: TerminalId) -> bool {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .compactions
+            .contains_key(&session)
+    }
+
     fn request_compaction(
         &self,
         host: &SharedHost,
@@ -343,7 +352,9 @@ impl Handle {
         if held && let Some(until) = self.yields(session, super::super::now()) {
             return (Ok(Queued), Some(until));
         }
-        let work = super::super::begin_work(host, session, conversation);
+        let Some(work) = super::super::begin_courier_work(host, session, conversation) else {
+            return (Ok(Queued), None);
+        };
         let result = match conversation.try_tracked_compaction(request) {
             Ok(IdleCompaction::Submitted) => Ok(Submitted),
             Ok(IdleCompaction::Busy) => Ok(Queued),

@@ -2520,6 +2520,50 @@ fn conditional_idle_close_refuses_stale_or_preserved_attachment_without_stopping
 }
 
 #[test]
+fn conditional_idle_close_keeps_provider_owned_queued_input() {
+    let fixture = resident_fixture();
+    let actor = &fixture.server.actor;
+    let generation = {
+        let mut state = actor.0.state.lock().unwrap();
+        state.queued_messages.push(chat::QueuedMessage {
+            id: "queued".into(),
+            text: "Send when ready".into(),
+            editable: true,
+            delivery: chat::QueueDelivery::NextTurn,
+            attachments: Vec::new(),
+        });
+        state.generation
+    };
+    let refused = actor
+        .try_stop_if_idle(generation, DetachedWork::Spare)
+        .unwrap_err();
+    assert!(refused.contains("queued messages"), "{refused}");
+    assert!(!actor.is_completed());
+}
+
+#[test]
+fn conditional_idle_close_cannot_apply_after_its_generation_is_fenced() {
+    let mut fixture = resident_fixture();
+    let server = &mut fixture.server;
+    let generation = server.actor.snapshot(None).unwrap().generation;
+    server
+        .invoke(Invocation {
+            proof: server.proof.clone(),
+            epoch: Some(server.epoch),
+            method: "fence_idle_close".into(),
+            args: json!([generation]),
+        })
+        .unwrap();
+    assert!(
+        !server
+            .actor
+            .try_stop_if_idle(generation, DetachedWork::Spare)
+            .unwrap()
+    );
+    assert!(!server.actor.is_completed());
+}
+
+#[test]
 fn commit_alias_capacity_refuses_before_installation_or_lineage_mutation() {
     for byte_capacity in [false, true] {
         let mut fixture = resident_fixture();

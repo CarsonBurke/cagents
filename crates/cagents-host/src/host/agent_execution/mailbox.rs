@@ -2362,7 +2362,7 @@ impl Handle {
         let registry = &self.0.registry;
         let now = super::now();
         let ids: Vec<MessageId> = messages.iter().map(|message| message.id).collect();
-        let claimed = {
+        let (claimed, work) = {
             let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
             // Routing and actor selection happened before this claim. An
             // interruption recorded meanwhile also holds returned mail and
@@ -2374,24 +2374,30 @@ impl Handle {
             {
                 return Ok((HandOver::Waits, false));
             }
-            registry.deliver_messages(&ids, session, now, self.0.claim_epoch)?
+            let work = match self.0.host.upgrade() {
+                Some(host) => match super::begin_courier_work(&host, session, handle) {
+                    Some(work) => work,
+                    None => return Ok((HandOver::Waits, false)),
+                },
+                None => super::WorkAttempt::default(),
+            };
+            match registry.deliver_messages(&ids, session, now, self.0.claim_epoch) {
+                Ok(claimed) => (claimed, work),
+                Err(error) => {
+                    work.finish(false);
+                    return Err(error);
+                }
+            }
         };
         // Another pass, or a sender's own hand-over, claimed them first.
         if claimed.ids.is_empty() {
+            work.finish(false);
             return Ok((HandOver::Taken, false));
         }
         let subject = claimed.ids.contains(&subject);
         let given = messages
             .iter()
             .filter(|message| claimed.ids.contains(&message.id));
-        // The conversation's work is outstanding until it answers.
-        let work = self
-            .0
-            .host
-            .upgrade()
-            .map_or_else(super::WorkAttempt::default, |host| {
-                super::begin_work(&host, session, handle)
-            });
         let wait = waits.of(entry);
         let began = Instant::now();
         let begun = match &self.0.frames {
