@@ -566,7 +566,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    node= review_path= branches=
+    node= review_path= branches= numbers=
     search_open= search_all= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -601,6 +601,9 @@ api() {
                     # A branch lookup's names, one per line: git allows no
                     # control character in one.
                     b[0-9]*=*) branches="$branches${1%%=*}	${1#*=}
+" ;;
+                    # A lookup by number's aliases and numbers, one per line.
+                    p[0-9]*=*) numbers="$numbers${1%%=*}	${1#*=}
 " ;;
                 esac
                 fields=true
@@ -692,6 +695,32 @@ api() {
                                 (if (.statusCheckRollup // [] | length) == 0 then null
                                  else {state: (.statusCheckRollup | aggregate)} end)}}
                             | del(.statusCheckRollup)))}}) | from_entries)}}'
+                ;;
+            'query CagentsPullRequestsByNumber('*)
+                # Pull requests a conversation named, each seed under its
+                # alias; a number no seed has is null with GitHub's NOT_FOUND
+                # error at its alias, and gh then exits 1.
+                check_seed
+                ! "$include" || headers '200 OK' graphql
+                answer=$(seeded "$owner/$name" | jq -c --arg numbers "$numbers" "$checks_jq"'
+                    . as $seeds
+                    | ($numbers | split("\n") | map(select(length > 0) | split("\t"))) as $asked
+                    | ($asked | map(.[1] as $number | [.[0], ($seeds
+                        | map(select((.number | tostring) == $number)) | first
+                        | if . == null then null else
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            | .headRepository.owner = .headRepositoryOwner
+                            | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
+                                (if (.statusCheckRollup // [] | length) == 0 then null
+                                 else {state: (.statusCheckRollup | aggregate)} end)}}
+                            | del(.statusCheckRollup) end)])) as $found
+                    | {data: {rateLimit: {cost: 1}, repository: ($found | map({key: .[0], value: .[1]}) | from_entries)}}
+                    + (($found | map(select(.[1] == null)
+                        | {type: "NOT_FOUND", path: ["repository", .[0]],
+                           message: "Could not resolve to a PullRequest."})) as $errors
+                       | if ($errors | length) > 0 then {errors: $errors} else {} end)')
+                printf '%s\n' "$answer"
+                case $answer in *'"errors":'*) exit 1 ;; esac
                 ;;
             *'pullRequests(first:'*)
                 # The pull request browser, and the review-request poll, which
