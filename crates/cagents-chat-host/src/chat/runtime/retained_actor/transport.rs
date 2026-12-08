@@ -5300,6 +5300,7 @@ impl Server {
             &snapshot,
             self.published_exit_queue,
             recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
+            self.actor.stopped_claude_settings(),
             #[cfg(target_os = "macos")]
             self.actor.detached_cleanup_proved(),
         )?;

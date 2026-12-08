@@ -643,4 +643,106 @@ mod tests {
         );
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
+
+    #[test]
+    fn a_parked_provider_restores_confirmed_settings_before_the_next_prompt() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(root.join("runtime-settings"), "").unwrap();
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let settings_applied = |snapshot: &chat::Snapshot| {
+            snapshot.permission_mode.as_deref() == Some("acceptEdits")
+                && snapshot
+                    .fast_mode
+                    .as_ref()
+                    .is_some_and(|mode| mode.enabled())
+                && snapshot.selected_model.as_deref() == Some("updated-model")
+                && snapshot.reasoning.as_deref() == Some("high")
+        };
+        for command in [
+            chat::Command::SetPermissionMode {
+                mode: "acceptEdits".into(),
+            },
+            chat::Command::SetModel {
+                model: "updated-model".into(),
+                reasoning: Some("high".into()),
+            },
+            chat::Command::SetFastMode { enabled: true },
+        ] {
+            handle.command(command).unwrap();
+        }
+        let confirm_by = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = handle.snapshot(None).unwrap();
+            if snapshot.ready && !snapshot.busy && settings_applied(&snapshot) {
+                break;
+            }
+            assert!(
+                Instant::now() < confirm_by,
+                "fixture did not confirm runtime settings: mode={:?}, fast={:?}, model={:?}, effort={:?}",
+                snapshot.permission_mode,
+                snapshot.fast_mode,
+                snapshot.selected_model,
+                snapshot.reasoning,
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        let park_by = Instant::now() + Duration::from_secs(5);
+        while !handle.is_completed() {
+            // A snapshot can see setting replies before the daemon's
+            // resident state and the helper's input journal settle. Each
+            // test tick represents another collection after retry backoff.
+            handle.refresh_retained_state().unwrap();
+            collect(&host, u64::MAX, &mut BTreeMap::new());
+            if !handle.is_completed() {
+                assert!(
+                    Instant::now() < park_by,
+                    "the provider did not park after settings settled"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        assert!(handle.provider_parked());
+        let frames = root.join("settings-frames");
+        std::fs::write(&frames, "").unwrap();
+
+        let (next, _) = agent_execution::prompt(
+            &host,
+            &authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Continue with the active settings".into(),
+                idempotency_key: "carry-settings".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+        let (reopened, resumed_conversation) = confirmed_conversation(&host, &path, &next);
+        assert_eq!(resumed_conversation, conversation);
+        assert_eq!(reopened.launch.recipe, source.launch.recipe);
+        let reopened_handle = host.lock().unwrap().chats[&reopened.id].handle.clone();
+        assert!(settings_applied(&reopened_handle.snapshot(None).unwrap()));
+        let received = std::fs::read_to_string(frames).unwrap();
+        let before_prompt = received.split_once("first prompt").unwrap().0;
+        for setting in [
+            r#""model":"updated-model""#,
+            r#""effortLevel":"high""#,
+            r#""fastMode":true"#,
+            r#""mode":"acceptEdits""#,
+        ] {
+            assert!(before_prompt.contains(setting), "{received}");
+        }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
 }

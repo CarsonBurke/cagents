@@ -177,9 +177,15 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+if [ -e "$HOME/../runtime-settings" ]; then
+  confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
+fi
 while IFS= read -r frame; do
   case "$frame" in
     *'"type":"control_request"'*)
+      if [ -e "$HOME/../runtime-settings" ]; then
+        printf '%s\n' "$frame" >> "$HOME/../settings-frames"
+      fi
       case "$frame" in
         *'"subtype":"interrupt"'*)
           printf 'interrupt\n' >> "$HOME/../interrupts"
@@ -200,6 +206,12 @@ while IFS= read -r frame; do
       result=$confirmed
       if [ -e "$HOME/../compact-provider" ]; then
         result='{"commands":[{"name":"compact","builtin":true}]}'
+      fi
+      if [ -e "$HOME/../runtime-settings" ]; then
+        case "$frame" in
+          *'"subtype":"initialize"'*) ;;
+          *) result='{}' ;;
+        esac
       fi
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$result"
       ;;
@@ -229,6 +241,9 @@ while IFS= read -r frame; do
       ;;
     *'"type":"user"'*)
       n=$((n + 1))
+      if [ -e "$HOME/../runtime-settings" ]; then
+        printf 'first prompt\n' >> "$HOME/../settings-frames"
+      fi
       printf 'prompt\n' >> "$HOME/../prompts"
       if [ -e "$HOME/../capture-user-frames" ]; then
         printf '%s\n' "$frame" >> "$HOME/../user-frames"

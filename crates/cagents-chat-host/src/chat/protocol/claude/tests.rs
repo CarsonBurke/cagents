@@ -1799,7 +1799,10 @@ fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reaso
     let confirmed = adapter.receive(json!({"type":"control_response","response":{
         "subtype":"success","request_id":acknowledged.writes[0]["request_id"],
         "response":{"effective":{"autoMode":{"environment":["$defaults","This is a disposable checkout."]}},
-            "sources":[{"source":"flagSettings","settings":{"autoMode":{"environment":["$defaults","This is a disposable checkout."]}}}]}
+            "sources":[
+                {"source":"flagSettings","settings":{"autoMode":{"environment":["$defaults","This is a disposable checkout."]}}},
+                {"source":"userSettings","settings":{"permissions":{"deny":["Read(.env)"]}}}
+            ]}
     }})).unwrap();
     let Event::PermissionSettings(settings) = &confirmed.events[0] else {
         panic!("settings metadata missing")
@@ -1812,6 +1815,11 @@ fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reaso
         }]
     );
     assert_eq!(adapter.reasoning.as_deref(), Some("high"));
+    assert_eq!(
+        serde_json::to_value(&adapter.settings.flags).unwrap(),
+        json!({"autoMode":{"environment":["$defaults","This is a disposable checkout."]}}),
+        "resume only repeats the provider-confirmed session overlay"
+    );
 }
 
 #[test]
@@ -4478,6 +4486,7 @@ fn a_proposed_plan_is_approved_into_a_chosen_mode_or_kept_in_planning() {
         "the chat leaves plan mode for the mode approved: {:?}",
         approved.events
     );
+    assert_eq!(adapter.settings.permission_mode.as_deref(), Some("manual"));
     assert!(
         adapter
             .answer("plan".into(), "deny".into(), vec![])
@@ -12446,6 +12455,64 @@ fn model_effort_is_applied_only_after_successful_model_change() {
 }
 
 #[test]
+fn a_refused_settings_restore_keeps_the_start_unready_and_the_full_overlay_for_retry() {
+    let saved = ResumeSettings {
+        model: Some("sonnet".into()),
+        permission_mode: Some("acceptEdits".into()),
+        flags: json!({"fastMode":true,"effortLevel":"high"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    };
+    let identity = PreparedIdentity {
+        session_id: uuid::Uuid::new_v4().to_string(),
+        resumed: true,
+        settings: saved.clone(),
+    };
+    let mut adapter = Claude {
+        session_id: Some(identity.session_id.clone()),
+        resumed: true,
+        prepared_identity: Some(identity),
+        restore_settings: saved.controls(),
+        ..Claude::default()
+    };
+    let start = adapter.initialize().unwrap();
+    let model = adapter
+        .receive(reply(
+            start.writes[0]["request_id"].as_str().unwrap(),
+            json!({}),
+        ))
+        .unwrap();
+    let flags = adapter
+        .receive(reply(
+            model.writes[0]["request_id"].as_str().unwrap(),
+            json!({}),
+        ))
+        .unwrap();
+    let refused = adapter.receive(json!({"type":"control_response","response":{"subtype":"error","request_id":flags.writes[0]["request_id"],"error":"Settings refused"}})).unwrap();
+    assert!(
+        refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { fatal: true, .. }))
+    );
+    assert!(adapter.initialization_pending());
+    assert!(
+        adapter
+            .send_prompt(
+                "Use the saved settings".into(),
+                Vec::new(),
+                PromptMode::Send
+            )
+            .is_err()
+    );
+    assert_eq!(
+        adapter.stopped_claude_settings().unwrap().controls(),
+        saved.controls()
+    );
+}
+
+#[test]
 fn default_effort_clears_override_only_after_settings_success() {
     let model = Model {
         id: "sonnet".into(),
@@ -12490,6 +12557,14 @@ fn default_effort_clears_override_only_after_settings_success() {
             .any(|event| matches!(event, Event::Models { .. }))
     );
     assert_eq!(adapter.reasoning.as_deref(), Some("high"));
+    assert!(
+        !adapter
+            .stopped_claude_settings()
+            .unwrap()
+            .flags
+            .contains_key("effortLevel"),
+        "a refused clearing of effort must not be replayed on the next provider"
+    );
     let retry = adapter
         .command(Command::SetModel {
             model: "sonnet".into(),
@@ -12510,6 +12585,15 @@ fn default_effort_clears_override_only_after_settings_success() {
         .unwrap();
     assert!(applied.events.iter().any(|event| matches!(event, Event::Models { selected, reasoning:None, .. } if selected.as_deref() == Some("sonnet"))));
     assert_eq!(adapter.reasoning, None);
+    assert_eq!(
+        adapter
+            .stopped_claude_settings()
+            .unwrap()
+            .flags
+            .get("effortLevel"),
+        Some(&Value::Null),
+        "the confirmed reset must override the launch's old effort on resume"
+    );
 }
 
 #[test]

@@ -652,6 +652,7 @@ struct Inner {
     provider_parked: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
+    stopped_claude_settings: Arc<Mutex<Option<super::protocol::claude::ResumeSettings>>>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -1067,6 +1068,7 @@ impl LocalHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let exited_recovery_queue = Arc::new(Mutex::new(None));
+        let stopped_claude_settings = Arc::new(Mutex::new(None));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let stopped_antigravity_policy = Arc::new(Mutex::new(None));
@@ -1106,6 +1108,7 @@ impl LocalHandle {
             stop: stop.clone(),
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
+            stopped_claude_settings: stopped_claude_settings.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -1493,6 +1496,8 @@ impl LocalHandle {
                 // unproved process might still consume its own queue.
                 if had_provider && direct_closed && native_closed && !preserve_holder {
                     actor.recover_exited_queue(&exited_recovery_queue);
+                    *stopped_claude_settings.lock().unwrap_or_else(|p| p.into_inner()) =
+                        actor.adapter.stopped_claude_settings();
                 }
                 if let Some(reply) = actor.courier_reply.take() {
                     let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
@@ -2497,6 +2502,14 @@ impl LocalHandle {
     fn exited_recovery_queue(&self) -> Option<Arc<[super::QueuedMessage]>> {
         self.0
             .exited_recovery_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn stopped_claude_settings(&self) -> Option<super::protocol::claude::ResumeSettings> {
+        self.0
+            .stopped_claude_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()

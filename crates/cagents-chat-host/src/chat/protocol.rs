@@ -737,6 +737,10 @@ pub trait Adapter: Send {
         None
     }
 
+    fn stopped_claude_settings(&self) -> Option<claude::ResumeSettings> {
+        None
+    }
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {
