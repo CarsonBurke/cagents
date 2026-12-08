@@ -155,6 +155,10 @@ enum InputPayload {
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
     Reviewed(Box<chat::ReviewedAnswer>),
+    /// The person's answer from outside the conversation. A helper that
+    /// predates it refuses it as unsupported, which leaves the request
+    /// for them to answer in the conversation.
+    Pending(Box<chat::PendingAnswer>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2316,6 +2320,18 @@ impl RemoteActor {
             ));
         }
         self.enqueue_payload(InputPayload::Reviewed(Box::new(review)))
+            .map_err(Rejection::Refused)?
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
+    /// The actor in the helper checks that the request is still pending.
+    pub fn answer_pending(&self, answer: chat::PendingAnswer) -> Result<(), Rejection> {
+        if !answer.is_consistent() {
+            return Err(Rejection::Refused(
+                "An answer must answer its own request".into(),
+            ));
+        }
+        self.enqueue_payload(InputPayload::Pending(Box::new(answer)))
             .map_err(Rejection::Refused)?
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
@@ -4680,6 +4696,9 @@ impl Server {
                     ),
                     InputPayload::Reviewed(review) => {
                         (super::super::ActorCommand::Reviewed(review), None, None)
+                    }
+                    InputPayload::Pending(answer) => {
+                        (super::super::ActorCommand::Pending(answer), None, None)
                     }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;

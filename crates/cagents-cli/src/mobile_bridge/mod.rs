@@ -40,7 +40,12 @@ use std::{
 
 use cagents_mobile_api as api;
 
-use cagents::{chat, control::ControlClient, model::TerminalId, terminal::ipc::MobileWatch};
+use cagents::{
+    chat,
+    control::{ControlClient, ControlError},
+    model::TerminalId,
+    terminal::ipc::MobileWatch,
+};
 
 /// How many lines may wait for the phone before conversations stop reading
 /// new publications. A slow link then gets fewer, larger updates rather than
@@ -112,6 +117,7 @@ fn serve(socket: &Path, input: &mut impl BufRead, outbox: &Outbox) -> Result<(),
     outbox.send(api::ServerLine::Welcome(welcome(
         api_version,
         offer.as_ref().map(push::Offer::welcome),
+        control.answers_pending(),
     )));
     let mut bridge = Bridge::new(socket.to_owned(), control, outbox.clone(), offer);
     loop {
@@ -178,6 +184,11 @@ const FEATURES: &[api::Feature] = &[
     api::Feature::SlashCommands,
 ];
 
+/// How long the computer waits to take an answer given outside its
+/// conversation: one that reaches the session later, such as after the
+/// phone lost its connection, is refused rather than taken late.
+const UNWATCHED_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The command a phone's `conversation.answer` sends. The host reads a note
 /// to the agent as the answer to its reserved field, which the phone never
 /// sees, so the phone sends the note only as `note`; `answerable` then checks
@@ -188,6 +199,19 @@ fn answer_command(
     answers: Vec<api::FieldAnswer>,
     note: String,
 ) -> Result<chat::Command, api::Error> {
+    Ok(chat::Command::Answer {
+        request_id: request,
+        action,
+        answers: field_answers(answers, note)?,
+    })
+}
+
+/// A phone's answers, with its note to the agent as the answer to the
+/// reserved field the phone never sees.
+fn field_answers(
+    answers: Vec<api::FieldAnswer>,
+    note: String,
+) -> Result<Vec<chat::Answer>, api::Error> {
     if answers
         .iter()
         .any(|answer| answer.field == chat::DENIAL_NOTE)
@@ -196,21 +220,17 @@ fn answer_command(
             "Send a note to the agent as the answer's note.",
         ));
     }
-    Ok(chat::Command::Answer {
-        request_id: request,
-        action,
-        answers: answers
-            .into_iter()
-            .map(|answer| chat::Answer {
-                field: answer.field,
-                values: answer.values,
-            })
-            .chain((!note.trim().is_empty()).then(|| chat::Answer {
-                field: chat::DENIAL_NOTE.to_owned(),
-                values: vec![note],
-            }))
-            .collect(),
-    })
+    Ok(answers
+        .into_iter()
+        .map(|answer| chat::Answer {
+            field: answer.field,
+            values: answer.values,
+        })
+        .chain((!note.trim().is_empty()).then(|| chat::Answer {
+            field: chat::DENIAL_NOTE.to_owned(),
+            values: vec![note],
+        }))
+        .collect())
 }
 
 /// How the daemon sends a message the phone sent with `mode`.
@@ -226,9 +246,14 @@ fn prompt_mode(mode: api::SendMode) -> Result<chat::PromptMode, Failure> {
 }
 
 /// The welcome, offering [`api::Feature::PushWake`] only with this
-/// computer's VAPID key to name, without which a phone couldn't subscribe.
-fn welcome(api_version: u32, push: Option<api::PushKey>) -> api::Welcome {
+/// computer's VAPID key to name, without which a phone couldn't subscribe,
+/// and [`api::Feature::AnswerUnwatched`] only when the daemon takes answers
+/// outside a conversation.
+fn welcome(api_version: u32, push: Option<api::PushKey>, answers_pending: bool) -> api::Welcome {
     let mut features = FEATURES.to_vec();
+    if answers_pending {
+        features.push(api::Feature::AnswerUnwatched);
+    }
     if push.is_some() {
         features.push(api::Feature::PushWake);
     }
@@ -509,6 +534,8 @@ struct Bridge {
     conversations: Conversations,
     next_watch: u64,
     upload_slot: Arc<()>,
+    /// Held while an unwatched answer is being given.
+    answer_slot: Arc<()>,
     detail: Arc<details::Shared>,
     terminal: Option<terminal::Watch>,
     outbox: Outbox,
@@ -531,6 +558,7 @@ impl Bridge {
             conversations: Arc::default(),
             next_watch: 0,
             upload_slot: Arc::new(()),
+            answer_slot: Arc::new(()),
             detail: Arc::default(),
             terminal: None,
             outbox,
@@ -761,6 +789,26 @@ impl Bridge {
                     answer_command(request, action, answers, note).map_err(Failure::Refused)?;
                 self.command(id, &session, command)
             }
+            api::Call::AnswerRequest {
+                session,
+                token,
+                action,
+                answers,
+                note,
+            } => {
+                let session = parse_session(&session)?;
+                let answers = field_answers(answers, note).map_err(Failure::Refused)?;
+                let expires_at_ms = chat::now_ms()
+                    .ok_or_else(|| {
+                        Failure::Refused(api::Error {
+                            open_url: None,
+                            code: api::ErrorCode::Internal,
+                            message: "The computer's clock is unreadable.".into(),
+                        })
+                    })?
+                    .saturating_add(UNWATCHED_ANSWER_WAIT.as_millis() as u64);
+                self.answer_unwatched(id, session, token, action, answers, expires_at_ms)
+            }
             api::Call::ListCommands {} | api::Call::RunCommand { .. } => {
                 Err(Failure::Refused(api::Error {
                     open_url: None,
@@ -865,6 +913,63 @@ impl Bridge {
         self.to_conversation(session, conversation::Command::Detail { id, request, slot })
     }
 
+    /// Sends an unwatched answer on its own connection, so the phone's
+    /// other requests go on while the session takes it, and answers the
+    /// phone once the daemon has. One is sent at a time.
+    fn answer_unwatched(
+        &self,
+        id: u64,
+        session: TerminalId,
+        token: String,
+        action: String,
+        answers: Vec<chat::Answer>,
+        expires_at_ms: u64,
+    ) -> Result<Answered, Failure> {
+        if Arc::strong_count(&self.answer_slot) != 1 {
+            return Err(Failure::Refused(api::Error {
+                open_url: None,
+                code: api::ErrorCode::Unavailable,
+                message: "Another answer is still being given.".into(),
+            }));
+        }
+        let slot = self.answer_slot.clone();
+        let socket = self.socket.clone();
+        let proof = self.control.proof().clone();
+        let outbox = self.outbox.clone();
+        thread::Builder::new()
+            .name("mobile-answer".into())
+            .spawn(move || {
+                let _slot = slot;
+                let answered =
+                    ControlClient::connect(&socket)
+                        .map_err(not_given)
+                        .and_then(|mut control| {
+                            if control.proof() != &proof {
+                                return Err(api::Error {
+                                    open_url: None,
+                                    code: api::ErrorCode::Unavailable,
+                                    message: "The computer's cagents daemon was replaced.".into(),
+                                });
+                            }
+                            control
+                                .answer_pending(session, token, action, answers, expires_at_ms)
+                                .map_err(unconfirmed_answer)
+                        });
+                match answered {
+                    Ok(()) => outbox.ok(id),
+                    Err(error) => outbox.error(Some(id), error),
+                }
+            })
+            .map_err(|error| {
+                Failure::Refused(api::Error {
+                    open_url: None,
+                    code: api::ErrorCode::Unavailable,
+                    message: format!("Could not send the answer: {error}"),
+                })
+            })?;
+        Ok(Answered::Later)
+    }
+
     fn to_conversation(
         &self,
         session: &str,
@@ -923,6 +1028,51 @@ impl Failure {
                 Some(message)
             }
         }
+    }
+}
+
+/// Why an unwatched answer failed, sent before the daemon had it: it was
+/// not given.
+fn not_given(error: ControlError) -> api::Error {
+    api::Error {
+        open_url: None,
+        code: api::ErrorCode::Unavailable,
+        message: format!("Couldn't reach the computer's cagents daemon: {error}"),
+    }
+}
+
+/// Why an unwatched answer the daemon was sent failed. A refusal says
+/// what it says; an answer the session took without confirming, or whose
+/// reply never came, may or may not have been given. Any other
+/// unavailability, such as a daemon draining, refused the answer before the
+/// session saw it.
+fn unconfirmed_answer(error: ControlError) -> api::Error {
+    match error {
+        ControlError::Remote {
+            code: cagents::terminal::ipc::ProtocolErrorCode::TerminalUnavailable,
+            message,
+            retryable: false,
+        } if message == cagents::chat::ANSWER_UNCONFIRMED => api::Error {
+            open_url: None,
+            code: api::ErrorCode::OutcomeUnknown,
+            message,
+        },
+        ControlError::Remote {
+            code,
+            message,
+            retryable,
+        } => conversation::refused(&cagents::terminal::ipc::ProtocolError {
+            code,
+            message,
+            retryable,
+        }),
+        error => api::Error {
+            open_url: None,
+            code: api::ErrorCode::OutcomeUnknown,
+            message: format!(
+                "The computer's cagents daemon didn't say whether the session took the answer: {error}"
+            ),
+        },
     }
 }
 

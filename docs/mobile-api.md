@@ -169,6 +169,7 @@ Decide by features, never by comparing `server_version`.
 | `chat_settings` | The catalog's `models` and `permission_modes`, the state's `reasoning`, `permission_mode` and `fast_mode`, and `conversation.set_model`, `conversation.set_permission_mode`, `conversation.set_fast_mode` and `conversation.compact`. See [Composing](#composing). |
 | `slash_commands` | The catalog's `commands` and `skills`, and `conversation.send` running a message that names a command, as the desktop does. See [Composing](#composing). |
 | `push_wake` | The welcome's `push`, and `notifications.register` and `notifications.unregister`. See [Push wake](#push-wake). |
+| `answer_unwatched` | A session `request`'s `id`, `token` and `quick` answers, and `request.answer`, which answers it without watching the conversation, with its `outcome_unknown` error. See [Answering from the session list](#answering-from-the-session-list). |
 
 - An absent `features` means the computer predates the list and has no
   feature beyond what `conversation_details` says.
@@ -222,6 +223,7 @@ The error `message` is written for the person and can be shown as is. The
 | `not_allowed` | The daemon refused the action. |
 | `unavailable` | The daemon couldn't do it now; it may work later. |
 | `internal` | Something failed on the computer. |
+| `outcome_unknown` | The computer may or may not have done it. Read the state again instead of repeating the request. Only `request.answer` reports it. |
 
 An `error` without an `id` answers a line that couldn't be read as a request.
 
@@ -258,6 +260,7 @@ Detail requests return one page in the request's `ok` reply.
 | `conversation.answer` | `session`, `request`, `action`, `answers`, `note` | Answers a pending request. |
 | `notifications.register` | `phone`, `endpoint`, `p256dh`, `auth`, `signature` | Wakes this phone through its push service. See [Push wake](#push-wake). |
 | `notifications.unregister` | `phone`, `signature` | Stops waking this phone. |
+| `request.answer` | `session`, `token`, `action`, `answers`, `note` | Answers a waiting session's `request` by its `token`, without watching. |
 
 The `conversation.load_earlier`, `send`, `interrupt` and `answer` ops, and
 the composing ops after `interrupt`, need the conversation to be watched.
@@ -453,6 +456,54 @@ fresh snapshots, and several changes may be reflected in one event. The
 bridge stops following a list on its matching `unwatch` or when the SSH
 connection closes. The wire format is the same on earlier v1 servers,
 which check every two seconds.
+
+### Answering from the session list
+
+On a computer with the `answer_unwatched` feature, a session's `request`
+also has `id`, the request's ID as the watched conversation's `requests`
+name it, and `token`, which names exactly the request summarised: a request
+the agent changes, or asks again after a restart, gets a new token. When
+`summary` shows the whole request, `request` also has `quick`, the answers
+the person can give in one tap, each with a `label` for its button, the
+`action` and `answers` to send, and `declines` when it turns the request
+down:
+
+- an approval offers allowing it once and refusing it once, as the agent
+  itself reads its answers: never a lasting permission or refusal, nor
+  one that also stops the agent's turn. An approval without both offers
+  neither.
+- a question with one field and at most two short choices, none described
+  further, offers each choice. Claude Code describes every choice of its
+  questions, so they offer nothing.
+
+Anything else, such as a plan, a form or a command cut short, offers
+nothing: open the conversation to answer it.
+
+The bridge offers the feature only when the computer's cagents daemon
+takes such answers and names the requests it takes them for (its
+`chat.answer_pending.v1` and `chat.pending_requests.v1` operations), so a
+daemon not yet restarted after an update leaves it out.
+
+`request.answer` sends an answer, a `quick` one or one the person composed,
+with the `token` instead of the request's `id`, and needs no watch. It is
+checked as `conversation.answer` is, and refused when the answer can no
+longer reach the request the person read:
+
+- `not_found` when the request was already answered, withdrawn or changed;
+- `not_allowed` for a lasting permission, or a plan approved into a mode
+  that edits without asking, which only the conversation can give;
+- `unavailable` when the session couldn't take the answer in time, such
+  as while it restarts. The answer was not given.
+- `outcome_unknown` when the session took the answer but didn't confirm it
+  in time, or the computer's daemon never said whether it did. It may have
+  been given: read the sessions again rather than answering again.
+
+The bridge gives one unwatched answer at a time, answering a second with
+`unavailable` until the first is settled; the phone's other requests go on
+meanwhile.
+
+A lost connection to the computer while answering leaves the answer
+equally unknown. `ok` means the session took the answer for that request.
 
 ### Conversations
 

@@ -5963,6 +5963,90 @@ fn chat_command(
     Ok(ServerResponse::Accepted)
 }
 
+/// The person's answer to the request `token` names, given outside the
+/// conversation: completed as the desktop completes one and handed to the
+/// conversation's actor, which takes it only while that exact request is
+/// still pending.
+pub(super) fn answer_pending(
+    host: &SharedHost,
+    authority: &crate::agent_execution::Authority,
+    chat_id: TerminalId,
+    token: &str,
+    action: String,
+    answers: Vec<chat::Answer>,
+    expires_at_ms: u64,
+) -> Result<(), ProtocolError> {
+    if authority.token().is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            "Only the person can answer from outside a conversation, not an agent",
+            false,
+        ));
+    }
+    let gone = || {
+        pending_refusal(chat::runtime::Rejection::Refused(
+            chat::REVIEW_SUPERSEDED.into(),
+        ))
+    };
+    let handle = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .get(&chat_id)
+        .map(|record| record.handle.clone())
+        .ok_or_else(gone)?;
+    let expected = handle
+        .requests()
+        .into_iter()
+        .find(|request| request.token() == token)
+        .ok_or_else(gone)?;
+    // Refused here as well as by the conversation, so that a refused answer
+    // never wakes a stopped one.
+    let lasting = !expected.answers_alone(&action);
+    let answer = expected
+        .complete_answer(action, answers)
+        .map_err(|error| error_with(ProtocolErrorCode::InvalidRequest, error.to_string()))?;
+    if lasting {
+        return Err(pending_refusal(chat::runtime::Rejection::Refused(
+            chat::ANSWER_LASTING.into(),
+        )));
+    }
+    let pending = chat::PendingAnswer {
+        expected,
+        answer,
+        expires_at_ms,
+    };
+    super::agent_execution::submit_work(Some(host), chat_id, &handle, || {
+        handle.answer_pending(pending)
+    })
+    .map_err(pending_refusal)
+}
+
+/// How a conversation's refusal of an answer given outside it reads to the
+/// sender: a request no longer pending as read is gone, a lasting or wider
+/// permission is not admitted, and an answer not given is retryable
+/// `TerminalUnavailable`. One the conversation took without confirming is
+/// `TerminalUnavailable` that is not retryable: it may have been given.
+fn pending_refusal(rejection: chat::runtime::Rejection) -> ProtocolError {
+    use chat::runtime::Rejection;
+    match rejection {
+        Rejection::Refused(reason) if reason == chat::REVIEW_SUPERSEDED => ProtocolError::new(
+            ProtocolErrorCode::TerminalNotFound,
+            chat::REVIEW_SUPERSEDED,
+            false,
+        ),
+        Rejection::Refused(reason) if reason == chat::ANSWER_LASTING => {
+            error_with(ProtocolErrorCode::NotAdmitted, reason)
+        }
+        Rejection::Refused(reason) => retryable_unavailable(reason),
+        Rejection::Unacknowledged(_) => unavailable(chat::ANSWER_UNCONFIRMED),
+    }
+}
+
+fn error_with(code: ProtocolErrorCode, message: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(code, message, false)
+}
+
 fn resume_registry(
     host: &SharedHost,
     origin: Option<&crate::terminal_ipc::PaneResumeOrigin>,

@@ -14,6 +14,7 @@ use cagents_mobile_api as api;
 
 use super::{Failure, Outbox, WatchSocket, daemon_lost, translate};
 use cagents::{
+    agent_execution::directory,
     control::{ControlClient, ControlError},
     model::HostSessionProof,
     terminal::ipc::MobileWatch,
@@ -148,7 +149,8 @@ fn sessions(
     control: &mut ControlClient,
     model: &mut Option<WorkspaceModel>,
 ) -> Result<api::Event, ControlError> {
-    let members = control.mobile_sessions()?;
+    let mut members = control.mobile_sessions()?;
+    answerable(control, &mut members);
     let labels: HashMap<_, _> = if members
         .iter()
         .any(|member| member.session.delegation.is_some())
@@ -178,6 +180,30 @@ fn sessions(
         .collect();
     let projects = model.map(|model| translate::projects(model, &mut name));
     Ok(api::Event::Sessions(api::Sessions { sessions, projects }))
+}
+
+/// Gives each waiting session's request what answers it from the phone: its
+/// whole summary, read again with the token that names what it says, so the
+/// line the phone shows is always the one its token names. A request gone
+/// by the second read keeps its line from the listing, with nothing to
+/// answer it by, until the change the daemon announced for it rereads both.
+/// A daemon that takes no such answers, or a read that fails, costs only
+/// the answers.
+fn answerable(control: &mut ControlClient, members: &mut [directory::Member]) {
+    if !control.answers_pending() || members.iter().all(|member| member.request.is_none()) {
+        return;
+    }
+    let Ok(Some(requests)) = control.pending_requests() else {
+        return;
+    };
+    let mut requests: HashMap<_, _> = requests.into_iter().collect();
+    for member in members {
+        if let Some(request) = member.request.as_mut()
+            && let Some(whole) = requests.remove(&member.session.id)
+        {
+            *request = whole;
+        }
+    }
 }
 
 /// The shared model as it is now: `held` while the daemon names it current,
@@ -583,5 +609,155 @@ mod tests {
         drop(watch);
         daemon.join().unwrap();
         assert!(lines.outgoing.try_recv().is_err());
+    }
+
+    /// A listing carries each request's line alone; the bridge reads the
+    /// whole of each again, by the token that names what it says, and only
+    /// from a daemon that takes answers by token.
+    #[test]
+    fn a_waiting_request_is_read_whole_from_a_daemon_that_takes_answers() {
+        use cagents::{
+            agent::{ActivityState, Provider},
+            agent_execution::{Lineage, directory},
+            chat::{self, RequestKind, RequestSummary},
+            terminal::ipc::{
+                FrameCodec, MAX_FRAME_BYTES,
+                capabilities::Capabilities,
+                named::{
+                    ChatPendingRequests, ChatPendingRequestsReply, Frame, NamedEnvelope, Operation,
+                    PendingRequestLine,
+                },
+            },
+        };
+
+        let member = |id: TerminalId, request: Option<RequestSummary>| directory::Member {
+            session: directory::Entry {
+                id,
+                surface: directory::Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: None,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: ActivityState::Approval,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: None,
+                relation: directory::Relation::Peer,
+                lineage: Lineage(id),
+            },
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: None,
+            cache: None,
+            context: None,
+            request,
+        };
+        let line = |summary: &str| RequestSummary {
+            kind: RequestKind::Approval,
+            summary: summary.into(),
+            id: String::new(),
+            token: String::new(),
+            quick: Vec::new(),
+        };
+        let whole = RequestSummary {
+            id: "call-1".into(),
+            token: "token-1".into(),
+            quick: vec![chat::QuickAnswer {
+                label: "Allow".into(),
+                action: "allow".into(),
+                answers: Vec::new(),
+                declines: false,
+            }],
+            ..line("Run ls")
+        };
+        let (waiting, answered, idle) = (TerminalId::new(), TerminalId::new(), TerminalId::new());
+        let listed = || {
+            vec![
+                member(waiting, Some(line("Run ls"))),
+                member(answered, Some(line("Run pwd"))),
+                member(idle, None),
+            ]
+        };
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("fixture-session"),
+            boot_id: BootId::new("fixture-boot"),
+            host_incarnation: HostIncarnation::new("fixture-daemon"),
+        };
+        let daemon = |offer: Capabilities, reply: Option<Vec<PendingRequestLine>>| {
+            let (stream, mut wire) = UnixStream::pair().unwrap();
+            let proof = proof.clone();
+            let daemon = thread::spawn(move || {
+                wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let hello = read_frame::<ClientEnvelope>(&mut wire).unwrap().unwrap();
+                let welcome = ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                };
+                write_frame(&mut wire, &offer.with_frame(welcome)).unwrap();
+                if let Some(requests) = reply {
+                    let Frame::Named(request) = FrameCodec::new(MAX_FRAME_BYTES)
+                        .read_decoding(&mut wire, Frame::<ClientEnvelope>::decode)
+                        .unwrap()
+                        .expect("a read of the pending requests")
+                    else {
+                        panic!("expected a named request");
+                    };
+                    assert_eq!(request.capability(), Some(ChatPendingRequests::CAPABILITY));
+                    let reply = NamedEnvelope::new(
+                        PROTOCOL_VERSION,
+                        request.request_id,
+                        proof,
+                        ChatPendingRequests::CAPABILITY,
+                        ChatPendingRequestsReply { requests },
+                    )
+                    .unwrap();
+                    write_frame(&mut wire, &reply.wire()).unwrap();
+                }
+                // Nothing more is asked.
+                assert!(read_frame::<ClientEnvelope>(&mut wire).unwrap().is_none());
+            });
+            (ControlClient::from_stream(stream).unwrap(), daemon)
+        };
+
+        // The waiting request is read whole; the one answered between the
+        // reads keeps its line, with nothing to answer it by.
+        let (mut control, served) = daemon(
+            Capabilities::supported(),
+            Some(vec![PendingRequestLine::new(waiting, whole.clone())]),
+        );
+        let mut members = listed();
+        answerable(&mut control, &mut members);
+        drop(control);
+        served.join().unwrap();
+        let requests: Vec<_> = members.into_iter().map(|member| member.request).collect();
+        assert_eq!(requests, [Some(whole), Some(line("Run pwd")), None]);
+
+        // A daemon that takes no answers by token isn't asked.
+        let (mut control, served) = daemon(Capabilities::default(), None);
+        let mut members = listed();
+        answerable(&mut control, &mut members);
+        drop(control);
+        served.join().unwrap();
+        let requests: Vec<_> = members.into_iter().map(|member| member.request).collect();
+        assert_eq!(
+            requests,
+            listed()
+                .into_iter()
+                .map(|member| member.request)
+                .collect::<Vec<_>>()
+        );
     }
 }

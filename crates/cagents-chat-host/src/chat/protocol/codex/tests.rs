@@ -10392,3 +10392,124 @@ fn a_sample_refused_for_a_stale_turn_says_so_and_rereads_the_thread() {
         "turn-after-live"
     );
 }
+
+#[test]
+fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
+    use crate::chat::PlainAnswer;
+    let mut codex = adapter();
+    let mut asked = |id: usize, method: &str, params: Value| {
+        let mut params = params;
+        params["threadId"] = json!("thread-exact");
+        params["turnId"] = json!("turn");
+        params["itemId"] = json!(format!("item-{id}"));
+        let step = codex
+            .receive(json!({"id": id, "method": method, "params": params}))
+            .unwrap();
+        step.events
+            .iter()
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let positional = asked(
+        1,
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": "/work/shop", "availableDecisions": [
+            "decline",
+            {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["cargo"]}},
+            "accept",
+            "cancel",
+        ]}),
+    );
+    let legacy = asked(
+        2,
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": "/work/shop"}),
+    );
+    let cancel_only = asked(
+        3,
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": "/work/shop", "availableDecisions": ["cancel", "accept"]}),
+    );
+    let permissions = asked(
+        4,
+        "item/permissions/requestApproval",
+        json!({"permissions": {"network": true}}),
+    );
+    let read = |request: &crate::chat::Request| {
+        request
+            .actions
+            .iter()
+            .map(|action| (action.id.clone(), codex.plain_answer(request, &action.id)))
+            .collect::<Vec<_>>()
+    };
+    let reading = |pairs: &[(&str, Option<PlainAnswer>)]| {
+        pairs
+            .iter()
+            .map(|(id, reading)| (id.to_string(), *reading))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        read(&positional),
+        reading(&[
+            ("decision-0", Some(PlainAnswer::Refuse)),
+            ("decision-1", None),
+            ("decision-2", Some(PlainAnswer::Allow)),
+            ("decision-3", None),
+        ])
+    );
+    // Cancelling interrupts the turn; it is no plain refusal.
+    assert_eq!(
+        read(&legacy),
+        reading(&[
+            ("accept", Some(PlainAnswer::Allow)),
+            ("acceptForSession", None),
+            ("cancel", None),
+            ("decline", Some(PlainAnswer::Refuse)),
+        ])
+    );
+    assert_eq!(
+        read(&permissions),
+        reading(&[
+            ("deny", Some(PlainAnswer::Refuse)),
+            ("grant-session", None),
+            ("grant-turn", Some(PlainAnswer::Allow)),
+        ])
+    );
+    let quick = |request: &crate::chat::Request| {
+        request
+            .summary_read_by(Some(std::path::Path::new("/work/shop")), |action| {
+                codex.plain_answer(request, action)
+            })
+            .unwrap()
+            .quick
+            .into_iter()
+            .map(|quick| (quick.action, quick.declines))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        quick(&positional),
+        [
+            ("decision-2".to_string(), false),
+            ("decision-0".to_string(), true)
+        ]
+    );
+    assert_eq!(
+        quick(&legacy),
+        [("accept".to_string(), false), ("decline".to_string(), true)]
+    );
+    assert!(quick(&cancel_only).is_empty());
+    // A request this adapter no longer holds is read as nothing.
+    assert_eq!(
+        codex.plain_answer(
+            &crate::chat::Request {
+                id: "gone".into(),
+                ..legacy
+            },
+            "accept"
+        ),
+        None
+    );
+}

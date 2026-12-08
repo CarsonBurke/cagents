@@ -870,6 +870,21 @@ pub trait Adapter: Send {
             "allow_session" | "acceptForSession" | "grant-session"
         )
     }
+    /// How this provider reads one action of a pending request when it is
+    /// offered as a one-tap answer: a plain allow, a plain refusal, or
+    /// neither. Only an action that answers this one request and nothing
+    /// more reads either way; providers whose action IDs carry no meaning
+    /// read their retained decision instead.
+    fn plain_answer(
+        &self,
+        request: &crate::chat::Request,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        if self.answer_lasts(&request.id, action) {
+            return None;
+        }
+        request.plain_answer_by_id(action)
+    }
     fn command_for_run(
         &mut self,
         _run: crate::model::RunId,

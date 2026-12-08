@@ -169,6 +169,186 @@ impl Operation for PrepareTerminalTranscript {
     type Reply = Option<std::path::PathBuf>;
 }
 
+/// The person's answer to the pending request `token` names
+/// ([`crate::chat::Request::token`]), given outside the conversation without
+/// attaching to it, as from a phone's notification. The conversation takes it
+/// only while that exact request is still pending, for that request alone,
+/// and until `expires_at_ms`; see [`crate::chat::PendingAnswer`]. Only the
+/// person may send it: an agent's connection or authority is refused.
+///
+/// Refused with `TerminalNotFound` when that request is no longer pending,
+/// `NotAdmitted` for a lasting or wider permission, retryable
+/// `TerminalUnavailable` when the answer was not given, and
+/// `TerminalUnavailable` carrying [`crate::chat::ANSWER_UNCONFIRMED`] when the
+/// conversation took it without confirming it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAnswerPending {
+    /// The sender's own claim, refused when it names an agent session.
+    /// Serialized as its `Option<String>`.
+    pub authority: crate::agent_execution::Authority,
+    pub chat_id: uuid::Uuid,
+    pub token: String,
+    pub action: String,
+    pub answers: Vec<PendingFieldAnswer>,
+    pub expires_at_ms: u64,
+}
+
+/// One field's answer in [`ChatAnswerPending`], kept apart from
+/// [`crate::chat::Answer`] so this operation's layout is its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFieldAnswer {
+    pub field: String,
+    pub values: Vec<String>,
+}
+
+/// The conversation took the answer and confirmed it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChatAnswerPendingReply;
+
+impl Operation for ChatAnswerPending {
+    const CAPABILITY: Capability = Capability::ChatAnswerPending;
+    type Reply = ChatAnswerPendingReply;
+}
+
+impl From<crate::chat::Answer> for PendingFieldAnswer {
+    fn from(answer: crate::chat::Answer) -> Self {
+        Self {
+            field: answer.field,
+            values: answer.values,
+        }
+    }
+}
+
+impl From<PendingFieldAnswer> for crate::chat::Answer {
+    fn from(answer: PendingFieldAnswer) -> Self {
+        Self {
+            field: answer.field,
+            values: answer.values,
+        }
+    }
+}
+
+/// Each waiting session's first pending request as the person reads it,
+/// with what answers it from outside the conversation: the
+/// [`ChatAnswerPending`] token and the one-tap answers its line offers. A
+/// session listing carries only the line; a client that offers those
+/// answers reads them here, and shows each request's line from here too,
+/// so what the person reads is what the token names.
+///
+/// Admitted exactly as the baseline session listing it complements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPendingRequests {
+    /// As the baseline listing's. Serialized as its `Option<String>`.
+    pub authority: crate::agent_execution::Authority,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPendingRequestsReply {
+    pub requests: Vec<PendingRequestLine>,
+}
+
+impl Operation for ChatPendingRequests {
+    const CAPABILITY: Capability = Capability::ChatPendingRequests;
+    type Reply = ChatPendingRequestsReply;
+}
+
+/// One session's [`crate::chat::RequestSummary`], whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRequestLine {
+    pub chat_id: uuid::Uuid,
+    pub kind: PendingRequestKind,
+    pub summary: String,
+    pub id: String,
+    pub token: String,
+    pub quick: Vec<PendingQuickAnswer>,
+}
+
+/// A [`crate::chat::RequestKind`], kept apart so this operation's layout is
+/// its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingRequestKind {
+    Approval,
+    Question,
+    Consent,
+    Plan,
+}
+
+impl From<crate::chat::RequestKind> for PendingRequestKind {
+    fn from(kind: crate::chat::RequestKind) -> Self {
+        use crate::chat::RequestKind;
+        match kind {
+            RequestKind::Approval => Self::Approval,
+            RequestKind::Question => Self::Question,
+            RequestKind::Consent => Self::Consent,
+            RequestKind::Plan => Self::Plan,
+        }
+    }
+}
+
+impl From<PendingRequestKind> for crate::chat::RequestKind {
+    fn from(kind: PendingRequestKind) -> Self {
+        match kind {
+            PendingRequestKind::Approval => Self::Approval,
+            PendingRequestKind::Question => Self::Question,
+            PendingRequestKind::Consent => Self::Consent,
+            PendingRequestKind::Plan => Self::Plan,
+        }
+    }
+}
+
+/// A [`crate::chat::QuickAnswer`], kept apart so this operation's layout is
+/// its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuickAnswer {
+    pub label: String,
+    pub action: String,
+    pub answers: Vec<PendingFieldAnswer>,
+    pub declines: bool,
+}
+
+impl PendingRequestLine {
+    pub fn new(chat_id: TerminalId, request: crate::chat::RequestSummary) -> Self {
+        Self {
+            chat_id: chat_id.as_uuid(),
+            kind: request.kind.into(),
+            summary: request.summary,
+            id: request.id,
+            token: request.token,
+            quick: request
+                .quick
+                .into_iter()
+                .map(|quick| PendingQuickAnswer {
+                    label: quick.label,
+                    action: quick.action,
+                    answers: quick.answers.into_iter().map(Into::into).collect(),
+                    declines: quick.declines,
+                })
+                .collect(),
+        }
+    }
+
+    /// The session this line belongs to, and the summary it carries.
+    pub fn into_summary(self) -> (TerminalId, crate::chat::RequestSummary) {
+        let summary = crate::chat::RequestSummary {
+            kind: self.kind.into(),
+            summary: self.summary,
+            id: self.id,
+            token: self.token,
+            quick: self
+                .quick
+                .into_iter()
+                .map(|quick| crate::chat::QuickAnswer {
+                    label: quick.label,
+                    action: quick.action,
+                    answers: quick.answers.into_iter().map(Into::into).collect(),
+                    declines: quick.declines,
+                })
+                .collect(),
+        };
+        (TerminalId::from_uuid(self.chat_id), summary)
+    }
+}
+
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
 const MARKER: u8 = 0;
@@ -694,5 +874,115 @@ mod tests {
         let decoded: <PrepareTerminalTranscript as Operation>::Reply =
             response.decode_payload().unwrap();
         assert_eq!(decoded, path);
+    }
+
+    #[test]
+    fn chat_answer_pending_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.answer_pending.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatAnswerPending::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 286;
+        let answer = ChatAnswerPending {
+            authority: crate::agent_execution::Authority::default(),
+            chat_id: uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f),
+            token: "tok".into(),
+            action: "allow".into(),
+            answers: vec![PendingFieldAnswer {
+                field: "reason".into(),
+                values: vec!["ci".into()],
+            }],
+            expires_at_ms: 1_700_000_030_000,
+        };
+        let request = NamedEnvelope::new(version, 42, proof.clone(), feature, &answer).unwrap();
+        let response =
+            NamedEnvelope::new(version, 42, proof.clone(), feature, ChatAnswerPendingReply)
+                .unwrap();
+        for (name, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request.wire()).unwrap();
+        let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&frame[4..]).unwrap() else {
+            panic!("expected a named frame");
+        };
+        assert_eq!(decoded.capability(), Some(feature));
+        assert_eq!(
+            decoded.decode_payload::<ChatAnswerPending>().unwrap(),
+            answer
+        );
+    }
+
+    #[test]
+    fn chat_pending_requests_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.pending_requests.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatPendingRequests::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 286;
+        let request = ChatPendingRequests {
+            authority: crate::agent_execution::Authority::default(),
+        };
+        let reply = ChatPendingRequestsReply {
+            requests: vec![PendingRequestLine {
+                chat_id: uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f),
+                kind: PendingRequestKind::Approval,
+                summary: "Run ls".into(),
+                id: "call-1".into(),
+                token: "tok".into(),
+                quick: vec![PendingQuickAnswer {
+                    label: "Allow".into(),
+                    action: "allow".into(),
+                    answers: vec![PendingFieldAnswer {
+                        field: "reason".into(),
+                        values: vec!["ci".into()],
+                    }],
+                    declines: false,
+                }],
+            }],
+        };
+        let sent = NamedEnvelope::new(version, 42, proof.clone(), feature, &request).unwrap();
+        let answered = NamedEnvelope::new(version, 42, proof, feature, &reply).unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        assert_eq!(
+            answered
+                .decode_payload::<ChatPendingRequestsReply>()
+                .unwrap(),
+            reply
+        );
+        // The line carries the summary whole, which a listing doesn't.
+        let (chat, summary) = reply.requests[0].clone().into_summary();
+        assert_eq!(chat.as_uuid(), reply.requests[0].chat_id);
+        assert_eq!(PendingRequestLine::new(chat, summary), reply.requests[0]);
     }
 }

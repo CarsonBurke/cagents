@@ -2,9 +2,10 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AttachCheckedTerminal, AttachCheckedTerminalReply, ChatOpenHistory, ChatOpenHistoryReply,
-    NamedEnvelope, Operation, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
-    ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, ChatAnswerPending, ChatAnswerPendingReply,
+    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
+    NamedEnvelope, Operation, PendingRequestLine, PrepareTerminalTranscript, RecoverTerminal,
+    ReopenObservedProject, ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -323,6 +324,56 @@ fn dispatch(
             }
             reply::<PrepareTerminalTranscript>(frame, proof, path, Vec::new())
         }
+        Some(ChatAnswerPending::CAPABILITY) => {
+            let answer = payload::<ChatAnswerPending>(frame)?;
+            let answered = answer_pending(host, client_id, answer);
+            // Taking an answer can let a conversation's retention go, as any
+            // baseline chat request can.
+            crate::daemon::wake();
+            answered?;
+            reply::<ChatAnswerPending>(frame, proof, ChatAnswerPendingReply, Vec::new())
+        }
+        Some(ChatPendingRequests::CAPABILITY) => {
+            let request = payload::<ChatPendingRequests>(frame)?;
+            // Read and admitted as the baseline session listing is, whose
+            // summaries keep in the daemon what the listing doesn't send.
+            let listing = ClientRequest::Agent {
+                authority: request.authority,
+                operation: crate::agent_execution::Operation::Context {
+                    scope: crate::agent_execution::directory::Scope::All,
+                    standing: false,
+                },
+            };
+            let (listed, _, _) = process_wire_request(host, client_id, listing, Some(stream), None)
+                .map_err(WireFailure::reply)?;
+            let crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Agent(
+                crate::agent_execution::Reply::Context(context),
+            )) = listed
+            else {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    "the session listing returned an unexpected reply",
+                    false,
+                ));
+            };
+            let requests = context
+                .sessions
+                .sessions
+                .into_iter()
+                .filter_map(|member| {
+                    let id = member.session.id;
+                    member
+                        .request
+                        .map(|request| PendingRequestLine::new(id, request))
+                })
+                .collect();
+            reply::<ChatPendingRequests>(
+                frame,
+                proof,
+                ChatPendingRequestsReply { requests },
+                Vec::new(),
+            )
+        }
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
             "this connection did not negotiate the requested named operation",
@@ -394,4 +445,34 @@ fn reply<R: Operation>(
     )
     .map(|reply| (reply, extras))
     .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false))
+}
+
+/// Admitted as a baseline request that acts on one conversation and belongs
+/// to the person alone would be: refused while the daemon shuts down, while
+/// startup recovery holds that conversation, and on an agent's connection.
+fn answer_pending(
+    host: &SharedHost,
+    client_id: ClientId,
+    answer: ChatAnswerPending,
+) -> Result<(), ProtocolError> {
+    let chat_id = TerminalId::from_uuid(answer.chat_id);
+    let open = || {
+        ensure_open(host, None)?;
+        super::super::recovery_admission::admit_target(host, chat_id)
+    };
+    // Refused before waiting at the gate, and again once admitted.
+    open()?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    open()?;
+    super::super::agent_execution::terminals::admit_person_only(host, client_id)?;
+    super::super::chat::answer_pending(
+        host,
+        &answer.authority,
+        chat_id,
+        &answer.token,
+        answer.action,
+        answer.answers.into_iter().map(Into::into).collect(),
+        answer.expires_at_ms,
+    )
 }

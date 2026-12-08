@@ -22,8 +22,13 @@ pub mod pricing;
 pub mod prompt_cache;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod readable;
+mod request_answer;
 mod request_summary;
-pub use request_summary::{RequestSummary, SUMMARY_CHARS};
+pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
+pub use request_summary::{
+    CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION, CODEX_QUESTION_WAITING, QUESTION_WAITING,
+    RequestSummary, SUMMARY_CHARS,
+};
 
 /// Grace periods shared with clients that must wait for confirmed teardown.
 pub const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -2593,6 +2598,13 @@ pub struct Snapshot {
     #[serde(default)]
     pub text_copy_sources: TextCopySources,
     pub requests: Vec<Request>,
+    /// The provider's plain reading of each pending request's actions, by
+    /// request and action ID, kept by the conversation that reads them; an
+    /// action without one is never offered in one tap. See [`PlainAnswer`].
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub plain_answers:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, PlainAnswer>>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,
@@ -3732,22 +3744,59 @@ pub const REVIEW_LATE: &str = "The reviewer's answer reached the session too lat
 impl ReviewedAnswer {
     /// Whether the answer, if any, answers `expected` and nothing else.
     pub fn is_consistent(&self) -> bool {
-        match &self.answer {
-            None => true,
-            Some(Command::Answer {
-                request_id, action, ..
-            }) => {
-                *request_id == self.expected.id
-                    && self
-                        .expected
-                        .actions
-                        .iter()
-                        .any(|choice| choice.id == *action)
-            }
-            Some(_) => false,
-        }
+        self.answer
+            .as_ref()
+            .is_none_or(|answer| answers_only(&self.expected, answer))
     }
 }
+
+/// The person's answer to a request they read outside its conversation,
+/// such as from a phone's notification. The conversation takes it only
+/// while `expected`, exactly as they read it, is still pending, refusing it
+/// otherwise with [`REVIEW_SUPERSEDED`]; and only for this one request,
+/// refusing a lasting permission with [`ANSWER_LASTING`], which is given in
+/// the conversation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAnswer {
+    pub expected: Request,
+    /// A [`Command::Answer`] to `expected`.
+    pub answer: Command,
+    /// When the sender stops waiting for it, in milliseconds since the
+    /// epoch; refused with [`ANSWER_LATE`] after.
+    pub expires_at_ms: u64,
+}
+
+impl PendingAnswer {
+    /// Whether the answer answers `expected` and nothing else.
+    pub fn is_consistent(&self) -> bool {
+        answers_only(&self.expected, &self.answer)
+    }
+}
+
+/// Whether `answer` answers `expected` with an action it offers.
+fn answers_only(expected: &Request, answer: &Command) -> bool {
+    match answer {
+        Command::Answer {
+            request_id, action, ..
+        } => {
+            *request_id == expected.id && expected.actions.iter().any(|choice| choice.id == *action)
+        }
+        _ => false,
+    }
+}
+
+/// Why a [`PendingAnswer`] was refused: its action grants or refuses more
+/// than this one request, or approves a plan into a mode that edits
+/// unasked.
+pub const ANSWER_LASTING: &str =
+    "A lasting permission or a wider permission mode can only be given in the conversation";
+/// Why a [`PendingAnswer`] may or may not have reached the provider: the
+/// conversation took it but did not confirm it in time.
+pub const ANSWER_UNCONFIRMED: &str =
+    "The session didn't confirm the answer in time; it may or may not have been given";
+/// Why a [`PendingAnswer`] was refused: it reached the session after its
+/// sender stopped waiting for it.
+pub const ANSWER_LATE: &str = "The answer reached the session too late";
 
 /// Permission metadata supplied by the provider, without unrelated settings
 /// such as environment variables, hooks, or account credentials.

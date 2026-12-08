@@ -1272,6 +1272,39 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     assert!(!acp.answer_declines("another-request", "never"));
     // An action no option has cancels the request, which declines it.
     assert!(acp.answer_declines(&request.id, "cancel"));
+    // One tap allows and refuses by the options' kinds: the refusal whose ID
+    // reads like consent is the plain refusal, and the lasting one neither.
+    use crate::chat::PlainAnswer;
+    assert_eq!(acp.plain_answer(&request, "yes"), Some(PlainAnswer::Allow));
+    assert_eq!(
+        acp.plain_answer(&request, "allow"),
+        Some(PlainAnswer::Refuse)
+    );
+    assert_eq!(acp.plain_answer(&request, "never"), None);
+    assert_eq!(acp.plain_answer(&request, "cancel"), None);
+    // An edit's summary doesn't show its patch, so it offers nothing in one
+    // tap.
+    let edit = request
+        .summary_read_by(None, |action| acp.plain_answer(&request, action))
+        .unwrap();
+    assert!(edit.quick.is_empty());
+    // The same options on a request whose summary is all of it.
+    let command = crate::chat::Request {
+        title: "Run".into(),
+        description: "```sh\nls\n```".into(),
+        ..request.clone()
+    };
+    let quick = command
+        .summary_read_by(None, |action| acp.plain_answer(&command, action))
+        .unwrap()
+        .quick;
+    assert_eq!(
+        quick
+            .iter()
+            .map(|quick| (quick.action.as_str(), quick.declines))
+            .collect::<Vec<_>>(),
+        [("yes", false), ("allow", true)]
+    );
     assert!(
         acp.command(Command::Answer {
             request_id: request.id.clone(),

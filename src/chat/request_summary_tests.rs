@@ -40,13 +40,10 @@ fn a_claude_command_reads_as_the_tool_and_its_command() {
         "Claude: Bash",
         "Clear the snapshots and test\n\n```sh\nrm -rf target/snapshots &&\n  cargo test\n```",
     );
-    assert_eq!(
-        bash.summary(None),
-        Some(RequestSummary {
-            kind: RequestKind::Approval,
-            summary: "Bash: rm -rf target/snapshots && cargo test".into(),
-        })
-    );
+    let read = bash.summary(None).unwrap();
+    assert_eq!(read.kind, RequestKind::Approval);
+    assert_eq!(read.summary, "Bash: rm -rf target/snapshots && cargo test");
+    assert_eq!((read.id.as_str(), read.token), ("request", bash.token()));
 }
 
 #[test]
@@ -257,13 +254,10 @@ fn a_plan_is_its_first_line() {
         "Claude proposed a plan",
         "\n# Move invoices to the new ledger\n\n1. Add the table\n2. Backfill",
     );
-    assert_eq!(
-        plan.summary(None),
-        Some(RequestSummary {
-            kind: RequestKind::Plan,
-            summary: "Move invoices to the new ledger".into(),
-        })
-    );
+    let read = plan.summary(None).unwrap();
+    assert_eq!(read.kind, RequestKind::Plan);
+    assert_eq!(read.summary, "Move invoices to the new ledger");
+    assert!(read.quick.is_empty());
 }
 
 #[test]
