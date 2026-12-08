@@ -1261,6 +1261,12 @@ fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
             "{messages:?}"
         );
     }
+    // A held Space presses once, and its repeats aren't typed into the draft.
+    let held = crate::app::tests::KeyPress::character(" ")
+        .repeat(true)
+        .event();
+    let (messages, captured) = window.key(held);
+    assert!(captured && messages.is_empty(), "{messages:?}");
 
     // The viewer's keys pass the focused command by, for the pane to answer.
     let chords = [
@@ -1309,10 +1315,11 @@ fn space_on_the_viewer_itself_is_left_for_typing() {
     window.focus(viewer_focus(card));
     let (messages, _) = window.key(crate::app::dialog_ui::tests::space());
     assert!(
-        messages
-            .iter()
-            .all(|message| matches!(message, Message::ChatUi(Action::Composer(..)))),
-        "{messages:?}"
+        !messages.is_empty()
+            && messages
+                .iter()
+                .all(|message| matches!(message, Message::ChatUi(Action::Composer(..)))),
+        "the composer takes it: {messages:?}"
     );
 }
 

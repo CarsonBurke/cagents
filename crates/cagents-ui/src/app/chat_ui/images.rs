@@ -1661,7 +1661,7 @@ impl Gallery {
             }
             _ => design::caption(entry.label.as_str()).into(),
         };
-        [toolbar.into(), label, canvas, {
+        [toolbar, label, canvas, {
             let copy = copy_chord();
             let copy = [copy.as_str()];
             let browse = ["Left", "Right"];

@@ -1070,8 +1070,10 @@ pub fn focus_scope<'a, Message: 'a>(
 
 /// Lets Space press whichever button inside `content` holds focus, as Enter
 /// does, for a row of controls outside a [`focus_scope`], such as a toolbar
-/// over content that keeps its own arrows. A Space that no focused button
-/// takes, or that a focused text field typed, is left for the window.
+/// over content that keeps its own arrows. A held Space presses once, and
+/// Space on a focused button that can't act presses nothing; neither is
+/// typed elsewhere. A Space a focused text field typed is its own, and one
+/// with nothing inside focused is left for the window.
 pub fn space_presses<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -3605,21 +3607,32 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             viewport,
         );
         if matches!(self.kind, Kind::SpacePresses) {
-            // A focused button takes the Enter and captures it; with none,
-            // the Space goes on uncaptured.
             if !shell.is_event_captured()
                 && let Some(enter) = space_as_enter(event)
             {
-                self.content.as_widget_mut().update(
+                let mut focus = ChildFocus::default();
+                self.content.as_widget_mut().operate(
                     &mut tree.children[0],
-                    &enter,
                     layout,
-                    cursor,
                     renderer,
-                    clipboard,
-                    shell,
-                    viewport,
+                    &mut focus,
                 );
+                if focus.0 {
+                    // A held Space would press again with every repeat.
+                    if !is_held_activation(event) {
+                        self.content.as_widget_mut().update(
+                            &mut tree.children[0],
+                            &enter,
+                            layout,
+                            cursor,
+                            renderer,
+                            clipboard,
+                            shell,
+                            viewport,
+                        );
+                    }
+                    shell.capture_event();
+                }
             }
             return;
         }
