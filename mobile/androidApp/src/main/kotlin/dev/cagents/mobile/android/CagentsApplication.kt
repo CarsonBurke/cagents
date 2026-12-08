@@ -118,6 +118,15 @@ class AppGraph(private val app: Application) {
                 inForeground = true
                 // Notifications may have been blocked or allowed meanwhile.
                 push.recheck()
+                // Or some opened or dismissed from the shade, which leaves
+                // a summary or the app lock's notice to take down.
+                scope.launch {
+                    try {
+                        agentNotifications.reconcile()
+                    } catch (e: RuntimeException) {
+                        Log.w("cagents-push", "Couldn't bring the notifications in line", e)
+                    }
+                }
                 lock.onForeground()
                 controller.setForeground(true, connect = settings.settings.value.isComplete)
             }
