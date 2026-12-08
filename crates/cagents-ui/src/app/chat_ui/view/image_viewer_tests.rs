@@ -790,7 +790,7 @@ fn a_device_file_opens_as_a_dialog_that_escape_closes() {
     assert!(
         matches!(
             messages.as_slice(),
-            [Message::ChatUi(Action::CloseImage(ViewerHost::Dialog))]
+            [Message::ChatUi(Action::EscapeImageDialog)]
         ),
         "{messages:?}"
     );
