@@ -313,21 +313,95 @@ fn draw_chart(frame: &mut canvas::Frame, data: &UsageChartData, palette: Palette
             &canvas::Path::circle(point, 4.0),
             hairline.with_width(2.0).with_color(palette.warning),
         );
-        // The words go on whichever side of the marker has room for them,
-        // and stay inside the chart where neither has, as in a popover.
         let width = text.chars().count() as f32 * LABEL_SIZE * 0.56;
-        let size = frame.size();
-        let x = if point.x + 6.0 + width <= size.width {
-            point.x + 6.0
-        } else {
-            (point.x - 6.0 - width).clamp(0.0, (size.width - width).max(0.0))
-        };
         frame.fill_text(canvas::Text {
             align_x: Alignment::Left,
             align_y: Vertical::Bottom,
-            ..label(text.clone(), Point::new(x, point.y - 6.0), palette.label)
+            ..label(
+                text.clone(),
+                run_out_label(plot, frame.size(), data, point.x, width),
+                palette.label,
+            )
         });
     }
+}
+
+/// Where the run-out marker at `marker` puts its words, `width` wide: the
+/// bottom left of their line.
+///
+/// They go on whichever side of the marker has room and crosses no upright
+/// line (the now hairline, or the projection climbing back at a reset),
+/// the right first, and sit just above the baseline, or above whatever
+/// line runs beneath them, so no line strikes through them. A side whose
+/// line would lift them out of the chart is passed over. Where neither
+/// side will do, as in a popover, they stay on the baseline inside the
+/// chart.
+fn run_out_label(plot: Plot, size: Size, data: &UsageChartData, marker: f32, width: f32) -> Point {
+    const GAP: f32 = 6.0;
+    let baseline = plot.y(0.0);
+    let mut uprights: Vec<(f32, f32)> = Vec::new();
+    let now = plot.x(data.now);
+    if now >= plot.area.x && now <= plot.area.x + plot.area.width {
+        uprights.push((now, now));
+    }
+    // The central projection only falls, but where a window resets.
+    uprights.extend(
+        data.projected
+            .windows(2)
+            .filter(|pair| pair[1].1 > pair[0].1)
+            .map(|pair| (plot.x(pair[0].0), plot.x(pair[1].0))),
+    );
+    let inside = |x: f32| x >= 0.0 && x + width <= size.width;
+    let clear = |x: f32| {
+        inside(x)
+            && !uprights
+                .iter()
+                .any(|&(from, to)| to >= x - 2.0 && from <= x + width + 2.0)
+    };
+    // The highest any drawn line reaches across the span from `x`.
+    let top = |x: f32| {
+        std::iter::once(data.projected.as_slice())
+            .chain(data.observed.iter().map(Vec::as_slice))
+            .flat_map(|line| line.windows(2))
+            .filter_map(|pair| {
+                let (from, to) = (plot.point(pair[0]), plot.point(pair[1]));
+                let (low, high) = (from.x.max(x), to.x.min(x + width));
+                (low <= high).then(|| {
+                    let at = |edge: f32| {
+                        let run = to.x - from.x;
+                        if run <= f32::EPSILON {
+                            from.y.min(to.y)
+                        } else {
+                            from.y + (to.y - from.y) * (edge - from.x) / run
+                        }
+                    };
+                    at(low).min(at(high))
+                })
+            })
+            .fold(f32::INFINITY, f32::min)
+    };
+    let right = marker + GAP;
+    let left = marker - GAP - width;
+    let ceiling = plot.area.y + LABEL_SIZE;
+    [right, left]
+        .into_iter()
+        .filter(|x| clear(*x))
+        .map(|x| Point::new(x, (baseline - GAP).min(top(x) - 4.0)))
+        .find(|at| at.y >= ceiling)
+        .unwrap_or_else(|| {
+            // On the baseline, a clear side still beats one that crosses.
+            let x = [right, left]
+                .into_iter()
+                .find(|x| clear(*x))
+                .unwrap_or_else(|| {
+                    if inside(right) {
+                        right
+                    } else {
+                        left.clamp(0.0, (size.width - width).max(0.0))
+                    }
+                });
+            Point::new(x, baseline - GAP)
+        })
 }
 
 /// The line box of a readout's lines.
@@ -560,6 +634,60 @@ mod tests {
         assert_eq!(readout(&data, 1_050), Some((1_000, "b")));
         assert_eq!(readout(&data, 2_950), Some((3_000, "c")));
         assert_eq!(readout(&data, 2_000), None);
+    }
+
+    /// The run-out words keep clear of the projection climbing back at a
+    /// reset just after the marker, and of the line they would sit on.
+    #[test]
+    fn the_run_out_words_avoid_a_reset_and_sit_above_the_line() {
+        let size = Size::new(1_000.0, 160.0);
+        let data = UsageChartData {
+            start: 0,
+            end: 10_000,
+            now: 2_000,
+            // Draining to nothing at 7,000, then full again at 7,600.
+            projected: vec![
+                (2_000, 0.5),
+                (6_000, 0.1),
+                (7_000, 0.0),
+                (7_500, 0.0),
+                (7_600, 1.0),
+                (10_000, 0.6),
+            ],
+            ..UsageChartData::default()
+        };
+        let plot = Plot::new(size, &data);
+        let marker = plot.x(7_000);
+        let width = 100.0;
+        let at = run_out_label(plot, size, &data, marker, width);
+        assert!(at.x + width < marker, "{at:?} left of the marker");
+        // Above the falling projection under it, not through it.
+        let under = plot.y(0.1).min(plot.y(0.0));
+        assert!(at.y < under, "{at:?} above {under}");
+
+        // With no reset in the way, they keep to the right, on the baseline.
+        let mut open = data.clone();
+        open.projected.truncate(4);
+        let at = run_out_label(plot, size, &open, marker, width);
+        assert!(at.x > marker);
+        assert_eq!(at.y, plot.y(0.0) - 6.0);
+
+        // Where the line over the clear side would lift them out of the
+        // chart, they keep to the baseline instead.
+        let mut high = data.clone();
+        high.observed = vec![vec![(6_000, 1.0), (6_900, 1.0)]];
+        let at = run_out_label(plot, size, &high, marker, width);
+        assert_eq!(at.y, plot.y(0.0) - 6.0, "{at:?}");
+        // Still on the side clear of the reset.
+        assert!(at.x + width < marker, "{at:?}");
+
+        // In a chart too narrow for either side to be clear, they stay
+        // inside it, on the baseline.
+        let narrow = Size::new(200.0, 80.0);
+        let plot = Plot::new(narrow, &data);
+        let at = run_out_label(plot, narrow, &data, plot.x(7_000), width);
+        assert!(at.x >= 0.0 && at.x + width <= narrow.width, "{at:?}");
+        assert_eq!(at.y, plot.y(0.0) - 6.0);
     }
 
     #[test]

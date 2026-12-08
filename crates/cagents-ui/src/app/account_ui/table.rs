@@ -1203,9 +1203,11 @@ fn group<'a>(
     if (count > 0 || !logins.is_empty()) && !layout.stacked {
         lines.push(column_titles(layout, provider, &pools));
     }
+    // Resolved once for the group, as it takes a look over every account.
+    let starts = app.starts_new_work(provider);
     for account in &rows {
         lines.push(design::horizontal_rule());
-        lines.push(row(app, account, layout, &pools, project));
+        lines.push(row(app, account, layout, &pools, project, starts.as_ref()));
     }
     for login in logins {
         lines.push(design::horizontal_rule());
@@ -1394,6 +1396,7 @@ fn row<'a>(
     layout: &Layout,
     pools: &[&str],
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+    starts: Option<&StartsNewWork>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
     let now = state.now_ms;
@@ -1500,14 +1503,14 @@ fn row<'a>(
         .collect::<Vec<_>>();
     let content = if layout.stacked {
         stacked_row(
-            account_cell(app, account, project),
+            account_cell(app, account, project, starts),
             cells,
             pools,
             actions(app, account, now, project),
         )
     } else {
         line(
-            account_cell(app, account, project),
+            account_cell(app, account, project, starts),
             cells.into_iter().map(|(_, cell)| cell).collect(),
             actions(app, account, now, project),
             ROW_HEIGHT,
@@ -1607,6 +1610,7 @@ fn account_cell<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
+    starts: Option<&StartsNewWork>,
 ) -> Element<'a, Message> {
     let state = &app.account_ui;
     // A login whose records disagree is listed by the address it reports,
@@ -1630,16 +1634,12 @@ fn account_cell<'a>(
         None => crate::ui_controls::fade_text(row_name.clone()).into(),
     };
     let mut badges: Vec<Element<'a, Message>> = Vec::new();
-    let several = state
-        .of(account.account.provider)
-        .filter(|other| listed(state, other))
-        .take(2)
-        .count()
-        > 1;
-    if several && state.registry.is_default(&account.account) && renaming.is_none() {
-        badges.push(crate::ui_controls::badge(
-            "Default",
-            design::Tone::Themed(design::muted_color),
+    if let Some((label, why)) = starts.and_then(|starts| starts.tag(&account.id))
+        && renaming.is_none()
+    {
+        badges.push(crate::interaction::tooltip(
+            crate::ui_controls::badge(label, design::Tone::Themed(design::muted_color)),
+            why,
         ));
     }
     if let Some((_, _, repository)) = project
@@ -1693,10 +1693,11 @@ fn account_cell<'a>(
         }
     }
     if account.account.is_system() {
-        subtitle.push(format!(
-            "{}'s own login",
-            probe::cli_name(account.account.provider)
-        ));
+        let own = format!("{}'s own login", probe::cli_name(account.account.provider));
+        // An unnamed system login is already named for where it lives.
+        if row_name != own {
+            subtitle.push(own);
+        }
     } else if account.account.is_linked()
         && let Some(home) = account.account.resolved_home()
     {
@@ -2190,7 +2191,11 @@ fn menu<'a>(
     } else {
         let binds_shells = account::home_variable(account.account.provider).is_some();
         let mut items: Vec<Element<'a, Message>> = Vec::new();
-        if state.login_conflict(account).is_none() && !state.registry.is_default(&account.account) {
+        // While cagents chooses the account, the one it starts on can still
+        // be set as the default, to stay on it.
+        let chosen_default = state.registry.is_default(&account.account)
+            && !state.registry.automatic(account.account.provider);
+        if state.login_conflict(account).is_none() && !chosen_default {
             items.push(
                 crate::ui_controls::popover_item(
                     Icon::Check,
@@ -2817,7 +2822,7 @@ pub(in crate::app) mod tests {
         assert_eq!(keys(Sort::Headroom), [2, 3, 1, 0]);
         assert_eq!(keys(Sort::Reset), [3, 1, 2, 0]);
         // Every managed account is "Claude account" until it is named or
-        // its address is known; the system account is "System default".
+        // its address is known; the system account is named for its CLI.
         assert_eq!(keys(Sort::Name)[0], 1);
         assert_eq!(*keys(Sort::Name).last().unwrap(), 0);
     }
@@ -2917,7 +2922,8 @@ pub(in crate::app) mod tests {
                     .iter()
                     .filter_map(|node| node.node().label())
                     .collect::<Vec<_>>();
-                assert!(labels.contains(&"System default"), "{provider:?} {width}");
+                let own = format!("{}'s own login", probe::cli_name(provider));
+                assert!(labels.contains(&own.as_str()), "{provider:?} {width}");
                 assert!(labels.contains(&"Other account"), "{provider:?} {width}");
                 assert_eq!(
                     labels
@@ -2928,17 +2934,20 @@ pub(in crate::app) mod tests {
                     1,
                     "{provider:?} {width}: both listed rows preserve the selected default"
                 );
-                let login = format!("{}'s own login", probe::cli_name(provider));
-                // Every width explains the failure beneath the row and keeps
-                // the account's original login context.
+                // Every width explains the failure beneath the row, and the
+                // row named for its login is not told so twice.
                 assert!(
                     labels.contains(
                         &"Last check failed: The provider returned no usable quota. Use Check now to try again."
                     ),
                     "{provider:?} {width}: {labels:?}"
                 );
-                assert!(
-                    labels.iter().any(|label| label.contains(login.as_str())),
+                assert_eq!(
+                    labels
+                        .iter()
+                        .filter(|label| label.contains(own.as_str()))
+                        .count(),
+                    1,
                     "{provider:?} {width}: {labels:?}"
                 );
                 assert_eq!(
@@ -3036,7 +3045,7 @@ pub(in crate::app) mod tests {
                 app.account_ui.table.rename = renaming.then(|| (id.clone(), label.clone()));
                 let account = app.account_ui.account(&id).unwrap();
                 let mut ui = UserInterface::build(
-                    account_cell(&app, account, None),
+                    account_cell(&app, account, None, None),
                     Size::new(500.0, 200.0),
                     Cache::new(),
                     &mut renderer,
@@ -3089,6 +3098,7 @@ pub(in crate::app) mod tests {
                 app.account_ui.account(id).unwrap(),
                 &layout(width),
                 &[],
+                None,
                 None,
             );
             let mut tree = Tree::new(element.as_widget());
@@ -3327,7 +3337,7 @@ pub(in crate::app) mod tests {
         let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
         let element = widget::column::with_children(vec![
             column_titles(&layout, account.account.provider, &pools),
-            row(app, account, &layout, &pools, None),
+            row(app, account, &layout, &pools, None, None),
         ])
         .into();
         rendered_texts(element, width.min(MAX_WIDTH) - 2.0 * GUTTER)
@@ -4043,6 +4053,62 @@ pub(in crate::app) mod tests {
         let shown = texts(&app);
         assert!(
             !shown.iter().any(|text| text.starts_with("Most to spare")),
+            "{shown:?}"
+        );
+    }
+
+    /// The account new work starts on is tagged for how it was chosen: a
+    /// default the reader set, or the one cagents starts on while it
+    /// chooses, so neither reads as the advice beside it.
+    #[test]
+    fn the_account_new_work_starts_on_says_who_chose_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let first = app.account_ui.add_managed_fixture(Provider::Claude, 401);
+        app.account_ui.add_managed_fixture(Provider::Claude, 402);
+        let texts = |app: &Cagents| {
+            let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+            rendered_texts(
+                group(app, Provider::Claude, &layout, None),
+                1_400.0 - 2.0 * GUTTER,
+            )
+        };
+
+        // While cagents chooses, the system login it starts on is tagged
+        // for that, and no account reads as a default.
+        let system = Account::system(Provider::Claude).id();
+        // Listed, as a system login is once its CLI reports usage.
+        app.account_ui
+            .account_mut(&system)
+            .unwrap()
+            .usage_for_test()
+            .present = true;
+        assert_eq!(app.default_account(Provider::Claude).id(), system);
+        let starts = app.starts_new_work(Provider::Claude).unwrap();
+        assert_eq!(
+            starts.tag(&system).map(|(label, _)| label),
+            Some("Used for new chats")
+        );
+        assert!(starts.tag(&first).is_none());
+        let shown = texts(&app);
+        assert!(!shown.contains(&"Default".to_owned()), "{shown:?}");
+        assert!(
+            shown.contains(&"Used for new chats".to_owned()),
+            "{shown:?}"
+        );
+
+        let mut registry = app.account_ui.registry.clone();
+        registry.set_default(&app.account_ui.account(&first).unwrap().account);
+        app.account_ui.set_registry(registry);
+        let starts = app.starts_new_work(Provider::Claude).unwrap();
+        assert_eq!(starts.tag(&first).map(|(label, _)| label), Some("Default"));
+        let shown = texts(&app);
+        assert_eq!(
+            shown.iter().filter(|text| *text == "Default").count(),
+            1,
+            "{shown:?}"
+        );
+        assert!(
+            !shown.contains(&"Used for new chats".to_owned()),
             "{shown:?}"
         );
     }
