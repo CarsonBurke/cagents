@@ -169,9 +169,14 @@ impl Cagents {
     }
 
     /// What a pane that waits to rejoin says, in place of its failure.
+    /// What a waiting pane, and its tab's tip, say it waits for.
+    pub(super) fn terminal_rejoin_title(&self) -> String {
+        format!("Waiting for {}", device_name())
+    }
+
     pub(super) fn terminal_rejoin_view(&self) -> Element<'_, Message> {
         let name = device_name();
-        let title = format!("Waiting for {name}");
+        let title = self.terminal_rejoin_title();
         let caption = format!(
             "This terminal reconnects once {name} is back. Anything running in it may still be running there."
         );
@@ -562,11 +567,20 @@ mod tests {
             !app.terminal_waits_to_rejoin(card),
             "reachable: Retry is the reader's"
         );
+        let mark = |app: &Cagents| app.tab_status(card, "Starting").map(|status| status.mark);
+        assert_eq!(mark(&app), Some(super::super::chrome_ui::TabMark::Warning));
 
         // The daemon goes away: the pane waits, and a look is armed.
         let armed = Instant::now();
         unreachable(&mut app);
         assert!(app.terminal_waits_to_rejoin(card));
+        // Its tab keeps the terminal's own mark rather than a warning, and
+        // its tip says what it waits for, as the pane does.
+        let waiting = app
+            .tab_status(card, "Starting")
+            .expect("a waiting tab says so");
+        assert_eq!(waiting.mark, super::super::chrome_ui::TabMark::Own);
+        assert_eq!(waiting.label, app.terminal_rejoin_title());
         let first = app.rejoining_terminals.due.expect("a look is armed");
         assert!(first >= armed + AGAIN[0] && first <= Instant::now() + AGAIN[0]);
 
