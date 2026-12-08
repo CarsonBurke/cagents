@@ -751,7 +751,7 @@ pub enum Action {
     ImageNext(images::ViewerHost, bool),
     /// The whole picture the viewer the host shows, opened as the given
     /// serial, read for the entry the string names.
-    ViewerLoaded(images::ViewerHost, u64, String, images::Loaded),
+    ViewerLoaded(images::ViewerHost, u64, String, images::Viewed),
     ResumeImageViewer(Target, u64),
     ImageFit(images::ViewerHost),
     /// One step in (`true`) or out about the viewer's center.

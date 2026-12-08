@@ -374,7 +374,7 @@ impl Scope {
                 // Release the previous transfer before opening a new file.
                 *self.shared.image.lock().unwrap() = None;
                 let bytes = chat::attachment_assets::read(reference, api::MAX_DOWNLOAD_IMAGE_BYTES)
-                    .map_err(|message| error(api::ErrorCode::Unavailable, &message))?;
+                    .map_err(|failure| error(api::ErrorCode::Unavailable, &failure.to_string()))?;
                 ImageTransfer {
                     watch: self.identity,
                     id: Uuid::new_v4(),

@@ -671,6 +671,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::ReadImageAsset { reference } => {
             crate::chat::attachment_assets::read(&reference, MAX_DEVICE_IMAGE_BYTES)
                 .map(Reply::Image)
+                .map_err(String::from)
         }
         Operation::ImageAssetSizes(references) => {
             crate::chat::attachment_assets::sizes(&references).map(Reply::ImageAssetSizes)

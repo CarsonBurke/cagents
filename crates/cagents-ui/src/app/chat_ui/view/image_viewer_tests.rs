@@ -13,6 +13,16 @@ use keyboard::key::Named;
 /// shows already and so in the same gallery, returning their item ids and the
 /// pixels each is drawn with.
 fn show_images(runtime: &mut Runtime, count: u8) -> Vec<(String, iced::advanced::image::Id)> {
+    show_images_stored(runtime, count, false)
+}
+
+/// As [`show_images`], with each image the app's own stored one when
+/// `stored`, its digest its index.
+fn show_images_stored(
+    runtime: &mut Runtime,
+    count: u8,
+    stored: bool,
+) -> Vec<(String, iced::advanced::image::Id)> {
     let shown = runtime
         .snapshot
         .items
@@ -25,7 +35,14 @@ fn show_images(runtime: &mut Runtime, count: u8) -> Vec<(String, iced::advanced:
             let content = ItemContent::Image {
                 path: format!("/fixture/image-{index}.png"),
                 description: format!("Chart {index}"),
-                reference: None,
+                reference: stored.then(|| chat::ImageReference {
+                    id: uuid::Uuid::new_v4(),
+                    number: u64::from(index) + 1,
+                    device: uuid::Uuid::new_v4(),
+                    name: format!("image-{index}.png"),
+                    sha256: format!("{index:064x}"),
+                    extension: "png".into(),
+                }),
             };
             let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![index, 0, 0, 255]);
             let item = Arc::new(chat::Item {
@@ -358,6 +375,80 @@ fn step(app: &mut Cagents, target: Target, steps: usize) -> Option<images::Image
     shown(app, target)
 }
 
+/// An Open that finds a stored image's copy gone withholds it from other
+/// apps in the viewer showing it, as the transcript changes around it and
+/// the reader browses away and back, until a read finds it.
+#[test]
+fn a_stored_image_that_could_not_be_opened_stays_withheld() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("session"));
+    let target = chat_runtime(&app, card).target;
+    let host = ViewerHost::Pane(target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    runtime.visible.store(true, Ordering::Relaxed);
+    let images = show_images_stored(runtime, 2, true);
+    drop(app.update(Message::ChatUi(Action::OpenImage(
+        target,
+        images[0].0.clone().into(),
+    ))));
+    let external = |app: &Cagents| app.image_viewer(host).unwrap().external();
+    let Some(External::Stored { reference, .. }) = external(&app) else {
+        panic!("a stored image opens in another app");
+    };
+    drop(app.stored_image_kept(
+        "Image 1".into(),
+        reference.clone(),
+        Err(images::StoredCopyFailure::Unreadable(
+            images::Unreadable::missing("Image 1"),
+        )),
+    ));
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some(
+            "Couldn't open Image 1 in another app. Its stored copy is missing or has changed. Attach the image again."
+        )
+    );
+    assert_eq!(
+        app.status
+            .as_ref()
+            .and_then(|notice| notice.details.as_deref()),
+        None,
+        "the store's words would only repeat it"
+    );
+    assert_eq!(external(&app), None, "Open is withheld at once");
+    // The other image still opens.
+    step(&mut app, target, 1);
+    assert!(matches!(external(&app), Some(External::Stored { .. })));
+    // A picture joining the gallery rebuilds the entries it doesn't show,
+    // the unreadable one from the transcript's whole preview, which is no
+    // read of its stored copy.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.cache.get_mut(&images[0].0).unwrap().image_whole = true;
+    show_images_stored(runtime, 1, true);
+    images::sync(runtime);
+    assert_eq!(app.image_viewer(host).unwrap().position(), (2, 3));
+    // Back on it, a read starts again, and Open waits for what it finds.
+    named(&mut app, Named::ArrowLeft, false);
+    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 3));
+    assert_eq!(external(&app), None);
+    let (serial, reading) = app.image_viewer(host).unwrap().awaiting();
+    assert!(
+        serial != 0 && reading == images[0].0,
+        "its stored copy is read again despite the whole preview"
+    );
+    // An open that does read it offers it again.
+    drop(app.stored_image_kept(
+        "Image 1".into(),
+        reference.clone(),
+        Ok(PathBuf::from("/fixture/copy.png")),
+    ));
+    assert!(matches!(
+        external(&app),
+        Some(External::Stored { reference: offered, .. }) if offered == reference
+    ));
+}
+
 /// A reply's image usually finishes decoding after the snapshot that brought
 /// it. It joins the open viewer's gallery at once, so the count and the steps
 /// don't change under the reader, and shows as loading until its pixels
@@ -523,16 +614,19 @@ fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
     assert_ne!(serial, resume);
     assert_eq!(shown_item, item);
 
-    drop(app.handle_chat_ui(Action::ViewerLoaded(
-        host,
-        resume,
-        item.clone(),
-        images::Loaded::Ready(iced::widget::image::Handle::from_rgba(
-            1,
-            1,
-            vec![255, 0, 0, 255],
+    drop(
+        app.handle_chat_ui(Action::ViewerLoaded(
+            host,
+            resume,
+            item.clone(),
+            images::Loaded::Ready(iced::widget::image::Handle::from_rgba(
+                1,
+                1,
+                vec![255, 0, 0, 255],
+            ))
+            .into(),
         )),
-    )));
+    );
     assert_eq!(shown(&app, target), None);
 
     let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![32, 128, 0, 255]);
@@ -541,7 +635,7 @@ fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
         host,
         serial,
         item,
-        images::Loaded::Ready(handle),
+        images::Loaded::Ready(handle).into(),
     )));
     assert_eq!(
         shown(&app, target),
@@ -569,7 +663,7 @@ fn a_whole_picture_waiting_for_memory_displaces_other_panes_previews_first() {
         host,
         serial,
         id,
-        images::Loaded::Deferred(images::Pressure::on_pixels(4)),
+        images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
     ))));
     assert!(
         chat_runtime(&app, other).cache[&elsewhere].image.is_none(),
@@ -962,6 +1056,27 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
         ));
         let (_, disabled, _) = find(&buttons(&attachment, runtime.target), "Open in another app");
         assert!(!disabled, "a stored image opens in another app");
+        // One whose stored copy the viewer couldn't read couldn't be given
+        // to another app either, and the control says why.
+        let mut unreadable = attachment;
+        let aside = stored.path.with_extension("aside");
+        std::fs::rename(&stored.path, &aside).unwrap();
+        unreadable.read_again_here();
+        assert!(unreadable.external().is_none());
+        let (_, disabled, description) =
+            find(&buttons(&unreadable, runtime.target), "Open in another app");
+        assert!(disabled);
+        assert_eq!(
+            description.as_deref(),
+            Some("Its stored copy is missing or has changed")
+        );
+        let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Copy image");
+        assert!(disabled);
+        // Once a read finds it again, it opens in another app again.
+        std::fs::rename(&aside, &stored.path).unwrap();
+        unreadable.read_again_here();
+        let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Open in another app");
+        assert!(!disabled);
     });
     // A draft's image with no stored copy has only the draft's path, which
     // it hands to no other app, and the control says so instead of looking

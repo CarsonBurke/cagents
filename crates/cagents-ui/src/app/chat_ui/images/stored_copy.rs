@@ -23,14 +23,66 @@ const PART: &str = ".part";
 /// Reads the stored image `reference` names, on the device this window
 /// works on when `remote`, and keeps a copy for the system's opener. Blocks;
 /// answers the copy's path, or why there is none.
-pub(super) fn keep(reference: &chat::ImageReference, remote: bool) -> Result<PathBuf, String> {
-    reference.validate()?;
-    let bytes = managed_bytes(reference, remote, crate::device_service::request)?;
+pub(super) fn keep(reference: &chat::ImageReference, remote: bool) -> Result<PathBuf, Failure> {
+    let bytes = managed_bytes(reference, remote, crate::device_service::request)
+        .map_err(Failure::Unreadable)?;
     let directory = crate::instance::project_dirs()
-        .ok_or("This computer has no cache folder to keep a copy in.")?
+        .ok_or_else(|| Failure::Cache("This computer has no cache folder.".into()))?
         .cache_dir()
         .join(DIRECTORY);
     keep_in(&directory, reference, &bytes, SystemTime::now())
+}
+
+/// Why a stored image wasn't kept for another app to open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Its stored copy couldn't be read.
+    Unreadable(Unreadable),
+    /// It is larger than the most an image may be, in bytes.
+    TooLarge(usize),
+    /// What was read isn't the image the conversation stored.
+    Altered,
+    /// What was read is in no format another app is given.
+    NotImage,
+    /// This computer's cache couldn't keep the copy, as the filesystem said.
+    Cache(String),
+    /// The copy stopped before it finished, as the runtime said.
+    Stopped(String),
+}
+
+impl Failure {
+    /// Why, in a sentence that doesn't name the image and has no full stop,
+    /// to follow a notice that names it.
+    pub(in crate::app) fn reason(&self) -> String {
+        match self {
+            Self::Unreadable(unreadable) => unreadable.reason(),
+            Self::TooLarge(limit) => format!(
+                "It's larger than the {} MiB an image may be",
+                limit.div_ceil(1024 * 1024)
+            ),
+            Self::Altered => "It doesn't match the image the conversation stored".into(),
+            Self::NotImage => "It isn't a PNG, JPEG, GIF or WebP image".into(),
+            Self::Cache(_) => "This computer's cache couldn't keep a copy".into(),
+            Self::Stopped(_) => "The copy stopped before it finished".into(),
+        }
+    }
+    /// What the person can do about it, as a sentence with no full stop.
+    pub(in crate::app) fn recovery(&self) -> Option<&'static str> {
+        match self {
+            Self::Unreadable(unreadable) => unreadable.recovery(),
+            Self::Altered => Some("Attach the image again"),
+            _ => None,
+        }
+    }
+    /// What the store, device, filesystem or runtime said, for a notice's
+    /// details, when it says more than the reason.
+    pub(in crate::app) fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Unreadable(unreadable) => unreadable.detail(),
+            Self::Cache(detail) | Self::Stopped(detail) => Some(detail),
+            Self::TooLarge(_) | Self::Altered | Self::NotImage => None,
+        }
+    }
 }
 
 /// Keeps `bytes`, the stored image `reference` names, as a read-only copy
@@ -43,29 +95,24 @@ fn keep_in(
     reference: &chat::ImageReference,
     bytes: &[u8],
     now: SystemTime,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Failure> {
     use sha2::Digest;
-    let limit = crate::device_service::MAX_DEVICE_IMAGE_BYTES;
-    if bytes.len() > limit {
-        return Err(format!(
-            "It is larger than the {} MiB an image may be.",
-            limit / (1024 * 1024)
-        ));
+    if bytes.len() > MAX_STORED_IMAGE_BYTES {
+        return Err(Failure::TooLarge(MAX_STORED_IMAGE_BYTES));
     }
     let digest = format!("{:x}", sha2::Sha256::digest(bytes));
     if digest != reference.sha256 {
-        return Err("It doesn't match the image the conversation stored.".into());
+        return Err(Failure::Altered);
     }
     let extension = match image::guess_format(bytes) {
         Ok(image::ImageFormat::Png) => "png",
         Ok(image::ImageFormat::Jpeg) => "jpg",
         Ok(image::ImageFormat::Gif) => "gif",
         Ok(image::ImageFormat::WebP) => "webp",
-        _ => return Err("It isn't a PNG, JPEG, GIF or WebP image.".into()),
+        _ => return Err(Failure::NotImage),
     };
-    let storage = |error: std::io::Error| {
-        format!("Couldn't keep a copy in {}: {error}.", directory.display())
-    };
+    let storage =
+        |error: std::io::Error| Failure::Cache(format!("{}: {error}", directory.display()));
     crate::secure_file::prepare_private_directory(directory).map_err(storage)?;
     let copy = directory.join(format!("{digest}.{extension}"));
     // Opened again: kept as long again as a new copy would be. Refreshed
@@ -286,28 +333,25 @@ mod tests {
         let (bytes, reference) = picture(3);
         let mut altered = bytes.clone();
         *altered.last_mut().unwrap() ^= 1;
-        assert!(
-            keep_in(&directory, &reference, &altered, now)
-                .unwrap_err()
-                .contains("doesn't match")
+        assert_eq!(
+            keep_in(&directory, &reference, &altered, now),
+            Err(Failure::Altered)
         );
         let text = b"not an image".to_vec();
-        assert!(
-            keep_in(&directory, &super::tests::reference(&text), &text, now)
-                .unwrap_err()
-                .contains("isn't a PNG")
+        assert_eq!(
+            keep_in(&directory, &super::tests::reference(&text), &text, now),
+            Err(Failure::NotImage)
         );
         let mut oversized = bytes.clone();
-        oversized.resize(crate::device_service::MAX_DEVICE_IMAGE_BYTES + 1, 0);
-        assert!(
+        oversized.resize(MAX_STORED_IMAGE_BYTES + 1, 0);
+        assert_eq!(
             keep_in(
                 &directory,
                 &super::tests::reference(&oversized),
                 &oversized,
                 now
-            )
-            .unwrap_err()
-            .contains("larger than")
+            ),
+            Err(Failure::TooLarge(MAX_STORED_IMAGE_BYTES))
         );
         assert!(!directory.exists(), "nothing refused is written");
     }
