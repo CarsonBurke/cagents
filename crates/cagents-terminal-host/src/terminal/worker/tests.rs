@@ -2919,8 +2919,8 @@ fn independent_viewport_reads_share_a_window_until_the_parser_changes() {
         .collect::<String>();
     worker.process_output(history.into_bytes());
 
-    let lone = read_worker_viewport(&mut worker, Some(3), 18, false);
-    let again = read_worker_viewport(&mut worker, Some(3), 18, false);
+    let lone = read_worker_viewport(&mut worker, None, 18, false);
+    let again = read_worker_viewport(&mut worker, None, 18, false);
     assert_eq!(lone, again);
     assert!(!Arc::ptr_eq(&lone, &again));
 
@@ -2948,6 +2948,70 @@ fn independent_viewport_reads_share_a_window_until_the_parser_changes() {
     assert!(cleared.scroll.total < first.scroll.total);
     assert_eq!(cleared, independent);
     assert!(!Arc::ptr_eq(&first.lines[0], &cleared.lines[0]));
+    worker.run();
+}
+
+#[test]
+fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_and_resize() {
+    let (mut worker, _) = capture_worker();
+    worker.process_output(
+        (0..640)
+            .map(|row| format!("\x1b[31moutput row {row:03}\x1b[0m\r\n"))
+            .collect::<String>()
+            .into_bytes(),
+    );
+    let offset = Some(100);
+    let first = read_worker_viewport(&mut worker, offset, 24, false);
+    assert!(first.scroll.max_offset() >= 600);
+    worker.process_output(b"output continues\r\n".to_vec());
+    let next = read_worker_viewport(&mut worker, offset, 24, false);
+    assert!(next.generation > first.generation);
+    assert!(next.scroll.total > first.scroll.total);
+    assert!(
+        first
+            .lines
+            .iter()
+            .zip(next.lines.iter())
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+    );
+
+    worker.process_output(b"\x1b]4;1;#123456\x07".to_vec());
+    let recolored = read_worker_viewport(&mut worker, offset, 24, false);
+    assert_ne!(
+        next.lines[0].cells[0].foreground,
+        recolored.lines[0].cells[0].foreground
+    );
+    let resized_size = TerminalSize {
+        columns: 40,
+        rows: 20,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    };
+    present(&worker);
+    worker.resize(resized_size);
+    let resized = read_worker_viewport(&mut worker, offset, 20, false);
+    let base = worker.published.snapshot.load_full();
+    assert_eq!(resized.columns, 40);
+    assert!(resized.generation > recolored.generation);
+    assert_eq!(
+        resized,
+        visual::capture_viewport(&worker.terminal, &base, offset, 20).unwrap()
+    );
+
+    // An in-band erase can replace every row at the same absolute offsets
+    // before the next presentation ever sees the smaller scrollback.
+    let replacement = (0..640)
+        .map(|row| format!("replacement row {row:03}\r\n"))
+        .collect::<String>();
+    worker.process_output(format!("\x1b[3J{replacement}").into_bytes());
+    let replaced = read_worker_viewport(&mut worker, offset, 20, false);
+    let base = worker.published.snapshot.load_full();
+    assert_eq!(replaced.scroll.offset, resized.scroll.offset);
+    assert_ne!(replaced.lines, resized.lines);
+    assert_eq!(
+        replaced,
+        visual::capture_viewport(&worker.terminal, &base, offset, 20).unwrap()
+    );
     worker.run();
 }
 

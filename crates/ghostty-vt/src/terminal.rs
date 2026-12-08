@@ -144,6 +144,19 @@ impl<'cb> Terminal<'cb> {
         Ok(unsafe { GridRef::from_raw(grid_ref) })
     }
 
+    /// Tracks a scrollback row across updates to the terminal.
+    pub fn track_history_row(&self, row: u32) -> Result<TrackedHistoryRow> {
+        let point = Point::History(PointCoordinate { x: 0, y: row });
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: The terminal is live and the output is writable.
+        from_result(unsafe {
+            ffi::ghostty_terminal_grid_ref_track(self.as_raw(), point.into(), &raw mut raw)
+        })?;
+        Ok(TrackedHistoryRow(
+            NonNull::new(raw).ok_or(Error::InvalidValue)?,
+        ))
+    }
+
     /// Whether `mode` is set.
     pub fn mode(&self, mode: Mode) -> Result<bool> {
         let mut config = ffi::TerminalModeConfig {
@@ -381,6 +394,34 @@ impl From<Point> for ffi::Point {
                 coordinate: ffi::PointCoordinate { x, y },
             },
         }
+    }
+}
+
+/// An owned reference to a scrollback row. Ghostty updates its position
+/// when rows move and invalidates it when they are erased or evicted.
+pub struct TrackedHistoryRow(NonNull<ffi::TrackedGridRefImpl>);
+
+impl TrackedHistoryRow {
+    /// Its current position within the owning screen's scrollback, if any.
+    pub fn position(&self) -> Result<Option<u32>> {
+        let mut point = ffi::PointCoordinate { x: 0, y: 0 };
+        // SAFETY: The handle remains valid even if the owning terminal is
+        // gone. Ghostty then reports that the reference has no value.
+        let result = unsafe {
+            ffi::ghostty_tracked_grid_ref_point(
+                self.0.as_ptr(),
+                ffi::PointTag::HISTORY,
+                &raw mut point,
+            )
+        };
+        from_optional_result(result, point.y)
+    }
+}
+
+impl Drop for TrackedHistoryRow {
+    fn drop(&mut self) {
+        // SAFETY: This handle is uniquely owned and is freed only here.
+        unsafe { ffi::ghostty_tracked_grid_ref_free(self.0.as_ptr()) };
     }
 }
 

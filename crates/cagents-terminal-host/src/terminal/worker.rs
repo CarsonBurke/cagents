@@ -1934,7 +1934,8 @@ impl TerminalHandle {
     /// Until the worker has published a screen since, what it published is a
     /// hibernation marker, nothing, or the screen from before it was hidden.
     /// Such a read is answered on the worker, after the reveal queued ahead
-    /// of it. `share_rows` allows retention when several views are shown.
+    /// of it. `share_rows` also allows retaining active rows when several
+    /// views are shown.
     /// What `admit` returns is held only while the read is queued to
     /// the worker, not while it waits for the frame.
     pub fn viewport_snapshot_admitted<A>(
@@ -5045,6 +5046,7 @@ impl Worker {
         let parse_started =
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
+        self.viewport_cache.output_changed(&bytes);
         self.terminal.vt_write(&bytes);
         if let Some(history) = &self.crash_history {
             self.history_offset = self.history_offset.saturating_add(bytes.len());
@@ -5069,7 +5071,7 @@ impl Worker {
         }
 
         self.drain_effects();
-        self.publish_snapshot(false);
+        self.mark_capture_dirty(false);
     }
 
     /// Returns true when shutdown was requested.
@@ -5691,6 +5693,7 @@ impl Worker {
             }
         }
         if size != self.applied_parser_size {
+            self.viewport_cache.clear();
             match self.terminal.resize(
                 size.columns,
                 size.rows,
@@ -5830,6 +5833,10 @@ impl Worker {
         // Even a mutation outside the published viewport can change an
         // independent read without advancing the visible generation.
         self.viewport_cache.clear();
+        self.mark_capture_dirty(force);
+    }
+
+    fn mark_capture_dirty(&mut self, force: bool) {
         self.capture_dirty = true;
         self.force_capture |= force;
         self.capture_if_ready();
@@ -5906,15 +5913,20 @@ impl Worker {
             return;
         }
         let base = self.published.snapshot.load_full();
+        let reuse_published = self
+            .visual
+            .as_ref()
+            .is_some_and(|visual| visual.can_reuse_published_rows(&base));
         for request in std::mem::take(&mut self.viewport_reads) {
             let rows = request.rows.unwrap_or(base.rows);
-            let result = if request.share_rows {
-                self.viewport_cache
-                    .capture(&self.terminal, &base, request.offset, rows)
-            } else {
-                self.viewport_cache.clear();
-                visual::capture_viewport(&self.terminal, &base, request.offset, rows)
-            };
+            let result = self.viewport_cache.capture(
+                &self.terminal,
+                &base,
+                request.offset,
+                rows,
+                request.share_rows,
+                reuse_published,
+            );
             let _ = request
                 .reply
                 .send(result.map_err(|error| error.to_string()));

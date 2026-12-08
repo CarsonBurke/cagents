@@ -8,7 +8,8 @@ use std::{
 use ghostty_vt::{
     RenderState, Terminal,
     render::{CellIterator, CursorVisualStyle, Dirty, RowIterator},
-    style::{RgbColor as GhosttyRgb, Underline as GhosttyUnderline},
+    style::{Palette, RgbColor as GhosttyRgb, Underline as GhosttyUnderline},
+    terminal::TrackedHistoryRow,
 };
 
 use crate::terminal::{
@@ -29,6 +30,7 @@ pub(crate) struct VisualResources {
     rows: RowIterator,
     cells: CellIterator,
     previous: Option<Arc<RenderSnapshot>>,
+    published_rows_match_colors: bool,
     /// Reused across every cell of every capture. Ghostty appends the cluster
     /// to a caller-provided `String`; owning one keeps the per-cell cost at a
     /// memcpy into `CellText` instead of an allocate-and-free pair.
@@ -43,6 +45,7 @@ impl VisualResources {
             rows: RowIterator::new()?,
             cells: CellIterator::new()?,
             previous: None,
+            published_rows_match_colors: false,
             grapheme_scratch: String::new(),
             hyperlink_scratch: vec![0; 4096],
         })
@@ -237,8 +240,23 @@ impl VisualResources {
             lines: Arc::from(lines),
             detached: false,
         });
+        // A change to the default colors can publish without replacing every
+        // row. Those retained rows still carry their old resolved colors.
+        self.published_rows_match_colors = rebuild_all
+            || (self.published_rows_match_colors
+                && self.previous.as_ref().is_some_and(|previous| {
+                    previous.foreground == foreground && previous.background == background
+                }));
         self.previous = Some(Arc::clone(&owned));
         Ok(Some(owned))
+    }
+
+    pub(crate) fn can_reuse_published_rows(&self, base: &RenderSnapshot) -> bool {
+        self.published_rows_match_colors
+            && self
+                .previous
+                .as_deref()
+                .is_some_and(|previous| std::ptr::eq(previous, base))
     }
 }
 
@@ -305,13 +323,76 @@ struct ViewportCapture {
     /// Storage charged to each row, including inline cluster bytes.
     row_bytes: Vec<usize>,
     bytes: usize,
+    palette: Palette,
+    history_end: u64,
 }
 
-/// The last window read from the current parser state. An exact repeat
-/// shares the snapshot; a neighboring viewport can reuse its overlap.
+struct CachedViewport {
+    capture: ViewportCapture,
+    current: bool,
+    history: Option<HistorySpan>,
+}
+
+impl CachedViewport {
+    fn is_current(&self, base: &RenderSnapshot) -> bool {
+        self.current && self.capture.frame.generation == base.generation
+    }
+}
+
+struct HistorySpan {
+    first: TrackedHistoryRow,
+    last: TrackedHistoryRow,
+}
+
+impl HistorySpan {
+    fn track(terminal: &Terminal<'static>, capture: &ViewportCapture) -> Option<Self> {
+        let scroll = capture.frame.scroll;
+        let end = scroll.offset + scroll.len;
+        // Edits to a wide cell at the top of the active area can also edit
+        // its spacer in the newest history row.
+        if scroll.alternate_screen
+            || scroll.len == 0
+            || end >= capture.history_end
+            || terminal.has_failed_resize()
+            || terminal
+                .mode(ghostty_vt::terminal::Mode::ENABLE_MODE3)
+                .ok()?
+            || capture.frame.lines.iter().any(|line| has_file_links(line))
+        {
+            return None;
+        }
+        Some(Self {
+            first: terminal
+                .track_history_row(scroll.offset.try_into().ok()?)
+                .ok()?,
+            last: terminal
+                .track_history_row((end - 1).try_into().ok()?)
+                .ok()?,
+        })
+    }
+
+    fn start(&self, len: u64, history_end: u64) -> Option<u64> {
+        let start = u64::from(self.first.position().ok()??);
+        let last = u64::from(self.last.position().ok()??);
+        (start + len == last + 1 && last + 1 < history_end).then_some(start)
+    }
+}
+
+fn has_file_links(line: &RowSnapshot) -> bool {
+    // Localized file links may depend on the host name at capture time.
+    line.hyperlinks.iter().any(|span| {
+        span.uri
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+    })
+}
+
+/// A recent independent viewport. Exact repeats can share the snapshot and
+/// overlapping views can share rows. Older history can survive PTY output
+/// while Ghostty still tracks the same rows.
 #[derive(Default)]
 pub(crate) struct ViewportCache {
-    window: Option<ViewportCapture>,
+    window: Option<CachedViewport>,
     last_read: Option<Instant>,
 }
 
@@ -319,6 +400,20 @@ impl ViewportCache {
     pub(crate) fn clear(&mut self) {
         self.window = None;
         self.last_read = None;
+    }
+
+    pub(crate) fn output_changed(&mut self, bytes: &[u8]) {
+        if let Some(window) = &mut self.window {
+            // A DEC private mode sequence may reflow history via DECCOLM,
+            // even if a second command restores the original width. A
+            // pending sequence split across writes can change the width once,
+            // which the geometry check on the next read detects.
+            if window.history.is_none() || bytes.contains(&b'?') {
+                self.clear();
+            } else {
+                window.current = false;
+            }
+        }
     }
 
     pub(crate) fn expire_idle(&mut self, now: impl FnOnce() -> Instant) -> Option<Duration> {
@@ -338,21 +433,23 @@ impl ViewportCache {
         base: &RenderSnapshot,
         offset: Option<u64>,
         rows: u16,
+        share_rows: bool,
+        reuse_published: bool,
     ) -> Result<Arc<RenderSnapshot>, ghostty_vt::Error> {
         const MAX_BYTES: usize = 1024 * 1024;
         let rows = rows.clamp(1, 500);
-        let previous = self
-            .window
-            .as_ref()
-            .filter(|capture| capture.frame.generation == base.generation);
-        let prior_frame = previous.map(|capture| &capture.frame);
+        let previous = self.window.as_ref();
+        let prior_frame = previous
+            .filter(|window| window.is_current(base))
+            .map(|window| &window.capture.frame);
         if let Some(frame) = prior_frame.filter(|frame| frame.rows == rows)
             && viewport_offset(offset, frame.scroll.total, frame.scroll.len) == frame.scroll.offset
         {
             self.last_read = Some(Instant::now());
             return Ok(Arc::clone(frame));
         }
-        let capture = capture_viewport_rows::<true>(terminal, base, offset, rows, previous)?;
+        let capture =
+            capture_viewport_rows::<true>(terminal, base, offset, rows, previous, reuse_published)?;
         let covered = prior_frame.is_some_and(|frame| {
             frame.scroll.offset <= capture.frame.scroll.offset
                 && frame.scroll.offset + frame.scroll.len
@@ -361,11 +458,18 @@ impl ViewportCache {
         // A single normal-sized window helps multi-client readers without
         // keeping exceptional grids or large OSC links alive on idle workers.
         let frame = Arc::clone(&capture.frame);
-        if !covered && capture.bytes <= MAX_BYTES {
-            self.window = Some(capture);
-        }
-        if self.window.is_some() {
+        if covered {
             self.last_read = Some(Instant::now());
+        } else if capture.bytes <= MAX_BYTES {
+            let history = HistorySpan::track(terminal, &capture);
+            if share_rows || history.is_some() {
+                self.window = Some(CachedViewport {
+                    capture,
+                    current: true,
+                    history,
+                });
+                self.last_read = Some(Instant::now());
+            }
         }
         Ok(frame)
     }
@@ -385,7 +489,8 @@ pub(crate) fn capture_viewport(
     offset: Option<u64>,
     rows: u16,
 ) -> Result<Arc<RenderSnapshot>, ghostty_vt::Error> {
-    capture_viewport_rows::<false>(terminal, base, offset, rows, None).map(|capture| capture.frame)
+    capture_viewport_rows::<false>(terminal, base, offset, rows, None, false)
+        .map(|capture| capture.frame)
 }
 
 fn capture_viewport_rows<const RETAIN: bool>(
@@ -393,7 +498,8 @@ fn capture_viewport_rows<const RETAIN: bool>(
     base: &RenderSnapshot,
     offset: Option<u64>,
     rows: u16,
-    previous: Option<&ViewportCapture>,
+    previous: Option<&CachedViewport>,
+    reuse_published: bool,
 ) -> Result<ViewportCapture, ghostty_vt::Error> {
     use ghostty_vt::{
         style::StyleColor,
@@ -409,6 +515,10 @@ fn capture_viewport_rows<const RETAIN: bool>(
     snapshot.scroll.alternate_screen =
         terminal.active_screen()? == ghostty_vt::screen::Screen::Alternate;
     snapshot.scroll.offset = viewport_offset(offset, snapshot.scroll.total, snapshot.scroll.len);
+    let history_end = snapshot
+        .scroll
+        .total
+        .saturating_sub(u64::from(terminal.rows()?));
     let palette = terminal.color_palette()?;
     let foreground = terminal.fg_color()?.map(own_rgb).unwrap_or(base.foreground);
     let background = terminal.bg_color()?.map(own_rgb).unwrap_or(base.background);
@@ -424,7 +534,37 @@ fn capture_viewport_rows<const RETAIN: bool>(
     } else {
         Vec::new()
     };
-    let previous = previous.filter(|capture| capture.frame.columns == snapshot.columns);
+    let previous = previous.and_then(|window| {
+        let capture = &window.capture;
+        let frame = &capture.frame;
+        if frame.columns != snapshot.columns {
+            return None;
+        }
+        let start = if window.is_current(base) {
+            frame.scroll.offset
+        } else {
+            if snapshot.scroll.alternate_screen
+                || frame.foreground != foreground
+                || frame.background != background
+                || capture.palette != palette
+            {
+                return None;
+            }
+            window
+                .history
+                .as_ref()?
+                .start(frame.scroll.len, history_end)?
+        };
+        Some((start, capture))
+    });
+    // The visible worker has settled its capture before offering the base.
+    // Hidden reads may use older metadata, so they always read the parser.
+    let reuse_published = reuse_published
+        && base.columns == snapshot.columns
+        && base.scroll.total == snapshot.scroll.total
+        && base.scroll.alternate_screen == snapshot.scroll.alternate_screen
+        && base.foreground == foreground
+        && base.background == background;
     let mut row_bytes = Vec::with_capacity(lines.capacity());
     let mut graphemes = if RETAIN { Vec::new() } else { vec!['\0'; 32] };
     let mut text = String::new();
@@ -432,8 +572,8 @@ fn capture_viewport_rows<const RETAIN: bool>(
     let local_host = std::cell::OnceCell::new();
     for row in snapshot.scroll.offset..snapshot.scroll.offset + snapshot.scroll.len {
         if RETAIN {
-            if let Some((old, bytes)) = previous.and_then(|capture| {
-                let index = row.checked_sub(capture.frame.scroll.offset)? as usize;
+            if let Some((old, bytes)) = previous.and_then(|(start, capture)| {
+                let index = row.checked_sub(start)? as usize;
                 capture
                     .frame
                     .lines
@@ -442,6 +582,25 @@ fn capture_viewport_rows<const RETAIN: bool>(
             }) {
                 lines.push(Arc::clone(old));
                 row_bytes.push(*bytes);
+                continue;
+            }
+            if reuse_published
+                && let Some(line) = row
+                    .checked_sub(base.scroll.offset)
+                    .filter(|&index| index < base.scroll.len)
+                    .and_then(|index| base.lines.get(index as usize))
+                && line.cells.len() == usize::from(snapshot.columns)
+                && !has_file_links(line)
+                && !line.cells.iter().any(|cell| {
+                    // Selection is local to the rendered view. Ghostty also
+                    // exposes erased-cell backgrounds only in that view.
+                    cell.selected
+                        || (cell.text.as_str().is_empty() && cell.background != background)
+                })
+            {
+                let text_bytes = line.cells.iter().map(|cell| cell.text.as_str().len()).sum();
+                row_bytes.push(retained_row_bytes(line, text_bytes));
+                lines.push(Arc::clone(line));
                 continue;
             }
             if graphemes.is_empty() {
@@ -453,7 +612,7 @@ fn capture_viewport_rows<const RETAIN: bool>(
         let mut hyperlinks: Vec<HyperlinkSpan> = Vec::new();
         let mut wrapped = false;
         let mut has_hyperlink = false;
-        let mut bytes = size_of::<RowSnapshot>() + 2 * size_of::<usize>();
+        let mut text_bytes = 0usize;
         for column in 0..snapshot.columns {
             let reference = terminal.grid_ref(Point::Screen(PointCoordinate {
                 x: column,
@@ -480,7 +639,7 @@ fn capture_viewport_rows<const RETAIN: bool>(
             text.clear();
             text.extend(&graphemes[..length]);
             if RETAIN {
-                bytes = bytes.saturating_add(text.len());
+                text_bytes = text_bytes.saturating_add(text.len());
             }
             cells.push(CellSnapshot {
                 text: CellText::new(&text),
@@ -525,28 +684,19 @@ fn capture_viewport_rows<const RETAIN: bool>(
             }
         }
         localize_file_links(&mut hyperlinks, &local_host);
-        if RETAIN {
-            bytes = bytes.saturating_add(
-                cells.capacity() * size_of::<CellSnapshot>()
-                    + hyperlinks.capacity() * size_of::<HyperlinkSpan>(),
-            );
-            for span in &hyperlinks {
-                bytes = bytes.saturating_add(span.uri.capacity());
-            }
-            row_bytes.push(bytes);
-        }
-        lines.push(Arc::new(RowSnapshot {
+        let line = Arc::new(RowSnapshot {
             cells,
             wrapped,
             hyperlinks,
-        }));
+        });
+        if RETAIN {
+            row_bytes.push(retained_row_bytes(&line, text_bytes));
+        }
+        lines.push(line);
     }
     snapshot.lines = lines.into();
     if let Some(cursor) = &mut snapshot.cursor {
-        let absolute = terminal
-            .total_rows()?
-            .saturating_sub(terminal.rows()? as usize) as u64
-            + u64::from(terminal.cursor_y()?);
+        let absolute = history_end + u64::from(terminal.cursor_y()?);
         cursor.visible &= absolute >= snapshot.scroll.offset
             && absolute < snapshot.scroll.offset + snapshot.scroll.len;
         cursor.row = absolute.saturating_sub(snapshot.scroll.offset) as u16;
@@ -568,7 +718,21 @@ fn capture_viewport_rows<const RETAIN: bool>(
         frame: Arc::new(snapshot),
         row_bytes,
         bytes,
+        palette,
+        history_end,
     })
+}
+
+fn retained_row_bytes(line: &RowSnapshot, text_bytes: usize) -> usize {
+    let storage = size_of::<RowSnapshot>()
+        + 2 * size_of::<usize>()
+        + line.cells.capacity() * size_of::<CellSnapshot>()
+        + line.hyperlinks.capacity() * size_of::<HyperlinkSpan>();
+    line.hyperlinks
+        .iter()
+        .fold(storage.saturating_add(text_bytes), |bytes, span| {
+            bytes.saturating_add(span.uri.capacity())
+        })
 }
 
 #[cfg(test)]
@@ -590,9 +754,13 @@ mod tests {
         let mut visual = VisualResources::new().unwrap();
         let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
         let mut cache = ViewportCache::default();
-        let mut previous = cache.capture(&terminal, &live, Some(0), 100).unwrap();
+        let mut previous = cache
+            .capture(&terminal, &live, Some(0), 100, true, true)
+            .unwrap();
         for offset in 1..=48 {
-            let snapshot = cache.capture(&terminal, &live, Some(offset), 100).unwrap();
+            let snapshot = cache
+                .capture(&terminal, &live, Some(offset), 100, true, true)
+                .unwrap();
             assert_eq!(snapshot.scroll.offset, offset);
             assert!(Arc::ptr_eq(&previous.lines[99], &snapshot.lines[98]));
             previous = snapshot;
@@ -610,9 +778,91 @@ mod tests {
             cache.expire_idle(|| last_read + Duration::from_secs(2)),
             None
         );
-        let expired = cache.capture(&terminal, &live, Some(48), 100).unwrap();
+        let expired = cache
+            .capture(&terminal, &live, Some(48), 100, true, true)
+            .unwrap();
         assert_eq!(previous, expired);
         assert!(!Arc::ptr_eq(&previous, &expired));
+    }
+
+    #[test]
+    fn offset_viewport_reuses_published_rows_with_clusters_and_links() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 24,
+            rows: 4,
+            max_scrollback: 64,
+        })
+        .unwrap();
+        terminal
+            .set_default_fg_color(Some(GhosttyRgb {
+                r: 230,
+                g: 230,
+                b: 230,
+            }))
+            .unwrap();
+        terminal
+            .set_default_bg_color(Some(GhosttyRgb {
+                r: 10,
+                g: 10,
+                b: 10,
+            }))
+            .unwrap();
+        terminal.vt_write(b"old\r\nnew\r\n");
+        terminal.vt_write(
+            "\x1b[?2027h漢👩‍💻 \x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\\r\n\x1b[41m\x1b[K\x1b[0m\r\nlast"
+                .as_bytes(),
+        );
+        let mut visual = VisualResources::new().unwrap();
+        let live = visual.capture(&terminal, 1, true, None).unwrap().unwrap();
+        let offset = Some(live.scroll.offset.checked_sub(1).unwrap());
+        let history = capture_viewport(&terminal, &live, offset, 4).unwrap();
+        let shared = ViewportCache::default()
+            .capture(&terminal, &live, offset, 4, false, true)
+            .unwrap();
+        assert_eq!(shared, history);
+        assert!(!Arc::ptr_eq(&shared.lines[0], &live.lines[0]));
+        assert!(Arc::ptr_eq(&shared.lines[2], &live.lines[1]));
+        assert_eq!(shared.lines[2].cells[0].text, "漢");
+        assert_eq!(shared.lines[2].cells[2].text, "👩‍💻");
+        assert_eq!(shared.lines[2].hyperlinks[0].uri, "https://example.test");
+        assert_ne!(shared.lines[3], live.lines[2], "erased-cell background");
+
+        let mut decorated = (*live).clone();
+        Arc::make_mut(&mut Arc::make_mut(&mut decorated.lines)[1]).cells[0].selected = true;
+        let shared = ViewportCache::default()
+            .capture(&terminal, &decorated, offset, 4, false, true)
+            .unwrap();
+        assert_eq!(shared, history);
+        assert!(!Arc::ptr_eq(&shared.lines[2], &decorated.lines[1]));
+
+        terminal.vt_write(b"\x1b[?5h");
+        let reverse = visual.capture(&terminal, 2, true, None).unwrap().unwrap();
+        let shared = ViewportCache::default()
+            .capture(&terminal, &reverse, offset, 4, false, true)
+            .unwrap();
+        assert_eq!(
+            shared,
+            capture_viewport(&terminal, &reverse, offset, 4).unwrap()
+        );
+        assert!(!Arc::ptr_eq(&shared.lines[2], &reverse.lines[1]));
+
+        terminal.vt_write(b"\x1b[?5l\x1b[4;1Hchanged");
+        let mixed = visual.capture(&terminal, 3, false, None).unwrap().unwrap();
+        assert!(!visual.can_reuse_published_rows(&mixed));
+        let shared = ViewportCache::default()
+            .capture(
+                &terminal,
+                &mixed,
+                offset,
+                4,
+                false,
+                visual.can_reuse_published_rows(&mixed),
+            )
+            .unwrap();
+        assert_eq!(
+            shared,
+            capture_viewport(&terminal, &mixed, offset, 4).unwrap()
+        );
     }
 
     #[test]
