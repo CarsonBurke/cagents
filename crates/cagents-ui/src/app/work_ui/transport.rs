@@ -420,6 +420,7 @@ mod tests {
                             column: Column::Active,
                             derived: Column::Active,
                             pinned: false,
+                            head_comparison: None,
                         }))),
                     );
                 }

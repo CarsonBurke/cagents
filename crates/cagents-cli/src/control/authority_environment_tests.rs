@@ -453,6 +453,7 @@ fn item_fixture(root: &Path) -> Item {
         column: Column::Active,
         derived: Column::Active,
         pinned: true,
+        head_comparison: None,
     }
 }
 fn plan_fixture(root: &Path) -> RemovalPlan {

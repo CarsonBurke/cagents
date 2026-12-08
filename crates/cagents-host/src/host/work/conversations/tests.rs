@@ -238,7 +238,7 @@ fn the_list_ranks_worked_on_first_and_marks_the_current_branch() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(list.repository, Some(repo("me")));
     assert_eq!(
@@ -277,7 +277,7 @@ fn rows_use_the_repository_s_own_spelling_and_the_board_s_sync_time() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let row = &first.pull_requests[0];
     // The key is kept in one case, but the row names the repository as the
@@ -293,7 +293,7 @@ fn rows_use_the_repository_s_own_spelling_and_the_board_s_sync_time() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(first.pull_requests, second.pull_requests);
 }
@@ -308,7 +308,7 @@ fn the_current_branch_s_pull_request_is_listed_before_anything_touches_it() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(rows(&list), vec![(1, Relation::CheckedOut, true, false)]);
     // On a branch without one, there is nothing.
@@ -319,7 +319,7 @@ fn the_current_branch_s_pull_request_is_listed_before_anything_touches_it() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert!(list.pull_requests.is_empty());
 }
@@ -338,7 +338,7 @@ fn an_old_merged_pull_request_of_the_branch_is_listed_only_once_touched() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert!(list.pull_requests.is_empty());
     let watched = watched(&[(
@@ -353,7 +353,7 @@ fn an_old_merged_pull_request_of_the_branch_is_listed_only_once_touched() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(rows(&list), vec![(2, Relation::Pushed, true, false)]);
 }
@@ -391,7 +391,7 @@ fn numbers_appear_only_once_github_says_they_are_pull_requests() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let mut numbers = rows(&list).into_iter().map(|row| row.0).collect::<Vec<_>>();
     numbers.sort();
@@ -470,7 +470,7 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let mut listed = list
         .pull_requests
@@ -521,7 +521,7 @@ fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let mut found = rows(&list);
     found.sort();
@@ -550,7 +550,7 @@ fn the_list_carries_why_github_could_not_be_asked() {
         &BTreeMap::new(),
         Some("gh: rate limited".into()),
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(list.forge_error.as_deref(), Some("gh: rate limited"));
     // The board's own poll failing says more about the project than a lookup.
@@ -562,7 +562,7 @@ fn the_list_carries_why_github_could_not_be_asked() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(list.forge_error.as_deref(), Some("gh is not signed in"));
     // What the board listed is still shown.
@@ -1246,7 +1246,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(
         list.worktrees
@@ -1294,7 +1294,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(
         list.worktrees
@@ -1351,7 +1351,7 @@ fn an_edit_stays_with_the_pull_request_it_was_made_for_and_not_with_a_reused_nam
             &BTreeMap::new(),
             None,
             &BTreeMap::new(),
-            &BTreeMap::new(),
+            &bases::Heads::default(),
         )
     };
     let edited_two = |list: &ConversationPullRequests| {
@@ -1469,7 +1469,7 @@ fn merged_branch_list(
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     )
 }
 
@@ -1612,7 +1612,7 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let counted = |list: &ConversationPullRequests| {
         list.worktrees
@@ -1652,7 +1652,7 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
         &BTreeMap::new(),
         None,
         &measured,
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(
         counted(&list)["/w/app"],
@@ -1711,7 +1711,7 @@ fn closing_the_inspector_keeps_its_diff_until_the_watch_expires() {
             &state.branches,
             None,
             &state.measured,
-            &BTreeMap::new(),
+            &bases::Heads::default(),
         );
         assert_eq!(list.worktrees[0].diff, diff);
         state
@@ -1800,7 +1800,7 @@ fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(list.transcript, TranscriptCoverage::Complete);
     assert_eq!(rows(&list), vec![(1, Relation::Created, false, false)]);
@@ -2718,7 +2718,7 @@ fn pushed_row(
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     )
     .pull_requests
     .into_iter()
@@ -2826,7 +2826,7 @@ fn a_pull_request_looked_up_by_its_branch_is_as_old_as_that_lookup() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let row = list
         .pull_requests
@@ -2995,7 +2995,7 @@ fn read_at(number: u64, head: &str, state: &str) -> Observed {
 
 fn rework_list(
     (watched, facts, observed): &(Watched, Facts, BTreeMap<PullRequestKeyOrd, Observed>),
-    contained: &BTreeMap<(String, String), bases::Containment>,
+    heads: &bases::Heads,
 ) -> ConversationPullRequests {
     assemble(
         watched,
@@ -3004,7 +3004,7 @@ fn rework_list(
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
-        contained,
+        heads,
     )
 }
 
@@ -3021,8 +3021,12 @@ fn rework_rows(list: &ConversationPullRequests) -> (Vec<(u64, Relation)>, Vec<Op
     )
 }
 
-fn contains(answer: bases::Containment) -> BTreeMap<(String, String), bases::Containment> {
-    BTreeMap::from([(("theirs".to_owned(), "mine".to_owned()), answer)])
+fn contains(answer: bases::Containment) -> bases::Heads {
+    bases::Heads {
+        contained: BTreeMap::from([(("theirs".to_owned(), "mine".to_owned()), answer)]),
+        here: BTreeMap::new(),
+        fetched: BTreeMap::new(),
+    }
 }
 
 #[test]
@@ -3034,12 +3038,12 @@ fn a_branch_made_from_a_named_pull_request_lists_that_pull_request_with_its_work
     assert_eq!(
         candidates
             .iter()
-            .map(bases::Candidate::pair)
+            .map(|candidate| candidate.question().pair())
             .collect::<Vec<_>>(),
         vec![("theirs".to_owned(), "mine".to_owned())]
     );
     // Until Git answers, the branch is listed alone and #3 only mentioned.
-    let unanswered = rework_list(&reworked, &BTreeMap::new());
+    let unanswered = rework_list(&reworked, &bases::Heads::default());
     assert_eq!(
         rework_rows(&unanswered),
         (vec![(3, Relation::Mentioned)], vec![None])
@@ -3077,7 +3081,7 @@ fn a_branch_made_from_a_named_pull_request_lists_that_pull_request_with_its_work
     // #3's work, with nothing left to push and nothing for Git to answer.
     let mut pushed = rework("OPEN", 6);
     pushed.2 = BTreeMap::from([(key("me", 3), read_at(3, "mine", "OPEN"))]);
-    let list = rework_list(&pushed, &BTreeMap::new());
+    let list = rework_list(&pushed, &bases::Heads::default());
     assert_eq!(
         rework_rows(&list),
         (vec![(3, Relation::Edited)], vec![Some(3)])
@@ -3113,15 +3117,18 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
         },
         Some(&facts),
     );
-    let questions = bases::own_questions(&watched, &facts, &BTreeMap::new(), &BTreeMap::new());
+    let questions = bases::questions(&watched, &facts, &BTreeMap::new(), &BTreeMap::new())
+        .iter()
+        .map(|question| (question.path.to_owned(), question.pair()))
+        .collect::<Vec<_>>();
     assert_eq!(
         questions,
         vec![(
-            Path::new("/w/app/.worktrees/feat"),
+            PathBuf::from("/w/app/.worktrees/feat"),
             ("abc".to_owned(), "local".to_owned())
         )]
     );
-    let holds = |contained: &BTreeMap<(String, String), bases::Containment>| {
+    let compared = |heads: &bases::Heads| {
         let list = assemble(
             &watched,
             Some(&facts),
@@ -3129,25 +3136,369 @@ fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_workt
             &BTreeMap::new(),
             None,
             &BTreeMap::new(),
-            contained,
+            heads,
         );
         assert_eq!(list.worktrees[0].pull_request, Some(1));
-        list.pull_requests[0]
+        let held = list.pull_requests[0]
             .pull_request
             .as_ref()
             .unwrap()
-            .contains_local_head
+            .contains_local_head;
+        let comparison = list.worktrees[0].head_comparison;
+        assert_eq!(
+            held,
+            !comparison.is_some_and(|compared| compared.unpushed())
+        );
+        comparison
     };
-    // Unknown is not claimed to be unpushed.
-    assert!(holds(&BTreeMap::new()));
-    let answer = |ahead, behind| {
-        BTreeMap::from([(
-            ("abc".to_owned(), "local".to_owned()),
-            bases::Containment::Answered { ahead, behind },
-        )])
+    // Unknown is not claimed either way.
+    assert_eq!(compared(&bases::Heads::default()), None);
+    let answer = |answer| bases::Heads {
+        contained: BTreeMap::from([(("abc".to_owned(), "local".to_owned()), answer)]),
+        here: BTreeMap::new(),
+        fetched: BTreeMap::new(),
     };
-    assert!(!holds(&answer(2, 0)));
-    assert!(holds(&answer(0, 3)));
+    let comparison = |unpushed, unpulled| Some(crate::work::HeadComparison { unpushed, unpulled });
+    let answered = |ahead, behind| answer(bases::Containment::Answered { ahead, behind });
+    assert_eq!(
+        compared(&answered(2, 0)),
+        comparison(Some(true), Some(false))
+    );
+    assert_eq!(
+        compared(&answered(0, 3)),
+        comparison(Some(false), Some(true))
+    );
+    assert_eq!(
+        compared(&answered(2, 3)),
+        comparison(Some(true), Some(true))
+    );
+    // #1's head is not here, pushed from elsewhere: it has commits not
+    // pulled, and what was not pushed is unknown.
+    let absent = answer(bases::Containment::Unanswered {
+        at: Instant::now(),
+        absent: true,
+    });
+    assert_eq!(compared(&absent), comparison(None, Some(true)));
+    // A failure that says nothing claims nothing.
+    let failed = answer(bases::Containment::Unanswered {
+        at: Instant::now(),
+        absent: false,
+    });
+    assert_eq!(compared(&failed), None);
+}
+
+#[test]
+fn a_reworked_pull_request_its_author_pushed_to_from_elsewhere_stays_the_work() {
+    let reworked = rework("OPEN", 6);
+    let k3 = key("me", 3);
+    // Git answered for #3's head `theirs`, then #3's author pushed `newer`,
+    // which is not here.
+    let mut heads = contains(bases::Containment::Answered {
+        ahead: 1,
+        behind: 0,
+    });
+    let question = |reworked: &(Watched, Facts, BTreeMap<PullRequestKeyOrd, Observed>)| {
+        let (watched, facts, observed) = reworked;
+        bases::questions(watched, facts, observed, &BTreeMap::new())
+            .iter()
+            .map(|question| (question.key.clone(), question.pair()))
+            .collect::<Vec<_>>()
+    };
+    let (watched, facts, observed) = &reworked;
+    heads.note_here(&bases::questions(
+        watched,
+        facts,
+        observed,
+        &BTreeMap::new(),
+    ));
+    assert_eq!(heads.here.get(&k3).map(String::as_str), Some("theirs"));
+    let mut moved = rework("OPEN", 6);
+    moved.2 = BTreeMap::from([(k3.clone(), read_at(3, "newer", "OPEN"))]);
+    assert_eq!(
+        question(&moved),
+        vec![(k3.clone(), ("newer".to_owned(), "mine".to_owned()))]
+    );
+    // Before Git is asked about `newer`, the worktree is still compared by
+    // `theirs`.
+    let list = rework_list(&moved, &heads);
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+    // Git does not have `newer`: #3 stays the work, what was not pushed to
+    // `theirs` is still not on #3, and #3 has commits not pulled here.
+    heads.contained.insert(
+        ("newer".to_owned(), "mine".to_owned()),
+        bases::Containment::Unanswered {
+            at: Instant::now(),
+            absent: true,
+        },
+    );
+    let list = rework_list(&moved, &heads);
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+    assert_eq!(
+        list.worktrees[0].head_comparison,
+        Some(crate::work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: Some(true),
+        })
+    );
+    // Both pairs stay asked about, and kept, while `newer` is not here.
+    let (watched, facts, observed) = &moved;
+    let questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    assert_eq!(
+        heads.pairs(&questions[0]),
+        vec![
+            ("newer".to_owned(), "mine".to_owned()),
+            ("theirs".to_owned(), "mine".to_owned())
+        ]
+    );
+    heads.retain(&questions);
+    assert_eq!(heads.contained.len(), 2);
+    assert_eq!(heads.here.get(&k3).map(String::as_str), Some("theirs"));
+    // Once fetched and answered, `newer` is the head compared by.
+    heads.contained.insert(
+        ("newer".to_owned(), "mine".to_owned()),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 2,
+        },
+    );
+    heads.note_here(&questions);
+    heads.retain(&questions);
+    assert_eq!(heads.here.get(&k3).map(String::as_str), Some("newer"));
+    assert_eq!(
+        heads.contained.keys().collect::<Vec<_>>(),
+        [&("newer".to_owned(), "mine".to_owned())]
+    );
+    // The rework pushed to #3 before its author pushed again: nothing of the
+    // worktree's is missing from #3, only #3's from it.
+    let mut pushed_then_moved = bases::Heads::default();
+    pushed_then_moved.here.insert(k3.clone(), "mine".to_owned());
+    pushed_then_moved.contained.insert(
+        ("newer".to_owned(), "mine".to_owned()),
+        bases::Containment::Unanswered {
+            at: Instant::now(),
+            absent: true,
+        },
+    );
+    let list = rework_list(&moved, &pushed_then_moved);
+    assert_eq!(list.worktrees[0].pull_request, Some(3));
+    assert_eq!(
+        list.worktrees[0].head_comparison,
+        Some(crate::work::HeadComparison {
+            unpushed: Some(false),
+            unpulled: Some(true),
+        })
+    );
+}
+
+fn pair(pull_request_head: &str, head: &str) -> (String, String) {
+    (pull_request_head.to_owned(), head.to_owned())
+}
+
+/// #3 as [`rework`] has it, its author since having pushed `newer`, which
+/// is not here, and the rework having been compared with `theirs`.
+fn moved() -> (
+    (Watched, Facts, BTreeMap<PullRequestKeyOrd, Observed>),
+    bases::Heads,
+) {
+    let mut reworked = rework("OPEN", 6);
+    let mut heads = bases::Heads::default();
+    heads.here.insert(key("me", 3), "theirs".to_owned());
+    heads.contained.insert(
+        pair("theirs", "mine"),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 0,
+        },
+    );
+    reworked.2 = BTreeMap::from([(key("me", 3), read_at(3, "newer", "OPEN"))]);
+    (reworked, heads)
+}
+
+#[derive(Default)]
+struct Git {
+    answers: BTreeMap<(String, String), bases::Containment>,
+    fetched: Option<String>,
+    asked: Vec<(String, String)>,
+}
+
+impl bases::Git for Git {
+    fn containment(&mut self, _: &Path, pull_request_head: &str, head: &str) -> bases::Containment {
+        let asked = pair(pull_request_head, head);
+        self.asked.push(asked.clone());
+        self.answers
+            .get(&asked)
+            .copied()
+            .unwrap_or(bases::Containment::Unanswered {
+                at: Instant::now(),
+                absent: true,
+            })
+    }
+
+    fn fetched(&mut self, _: &Path, branch: &bases::Branch) -> Option<String> {
+        assert_eq!(branch.name, "their-branch");
+        self.fetched.clone()
+    }
+}
+
+#[test]
+fn a_moved_head_not_asked_about_yet_keeps_what_stands_in_for_it() {
+    let (moved, mut heads) = moved();
+    let (watched, facts, observed) = &moved;
+    let questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    // Pruned between reading `newer` and asking Git about it.
+    heads.retain(&questions);
+    assert!(heads.contained.contains_key(&pair("theirs", "mine")));
+    drop(questions);
+    let list = rework_list(&moved, &heads);
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+}
+
+#[test]
+fn git_is_asked_about_a_moved_head_then_what_stands_in_for_it() {
+    let (moved, mut heads) = moved();
+    // Pruned before, as when a pass ran out of questions.
+    heads.contained.clear();
+    let (watched, facts, observed) = &moved;
+    let questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    let due = heads.due(&questions, Instant::now());
+    assert_eq!(
+        due.iter().map(|due| &due.pair).collect::<Vec<_>>(),
+        [&pair("newer", "mine"), &pair("theirs", "mine")]
+    );
+    // The rework was since pushed to #3's branch from here.
+    let mut git = Git {
+        answers: BTreeMap::from([
+            (
+                pair("theirs", "mine"),
+                bases::Containment::Answered {
+                    ahead: 1,
+                    behind: 0,
+                },
+            ),
+            (
+                pair("pushed", "mine"),
+                bases::Containment::Answered {
+                    ahead: 0,
+                    behind: 0,
+                },
+            ),
+        ]),
+        fetched: Some("pushed".to_owned()),
+        ..Git::default()
+    };
+    let more = bases::ask(due, 8, &mut git, |asked, answer, fetched| {
+        heads.record(asked, answer, fetched)
+    });
+    assert!(!more);
+    assert_eq!(
+        git.asked,
+        [
+            pair("theirs", "mine"),
+            pair("newer", "mine"),
+            pair("pushed", "mine")
+        ]
+    );
+    drop(questions);
+    let list = rework_list(&moved, &heads);
+    assert_eq!(list.worktrees[0].pull_request, Some(3));
+    assert_eq!(
+        list.worktrees[0].head_comparison,
+        Some(crate::work::HeadComparison {
+            unpushed: Some(false),
+            unpulled: Some(true),
+        })
+    );
+}
+
+#[test]
+fn git_is_asked_the_user_s_own_first_each_pair_once_and_a_few_a_pass() {
+    let due = |priority, pull_request_head: &str| bases::Due {
+        priority,
+        pair: pair(pull_request_head, "mine"),
+        path: PathBuf::from("/w/app/.worktrees/rework"),
+        key: key("me", 3),
+        branch: None,
+    };
+    let (_, heads) = moved();
+    let ask = |limit| {
+        let mut heads = bases::Heads {
+            here: heads.here.clone(),
+            ..bases::Heads::default()
+        };
+        let mut git = Git::default();
+        // `newer` is not here, so `theirs` is asked about next, once.
+        let more = bases::ask(
+            vec![due(1, "theirs"), due(2, "other"), due(u64::MAX, "newer")],
+            limit,
+            &mut git,
+            |asked, answer, fetched| heads.record(asked, answer, fetched),
+        );
+        (git.asked, more)
+    };
+    assert_eq!(
+        ask(8),
+        (
+            vec![
+                pair("newer", "mine"),
+                pair("theirs", "mine"),
+                pair("other", "mine")
+            ],
+            false
+        )
+    );
+    assert_eq!(ask(1), (vec![pair("newer", "mine")], true));
+    // Of questions, the user's own pull requests' go first.
+    let (moved, _) = moved();
+    let (watched, facts, observed) = &moved;
+    let mut questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    let mut own = questions[0].clone();
+    own.pull_request_head = "own";
+    own.priority = u64::MAX;
+    questions.push(own);
+    let due = bases::Heads::default().due(&questions, Instant::now());
+    assert_eq!(due.last().unwrap().pair, pair("own", "mine"));
+}
+
+#[test]
+fn a_pull_request_a_worktree_builds_on_is_read_as_often_as_one_worked_on() {
+    let (watched, facts, mut observed) = rework("OPEN", 6);
+    // #3 was read two minutes ago: due again if worked on, not if merely
+    // mentioned.
+    observed.get_mut(&key("me", 3)).unwrap().checked =
+        Instant::now().checked_sub(Duration::from_secs(120));
+    let conversation = TerminalId::new();
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts)))]);
+    let mut state = State {
+        watched: BTreeMap::from([(conversation, watched)]),
+        observed,
+        ..State::default()
+    };
+    let due = |state: &State| {
+        state
+            .due_lookups(&[conversation], &facts)
+            .0
+            .into_iter()
+            .filter_map(|(relation, lookup)| match lookup {
+                Lookup::PullRequest(key) => Some((relation, key.number)),
+                Lookup::Branch { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(due(&state).is_empty());
+    state.heads = contains(bases::Containment::Answered {
+        ahead: 1,
+        behind: 0,
+    });
+    assert_eq!(due(&state), [(Relation::Edited, 3)]);
 }
 
 #[test]
@@ -3236,7 +3587,7 @@ fn of_two_pull_requests_a_branch_builds_on_the_nearest_is_its_work() {
         ahead: 4,
         behind: 0,
     });
-    contained.insert(
+    contained.contained.insert(
         ("stacked".to_owned(), "mine".to_owned()),
         bases::Containment::Answered {
             ahead: 1,
@@ -3255,4 +3606,63 @@ fn of_two_pull_requests_a_branch_builds_on_the_nearest_is_its_work() {
             .iter()
             .any(|row| row.number == 3 && row.relation == Relation::Mentioned)
     );
+}
+
+#[test]
+fn git_here_says_a_head_is_absent_and_reads_the_branch_its_remote_fetched() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let run = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(arguments)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let base = run(&["rev-parse", "HEAD"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "mine"]);
+    let mine = run(&["rev-parse", "HEAD"]);
+    run(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+    run(&["remote", "add", "fork", "git@github.com:octo/repo.git"]);
+    run(&["update-ref", "refs/remotes/origin/their-branch", &base]);
+    run(&["update-ref", "refs/remotes/fork/their-branch", &mine]);
+    let git = crate::repository::RepositoryService::system("git");
+    let cancellation = crate::repository::CancellationToken::new();
+    let mut asking = Asking {
+        git: &git,
+        cancellation: &cancellation,
+    };
+    use bases::Git as _;
+    assert_eq!(
+        asking.containment(path, &base, &mine),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 0,
+        }
+    );
+    let absent = "4747474747474747474747474747474747474747";
+    assert!(matches!(
+        asking.containment(path, absent, &mine),
+        bases::Containment::Unanswered { absent: true, .. }
+    ));
+    let branch = |owner: &str| bases::Branch {
+        repository: crate::github_identity::GitHubRepoKey::new("github.com", None, owner, "repo")
+            .unwrap(),
+        name: "their-branch".to_owned(),
+    };
+    // Only a remote naming the branch's repository says what it holds.
+    assert_eq!(asking.fetched(path, &branch("octo")), Some(mine));
+    assert_eq!(asking.fetched(path, &branch("someone")), None);
 }

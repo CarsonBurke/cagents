@@ -30,6 +30,10 @@ device's home, so a Claude chat in a window on the device has this work
 there. The forge is the fixture's one, which answers the device too; its
 pull requests then head the device project's commits, not this computer's.
 Running it again rewrites the forge seeds and frames and keeps the worktrees.
+
+With --author-pushed, octocat has since pushed to #47 from elsewhere: its
+head is a commit this repository has not fetched. Run it again with the flag
+while the app shows the conversation to see #47 move under the rework.
 Nothing here reaches the network or a real provider home.
 """
 
@@ -177,7 +181,7 @@ def check_run(name, status, conclusion, started, completed=None):
             "detailsUrl": f"{REMOTE}/actions/runs/7001/job/{JOBS[name]}"}
 
 
-def pull_requests(oids):
+def pull_requests(oids, author_pushed=False):
     """Seeds in the shape `gh pr list --json` prints; see fixture-gh.sh."""
     def pull(number, title, state, branch, author, updated, **extra):
         return {
@@ -215,6 +219,10 @@ def pull_requests(oids):
         pull(12, "Fall back to the default locale", "MERGED", "feat/locale-fallback", "octocat",
              "2026-11-10T16:45:00Z", head="12" * 20, additions=21, deletions=4, changedFiles=3,
              reviewDecision="APPROVED", mergeable="UNKNOWN", mergeStateStatus="UNKNOWN"),
+        # Pushed to since, from octocat's fork, the head is not here.
+        pull(47, "Page the archive by number", "OPEN", "octo/numbered-pages", "octocat",
+             "2026-11-17T16:30:00Z", head="47" * 20, additions=9, deletions=0, changedFiles=2,
+             reviewDecision="REVIEW_REQUIRED") if author_pushed else
         pull(47, "Page the archive by number", "OPEN", "octo/numbered-pages", "octocat",
              "2026-11-16T10:05:00Z", head=oids["pages"], additions=4, deletions=0, changedFiles=1,
              reviewDecision="REVIEW_REQUIRED", statusCheckRollup=[
@@ -257,12 +265,14 @@ def write(path, content):
 def main():
     require_fixture_home("HOME")
     arguments = sys.argv[1:]
+    author_pushed = "--author-pushed" in arguments
+    arguments = [argument for argument in arguments if argument != "--author-pushed"]
     device = None
     # A name fixture-ssh.sh resolves, so never `..` or a path.
     if len(arguments) == 2 and arguments[0] == "--device" and re.fullmatch(r"[A-Za-z0-9_-]+", arguments[1]):
         device = arguments[1]
     elif arguments:
-        fail(f"takes only --device NAME; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+        fail(f"takes only --device NAME and --author-pushed; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -294,7 +304,7 @@ def main():
     # The switch goes on before the remote appears: a failed read while the
     # remote is there makes the app wait before asking again.
     (config / "fixture-forge").touch()
-    write(config / "fixture-forge-prs.json", json.dumps(pull_requests(oids), indent=1) + "\n")
+    write(config / "fixture-forge-prs.json", json.dumps(pull_requests(oids, author_pushed), indent=1) + "\n")
     if "origin" not in git(project, "remote").split():
         git(project, "remote", "add", "origin", REMOTE)
     write(claude / "fixture-frames.jsonl", frames(project, oids))

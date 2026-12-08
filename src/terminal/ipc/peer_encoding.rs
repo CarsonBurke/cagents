@@ -171,6 +171,17 @@ pub fn before_pull_request_reads<T>(_: &T) -> bool {
     encoding_before(PULL_REQUEST_READS)
 }
 
+/// The first protocol whose conversation worktrees and board cards say how
+/// their commit compares with their pull request's head, each side of it
+/// unknown until Git has answered. A client before it is sent them without,
+/// and marks nothing.
+pub const WORKTREE_HEAD_COMPARISON: u16 = 288;
+
+/// Omit the trailing head comparison from older wire layouts.
+pub fn before_worktree_head_comparison<T>(_: &T) -> bool {
+    encoding_before(WORKTREE_HEAD_COMPARISON)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source

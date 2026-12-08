@@ -18046,6 +18046,14 @@
           {
             "Option": "U64"
           }
+        ],
+        [
+          "head_comparison",
+          {
+            "Option": {
+              "Container": "cagents::work::HeadComparison"
+            }
+          }
         ]
       ]
     },
@@ -18129,6 +18137,22 @@
           "committed_at_unix_ms",
           {
             "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::work::HeadComparison": {
+      "Struct": [
+        [
+          "unpushed",
+          {
+            "Option": "Bool"
+          }
+        ],
+        [
+          "unpulled",
+          {
+            "Option": "Bool"
           }
         ]
       ]
@@ -18240,6 +18264,14 @@
         [
           "pinned",
           "Bool"
+        ],
+        [
+          "head_comparison",
+          {
+            "Option": {
+              "Container": "cagents::work::HeadComparison"
+            }
+          }
         ]
       ]
     },

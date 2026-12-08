@@ -1595,9 +1595,11 @@ impl State {
     }
 
     /// Glyphs for what is true of a card now and may need the user, each
-    /// saying itself on hover: its pull request's checks and review, and its
-    /// worktree's unpushed commits, uncommitted changes, conflicts and
-    /// unreadable status. A card with none of them has no marks.
+    /// saying itself on hover: how its commit differs from its open pull
+    /// request, that pull request's checks and review, and its worktree's
+    /// uncommitted changes, conflicts and unreadable status, in the order a
+    /// conversation's Work list marks them. A card with none of them has no
+    /// marks.
     fn marks<'a>(&'a self, item: &'a Item) -> Vec<Element<'a, Action>> {
         let size = design::COMPACT_ICON_SIZE;
         let mut marks = Vec::new();
@@ -1611,13 +1613,16 @@ impl State {
                     format!("{} pull request", state.label()),
                 ));
             }
-            marks.extend(pull_request_badges(pull_request));
-            if pull_request.state == PullRequestState::Open
-                && !pull_request.contains_local_head
-                && item.worktree.is_some()
-            {
-                marks.push(crate::ui_controls::unpushed_glyph(size));
+            if pull_request.state == PullRequestState::Open && item.worktree.is_some() {
+                marks.extend(
+                    item.head_comparison
+                        .map(crate::ui_controls::HeadMark::of)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mark| mark.glyph(size)),
+                );
             }
+            marks.extend(pull_request_badges(pull_request));
         }
         if let Some(dirty) = &item.dirty {
             if dirty.conflicted > 0 {
@@ -2749,6 +2754,7 @@ mod tests {
             column: Column::InProgress,
             derived: Column::InProgress,
             pinned: false,
+            head_comparison: None,
         }
     }
 
@@ -3824,6 +3830,10 @@ mod tests {
             updated_at: String::new(),
             read: None,
         });
+        card.head_comparison = Some(crate::work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: None,
+        });
         card.column = Column::InReview;
         card.derived = Column::InReview;
         let mut landed = item("fix/login", "cagents");
@@ -3847,6 +3857,45 @@ mod tests {
                 .any(|name| name == crate::ui_controls::UNPUSHED_LABEL),
             "{names:?}"
         );
+        // As a conversation's Work list marks it: its author pushed again
+        // from elsewhere, and nothing of the card's is missing from it.
+        // and before its review.
+        let mut moved = card.clone();
+        moved.head_comparison = Some(crate::work::HeadComparison {
+            unpushed: Some(false),
+            unpulled: Some(true),
+        });
+        moved.pull_request.as_mut().unwrap().review = Some(crate::work::Review::ChangesRequested);
+        connected(&mut state, 2, board(vec![moved.clone(), landed.clone()]));
+        let (_, moved_names) = row_words(&state, &moved);
+        let at = |label: &str| moved_names.iter().position(|name| name == label);
+        let unpulled = at(crate::ui_controls::UNPULLED_LABEL);
+        let review = at(crate::ui_controls::review_label(
+            crate::work::Review::ChangesRequested,
+        ));
+        assert!(
+            unpulled.is_some() && review.is_some() && unpulled < review,
+            "{moved_names:?}"
+        );
+        assert!(
+            !moved_names
+                .iter()
+                .any(|name| name == crate::ui_controls::UNPUSHED_LABEL),
+            "{moved_names:?}"
+        );
+        // What the daemon does not know is not marked either way.
+        let mut unknown = card.clone();
+        unknown.head_comparison = None;
+        connected(&mut state, 3, board(vec![unknown.clone(), landed.clone()]));
+        let (_, unknown_names) = row_words(&state, &unknown);
+        assert!(
+            !unknown_names
+                .iter()
+                .any(|name| name == crate::ui_controls::UNPUSHED_LABEL
+                    || name == crate::ui_controls::UNPULLED_LABEL),
+            "{unknown_names:?}"
+        );
+        connected(&mut state, 4, board(vec![card.clone(), landed.clone()]));
         // Its state and column, which no word on it draws, are in its name.
         assert!(
             names.iter().any(|name| name

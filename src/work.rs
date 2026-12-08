@@ -463,6 +463,13 @@ pub struct Item {
     pub column: Column,
     pub derived: Column,
     pub pinned: bool,
+    /// How the card's commit compares with its open pull request's head, as
+    /// far as Git here can say.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_worktree_head_comparison"
+    )]
+    pub head_comparison: Option<HeadComparison>,
 }
 
 impl Item {
@@ -528,7 +535,8 @@ pub struct PullRequest {
     /// Whether the pull request's head is the local head or descends from it,
     /// so that nothing local is missing from what the forge has. In a
     /// conversation's list, the local head is that of the worktree listed
-    /// with the pull request; without one, nothing local is missing.
+    /// with the pull request, whose [`ConversationWorktree::head_comparison`]
+    /// says more; without one, nothing local is missing.
     pub contains_local_head: bool,
     pub checks: Option<Checks>,
     pub review: Option<Review>,
@@ -716,6 +724,36 @@ pub struct ConversationWorktree {
     /// changes nothing. `None` until the worktree's status has been read.
     #[serde(default)]
     pub last_activity_unix_ms: Option<u64>,
+    /// How its commit compares with the head of the open pull request it is
+    /// listed with, as far as Git here can say. `None` without one, or
+    /// before Git has said anything.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_worktree_head_comparison"
+    )]
+    pub head_comparison: Option<HeadComparison>,
+}
+
+/// A worktree's commit against its pull request's head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeadComparison {
+    /// It has commits the pull request's head lacks: committed here, not
+    /// pushed to it. `None` while that is not known.
+    pub unpushed: Option<bool>,
+    /// The pull request's head has commits it lacks: pushed by someone else,
+    /// or from elsewhere, and not pulled here. A head Git here does not have
+    /// yet is one. `None` while that is not known.
+    pub unpulled: Option<bool>,
+}
+
+impl HeadComparison {
+    pub fn unpushed(&self) -> bool {
+        self.unpushed == Some(true)
+    }
+
+    pub fn unpulled(&self) -> bool {
+        self.unpulled == Some(true)
+    }
 }
 
 /// Lines a change adds and removes.
@@ -1041,6 +1079,7 @@ mod tests {
             column: Column::InProgress,
             derived: Column::InProgress,
             pinned: false,
+            head_comparison: None,
         }
     }
 

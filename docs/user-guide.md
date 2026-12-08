@@ -553,8 +553,9 @@ column it left out as `data.omitted`. A card is a compact row: `card` is the
 name `rm`, `pin` and `unpin` take, and a fact the card lacks, such as a pull
 request, no commits ahead or no changed paths, is left out rather than given
 as null or zero. Its pull request has its number, title, check outcome and
-review, `state` unless it is open, and `unpushed` when it does not contain
-the local head; `head` is the commit's first 12 hexadecimal digits.
+review, `state` unless it is open, `unpushed` when it does not contain the
+local head, and, while it is open, `unpulled` when it has commits the local
+head lacks (neither is given until Git has answered); `head` is the commit's first 12 hexadecimal digits.
 `--fields` names the fields of each card to keep and prints only the cards,
 each with every field named, even one the row would leave out, and
 `data.omitted`. It implies `--json`; an unknown field is refused with the list

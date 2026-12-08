@@ -174,7 +174,10 @@ Claude Code records them:
 
 Every Claude turn in the fixture replays the same frames until
 `home/.claude/fixture-frames.jsonl` is removed. Running the script again
-rewrites the seeds and frames and keeps the worktrees. Commit IDs differ
+rewrites the seeds and frames and keeps the worktrees. Run it again with
+`--author-pushed` to have octocat push to #47 from elsewhere: its head becomes
+a commit the project has not fetched, so the #47 row also marks commits not
+pulled here, and keeps its worktree. Commit IDs differ
 between sessions, since the fixture project's first commit does, so the
 pushed range in the retry-budget output differs between Before and After.
 `host::work::transcript::tests` checks that the daemon reads from these frames

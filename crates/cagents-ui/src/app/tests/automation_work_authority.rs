@@ -91,6 +91,7 @@ fn item() -> Item {
         column: Column::InProgress,
         derived: Column::InProgress,
         pinned: false,
+        head_comparison: None,
     }
 }
 

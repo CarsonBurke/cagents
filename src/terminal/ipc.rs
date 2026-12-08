@@ -511,7 +511,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// an automation's own sessions, which windows leave out of their lists. No
 /// older client served here can ask the reviewer anything, and one from
 /// before it is sent channels without the mark.
-pub const PROTOCOL_VERSION: u16 = 287;
+/// Version 288 appends `ConversationWorktree::head_comparison` and
+/// `Item::head_comparison`, whose `unpushed` and `unpulled` are each unknown
+/// until Git has answered; see `WORKTREE_HEAD_COMPARISON`.
+pub const PROTOCOL_VERSION: u16 = 288;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
@@ -565,11 +568,12 @@ pub use peer_encoding::{
     INTERNAL_CHANNELS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS,
     PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
     RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS, WithoutTrailing, before_acp_reasoning_observations, before_browser_agents,
-    before_choices_only, before_conversation_taking, before_history_extents, before_project_order,
+    WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
+    before_acp_reasoning_observations, before_browser_agents, before_choices_only,
+    before_conversation_taking, before_history_extents, before_project_order,
     before_pull_request_reads, before_queue_holds, before_resumed_pane_moves,
-    before_send_queued_now, before_side_questions, decoding_before, decoding_from, encoding_before,
-    encoding_for,
+    before_send_queued_now, before_side_questions, before_worktree_head_comparison,
+    decoding_before, decoding_from, encoding_before, encoding_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
