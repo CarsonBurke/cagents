@@ -2218,16 +2218,15 @@ fn process_admitted_request(
                             )
                         }
                         Operation::RepositorySave(part) => {
-                            match device_service::editor_save::receive(client_id, part) {
-                                Ok(Some(write)) => {
-                                    cagents_source_control::device::execute_request_for_peer(
-                                        crate::repository::RepositoryRequest::WriteFile(write),
-                                        stream.map(AsFd::as_fd),
-                                    )
-                                }
-                                Ok(None) => Ok(device_service::Reply::RepositorySavePending),
-                                Err(message) => Err(message),
-                            }
+                            device_service::editor_save::receive(client_id, part, |write| {
+                                cagents_source_control::device::execute_request_for_peer(
+                                    crate::repository::RepositoryRequest::WriteFile(write),
+                                    stream.map(AsFd::as_fd),
+                                )
+                            })
+                            .map(|reply| {
+                                reply.unwrap_or(device_service::Reply::RepositorySavePending)
+                            })
                         }
                         // A page reads up to hundreds of transcripts, which
                         // must not hold back shutdown or an upgrade, so

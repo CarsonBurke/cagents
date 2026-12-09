@@ -6164,8 +6164,9 @@ fn a_multipart_device_save_publishes_only_on_its_own_connection_and_revision() {
         assert!(client.supports(Capability::DeviceRepositorySaveParts));
         (client, server)
     };
-    let (mut first, first_server) = connect(1);
-    let (mut second, second_server) = connect(2);
+    // Staging is daemon-wide. Keep these IDs away from other host fixtures.
+    let (mut first, first_server) = connect(u64::MAX - 101);
+    let (mut second, second_server) = connect(u64::MAX - 102);
     let ask =
         |client: &mut ControlClient, part| client.device_operation(Operation::RepositorySave(part));
     let stage = |client: &mut ControlClient, content: &[u8], baseline, content_hash| {

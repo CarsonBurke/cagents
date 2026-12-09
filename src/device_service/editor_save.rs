@@ -205,12 +205,18 @@ mod receive {
     }
 
     #[derive(Default)]
-    struct Uploads(HashMap<u64, Upload>);
+    struct Uploads {
+        pending: HashMap<u64, Upload>,
+        publishing: HashMap<u64, u32>,
+    }
 
     impl Uploads {
         fn expire(&mut self, now: Instant) -> Option<Instant> {
-            self.0.retain(|_, upload| now < upload.touched + IDLE);
-            self.0.values().map(|upload| upload.touched + IDLE).min()
+            self.pending.retain(|_, upload| now < upload.touched + IDLE);
+            self.pending
+                .values()
+                .map(|upload| upload.touched + IDLE)
+                .min()
         }
 
         fn receive(
@@ -226,21 +232,27 @@ mod receive {
                     if total > MAX_EDITABLE_FILE_BYTES {
                         return Err("The file exceeds the device's 8 MiB editor limit.".into());
                     }
-                    if self.0.contains_key(&connection) {
+                    if self.pending.contains_key(&connection)
+                        || self.publishing.contains_key(&connection)
+                    {
                         return Err("This connection already has a save in progress.".into());
                     }
                     let reserved: u64 = self
-                        .0
+                        .pending
                         .values()
-                        .map(|upload| u64::from(upload.start.total))
+                        .map(|upload| upload.start.total)
+                        .chain(self.publishing.values().copied())
+                        .map(u64::from)
                         .sum();
-                    if self.0.len() >= MAX_UPLOADS || reserved + total > MAX_BUFFERED_BYTES {
+                    if self.pending.len() + self.publishing.len() >= MAX_UPLOADS
+                        || reserved + total > MAX_BUFFERED_BYTES
+                    {
                         return Err(
                             "The device is receiving other saves. Wait, then save again.".into(),
                         );
                     }
                     let bytes = Vec::with_capacity(total as usize);
-                    self.0.insert(
+                    self.pending.insert(
                         connection,
                         Upload {
                             start,
@@ -250,24 +262,22 @@ mod receive {
                     );
                 }
                 Request::Append { offset, bytes } => {
-                    let upload = self.0.get_mut(&connection).ok_or(INTERRUPTED)?;
+                    let upload = self.pending.get_mut(&connection).ok_or(INTERRUPTED)?;
                     if offset as usize != upload.bytes.len()
                         || bytes.is_empty()
                         || bytes.len() > PART_BYTES
                         || upload.bytes.len() + bytes.len() > upload.start.total as usize
                     {
-                        self.0.remove(&connection);
+                        self.pending.remove(&connection);
                         return Err(INTERRUPTED.into());
                     }
                     upload.bytes.extend_from_slice(&bytes);
                     upload.touched = now;
                 }
                 Request::Finish => {
-                    return self
-                        .0
-                        .remove(&connection)
-                        .map(Some)
-                        .ok_or_else(|| INTERRUPTED.into());
+                    let upload = self.pending.remove(&connection).ok_or(INTERRUPTED)?;
+                    self.publishing.insert(connection, upload.start.total);
+                    return Ok(Some(upload));
                 }
             }
             Ok(None)
@@ -276,19 +286,42 @@ mod receive {
 
     static UPLOADS: Mutex<Option<Uploads>> = Mutex::new(None);
 
-    pub fn receive(connection: u64, request: Request) -> Result<Option<FileWriteRequest>, String> {
+    struct Publication(u64);
+
+    impl Drop for Publication {
+        fn drop(&mut self) {
+            if let Some(uploads) = UPLOADS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+            {
+                uploads.publishing.remove(&self.0);
+            }
+        }
+    }
+
+    pub fn receive<R>(
+        connection: u64,
+        request: Request,
+        publish: impl FnOnce(FileWriteRequest) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
         let (completed, arm_deadline) = {
             let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
             let uploads = uploads.get_or_insert_with(Uploads::default);
-            let was_empty = uploads.0.is_empty();
+            let was_empty = uploads.pending.is_empty();
             let completed = uploads.receive(connection, request, Instant::now())?;
-            (completed, was_empty && !uploads.0.is_empty())
+            (completed, was_empty && !uploads.pending.is_empty())
         };
         if arm_deadline {
             crate::daemon::wake();
         }
-        // Check the digest and publish without locking out other uploads.
-        completed.map(Upload::finish).transpose()
+        let Some(upload) = completed else {
+            return Ok(None);
+        };
+        // Keep this buffer in the budget through digest checking and publication,
+        // including any wait for the worktree or file lock.
+        let _publication = Publication(connection);
+        publish(upload.finish()?).map(Some)
     }
 
     pub fn expire_idle(now: Instant) -> Option<Instant> {
@@ -305,7 +338,7 @@ mod receive {
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
         {
-            uploads.0.remove(&connection);
+            uploads.pending.remove(&connection);
         }
     }
 

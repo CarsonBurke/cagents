@@ -83,3 +83,32 @@ fn incomplete_out_of_order_or_corrupt_saves_do_not_produce_a_write() {
             .contains("changed on its way")
     );
 }
+
+#[test]
+fn completed_buffer_keeps_its_reservation_through_publication() {
+    let digest = blake3::hash(b"x");
+    let begin = |total| Request::Begin(start(total, digest));
+    let unpublished = |_| -> Result<(), String> { panic!("only Finish can publish") };
+    let max = MAX_EDITABLE_FILE_BYTES as usize;
+    assert_eq!(receive(101, begin(1), unpublished).unwrap(), None);
+    assert_eq!(receive(102, begin(max), unpublished).unwrap(), None);
+    assert_eq!(receive(103, begin(max - 1), unpublished).unwrap(), None);
+    let part = Request::Append {
+        offset: 0,
+        bytes: b"x".to_vec(),
+    };
+    assert_eq!(receive(101, part, unpublished).unwrap(), None);
+
+    let result: Result<Option<()>, _> = receive(101, Request::Finish, |write| {
+        assert_eq!(write.content, "x");
+        let refusal = receive(104, begin(1), unpublished).unwrap_err();
+        assert!(refusal.contains("receiving other saves"));
+        Err("publication failed".into())
+    });
+
+    assert_eq!(result.unwrap_err(), "publication failed");
+    assert_eq!(receive(104, begin(1), unpublished).unwrap(), None);
+    for connection in [102, 103, 104] {
+        forget_connection(connection);
+    }
+}
