@@ -407,6 +407,16 @@ const IMAGES_NOT_ACCEPTED: &str = "the current model cannot accept images.";
 /// still up: what it picks lands in the draft.
 const CHOOSING_REFUSAL: &str = "Finish or cancel the file chooser before sending.";
 
+/// Where an image returns to the tray when an edit brings its reference back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrayPlace {
+    /// Undo and Redo put it back where it left.
+    Saved,
+    /// Any other edit, typed or pasted, puts it beside the image references
+    /// around it in the text.
+    BesideReferences,
+}
+
 /// The composer note for images whose references stay as text because
 /// they could not be attached, or `None` when every one was.
 fn not_attached(labels: Vec<String>, why: &str) -> Option<String> {
@@ -4844,7 +4854,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.named_in_draft();
     }
 
@@ -5093,22 +5103,18 @@ impl Runtime {
             })
             .map(|reference| reference.id)
             .collect();
-        self.reconcile_named_references(&before, true);
+        self.reconcile_named_references(&before, TrayPlace::BesideReferences);
     }
 
     /// Brings the attachments in line with the text after a bulk edit.
-    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>) {
+    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>, place: TrayPlace) {
         self.refresh_reference_counts();
         if let Some(inline) = inline {
-            self.reconcile_named_references(&inline, false);
+            self.reconcile_named_references(&inline, place);
         }
     }
 
-    fn reconcile_named_references(
-        &mut self,
-        inline: &HashSet<uuid::Uuid>,
-        place_at_reference: bool,
-    ) {
+    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>, place: TrayPlace) {
         let Some(counts) = self.reference_counts.as_ref() else {
             return;
         };
@@ -5125,7 +5131,7 @@ impl Runtime {
             capacity,
             |reference| counts.contains(reference.number),
         );
-        if place_at_reference {
+        if place == TrayPlace::BesideReferences {
             draft_images::place_restored(
                 &self.composer,
                 &mut self.attachments,
@@ -5209,7 +5215,7 @@ impl Runtime {
         if changed {
             self.sync_thumbnails();
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::Saved);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
         self.end_history_walk();
@@ -5284,7 +5290,7 @@ impl Runtime {
             self.composer.cursor(),
             std::time::Instant::now(),
         );
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.end_history_walk();
         true
     }
@@ -6796,7 +6802,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.named_in_draft();
     }
 

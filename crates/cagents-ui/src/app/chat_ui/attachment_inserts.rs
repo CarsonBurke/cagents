@@ -736,7 +736,7 @@ impl Runtime {
                 );
                 applied = Some(change);
             }
-            self.reconcile_references(inline);
+            self.reconcile_references(inline, TrayPlace::BesideReferences);
         }
         self.merge_attachments(attachments);
         if !carried.images.is_empty() {

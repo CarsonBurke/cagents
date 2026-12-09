@@ -556,45 +556,51 @@ fn a_reference_cut_and_pasted_elsewhere_keeps_its_image() {
 
 #[test]
 fn pasting_image_references_back_out_of_removal_order_places_them_by_text() {
-    let _admission = attachment_draft::test_admission();
-    chat::attachment_assets::with_test_image(|first| {
-        let second = chat::attachment_assets::test_image("second.png");
-        let third = chat::attachment_assets::test_image("third.png");
-        let images = [first.clone(), second.clone(), third.clone()];
-        let mut app = crate::app::tests::context_inspector_test_app(false);
-        let target = draft_with_images(&mut app, "Compare ", &images);
-        let runtime = app.chat_runtime_mut(target).unwrap();
-        runtime.attach([PathBuf::from("notes.txt")]);
-        let notes = runtime.attachments.last().unwrap().clone();
+    // Both the editor's own paste and the clipboard paste behind Ctrl+V.
+    for from_clipboard in [false, true] {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|first| {
+            let second = chat::attachment_assets::test_image("second.png");
+            let third = chat::attachment_assets::test_image("third.png");
+            let images = [first.clone(), second.clone(), third.clone()];
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let target = draft_with_images(&mut app, "Compare ", &images);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.attach([PathBuf::from("notes.txt")]);
+            let notes = runtime.attachments.last().unwrap().clone();
 
-        for image in [&first, &second] {
-            caret_after(runtime, &token(image));
-            edit(runtime, text_editor::Edit::Backspace);
-        }
-        assert_eq!(runtime.attachments, [third.clone(), notes.clone()]);
+            for image in [&first, &second] {
+                caret_after(runtime, &token(image));
+                edit(runtime, text_editor::Edit::Backspace);
+            }
+            assert_eq!(runtime.attachments, [third.clone(), notes.clone()]);
 
-        caret_after(runtime, "Compare ");
-        edit(
-            runtime,
-            text_editor::Edit::Paste(Arc::new(format!("{} ", token(&first)))),
-        );
-        assert_eq!(
-            runtime.attachments,
-            [first.clone(), third.clone(), notes.clone()]
-        );
+            let paste = |app: &mut Cagents, after: &str, text: String| {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                caret_after(runtime, after);
+                if from_clipboard {
+                    let ticket = runtime.begin_text_paste();
+                    drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(Some(text)))));
+                } else {
+                    edit(runtime, text_editor::Edit::Paste(Arc::new(text)));
+                }
+            };
+            paste(&mut app, "Compare ", format!("{} ", token(&first)));
+            assert_eq!(
+                app.chat_runtime_mut(target).unwrap().attachments,
+                [first.clone(), third.clone(), notes.clone()]
+            );
 
-        caret_after(runtime, &token(&first));
-        edit(
-            runtime,
-            text_editor::Edit::Paste(Arc::new(format!(" {}", token(&second)))),
-        );
-        let restored = [first.clone(), second, third.clone(), notes.clone()];
-        assert_eq!(runtime.attachments, restored);
-        assert!(runtime.undo_composer(false));
-        assert_eq!(runtime.attachments, [first.clone(), third, notes]);
-        assert!(runtime.undo_composer(true));
-        assert_eq!(runtime.attachments, restored);
-    });
+            paste(&mut app, &token(&first), format!(" {}", token(&second)));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let restored = [first.clone(), second, third.clone(), notes.clone()];
+            assert_eq!(runtime.attachments, restored, "clipboard: {from_clipboard}");
+            assert!(runtime.undo_composer(false));
+            assert_eq!(runtime.attachments, [first.clone(), third, notes]);
+            assert!(runtime.undo_composer(true));
+            assert_eq!(runtime.attachments, restored);
+        });
+    }
 }
 
 #[test]
