@@ -80,7 +80,7 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
 
 impl Candidate {
     fn due(&self, state: &HostState, now: u64, observed_idle_at: u64) -> bool {
-        let cache_expires_at = if self.provider == Provider::Claude {
+        let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
             let (activity, context_tokens) = self.handle.prompt_cache();
             state
                 .prompt_cache

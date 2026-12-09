@@ -765,10 +765,13 @@ class Scenario:
         ) if large_listing else None
         settled = (Path(codex_home) / "fixture-many-settled-children").is_file()
         settled_reply = self._many_settled(method, params) if settled else None
+        idle_goal = Path(codex_home) / "fixture-idle-goal.json"
         if method == "initialize":
             user_agent = "cagents-offline-tool-rows"
             if (Path(codex_home) / "fixture-command-pid").is_file():
                 user_agent = "cagents/0.162.0 offline memory-stop fixture"
+            if idle_goal.is_file():
+                user_agent = "cagents/0.172.0 offline idle-provider fixture"
             result = {"userAgent": user_agent, "codexHome": codex_home}
         elif settled_reply is not None:
             result = settled_reply
@@ -841,6 +844,10 @@ class Scenario:
                     audit.write(thread + "\n")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
+        elif method == "thread/goal/get" and idle_goal.is_file():
+            if params.get("threadId") != self.thread:
+                return [{"id": identifier, "error": {"code": -32602, "message": "Unknown fixture thread"}}]
+            result = {"goal": json.loads(idle_goal.read_text())}
         elif method == "thread/read":
             result = {"thread": self.metadata(params["threadId"])}
         elif method == "model/list":
