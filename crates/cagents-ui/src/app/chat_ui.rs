@@ -23688,6 +23688,8 @@ impl Cagents {
                     && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card)
                 {
                     runtime.deferred_hold = false;
+                    // Nothing follows a parked conversation back.
+                    runtime.set_rejoin(reattach::Rejoin::Left);
                     runtime.show(false);
                     runtime.parked_queue = snapshot
                         .queued_messages

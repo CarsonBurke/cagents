@@ -116,9 +116,13 @@ pub(super) enum Rejoin {
     Left,
     /// On its way back, and the reader may make its next attempt now.
     Following,
+    /// On its way back, but its quick attempts are spent and it asks once a
+    /// minute, without a banner to say why: the last reason shows in its
+    /// transcript, and the reader may make its next attempt now.
+    Lingering,
     /// The daemon answered again and the attempt that rejoins it is under way
     /// or due at once, so the pane offers nothing to hurry it.
-    Returning,
+    Rejoining,
     /// On its way back once the daemon or the device answers again, which the
     /// window's banner says is out of reach. The pane only says it waits.
     OutOfReach,
@@ -130,16 +134,27 @@ pub(super) enum Rejoin {
 impl Rejoin {
     /// Whether the window is still bringing the conversation back.
     pub(super) fn follows(self) -> bool {
-        matches!(self, Self::Following | Self::Returning | Self::OutOfReach)
+        matches!(
+            self,
+            Self::Following | Self::Lingering | Self::Rejoining | Self::OutOfReach
+        )
     }
 }
 
 impl Runtime {
     /// Records how the window is bringing the conversation back, and shows
     /// or withholds its error in the transcript to match.
+    ///
+    /// A hidden pane catches up when it is shown, as every shown pane's
+    /// failures are reconciled after each update.
     pub(super) fn set_rejoin(&mut self, rejoin: Rejoin) {
+        if self.rejoin == rejoin {
+            return;
+        }
         self.rejoin = rejoin;
-        self.reconcile_failure_ui();
+        if self.visible.load(Ordering::Relaxed) {
+            self.reconcile_failure_ui();
+        }
     }
 
     /// Whether the pane's stopped card speaks for its error: what dropped
@@ -148,7 +163,7 @@ impl Runtime {
     /// daemon. Raw transport words such as "Daemon disconnected" would only
     /// repeat the card in the transcript, and say less.
     fn rejoin_speaks_for_error(&self) -> bool {
-        self.disconnected && self.rejoin != Rejoin::Left
+        self.disconnected && !matches!(self.rejoin, Rejoin::Left | Rejoin::Lingering)
     }
 
     /// Whether the conversation has an error its transcript leaves to the
@@ -767,7 +782,10 @@ impl Cagents {
                 let pending = reattach.pending(*card);
                 let rejoin = match reattach.chats.get(card) {
                     Some(_) if pending && away => Rejoin::OutOfReach,
-                    Some(lost) if pending && lost.returning => Rejoin::Returning,
+                    Some(lost) if pending && lost.returning => Rejoin::Rejoining,
+                    // Its quick attempts are spent while nothing on screen
+                    // says what it waits on: its reason is the only word.
+                    Some(lost) if pending && lost.attempts >= DELAYS.len() => Rejoin::Lingering,
                     Some(_) if pending => Rejoin::Following,
                     Some(lost) if runtime.disconnected && lost.stopped => Rejoin::DaemonStopped,
                     _ => Rejoin::Left,
@@ -1295,7 +1313,7 @@ mod tests {
         // The pane no longer waits on the daemon, which answers: it says the
         // chat is reconnecting and offers not to wait.
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.rejoin, Rejoin::Following);
+        assert_eq!(runtime.rejoin, Rejoin::Lingering);
         assert_eq!(
             runtime.stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
@@ -2146,13 +2164,19 @@ mod tests {
         drop(app.update(Message::DaemonHealth(Health::Responsive)));
         let returning = |app: &Cagents, card| {
             let runtime = chat_runtime(app, card);
-            assert_eq!(runtime.rejoin, Rejoin::Returning);
+            assert_eq!(runtime.rejoin, Rejoin::Rejoining);
             let stopped = runtime.stopped(false, false);
             assert_eq!(stopped.primary, None, "nothing to press");
             assert!(
                 stopped.guidance.starts_with("Reconnecting to this chat."),
                 "{}",
                 stopped.guidance
+            );
+            assert!(
+                runtime
+                    .send_refusal(false)
+                    .is_some_and(|refusal| refusal.starts_with("This chat is reconnecting")),
+                "a message waits for the chat rather than its provider"
             );
         };
         for card in [back, still_lost] {
@@ -2194,8 +2218,10 @@ mod tests {
             app.chat_ui.reattach.due(card).expect("it keeps waiting") > Instant::now() + DELAYS[4],
             "it still waits on the outage once a minute"
         );
+        // Its quick attempts are spent with nothing on screen saying why:
+        // its last reason shows, and it can still be asked now.
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.rejoin, Rejoin::Following);
+        assert_eq!(runtime.rejoin, Rejoin::Lingering);
         let stopped = runtime.stopped(false, false);
         assert!(
             stopped
@@ -2203,6 +2229,14 @@ mod tests {
                 .starts_with("Lost the connection to this chat. Reconnecting"),
             "{}",
             stopped.guidance
+        );
+        assert_eq!(
+            stopped.primary,
+            Some(("Reconnect now", stopped::Press::Reconnect, true))
+        );
+        assert_eq!(
+            runtime.reported_errors().collect::<Vec<_>>(),
+            ["fixture: the daemon refused"]
         );
 
         drop(app.update(Message::DaemonHealth(away())));
@@ -2213,6 +2247,11 @@ mod tests {
                 .stopped(false, false)
                 .guidance
                 .starts_with("This chat reconnects once")
+        );
+        assert_eq!(runtime.reported_errors().next(), None);
+        assert_eq!(
+            runtime.send_refusal(false).as_deref(),
+            Some("This chat is reconnecting by itself. Send once it's back; your message is kept.")
         );
     }
 
@@ -2225,6 +2264,9 @@ mod tests {
     fn a_lost_connection_is_no_transcript_failure_while_the_window_rejoins_it() {
         let mut app = test_app();
         let card = live_chat(&mut app, Some("thread"));
+        // A shown pane's transcript follows at once; a hidden one's when it
+        // is shown.
+        chat_runtime(&app, card).visible.store(true, Ordering::Relaxed);
         lose(&mut app, card, Instant::now());
         let runtime = chat_runtime(&app, card);
         assert!(runtime.error.is_some());

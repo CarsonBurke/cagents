@@ -260,7 +260,7 @@ impl Runtime {
                 }
                 // What it waited for answers again, and its attempt is
                 // already on its way: a press would only make the same one.
-                reattach::Rejoin::Returning => {
+                reattach::Rejoin::Rejoining => {
                     return Stopped {
                         guidance: format!(
                             "Reconnecting to this chat. {provider} may still be working, and your draft is kept."
@@ -284,9 +284,11 @@ impl Runtime {
                         primary_labels: &["Reconnect", "Reconnect now"],
                     };
                 }
-                reattach::Rejoin::Following | reattach::Rejoin::Left => {}
+                reattach::Rejoin::Following
+                | reattach::Rejoin::Lingering
+                | reattach::Rejoin::Left => {}
             }
-            let reattaching = rejoin == reattach::Rejoin::Following;
+            let reattaching = rejoin.follows();
             return Stopped {
                 guidance: if reattaching {
                     format!(
@@ -363,6 +365,18 @@ impl Runtime {
         }
         if self.is_draft() {
             return None;
+        }
+        // The window is bringing it back, and nothing here can hurry it.
+        if self.disconnected
+            && matches!(
+                self.rejoin,
+                reattach::Rejoin::Rejoining | reattach::Rejoin::OutOfReach
+            )
+        {
+            return Some(
+                "This chat is reconnecting by itself. Send once it's back; your message is kept."
+                    .into(),
+            );
         }
         let stopped = self.disconnected || self.provider_stopped();
         if stopped || self.capacity_refused() {

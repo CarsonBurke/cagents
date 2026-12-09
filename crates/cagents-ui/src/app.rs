@@ -4194,6 +4194,8 @@ pub enum Message {
     /// The timer armed for this instant to look again for terminals that
     /// could not reach their daemon fired (see `terminal_rejoin`).
     TerminalRejoinDue(Instant),
+    /// The reader asked a lost terminal's pane to look again now.
+    TerminalRejoinNow(CardId),
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
     },
@@ -13428,8 +13430,9 @@ impl Cagents {
                 .expect("an unreachable agent's card has its own state"),
             // Retry could only fail the same way while nothing answers; the
             // window's banner says once what can't be reached.
-            Some(CardRuntime::Failed(_)) if self.terminal_waits_to_rejoin(id) => {
-                self.terminal_rejoin_view()
+            Some(CardRuntime::Failed(_)) if self.terminal_rejoin_state(id).is_some() => {
+                let state = self.terminal_rejoin_state(id).expect("checked above");
+                self.terminal_rejoin_view(id, state)
             }
             Some(CardRuntime::Failed(message)) => widget::container(
                 widget::container(
@@ -19615,6 +19618,7 @@ impl Cagents {
                 result,
             } => self.terminal_rejoined(card, terminal, result),
             Message::TerminalRejoinDue(due) => self.terminal_rejoin_due(due),
+            Message::TerminalRejoinNow(card) => self.rejoin_terminal_now(card),
             Message::RestoredAgentAttached {
                 card,
                 terminal,
