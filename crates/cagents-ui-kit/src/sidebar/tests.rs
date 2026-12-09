@@ -5133,6 +5133,66 @@ fn an_unread_count_is_one_badge_beside_any_more_urgent_mark() {
     }
 }
 
+/// A channel whose idle chat the provider will run again by itself says so
+/// in its tooltip and accessible name, and shows the muted loop mark in
+/// place of its chat count (#7368); any attention state outranks the mark.
+#[test]
+fn a_scheduled_channel_shows_its_loop_mark_below_attention() {
+    let scheduled = "Every 10 minutes · next 3:40 PM";
+    let row = |unread: usize| {
+        let mut channel = SidebarChannel::new(
+            ChannelId::new(),
+            "Watch CI".into(),
+            false,
+            None,
+            unread > 0,
+            3,
+            true,
+            0,
+        )
+        .with_scheduled(Some(scheduled.into()));
+        channel.attention.unread = unread;
+        channel
+    };
+    let quiet = row(0);
+    assert_eq!(
+        quiet.tooltip_for_test(),
+        format!("Watch CI · 3 chats\nScheduled: {scheduled}")
+    );
+    assert!(
+        quiet
+            .accessible_name_for_test()
+            .ends_with(&format!(", Scheduled: {scheduled}")),
+        "{}",
+        quiet.accessible_name_for_test()
+    );
+    let status = channel_status(quiet.attention, quiet.chats, Some(scheduled))
+        .expect("a scheduled channel shows its mark");
+    assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
+    assert!(
+        channel_row_layout(&quiet, 280.0, false).badge().is_none(),
+        "the loop mark takes the count's place"
+    );
+    let news = row(120);
+    let layout = channel_row_layout(&news, 280.0, false);
+    let (count, _) = layout.badge().expect("unread news outranks the loop mark");
+    assert_eq!(count, "99+");
+    assert!(
+        !SidebarChannel::new(
+            ChannelId::new(),
+            "Watch CI".into(),
+            false,
+            None,
+            false,
+            3,
+            true,
+            0,
+        )
+        .tooltip_for_test()
+        .contains("Scheduled")
+    );
+}
+
 /// A status wider than its slot widens the slot towards the title rather
 /// than drawing over it, and stays under the delete control's fill.
 #[test]
@@ -5149,7 +5209,7 @@ fn a_wide_channel_status_gives_way_to_its_title_and_hides_under_delete() {
     );
     channel.attention.unread = 120;
     let cover = quick_delete_width(
-        channel_status(channel.attention, channel.chats)
+        channel_status(channel.attention, channel.chats, None)
             .expect("the channel has news")
             .width_bound,
     );

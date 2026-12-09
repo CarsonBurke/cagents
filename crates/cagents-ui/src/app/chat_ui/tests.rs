@@ -2406,6 +2406,118 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
     }
 }
 
+/// A hidden chat's channel row learns from the schedule's own wake that the
+/// provider will run the chat again by itself (#7368): the row shows the
+/// loop mark's words while the chat is idle, not while it works, and drops
+/// them when the work lapses or is stopped, with no new turn.
+#[test]
+fn a_channel_row_says_when_its_idle_chat_runs_again() {
+    use crate::agent::ActivityState;
+    use crate::model::{ChannelId, ProjectChannel, ProjectId, WorktreeId};
+    use crate::repository::RepositoryId;
+    use crate::sidebar::{SidebarFilter, SidebarProject, SidebarWorktree};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let project = ProjectId::new();
+    let channel = ChannelId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "project".into(),
+        FIXTURE_DIRECTORY.into(),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            FIXTURE_DIRECTORY.into(),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+        id: channel,
+        project_id: project,
+        title: "Watch CI".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![card],
+        focused: Some(card),
+        checkout: None,
+    }];
+    drop(app.update(Message::Sidebar(SidebarAction::SetFilter(
+        SidebarFilter::All,
+    ))));
+    let scheduled = |app: &Cagents| {
+        app.sidebar_model.projects[0]
+            .channels
+            .iter()
+            .find(|row| row.id == channel)
+            .unwrap()
+            .scheduled
+            .clone()
+    };
+    // Later than any generation the attach observed.
+    let mut generation = 1 << 40;
+    let mut observe = |app: &mut Cagents, schedule: chat::Schedule| {
+        generation += 1;
+        assert!(handle.observe_schedule_for_test(generation, schedule));
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
+    };
+    let activity = |app: &mut Cagents, state| {
+        handle.observe_activity_for_test(state);
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    };
+    activity(&mut app, ActivityState::Idle);
+    assert_eq!(scheduled(&app), None);
+
+    let now = chat::now_ms().unwrap();
+    let wakeup = chat::Schedule {
+        wakeup: Some(chat::Wakeup {
+            at: now + 30 * 60_000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    observe(&mut app, wakeup.clone());
+    let words = scheduled(&app).expect("an idle chat's wakeup marks its row");
+    assert!(words.starts_with("Wakes at "), "{words}");
+    assert_eq!(
+        app.channel_ui.schedule_changes_at,
+        super::schedule_changes_at(&wakeup, now)
+    );
+
+    // A working chat is already marked as working.
+    activity(&mut app, ActivityState::Working);
+    assert_eq!(scheduled(&app), None);
+    activity(&mut app, ActivityState::Idle);
+    assert!(scheduled(&app).is_some());
+
+    // Work that lapsed while nothing was said clears at the check.
+    let lapsed = chat::Schedule {
+        wakeup: Some(chat::Wakeup {
+            at: now - chat::schedule::LAPSE_MS - 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    app.sidebar_state.set_card_schedule(card, lapsed);
+    app.channel_ui.schedule_changes_at = Some(now);
+    drop(app.update(Message::ChatUi(Action::SchedulesDue)));
+    assert_eq!(scheduled(&app), None);
+    assert_eq!(app.channel_ui.schedule_changes_at, None);
+
+    // Stopped work clears the mark without a turn.
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
+    assert!(
+        scheduled(&app).is_some(),
+        "the connection still holds the wakeup"
+    );
+    observe(&mut app, chat::Schedule::default());
+    assert_eq!(scheduled(&app), None);
+}
+
 #[test]
 fn tail_only_history_cannot_replace_a_channels_first_task() {
     use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
