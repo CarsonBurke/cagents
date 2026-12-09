@@ -52,33 +52,33 @@ fn incomplete_out_of_order_or_corrupt_saves_do_not_produce_a_write() {
     let now = Instant::now();
     let mut uploads = Uploads::default();
     let begin = Request::Begin(start(3, blake3::hash(b"abc")));
-    let finish = |uploads: &mut Uploads| {
+    let finish = |uploads: &mut Uploads, connection| {
         uploads
-            .receive(1, Request::Finish, now)
+            .receive(connection, Request::Finish, now)
             .unwrap()
             .unwrap()
             .finish()
     };
     assert!(uploads.receive(1, begin.clone(), now).is_ok());
-    assert!(finish(&mut uploads).is_err());
+    assert!(finish(&mut uploads, 1).is_err());
 
-    assert!(uploads.receive(1, begin.clone(), now).is_ok());
+    assert!(uploads.receive(2, begin.clone(), now).is_ok());
     let part = Request::Append {
         offset: 1,
         bytes: b"bc".to_vec(),
     };
-    assert!(uploads.receive(2, part.clone(), now).is_err());
-    assert!(uploads.receive(1, part, now).is_err());
-    assert!(uploads.receive(1, Request::Finish, now).is_err());
+    assert!(uploads.receive(3, part.clone(), now).is_err());
+    assert!(uploads.receive(2, part, now).is_err());
+    assert!(uploads.receive(2, Request::Finish, now).is_err());
 
-    assert!(uploads.receive(1, begin, now).is_ok());
+    assert!(uploads.receive(3, begin, now).is_ok());
     let part = Request::Append {
         offset: 0,
         bytes: b"abd".to_vec(),
     };
-    assert!(uploads.receive(1, part, now).is_ok());
+    assert!(uploads.receive(3, part, now).is_ok());
     assert!(
-        finish(&mut uploads)
+        finish(&mut uploads, 3)
             .unwrap_err()
             .contains("changed on its way")
     );
