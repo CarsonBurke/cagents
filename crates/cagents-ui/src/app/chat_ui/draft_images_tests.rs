@@ -555,6 +555,98 @@ fn a_reference_cut_and_pasted_elsewhere_keeps_its_image() {
 }
 
 #[test]
+fn pasting_image_references_back_out_of_removal_order_places_them_by_text() {
+    // Both the editor's own paste and the clipboard paste behind Ctrl+V.
+    for from_clipboard in [false, true] {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|first| {
+            let second = chat::attachment_assets::test_image("second.png");
+            let third = chat::attachment_assets::test_image("third.png");
+            let images = [first.clone(), second.clone(), third.clone()];
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let target = draft_with_images(&mut app, "Compare ", &images);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            runtime.attach([PathBuf::from("notes.txt")]);
+            let notes = runtime.attachments.last().unwrap().clone();
+
+            for image in [&first, &second] {
+                caret_after(runtime, &token(image));
+                edit(runtime, text_editor::Edit::Backspace);
+            }
+            assert_eq!(runtime.attachments, [third.clone(), notes.clone()]);
+
+            let paste = |app: &mut Cagents, after: &str, text: String| {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                caret_after(runtime, after);
+                if from_clipboard {
+                    let ticket = runtime.begin_text_paste();
+                    drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(Some(text)))));
+                } else {
+                    edit(runtime, text_editor::Edit::Paste(Arc::new(text)));
+                }
+            };
+            paste(&mut app, "Compare ", format!("{} ", token(&first)));
+            assert_eq!(
+                app.chat_runtime_mut(target).unwrap().attachments,
+                [first.clone(), third.clone(), notes.clone()]
+            );
+
+            paste(&mut app, &token(&first), format!(" {}", token(&second)));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let restored = [first.clone(), second, third.clone(), notes.clone()];
+            assert_eq!(runtime.attachments, restored, "clipboard: {from_clipboard}");
+            assert!(runtime.undo_composer(false));
+            assert_eq!(
+                runtime.attachments,
+                [first.clone(), third.clone(), notes.clone()]
+            );
+            assert!(runtime.undo_composer(true));
+            assert_eq!(runtime.attachments, restored);
+            // Walking back past both pastes and both deletions, and forward
+            // again, keeps the tray in the order the text names them.
+            for _ in 0..4 {
+                assert!(runtime.undo_composer(false));
+            }
+            assert_eq!(runtime.attachments, restored);
+            for _ in 0..2 {
+                assert!(runtime.undo_composer(true));
+            }
+            assert_eq!(runtime.attachments, [third, notes]);
+            for _ in 0..2 {
+                assert!(runtime.undo_composer(true));
+            }
+            assert_eq!(runtime.attachments, restored);
+        });
+    }
+}
+
+#[test]
+fn undo_puts_an_image_back_in_a_tray_that_does_not_follow_the_text() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Compare ", std::slice::from_ref(&first));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        // A new image pasted before the first one's reference joins the end
+        // of the tray, so the tray no longer follows the text.
+        caret_after(runtime, "Compare ");
+        let ticket = runtime.begin_attachment_insert();
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![second.clone()]));
+        let draft = runtime.composer.text();
+        assert!(draft.find(&token(&second)) < draft.find(&token(&first)));
+        let tray = [first.clone(), second.clone()];
+        assert_eq!(runtime.attachments, tray);
+
+        caret_after(runtime, &token(&first));
+        edit(runtime, text_editor::Edit::Backspace);
+        assert_eq!(runtime.attachments, [second]);
+        assert!(runtime.undo_composer(false));
+        assert_eq!(runtime.attachments, tray);
+    });
+}
+
+#[test]
 fn take_back_and_history_walks_keep_the_mapping() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|queued| {

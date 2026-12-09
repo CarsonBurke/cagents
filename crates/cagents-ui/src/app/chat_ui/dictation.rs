@@ -381,7 +381,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.revision = self.revision.wrapping_add(1);
         self.completion.restart(true);
     }

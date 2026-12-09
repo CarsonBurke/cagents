@@ -105,6 +105,7 @@ use cagents_ui_transcript::chat_ui::{
     reader_source, reasoning, retained, revised, row_owners, syntax_fences, tool_title, unloaded,
     virtualized,
 };
+use draft_images::TrayPlace;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
@@ -4893,7 +4894,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.named_in_draft();
     }
 
@@ -5142,18 +5143,18 @@ impl Runtime {
             })
             .map(|reference| reference.id)
             .collect();
-        self.reconcile_named_references(&before);
+        self.reconcile_named_references(&before, TrayPlace::BesideReferences);
     }
 
     /// Brings the attachments in line with the text after a bulk edit.
-    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>) {
+    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>, place: TrayPlace) {
         self.refresh_reference_counts();
         if let Some(inline) = inline {
-            self.reconcile_named_references(&inline);
+            self.reconcile_named_references(&inline, place);
         }
     }
 
-    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>) {
+    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>, place: TrayPlace) {
         let Some(counts) = self.reference_counts.as_ref() else {
             return;
         };
@@ -5169,6 +5170,12 @@ impl Runtime {
             &mut self.detached_attachments,
             capacity,
             |reference| counts.contains(reference.number),
+        );
+        draft_images::place_restored(
+            &self.composer,
+            &mut self.attachments,
+            &reconciled.restored,
+            place,
         );
         if let Some(note) = not_attached(reconciled.refused, ATTACHMENT_LIMIT_REACHED) {
             self.note_attempt(note);
@@ -5247,7 +5254,14 @@ impl Runtime {
         if changed {
             self.sync_thumbnails();
         }
-        self.reconcile_references(inline);
+        // Undo returns an image the undone edit took out, to the place it
+        // left; Redo replays an edit made by hand, which placed it by the text.
+        let place = if redo {
+            TrayPlace::BesideReferences
+        } else {
+            TrayPlace::Saved
+        };
+        self.reconcile_references(inline, place);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
         self.end_history_walk();
@@ -5322,7 +5336,7 @@ impl Runtime {
             self.composer.cursor(),
             std::time::Instant::now(),
         );
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.end_history_walk();
         true
     }
@@ -6846,7 +6860,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.named_in_draft();
     }
 
