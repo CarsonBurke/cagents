@@ -3505,6 +3505,68 @@ mod tests {
         );
     }
 
+    /// Every reference in a run of them links, however it is joined to its
+    /// neighbours: a list item's opening `#N:`, commas, `and`, parentheses
+    /// and emphasis, once the window knows each pull request.
+    #[test]
+    fn every_reference_in_a_list_of_runs_links() {
+        let numbers = [
+            9936, 12099, 13089, 13738, 13862, 14425, 14563, 14916, 14918, 15124, 15637, 16001,
+            16002, 16003, 16004,
+        ];
+        let mut list = fixture_list();
+        list.pull_requests = numbers
+            .iter()
+            .map(|&number| {
+                row(
+                    "acme",
+                    "widgets",
+                    number,
+                    Some(("A pull request", PullRequestState::Open, false)),
+                )
+            })
+            .collect();
+        let content = super::super::markdown::Content::parse_labelled(
+            "**5. Candidates to close or retire**\n\
+             - #13089: it's stacked on `mbx/pr-09-session-import`, whose PR (#9936) was closed, so it's orphaned.\n\
+             - #12099, #13738, #13862, #14425, #14563, #15124 and #15637 are old, conflicting and unreviewed.\n\
+             - #14916 and #14918 (the post-quantum PRs) carry `keep-rebased`.\n\
+             - **#16001**: then #16002 or #16003; also #16004.",
+            Arc::new(fixture::of(&list)),
+        );
+        let [_, super::super::markdown::Item::List { bullets, .. }] = content.items() else {
+            panic!("a paragraph and a list: {:?}", content.items().len());
+        };
+        let style = crate::design::markdown_settings(
+            &cosmic::Theme::dark(),
+            crate::design::TEXT_TRANSCRIPT,
+        )
+        .style;
+        let mut linked = Vec::new();
+        for bullet in bullets {
+            let super::super::markdown::Bullet::Point { items } = bullet else {
+                panic!("a bullet point");
+            };
+            let [super::super::markdown::Item::Paragraph(text)] = items.as_slice() else {
+                panic!("one paragraph per bullet");
+            };
+            let mut shown = std::collections::BTreeMap::<u64, String>::new();
+            for span in text.spans(style).iter() {
+                if let Some(link) = span.link.as_deref() {
+                    let number = link.rsplit('/').next().unwrap().parse().unwrap();
+                    shown.entry(number).or_default().push_str(&span.text);
+                }
+            }
+            for (number, text) in shown {
+                // The glyph's room, then the number as written.
+                assert_eq!(text, format!("{GLYPH_SPACE}#{number}"));
+                linked.push(number);
+            }
+        }
+        linked.sort_unstable();
+        assert_eq!(linked, numbers);
+    }
+
     #[test]
     fn a_reference_in_a_table_cell_or_emphasis_reads_as_its_label() {
         let content = super::super::markdown::Content::parse_labelled(

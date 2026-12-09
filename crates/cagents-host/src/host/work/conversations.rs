@@ -67,7 +67,8 @@ const FIRST_READ: u64 = 64 * 1024 * 1024;
 /// are skipped. They name no pull request worth listing, so skipping one
 /// does not make the list partial.
 const MAX_LINE: usize = 4 * 1024 * 1024;
-/// Distinct references kept per conversation; the oldest mentions go first.
+/// Distinct references kept, and so looked up, per conversation; the oldest
+/// mentions go first.
 const REFERENCES: usize = 256;
 /// Distinct edited directories kept per conversation; the least recently
 /// edited go first. Worktrees are resolved from them when a list is built,
@@ -87,9 +88,6 @@ const BASES_PER_PASS: usize = 8;
 /// Pull request reads kept once no watch names them, the most recently read
 /// first, so a conversation watched again lists them before asking again.
 const KEPT_OBSERVED: usize = 1024;
-/// Of the mentions, only the most recent are looked up: as many as one
-/// batched read asks about.
-const MENTIONS_LOOKED_UP: usize = crate::github::PULL_REQUEST_NUMBER_BATCH;
 const OPEN_FOR: Duration = Duration::from_secs(60);
 /// An open pull request only mentioned shows its state, not its checks or
 /// review, so it is asked about less often.
@@ -251,7 +249,6 @@ impl State {
             else {
                 continue;
             };
-            let mut mentions = 0;
             let elsewhere = numbered_elsewhere(
                 watched,
                 facts.project.as_ref().and_then(ProjectFacts::repository),
@@ -282,13 +279,12 @@ impl State {
                     }
                     _ => aggregate.relation,
                 };
+                // Every mention kept is asked about, most recent first: a
+                // message lists dozens of pull requests at once, and any one
+                // left unasked reads as plain text beside its linked
+                // neighbours. They cost a point per fifty, read over as many
+                // passes as the budget takes, and only once their read is due.
                 let worked_on = relation.worked_on();
-                if !worked_on {
-                    mentions += 1;
-                    if mentions > MENTIONS_LOOKED_UP {
-                        break;
-                    }
-                }
                 let lookup = match resolved {
                     Resolved::Key(key) => {
                         let current = facts

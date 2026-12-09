@@ -878,6 +878,71 @@ fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
     assert!(state.failed.is_none());
 }
 
+/// A message that lists more pull requests than one batch asks about has
+/// every one of them read, most recent first, not just the newest batch's
+/// worth, so none stays plain text beside its linked neighbours.
+#[test]
+fn every_mention_kept_is_read_however_many_there_are() {
+    let mentioned = (100..220).collect::<Vec<u64>>();
+    let watched = watched(
+        &mentioned
+            .iter()
+            .map(|&number| {
+                (
+                    Reference::PullRequest(key("me", number)),
+                    Relation::Mentioned,
+                    false,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let conversation = TerminalId::new();
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]);
+    let work = Handle::idle(Weak::new());
+    work.conversations().watched.insert(conversation, watched);
+    let due = || work.conversations().due_lookups(&[conversation], &facts).0;
+    let lookups = due();
+    let mut asked = lookups
+        .iter()
+        .map(|(_, lookup)| match lookup {
+            Lookup::PullRequest(key) => key.number,
+            Lookup::Branch { .. } => panic!("only pull requests are named"),
+        })
+        .collect::<Vec<_>>();
+    // The most recently mentioned are asked about first.
+    assert_eq!(asked.first(), Some(&219));
+    asked.sort_unstable();
+    assert_eq!(asked, mentioned);
+
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    polling::with_scope("conversation-every-mention-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(
+        commands.len(),
+        mentioned.len().div_ceil(50),
+        "{commands:#?}"
+    );
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.contains("query CagentsPullRequestsByNumber("))
+    );
+    drop(commands);
+    for number in &mentioned {
+        assert!(
+            work.conversations().observed[&key("me", *number)]
+                .pull_request
+                .is_some(),
+            "#{number}"
+        );
+    }
+    // Each is now read, and none is due again yet.
+    assert!(due().is_empty());
+}
+
 /// A placeholder such as `ghost/repo#5` names a repository GitHub can't
 /// resolve: its numbers name no pull request, as `gh pr view` used to say,
 /// without failing the pass or holding up any other lookup.
