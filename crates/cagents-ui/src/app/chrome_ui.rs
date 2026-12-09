@@ -2341,8 +2341,10 @@ mod tests {
             } else if palette {
                 assert_eq!(statuses, [Status::Captured]);
                 assert!(messages.is_empty(), "blocked find cannot emit Next");
-                assert!(!app.palette.is_open(), "Enter submits the palette command");
-                assert_eq!(
+                // The find field holds focus and captured the Enter, so it
+                // was not the palette's: the command it lists stays unrun.
+                assert!(app.palette.is_open(), "Enter is not the palette's");
+                assert_ne!(
                     app.settings.palette_recents.first().map(String::as_str),
                     Some("command:move_pane_left")
                 );
@@ -3291,10 +3293,11 @@ impl Cagents {
     /// shell's traversal once the popup is gone or a dialog has taken over.
     pub(super) fn sync_popup_keyboard_nav(&mut self) {
         // Recording a shortcut owns every key, Tab included: the recorder
-        // moves focus itself, or the key is the chord being recorded.
+        // moves focus itself, or the key is the chord being recorded. The
+        // palette's results answer Tab by stepping their selection.
         let owned = (self.chrome_ui.is_open()
             || self.chat_picker_owns_keyboard()
-            || self.palette_records_keys())
+            || self.palette_owns_keyboard())
             && !self.modal_is_open();
         match (owned, self.chrome_ui.restore_keyboard_nav) {
             (true, None) => {

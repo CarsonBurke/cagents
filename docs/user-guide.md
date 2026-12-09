@@ -154,7 +154,10 @@ determine which models and permission modes are available.
   highlighted pane, or press **Escape** to cancel.
 - Use the command palette to search actions, saved commands, panes, channels
   and workspaces. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for workspaces.
+  commands, `@` for panes, or `#` for workspaces. **Up** and **Down**, or
+  **Tab** and **Shift+Tab**, move the highlight while you keep typing;
+  **Enter** runs the highlighted result, and **Shift+Enter** edits a
+  highlighted saved command.
   Keyboard settings let you record a chord, remove it, or reset a command;
   conflicts name the command that already uses the chord.
 - **Alt+W** cycles the focused pane through **1/3, 1/2, 2/3, and full**
