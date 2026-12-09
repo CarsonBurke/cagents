@@ -145,6 +145,51 @@ pub(in crate::app::chat_ui) fn headline(schedule: &Schedule, now: u64) -> Option
     })
 }
 
+/// What a sidebar row says of the chats in it that the provider will run
+/// again by themselves: one chat's footer words, or how many chats are
+/// scheduled and when the first runs. `None` when none is.
+pub(in crate::app) fn row_headline<'a>(
+    schedules: impl IntoIterator<Item = &'a Schedule>,
+    now: u64,
+) -> Option<String> {
+    let mut pending = schedules
+        .into_iter()
+        .filter(|schedule| schedule.pending(now));
+    let first = pending.next()?;
+    let rest = pending.collect::<Vec<_>>();
+    if rest.is_empty() {
+        return headline(first, now);
+    }
+    let count = rest.len() + 1;
+    let next_at = std::iter::once(first)
+        .chain(rest)
+        .filter_map(|schedule| schedule.next_run(now))
+        .min();
+    Some(match next_at {
+        Some(at) => format!("{count} chats scheduled · {}", next(at, now)),
+        None => format!("{count} chats scheduled"),
+    })
+}
+
+/// The next time after `now` at which what the schedule's mark says changes
+/// with no word from the provider: a run comes due, or something lapses.
+/// `None` when nothing pending will.
+pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
+    let due = |at: u64| at.saturating_add(ON_TIME_MS).saturating_add(1);
+    schedule
+        .pending_jobs(now)
+        .flat_map(|job| [job.next_run(now).map(due), Some(job.pending_until())])
+        .chain(
+            schedule
+                .pending_wakeup(now)
+                .into_iter()
+                .flat_map(|wakeup| [Some(due(wakeup.at)), Some(wakeup.pending_until())]),
+        )
+        .flatten()
+        .filter(|&at| at > now && at != u64::MAX)
+        .min()
+}
+
 /// What a Stop asks the agent: there is no way to cancel a provider's job
 /// but to ask the agent to. It reads as the reader's request, which it is
 /// in the transcript, and names the tool call that does it, so the agent
@@ -535,5 +580,69 @@ mod tests {
             Some(format!("runs again at {}", when(now + 5 * MINUTE, now)))
         );
         assert_eq!(again(&Schedule::default(), now), None);
+    }
+
+    /// A sidebar row says one chat's footer words, or counts the chats.
+    #[test]
+    fn a_row_says_what_runs_or_how_many_chats_do() {
+        let now = chat::now_ms().unwrap();
+        let soon = Schedule {
+            jobs: vec![job("a", true, Some(now + 10 * MINUTE))],
+            wakeup: None,
+        };
+        let sooner = Schedule {
+            jobs: Vec::new(),
+            wakeup: Some(Wakeup {
+                at: now + MINUTE,
+                ..Default::default()
+            }),
+        };
+        assert_eq!(row_headline([&Schedule::default()], now), None);
+        assert_eq!(
+            row_headline([&Schedule::default(), &soon], now),
+            headline(&soon, now)
+        );
+        assert_eq!(
+            row_headline([&soon, &sooner], now),
+            Some(format!(
+                "2 chats scheduled · next {}",
+                when(now + MINUTE, now)
+            ))
+        );
+    }
+
+    /// The row's mark is projected ahead of time, so it is projected again
+    /// when a run comes due and when the work lapses.
+    #[test]
+    fn a_mark_changes_when_a_run_comes_due_or_lapses() {
+        let now = chat::now_ms().unwrap();
+        let wakeup = Schedule {
+            jobs: Vec::new(),
+            wakeup: Some(Wakeup {
+                at: now + MINUTE,
+                ..Default::default()
+            }),
+        };
+        let due = changes_at(&wakeup, now).unwrap();
+        assert_eq!(due, now + MINUTE + ON_TIME_MS + 1);
+        assert!(wakes(wakeup.wakeup.as_ref().unwrap(), due - 1).starts_with("Wakes at "));
+        assert!(wakes(wakeup.wakeup.as_ref().unwrap(), due).starts_with("Wakeup due since "));
+        let lapses = changes_at(&wakeup, due).unwrap();
+        assert_eq!(lapses, now + MINUTE + chat::schedule::LAPSE_MS);
+        assert_eq!(headline(&wakeup, lapses), None);
+        assert_eq!(changes_at(&wakeup, lapses), None);
+        // A recurring job changes as its run comes due, then as it expires.
+        let recurring = Schedule {
+            jobs: vec![job("a", true, Some(now + MINUTE))],
+            wakeup: None,
+        };
+        assert_eq!(
+            changes_at(&recurring, now),
+            Some(now + MINUTE + ON_TIME_MS + 1)
+        );
+        assert_eq!(
+            changes_at(&recurring, now + 3 * MINUTE),
+            recurring.jobs[0].expires_at
+        );
     }
 }

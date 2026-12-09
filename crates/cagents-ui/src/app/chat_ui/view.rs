@@ -3,6 +3,9 @@ use super::*;
 
 mod schedule;
 pub(super) use schedule::{ScheduleStop, stop_prompt};
+pub(in crate::app) use schedule::{
+    changes_at as schedule_changes_at, row_headline as schedule_row_headline,
+};
 
 #[derive(Clone, Copy)]
 enum ViewTransition<'a> {
