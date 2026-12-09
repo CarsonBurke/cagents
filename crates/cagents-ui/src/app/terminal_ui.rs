@@ -1044,13 +1044,23 @@ impl Cagents {
                 self.terminal_context = None;
                 let terminal = handle.terminal_id();
                 let execution = handle.execution_instance();
-                return iced::clipboard::read().and_then(move |text| {
-                    cosmic::task::message(Message::TerminalFind(Action::ClipboardPasteRead {
-                        card,
-                        terminal,
-                        execution,
-                        text,
-                    }))
+                return iced::clipboard::read().map(move |text| {
+                    cosmic::Action::App(match text {
+                        Some(text) => Message::TerminalFind(Action::ClipboardPasteRead {
+                            card,
+                            terminal,
+                            execution,
+                            text,
+                        }),
+                        // As the terminal's own paste does, a clipboard with
+                        // no text is looked at for an image.
+                        None => {
+                            Message::TerminalTransfer(super::terminal_transfer::Action::Requested(
+                                card,
+                                cagents_ui_terminal::ImagePaste::WithoutText,
+                            ))
+                        }
+                    })
                 });
             }
             Action::Paste(_, text) => {
