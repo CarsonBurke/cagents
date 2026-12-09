@@ -304,7 +304,7 @@ mod tests {
             prompt: "check on the lead".into(),
             recurring,
             next_at,
-            expires_at: recurring.then_some(7 * 24 * 60 * MINUTE),
+            expires_at: recurring.then(|| chat::now_ms().unwrap() + 7 * 24 * 60 * MINUTE),
             ..Default::default()
         }
     }
