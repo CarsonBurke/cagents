@@ -44,7 +44,8 @@ pub(super) enum Basis<'a> {
     /// Resume does. Starting it in place is the pane's own restore.
     Explicit(&'a Origin),
     /// An agent's next prompt. Without an explicit request it reopens in place
-    /// only when this daemon saw its provider exit, or an earlier boot ran it.
+    /// when this daemon observed its provider exit, an earlier boot ran it, or
+    /// a standalone agent without a pane has an exact recorded stop.
     Prompt,
     /// The daemon's own resume when this computer starts, which the person
     /// opted into. It reopens only what an earlier boot ran, whose processes
