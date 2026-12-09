@@ -15,7 +15,7 @@ mod device_host;
 mod diff_layout;
 mod document_watch;
 mod file_host;
-pub use device_host::SelectedDevice;
+pub use device_host::{EarlierSaves, SelectedDevice};
 pub use file_host::{DeviceFiles, FileHost};
 #[cfg(test)]
 mod live_tests;
@@ -726,8 +726,8 @@ pub enum RepositoryAction {
         saved_text: String,
         result: Result<SaveOutcome, FileIoError>,
     },
-    /// A device pane's save, and whether the device may hold it without
-    /// having said so.
+    /// A device pane's save, and what it means for the buffer's earlier
+    /// saves the device may hold without having said so.
     DeviceSaveFinished {
         identity: AsyncIdentity,
         ticket: u64,
@@ -735,7 +735,7 @@ pub enum RepositoryAction {
         saved_text: String,
         result: Result<SaveOutcome, FileIoError>,
         device_revision: Option<crate::fs_safety::FileRevision>,
-        unconfirmed: bool,
+        earlier: EarlierSaves,
     },
     RetainedSaveFinished {
         identity: AsyncIdentity,
@@ -1127,9 +1127,9 @@ struct EditorDocument {
     saved_snapshot: text_editor::TextSnapshot,
     disk_hash: blake3::Hash,
     device_revision: Option<crate::fs_safety::FileRevision>,
-    /// A disconnected save may yet publish even if Undo returns the buffer
-    /// to the last acknowledged bytes.
-    device_unconfirmed: bool,
+    /// The texts of disconnected saves that may yet publish, even if Undo
+    /// returns the buffer to the last acknowledged bytes.
+    device_unconfirmed: Vec<blake3::Hash>,
     /// Whether the buffer reads as Markdown, as [`EditorDocument::language`]
     /// last decided.
     markdown: bool,
@@ -1269,7 +1269,7 @@ impl EditorDocument {
             saved_history_revision: 0,
             disk_hash,
             device_revision: None,
-            device_unconfirmed: false,
+            device_unconfirmed: Vec::new(),
             markdown,
             language,
             _markdown_grammar: markdown_grammar,
@@ -1535,7 +1535,7 @@ impl EditorDocument {
             self.saved_text = text;
             self.disk_hash = disk_hash;
             self.device_revision = device_revision;
-            self.device_unconfirmed = false;
+            self.device_unconfirmed.clear();
             self.saved_snapshot = self.content.text_snapshot();
             self.saved_history_revision = self.history.revision();
             self.dirty = false;
@@ -1579,7 +1579,7 @@ impl EditorDocument {
         self.saved_text = text;
         self.disk_hash = disk_hash;
         self.device_revision = device_revision;
-        self.device_unconfirmed = false;
+        self.device_unconfirmed.clear();
         // No state in the history holds the disk's bytes, so none may claim
         // to be saved until it is shown to match.
         self.saved_history_revision = self.history.reserve_revision();
@@ -6508,7 +6508,7 @@ impl RepositoryRuntime {
 
     pub fn can_save(&self) -> bool {
         matches!(&self.document, DocumentState::Editable(document)
-            if (document.dirty || document.durability_warning().is_some() || document.device_unconfirmed)
+            if (document.dirty || document.durability_warning().is_some() || !document.device_unconfirmed.is_empty())
                 && document.active_save.is_none())
     }
 
@@ -7103,6 +7103,7 @@ impl RepositoryRuntime {
             text,
             disk_hash,
             disk_revision,
+            overwrite,
             unconfirmed,
             revision,
             history_revision,
@@ -7111,16 +7112,27 @@ impl RepositoryRuntime {
             DocumentState::Editable(document)
                 if (document.dirty
                     || document.durability_warning().is_some()
-                    || document.device_unconfirmed)
+                    || !document.device_unconfirmed.is_empty())
                     && document.active_save.is_none() =>
             {
+                // Overwrite replaces the version the reader was shown, so
+                // a change made after they looked is a conflict again.
+                let (disk_hash, disk_revision, overwrite_current) = match &document.disk_version {
+                    Some(DiskVersion {
+                        disk_hash,
+                        device_revision: Some(revision),
+                        ..
+                    }) if overwrite => (*disk_hash, Some(*revision), false),
+                    _ => (document.disk_hash, document.device_revision, overwrite),
+                };
                 (
                     document.path.clone(),
                     document.source.clone(),
                     document.content.text(),
-                    document.disk_hash,
-                    document.device_revision,
-                    document.device_unconfirmed,
+                    disk_hash,
+                    disk_revision,
+                    overwrite_current,
+                    document.device_unconfirmed.clone(),
                     document.revision,
                     document.history.revision(),
                     document.content.text_snapshot(),
@@ -7163,7 +7175,7 @@ impl RepositoryRuntime {
                     .unwrap_or_else(|error| device_host::DeviceSaved {
                         result: Err(FileIoError::Io(format!("save worker failed: {error}"))),
                         revision: None,
-                        unconfirmed: true,
+                        earlier: EarlierSaves::Joined,
                     });
             RepositoryAction::DeviceSaveFinished {
                 identity,
@@ -7172,7 +7184,7 @@ impl RepositoryRuntime {
                 saved_text: text,
                 result: saved.result,
                 device_revision: saved.revision,
-                unconfirmed: saved.unconfirmed,
+                earlier: saved.earlier,
             }
         })
     }
@@ -7608,7 +7620,7 @@ impl RepositoryRuntime {
                                 })
                             );
                         let held = document.dirty
-                            || document.device_unconfirmed
+                            || !document.device_unconfirmed.is_empty()
                             || document.durability_warning().is_some()
                             || (document.error.is_some() && !document.error_from_document_watch);
                         // Still the same file and still text, so the buffer
@@ -8243,7 +8255,7 @@ impl RepositoryRuntime {
                 saved_text,
                 result,
                 device_revision,
-                unconfirmed,
+                earlier,
             } => {
                 if let DocumentState::Editable(document) = &mut self.document
                     && document.active_save.as_ref().is_some_and(|active| {
@@ -8253,7 +8265,16 @@ impl RepositoryRuntime {
                             && active.snapshot == saved_text
                     })
                 {
-                    document.device_unconfirmed = unconfirmed;
+                    match earlier {
+                        EarlierSaves::Pending => {}
+                        EarlierSaves::Settled => document.device_unconfirmed.clear(),
+                        EarlierSaves::Joined => {
+                            let hash = blake3::hash(saved_text.as_bytes());
+                            if !document.device_unconfirmed.contains(&hash) {
+                                document.device_unconfirmed.push(hash);
+                            }
+                        }
+                    }
                     if matches!(result, Ok(SaveOutcome::Saved { .. })) {
                         document.device_revision = device_revision;
                     }
@@ -8432,7 +8453,7 @@ impl RepositoryRuntime {
                     }) = document.disk_version.take()
                 {
                     document.device_revision = device_revision;
-                    document.device_unconfirmed = false;
+                    document.device_unconfirmed.clear();
                     let reload = self.reload_in_place(card, text, disk_hash);
                     // Find keeps the keyboard while it is open.
                     if self.search_mode {

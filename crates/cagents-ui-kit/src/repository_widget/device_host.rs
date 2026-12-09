@@ -497,26 +497,43 @@ pub(super) struct DeviceSave {
     /// The exact last version the buffer read or saved.
     pub disk_revision: Option<FileRevision>,
     pub disk_hash: blake3::Hash,
-    pub unconfirmed: bool,
+    /// The texts of this buffer's earlier saves whose answers were lost.
+    /// Each was held to a version the buffer had, so the file holding one
+    /// of them at a newer version is that save landing, not someone else's
+    /// change.
+    pub unconfirmed: Vec<blake3::Hash>,
     /// Explicitly replace the version currently on disk.
     pub overwrite: bool,
 }
 
-/// What became of a device save, and whether the file may now hold the
-/// save without the device having said so.
+/// What a finished save means for the buffer's earlier saves whose answers
+/// were lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlierSaves {
+    /// This save was never sent, so they may still land.
+    Pending,
+    /// The file is at a version none of them was held to, so none can land.
+    Settled,
+    /// This save's answer was lost too, so it joins them.
+    Joined,
+}
+
+/// What became of a device save.
 pub(super) struct DeviceSaved {
     pub result: Result<SaveOutcome, FileIoError>,
     pub revision: Option<FileRevision>,
-    pub unconfirmed: bool,
+    pub earlier: EarlierSaves,
 }
 
 /// Saves the exact observed version. If the reply is lost, an unchanged
 /// revision proves the request can still run, even when its text matches.
+/// A file that holds one of the buffer's unconfirmed saves is taken as the
+/// version to save over, once, since nothing anyone else wrote is lost.
 pub(super) fn save(device: &dyn DeviceFiles, save: DeviceSave) -> DeviceSaved {
     let rejected = |message| DeviceSaved {
         result: Err(FileIoError::Device(message)),
         revision: None,
-        unconfirmed: save.unconfirmed,
+        earlier: EarlierSaves::Pending,
     };
     let name = file_name(&save.destination);
     let paths = [&save.worktree, &save.destination]
@@ -532,79 +549,119 @@ pub(super) fn save(device: &dyn DeviceFiles, save: DeviceSave) -> DeviceSaved {
     let known = |result, revision| DeviceSaved {
         result: Ok(result),
         revision,
-        unconfirmed: false,
+        earlier: EarlierSaves::Settled,
     };
-    let (observed, expected_hash) = if save.overwrite {
+    let conflict = |disk_hash| known(SaveOutcome::Conflict { disk_hash }, None);
+    let unknown = |message| DeviceSaved {
+        result: Err(FileIoError::Device(message)),
+        revision: None,
+        earlier: EarlierSaves::Joined,
+    };
+    let (mut observed, mut expected_hash) = if save.overwrite {
         match overwrite_revision(device, &save.worktree, &save.destination) {
             Ok(revision) => (revision, None),
             Err(error) => return rejected(error),
         }
+    } else if let Some(revision) = save.disk_revision {
+        (revision, Some(save.disk_hash))
     } else {
-        let Some(revision) = save.disk_revision else {
-            return rejected(format!(
-                "Reload {name} from the device before saving. If the device is older, update its cagents first."
-            ));
-        };
-        (revision, Some(*save.disk_hash.as_bytes()))
+        // The last save's answer named no revision. The file still holding
+        // what the buffer last had is that version, whoever wrote it.
+        match current_version(device, &save.worktree, &save.destination) {
+            Ok((revision, hash)) if hash == save.disk_hash => (revision, Some(hash)),
+            Ok((_, hash)) => return conflict(hash),
+            Err(error) => return rejected(error),
+        }
     };
     let saved_hash = blake3::hash(save.text.as_bytes());
     let saved = |durability| SaveOutcome::Saved {
         content_hash: saved_hash,
         durability,
     };
-    let conflict = |disk_hash| known(SaveOutcome::Conflict { disk_hash }, None);
-    let unknown = |message| DeviceSaved {
-        result: Err(FileIoError::Device(message)),
-        revision: None,
-        unconfirmed: true,
-    };
-    let failure = match device.save(FileWriteRequest {
-        worktree: save.worktree.clone(),
-        path: save.destination.clone(),
-        expected: SaveExpectation::Observed {
-            revision: observed,
-            content_hash: expected_hash,
-        },
-        content: save.text,
-    }) {
-        Ok(FileWriteOutcome::SavedObserved {
-            revision,
-            durability_error,
-        }) => {
-            let durability = durability_error.map_or(SaveDurability::Durable, |error| {
-                SaveDurability::Unconfirmed { error }
-            });
-            return known(saved(durability), revision);
-        }
-        Ok(FileWriteOutcome::Conflict { disk_hash }) => {
-            return conflict(blake3::Hash::from_bytes(disk_hash));
-        }
-        Ok(FileWriteOutcome::Saved | FileWriteOutcome::SavedUnconfirmed { .. }) => {
-            return unknown("The device did not confirm the revision of its save. Reload the file before saving again.".into());
-        }
-        Err(failure) if !failure.outcome_unknown => {
-            return rejected(device_error(failure.message));
-        }
-        Err(failure) => failure,
-    };
     let device_name = device_name();
-    match current_version(device, &save.worktree, &save.destination) {
-        Ok((revision, _)) if revision == observed => unknown(format!(
-            "{device_name} hasn't saved {name} yet: {}. Save again.",
-            failure.message
-        )),
-        Ok((revision, hash)) if hash == saved_hash => known(
-            saved(SaveDurability::Unconfirmed {
-                error: format!("{device_name} saved it, but its answer was lost"),
-            }),
-            Some(revision),
-        ),
-        Ok((_, hash)) => conflict(hash),
-        Err(_) => unknown(format!(
-            "{} {device_name} may or may not have saved {name}; save again once it's back.",
-            failure.message
-        )),
+    let mut adopted = false;
+    loop {
+        let failure = match device.save(FileWriteRequest {
+            worktree: save.worktree.clone(),
+            path: save.destination.clone(),
+            expected: SaveExpectation::Observed {
+                revision: observed,
+                content_hash: expected_hash.map(|hash| *hash.as_bytes()),
+            },
+            content: save.text.clone(),
+        }) {
+            Ok(FileWriteOutcome::SavedObserved {
+                revision,
+                durability_error,
+            }) => {
+                let durability = durability_error.map_or(SaveDurability::Durable, |error| {
+                    SaveDurability::Unconfirmed { error }
+                });
+                return known(saved(durability), revision);
+            }
+            Ok(FileWriteOutcome::Conflict { disk_hash }) => {
+                let disk_hash = blake3::Hash::from_bytes(disk_hash);
+                if adopted || save.overwrite || save.unconfirmed.is_empty() {
+                    return conflict(disk_hash);
+                }
+                match current_version(device, &save.worktree, &save.destination) {
+                    Ok((revision, hash)) if save.unconfirmed.contains(&hash) => {
+                        (observed, expected_hash, adopted) = (revision, Some(hash), true);
+                        continue;
+                    }
+                    Ok((_, hash)) => return conflict(hash),
+                    // Unread, the file may still be at a version an earlier
+                    // save was held to.
+                    Err(_) => {
+                        return DeviceSaved {
+                            earlier: EarlierSaves::Pending,
+                            ..conflict(disk_hash)
+                        };
+                    }
+                }
+            }
+            Ok(FileWriteOutcome::Saved | FileWriteOutcome::SavedUnconfirmed { .. }) => {
+                return unknown("The device did not confirm the revision of its save. Reload the file before saving again.".into());
+            }
+            Err(failure) if !failure.outcome_unknown => {
+                return rejected(device_error(failure.message));
+            }
+            Err(failure) => failure,
+        };
+        return match current_version(device, &save.worktree, &save.destination) {
+            Ok((revision, _)) if revision == observed => unknown(format!(
+                "{device_name} hasn't saved {name} yet: {}. Save again.",
+                failure.message
+            )),
+            Ok((revision, hash)) if hash == saved_hash => known(
+                saved(SaveDurability::Unconfirmed {
+                    error: format!("{device_name} saved it, but its answer was lost"),
+                }),
+                Some(revision),
+            ),
+            // This request was held to a version the file has left, so it
+            // can no longer land.
+            Ok((revision, hash))
+                if !adopted && !save.overwrite && save.unconfirmed.contains(&hash) =>
+            {
+                (observed, expected_hash, adopted) = (revision, Some(hash), true);
+                continue;
+            }
+            Ok((_, hash)) => conflict(hash),
+            Err(_) => unknown(format!(
+                "{} {device_name} may or may not have saved {name}; save again once it's back.",
+                failure.message
+            )),
+        };
     }
+}
+
+/// What to do about a device whose reads name no revision to save over.
+fn outdated_for_saves() -> String {
+    let device = device_name();
+    format!(
+        "{device} has an older cagents that can't save files from this window. Update {device} from the device banner, then save again."
+    )
 }
 
 /// Explicit overwrite needs only the current regular file's revision.
@@ -620,9 +677,7 @@ fn overwrite_revision(
             revision: Some(revision),
             ..
         } if source == path => Ok(revision),
-        FileReadReply::Part { revision: None, .. } => {
-            Err("Update the selected device's cagents daemon before saving this file.".into())
-        }
+        FileReadReply::Part { revision: None, .. } => Err(outdated_for_saves()),
         _ => Err("The file is no longer the one the tab opened.".into()),
     }
 }
@@ -649,9 +704,7 @@ fn current_version(
     if source != path || total > MAX_EDITABLE_FILE_BYTES || bytes.len() as u64 > total {
         return Err("The file is no longer the one the tab opened.".into());
     }
-    let revision = revision.ok_or_else(|| {
-        "Update the selected device's cagents daemon before saving this file.".to_owned()
-    })?;
+    let revision = revision.ok_or_else(outdated_for_saves)?;
     hasher.update(&bytes);
     let whole = Parts {
         session: session.as_mut(),
