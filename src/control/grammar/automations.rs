@@ -46,7 +46,7 @@ pub enum AutomationCommand {
         #[arg(long)]
         #[arg(help = "Continue after the last automation UUID in the previous page.")]
         after: Option<Uuid>,
-        #[arg(long, default_value_t = 50, value_parser = parse_page_limit)]
+        #[arg(long, default_value_t = super::DEFAULT_ROWS, value_parser = parse_page_limit)]
         #[arg(help = "Maximum page size (1 through 100); larger values are refused.")]
         limit: usize,
     },
@@ -130,7 +130,7 @@ pub enum AutomationCommand {
         #[arg(long, requires = "before_ms")]
         #[arg(help = "ID from the last history row; pair with --before-ms.")]
         before_id: Option<Uuid>,
-        #[arg(long, default_value_t = 50, value_parser = parse_page_limit)]
+        #[arg(long, default_value_t = super::DEFAULT_ROWS, value_parser = parse_page_limit)]
         #[arg(help = "Maximum page size (1 through 100); larger values are refused.")]
         limit: usize,
     },
@@ -145,7 +145,7 @@ pub enum AutomationCommand {
         #[arg(long)]
         before: Option<u64>,
         /// Maximum page size (1 through 100); larger values are refused.
-        #[arg(long, default_value_t = 50, value_parser = parse_page_limit)]
+        #[arg(long, default_value_t = super::DEFAULT_ROWS, value_parser = parse_page_limit)]
         limit: usize,
     },
     /// Read one firing and its execution result.

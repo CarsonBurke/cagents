@@ -30,7 +30,12 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
                 _ => return Err(AppError::new("resume", "Unexpected reply from the daemon")),
             };
             if listing {
-                return Ok(listed(&found, &scope_flag(&arguments), &program));
+                return Ok(listed(
+                    &found,
+                    &scope_flag(&arguments),
+                    &program,
+                    arguments.limit,
+                ));
             }
             found
                 .sessions
@@ -105,7 +110,12 @@ fn scope_flag(arguments: &ResumeArgs) -> String {
 
 /// What a resume of the scope `flag` names would try, and what only the app
 /// can reopen.
-fn listed(found: &StoppedSessions, flag: &str, program: &str) -> CommandOutput {
+fn listed(
+    found: &StoppedSessions,
+    flag: &str,
+    program: &str,
+    limit: Option<usize>,
+) -> CommandOutput {
     let rows: Vec<Value> = found
         .sessions
         .iter()
@@ -122,7 +132,7 @@ fn listed(found: &StoppedSessions, flag: &str, program: &str) -> CommandOutput {
     CommandOutput {
         command: "resume",
         human: if super::human_output() {
-            listed_human(found, flag, program)
+            listed_human(found, flag, program, limit)
         } else {
             String::new()
         },
@@ -133,24 +143,42 @@ fn listed(found: &StoppedSessions, flag: &str, program: &str) -> CommandOutput {
     }
 }
 
-fn listed_human(found: &StoppedSessions, flag: &str, program: &str) -> String {
+/// What [`listed`] prints: at most `limit` sessions, as `--limit` gives
+/// it, each with why it stopped in a line, then how to see and resume the
+/// rest.
+fn listed_human(
+    found: &StoppedSessions,
+    flag: &str,
+    program: &str,
+    limit: Option<usize>,
+) -> String {
+    let width = super::budget::line_width();
     let mut lines = Vec::new();
     match found.sessions.len() {
         0 => lines.push("No stopped sessions to resume.".to_owned()),
         1 => lines.push("1 stopped session can be resumed:".to_owned()),
         count => lines.push(format!("{count} stopped sessions can be resumed:")),
     }
-    for stopped in &found.sessions {
+    let shown = super::budget::rows(limit).min(found.sessions.len());
+    for stopped in &found.sessions[..shown] {
         let mut line = format!("  {}  {}", stopped.id, stopped.provider.label());
         if let Some(title) = &stopped.title {
             line.push_str(", ");
             line.push_str(&format::plain(title));
         }
-        lines.push(line);
+        lines.push(format::clip(&line, width));
         if let Some(failure) = &stopped.failure {
-            lines.push(format!("      Stopped: {}", format::plain(failure)));
+            lines.push(format::clip(
+                &format!("      Stopped: {}", format::plain(failure)),
+                width,
+            ));
         }
     }
+    lines.extend(super::budget::more(
+        found.sessions.len() - shown,
+        ["stopped session", "stopped sessions"],
+        "",
+    ));
     match found.in_app_only {
         0 => {}
         1 => lines.push("1 more can be resumed only from its pane in the app.".to_owned()),
@@ -159,9 +187,16 @@ fn listed_human(found: &StoppedSessions, flag: &str, program: &str) -> String {
         )),
     }
     if !found.sessions.is_empty() {
-        lines.push(format!(
-            "Resume one with `{program} resume SESSION`, or all of these with `{program} resume {flag}`."
-        ));
+        let mut steps = Vec::new();
+        if shown < found.sessions.len() {
+            steps.push((
+                format!("{program} resume --list {flag} --limit 0"),
+                "lists them all",
+            ));
+        }
+        steps.push((format!("{program} resume SESSION"), "resumes one"));
+        steps.push((format!("{program} resume {flag}"), "resumes all of them"));
+        lines.push(format::hint(&steps));
     }
     lines.join("\n")
 }
@@ -340,14 +375,14 @@ mod tests {
             }],
             in_app_only: 2,
         };
-        let output = listed(&found, "--all", "cagents --device desktop");
+        let output = listed(&found, "--all", "cagents --device desktop", None);
         assert_eq!(output.exit_code(), ExitCode::SUCCESS);
         assert_eq!(output.data["in_app_only"], 2);
         assert_eq!(
             output.data["stopped"][0]["failure"],
             "Antigravity sign-in needs attention"
         );
-        let text = listed_human(&found, "--all", "cagents --device desktop");
+        let text = listed_human(&found, "--all", "cagents --device desktop", None);
         assert!(
             text.starts_with("1 stopped session can be resumed:"),
             "{text}"
@@ -365,10 +400,26 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("`cagents --device desktop resume --all`"),
+            text.ends_with(
+                "hint: `cagents --device desktop resume SESSION` resumes one; \
+                 `cagents --device desktop resume --all` resumes all of them"
+            ),
             "{text}"
         );
-        let empty = listed_human(&StoppedSessions::default(), "--all", "cagents");
+
+        // Many are listed a page at a time.
+        let many = StoppedSessions {
+            sessions: (0..50).map(|_| found.sessions[0].clone()).collect(),
+            in_app_only: 0,
+        };
+        let text = listed_human(&many, "--all", "cagents", None);
+        assert_eq!(text.lines().count(), 1 + 2 * 20 + 2, "{text}");
+        assert!(text.contains("\n+30 more stopped sessions\n"), "{text}");
+        assert!(
+            text.contains("`cagents resume --list --all --limit 0` lists them all"),
+            "{text}"
+        );
+        let empty = listed_human(&StoppedSessions::default(), "--all", "cagents", None);
         assert_eq!(empty, "No stopped sessions to resume.");
     }
 

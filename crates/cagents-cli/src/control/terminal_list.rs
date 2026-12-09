@@ -72,8 +72,10 @@ fn state_label(row: &Entry<'_>) -> String {
     }
 }
 
-fn human(rows: &[Entry<'_>], empty: &str) -> String {
-    super::format::table(
+/// `rows` in a table whose lines fit in `width` columns, their titles cut
+/// to fit.
+fn human(rows: &[Entry<'_>], width: usize, empty: &str) -> String {
+    super::budget::fitted_table(
         ["TERMINAL", "STATE", "TITLE", "DIRECTORY"],
         rows.iter()
             .map(|row| {
@@ -85,6 +87,8 @@ fn human(rows: &[Entry<'_>], empty: &str) -> String {
                 ]
             })
             .collect(),
+        2,
+        width,
         empty,
     )
 }
@@ -94,6 +98,7 @@ pub(super) fn list(
     proof: &HostSessionProof,
     all: bool,
     exited: bool,
+    limit: Option<usize>,
 ) -> CommandOutput {
     let rows = terminals
         .iter()
@@ -113,17 +118,39 @@ pub(super) fn list(
     } else {
         "No running terminals"
     };
+    let shown = super::budget::rows(limit).min(rows.len());
+    let omitted = rows.len() - shown;
+    let mut text = human(&rows[..shown], super::budget::line_width(), empty);
+    let mut again = format!("{} terminal list", super::format::program());
+    if all {
+        again.push_str(" --all");
+    } else if exited {
+        again.push_str(" --exited");
+    }
+    if let Some(ending) = super::budget::ending(omitted, ["terminal", "terminals"], &again) {
+        text.push('\n');
+        text.push_str(&ending);
+    }
+    // Scripts get every terminal unless they ask for fewer.
+    let data = match limit {
+        Some(_) => json!({"terminals": &rows[..shown], "proof": proof, "omitted": omitted}),
+        None => json!({"terminals": rows, "proof": proof}),
+    };
     CommandOutput {
         command: "terminal.list",
-        human: human(&rows, empty),
-        data: json!({"terminals": rows, "proof": proof}),
+        human: text,
+        data,
     }
 }
 
 pub(super) fn show(terminal: &TerminalDescriptor, proof: &HostSessionProof) -> CommandOutput {
     CommandOutput {
         command: "terminal.show",
-        human: human(&[entry(terminal, proof)], "No terminals"),
+        human: human(
+            &[entry(terminal, proof)],
+            super::budget::line_width(),
+            "No terminals",
+        ),
         data: json!({"terminal": terminal, "proof": proof}),
     }
 }
@@ -188,14 +215,14 @@ mod tests {
             None,
         );
         let rows = [running, stale, exited, unknown];
-        let live = list(&rows, &current, false, false);
+        let live = list(&rows, &current, false, false, None);
         assert_eq!(live.data["terminals"].as_array().unwrap().len(), 1);
         assert_eq!(live.data["terminals"][0]["state"], "running");
         assert!(live.human.starts_with("TERMINAL"));
-        let ended = list(&rows, &current, false, true);
+        let ended = list(&rows, &current, false, true, None);
         assert_eq!(ended.data["terminals"].as_array().unwrap().len(), 1);
         assert!(ended.human.contains("exited (3)"));
-        let all = list(&rows, &current, true, false);
+        let all = list(&rows, &current, true, false, None);
         assert_eq!(all.data["terminals"].as_array().unwrap().len(), 4);
         assert_eq!(all.data["terminals"][1]["state"], "unavailable");
         assert_eq!(all.data["terminals"][3]["state"], "relaunch_available");
@@ -203,6 +230,63 @@ mod tests {
             !all.human.contains("hibernated"),
             "absence of an exit does not establish hibernation"
         );
+    }
+
+    /// #7377: a machine running 150 terminals lists a page of them, each on
+    /// one line, and says how to list the rest; scripts still get them all
+    /// unless they ask for fewer.
+    #[test]
+    fn many_terminals_list_in_a_bounded_page() {
+        let current = proof();
+        let rows: Vec<TerminalDescriptor> = (0..150)
+            .map(|index| {
+                let mut row = terminal(TerminalContinuity::DetachedSameBoot {
+                    host_session_id: current.host_session_id.clone(),
+                    boot_id: current.boot_id.clone(),
+                    host_incarnation: current.host_incarnation.clone(),
+                });
+                row.title = Some(format!(
+                    "{index}: please look into why the nightly job keeps failing on the \
+                     integration lane and fix whatever is wrong with it"
+                ));
+                row
+            })
+            .collect();
+        let listed = list(&rows, &current, false, false, None);
+        let lines: Vec<&str> = listed.human.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1 + crate::control::budget::DEFAULT_ROWS + 2,
+            "{}",
+            listed.human
+        );
+        let width = crate::control::budget::line_width();
+        assert!(
+            lines.iter().all(|line| line.starts_with("hint: ")
+                || unicode_width::UnicodeWidthStr::width(*line) <= width),
+            "{}",
+            listed.human
+        );
+        assert!(
+            listed.human.contains("\n+130 more terminals\n"),
+            "{}",
+            listed.human
+        );
+        assert!(
+            listed
+                .human
+                .ends_with("terminal list --limit 0` lists them all"),
+            "{}",
+            listed.human
+        );
+        assert_eq!(listed.data["terminals"].as_array().unwrap().len(), 150);
+        assert!(listed.data.get("omitted").is_none());
+
+        let page = list(&rows, &current, false, false, Some(5));
+        assert_eq!(page.data["terminals"].as_array().unwrap().len(), 5);
+        assert_eq!(page.data["omitted"], 145);
+        let all = list(&rows, &current, false, false, Some(0));
+        assert_eq!(all.human.lines().count(), 151);
     }
 
     #[test]
@@ -224,7 +308,7 @@ mod tests {
             shown.data["terminal"]["session"]["resume_hint"],
             "fixture recovery metadata"
         );
-        let output = list(&[row], &current, true, false);
+        let output = list(&[row], &current, true, false, None);
         let entry = &output.data["terminals"][0];
         assert_eq!(entry["state"], "exited");
         assert_eq!(entry["title"], "Native title");
@@ -239,12 +323,12 @@ mod tests {
     fn terminal_list_has_explicit_empty_states_and_grammar() {
         let current = proof();
         assert_eq!(
-            list(&[], &current, false, false).human,
+            list(&[], &current, false, false, None).human,
             "No running terminals"
         );
-        assert_eq!(list(&[], &current, true, false).human, "No terminals");
+        assert_eq!(list(&[], &current, true, false, None).human, "No terminals");
         assert_eq!(
-            list(&[], &current, false, true).human,
+            list(&[], &current, false, true, None).human,
             "No terminals with a recorded exit"
         );
         for flag in ["--all", "--exited"] {

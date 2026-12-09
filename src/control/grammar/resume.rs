@@ -22,4 +22,7 @@ pub struct ResumeArgs {
     /// containing this path.
     #[arg(long)]
     pub project: Option<PathBuf>,
+    /// With --list: show at most this many, or 0 for all [default: 20]
+    #[arg(long, value_name = "N", conflicts_with = "sessions")]
+    pub limit: Option<usize>,
 }
