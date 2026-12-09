@@ -3389,10 +3389,16 @@ mod tests {
             git(&linked, &["add", "-N", "new.rs"]);
             let intended = read(Some(&skipped)).unwrap();
             assert_eq!(recording.take(), ["ls-files"], "{object_format}");
+            // Restaging beside the intent-to-add entry parses its flag.
+            std::fs::write(linked.join("src/main.rs"), "restaged").unwrap();
+            let restaged = git(&linked, &["hash-object", "-w", "src/main.rs"]);
+            let restaged = format!("100644,{},src/main.rs", restaged.trim());
+            git(&linked, &["update-index", "--cacheinfo", &restaged]);
+            assert_eq!(index_version(), 3);
+            let restaged = replan(&intended, &[]);
             std::fs::write(linked.join("new.rs"), "added").unwrap();
             git(&linked, &["add", "new.rs"]);
-            assert_eq!(index_version(), 3);
-            let added = replan(&intended, &[]);
+            let added = replan(&restaged, &[]);
 
             // Conflict stages name the same paths, but only Git collapses them.
             let blob = git(&linked, &["hash-object", "-w", "new.rs"]);
