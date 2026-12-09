@@ -255,6 +255,51 @@ impl Cagents {
         }
     }
 
+    /// Opens the copy the daemon kept of a page an agent showed, never the
+    /// file the agent named, which it may since have changed. The page is
+    /// the agent's, so it runs only in a browser with a process of its own:
+    /// a browser pane where the engine is the separate CEF host and links
+    /// open in panes, the system browser otherwise. A device's copy is
+    /// brought here first, as its other files are.
+    pub(super) fn open_artifact(&mut self, shown: &crate::artifact::Shown) -> Task<Message> {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        if crate::device::is_remote() {
+            if !crate::artifact::is_page_path(&shown.path, shown.id) {
+                self.status = Some(TransientNotice::error(
+                    "This page's saved copy isn't where cagents keeps pages, so it wasn't opened.",
+                ));
+                return Task::none();
+            }
+            return self.open_device_file_in_system(shown.path.clone());
+        }
+        let Some(path) = crate::artifact::store_directory()
+            .map(|directory| directory.join(crate::artifact::page_name(shown.id)))
+        else {
+            self.status = Some(TransientNotice::error(
+                "Pages can't be opened: this account has no data directory.",
+            ));
+            return Task::none();
+        };
+        if !path.is_file() {
+            self.status = Some(TransientNotice::error(format!(
+                "The saved copy of “{}” is no longer on this computer.",
+                shown.title
+            )));
+            return Task::none();
+        }
+        #[cfg(feature = "integrated-browser")]
+        if crate::browser::separates_profiles()
+            && self.settings.link_destination(self.clicked_link_gesture())
+                == LinkOpenDestination::IntegratedBrowser
+            && let Ok(url) = Url::from_file_path(&path)
+        {
+            return self.add_browser(url);
+        }
+        self.hand_to_system_as(&path, shown.title.clone(), false)
+    }
+
     /// Opens a local file, or folder, with the application the system
     /// chooses for it, through the same opener as a web link.
     pub(super) fn open_file_in_system(&mut self, path: PathBuf) -> Task<Message> {

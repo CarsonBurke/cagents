@@ -1,0 +1,1 @@
+{"name":"Bash","input":{"command":"cagents artifact show notes.md","description":"Show the notes"},"result":"cagents: notes.md isn't an HTML page; give a .html file. For prose, lists and small tables, write Markdown in your reply instead.\nExit code 1","is_error":true}

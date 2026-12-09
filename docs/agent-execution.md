@@ -450,6 +450,30 @@ Handed back to the agent, the pane uses service workers again. When the
 lineage ends, its unused endpoint URLs stop working and its connections close, as do
 a session's within a second of the person limiting its approvals.
 
+### Pages in the conversation
+
+A hosted session shows an HTML page in its own conversation with
+`cagents artifact show FILE.html [--title TITLE]`. The title defaults to the
+page's `<title>`, else its file name, and is kept to one line of 120
+characters. Any permission mode may show a page; a person's own shell and a
+linked computer's session are refused, because a page belongs to a
+conversation. The CLI reads the file, at most 1 MiB, with the caller's own
+access, and the daemon keeps an unchanged copy in a private directory,
+`artifacts` under the instance's data directory, as `ID.html` beside a record,
+`ID.json`, which names the session it was shown in. The store holds at most
+2,048 pages and 256 MiB; past that a page is refused and nothing is removed.
+
+A native chat draws the command as a card with the page's title and an Open
+button, wherever its provider ran it, including in a transcript read back
+later. Open opens the kept copy, never the agent's file: in a browser pane
+when the integrated browser runs the separate CEF host and links open in
+panes, and in the system browser otherwise, since the page is the agent's
+and doesn't run in the application's process. A terminal agent's command
+keeps the same copy; its terminal shows the confirmation and the copy's path.
+
+With `--json`, `artifact.show` returns the copy as `data.artifact`, with its
+`id`, `title`, `path` and `bytes`.
+
 ## Reading your channel
 
 `cagents ls --channel` lists the sessions in the caller's channel, or in `--channel CHANNEL`. It includes native chats whose provider has exited, for example after a usage limit, until their card is closed, and lists the most recently active first, with when each conversation was last saved. With `--json` it returns `data.channel` and `data.sessions`, rows as `cagents ls` reports them without the channel, each with `failure` and `active_at` where known; an exited member's `state` is `exited`. `whoami` marks the peers that share the caller's channel.

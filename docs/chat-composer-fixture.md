@@ -504,6 +504,12 @@ directly. Each turn then also returns that image as a provider-produced base64
 image block, recorded in the synthetic history like other frames. Paste an image into the composer to
 cover a user-attached image in the same transcript. Use synthetic images only.
 
+For page cards, `tests/fixtures/artifact-card-scene.sh` has the agent run
+`cagents artifact show` on a report in the fixture's project, through
+`fixture-run-once`, so the daemon keeps a real copy, beside a refused show of
+a Markdown file. It shoots the card, its Open tooltip and menu, and the
+window after Open, and logs what the fixture's system opener was handed.
+
 For task-delivery checks, `tests/fixtures/delivery-notices-scene.sh wide` (or
 `narrow`, with a session started at 900 pixels wide) opens an invented Claude
 transcript containing successful and failed background commands, a Monitor

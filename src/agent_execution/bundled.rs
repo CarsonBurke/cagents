@@ -49,6 +49,8 @@ const BUNDLED: &[&str] = &[
     "b0d5ea094fe477481259bfefa236d84ad634e72718bd2005229c128d9066e037",
     // #7377: listings show a page and say how to see the rest.
     "113f9f7ac43378d97d2567de4eff930877dc0f36d66c52319affeeb3f3c19b8e",
+    // #7398: show a report as a page with `cagents artifact show`.
+    "e75d664e21cd4a2bb44d11e3237c520532dffab26afc006abb7a75b68b372aef",
 ];
 
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.

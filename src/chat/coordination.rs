@@ -46,6 +46,8 @@ pub enum Kind {
     Spawn(Spawn),
     /// A plan proposed for the person to approve.
     Plan(Plan),
+    /// A page shown in the conversation for the person to open.
+    Artifact(Artifact),
     /// Anything else, which a step's one line describes.
     Act(Act),
 }
@@ -112,6 +114,29 @@ pub struct Spawn {
     pub placement: Option<crate::agent_execution::Placement>,
     /// Whether the step holds the turn until the agents finish.
     pub waits: bool,
+}
+
+/// A page an agent showed with `cagents artifact show`, as its command gave
+/// it; what the daemon kept is in the step's [`Outcome::artifact`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    /// The file it named, as the command did.
+    pub file: String,
+    /// The title it gave, where it gave one.
+    pub title: Option<String>,
+}
+
+impl Artifact {
+    /// What the page is called before the daemon has said: the title the
+    /// command gave, else the file's name.
+    pub fn given_title(&self) -> String {
+        self.title.clone().unwrap_or_else(|| {
+            std::path::Path::new(&self.file).file_name().map_or_else(
+                || self.file.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        })
+    }
 }
 
 /// A plan an agent proposed, and how the person answered it.
@@ -249,6 +274,8 @@ pub struct Outcome {
     /// what an inbox held.
     pub messages: Vec<Received>,
     pub run: Option<Run>,
+    /// The page the daemon kept, as the CLI reported it.
+    pub artifact: Option<crate::artifact::Shown>,
     /// What the CLI said went wrong, which a pipeline such as `| tail -1`
     /// can print while the step itself reports success.
     pub error: Option<String>,
@@ -380,7 +407,10 @@ impl Coordination {
     /// Whether the step is drawn as a card of its own, for the words it
     /// carries, rather than as one line among the others.
     pub fn is_card(&self) -> bool {
-        matches!(self.kind, Kind::Message(_) | Kind::Spawn(_) | Kind::Plan(_))
+        matches!(
+            self.kind,
+            Kind::Message(_) | Kind::Spawn(_) | Kind::Plan(_) | Kind::Artifact(_)
+        )
     }
 
     /// Whether the step's output is the provider's record of the agents it
@@ -409,9 +439,10 @@ impl Coordination {
         let confirmed = outcome.receipt.is_some()
             || outcome.delivery.is_some()
             || outcome.run.is_some()
+            || outcome.artifact.is_some()
             || !outcome.messages.is_empty();
         match (&self.kind, reported) {
-            (Kind::Message(_) | Kind::Spawn(_), ToolStatus::Succeeded)
+            (Kind::Message(_) | Kind::Spawn(_) | Kind::Artifact(_), ToolStatus::Succeeded)
                 if outcome.error.is_some() && !confirmed =>
             {
                 ToolStatus::Failed
@@ -426,6 +457,7 @@ impl Coordination {
         !matches!(
             self.kind,
             Kind::Plan(_)
+                | Kind::Artifact(_)
                 | Kind::Act(
                     Act::Sessions
                         | Act::Whoami
