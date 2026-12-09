@@ -446,3 +446,144 @@ fn enter_held_on_one_palette_page_chooses_nothing_on_the_next() {
         "a press of its own runs it"
     );
 }
+
+/// Presses `event` in the open palette as the window does: the palette's
+/// widgets answer it first, with keyboard focus on `focus`, and then the
+/// window hears the key, captured or not, after their messages.
+fn press_in_palette(app: &mut Cagents, focus: widget::Id, event: keyboard::Event) {
+    use iced::{
+        Size,
+        advanced::{clipboard, widget::operation::Outcome},
+        futures::{StreamExt, executor::block_on},
+        mouse,
+        runtime::user_interface::{Cache, UserInterface},
+    };
+
+    let mut renderer = crate::app::tests::headless_renderer();
+    let (messages, statuses) = {
+        let surface = app.palette_surface().expect("the palette is open");
+        let mut ui = UserInterface::build(
+            surface,
+            Size::new(800.0, 600.0),
+            Cache::default(),
+            &mut renderer,
+        );
+        let mut stream =
+            iced::runtime::task::into_stream(iced::widget::operation::focus::<Message>(focus))
+                .expect("a focus operation");
+        while let Some(action) = block_on(stream.next()) {
+            if let iced::runtime::Action::Widget(mut operation) = action {
+                loop {
+                    ui.operate(&renderer, operation.as_mut());
+                    match operation.finish() {
+                        Outcome::Chain(next) => operation = next,
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            &[iced::Event::Keyboard(event.clone())],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        (messages, statuses)
+    };
+    for message in messages {
+        drop(app.update(message));
+    }
+    drop(app.update(Message::KeyEvent {
+        event,
+        captured: statuses == [iced::event::Status::Captured],
+    }));
+}
+
+fn enter_press(modifiers: keyboard::Modifiers) -> keyboard::Event {
+    crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+        .code(keyboard::key::Code::Enter)
+        .modifiers(modifiers)
+        .event()
+}
+
+#[test]
+fn enter_on_a_focused_row_takes_that_row_alone() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::Open)));
+    let row = EntryIdentity::Command(workspace_widget::GlobalShortcut::RunSavedCommand);
+    assert!(
+        app.palette
+            .results()
+            .any(|entry| entry.identity.as_ref() == Some(&row)),
+        "the palette offers the saved commands"
+    );
+    // The row Tab reached opens the saved commands; the page it opens must
+    // not take the same Enter as a choice of its own selection.
+    press_in_palette(
+        &mut app,
+        row.widget_id(),
+        enter_press(keyboard::Modifiers::empty()),
+    );
+    assert!(app.palette_shows_commands(), "the row opened the commands");
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    assert!(app.palette.command_run.is_none(), "nothing ran");
+
+    // Shift+Enter on a focused row is the row's too, not an edit of the
+    // selected command.
+    let first = EntryIdentity::SavedCommand(tidy.id);
+    press_in_palette(
+        &mut app,
+        first.widget_id(),
+        enter_press(keyboard::Modifiers::SHIFT),
+    );
+    assert!(!app.commands.shown(), "the selection was not edited");
+    assert!(
+        matches!(flow(&app).stage, Stage::Running),
+        "the row's own command ran"
+    );
+}
+
+#[test]
+fn enter_in_the_search_field_chooses_the_selection() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::Query(
+        "Run a command".into(),
+    ))));
+    assert_eq!(
+        app.palette.selected,
+        Some(EntryIdentity::Command(
+            workspace_widget::GlobalShortcut::RunSavedCommand
+        ))
+    );
+    let query = || widget::Id::new("palette.query");
+    press_in_palette(&mut app, query(), enter_press(keyboard::Modifiers::empty()));
+    assert!(
+        app.palette_shows_commands(),
+        "the selection opened the commands"
+    );
+    assert!(app.palette.command_run.is_none(), "one press, one choice");
+    press_in_palette(&mut app, query(), enter_press(keyboard::Modifiers::empty()));
+    assert!(
+        matches!(flow(&app).stage, Stage::Running),
+        "a second press runs the selected command"
+    );
+}
+
+#[test]
+fn shift_enter_in_the_search_field_edits_the_selected_command() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    press_in_palette(
+        &mut app,
+        widget::Id::new("palette.query"),
+        enter_press(keyboard::Modifiers::SHIFT),
+    );
+    assert!(app.palette.command_run.is_none(), "nothing ran");
+    assert!(app.commands.shown(), "the Commands view opens on it");
+}

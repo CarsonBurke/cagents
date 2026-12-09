@@ -36,6 +36,11 @@ pub(super) struct State {
     command_run: Option<command_run::Flow>,
     /// Counts the pages the palette has opened on, for [`Page`].
     pages: u64,
+    /// Whether the search field has just answered an Enter, which it
+    /// captures as every focused widget does. The press reaches the window
+    /// after the field's message, and is the palette's own to act on; any
+    /// other captured Enter was a focused row's, which already ran it.
+    query_entered: bool,
 }
 
 /// The palette's page as the keys held on it see it: a page the palette
@@ -160,6 +165,8 @@ pub enum Action {
     MovePaneElsewhere(CardId),
     Close,
     Query(String),
+    /// Enter pressed in the search field; see [`State::query_entered`].
+    QueryEntered,
     Run(MessageBox),
     Submit,
     FocusPane(CardId),
@@ -601,6 +608,7 @@ impl Cagents {
                 self.palette.move_elsewhere = false;
                 self.palette.selected = None;
                 self.palette.command_run = None;
+                self.palette.query_entered = false;
                 self.refresh_palette();
                 self.workspace
                     .focused()
@@ -617,6 +625,10 @@ impl Cagents {
                 }
                 self.capture_first_palette_entry();
                 self.reveal_palette_selection()
+            }
+            Action::QueryEntered => {
+                self.palette.query_entered = true;
+                Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
             Action::FocusPane(id) => {
@@ -808,6 +820,8 @@ impl Cagents {
         event: &keyboard::Event,
         captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
+        // Spent by the press it marks, whatever answers that press.
+        let query_entered = std::mem::take(&mut self.palette.query_entered);
         if self.palette_records_keys() {
             // Recording is globally visible, but a real dialog owns its
             // key before the recording or settings draft can change.
@@ -924,6 +938,18 @@ impl Cagents {
         }
         if is_escape_press(event) {
             return Some((self.update_palette(Action::Close), Projection::Full));
+        }
+        // A focused row answered this Enter by running its own entry, which
+        // may have opened another page, such as the saved commands: choosing
+        // that page's selection too would take a second action on one press.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            ..
+        } = event
+            && captured
+            && !query_entered
+        {
+            return Some((Task::none(), Projection::Unchanged));
         }
         // Enter answers the page it was pressed on: held from one that
         // opened this, such as the entry that opened the commands, its
@@ -1588,7 +1614,8 @@ impl Cagents {
             query,
         )
         .id(widget::Id::new("palette.query"))
-        .on_input(|query| Message::Palette(Action::Query(query)));
+        .on_input(|query| Message::Palette(Action::Query(query)))
+        .on_submit(|_| Message::Palette(Action::QueryEntered));
         let selected = self.selected_palette_index();
         let moving = self.palette.move_pane.is_some();
         let (_, needle) = palette_mode_query(query, moving);

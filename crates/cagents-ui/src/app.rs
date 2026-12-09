@@ -19499,8 +19499,11 @@ impl Cagents {
             Message::Phone(action) => self.update_phone(action),
             Message::Palette(action) => {
                 // Typing a query narrows the palette's own list, which only
-                // its view reads.
-                if matches!(action, palette_ui::Action::Query(_))
+                // its view reads; Enter in its field only marks the press.
+                if matches!(
+                    action,
+                    palette_ui::Action::Query(_) | palette_ui::Action::QueryEntered
+                )
                     && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
