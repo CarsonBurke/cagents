@@ -390,6 +390,39 @@ impl Data {
             disposed: None,
         }
     }
+    /// Binds the logical ranges of the document's text to `item` and the
+    /// root path `prefix`, as [`Document::logical_ranges`] would on first
+    /// use. That walks every leaf of the document, so a worker that builds
+    /// the document binds it for the renderer that will show it, and a
+    /// streamed answer's first frame doesn't walk the whole answer (#7231).
+    pub fn bind(&self, item: &Arc<str>, prefix: &[u32]) {
+        self.bound(item, prefix);
+    }
+    fn bound(&self, item: &Arc<str>, prefix: &[u32]) -> Arc<[virtualized::LogicalRange]> {
+        let key = Binding {
+            item: item.clone(),
+            prefix: prefix.into(),
+        };
+        self.bound
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                let mut path = prefix.to_vec();
+                self.outline
+                    .iter()
+                    .map(|leaf| {
+                        path.truncate(prefix.len());
+                        path.extend_from_slice(&leaf.path);
+                        virtualized::LogicalRange {
+                            identity: virtualized::logical_identity(item, &path),
+                            bytes: 0..leaf.bytes,
+                            chunk: false,
+                        }
+                    })
+                    .collect()
+            })
+            .clone()
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn watch_disposal(
         &mut self,
@@ -439,6 +472,14 @@ pub enum Node<'a> {
     Bullet(&'a markdown::Bullet),
 }
 impl Document {
+    /// How many item and root paths the document's text is bound under.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bindings(&self) -> usize {
+        self.0
+            .data
+            .as_ref()
+            .map_or(0, |data| data.bound.borrow().len())
+    }
     /// A root for `data`, which `retire` receives when the last clone of
     /// the root is dropped.
     pub fn new(data: Data, retire: Retire) -> Self {
@@ -523,30 +564,7 @@ impl Document {
             return Default::default();
         };
         let data = self.0.data.as_ref().expect("live document");
-        let key = Binding {
-            item: item.clone(),
-            prefix: prefix.into(),
-        };
-        let mut bound = data.bound.borrow_mut();
-        let source = bound
-            .entry(key)
-            .or_insert_with(|| {
-                data.outline
-                    .iter()
-                    .map(|leaf| {
-                        let mut path = Vec::with_capacity(prefix.len() + leaf.path.len());
-                        path.extend_from_slice(prefix);
-                        path.extend_from_slice(&leaf.path);
-                        virtualized::LogicalRange {
-                            identity: virtualized::logical_identity(item, &path),
-                            bytes: 0..leaf.bytes,
-                            chunk: false,
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .into()
-            })
-            .clone();
+        let source = data.bound(item, prefix);
         virtualized::LogicalRanges::shared(source, metadata.outline.clone(), chunk)
     }
     pub fn node(&self, path: &[u32]) -> Option<Node<'_>> {
