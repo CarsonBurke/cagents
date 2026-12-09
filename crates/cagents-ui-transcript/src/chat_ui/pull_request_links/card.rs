@@ -24,7 +24,7 @@
 use super::{Glyph, Id, Labels, PullRequestKey, Repository};
 use crate::model::{CardId, ChannelId, ProjectId, WorktreeId};
 use crate::sidebar::{AttentionSummary, Revisioned, SidebarProject, SidebarPullRequest};
-use crate::ui_controls::WorktreePullRequestState;
+use crate::ui_controls::{ReferenceKind, ReferenceState, WorktreePullRequestState};
 use crate::work::{CheckOutcome, Relation, Review};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -143,6 +143,8 @@ impl Status {
 /// Anything it does not hold is `None` rather than guessed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Card {
+    /// Whether it is a pull request or an issue.
+    pub kind: ReferenceKind,
     /// `owner/name`, as the link's address writes it.
     pub repository: String,
     pub number: u64,
@@ -415,6 +417,7 @@ pub struct LinkTip {
     address: Arc<str>,
     title: Option<String>,
     glyph: Glyph,
+    kind: ReferenceKind,
     text: String,
     live: Live,
 }
@@ -438,6 +441,7 @@ impl LinkTip {
             text: label.tip(address),
             title: label.title.clone(),
             glyph: label.glyph,
+            kind: label.kind,
             key,
             address: Arc::from(address),
             live: labels.live.clone(),
@@ -476,16 +480,17 @@ impl LinkTip {
             None => Card {
                 title: self.title.clone(),
                 state: self.glyph,
-                ..Card::bare(&self.key, &self.address)
+                ..Card::bare(&self.key, &self.address, self.kind)
             },
         }
     }
 }
 
 impl Card {
-    /// A card that knows only which pull request it is.
-    fn bare(key: &PullRequestKey, address: &str) -> Self {
+    /// A card that knows only which pull request or issue it is.
+    fn bare(key: &PullRequestKey, address: &str, kind: ReferenceKind) -> Self {
         Self {
+            kind,
             repository: format!("{}/{}", key.repository.owner, key.repository.name),
             number: key.number,
             address: address.to_owned(),
@@ -518,6 +523,7 @@ impl Labels {
         let id = Id::of(key);
         let window = self.window.get();
         let known = self.fact(&id);
+        let kind = known.map_or(ReferenceKind::PullRequest, |known| known.kind);
         let mut card = Card {
             title: known.map(|known| known.title.to_owned()),
             state: known.and_then(|known| known.glyph),
@@ -526,11 +532,15 @@ impl Labels {
                 .get(&id)
                 .cloned()
                 .unwrap_or_else(|| Arc::from([])),
-            ..Card::bare(key, known.map_or("", |known| known.address))
+            ..Card::bare(key, known.map_or("", |known| known.address), kind)
         };
         if card.address.is_empty() {
+            let path = match kind {
+                ReferenceKind::PullRequest => "pull",
+                ReferenceKind::Issue => "issues",
+            };
             card.address = format!(
-                "https://{}/{}/{}/pull/{}",
+                "https://{}/{}/{}/{path}/{}",
                 key.repository.host, key.repository.owner, key.repository.name, key.number
             );
         }
@@ -585,7 +595,9 @@ impl Labels {
         card.read_at = sources.iter().find_map(|(read_at, ..)| *read_at);
         let open = matches!(
             card.state,
-            Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
+            Some(ReferenceState::PullRequest(
+                WorktreePullRequestState::Open | WorktreePullRequestState::Draft
+            ))
         );
         if open {
             let current = |field: &dyn Fn(&Details) -> bool| {
@@ -717,6 +729,7 @@ mod tests {
             ..Default::default()
         });
         Arc::new(ConversationPullRequests {
+            issues: Vec::new(),
             pull_requests: vec![listed],
             ..fixture_list()
         })
@@ -741,7 +754,10 @@ mod tests {
             card.title.as_deref(),
             Some("Retry stalled daemon handshakes")
         );
-        assert_eq!(card.state, Some(WorktreePullRequestState::Open));
+        assert_eq!(
+            card.state,
+            Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
+        );
         assert_eq!(card.author.as_deref(), Some("ada"));
         assert_eq!(
             (card.head.as_deref(), card.base.as_deref()),
@@ -798,7 +814,12 @@ mod tests {
         let card = board
             .labels(None, &inspected, &Tooled::default(), true)
             .card(&key);
-        assert_eq!(card.state, Some(WorktreePullRequestState::Merged));
+        assert_eq!(
+            card.state,
+            Some(ReferenceState::PullRequest(
+                WorktreePullRequestState::Merged
+            ))
+        );
         assert!(card.status.is_empty());
         assert!(card.size.is_some(), "its size still reads");
     }
@@ -1009,7 +1030,10 @@ mod tests {
         );
         live.publish(&new);
         assert_ne!(tip.stamp(), stamp);
-        assert_eq!(tip.card().state, Some(WorktreePullRequestState::Open));
+        assert_eq!(
+            tip.card().state,
+            Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
+        );
         // Once the chat is gone, the tip says what its label said.
         drop((old, new));
         assert_eq!(tip.card().title, None);

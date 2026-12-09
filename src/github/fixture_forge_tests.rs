@@ -297,18 +297,38 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         panic!("{answers:?}");
     };
     assert_eq!(attached.number, 7);
-    // A conversation's mentions by number in one request: the seed, and
-    // GitHub's NOT_FOUND for a number with no pull request.
+    // A conversation's mentions by number in one request: the seeded pull
+    // request, a seeded issue, and GitHub's NOT_FOUND for a number neither
+    // has.
+    std::fs::write(
+        forge.seed.with_file_name("fixture-forge-issues.json"),
+        serde_json::json!([{
+            "number": 9, "title": "Crash on empty locale", "state": "CLOSED",
+            "stateReason": "NOT_PLANNED", "updatedAt": "2026-11-04T00:00:00Z",
+            "url": "https://github.com/Fixture-Owner/fixture-app/issues/9",
+        }])
+        .to_string(),
+    )
+    .unwrap();
     let (numbered, failure) =
-        service.view_pull_requests(&key, &[7, 8], Duration::from_secs(30), &cancellation);
+        service.view_numbered(&key, &[7, 8, 9], Duration::from_secs(30), &cancellation);
     assert!(failure.is_none(), "{failure:?}");
     let [
-        NumberedPullRequest::Found(mentioned),
-        NumberedPullRequest::Missing,
+        Numbered::PullRequest(mentioned),
+        Numbered::Missing,
+        Numbered::Issue(issue),
     ] = &numbered[..]
     else {
         panic!("{numbered:?}");
     };
+    assert_eq!(
+        (issue.number, issue.state, issue.title.as_str()),
+        (
+            9,
+            crate::work::IssueState::NotPlanned,
+            "Crash on empty locale"
+        )
+    );
     assert_eq!(
         (
             mentioned.number,

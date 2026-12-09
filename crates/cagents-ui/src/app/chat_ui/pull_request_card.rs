@@ -9,11 +9,14 @@
 //! is working there. A fact the window does not hold is left out rather than
 //! guessed. Its actions open the pull request on GitHub, open a place it is
 //! worked on, and copy its link.
+//!
+//! A reference to an issue opens the same card with what an issue has: its
+//! state, number, title and author, and the same actions.
 
 use super::*;
 use crate::sidebar::{AttentionState, SidebarAction, attention_mark};
 use crate::ui_controls::{
-    ChecksSummary, Icon, WorktreePullRequestState, check_state_look, review_label, review_look,
+    ChecksSummary, Icon, ReferenceKind, ReferenceState, check_state_look, review_label, review_look,
 };
 use crate::work::{CheckOutcome, CheckState, Relation};
 use cosmic::theme;
@@ -52,7 +55,7 @@ pub(super) fn view(card: &Card, now_ms: u64) -> Element<'static, Message> {
 /// opened it from where.
 fn summary(card: &Card, now_ms: u64) -> Element<'static, Message> {
     let mut heading = vec![
-        state_chip(card.state),
+        state_chip(card.kind, card.state),
         design::caption(format!("{} #{}", card.repository, card.number))
             .class(theme::Text::Custom(design::muted_text))
             .wrapping(iced::widget::text::Wrapping::Glyph)
@@ -110,15 +113,15 @@ fn summary(card: &Card, now_ms: u64) -> Element<'static, Message> {
 }
 
 /// The state's glyph and name on a tint of its tone; a link whose state the
-/// window does not hold says only that it is a pull request.
-fn state_chip(state: Option<WorktreePullRequestState>) -> Element<'static, Message> {
+/// window does not hold says only whether it is a pull request or an issue.
+fn state_chip(kind: ReferenceKind, state: Option<ReferenceState>) -> Element<'static, Message> {
     let tone = state.map_or(
         design::muted_icon_color as fn(&cosmic::Theme) -> iced::Color,
-        WorktreePullRequestState::tone,
+        ReferenceState::tone,
     );
-    let label = state.map_or("Pull request", WorktreePullRequestState::label);
+    let label = state.map_or(kind.label(), ReferenceState::label);
     let chip = widget::row::with_children(vec![
-        crate::ui_controls::pull_request_state_glyph(state, design::COMPACT_ICON_SIZE),
+        crate::ui_controls::reference_state_glyph(kind, state, design::COMPACT_ICON_SIZE),
         // Inked by the chip, in its state's tone.
         design::caption(label)
             .font(design::heading_font())

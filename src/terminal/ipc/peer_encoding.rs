@@ -182,6 +182,16 @@ pub fn before_worktree_head_comparison<T>(_: &T) -> bool {
     encoding_before(WORKTREE_HEAD_COMPARISON)
 }
 
+/// The first protocol whose conversation lists carry the issues the
+/// conversation named, which chats link as they link pull requests. A client
+/// before it is sent the list without them, and links no issue.
+pub const CONVERSATION_ISSUES: u16 = 289;
+
+/// Omit the trailing issues from older wire layouts.
+pub fn before_conversation_issues<T>(_: &T) -> bool {
+    encoding_before(CONVERSATION_ISSUES)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source

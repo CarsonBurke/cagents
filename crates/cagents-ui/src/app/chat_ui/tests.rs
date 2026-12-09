@@ -13469,7 +13469,9 @@ fn a_chat_labels_its_links_from_its_last_list_before_any_inspector() {
     assert_eq!(label(&app, 22).glyph, None);
     assert_eq!(
         label(&app, 21).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Merged)
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Merged
+        ))
     );
 
     // An inspector opened on a daemon that has only begun reading the
@@ -13487,6 +13489,7 @@ fn a_chat_labels_its_links_from_its_last_list_before_any_inspector() {
         ))
     };
     let unread = crate::work::ConversationPullRequests {
+        issues: Vec::new(),
         generated_at_unix_ms: unix_ms(),
         repository: None,
         pull_requests: Vec::new(),
@@ -13516,7 +13519,9 @@ fn a_chat_labels_its_links_from_its_last_list_before_any_inspector() {
     );
     assert_eq!(
         label(&app, 22).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Open)
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Open
+        ))
     );
 }
 
@@ -13531,6 +13536,7 @@ fn a_chat_labels_from_the_store_read_after_its_inspector_listed_nothing() {
     let conversation = chat_runtime(&app, card).session.id;
     app.open_pane_inspector_now(card);
     let unread = crate::work::ConversationPullRequests {
+        issues: Vec::new(),
         generated_at_unix_ms: unix_ms(),
         repository: None,
         pull_requests: Vec::new(),
@@ -13613,7 +13619,9 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     drop(app.update(Message::ChatUi(Action::Tick)));
     assert_eq!(
         label(&app, 20).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Merged)
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Merged
+        ))
     );
     assert!(
         label(&app, 20)
@@ -13648,13 +13656,17 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     )));
     assert_eq!(
         label(&app, 21).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Merged)
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Merged
+        ))
     );
     // What a project lists stays first, merged as its poll says, though
     // the inspector's list still has it open.
     assert_eq!(
         label(&app, 20).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Merged)
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Merged
+        ))
     );
 
     // Once the inspector is closed nothing keeps its list current, so a
@@ -13668,7 +13680,9 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     assert!(!app.inspector_watches(conversation));
     assert_eq!(
         label(&app, 21).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Merged)
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Merged
+        ))
     );
     assert_eq!(label(&app, 22).glyph, None);
     assert!(label(&app, 22).text.len() > "#22".len(), "keeps its title");
@@ -13679,13 +13693,17 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     );
     assert_eq!(
         label(&app, 20).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Merged)
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Merged
+        ))
     );
     app.open_pane_inspector_now(card);
     drop(app.update(Message::ChatUi(Action::Tick)));
     assert_eq!(
         label(&app, 21).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Merged),
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Merged
+        )),
         "watched again"
     );
 
@@ -13703,7 +13721,9 @@ fn a_chat_labels_its_links_from_the_projects_and_the_inspector() {
     assert!(app.inspector_watches(conversation) && app.inspector_watches(other_conversation));
     assert_eq!(
         label(&app, 21).glyph,
-        Some(crate::sidebar::WorktreePullRequestState::Merged),
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Merged
+        )),
         "still watched"
     );
 }
@@ -13885,7 +13905,14 @@ impl PullRequestSurfaces {
             PullRequestState::Merged => Shown::Merged,
         };
         [
-            runtime.pull_request_labels.label(&key).glyph,
+            runtime
+                .pull_request_labels
+                .label(&key)
+                .glyph
+                .and_then(|glyph| match glyph {
+                    crate::ui_controls::ReferenceState::PullRequest(state) => Some(state),
+                    crate::ui_controls::ReferenceState::Issue(_) => None,
+                }),
             self.app
                 .sidebar_model
                 .projects
@@ -14000,7 +14027,9 @@ fn a_link_drops_a_state_only_an_old_daemon_read_gives() {
     list.pull_requests[0].observed_at_unix_ms = Some(now);
     assert_eq!(
         deliver(&list),
-        Some(crate::sidebar::WorktreePullRequestState::Open)
+        Some(crate::ui_controls::ReferenceState::PullRequest(
+            crate::sidebar::WorktreePullRequestState::Open
+        ))
     );
 }
 

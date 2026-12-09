@@ -1711,6 +1711,7 @@ fn known_links(turns: usize, flipped: Option<u64>) -> Arc<pull_request_links::La
     use crate::work::PullRequestState;
     let numbers = 1_000..1_000 + turns as u64 * LINKS_PER_ANSWER;
     let list = crate::work::ConversationPullRequests {
+        issues: Vec::new(),
         generated_at_unix_ms: 0,
         repository: Some(pull_request_links::fixture::repository("acme", "widgets")),
         pull_requests: numbers
