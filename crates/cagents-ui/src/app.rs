@@ -19343,11 +19343,7 @@ impl Cagents {
             _ => None,
         };
         let sending = match &message {
-            Message::ChatUi(
-                chat_ui::Action::Submit(target, _)
-                | chat_ui::Action::SubmitControl(target, _)
-                | chat_ui::Action::SubmitDraftWithPermission(target, ..),
-            ) => Some(*target),
+            Message::ChatUi(action) => action.submission_target(),
             _ => None,
         };
         // A popup's surface closing is a completion too: held, the popup
@@ -19367,6 +19363,7 @@ impl Cagents {
             if let Some(target) = sending {
                 let _ = self.decline_send(
                     target,
+                    chat_ui::SendRefusal::UpdatePrepared,
                     "An update is being prepared. Your message is kept; send it again afterwards.",
                 );
             } else if let Some(card) = closing {
@@ -19414,6 +19411,7 @@ impl Cagents {
             if let Some(target) = sending {
                 let _ = self.decline_send(
                     target,
+                    chat_ui::SendRefusal::DialogOpen,
                     "Close or answer the open dialog first, then send again.",
                 );
             } else if let Some(card) = closing {
