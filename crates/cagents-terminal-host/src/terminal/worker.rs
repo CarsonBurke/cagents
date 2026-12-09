@@ -3700,8 +3700,7 @@ struct Worker {
     /// Size the widget last asked for; the size a resumed or upgraded terminal
     /// is rebuilt with.
     current_size: TerminalSize,
-    crash_history: Option<Arc<crash_history::History>>,
-    history_offset: usize,
+    crash_history: Option<crash_history::Recorder>,
     /// Sizes actually in effect. A failed ioctl must never be remembered as
     /// applied: the widget re-sends the same steady-state size, and a cached
     /// failure would short-circuit that retry and leave the child on its old
@@ -3989,7 +3988,7 @@ impl Worker {
             .flatten();
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
         let mut applied_parser_size = current_size;
-        let mut history_offset = 0;
+        let mut recorder = None;
         let (held, output, redraw_on_promotion) = match &config.adoption {
             Some(socket) => {
                 let mut adopted = if parked {
@@ -4003,19 +4002,23 @@ impl Worker {
                 // it sets: whatever it provoked, a reply or a bell, happened
                 // when its predecessor drew it.
                 effects.borrow_mut().replaying = true;
-                let history = adopted.held.history.as_deref();
-                let replayed = history
+                let replayed = adopted
+                    .held
+                    .history
+                    .clone()
                     .filter(|_| adopted.replay_history)
-                    .and_then(|history| match history.replay(&mut terminal) {
-                        Ok(replayed) => Some(replayed),
-                        Err(error) => {
-                            tracing::warn!(%error, "terminal history could not be replayed");
-                            history.invalidate();
-                            None
+                    .and_then(|history| {
+                        match crash_history::Recorder::replay(Arc::clone(&history), &mut terminal) {
+                            Ok(replayed) => Some(replayed),
+                            Err(error) => {
+                                tracing::warn!(%error, "terminal history could not be replayed");
+                                history.invalidate();
+                                None
+                            }
                         }
                     });
-                if let Some((offset, size, mut unread)) = replayed {
-                    history_offset = offset;
+                if let Some((replayed, size, mut unread)) = replayed {
+                    recorder = Some(replayed);
                     applied_parser_size = size;
                     if !unread.is_empty() {
                         unread.append(&mut adopted.output);
@@ -4042,12 +4045,15 @@ impl Worker {
                         lost_output_marker(&mut terminal, !adopted.screen.is_empty())?;
                     }
                     terminal.vt_write(&adopted.screen);
-                    history_offset = adopted
-                        .held
-                        .history
-                        .as_ref()
-                        .and_then(|history| history.available())
-                        .unwrap_or_default();
+                    recorder = adopted.held.history.clone().map(|history| {
+                        // A carried screen is the history's baseline. Without
+                        // one, count from this parser until a checkpoint.
+                        if history.available().is_none() {
+                            history.rebase();
+                        }
+                        let written = history.written();
+                        crash_history::Recorder::new(history, written)
+                    });
                 }
                 {
                     let mut effects = effects.borrow_mut();
@@ -4338,8 +4344,11 @@ impl Worker {
             current_size,
             applied_pty_size: current_size,
             applied_parser_size,
-            crash_history: held.history,
-            history_offset,
+            crash_history: recorder.or_else(|| {
+                held.history
+                    .clone()
+                    .map(|history| crash_history::Recorder::new(history, 0))
+            }),
             commands,
             pty_rx: reader.output,
             events,
@@ -4411,6 +4420,12 @@ impl Worker {
             // Replay the original geometry first, then match the live PTY
             // before processing any unread or detached output.
             self.resize(self.current_size);
+        }
+        if retained.is_none()
+            && let Some(recorder) = &mut self.crash_history
+        {
+            // An adopter that could not replay starts its history here.
+            recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
         }
         if retained.is_none()
             && let Some(start) = self.reader.as_mut().and_then(|reader| reader.start.take())
@@ -4841,8 +4856,9 @@ impl Worker {
                 reader.done.recv_timeout(READER_SHUTDOWN_GRACE),
                 Err(RecvTimeoutError::Timeout)
             ) {
-                if let Some(history) = &self.crash_history {
-                    history.invalidate();
+                // The abandoned reader may still write the ring.
+                if let Some(recorder) = self.crash_history.take() {
+                    recorder.invalidate();
                 }
                 tracing::warn!(terminal_id = %self.terminal_id, "PTY reader cancellation timed out");
             }
@@ -5077,9 +5093,12 @@ impl Worker {
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
         self.viewport_cache.write_output(&mut self.terminal, &bytes);
-        if let Some(history) = &self.crash_history {
-            self.history_offset = self.history_offset.saturating_add(bytes.len());
-            history.consumed(self.history_offset);
+        if let Some(recorder) = &mut self.crash_history {
+            recorder.parsed(&bytes);
+            // Format a checkpoint only once the parser has caught up.
+            if self.pty_rx.is_empty() {
+                recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
+            }
         }
         if let Some(started) = parse_started {
             tracing::trace!(target: "cagents::terminal_pipeline", stage = "parse",
@@ -5492,8 +5511,11 @@ impl Worker {
                     match apply_theme(&mut self.terminal, theme) {
                         Ok(()) => {
                             self.theme.set(theme);
-                            if let Some(history) = &self.crash_history {
-                                history.invalidate();
+                            if let Some(recorder) = &mut self.crash_history {
+                                // Replay cannot repeat a theme change; start
+                                // again from the themed screen.
+                                recorder.invalidate();
+                                recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
                             }
                             if self
                                 .terminal
@@ -5534,8 +5556,8 @@ impl Worker {
             }
             Command::Hide => self.set_hidden(),
             Command::ClearScrollback => {
-                if let Some(history) = &self.crash_history {
-                    history.clear(self.history_offset);
+                if let Some(recorder) = &self.crash_history {
+                    recorder.clear();
                 }
                 self.terminal.vt_write(b"\x1b[3J");
                 self.publish_snapshot(true);
@@ -5731,16 +5753,16 @@ impl Worker {
             ) {
                 Ok(()) => {
                     self.applied_parser_size = size;
-                    if let Some(history) = &self.crash_history {
-                        history.resize(self.history_offset, size);
+                    if let Some(recorder) = &self.crash_history {
+                        recorder.resize(size);
                     }
                     // The parser ends an update when it resizes; the next one
                     // gets its own full hold.
                     self.synchronized_since = None;
                 }
                 Err(error) => {
-                    if let Some(history) = &self.crash_history {
-                        history.invalidate();
+                    if let Some(recorder) = &self.crash_history {
+                        recorder.invalidate();
                     }
                     self.error("resize terminal", error.to_string());
                 }
@@ -6302,7 +6324,9 @@ impl Worker {
             &self.master,
             self.pty_capacity,
             Vec::new(),
-            self.crash_history.clone(),
+            self.crash_history
+                .as_ref()
+                .map(|recorder| Arc::clone(recorder.history())),
         )?;
         self.reader = Some(reader.task);
         self.pty_rx = reader.output;

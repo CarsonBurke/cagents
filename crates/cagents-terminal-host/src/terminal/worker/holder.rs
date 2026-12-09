@@ -68,7 +68,8 @@ const ADOPTABLE: std::ops::RangeInclusive<u32> = 2..=PROTOCOL;
 /// Minimum qualified protocol for a registered holder to retain replay on
 /// disconnect before the adopter sends CommitAdoption.
 const PARKABLE: u32 = 5;
-const HISTORY_VERSION: u32 = 1;
+/// 2 replaced the history from launch with a ring and published baselines.
+const HISTORY_VERSION: u32 = 2;
 /// A spawn request carries the root's whole environment; nothing legitimate
 /// comes near this.
 const MAX_FRAME: u32 = 16 << 20;
@@ -2076,14 +2077,13 @@ fn attend(
         if targets[0].revents != 0 {
             let request = receive::<Request>(control);
             if matches!(&request, Ok(Some((Request::CommitAdoption, _)))) {
-                let rollback =
-                    history
-                        .zip(pending_replay.as_ref())
-                        .and_then(|(history, replay)| {
-                            let offset = history
-                                .commit_detached(&replay.output[replay.acknowledged_prefix..])?;
-                            Some((history, offset))
-                        });
+                let rollback = history
+                    .zip(pending_replay.as_ref())
+                    .map(|(history, replay)| {
+                        let detached =
+                            history.commit_detached(&replay.output[replay.acknowledged_prefix..]);
+                        (history, detached)
+                    });
                 if send(control, &Report::AdoptionCommitted, &[]).is_ok() {
                     if let Some(replay) = pending_replay.as_mut().filter(|replay| replay.protective)
                     {
@@ -2094,8 +2094,8 @@ fn attend(
                     }
                     continue;
                 }
-                if let Some((history, offset)) = rollback {
-                    history.rollback_detached(offset);
+                if let Some((history, detached)) = rollback {
+                    history.rollback_detached(detached);
                 }
                 return Attendance::Lost;
             }
