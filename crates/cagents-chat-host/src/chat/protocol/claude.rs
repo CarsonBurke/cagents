@@ -6359,6 +6359,7 @@ impl Claude {
         let Some(blocks) = frame["message"]["content"].as_array() else {
             return;
         };
+        let now = self.schedule.now();
         for block in blocks {
             match string(block, "type") {
                 "tool_use" if schedule::schedules(string(block, "name")) => {
@@ -6367,7 +6368,8 @@ impl Claude {
                 }
                 "tool_result" => {
                     // The structured result is the frame's, so it is this
-                    // block's only when the frame has no other.
+                    // block's only when the frame has no other; otherwise the
+                    // tracker reads what it can from the result's text.
                     let structured = if blocks.len() == 1 {
                         structured_result(frame)
                     } else {
@@ -6377,7 +6379,8 @@ impl Claude {
                         string(block, "tool_use_id"),
                         block["is_error"].as_bool() == Some(true),
                         structured,
-                        chat::now_ms().unwrap_or_default(),
+                        &content_text(&block["content"]),
+                        now,
                     );
                 }
                 _ => {}
@@ -7369,11 +7372,7 @@ impl Claude {
                 let state = required(&frame, "state")?;
                 // A turn Claude Code starts on schedule has no message of its
                 // own on the wire; a notice stands for its prompt.
-                if !child
-                    && let Some(notice) = self
-                        .schedule
-                        .fired(&frame, chat::now_ms().unwrap_or_default())
-                {
+                if !child && let Some(notice) = self.schedule.fired(&frame, self.schedule.now()) {
                     step.events.push(Event::Item(notice));
                 }
                 if let Some(id) = frame["command_uuid"].as_str() {
@@ -11694,7 +11693,9 @@ impl History {
             let queued_notice = top_level && recorded_notice && value["type"] == "attachment";
             let visible = queued_notice
                 || (message
-                    && (!model_only(&value) || saved_context_shown(&value))
+                    && (!model_only(&value)
+                        || saved_context_shown(&value)
+                        || schedule::recorded_run(&value))
                     && main
                     && value["repeatsCompactSummary"].as_bool() != Some(true));
             // A rewritten record keeps what it first said: where it was, the

@@ -42,7 +42,8 @@ pub struct ScheduledJob {
     pub durable: bool,
     /// When it runs next, in Unix milliseconds, if known.
     pub next_at: Option<u64>,
-    /// When a recurring job stops repeating by itself, if known.
+    /// When the job stops by itself, if known: when a recurring job stops
+    /// repeating, or the latest a one-time job of unknown time could run.
     pub expires_at: Option<u64>,
 }
 
@@ -73,15 +74,14 @@ pub fn prompt_summary(prompt: &str) -> &str {
 
 impl ScheduledJob {
     /// Until when the job may still start a turn: a recurring job until it
-    /// expires, a one-time job a little past its time. `u64::MAX` when the
-    /// provider has not said.
+    /// expires, a one-time job a little past its time. `u64::MAX` when
+    /// neither is known.
     pub fn pending_until(&self) -> u64 {
-        if self.recurring {
-            self.expires_at.unwrap_or(u64::MAX)
-        } else {
-            self.next_at
-                .map_or(u64::MAX, |next| next.saturating_add(LAPSE_MS))
-        }
+        let lapses = (!self.recurring)
+            .then_some(self.next_at)
+            .flatten()
+            .map(|next| next.saturating_add(LAPSE_MS));
+        lapses.or(self.expires_at).unwrap_or(u64::MAX)
     }
 
     /// Whether the job may still start a turn at `now`.
@@ -175,6 +175,13 @@ mod tests {
         let job = job(false, Some(10 * MINUTE), None);
         assert!(job.pending(10 * MINUTE + LAPSE_MS - 1));
         assert!(!job.pending(10 * MINUTE + LAPSE_MS));
+        // Without a time, the bound the tracker gave it.
+        let unknown = ScheduledJob {
+            next_at: None,
+            expires_at: Some(100 * MINUTE),
+            ..job
+        };
+        assert!(!unknown.pending(100 * MINUTE));
     }
 
     #[test]

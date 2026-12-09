@@ -1,5 +1,7 @@
-//! Frames as Claude Code 2.1.325 sent them in stream-json, with a haiku
-//! session asked to schedule a job every minute, a one-time job and a wakeup.
+//! The tracker on frames shaped as Claude Code 2.1.325 sends them, and the
+//! adapter end to end on two recorded haiku sessions: `cron-2.1.325.jsonl`,
+//! a job every minute created, run twice, listed and deleted, and
+//! `wakeup-2.1.325.jsonl`, a one-time job and a wakeup that each ran once.
 
 use super::*;
 use serde_json::json;
@@ -15,7 +17,7 @@ fn create(tracker: &mut Tracker, call: &str, cron: &str, recurring: bool, result
         CREATE,
         &json!({"cron": cron, "prompt": "Reply with the word TICK only.", "recurring": recurring}),
     );
-    tracker.result(call, false, &result, now);
+    tracker.result(call, false, &result, "", now);
 }
 
 fn every_minute(tracker: &mut Tracker) {
@@ -111,16 +113,64 @@ fn a_deleted_job_and_a_failed_call_leave_the_schedule_as_it_was() {
     every_minute(&mut tracker);
     tracker.take_change();
     tracker.call("toolu_failed", DELETE, &json!({"id": "8dfac2d3"}));
-    tracker.result("toolu_failed", true, &Value::Null, NOW);
+    tracker.result("toolu_failed", true, &Value::Null, "", NOW);
     assert_eq!(tracker.take_change(), None);
     tracker.call("toolu_delete", DELETE, &json!({"id": "8dfac2d3"}));
     tracker.result(
         "toolu_delete",
         false,
         &json!({"id": "8dfac2d3"}),
+        "",
         NOW + MINUTE,
     );
     assert!(tracker.take_change().unwrap().is_empty());
+}
+
+/// A result that crosses a cron time on its way still dates the job from the
+/// time Claude Code gave, not from when it arrived.
+#[test]
+fn a_jobs_jitter_is_read_from_its_own_time() {
+    let mut tracker = Tracker::default();
+    create(
+        &mut tracker,
+        "toolu_create",
+        "* * * * *",
+        true,
+        json!({"id": "8dfac2d3", "recurring": true, "nextFireAt": NOW + 16_600}),
+        NOW + 500,
+    );
+    assert_eq!(tracker.jitter.get("8dfac2d3"), Some(&16_600));
+}
+
+/// A result whose frame carries other blocks has no structured result of its
+/// own; the text still names the job.
+#[test]
+fn a_job_is_known_from_its_results_text() {
+    let mut tracker = Tracker::default();
+    tracker.call(
+        "toolu_create",
+        CREATE,
+        &json!({"cron": "*/10 * * * *", "prompt": "check CI", "recurring": true}),
+    );
+    tracker.result(
+        "toolu_create",
+        false,
+        &Value::Null,
+        "Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to \
+         disk, dies when Claude exits). Auto-expires after 7 days.",
+        NOW,
+    );
+    let schedule = tracker.take_change().unwrap();
+    assert_eq!(schedule.jobs[0].id, "4cdd16d5");
+    assert_eq!(
+        schedule.jobs[0].expires_at,
+        Some(NOW + RECURRING_LIFETIME_MS)
+    );
+    assert_eq!(
+        created_id("Scheduled one-shot task 6b88664b (Every minute). Next run: Dec 8 9:38pm."),
+        Some("6b88664b")
+    );
+    assert_eq!(created_id("Error: invalid cron"), None);
 }
 
 #[test]
@@ -140,12 +190,17 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
              "prompt": "check on the lead", "recurring": true, "durable": true,
              "nextFireAt": (NOW + 15 * MINUTE + 4_000) as f64}
         ]}),
+        "",
         NOW + 2 * MINUTE + 30_000,
     );
     let schedule = tracker.take_change().unwrap();
     assert_eq!(schedule.jobs.len(), 2);
     assert_eq!(schedule.jobs[0].expires_at, expires_at);
-    assert_eq!(schedule.jobs[1].expires_at, None);
+    // One it never saw created expires no later than its lifetime from now.
+    assert_eq!(
+        schedule.jobs[1].expires_at,
+        Some(NOW + 2 * MINUTE + 30_000 + RECURRING_LIFETIME_MS)
+    );
     assert!(schedule.jobs[1].durable);
 
     // The listed job learned its jitter from the listing.
@@ -154,6 +209,7 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
         "toolu_drop",
         false,
         &json!({"id": "8dfac2d3"}),
+        "",
         NOW + 3 * MINUTE,
     );
     fire(
@@ -172,6 +228,7 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
         "toolu_empty",
         false,
         &json!({"jobs": []}),
+        "",
         NOW + 16 * MINUTE,
     );
     assert!(tracker.take_change().unwrap().is_empty());
@@ -191,6 +248,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         "toolu_wake",
         false,
         &json!({"scheduledFor": at, "clampedDelaySeconds": 60, "wasClamped": false}),
+        "",
         NOW + 30_000,
     );
     let wakeup = tracker.take_change().unwrap().wakeup.unwrap();
@@ -215,7 +273,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         WAKEUP,
         &json!({"delaySeconds": 600, "reason": "r", "prompt": "<<autonomous-loop-dynamic>>"}),
     );
-    tracker.result("toolu_again", false, &json!({}), at + MINUTE);
+    tracker.result("toolu_again", false, &json!({}), "", at + MINUTE);
     assert_eq!(
         tracker.take_change().unwrap().wakeup.unwrap().at,
         at + MINUTE + 600_000
@@ -225,6 +283,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         "toolu_stop",
         false,
         &json!({"stopped": true, "cancelledWakeups": 1}),
+        "",
         at + 2 * MINUTE,
     );
     assert!(tracker.take_change().unwrap().is_empty());
@@ -257,29 +316,44 @@ fn a_transcript_marks_a_scheduled_prompt_as_its_notice() {
     assert_eq!(recorded_notice(&json!({"isMeta": true}), None), None);
 }
 
+/// Feeds a recorded stream to the adapter at the times its frames were
+/// written, and returns the schedules it reported and the notices of the
+/// runs it saw start.
+fn replay(recording: &str) -> (Vec<Schedule>, Vec<Item>) {
+    use crate::chat::protocol::Adapter;
+    let mut claude = super::super::Claude::default();
+    let mut schedules = Vec::new();
+    let mut ran = Vec::new();
+    for line in recording.lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        // A frame without a time of its own came right after the last one.
+        if let Some(at) = frame["timestamp"].as_str() {
+            let at = at.parse::<jiff::Timestamp>().unwrap();
+            claude.schedule.clock = Some(at.as_millisecond() as u64);
+        }
+        for event in claude.receive(frame).unwrap().events {
+            match event {
+                crate::chat::Event::Schedule(schedule) => schedules.push(schedule),
+                crate::chat::Event::Item(
+                    item @ Item {
+                        content: ItemContent::Delivery { .. },
+                        ..
+                    },
+                ) => ran.push(item),
+                _ => {}
+            }
+        }
+    }
+    (schedules, ran)
+}
+
 /// The adapter end to end, on what Claude Code 2.1.325 streamed for a job
 /// asked to run every minute: created, run twice while idle, then listed and
 /// deleted.
 #[test]
 fn a_recorded_session_shows_its_job_from_creation_to_deletion() {
-    use crate::chat::protocol::Adapter;
-    let mut claude = super::super::Claude::default();
-    let mut schedules = Vec::new();
-    let mut ran = Vec::new();
-    for line in include_str!("cron-2.1.325.jsonl").lines() {
-        let step = claude.receive(serde_json::from_str(line).unwrap()).unwrap();
-        for event in step.events {
-            match event {
-                crate::chat::Event::Schedule(schedule) => schedules.push(schedule),
-                crate::chat::Event::Item(Item {
-                    id,
-                    content: ItemContent::Delivery { summary, .. },
-                    ..
-                }) if summary == JOB_RAN => ran.push(id),
-                _ => {}
-            }
-        }
-    }
+    let (schedules, ran) = replay(include_str!("cron-2.1.325.jsonl"));
+    let ran = ran.into_iter().map(|item| item.id).collect::<Vec<_>>();
     let created = &schedules[0];
     assert!(created.wakeup.is_none());
     let [job] = created.jobs.as_slice() else {
@@ -297,6 +371,51 @@ fn a_recorded_session_shows_its_job_from_creation_to_deletion() {
         [
             "5f5d5238-3b49-446f-91c5-227ee8b0d950:0",
             "899d149e-4e3c-4d36-8782-ad2cd35be1f4:0"
+        ]
+    );
+    assert!(schedules.last().unwrap().is_empty());
+}
+
+/// The adapter end to end, on what Claude Code 2.1.325 streamed for a
+/// one-time job and a wakeup made in one turn, each of which ran once while
+/// idle.
+#[test]
+fn a_recorded_session_shows_a_one_time_job_and_a_wakeup_until_each_runs() {
+    let (schedules, ran) = replay(include_str!("wakeup-2.1.325.jsonl"));
+    let ran = ran
+        .into_iter()
+        .map(|item| match item.content {
+            ItemContent::Delivery { summary, body, .. } => (item.id, item.role, summary, body),
+            content => panic!("a notice: {content:?}"),
+        })
+        .collect::<Vec<_>>();
+    let both = schedules
+        .iter()
+        .find(|schedule| !schedule.jobs.is_empty() && schedule.wakeup.is_some())
+        .expect("the job and the wakeup are pending together");
+    let job = &both.jobs[0];
+    assert_eq!((job.id.as_str(), job.recurring), ("6b88664b", false));
+    assert_eq!(job.next_at, Some(1_796_791_080_000));
+    let wakeup = both.wakeup.as_ref().unwrap();
+    assert_eq!(
+        (wakeup.at, wakeup.reason.as_str()),
+        (1_796_791_140_000, "check build")
+    );
+    assert_eq!(
+        ran,
+        [
+            (
+                "8a2163cc-e361-4bae-bc57-755f3c555542:0".to_owned(),
+                Role::User,
+                JOB_RAN.to_owned(),
+                "Reply ONESHOT only.".to_owned()
+            ),
+            (
+                "7d1f8de6-455d-4422-96b8-5fdd2493e74c:0".to_owned(),
+                Role::User,
+                WAKEUP_RAN.to_owned(),
+                "Reply WOKE only, and do not schedule again.".to_owned()
+            ),
         ]
     );
     assert!(schedules.last().unwrap().is_empty());

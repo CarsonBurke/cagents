@@ -34,7 +34,10 @@ pub(super) const WAKEUP: &str = "ScheduleWakeup";
 
 /// How long Claude Code keeps a recurring job before it expires by itself.
 const RECURRING_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
-/// How far past a job's time its fire may start and still be taken for it.
+/// How long before a job's known time a fire may start and still be taken
+/// for it: the provider's clock and the daemon's need not agree to the
+/// second. A fire that starts after the job's time is taken for it however
+/// late it comes.
 const FIRE_SLACK_MS: u64 = 90 * 1000;
 /// The most calls remembered until their results arrive.
 const MAX_CALLS: usize = 32;
@@ -59,9 +62,21 @@ pub(super) struct Tracker {
     jitter: HashMap<String, i64>,
     /// Whether `schedule` changed since it was last taken.
     changed: bool,
+    /// The time a test replays a recording at, in place of the clock's.
+    #[cfg(test)]
+    pub(super) clock: Option<u64>,
 }
 
 impl Tracker {
+    /// The time now, in Unix milliseconds.
+    pub(super) fn now(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(now) = self.clock {
+            return now;
+        }
+        chat::now_ms().unwrap_or_default()
+    }
+
     /// Remembers a schedule call until its result arrives.
     pub(super) fn call(&mut self, id: &str, name: &str, input: &Value) {
         let tool = match name {
@@ -80,8 +95,16 @@ impl Tracker {
         }
     }
 
-    /// Applies the result of the call `id`, if it is a schedule call.
-    pub(super) fn result(&mut self, id: &str, failed: bool, structured: &Value, now: u64) {
+    /// Applies the result of the call `id`, if it is a schedule call, from
+    /// its structured result or, without one, the text it `said`.
+    pub(super) fn result(
+        &mut self,
+        id: &str,
+        failed: bool,
+        structured: &Value,
+        said: &str,
+        now: u64,
+    ) {
         let Some(index) = self.calls.iter().position(|(known, ..)| known == id) else {
             return;
         };
@@ -90,14 +113,14 @@ impl Tracker {
             return;
         }
         match tool {
-            CREATE => self.created(&input, structured, now),
+            CREATE => self.created(&input, structured, said, now),
             DELETE => {
                 let job = structured["id"].as_str().or_else(|| input["id"].as_str());
                 if let Some(job) = job {
                     self.remove(job);
                 }
             }
-            LIST => self.listed(structured),
+            LIST => self.listed(structured, now),
             WAKEUP => {
                 if input["stop"].as_bool() == Some(true)
                     || structured["stopped"].as_bool() == Some(true)
@@ -125,8 +148,12 @@ impl Tracker {
         self.prune(now);
     }
 
-    fn created(&mut self, input: &Value, structured: &Value, now: u64) {
-        let Some(id) = structured["id"].as_str().filter(|id| !id.is_empty()) else {
+    fn created(&mut self, input: &Value, structured: &Value, result: &str, now: u64) {
+        let Some(id) = structured["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .or_else(|| created_id(result))
+        else {
             return;
         };
         let recurring = structured["recurring"]
@@ -135,8 +162,11 @@ impl Tracker {
             .unwrap_or(true);
         let cron = text(&input["cron"]);
         let next_at = millis(&structured["nextFireAt"]);
-        if let Some(next) = next_at
-            && let Some(base) = next_after(&cron, now)
+        // The time Claude Code gave is a cron time plus the job's jitter, so
+        // the cron time at or before it is the base.
+        if recurring
+            && let Some(next) = next_at
+            && let Some(base) = previous_cron_time(&cron, next)
         {
             self.jitter.insert(id.to_owned(), next as i64 - base as i64);
         }
@@ -151,7 +181,8 @@ impl Tracker {
                 .or_else(|| input["durable"].as_bool())
                 .unwrap_or(false),
             next_at,
-            expires_at: recurring.then(|| now.saturating_add(RECURRING_LIFETIME_MS)),
+            expires_at: (recurring || next_at.is_none())
+                .then(|| now.saturating_add(RECURRING_LIFETIME_MS)),
         };
         self.schedule.jobs.retain(|known| known.id != job.id);
         self.schedule.jobs.push(job);
@@ -159,8 +190,9 @@ impl Tracker {
     }
 
     /// Takes a full listing as the set of jobs, keeping what only their
-    /// creation said: when a recurring job expires.
-    fn listed(&mut self, structured: &Value) {
+    /// creation said: when a recurring job expires. A job never seen created
+    /// expires no later than a lifetime from now.
+    fn listed(&mut self, structured: &Value, now: u64) {
         let Some(listed) = structured["jobs"].as_array() else {
             return;
         };
@@ -187,8 +219,11 @@ impl Tracker {
                     prompt: text(&job["prompt"]),
                     recurring,
                     durable: job["durable"].as_bool().unwrap_or(false),
+                    expires_at: known.and_then(|known| known.expires_at).or_else(|| {
+                        (recurring || next_at.is_none())
+                            .then(|| now.saturating_add(RECURRING_LIFETIME_MS))
+                    }),
                     next_at,
-                    expires_at: known.and_then(|known| known.expires_at),
                 })
             })
             .collect::<Vec<_>>();
@@ -314,11 +349,12 @@ impl Tracker {
 
 /// The notice that stands in the transcript for a prompt Claude Code ran on
 /// schedule, under the ID of its record: `{uuid}:0`, as a delivery read from
-/// the transcript is.
+/// the transcript is. It opens the run's turn as the person's message would,
+/// and as the saved record does when the chat is reopened.
 pub(super) fn notice(record: &str, summary: &str, prompt: String) -> Item {
     Item {
         id: format!("{record}:0"),
-        role: Role::System,
+        role: Role::User,
         content: ItemContent::Delivery {
             kind: DeliveryKind::Notice,
             from: String::new(),
@@ -331,16 +367,23 @@ pub(super) fn notice(record: &str, summary: &str, prompt: String) -> Item {
     }
 }
 
+/// Whether `frame` is the prompt of a run the transcript saved as started on
+/// schedule, naming what woke it.
+pub(super) fn recorded_run(frame: &Value) -> bool {
+    frame["turnOrigin"].as_str() == Some("scheduled") && frame["wakeupSource"].is_string()
+}
+
 /// The notice for a prompt the transcript saved as run on schedule, if
-/// `frame` is one.
+/// `frame` is one. Only a record that names what woke it has one, as only a
+/// run whose `command_lifecycle` names it does live; Claude Code also saves
+/// other prompts of its own as `scheduled`.
 pub(super) fn recorded_notice(frame: &Value, prompt: Option<String>) -> Option<ItemContent> {
-    if frame["turnOrigin"].as_str() != Some("scheduled") {
+    if !recorded_run(frame) {
         return None;
     }
-    let summary = if frame["wakeupSource"].as_str() == Some("loop_wakeup") {
-        WAKEUP_RAN
-    } else {
-        JOB_RAN
+    let summary = match frame["wakeupSource"].as_str()? {
+        "loop_wakeup" => WAKEUP_RAN,
+        _ => JOB_RAN,
     };
     let prompt = prompt.unwrap_or_default();
     Some(ItemContent::Delivery {
@@ -350,6 +393,17 @@ pub(super) fn recorded_notice(frame: &Value, prompt: Option<String>) -> Option<I
         summary: summary.into(),
         body: chat::schedule::prompt_summary(&prompt).to_owned(),
     })
+}
+
+/// The job ID a `CronCreate` result's text names, as in `Scheduled recurring
+/// job 4cdd16d5 (Every 10 minutes)` or `Scheduled one-shot task 6b88664b`.
+fn created_id(result: &str) -> Option<&str> {
+    let rest = result.trim_start().strip_prefix("Scheduled ")?;
+    let (_, rest) = rest
+        .split_once(" job ")
+        .or_else(|| rest.split_once(" task "))?;
+    let id = rest.split_whitespace().next()?;
+    (!id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric())).then_some(id)
 }
 
 fn text(value: &Value) -> String {
