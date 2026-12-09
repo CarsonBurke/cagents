@@ -7848,6 +7848,12 @@
           {
             "Container": "cagents::chat::HistoryExtent"
           }
+        ],
+        [
+          "schedule",
+          {
+            "Container": "cagents::chat::schedule::Schedule"
+          }
         ]
       ]
     },
@@ -8188,6 +8194,82 @@
         ],
         [
           "summary",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::schedule::Schedule": {
+      "Struct": [
+        [
+          "jobs",
+          {
+            "Seq": {
+              "Container": "cagents::chat::schedule::ScheduledJob"
+            }
+          }
+        ],
+        [
+          "wakeup",
+          {
+            "Option": {
+              "Container": "cagents::chat::schedule::Wakeup"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::chat::schedule::ScheduledJob": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "cron",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "recurring",
+          "Bool"
+        ],
+        [
+          "durable",
+          "Bool"
+        ],
+        [
+          "next_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "expires_at",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::schedule::Wakeup": {
+      "Struct": [
+        [
+          "at",
+          "U64"
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "prompt",
           "Str"
         ]
       ]
