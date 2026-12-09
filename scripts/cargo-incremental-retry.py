@@ -18,6 +18,8 @@ import time
 
 BUILD_DIR = "CAGENTS_BUILD_OFFLOAD_BUILD_DIR"
 WORKSPACE_DIRS = "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"
+FRONTEND_THREADS = "CAGENTS_FRONTEND_THREADS"
+DEFAULT_FRONTEND_THREADS = 8
 UNDEFINED = re.compile(rb"\bundefined (?:hidden symbol|symbol|reference to)\b", re.I)
 COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
@@ -55,10 +57,34 @@ def codegen(arguments, name):
     return value
 
 
-def invocation(arguments):
+def workspace_member():
     manifest = os.environ.get("CARGO_MANIFEST_DIR")
     workspace = os.environ.get(WORKSPACE_DIRS)
-    if not manifest or not workspace or str(Path(manifest).resolve()) not in json.loads(workspace):
+    return bool(manifest and workspace and str(Path(manifest).resolve()) in json.loads(workspace))
+
+
+def parallel_frontend(arguments):
+    """Run a workspace crate's type checking and borrow checking on threads.
+
+    Our largest crates spend most of a check in the single-threaded frontend.
+    Rustc's parallel frontend shares Cargo's jobserver tokens, so it uses
+    cores that would otherwise idle while one large crate compiles. It is an
+    unstable flag on our stable toolchain, so allow no language features
+    alongside it: code must still build on stable without this wrapper.
+    Leave invocations that already choose unstable options, or keep their
+    options in an argument file, alone.
+    """
+    setting = os.environ.get(FRONTEND_THREADS, "")
+    threads = int(setting) if setting.isdecimal() else DEFAULT_FRONTEND_THREADS
+    if (threads <= 1 or "RUSTC_BOOTSTRAP" in os.environ or not workspace_member()
+            or any(word.startswith(("-Z", "@")) for word in arguments[1:])):
+        return arguments
+    os.environ["RUSTC_BOOTSTRAP"] = "1"
+    return [*arguments, f"-Zthreads={threads}", "-Zallow-features="]
+
+
+def invocation(arguments):
+    if not workspace_member():
         return None
     crate = flag(arguments, "--crate-name")
     incremental = codegen(arguments, "incremental")
@@ -357,6 +383,7 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
 
 
 def main(arguments):
+    arguments = parallel_frontend(arguments)
     target = invocation(arguments)
     if target is None:
         os.execvp(arguments[0], arguments)
