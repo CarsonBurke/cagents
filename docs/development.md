@@ -864,9 +864,13 @@ reservations for other admitted builds must fit in `MemAvailable` less
 8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
 over 10 seconds) must be at most 1%. The slice credits each scope's
 `memory.current`. The host credits unreclaimable memory because
-`MemAvailable` already treats reclaimable cache as available. The estimate uses the maximum recent
-kernel `memory.peak` for the same command kind and share count with 25%
-headroom, at least 2 GiB per share. Idle builds, combined doctests and
+`MemAvailable` already treats reclaimable cache as available. The estimate
+measures the same memory: the maximum recent peak, for the same command kind
+and share count, of what reclaim could not free in a build's scope, sampled
+every quarter second, with 25% headroom and at least 2 GiB per share. The
+kernel's `memory.peak` also counts the page cache a build's outputs fill,
+several gigabytes for a compile of the `cagents` crate, so it overstated
+builds' needs until no extra share could be admitted. Idle builds, combined doctests and
 commands with fewer than six recent observations reserve 4 GiB per share.
 The extra
 shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,

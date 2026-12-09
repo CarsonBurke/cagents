@@ -1344,6 +1344,35 @@ os.execvpe(command[0], command, os.environ)
             self.assertEqual(status, 0)
             self.assertEqual(observed, [17326080])
 
+    def test_the_scope_reports_memory_reclaim_cannot_free_rather_than_page_cache(self):
+        with tempfile.TemporaryDirectory(prefix="build-peak-", dir="/var/tmp") as directory:
+            root = Path(directory)
+            run = root / "systemd-run"
+            run.write_text(r"""#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+command = sys.argv[sys.argv.index("--") + 1:]
+peak = Path(command[command.index("scope-command") + 2])
+peak.parent.mkdir(parents=True)
+peak.write_text("10\n")
+(peak.parent / "memory.stat").write_text(
+    "anon 3000\nfile 90000\nkernel 500\nslab_reclaimable 200\nshmem 40\n")
+os.environ["TEST_PEAK_FILE"] = str(peak)
+os.execvpe(command[0], command, os.environ)
+""")
+            run.chmod(0o700)
+            scope = root / "cgroup/build.slice"
+            observed = []
+            clock = iter((0,))
+            with unittest.mock.patch.object(build_host, "slice_directory", return_value=str(scope)), \
+                    unittest.mock.patch.object(build_host.time, "monotonic", lambda: next(clock, 12)):
+                status = build_host.run(["/bin/sh", "-c", 'printf "93540\\n" > "$TEST_PEAK_FILE"'],
+                                        {"PATH": f"{root}:{os.defpath}"}, scoped=True,
+                                        sample_peak=observed.append)
+            self.assertEqual(status, 0)
+            # anon + shmem + kernel less its reclaimable slab; the file pages go.
+            self.assertEqual(observed, [3000 + 40 + 500 - 200])
+
     def test_the_build_still_runs_if_the_peak_pipe_cannot_be_inherited(self):
         scope = "/fixture/background-cagents.slice"
         peak_pipe = os.pipe2(os.O_CLOEXEC)

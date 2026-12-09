@@ -128,6 +128,10 @@ EXTRA_PRESSURE = 1.0
 PEAK_SAMPLES = 16
 PEAK_MIN_SAMPLES = 6
 PEAK_MAX_AGE = 24 * 60 * 60
+# How often a build's scope samples the memory reclaim cannot free, whose
+# highest value becomes its peak. Compiler and linker memory rises over
+# seconds, and the estimate's 25% margin covers what falls between samples.
+PEAK_SAMPLE_SECONDS = 0.25
 # Builds go in systemd's background.slice, whose CPUWeight of 30 is below the
 # 100 of app.slice, where agent sessions, the desktop's applications and tests
 # run.
@@ -425,13 +429,19 @@ class Reservation:
                     # MemAvailable already includes reclaimable file and
                     # slab cache. Only credit memory it cannot reclaim.
                     with contextlib.suppress(OSError, ValueError):
-                        fields = dict(line.split() for line in (scope / "memory.stat").read_text().splitlines())
-                        anon = int(fields.get("anon", 0))
-                        shmem = int(fields.get("shmem", 0))
-                        kernel = max(0, int(fields.get("kernel", 0)) - int(fields.get("slab_reclaimable", 0)))
-                        unreclaimable += min(charged, anon + shmem + kernel)
+                        unreclaimable += min(charged, unreclaimable_memory(scope))
             reservations[marker.name] = (max(0, peak - unreclaimable), max(0, peak - current))
         return reservations
+
+
+def unreclaimable_memory(scope):
+    """The memory charged to the cgroup directory `scope` that reclaim cannot
+    free: anonymous and shared memory and unreclaimable kernel memory, but
+    not the page cache a build's outputs fill, which counts toward its
+    `memory.current` and `memory.peak`."""
+    fields = dict(line.split() for line in (Path(scope) / "memory.stat").read_text().splitlines())
+    kernel = max(0, int(fields.get("kernel", 0)) - int(fields.get("slab_reclaimable", 0)))
+    return int(fields.get("anon", 0)) + int(fields.get("shmem", 0)) + kernel
 
 
 def share_paths(lock, count):
@@ -680,9 +690,10 @@ def peak_history(cohort, peak=None):
     """Read or append the recent successful builds in one command cohort."""
     if cohort is None or os.environ.get("CAGENTS_BUILD_SCOPE") == "0":
         return []
-    # The older history sampled anonymous memory once per second and is not
-    # comparable with the kernel's peak of all charged memory.
-    path = f"{jobserver_directory()}.peak-v2-{cohort}.json"
+    # Earlier histories are not comparable: v1 sampled anonymous memory once
+    # a second, and v2 took the kernel's peak of all charged memory, page
+    # cache included, which overstated builds' needs several times over.
+    path = f"{jobserver_directory()}.peak-v3-{cohort}.json"
     try:
         # Lock a separate inode so a crash cannot expose a partial history.
         with open_lock(path + ".lock", missing_ok=True) as lock:
@@ -1076,8 +1087,25 @@ class Interrupted(Exception):
 
 
 def run_scope_command(descriptor, peak_file, command):
-    """Reads the kernel peak while the wrapper still keeps its scope alive."""
+    """Runs `command` in this scope and, once it succeeds, reports its peak
+    through `descriptor`: the most memory reclaim could not free in any
+    sample, which the admission check reserves, and the kernel's
+    `memory.peak` of all charged memory, page cache included, only where no
+    sample could be read."""
     descriptor = int(descriptor)
+    scope = Path(peak_file).parent
+    highest = []
+    finished = threading.Event()
+
+    def sample():
+        while True:
+            with contextlib.suppress(OSError, ValueError):
+                seen = unreclaimable_memory(scope)
+                highest[:] = [max([seen, *highest])]
+            if finished.wait(PEAK_SAMPLE_SECONDS):
+                return
+
+    sampler = threading.Thread(target=sample, daemon=True)
     # Cargo needs the jobserver's descriptors, but not the peak reporting pipe.
     with contextlib.suppress(OSError):
         os.set_inheritable(descriptor, False)
@@ -1096,12 +1124,18 @@ def run_scope_command(descriptor, peak_file, command):
     try:
         parent = os.getpid()
         child = subprocess.Popen(command, close_fds=False, preexec_fn=lambda: follow_parent(parent))
+        sampler.start()
         for number in pending:
             forward(number, None)
         status = child.wait()
+        finished.set()
+        sampler.join()
         if status == 0:
-            with contextlib.suppress(OSError):
-                os.write(descriptor, Path(peak_file).read_bytes())
+            with contextlib.suppress(OSError, ValueError):
+                peak = int(Path(peak_file).read_text())
+                if highest:
+                    peak = min(peak, highest[0])
+                os.write(descriptor, f"{peak}\n".encode())
         return status_of(status)
     except OSError as error:
         say(f"build-host: {command[0]}: {error.strerror}")
