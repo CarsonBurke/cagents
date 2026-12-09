@@ -544,7 +544,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     let ItemContent::Image {
         reference: Some(reference),
         ..
-    } = &item.content
+    } = item.content.clone()
     else {
         unreachable!()
     };
@@ -555,7 +555,7 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     cached.image_source = None;
     cached.image_unavailable = true;
     cached.image_error = Some(
-        "Cannot preview Image 29: unsupported, damaged, or larger than the 16 MiB preview limit."
+        "Can't preview Image 29. It's unsupported, damaged, or larger than the 16 MiB preview limit."
             .into(),
     );
     let renderer = crate::app::tests::headless_renderer();
@@ -590,6 +590,23 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
     drop(app.handle_chat_ui(open));
     assert!(app.stored_image_opens.contains_key(&digest));
+
+    // The copy turned out to be gone: the preview stops offering it and
+    // says why.
+    let images::Viewed::Unreadable(missing) = images::missing_for_test(&reference) else {
+        unreachable!()
+    };
+    drop(app.stored_image_kept(
+        "Image 29".into(),
+        reference,
+        Err(images::StoredCopyFailure::Unreadable(missing)),
+    ));
+    let CardRuntime::Chat(runtime) = &app.cards[&target.card] else {
+        unreachable!()
+    };
+    let cached = &runtime.cache[&item.id];
+    assert!(cached.image_unreadable);
+    assert!(!images::openable(&item, cached));
 }
 
 /// A preview whose stored copy couldn't be read says so and offers no other

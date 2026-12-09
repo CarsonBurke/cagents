@@ -473,7 +473,7 @@ fn managed_read(
             admission,
         ) {
             Loaded::Unavailable => Loaded::Failed(format!(
-                "Cannot preview {}: unsupported, damaged, or larger than the 16 MiB preview limit.",
+                "Can't preview {}. It's unsupported, damaged, or larger than the 16 MiB preview limit.",
                 reference.label()
             )),
             loaded => loaded,
@@ -2191,6 +2191,46 @@ impl Cagents {
             .chain(self.chat_ui.image_dialog.as_mut())
         {
             gallery.readable(reference, unreadable);
+        }
+        // A preview that couldn't be drawn no longer offers another app a
+        // copy that turned out to be unreadable, and says why instead.
+        let Some(unreadable) = unreadable else {
+            return;
+        };
+        let runtimes = self
+            .cards
+            .values_mut()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) => Some(&mut **runtime),
+                _ => None,
+            })
+            .chain(
+                self.chat_ui
+                    .parked
+                    .values_mut()
+                    .map(|runtime| &mut **runtime),
+            );
+        for runtime in runtimes {
+            let shown: Vec<String> = runtime
+                .active_items()
+                .into_iter()
+                .flatten()
+                .filter(|item| {
+                    matches!(&item.content, ItemContent::Image {
+                        reference: Some(stored), ..
+                    } if stored.sha256 == reference.sha256)
+                })
+                .map(|item| runtime.cache_key(item).to_owned())
+                .collect();
+            for key in shown {
+                if let Some(cached) = runtime.presentation_cache_mut().get_mut(&key)
+                    && cached.image_unavailable
+                    && !cached.image_unreadable
+                {
+                    cached.image_unreadable = true;
+                    cached.image_error = Some(unreadable.preview());
+                }
+            }
         }
     }
     fn image_viewer_mut(&mut self, host: ViewerHost) -> Option<&mut Gallery> {
