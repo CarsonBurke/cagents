@@ -245,6 +245,7 @@ pub(super) struct Incident {
     /// `None` draws it after the whole exchange.
     pub at: Option<usize>,
     pub child_scope: Option<String>,
+    live_limit_children: std::collections::BTreeSet<String>,
     pub active_recovery: bool,
 }
 
@@ -631,6 +632,7 @@ impl State {
                 anchor: None,
                 at: None,
                 child_scope: None,
+                live_limit_children: Default::default(),
                 active_recovery: false,
             });
         }
@@ -810,6 +812,7 @@ impl State {
                 &causes,
             );
         }
+        let mut live_child_limits = HashMap::<_, std::collections::BTreeSet<_>>::new();
         for child in &runtime.snapshot.subagents {
             let child_context = contexts
                 .get(child.id.as_str())
@@ -844,65 +847,86 @@ impl State {
                     latest = Some((context, text, item.id.as_str()));
                 }
             }
-            // A denied child ended on the person's answer, not a failure: its
-            // reason is the row's detail, never a failure card.
-            if (child.status == chat::ToolStatus::Failed
-                || (child.status == chat::ToolStatus::Running
-                    && child.waiting
-                    && Failure::parse(provider, &child.detail).is_some()))
-                && !child.detail.trim().is_empty()
-                && !child.listed_only()
+            // A finished or denied child may retain old text in its detail.
+            // Its transcript items still record the incident.
+            if !(child.is_live() || child.status == chat::ToolStatus::Failed)
+                || child.detail.trim().is_empty()
+                || child.listed_only()
             {
-                // A bare status line such as "Turn failed" names no cause of
-                // its own. While the latest proven error is still the child's
-                // last item, nothing after it can be that cause: one failure.
-                let explained = latest.as_ref().and_then(|(_, _, id)| {
-                    (Failure::parse(provider, &child.detail).is_none()
-                        && child.items.last().is_some_and(|last| last.id == *id))
-                    .then(|| Source::ChildItem(child.id.clone(), (*id).to_owned()))
-                });
-                if let Some(cause) = explained
-                    && let Some(incident) = state
-                        .incidents
-                        .iter_mut()
-                        .find(|incident| incident.sources.contains(&cause))
-                {
-                    incident.sources.push(Source::ChildDetail(child.id.clone()));
-                    continue;
-                }
-                // Only a detail containing the exact latest proven error, or
-                // reporting the same account limit with the same reset while
-                // that error is still the child's last item, may join that
-                // historical incident. No inference from quoted text.
-                let same_limit = |body: &str| {
-                    Failure::parse(provider, &child.detail)
-                        .zip(Failure::parse(provider, body))
-                        .is_some_and(|(detail, latest)| {
+                continue;
+            }
+            let detail_failure = Failure::parse(provider, &child.detail);
+            // Only an exact detail or the same reset on the last proven
+            // error may be read as a report of that historical incident.
+            let reported = latest.as_ref().filter(|(_, body, id)| {
+                child.detail.ends_with(*body)
+                    || (child.items.last().is_some_and(|last| last.id == *id)
+                        && detail_failure.as_ref().is_some_and(|detail| {
                             detail.kind == FailureKind::AccountLimit
                                 && detail.reset.is_some()
-                                && detail.key == latest.key
-                        })
-                };
-                let context = if let Some((context, body, id)) = latest
-                    && (child.detail.ends_with(body)
-                        || (child.items.last().is_some_and(|last| last.id == id)
-                            && same_limit(body)))
+                                && Failure::parse(provider, body)
+                                    .is_some_and(|latest| detail.key == latest.key)
+                        }))
+            });
+            let reports_limit = detail_failure
+                .as_ref()
+                .is_some_and(|failure| failure.kind == FailureKind::AccountLimit);
+            let mut mark_live = |key: String| {
+                if child.is_live() && reports_limit {
+                    live_child_limits
+                        .entry(key)
+                        .or_default()
+                        .insert(child.id.clone());
+                }
+            };
+            if !(child.status == chat::ToolStatus::Failed
+                || (child.status == chat::ToolStatus::Running
+                    && child.waiting
+                    && detail_failure.is_some()))
+            {
+                // Providers can report a live child limit without setting the
+                // flag for waiting on human input. Its proven item already
+                // holds the notice; the detail only says it is still live, so
+                // it joins no sources and leaves confirmed-reset evidence as is.
+                if reports_limit
+                    && let Some((context, _, _)) = reported
+                    && let Some(meta) = Self::metadata(provider, &child.detail, false, context)
                 {
-                    context
-                } else if Failure::parse(provider, &child.detail)
-                    .is_some_and(|failure| failure.kind == FailureKind::AccountLimit)
-                {
-                    child_context.clone()
-                } else {
-                    format!("{child_context}:child:{}:detail", child.id)
-                };
-                state.push(
-                    provider,
-                    &child.detail,
-                    Source::ChildDetail(child.id.clone()),
-                    false,
-                    &context,
-                );
+                    mark_live(meta.key);
+                }
+                continue;
+            }
+            // A bare status line such as "Turn failed" names no cause of
+            // its own. While the latest proven error is still the child's
+            // last item, nothing after it can be that cause: one failure.
+            let explained = latest.as_ref().and_then(|(_, _, id)| {
+                (detail_failure.is_none() && child.items.last().is_some_and(|last| last.id == *id))
+                    .then(|| Source::ChildItem(child.id.clone(), (*id).to_owned()))
+            });
+            if let Some(cause) = explained
+                && let Some(incident) = state
+                    .incidents
+                    .iter_mut()
+                    .find(|incident| incident.sources.contains(&cause))
+            {
+                incident.sources.push(Source::ChildDetail(child.id.clone()));
+                continue;
+            }
+            let context = if let Some((context, _, _)) = reported {
+                context.clone()
+            } else if reports_limit {
+                child_context.clone()
+            } else {
+                format!("{child_context}:child:{}:detail", child.id)
+            };
+            if let Some(detail) = state.push(
+                provider,
+                &child.detail,
+                Source::ChildDetail(child.id.clone()),
+                false,
+                &context,
+            ) {
+                mark_live(detail.key);
             }
         }
 
@@ -1026,6 +1050,8 @@ impl State {
         }
         let recovering = runtime.auth_error().is_some();
         for incident in &mut state.incidents {
+            incident.live_limit_children =
+                live_child_limits.remove(&incident.key).unwrap_or_default();
             incident.active_recovery = recovering
                 && incident.kind == Some(FailureKind::Authentication)
                 && incident.sources.iter().any(|source| match source {
@@ -1214,6 +1240,7 @@ impl State {
                 &incident.at,
                 &incident.active_recovery,
                 &incident.child_scope,
+                &incident.live_limit_children,
             )
                 .hash(&mut hash);
             for source in &incident.sources {
@@ -1804,6 +1831,16 @@ impl Runtime {
         (card, true)
     }
 
+    fn timeline_notice_mark(&self, incident: &Incident, cleared: bool) -> HeadingMark {
+        let current = match (incident.kind, self.selected_subagent.as_deref()) {
+            (Some(FailureKind::AccountLimit), Some(child)) => {
+                incident.live_limit_children.contains(child)
+            }
+            _ => incident.current(),
+        };
+        heading_mark(incident.kind, !cleared && current, false)
+    }
+
     /// A notice as a line of the timeline, read in order with the work
     /// around it: its mark, what happened and, where there is something to
     /// do, what. Pressing it shows the details it has.
@@ -1839,9 +1876,7 @@ impl Runtime {
         }
         let mut cells = vec![
             match line {
-                Line::Incident => {
-                    heading_mark(incident.kind, incident.current() && !cleared, false).view()
-                }
+                Line::Incident => self.timeline_notice_mark(incident, cleared).view(),
                 Line::Restoring => crate::ui_controls::activity_spinner(
                     f32::from(design::LEADING_ICON_SIZE),
                     design::muted_icon_color,
@@ -2162,6 +2197,129 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_child_usage_limit_mark_follows_its_own_report() {
+        use crate::sidebar::AttentionState;
+        let provider = Provider::Claude;
+        let limit = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
+        let (mut runtime, handle) = live_runtime(provider, Vec::new());
+        let mut child = chat::Subagent {
+            id: "worker".into(),
+            kind: "Review".into(),
+            description: "Review the checkout".into(),
+            model: None,
+            status: chat::ToolStatus::Running,
+            waiting: false,
+            detail: limit.into(),
+            background: true,
+            items: vec![Arc::new(provider_error(provider, "worker-limit:0", limit))],
+        };
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents = vec![child.clone()];
+        });
+        assert!(!runtime.failure_ui.active_account_limit());
+        assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        let key = runtime.failure_ui.incidents[0].key.clone();
+        // The live report adds no evidence of its own, so a later publication
+        // keeps a confirmed reset for this incident.
+        let evidence = runtime.failure_ui.incidents[0].reset_sources.clone();
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents = vec![child.clone()];
+        });
+        assert_eq!(runtime.failure_ui.incidents[0].reset_sources, evidence);
+        let muted = HeadingMark::Muted(Icon::UsageLimit);
+        assert_eq!(
+            runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], false),
+            muted
+        );
+        runtime.selected_subagent = Some(child.id.clone());
+        assert_eq!(
+            runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], false),
+            HeadingMark::State(AttentionState::Limited)
+        );
+        assert_eq!(
+            runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], true),
+            muted
+        );
+
+        child.status = chat::ToolStatus::Failed;
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents = vec![child.clone()];
+        });
+        assert_eq!(
+            runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], false),
+            muted
+        );
+
+        child.status = chat::ToolStatus::Running;
+        child.detail.clear();
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents = vec![child];
+        });
+        assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        assert_eq!(runtime.failure_ui.incidents[0].key, key);
+        assert_eq!(
+            runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], false),
+            muted
+        );
+    }
+
+    #[test]
+    fn siblings_with_the_same_limit_keep_independent_activity_marks() {
+        use crate::sidebar::AttentionState;
+        let provider = Provider::Claude;
+        let limit = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
+        let (mut runtime, handle) = live_runtime(
+            provider,
+            vec![text("prompt:0", chat::Role::User, "Review the checkout")],
+        );
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            for (id, status) in [
+                ("waiting-child", chat::ToolStatus::Running),
+                ("ended-child", chat::ToolStatus::Failed),
+            ] {
+                let mut call = text(id, chat::Role::Assistant, "");
+                call.content = ItemContent::Tool {
+                    name: "Agent".into(),
+                    input: "Review the checkout".into(),
+                    output: String::new(),
+                    status,
+                };
+                snapshot.items.push(Arc::new(call));
+                snapshot.subagents.push(chat::Subagent {
+                    id: id.into(),
+                    kind: "Review".into(),
+                    description: "Review the checkout".into(),
+                    model: None,
+                    status,
+                    waiting: status == chat::ToolStatus::Running,
+                    detail: limit.into(),
+                    background: true,
+                    items: Vec::new(),
+                });
+            }
+        });
+        let incident = &runtime.failure_ui.incidents[0];
+        assert_eq!(runtime.failure_ui.incidents.len(), 1);
+        assert!(runtime.incident_has_child_detail(incident, "waiting-child"));
+        assert!(runtime.incident_has_child_detail(incident, "ended-child"));
+        assert_eq!(
+            runtime.timeline_notice_mark(incident, false),
+            HeadingMark::Muted(Icon::UsageLimit)
+        );
+
+        runtime.selected_subagent = Some("waiting-child".into());
+        assert_eq!(
+            runtime.timeline_notice_mark(incident, false),
+            HeadingMark::State(AttentionState::Limited)
+        );
+        runtime.selected_subagent = Some("ended-child".into());
+        assert_eq!(
+            runtime.timeline_notice_mark(incident, false),
+            HeadingMark::Muted(Icon::UsageLimit)
+        );
+    }
+
     /// A provider's reason stays one readable line beside the summary.
     #[test]
     fn a_provider_s_reason_is_one_bounded_line() {
@@ -2450,6 +2608,7 @@ mod tests {
             anchor: None,
             at: None,
             child_scope: None,
+            live_limit_children: Default::default(),
             active_recovery: false,
         };
         let renderer = crate::app::tests::headless_renderer();
