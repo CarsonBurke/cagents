@@ -1,5 +1,14 @@
 use super::*;
+use crate::agent_execution::mailbox::{Inbox, Message};
 use crate::agent_execution::{Operation, Reply};
+use crate::model::MessageId;
+
+/// What an inbox read returned, and which of it the read newly received:
+/// those no conversation or earlier read had been given.
+pub struct Received {
+    pub messages: Vec<Message>,
+    pub new: Vec<MessageId>,
+}
 
 impl ControlClient {
     pub fn agent(
@@ -19,12 +28,32 @@ impl ControlClient {
         let Operation::Inbox(query) = operation else {
             return self.agent_request_before(authority, operation, deadline);
         };
+        Ok(match self.receive_before(authority, query, deadline)? {
+            Ok(received) => Reply::Inbox(received.messages),
+            Err(reply) => reply,
+        })
+    }
+
+    /// Reads the caller's messages as [`Operation::Inbox`] does, and says
+    /// which of them this read newly received. A reply other than messages
+    /// is given back as it came.
+    pub fn receive_before(
+        &mut self,
+        authority: Authority,
+        query: Inbox,
+        deadline: Option<Instant>,
+    ) -> Result<Result<Received, Reply>, ControlError> {
         let reply =
             self.agent_request_before(authority.clone(), Operation::PeekInbox(query), deadline)?;
         let Reply::Inbox(mut messages) = reply else {
-            return Ok(reply);
+            return Ok(Err(reply));
         };
         use crate::agent_execution::mailbox::{MAX_PENDING, Receipt, State};
+        let new = messages
+            .iter()
+            .filter(|message| message.state == State::Pending)
+            .map(|message| message.id)
+            .collect();
         // A message already handed to the conversation is acknowledged too:
         // the recipient has it now, so a refusal of that hand-over arriving
         // later must not give it again.
@@ -66,7 +95,7 @@ impl ControlClient {
                 }
             }
         }
-        Ok(Reply::Inbox(messages))
+        Ok(Ok(Received { messages, new }))
     }
 
     fn agent_request_before(
