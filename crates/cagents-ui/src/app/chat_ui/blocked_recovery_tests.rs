@@ -482,10 +482,14 @@ fn a_private_pane_closed_while_recording_its_new_draft_ignores_the_answer() {
 
 /// A stopped conversation in a shared channel pane, as every window shows it.
 fn shared_blocked_app() -> (Cagents, CardId) {
+    shared_blocked_app_with_runtime(true)
+}
+
+fn shared_blocked_app_with_runtime(runtime: bool) -> (Cagents, CardId) {
     use crate::model::{ChannelId, ProjectChannel, ProjectId};
     use crate::workspace_model::views::{Pane, Scope, View};
 
-    let (mut app, card) = blocked_app(true, true, true);
+    let (mut app, card) = blocked_app(true, true, runtime);
     let channel = ChannelId::new();
     Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
         id: channel,
@@ -511,6 +515,35 @@ fn shared_blocked_app() -> (Cagents, CardId) {
     }];
     app.shared_views.initialize(scope, vec![pane]);
     (app, card)
+}
+
+#[test]
+fn failed_pane_explains_why_fresh_waits_for_its_first_registry() {
+    let (mut app, card) = shared_blocked_app_with_runtime(false);
+    let model = std::mem::take(&mut app.workspace_model);
+    app.shared_views = Default::default();
+
+    let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
+    assert!(labels(&tree).contains(&WAITING_FOR_WORKSPACE));
+    for (label, disabled) in [("Start a new conversation", true), ("Close Chat", false)] {
+        assert!(a11y_nodes(&tree).any(|node| {
+            node.node().role() == Role::Button
+                && node.node().label() == Some(label)
+                && node.node().is_disabled() == disabled
+                && !node.node().is_hidden()
+        }));
+    }
+
+    app.workspace_model = model;
+    let (tree, messages) = frame(
+        app.card_view(card, true, false),
+        1200.0,
+        Some("Start a new conversation"),
+    );
+    assert!(!labels(&tree).contains(&WAITING_FOR_WORKSPACE));
+    assert!(
+        matches!(messages.as_slice(), [Message::ChatUi(Action::StartFresh(id))] if *id == card)
+    );
 }
 
 #[test]

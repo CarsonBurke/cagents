@@ -703,13 +703,17 @@ impl Cagents {
         self.retry_card_as(card, Some(intent))
     }
 
+    pub(in crate::app) fn fresh_conversation_waits_for_registry(&self, card: CardId) -> bool {
+        // Before the first snapshot, a scoped pane may already belong to
+        // a shared view. Wait to learn that before retiring its conversation.
+        self.shared_registry_connecting() && !self.pane_is_private(card)
+    }
+
     pub(super) fn begin_fresh_conversation(&mut self, card: CardId) -> Task<Message> {
         if self.workspace_holds_chat_start(card) || !self.chat_offers_fresh_conversation(card) {
             return Task::none();
         }
-        // Before the first snapshot, a scoped pane may already belong to
-        // a shared view. Wait to learn that before retiring its conversation.
-        if self.shared_registry_connecting() && !self.pane_is_private(card) {
+        if self.fresh_conversation_waits_for_registry(card) {
             self.say_in_chat(card, WORKSPACE_HOLDS_START);
             return Task::none();
         }
