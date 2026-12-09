@@ -6,7 +6,7 @@
 //! [`super::RepositoryRequest::WriteFile`], which its daemon answers with the
 //! same link resolution, so a link the editor refuses here is refused there.
 
-use crate::fs_safety::{self, ResolveError, Root};
+use crate::fs_safety::{self, FileRevision, ResolveError, Root};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 
@@ -300,6 +300,9 @@ pub enum FileReadReply {
     Part {
         source: PathBuf,
         fingerprint: FileFingerprint,
+        /// Save authority from the same descriptor as the returned bytes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<FileRevision>,
         total: u64,
         #[serde(with = "base64_bytes")]
         bytes: Vec<u8>,
@@ -312,11 +315,19 @@ pub enum FileReadReply {
 /// The content a save may replace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SaveExpectation {
-    /// Whatever is there: the person chose to overwrite.
+    /// Whatever is there. Sent only by windows from before revision checks,
+    /// which a device now refuses.
     Any,
-    /// Only content with one of these BLAKE3 hashes: the version the buffer
-    /// was read from, and any earlier save of it whose outcome went unheard.
+    /// Only content with one of these BLAKE3 hashes. Sent only by windows
+    /// from before revision checks, which a device now refuses: content
+    /// alone can't tell a delayed save from a newer one that restored it.
     OneOf(Vec<[u8; 32]>),
+    /// Only the observed revision. An ordinary save checks its content
+    /// too. An explicit overwrite uses the revision it chose to replace.
+    Observed {
+        revision: FileRevision,
+        content_hash: Option<[u8; 32]>,
+    },
 }
 
 /// A buffer saved over a worktree file on the worktree's device.
@@ -341,6 +352,12 @@ pub enum FileWriteOutcome {
     /// The file holds other content than the save expected, with this
     /// BLAKE3 hash; nothing was written.
     Conflict { disk_hash: [u8; 32] },
+    /// An observed save published its exact replacement descriptor. If its
+    /// revision could not be read, the client must verify before saving again.
+    SavedObserved {
+        revision: Option<FileRevision>,
+        durability_error: Option<String>,
+    },
 }
 
 /// File bytes as base64 text in JSON, a third larger rather than the four
@@ -376,6 +393,7 @@ mod tests {
                 modified: 4,
                 changed: 5,
             },
+            revision: None,
             total: 3,
             bytes: vec![0, 255, b'"'],
         };
@@ -398,6 +416,7 @@ mod tests {
                 modified: i64::MIN,
                 changed: i64::MIN,
             },
+            revision: None,
             total: u64::MAX,
             bytes: vec![0xff; FILE_PART_BYTES],
         };

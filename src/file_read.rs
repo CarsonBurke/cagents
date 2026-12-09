@@ -256,7 +256,13 @@ impl Reader {
     /// Read a bounded snapshot and version from the same descriptor.
     #[cfg(feature = "host")]
     pub(crate) fn read_versioned(self, bytes: u64) -> io::Result<(Vec<u8>, FileRevision)> {
-        let (contents, revision) = self.read_bounded(None, bytes, true)?;
+        self.read_at_versioned(0, bytes)
+    }
+
+    /// Returns the requested part and the revision of the descriptor that supplied it.
+    pub fn read_at_versioned(self, offset: u64, bytes: u64) -> io::Result<(Vec<u8>, FileRevision)> {
+        let (contents, revision) =
+            self.read_bounded((offset != 0).then_some(offset), bytes, true)?;
         let revision = revision.ok_or_else(|| io::Error::other("missing file revision"))?;
         Ok((contents, revision))
     }
@@ -366,6 +372,7 @@ fn serve() -> io::Result<()> {
         let metadata = file.metadata()?;
         Ok((
             file,
+            FileRevision::from_metadata(&metadata),
             FileInfo {
                 bytes: metadata.len(),
                 regular: metadata.is_file(),
@@ -374,11 +381,22 @@ fn serve() -> io::Result<()> {
             },
         ))
     });
-    let (mut file, info) = match opened {
+    let (mut file, opened_revision, info) = match opened {
         Ok(opened) => opened,
         Err(error) => return send(&mut control, &Err::<FileInfo, _>(error)),
     };
     send(&mut control, &Ok::<_, OpenFailure>(info))?;
+    // A versioned range uses the length and fingerprint sent at open. Refuse
+    // changes between that observation and either end of the read.
+    let check_opened_version = |file: &File| -> io::Result<()> {
+        let metadata = file.metadata()?;
+        if FileRevision::from_metadata(&metadata) != opened_revision
+            || crate::repository::editor_file::FileFingerprint::of(&metadata) != info.fingerprint
+        {
+            return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        }
+        Ok(())
+    };
     while let Some(request) = next(&mut control)? {
         match request {
             Request::Prefix(bytes) => {
@@ -397,18 +415,18 @@ fn serve() -> io::Result<()> {
                 // Finish writing stdout before reporting the byte count. The
                 // parent drains it up to the limit or until we exit.
                 let mut output = File::from(io::stdout().as_fd().try_clone_to_owned()?);
-                let result = (|| {
-                    let revision = versioned.then(|| FileRevision::of(&file)).transpose()?;
+                let result = (|| -> io::Result<_> {
+                    if versioned {
+                        check_opened_version(&file)?;
+                    }
                     if let Some(offset) = offset {
                         file.seek(io::SeekFrom::Start(offset))?;
                     }
                     let read = io::copy(&mut (&mut file).take(bytes), &mut output)?;
-                    if let Some(revision) = revision
-                        && FileRevision::of(&file)? != revision
-                    {
-                        return Err(io::Error::other("file changed while it was being read"));
+                    if versioned {
+                        check_opened_version(&file)?;
                     }
-                    Ok((read, revision))
+                    Ok((read, versioned.then_some(opened_revision)))
                 })()
                 .map_err(FileError::from);
                 return send(&mut control, &result);
@@ -541,6 +559,26 @@ mod tests {
         assert_eq!(file.info.bytes, 1);
         fs::write(&path, b"abcdef").unwrap();
         assert_eq!(file.read_up_to(3).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn a_versioned_range_requires_the_metadata_reported_at_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("versioned");
+        fs::write(&path, b"old").unwrap();
+        let file = Reader::open(&path).unwrap();
+        assert_eq!(file.info.bytes, 3);
+        fs::write(&path, b"new contents").unwrap();
+        let error = file.read_at_versioned(0, 3).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+        let file = Reader::open(&path).unwrap();
+        let (bytes, revision) = file.read_at_versioned(4, 8).unwrap();
+        assert_eq!(bytes, b"contents");
+        assert_eq!(
+            revision,
+            FileRevision::of(&File::open(&path).unwrap()).unwrap()
+        );
     }
 
     #[test]
