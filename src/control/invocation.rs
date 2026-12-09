@@ -90,7 +90,10 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
             command: ArtifactCommand::Show { file, title },
         } => Kind::Artifact(crate::chat::coordination::Artifact {
             file: file.display().to_string(),
-            title,
+            // As the CLI keeps it, so the card says the same while it saves.
+            title: title
+                .map(|title| crate::artifact::clean_title(&title))
+                .filter(|title| !title.is_empty()),
         }),
         TopCommand::Linear(linear) => {
             let (verb, subject) = linear.describe();
@@ -984,5 +987,17 @@ mod tests {
             panic!("a page");
         };
         assert_eq!(untitled.given_title(), "a.html");
+        // A title is said as the CLI keeps it: one line, and absent if blank.
+        let titled = |title: &str| {
+            let argv =
+                ["cagents", "artifact", "show", "a.html", "--title", title].map(str::to_owned);
+            match super::coordination(&argv, Text::Unseen) {
+                Some(Kind::Artifact(artifact)) => artifact,
+                other => panic!("a page, not {other:?}"),
+            }
+        };
+        assert_eq!(titled("  Bytes \n   saved ").given_title(), "Bytes saved");
+        let blank = titled(" ");
+        assert_eq!((blank.given_title(), blank.title), ("a.html".into(), None));
     }
 }

@@ -131,10 +131,10 @@ impl Artifact {
     /// command gave, else the file's name.
     pub fn given_title(&self) -> String {
         self.title.clone().unwrap_or_else(|| {
-            std::path::Path::new(&self.file).file_name().map_or_else(
+            crate::artifact::clean_title(&std::path::Path::new(&self.file).file_name().map_or_else(
                 || self.file.clone(),
                 |name| name.to_string_lossy().into_owned(),
-            )
+            ))
         })
     }
 }
