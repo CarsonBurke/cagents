@@ -4607,16 +4607,9 @@ pub(super) struct Runtime {
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
-    /// The window is putting this disconnected conversation back by itself
-    /// (see `reattach`), so its pane says so rather than asking for a click.
-    reattaching: bool,
-    /// While it is on its way back, the window cannot reach the daemon or
-    /// the device that hosts it, and says so once for every pane; the pane
-    /// only says it waits.
-    out_of_reach: bool,
-    /// The window stopped reconnecting it because its device has no cagents
-    /// daemon running, which only the reader's Reconnect starts.
-    daemon_stopped: bool,
+    /// How the window is putting this disconnected conversation back by
+    /// itself (see `reattach`), as its pane says it.
+    rejoin: reattach::Rejoin,
     /// A fingerprint of the models this conversation last listed to the
     /// catalog, which takes each list once rather than on every change.
     listed_models: u64,
@@ -6289,9 +6282,7 @@ impl Runtime {
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
-            reattaching: false,
-            out_of_reach: false,
-            daemon_stopped: false,
+            rejoin: reattach::Rejoin::Left,
             listed_models: 0,
             visible: AtomicBool::new(visible),
             warm: None,
@@ -23857,6 +23848,8 @@ impl Cagents {
                     && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card)
                 {
                     runtime.deferred_hold = false;
+                    // Nothing follows a parked conversation back.
+                    runtime.set_rejoin(reattach::Rejoin::Left);
                     runtime.show(false);
                     runtime.parked_queue = snapshot
                         .queued_messages

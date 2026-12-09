@@ -5097,10 +5097,13 @@ impl Cagents {
             // A terminal waiting for its device keeps its own mark, as a
             // waiting chat does: nothing in it went wrong, and the pane
             // already says what it waits for.
-            Some(CardRuntime::Failed(_)) if self.terminal_waits_to_rejoin(id) => Some(TabStatus {
-                label: Cow::Owned(self.terminal_rejoin_title()),
-                mark: TabMark::Own,
-            }),
+            Some(CardRuntime::Failed(_)) if self.terminal_rejoin_state(id).is_some() => {
+                let state = self.terminal_rejoin_state(id).expect("checked above");
+                Some(TabStatus {
+                    label: Cow::Owned(self.terminal_rejoin_title(state)),
+                    mark: TabMark::Own,
+                })
+            }
             Some(CardRuntime::Failed(_)) => Some(TabStatus {
                 label: Cow::Borrowed("Unavailable"),
                 mark: TabMark::Warning,

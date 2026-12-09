@@ -225,7 +225,7 @@ impl Runtime {
                 .closed_elsewhere
                 .then(|| self.has_unsent_text() || !self.attachments.is_empty()),
             starting: self.queued.is_some(),
-            reconnecting: self.disconnected && self.reattaching && !choosing_attachments,
+            reconnecting: self.disconnected && self.rejoin.follows() && !choosing_attachments,
             choosing_attachments,
             sending: self.on_its_way() && !(working && self.queue_sending()),
             restoring_update: self.start_blocked
@@ -249,7 +249,7 @@ impl Runtime {
             children,
         };
         let text = Text {
-            error: diagnostic_key(self.error.as_deref()),
+            error: diagnostic_key(self.own_error()),
             provider_error: diagnostic_key(snapshot.error.as_deref()),
             detail: snapshot.detail.as_str(),
             resets: self

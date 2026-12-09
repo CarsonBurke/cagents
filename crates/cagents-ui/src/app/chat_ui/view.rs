@@ -3740,8 +3740,7 @@ impl Runtime {
     /// The errors this conversation reports as its state: its own and its
     /// provider's, leaving out notices of things the agent carried on past.
     pub(super) fn reported_errors(&self) -> impl Iterator<Item = &str> {
-        self.error
-            .as_deref()
+        self.own_error()
             .into_iter()
             .chain(self.snapshot.error.as_deref())
             .filter(|message| !chat::failure::is_notice(message))

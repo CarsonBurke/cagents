@@ -285,6 +285,10 @@ pub(super) struct State {
     pub(super) limit_occurrence: u64,
     limit_markers: std::collections::BTreeMap<String, LimitMarker>,
     pub local_error: Option<Arc<str>>,
+    /// Whether the local error was left out because the pane's card speaks
+    /// for it while the window rejoins the conversation (see
+    /// `Runtime::own_error`).
+    local_withheld: bool,
     /// The item that closed the transcript when the local error was first
     /// reported, with that error: where a local error that no note places
     /// happened. Kept while the error stands, so later work is drawn after
@@ -1014,6 +1018,7 @@ impl State {
                 })
             })
             .map_or(context.as_str(), |index| note_contexts[index].as_str());
+        state.local_withheld = runtime.error_withheld();
         state.local_error = if runtime.failure_ui.local_error.as_deref() == runtime.error.as_deref()
         {
             runtime.failure_ui.local_error.clone()
@@ -1026,7 +1031,7 @@ impl State {
                     .local_error
                     .as_ref()
                     .map(|raw| Source::Local(raw.clone())),
-                runtime.error.as_deref(),
+                runtime.own_error(),
             ),
             (Some(Source::Snapshot), runtime.snapshot.error.as_deref()),
         ] {
@@ -1432,7 +1437,9 @@ impl Runtime {
     }
 
     pub(super) fn reconcile_failure_ui(&mut self) -> bool {
-        if self.failure_ui.local_error.as_deref() == self.error.as_deref() {
+        if self.failure_ui.local_error.as_deref() == self.error.as_deref()
+            && self.failure_ui.local_withheld == self.error_withheld()
+        {
             return false;
         }
         self.refresh_failure_ui();
