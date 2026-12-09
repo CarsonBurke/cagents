@@ -1549,7 +1549,7 @@ struct State {
 }
 
 fn markdown_options() -> pulldown_cmark::Options {
-    crate::pull_request_signals::scope::MARKDOWN_OPTIONS
+    crate::markdown_syntax::TRANSCRIPT_OPTIONS
 }
 
 fn read_definitions(

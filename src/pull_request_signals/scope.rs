@@ -2,7 +2,7 @@
 //! the same way wherever a message is read: by the chat, to label a
 //! reference, and by the daemon, to list the pull request it names.
 
-pub use crate::markdown_syntax::TRANSCRIPT_OPTIONS as MARKDOWN_OPTIONS;
+use crate::markdown_syntax::TRANSCRIPT_OPTIONS;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use std::ops::Range;
 
@@ -221,7 +221,7 @@ fn prose_count(text: &str) -> (u64, u64) {
     let mut bare = 0u64;
     let mut explicit = 0;
     let mut literal = 0;
-    for (event, range) in Parser::new_ext(text, MARKDOWN_OPTIONS).into_offset_iter() {
+    for (event, range) in Parser::new_ext(text, TRANSCRIPT_OPTIONS).into_offset_iter() {
         match event {
             Event::Start(
                 Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. } | Tag::MetadataBlock(_),

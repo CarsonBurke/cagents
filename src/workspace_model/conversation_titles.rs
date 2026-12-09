@@ -3,7 +3,7 @@
 //! conversation content changes; it does not run inference or read history.
 
 use crate::github_identity::PullRequestKey;
-use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::{borrow::Cow, ops::Range};
 
 const INPUT_BYTES: usize = 32 * 1024;
@@ -426,7 +426,10 @@ struct ParsedPrompt {
 /// Use the same reference grammar as the transcript, including definitions
 /// after the request. Only this path needs a document-wide parse.
 fn parse_link_markup(prompt: &str) -> Option<ParsedPrompt> {
-    let parser = Parser::new_ext(prompt, crate::markdown_syntax::TRANSCRIPT_OPTIONS);
+    // Inline math would pair the `$` of adjacent skill mentions such as
+    // `[$a](…) and [$b](…)` and swallow both links, so titles read it as text.
+    let options = crate::markdown_syntax::TRANSCRIPT_OPTIONS.difference(Options::ENABLE_MATH);
+    let parser = Parser::new_ext(prompt, options);
     let has_definitions = parser.reference_definitions().iter().next().is_some();
     let mut parsed = ParsedPrompt::default();
     let mut link: Option<LinkMarkup> = None;
@@ -448,12 +451,7 @@ fn parse_link_markup(prompt: &str) -> Option<ParsedPrompt> {
         // the candidate scan can skip both definitions and front matter.
         if matches!(
             event,
-            Event::Text(_)
-                | Event::Code(_)
-                | Event::Html(_)
-                | Event::InlineHtml(_)
-                | Event::InlineMath(_)
-                | Event::DisplayMath(_)
+            Event::Text(_) | Event::Code(_) | Event::Html(_) | Event::InlineHtml(_)
         ) {
             parsed.visible.push(span.clone());
         }
@@ -462,7 +460,7 @@ fn parse_link_markup(prompt: &str) -> Option<ParsedPrompt> {
                 Event::End(TagEnd::Link | TagEnd::Image) if span == outer.span => {
                     parsed.links.extend(link.take());
                 }
-                Event::Text(text) | Event::Code(text) | Event::InlineMath(text) => {
+                Event::Text(text) | Event::Code(text) => {
                     outer.label.push_str(&text);
                 }
                 Event::SoftBreak | Event::HardBreak => outer.label.push(' '),
@@ -832,6 +830,18 @@ mod tests {
                 Some("Compare [logs] with the report")
             );
         }
+    }
+
+    #[test]
+    fn title_links_keep_adjacent_skill_mentions_beside_references() {
+        let prompt =
+            "Use [$solve-task](/a/SKILL.md) and [$review-diff](/b/SKILL.md) on the [doc] issue.
+
+[doc]: https://example.org/d";
+        assert_eq!(
+            channel_title_from_prompt(prompt).as_deref(),
+            Some("Use $solve-task and $review-diff on the doc issue")
+        );
     }
 
     #[test]
