@@ -11006,6 +11006,16 @@ impl Cagents {
     /// reaches those at input rate.
     fn key_event(&mut self, event: keyboard::Event, captured: bool) -> (Task<Message>, Projection) {
         self.held_key.note(&event);
+        // The palette's search field marks the Enter it answers just before
+        // that press arrives here; whatever answers the press spends the
+        // mark, so no later Enter, such as a focused row's, inherits it.
+        let palette_field_entered = matches!(
+            event,
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                ..
+            }
+        ) && self.palette.take_query_entered();
         // A surface answered this Escape before the window saw it: running
         // the chain too would answer it twice, such as by closing the menu
         // whose question an account popover withdrew, or the Files dialog
@@ -11065,17 +11075,20 @@ impl Cagents {
         }
         if self.note_typing(&event) {
             let read = self.acknowledge_active_pane();
-            let (task, _) = self.answer_key(event, captured);
+            let (task, _) = self.answer_key(event, captured, palette_field_entered);
             return (Task::batch([read, task]), Projection::Full);
         }
-        self.answer_key(event, captured)
+        self.answer_key(event, captured, palette_field_entered)
     }
 
     /// Answers a key that no dialog took first; see [`Self::key_event`].
+    /// `palette_field_entered` when the widget that captured it was the
+    /// palette's search field, which leaves Enter to the palette.
     fn answer_key(
         &mut self,
         event: keyboard::Event,
         captured: bool,
+        palette_field_entered: bool,
     ) -> (Task<Message>, Projection) {
         // Letting go of a dictation shortcut held down ends push-to-talk,
         // whatever has the keyboard now.
@@ -11140,7 +11153,9 @@ impl Cagents {
         }
         // Modal key capture must not swallow the modifier release
         // that commits an already active navigation cycle.
-        if let Some(answer) = self.palette_key_event_captured(&event, captured) {
+        if let Some(answer) =
+            self.palette_key_event_captured(&event, captured && !palette_field_entered)
+        {
             return answer;
         }
         if self.chrome_ui.workspace_preview.is_some() {

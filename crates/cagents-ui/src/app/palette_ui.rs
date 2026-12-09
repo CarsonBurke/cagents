@@ -40,6 +40,7 @@ pub(super) struct State {
     /// captures as every focused widget does. The press reaches the window
     /// after the field's message, and is the palette's own to act on; any
     /// other captured Enter was a focused row's, which already ran it.
+    /// Spent by that press in [`Cagents::key_event`].
     query_entered: bool,
 }
 
@@ -57,6 +58,11 @@ impl State {
     fn open_page(&mut self, query: String) {
         self.query = Some(query);
         self.pages = self.pages.wrapping_add(1);
+    }
+
+    /// Spends the mark [`Self::query_entered`] left for the press it marks.
+    pub(super) fn take_query_entered(&mut self) -> bool {
+        std::mem::take(&mut self.query_entered)
     }
 
     pub(super) fn page(&self) -> Page {
@@ -813,15 +819,14 @@ impl Cagents {
         self.palette_key_event_captured(event, false)
     }
 
-    /// The palette's answer to a key, which a widget in the window may have
-    /// `captured` already, as a focused button captures Enter.
+    /// The palette's answer to a key, which a widget in the window other
+    /// than the palette's search field may have `captured` already, as a
+    /// focused row captures the Enter it answers.
     pub(super) fn palette_key_event_captured(
         &mut self,
         event: &keyboard::Event,
         captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
-        // Spent by the press it marks, whatever answers that press.
-        let query_entered = std::mem::take(&mut self.palette.query_entered);
         if self.palette_records_keys() {
             // Recording is globally visible, but a real dialog owns its
             // key before the recording or settings draft can change.
@@ -940,14 +945,13 @@ impl Cagents {
             return Some((self.update_palette(Action::Close), Projection::Full));
         }
         // A focused row answered this Enter by running its own entry, which
-        // may have opened another page, such as the saved commands: choosing
-        // that page's selection too would take a second action on one press.
+        // may have left the palette open, as a refused one does: choosing
+        // the selection too would take a second action on one press.
         if let keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::Enter),
             ..
         } = event
             && captured
-            && !query_entered
         {
             return Some((Task::none(), Projection::Unchanged));
         }
