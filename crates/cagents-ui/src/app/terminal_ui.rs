@@ -937,7 +937,10 @@ impl Cagents {
                     (Some(input), Some(handle)) if input.belongs_to(handle) && *confirmed => {
                         input.paste(text, crate::terminal::PasteOrigin::Clipboard)
                     }
-                    (Some(input), Some(handle)) if input.belongs_to(handle) => input.release(),
+                    (Some(input), Some(handle)) if input.belongs_to(handle) => {
+                        input.discard_following();
+                        input.release()
+                    }
                     (Some(input), _) => {
                         input.discard();
                         Ok(())
