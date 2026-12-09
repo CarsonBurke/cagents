@@ -73,6 +73,10 @@ impl Tree {
         let mut stack = vec![(self, None)];
         while let Some((tree, visit)) = stack.pop() {
             if let Some(Id(Internal::Custom(_, n))) = tree.id.clone() {
+                debug_assert!(
+                    !named.contains_key(&n),
+                    "duplicate widget ID {n:?} in the state tree"
+                );
                 let state = mem::replace(&mut tree.state, State::None);
                 let children_count = tree.children.len();
                 let children =
