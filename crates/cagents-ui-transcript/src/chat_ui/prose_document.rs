@@ -645,6 +645,10 @@ impl Document {
         Self::new(Data::items(items.to_vec()), retire)
     }
 
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &markdown::Item> {
+        self.data().items.iter().map(Arc::as_ref)
+    }
+
     /// A contiguous slice for callers that require one. Routine row rendering
     /// indexes the shared blocks via [`Self::node`].
     pub fn items(&self) -> &[markdown::Item] {

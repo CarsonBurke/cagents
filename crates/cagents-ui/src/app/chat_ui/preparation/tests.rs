@@ -1131,7 +1131,8 @@ fn literal_search_actual_worker_keeps_fields_and_refuses_same_id_rewrite_ready()
     let literal_content::Content::Search(document) = accepted else {
         panic!("installed Search")
     };
-    let markdown::Item::Quote(fields) = &document.items()[1] else {
+    let Some(prose_document::Node::Item(markdown::Item::Quote(fields))) = document.node(&[1])
+    else {
         panic!("result fields")
     };
     let markdown::Item::Paragraph(title) = &fields[0] else {
@@ -1139,9 +1140,11 @@ fn literal_search_actual_worker_keeps_fields_and_refuses_same_id_rewrite_ready()
     };
     assert_eq!(title.plain().as_ref(), url);
     assert!(title.plain_ready());
+    let clones = markdown::cloned_items();
     let mut builder = selection::Catalog::builder();
     accepted.catalog(&mut builder, &source, true);
     let catalog = builder.finish();
+    assert_eq!(markdown::cloned_items(), clones);
     let (a, b) = catalog.endpoints().unwrap();
     assert_eq!(
         catalog.copy(a, b).unwrap(),

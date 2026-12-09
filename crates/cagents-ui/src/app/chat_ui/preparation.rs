@@ -400,12 +400,12 @@ fn verify_reader(
 }
 // Match Renderer::items/child exactly, including the nested list and table
 // indices. The mutable path is shared throughout the recursive walk.
-fn walk_markdown_readers(
-    items: &[markdown::Item],
+fn walk_markdown_readers<'a>(
+    items: impl IntoIterator<Item = &'a markdown::Item>,
     path: &mut Vec<u32>,
     visit: &mut impl FnMut(&[u32], &Arc<str>, reader_source::Proof),
 ) {
-    for (index, item) in items.iter().enumerate() {
+    for (index, item) in items.into_iter().enumerate() {
         path.push(index as u32);
         walk_markdown_reader(item, path, visit);
         path.pop();
@@ -454,10 +454,10 @@ fn walk_markdown_reader(
     }
 }
 
-fn verify_markdown_readers(
+fn verify_markdown_readers<'a>(
     item_id: &str,
     path: &[u32],
-    items: &[markdown::Item],
+    items: impl IntoIterator<Item = &'a markdown::Item>,
     proofs: &HashMap<u64, reader_source::Proof>,
     verified: &mut HashMap<u64, (reader_source::Proof, reader_source::Proof)>,
 ) {
@@ -2338,7 +2338,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             verify_markdown_readers(
                 &item.id,
                 &[1, index as u32],
-                content.items(),
+                content.iter(),
                 &request.reader_proofs,
                 &mut reader_verifications,
             );

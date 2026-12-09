@@ -4076,7 +4076,7 @@ impl Runtime {
             && self.row_expanded(item)
         {
             for (index, content) in coordinated.contents().enumerate() {
-                builder.markdown(&item.id, &[1, index as u32], content.items());
+                builder.markdown(&item.id, &[1, index as u32], content.iter());
             }
         }
         if detail && self.row_expanded(item) {
