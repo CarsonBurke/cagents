@@ -59,12 +59,12 @@ use crate::pull_request_signals::scope::{
 };
 pub use crate::pull_request_signals::scope::{Reference, Scope};
 use crate::sidebar::SidebarProject;
-use crate::ui_controls::WorktreePullRequestState;
+use crate::ui_controls::{ReferenceKind, ReferenceState, WorktreePullRequestState};
 #[cfg(any(test, feature = "test-support"))]
 use crate::work::PullRequestState;
 use crate::work::{
-    Check, CheckState, ConversationPullRequest, ConversationPullRequests, DiffStat, Relation,
-    Review,
+    Check, CheckState, ConversationIssue, ConversationPullRequest, ConversationPullRequests,
+    DiffStat, IssueState, Relation, Review,
 };
 use cosmic::iced;
 use std::{
@@ -109,26 +109,34 @@ const OPEN_HOLDS_FOR_MS: u64 = 20 * 60 * 1000;
 /// about every half hour.
 const CLOSED_HOLDS_FOR_MS: u64 = 60 * 60 * 1000;
 
-/// Until when `state`, last read at `read_at`, is shown as a pull request's.
-/// A read no one dated confirms nothing.
-fn holds_until(state: WorktreePullRequestState, read_at: Option<u64>) -> u64 {
+/// Until when `state`, last read at `read_at`, is shown as a pull request's
+/// or an issue's. A read no one dated confirms nothing.
+fn holds_until(state: impl Into<ReferenceState>, read_at: Option<u64>) -> u64 {
+    let state = state.into();
+    if state.is_final() {
+        return u64::MAX;
+    }
     let holds_for = match state {
-        WorktreePullRequestState::Merged => return u64::MAX,
-        WorktreePullRequestState::Closed => CLOSED_HOLDS_FOR_MS,
-        WorktreePullRequestState::Open | WorktreePullRequestState::Draft => OPEN_HOLDS_FOR_MS,
+        ReferenceState::PullRequest(
+            WorktreePullRequestState::Open | WorktreePullRequestState::Draft,
+        )
+        | ReferenceState::Issue(IssueState::Open) => OPEN_HOLDS_FOR_MS,
+        _ => CLOSED_HOLDS_FOR_MS,
     };
     read_at.map_or(0, |at| at.saturating_add(holds_for))
 }
 
-/// What a link's leading glyph says about its pull request: its state, as
-/// every list shows one, or `None` while GitHub has not said or could not be
-/// asked.
-pub(crate) type Glyph = Option<WorktreePullRequestState>;
+/// What a link's leading glyph says about what it names: a pull request's
+/// state, as every list shows one, or an issue's, or `None` while GitHub has
+/// not said or could not be asked.
+pub(crate) type Glyph = Option<ReferenceState>;
 
 /// A link's label: its glyph, and the text after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Label {
     pub glyph: Glyph,
+    /// Whether it names a pull request or an issue.
+    pub kind: ReferenceKind,
     pub text: String,
     /// The reference and the whole title, which the label may shorten.
     summary: String,
@@ -142,7 +150,7 @@ impl Label {
     pub fn tip(&self, destination: &str) -> String {
         let state = self
             .glyph
-            .map_or("State unknown", WorktreePullRequestState::label);
+            .map_or("State unknown", ReferenceState::description);
         format!("{}\n{state} · {destination}", self.summary)
     }
 }
@@ -200,6 +208,18 @@ impl Numbered {
                 continue;
             }
             let repositories = numbered.entry(row.number).or_default();
+            if !repositories.contains(&repository) {
+                repositories.push(repository);
+            }
+        }
+        // An issue is only ever mentioned, so only one in another repository
+        // says more of what `#N` means.
+        for issue in &list.issues {
+            let repository = Repository::of(&issue.repository);
+            if own.as_ref() == Some(&repository) {
+                continue;
+            }
+            let repositories = numbered.entry(issue.number).or_default();
             if !repositories.contains(&repository) {
                 repositories.push(repository);
             }
@@ -432,6 +452,7 @@ impl Tooled {
 struct Known<'a> {
     title: &'a str,
     glyph: Glyph,
+    kind: ReferenceKind,
     /// Where a reference by number opens.
     address: &'a str,
 }
@@ -444,6 +465,15 @@ impl Facts {
     /// What a conversation's list from the daemon says of its pull requests
     /// at `now`.
     pub(crate) fn of_conversation(list: &ConversationPullRequests, now: u64) -> Self {
+        let issues = list.issues.iter().map(|issue| {
+            (
+                Id {
+                    repository: Repository::of(&issue.repository),
+                    number: issue.number,
+                },
+                Fact::of_issue(issue, now),
+            )
+        });
         Self(
             list.pull_requests
                 .iter()
@@ -458,7 +488,13 @@ impl Facts {
                         fact.display(link.relation, conversation_read_at(row), now),
                     ))
                 })
-                .collect(),
+                // A number is a pull request or an issue, never both; a pull
+                // request the daemon read wins over an issue it misread.
+                .chain(issues)
+                .fold(HashMap::new(), |mut facts, (id, fact)| {
+                    facts.entry(id).or_insert(fact);
+                    facts
+                }),
         )
     }
 
@@ -475,7 +511,11 @@ impl Facts {
                         Id::of(&key),
                         Fact {
                             title: displayable(&row.title),
-                            glyph: row.state.filter(|state| holds.shows(*state)),
+                            glyph: row
+                                .state
+                                .filter(|state| holds.shows(*state))
+                                .map(ReferenceState::PullRequest),
+                            kind: ReferenceKind::PullRequest,
                             address: Arc::from(row.url.as_str()),
                             details: card::Details::of_project(row),
                         },
@@ -546,7 +586,9 @@ impl ConversationFact<'_> {
         Fact {
             title: displayable(self.title),
             address: Arc::from(self.address),
-            glyph: (holds_until(self.state, read_at) > now).then_some(self.state),
+            glyph: (holds_until(self.state, read_at) > now)
+                .then_some(ReferenceState::PullRequest(self.state)),
+            kind: ReferenceKind::PullRequest,
             details: card::Details {
                 updated_at: card::timestamp(self.updated_at),
                 checks: self.counts.map(|counts| Checks::Counted {
@@ -930,10 +972,17 @@ impl Inspected {
 
 /// When the first state `list` still shows at `now` stops showing.
 fn lapses_at(list: &ConversationPullRequests, now: u64) -> Option<u64> {
+    let issues = list.issues.iter().map(|issue| {
+        holds_until(
+            ReferenceState::Issue(issue.state),
+            issue.observed_at_unix_ms,
+        )
+    });
     list.pull_requests
         .iter()
         .filter_map(listed_state)
         .map(|(_, until)| until)
+        .chain(issues)
         .filter(|&until| until > now && until < u64::MAX)
         .min()
 }
@@ -977,11 +1026,32 @@ impl Id {
 struct Fact {
     title: String,
     glyph: Glyph,
+    kind: ReferenceKind,
     /// Where the pull request is, which a reference by number opens.
     address: Arc<str>,
     /// What else the source says, for the pull request's hover card. A
     /// label reads none of it.
     details: card::Details,
+}
+
+impl Fact {
+    /// What the conversation's list says of `issue` at `now`.
+    fn of_issue(issue: &ConversationIssue, now: u64) -> Self {
+        let state = ReferenceState::Issue(issue.state);
+        let read_at = issue.observed_at_unix_ms;
+        Self {
+            title: displayable(&issue.title),
+            glyph: (holds_until(state, read_at) > now).then_some(state),
+            kind: ReferenceKind::Issue,
+            address: Arc::from(issue.url.as_str()),
+            details: card::Details {
+                author: issue.author.clone(),
+                updated_at: card::timestamp(&issue.updated_at),
+                read_at,
+                ..Default::default()
+            },
+        }
+    }
 }
 
 impl Labels {
@@ -992,7 +1062,7 @@ impl Labels {
         let listed = self.board.iter().filter_map(|facts| facts.get(id));
         let conversation = self.conversation.get(id);
         let first = listed.clone().chain(conversation).next()?;
-        let merged = |state: &WorktreePullRequestState| *state == WorktreePullRequestState::Merged;
+        let merged = |state: &ReferenceState| state.is_final();
         let mut states = listed.filter_map(|fact| fact.glyph).chain(
             conversation
                 .and_then(|fact| fact.glyph)
@@ -1003,6 +1073,7 @@ impl Labels {
         Some(Known {
             title: &first.title,
             glyph,
+            kind: first.kind,
             address: &first.address,
         })
     }
@@ -1077,7 +1148,7 @@ impl Labels {
                 // Short of a merge, a source after can still change the state.
                 if mine
                     .get(id)
-                    .is_some_and(|fact| fact.glyph == Some(WorktreePullRequestState::Merged))
+                    .is_some_and(|fact| fact.glyph.is_some_and(ReferenceState::is_final))
                 {
                     return true;
                 }
@@ -1209,7 +1280,7 @@ impl Labels {
     ) -> Option<(PullRequestKey, Arc<str>)> {
         let id = self.meant(reference, scope)?;
         let address = self.fact(&id)?.address;
-        let key = pull_request(address).filter(|key| Id::of(key) == id)?;
+        let key = numbered(address).filter(|key| Id::of(key) == id)?;
         Some((key, Arc::from(address)))
     }
 
@@ -1280,6 +1351,7 @@ impl Labels {
         }
         Label {
             glyph: fact.and_then(|fact| fact.glyph),
+            kind: fact.map_or(ReferenceKind::PullRequest, |fact| fact.kind),
             text: unbroken(&text) + &rest,
             summary,
             title: fact
@@ -1337,6 +1409,12 @@ pub(crate) fn pull_request(destination: &str) -> Option<PullRequestKey> {
         return None;
     }
     PullRequestKey::from_url(destination).ok()
+}
+
+/// The repository and number an address of a pull request or an issue
+/// names, which a reference by number opens.
+fn numbered(address: &str) -> Option<PullRequestKey> {
+    pull_request(address).or_else(|| PullRequestKey::from_issue_url(address).ok())
 }
 
 /// Whether `key` and `other` are one pull request.
@@ -1701,7 +1779,7 @@ fn shortened(title: &str, limit: usize) -> String {
 /// [`crate::ui_controls::pull_request_state_glyph`] draws one in a list.
 pub fn draw_glyph(
     renderer: &mut cosmic::Renderer,
-    state: WorktreePullRequestState,
+    state: ReferenceState,
     room: iced::Rectangle,
     size: f32,
     theme: &cosmic::Theme,
@@ -1794,6 +1872,7 @@ pub mod fixture {
     /// An inspector's list naming pull requests in several states.
     pub fn fixture_list() -> ConversationPullRequests {
         ConversationPullRequests {
+            issues: Vec::new(),
             generated_at_unix_ms: 0,
             repository: Some(repository("acme", "widgets")),
             pull_requests: vec![
@@ -1887,9 +1966,15 @@ mod tests {
         let labels = fixture();
         let open = labels.label(&key("https://github.com/acme/widgets/pull/20"));
         assert_eq!(open.text, "#20\u{a0}Retry stalled daemon handshakes");
-        assert_eq!(open.glyph, Some(WorktreePullRequestState::Open));
+        assert_eq!(
+            open.glyph,
+            Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
+        );
         let draft = labels.label(&key("https://github.com/acme/widgets/pull/9"));
-        assert_eq!(draft.glyph, Some(WorktreePullRequestState::Draft));
+        assert_eq!(
+            draft.glyph,
+            Some(ReferenceState::PullRequest(WorktreePullRequestState::Draft))
+        );
         // Owner and name compare without case, as GitHub's do.
         let merged = labels.label(&key("https://github.com/ACME/Widgets/pull/21"));
         assert_eq!(merged.text, "#21\u{a0}Trim sidebar row padding");
@@ -1923,7 +2008,12 @@ mod tests {
             closed.text,
             "acme/\u{2060}tools#4\u{a0}Old sidebar experiment"
         );
-        assert_eq!(closed.glyph, Some(WorktreePullRequestState::Closed));
+        assert_eq!(
+            closed.glyph,
+            Some(ReferenceState::PullRequest(
+                WorktreePullRequestState::Closed
+            ))
+        );
         // The same owner and name on another host is another repository.
         let elsewhere = labels.label(&key("https://ghe.example.com/acme/widgets/pull/20"));
         assert_eq!(elsewhere.text, "acme/\u{2060}widgets#20");
@@ -1985,6 +2075,7 @@ mod tests {
     #[test]
     fn an_inspector_list_replaces_the_one_before_it() {
         let list = |title: &str| ConversationPullRequests {
+            issues: Vec::new(),
             generated_at_unix_ms: 0,
             repository: Some(repository("acme", "widgets")),
             pull_requests: vec![row(
@@ -2084,7 +2175,7 @@ mod tests {
         assert!(after.reads_alike(&shadowed, &widgets(20).into()));
         assert_eq!(
             shadowed.label(&widgets(20)).glyph,
-            Some(WorktreePullRequestState::Open)
+            Some(ReferenceState::PullRequest(WorktreePullRequestState::Open))
         );
     }
 
@@ -2163,13 +2254,23 @@ mod tests {
         let label = board
             .labels(Some(project), &inspected, &Tooled::default(), true)
             .label(&key(url));
-        assert_eq!(label.glyph, Some(WorktreePullRequestState::Merged));
+        assert_eq!(
+            label.glyph,
+            Some(ReferenceState::PullRequest(
+                WorktreePullRequestState::Merged
+            ))
+        );
         assert_eq!(label.text, "#20\u{a0}Retry stalled daemon handshakes");
         // A pull request only the inspector listed still reads from it.
         let only_listed = board
             .labels(Some(project), &inspected, &Tooled::default(), true)
             .label(&key("https://github.com/acme/widgets/pull/21"));
-        assert_eq!(only_listed.glyph, Some(WorktreePullRequestState::Merged));
+        assert_eq!(
+            only_listed.glyph,
+            Some(ReferenceState::PullRequest(
+                WorktreePullRequestState::Merged
+            ))
+        );
         // One neither holds is its reference alone.
         let unknown = board
             .labels(
@@ -2210,7 +2311,10 @@ mod tests {
                         .text
                         .ends_with(&format!("#{number}\u{a0}Change {number}"))
                 );
-                label.glyph
+                label.glyph.map(|state| match state {
+                    ReferenceState::PullRequest(state) => state,
+                    ReferenceState::Issue(_) => panic!("a pull request's label"),
+                })
             })
         };
         let nothing = Inspected::default();
@@ -2243,6 +2347,7 @@ mod tests {
         );
         open.observed_at_unix_ms = Some(lapse);
         let list = Arc::new(ConversationPullRequests {
+            issues: Vec::new(),
             pull_requests: vec![open],
             ..fixture_list()
         });
@@ -2272,6 +2377,7 @@ mod tests {
             Some(("Named elsewhere", PullRequestState::Merged, false)),
         );
         let list = Arc::new(ConversationPullRequests {
+            issues: Vec::new(),
             pull_requests: vec![merged],
             ..fixture_list()
         });
@@ -2355,7 +2461,10 @@ mod tests {
         );
         let inlines = text.inlines().expect("labelled links");
         assert_eq!(inlines.glyphs.len(), 2);
-        assert_eq!(inlines.glyphs[0].1, WorktreePullRequestState::Open);
+        assert_eq!(
+            inlines.glyphs[0].1,
+            ReferenceState::PullRequest(WorktreePullRequestState::Open)
+        );
         // The glyph is drawn over its own room.
         assert_eq!(spans[inlines.glyphs[0].0].text.as_ref(), GLYPH_SPACE);
         assert!(
@@ -2651,6 +2760,7 @@ mod tests {
                 WorktreePullRequestState::Merged,
                 WorktreePullRequestState::Draft
             ]
+            .map(ReferenceState::PullRequest)
         );
         assert_eq!(
             inlines.tip(inlines.glyphs[0].0).unwrap().text(),
@@ -2663,6 +2773,132 @@ mod tests {
         assert_eq!(copied(&text, within + 1..within + 2), "#20");
         let within = plain.find("#9").unwrap();
         assert_eq!(copied(&text, within + 1..within + 2), "Acme/Widgets#9");
+    }
+
+    fn issue(number: u64, title: &str, state: IssueState) -> ConversationIssue {
+        ConversationIssue {
+            repository: fixture::repository("acme", "widgets"),
+            number,
+            title: title.into(),
+            url: format!("https://github.com/acme/widgets/issues/{number}"),
+            state,
+            author: Some("reporter".into()),
+            updated_at: "2026-11-02T00:00:00Z".into(),
+            // Just read, whenever the test runs.
+            observed_at_unix_ms: Some(u64::MAX),
+        }
+    }
+
+    /// GitHub numbers issues with pull requests, so `#30` may be either: one
+    /// the daemon read as an issue links to the issue, with its own glyph,
+    /// says its state in words, and opens its card as an issue's.
+    #[test]
+    fn a_reference_to_an_issue_reads_and_opens_as_that_issue() {
+        let mut list = fixture::fixture_list();
+        list.issues = vec![
+            issue(31, "Sidebar flickers on resize", IssueState::Open),
+            issue(32, "Support Windows paths", IssueState::NotPlanned),
+        ];
+        let labels = Arc::new(fixture::of(&list));
+        let content = super::super::markdown::Content::parse_labelled(
+            "Fixed by #20; #31 and #32 are issues, #99 is unknown.",
+            labels.clone(),
+        );
+        let [super::super::markdown::Item::Paragraph(text)] = content.items() else {
+            panic!("one paragraph");
+        };
+        let style = crate::design::markdown_settings(
+            &cosmic::Theme::dark(),
+            crate::design::TEXT_TRANSCRIPT,
+        )
+        .style;
+        let spans = text.spans(style);
+        let linked = |address: &str| {
+            spans
+                .iter()
+                .filter(|span| span.link.as_deref() == Some(address))
+                .map(|span| span.text.as_ref())
+                .collect::<String>()
+        };
+        let open_issue = "https://github.com/acme/widgets/issues/31";
+        let declined = "https://github.com/acme/widgets/issues/32";
+        assert_eq!(linked(open_issue), "\u{2007}\u{2007}#31");
+        assert_eq!(linked(declined), "\u{2007}\u{2007}#32");
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.link.is_none() || !span.text.contains("#99"))
+        );
+        let inlines = text.inlines().expect("labelled references");
+        assert_eq!(
+            inlines
+                .glyphs
+                .iter()
+                .map(|(_, state)| *state)
+                .collect::<Vec<_>>(),
+            [
+                ReferenceState::PullRequest(WorktreePullRequestState::Open),
+                ReferenceState::Issue(IssueState::Open),
+                ReferenceState::Issue(IssueState::NotPlanned),
+            ]
+        );
+        let tip = inlines.tip(inlines.glyphs[2].0).unwrap();
+        assert_eq!(
+            tip.text(),
+            format!("#32 Support Windows paths\nClosed as not planned · {declined}")
+        );
+        assert_eq!(tip.card().kind, ReferenceKind::Issue);
+        let card = labels.card(tip.key());
+        assert_eq!(
+            (
+                card.kind,
+                card.state,
+                card.address.as_str(),
+                card.title.as_deref(),
+                card.author.as_deref(),
+            ),
+            (
+                ReferenceKind::Issue,
+                Some(ReferenceState::Issue(IssueState::NotPlanned)),
+                declined,
+                Some("Support Windows paths"),
+                Some("reporter"),
+            )
+        );
+        // An issue has no checks, review or mergeability to show.
+        assert!(card.status.is_empty());
+        // Copy gives back what the agent wrote.
+        assert_eq!(
+            copied(text, 0..text.plain().len()),
+            "Fixed by #20; #31 and #32 are issues, #99 is unknown."
+        );
+    }
+
+    /// An issue's state lapses as an open pull request's does once nothing
+    /// keeps it current, keeping its link and title.
+    #[test]
+    fn an_issue_s_state_shows_only_while_a_recent_read_confirms_it() {
+        let mut list = fixture::fixture_list();
+        let mut stale = issue(31, "Sidebar flickers on resize", IssueState::Open);
+        stale.observed_at_unix_ms = Some(1_000);
+        list.issues = vec![stale];
+        let mut inspected = Inspected::default();
+        let conversation = crate::model::TerminalId::new();
+        assert!(inspected.accept(conversation, &Arc::new(list), 2_000));
+        assert_eq!(inspected.lapses_at(), Some(1_000 + OPEN_HOLDS_FOR_MS));
+        let board = Board::default();
+        let labels = board.labels(None, &inspected, &Tooled::default(), true);
+        let key =
+            PullRequestKey::from_issue_url("https://github.com/acme/widgets/issues/31").unwrap();
+        let label = labels.label(&key);
+        assert_eq!(label.glyph, Some(ReferenceState::Issue(IssueState::Open)));
+        assert_eq!(label.kind, ReferenceKind::Issue);
+        inspected.lapse(1_000 + OPEN_HOLDS_FOR_MS);
+        let label = board
+            .labels(None, &inspected, &Tooled::default(), true)
+            .label(&key);
+        assert_eq!((label.glyph, label.kind), (None, ReferenceKind::Issue));
+        assert_eq!(label.title.as_deref(), Some("Sidebar flickers on resize"));
     }
 
     #[test]
@@ -2871,7 +3107,8 @@ mod tests {
                 Id::of(&key(&address)),
                 Fact {
                     title: format!("Twenty in {name}"),
-                    glyph: Some(WorktreePullRequestState::Open),
+                    glyph: Some(ReferenceState::PullRequest(WorktreePullRequestState::Open)),
+                    kind: ReferenceKind::PullRequest,
                     address: Arc::from(address),
                     details: card::Details::default(),
                 },

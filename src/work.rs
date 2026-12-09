@@ -695,6 +695,56 @@ pub struct ConversationPullRequests {
     /// recently edited first.
     #[serde(default)]
     pub worktrees: Vec<ConversationWorktree>,
+    /// The issues the conversation named by number, as GitHub last said of
+    /// them, most recently named first. GitHub numbers issues and pull
+    /// requests together, so `#N` may be either; only these and the pull
+    /// requests above are what one names.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_conversation_issues"
+    )]
+    pub issues: Vec<ConversationIssue>,
+}
+
+/// An issue a conversation named, as GitHub last said of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationIssue {
+    pub repository: crate::github_identity::GitHubRepoKey,
+    pub number: u64,
+    pub title: String,
+    pub url: String,
+    pub state: IssueState,
+    pub author: Option<String>,
+    /// When GitHub last saw it change, as RFC 3339.
+    pub updated_at: String,
+    /// When GitHub was read about it.
+    pub observed_at_unix_ms: Option<u64>,
+}
+
+/// Where an issue stands, as GitHub's issue page says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueState {
+    Open,
+    /// Closed as completed, or closed without a reason, which GitHub shows
+    /// the same way.
+    Completed,
+    NotPlanned,
+    Duplicate,
+}
+
+impl IssueState {
+    /// GitHub's `state` and `stateReason`. `None` for a state this build
+    /// doesn't know.
+    pub fn of_github(state: &str, reason: Option<&str>) -> Option<Self> {
+        match (state, reason) {
+            ("OPEN", _) => Some(Self::Open),
+            ("CLOSED", Some("NOT_PLANNED")) => Some(Self::NotPlanned),
+            ("CLOSED", Some("DUPLICATE")) => Some(Self::Duplicate),
+            ("CLOSED", _) => Some(Self::Completed),
+            _ => None,
+        }
+    }
 }
 
 /// A worktree of the conversation's project that its agents edited.

@@ -121,6 +121,17 @@ impl PullRequestKey {
     /// preserves repository spelling. Domain-specific canonicalization and
     /// bounds still belong to the caller's existing target validation.
     pub fn from_url(value: &str) -> Result<Self, String> {
+        Self::from_numbered_url(value, "pull")
+    }
+
+    /// An issue's address, `/OWNER/REPOSITORY/issues/NUMBER`, as the
+    /// repository and number, which GitHub shares between issues and pull
+    /// requests. Parsed as [`Self::from_url`] parses a pull request's.
+    pub fn from_issue_url(value: &str) -> Result<Self, String> {
+        Self::from_numbered_url(value, "issues")
+    }
+
+    fn from_numbered_url(value: &str, kind: &str) -> Result<Self, String> {
         let url =
             url::Url::parse(value).map_err(|_| "Expected an HTTPS pull request URL".to_owned())?;
         if url.scheme() != "https"
@@ -138,8 +149,8 @@ impl PullRequestKey {
         if segments.last() == Some(&"") {
             segments.pop();
         }
-        if segments.len() != 4 || segments[2] != "pull" {
-            return Err("Expected /OWNER/REPOSITORY/pull/NUMBER".into());
+        if segments.len() != 4 || segments[2] != kind {
+            return Err(format!("Expected /OWNER/REPOSITORY/{kind}/NUMBER"));
         }
         if !segments[3].bytes().all(|byte| byte.is_ascii_digit()) {
             return Err("Expected a positive decimal PR number".into());

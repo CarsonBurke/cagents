@@ -795,6 +795,7 @@ mod tests {
             conversation,
             revision,
             list: Arc::new(crate::work::ConversationPullRequests {
+                issues: Vec::new(),
                 generated_at_unix_ms: 0,
                 repository: Some(repository.clone()),
                 pull_requests: rows

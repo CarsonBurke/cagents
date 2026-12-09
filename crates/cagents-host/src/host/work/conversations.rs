@@ -378,7 +378,10 @@ struct Observed {
     /// When it merged or closed, when GitHub said.
     finished_at_unix_ms: Option<u64>,
     checked: Option<Instant>,
-    /// GitHub says the number is an issue, or there is no such pull request.
+    /// GitHub says the number is this issue rather than a pull request.
+    issue: Option<crate::github::Issue>,
+    /// GitHub says nothing has the number, or a read of the pull request
+    /// alone says it is none.
     missing: bool,
     failures: u32,
 }
@@ -391,6 +394,13 @@ impl Observed {
                 NOT_A_PULL_REQUEST_FOR
             } else if self.failures > 0 {
                 backoff(self.failures)
+            } else if let Some(issue) = &self.issue {
+                // Only ever mentioned: no work here changes it.
+                if issue.state == crate::work::IssueState::Open {
+                    MENTIONED_OPEN_FOR
+                } else {
+                    FINISHED_FOR
+                }
             } else if self.pull_request.as_ref().is_some_and(|pull_request| {
                 pull_request.state != crate::work::PullRequestState::Open
             }) {
@@ -1734,7 +1744,8 @@ impl Handle {
         pass.finish(self)
     }
 
-    /// Reads one batch of `repository`'s mentioned pull requests `numbers`,
+    /// Reads one batch of `repository`'s mentioned `numbers`, issues or pull
+    /// requests,
     /// and says whether its failure ends the pass.
     fn run_batch<E: crate::repository::ProcessExecutor>(
         &self,
@@ -1748,7 +1759,7 @@ impl Handle {
             number,
         };
         let reading = crate::github::Reading::start();
-        let (answers, failure) = gh.view_pull_requests(
+        let (answers, failure) = gh.view_numbered(
             repository,
             numbers,
             BATCH_LOOKUP_TIMEOUT,
@@ -1759,10 +1770,21 @@ impl Handle {
         let mut answered = false;
         for (&number, answer) in numbers.iter().zip(&answers) {
             let found = match answer {
-                crate::github::NumberedPullRequest::Found(found) => Some((**found).clone()),
-                crate::github::NumberedPullRequest::Missing => None,
+                crate::github::Numbered::PullRequest(found) => Some((**found).clone()),
+                crate::github::Numbered::Missing => None,
+                crate::github::Numbered::Issue(issue) => {
+                    answered = true;
+                    record_issue(
+                        &mut state,
+                        key(number),
+                        (**issue).clone(),
+                        &reading,
+                        &mut pass.next,
+                    );
+                    continue;
+                }
                 // Nothing was asked, so it says nothing of GitHub's health.
-                crate::github::NumberedPullRequest::Unaskable => {
+                crate::github::Numbered::Unaskable => {
                     record(
                         &mut state,
                         key(number),
@@ -1774,7 +1796,7 @@ impl Handle {
                     );
                     continue;
                 }
-                crate::github::NumberedPullRequest::Unanswered => {
+                crate::github::Numbered::Unanswered => {
                     // GitHub answered the batch but not this one, as when
                     // its answer can't be read; it waits as a failed read
                     // does, rather than being asked again each pass.
@@ -1804,7 +1826,7 @@ impl Handle {
         };
         pass.failed(self, repository, &error, |state| {
             for (&number, answer) in numbers.iter().zip(&answers) {
-                if *answer == crate::github::NumberedPullRequest::Unanswered {
+                if *answer == crate::github::Numbered::Unanswered {
                     unanswered(state, key(number));
                 }
             }
@@ -1986,10 +2008,31 @@ fn record(
         *entry = observed_now(&found, reading.at_unix_ms, read);
     } else {
         entry.checked = Some(Instant::now());
+        entry.issue = None;
         entry.missing = true;
         entry.failures = 0;
     }
     if let Some(due) = entry.refresh_at(worked_on) {
+        sooner(&mut next.deadline, due);
+    }
+}
+
+/// Keeps that GitHub says `key` is `issue`, and when it is next due.
+fn record_issue(
+    state: &mut State,
+    key: PullRequestKeyOrd,
+    issue: crate::github::Issue,
+    reading: &crate::github::Reading,
+    next: &mut NextPass,
+) {
+    let entry = state.observed.entry(key).or_default();
+    *entry = Observed {
+        issue: Some(issue),
+        observed_at_unix_ms: Some(reading.at_unix_ms),
+        checked: Some(Instant::now()),
+        ..Observed::default()
+    };
+    if let Some(due) = entry.refresh_at(false) {
         sooner(&mut next.deadline, due);
     }
 }
@@ -2107,6 +2150,7 @@ fn observed_now(
         observed_at_unix_ms: Some(at_unix_ms),
         finished_at_unix_ms: finished_at(found),
         checked: Some(Instant::now()),
+        issue: None,
         missing: false,
         failures: 0,
     }
@@ -2256,11 +2300,12 @@ fn resolve_using<'a>(
     }
 }
 
-/// The numbers the conversation named pull requests by in repositories
-/// other than `own`, by `owner/repo#N`, an address or `gh -R`, leaving out
-/// those GitHub says are no pull request. A bare `#N` in prose then means
-/// that pull request, listed already, rather than the chat's own, as the
-/// chat reads it.
+/// The numbers the conversation named pull requests or issues by in
+/// repositories other than `own`, by `owner/repo#N`, an address or `gh -R`,
+/// leaving out those GitHub says are neither, or names an issue that has
+/// since moved elsewhere, which is not listed. A bare `#N` in prose then
+/// means that one, listed already, rather than the chat's own, as the chat
+/// reads it.
 fn numbered_elsewhere(
     watched: &Watched,
     own: Option<&GitHubRepoKey>,
@@ -2275,7 +2320,10 @@ fn numbered_elsewhere(
         .filter_map(|reference| match reference {
             Reference::PullRequest(key)
                 if !same_repository(&key.repository, own)
-                    && !observed.get(key).is_some_and(|read| read.missing) =>
+                    && !observed.get(key).is_some_and(|read| {
+                        read.missing
+                            || (read.issue.is_some() && conversation_issue(key, read).is_none())
+                    }) =>
             {
                 Some(key.number)
             }
@@ -2408,12 +2456,20 @@ fn assemble(
         row.by_subagent &= edit.by_subagent;
         row.seen = row.seen.max(edit.seen);
     }
+    let mut issues = Vec::new();
     let mut pull_requests = rows
         .into_iter()
         .filter_map(|(key, (aggregate, current_branch))| {
             let known = newest(project, &key, observed);
-            if known.is_none() && observed.get(&key).is_some_and(|read| read.missing) {
-                return None;
+            if known.is_none()
+                && let Some(read) = observed.get(&key)
+            {
+                if let Some(issue) = conversation_issue(&key, read) {
+                    issues.push((aggregate.seen, issue));
+                }
+                if read.issue.is_some() || read.missing {
+                    return None;
+                }
             }
             // A bare number is shown only once GitHub says it names a pull
             // request; a URL or a branch names one already.
@@ -2578,6 +2634,7 @@ fn assemble(
             listed.head_comparison = comparison;
         }
     }
+    issues.sort_by(|(a_seen, _), (b_seen, _)| b_seen.cmp(a_seen));
     ConversationPullRequests {
         generated_at_unix_ms: now_unix_ms(),
         repository,
@@ -2585,7 +2642,34 @@ fn assemble(
         forge_error,
         worktrees,
         pull_requests: pull_requests.into_iter().map(|(_, row)| row).collect(),
+        issues: issues.into_iter().map(|(_, issue)| issue).collect(),
     }
+}
+
+/// What GitHub said `key` is, when it said it is an issue at an address of
+/// that number in that repository, so a link never leads somewhere its label
+/// does not.
+fn conversation_issue(
+    key: &PullRequestKeyOrd,
+    read: &Observed,
+) -> Option<crate::work::ConversationIssue> {
+    let issue = read.issue.as_ref()?;
+    let repository = GitHubRepoKey::from(&key.repository);
+    let addressed = PullRequestKey::from_issue_url(&issue.url).ok()?;
+    if addressed.number != key.number || !addressed.repository.same_repository(&repository) {
+        return None;
+    }
+    Some(crate::work::ConversationIssue {
+        // GitHub's spelling, as its address writes it.
+        repository: addressed.repository,
+        number: key.number,
+        title: issue.title.clone(),
+        url: issue.url.clone(),
+        state: issue.state,
+        author: issue.author.clone(),
+        updated_at: issue.updated_at.clone(),
+        observed_at_unix_ms: read.observed_at_unix_ms,
+    })
 }
 
 /// The project's worktrees holding the directories `watched` edited, most

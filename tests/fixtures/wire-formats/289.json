@@ -17903,6 +17903,50 @@
         ]
       ]
     },
+    "cagents::work::ConversationIssue": {
+      "Struct": [
+        [
+          "repository",
+          {
+            "Container": "cagents::github_identity::GitHubRepoKey"
+          }
+        ],
+        [
+          "number",
+          "U64"
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "url",
+          "Str"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::work::IssueState"
+          }
+        ],
+        [
+          "author",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "updated_at",
+          "Str"
+        ],
+        [
+          "observed_at_unix_ms",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
     "cagents::work::ConversationPullRequest": {
       "Struct": [
         [
@@ -18000,6 +18044,14 @@
           {
             "Seq": {
               "Container": "cagents::work::ConversationWorktree"
+            }
+          }
+        ],
+        [
+          "issues",
+          {
+            "Seq": {
+              "Container": "cagents::work::ConversationIssue"
             }
           }
         ]
@@ -18154,6 +18206,26 @@
           {
             "Option": "Bool"
           }
+        ]
+      ]
+    },
+    "cagents::work::IssueState": {
+      "Enum": [
+        [
+          "open",
+          "Unit"
+        ],
+        [
+          "completed",
+          "Unit"
+        ],
+        [
+          "not_planned",
+          "Unit"
+        ],
+        [
+          "duplicate",
+          "Unit"
         ]
       ]
     },
