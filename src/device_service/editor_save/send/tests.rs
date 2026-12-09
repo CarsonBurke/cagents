@@ -44,7 +44,7 @@ fn the_same_escape_heavy_text_is_chunked_or_refused_by_capability() {
     // Each code point fits in one byte but needs six in the JSON request.
     let mut text = "\u{1}".repeat(PART_BYTES - 1);
     // Split a UTF-8 character across parts to exercise byte-wise framing.
-    text.push_str("é");
+    text.push('é');
     assert!(text.len() < MAX_SAVE_REQUEST_BYTES);
     let error = send(write(text.clone()), false, |_| {
         panic!("nothing should be sent")
