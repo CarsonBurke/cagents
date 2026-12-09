@@ -73,6 +73,9 @@ struct Runs {
     /// row is built, and a paragraph shapes again whenever its spans are new
     /// ones; a row scrolled away lets them go.
     all: std::sync::Mutex<Option<std::sync::Weak<[Span<'static, markdown::Uri>]>>>,
+    /// What [`Highlight::fingerprint`] gives, worked out once the runs are
+    /// written, which they never are again.
+    fingerprint: std::sync::OnceLock<u64>,
 }
 
 /// Runs draw the same where they end at the same bytes in the same styles,
@@ -117,6 +120,28 @@ impl Highlight {
     pub fn watch(&self) -> impl Fn() -> bool + use<> {
         let weak = Arc::downgrade(&self.0);
         move || weak.strong_count() > 0
+    }
+
+    /// A hash of how this draws its block, equal for highlights that
+    /// [compare](PartialEq) equal, so a kept block can tell a recoloured
+    /// fence, such as after the syntax theme changes, from the same one.
+    pub fn fingerprint(&self) -> u64 {
+        *self.0.fingerprint.get_or_init(|| {
+            use std::hash::{Hash, Hasher};
+            let Runs {
+                highlighted,
+                runs,
+                styles,
+                ..
+            } = &*self.0;
+            let mut hasher = cagents_ui_kit::fingerprint::hasher();
+            (highlighted, runs.len()).hash(&mut hasher);
+            for run in runs {
+                let Style { color, font } = styles[usize::from(run.style)];
+                (run.end, color.map(iced::Color::into_rgba8), font).hash(&mut hasher);
+            }
+            hasher.finish()
+        })
     }
 
     fn retained_bytes(&self) -> usize {
@@ -245,12 +270,16 @@ impl Writer {
     }
 
     fn finish(self) -> Highlight {
-        Highlight(Arc::new(Runs {
+        let highlight = Highlight(Arc::new(Runs {
             highlighted: true,
             runs: self.runs.into(),
             styles: self.styles.into(),
             all: Default::default(),
-        }))
+            fingerprint: Default::default(),
+        }));
+        // Where the highlighting is done, off the UI thread for a worker's.
+        highlight.fingerprint();
+        highlight
     }
 }
 
@@ -421,6 +450,12 @@ impl Palette {
             return None;
         }
         self.0.get(&fence_key(language, code))
+    }
+
+    /// The [fingerprint](Highlight::fingerprint) of the fence whose
+    /// [key](fence_key) is `fence`, or `None` when it is drawn plain.
+    pub fn fingerprint(&self, fence: u64) -> Option<u64> {
+        self.0.get(&fence).map(Highlight::fingerprint)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -676,7 +711,9 @@ pub fn for_each_fence<'a>(
 }
 
 /// Cache by the full fence info string. Only the grammar uses its first word.
-fn fence_key(language: Option<&str>, code: &str) -> u64 {
+/// What a fence is found by: its info string and code. It names their
+/// content, so it also keys a block drawing that fence.
+pub(crate) fn fence_key(language: Option<&str>, code: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = cagents_ui_kit::fingerprint::hasher();
     language.unwrap_or_default().hash(&mut hasher);

@@ -5,6 +5,8 @@ mod canvas;
 pub(super) mod clipboard;
 pub(super) mod figure;
 pub(super) use cagents_ui_transcript::chat_ui::image_preview as preview;
+mod stored_copy;
+pub(in crate::app) use stored_copy::Failure as StoredCopyFailure;
 pub(super) mod tiles;
 #[cfg(test)]
 pub(in crate::app) use cagents_ui_transcript::chat_ui::image_decode::bytes_handle;
@@ -49,13 +51,20 @@ impl Fit {
     }
 }
 
-/// Where Open externally sends an image.
+/// Where Open in another app sends an image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) enum External {
     /// A web address, or a file on this computer, for the system's opener.
     Url(Url),
     /// A file on the device a device window works on, copied here first.
     Device(PathBuf),
+    /// An image the app stores itself, read through its receipt on the
+    /// device this window works on when `remote`, and copied to this
+    /// computer's cache first. Its snapshot path is never handed on.
+    Stored {
+        reference: chat::ImageReference,
+        remote: bool,
+    },
 }
 
 impl Cagents {
@@ -65,6 +74,96 @@ impl Cagents {
                 Message::ExternalLinkOpened(open_external(url).await)
             }),
             External::Device(path) => self.open_device_file_in_system(path),
+            External::Stored { reference, remote } => {
+                self.open_stored_image_in_system(reference, remote)
+            }
+        }
+    }
+
+    /// Opens an image the app stores itself in another app: reads it
+    /// through its receipt off the UI thread, on the device when `remote`,
+    /// keeps a private copy here and hands that to the system's opener.
+    /// Pressing again while it is on its way starts nothing new.
+    fn open_stored_image_in_system(
+        &mut self,
+        reference: chat::ImageReference,
+        remote: bool,
+    ) -> Task<Message> {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        let digest = reference.sha256.clone();
+        if let Some(notice) = self.stored_image_opens.get(&digest) {
+            // Already on its way: say again how it is going, in case its
+            // notice was dismissed.
+            if let Some(notice) = notice {
+                self.status = Some(notice.clone());
+            }
+            return Task::none();
+        }
+        let label = reference.label();
+        // Reading from the device can take a moment; this computer's own
+        // store answers before a notice could be read.
+        let notice = remote.then(|| {
+            let device = crate::device::selected()
+                .map_or_else(|| "the device".to_owned(), |device| device.name.clone());
+            TransientNotice::progress(
+                NoticeKey::StoredImageOpen(digest.clone()),
+                format!("Opening {label} from {device}…"),
+            )
+        });
+        if let Some(notice) = &notice {
+            self.status = Some(notice.clone());
+        }
+        self.stored_image_opens.insert(digest, notice);
+        cosmic::task::future(async move {
+            let kept = reference.clone();
+            let result = tokio::task::spawn_blocking(move || stored_copy::keep(&kept, remote))
+                .await
+                .unwrap_or_else(|error| Err(StoredCopyFailure::Stopped(error.to_string())));
+            Message::StoredImageKept {
+                label,
+                reference,
+                result,
+            }
+        })
+    }
+
+    /// A stored image's copy for another app is ready, or why it isn't.
+    pub(in crate::app) fn stored_image_kept(
+        &mut self,
+        label: String,
+        reference: chat::ImageReference,
+        result: Result<PathBuf, StoredCopyFailure>,
+    ) -> Task<Message> {
+        let digest = &reference.sha256;
+        if self.stored_image_opens.remove(digest).flatten().is_some() {
+            self.resolve_notice(NoticeKey::StoredImageOpen(digest.clone()));
+        }
+        match result {
+            Ok(copy) => {
+                // Its copy was read, so every viewer may offer it again.
+                self.stored_image_readable(&reference, None);
+                self.hand_to_system_as(&copy, label, false)
+            }
+            Err(failure) => {
+                let recovery = failure
+                    .recovery()
+                    .map_or_else(String::new, |recovery| format!(" {recovery}."));
+                let notice = TransientNotice::error(format!(
+                    "Couldn't open {label} in another app. {}.{recovery}",
+                    failure.reason()
+                ));
+                self.status = Some(match failure.detail() {
+                    Some(detail) => notice.with_details(detail),
+                    None => notice,
+                });
+                // A viewer showing the image no longer offers it.
+                if let StoredCopyFailure::Unreadable(unreadable) = &failure {
+                    self.stored_image_readable(&reference, Some(unreadable));
+                }
+                Task::none()
+            }
         }
     }
 }
@@ -315,20 +414,23 @@ fn managed_with_request(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
 ) -> Loaded {
-    if let Err(error) = reference.validate() {
-        return Loaded::Failed(error);
-    }
-    let bytes = if remote {
-        request(crate::device_service::Operation::ReadImageAsset { reference: reference.clone() })
-            .and_then(|reply| match reply {
-                crate::device_service::Reply::Image(bytes) if bytes.len() <= crate::device_service::MAX_DEVICE_IMAGE_BYTES => Ok(bytes),
-                _ => Err("The selected device did not return a supported image preview. If it runs another cagents version, update it from the device banner or with `cagents device update`.".into()),
-            })
-    } else {
-        chat::attachment_assets::read(reference, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
-    };
-    match bytes {
-        Ok(bytes) => match decode_handle(
+    managed_read(reference, remote, bound, admission, request)
+        .unwrap_or_else(|unreadable| Loaded::Failed(unreadable.preview()))
+}
+/// [`managed_with_request`], telling a stored copy that couldn't be read
+/// from pixels that were read but couldn't be drawn.
+fn managed_read(
+    reference: &chat::ImageReference,
+    remote: bool,
+    bound: Option<(u32, u32)>,
+    admission: DecodeAdmission,
+    request: impl FnOnce(
+        crate::device_service::Operation,
+    ) -> Result<crate::device_service::Reply, String>,
+) -> Result<Loaded, Unreadable> {
+    let bytes = managed_bytes(reference, remote, request)?;
+    Ok(
+        match decode_handle(
             &bytes,
             budget(),
             bound,
@@ -341,10 +443,146 @@ fn managed_with_request(
             )),
             loaded => loaded,
         },
-        Err(error) => Loaded::Failed(format!(
-            "Cannot preview {} on its originating device: {error}",
-            reference.label()
-        )),
+    )
+}
+/// The encoded bytes of the managed image `reference` names, from its
+/// receipt in this computer's store or, when `remote`, the device's. A UI
+/// path hint never takes part.
+fn managed_bytes(
+    reference: &chat::ImageReference,
+    remote: bool,
+    request: impl FnOnce(
+        crate::device_service::Operation,
+    ) -> Result<crate::device_service::Reply, String>,
+) -> Result<Vec<u8>, Unreadable> {
+    let unreadable = |cause, detail| Unreadable {
+        label: reference.label(),
+        cause,
+        detail,
+    };
+    if let Err(error) = reference.validate() {
+        return Err(unreadable(
+            Cause::Store(chat::attachment_assets::ReadErrorKind::Invalid),
+            error,
+        ));
+    }
+    if remote {
+        let device = || {
+            crate::device::selected()
+                .map_or_else(|| "The device".to_owned(), |device| device.name.clone())
+        };
+        match request(crate::device_service::Operation::ReadImageAsset {
+            reference: reference.clone(),
+        }) {
+            Ok(crate::device_service::Reply::Image(bytes))
+                if bytes.len() <= crate::device_service::MAX_DEVICE_IMAGE_BYTES =>
+            {
+                Ok(bytes)
+            }
+            Ok(_) => Err(unreadable(
+                Cause::Unexpected(device()),
+                "The selected device did not return this image in a form this version reads. If it runs another cagents version, update it from the device banner or with `cagents device update`.".into(),
+            )),
+            Err(error) => Err(unreadable(Cause::Device(device()), error)),
+        }
+    } else {
+        // This computer's store is read as large as it keeps them, so one
+        // too large to preview can still open in another app.
+        chat::attachment_assets::read(reference, MAX_STORED_IMAGE_BYTES)
+            .map_err(|error| unreadable(Cause::Store(error.kind), error.to_string()))
+    }
+}
+
+/// The most a stored image may be: as large as the store keeps.
+const MAX_STORED_IMAGE_BYTES: usize = chat::attachment_assets::MAX_IMAGE_BYTES as usize;
+
+/// Why the app's stored copy of an image couldn't be read, from this
+/// computer's store or the device a window works on, so another app
+/// couldn't be given it either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreadable {
+    /// The image's name, as its caption gives it.
+    label: String,
+    cause: Cause,
+    /// The store's or the device's own words, which name the image.
+    detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Cause {
+    /// This computer's store, for the reason it gave.
+    Store(chat::attachment_assets::ReadErrorKind),
+    /// The named device didn't send it.
+    Device(String),
+    /// The named device sent something other than an image this version
+    /// can take.
+    Unexpected(String),
+}
+
+impl Unreadable {
+    /// Why, in a sentence that doesn't name the image and has no full stop,
+    /// for a disabled control's tooltip or to follow a notice that names it.
+    pub(in crate::app) fn reason(&self) -> String {
+        use chat::attachment_assets::ReadErrorKind;
+        match &self.cause {
+            Cause::Store(ReadErrorKind::Invalid) => {
+                "The conversation's record of it is damaged".into()
+            }
+            Cause::Store(ReadErrorKind::Foreign) => "It's stored on another computer".into(),
+            Cause::Store(ReadErrorKind::Missing) => {
+                "Its stored copy is missing or has changed".into()
+            }
+            Cause::Store(ReadErrorKind::TooLarge { limit }) => {
+                format!(
+                    "It's larger than the {} MiB an image may be",
+                    limit.div_ceil(1024 * 1024)
+                )
+            }
+            Cause::Store(ReadErrorKind::Storage) => {
+                "This computer's image storage couldn't be read".into()
+            }
+            Cause::Device(device) => format!("{device} didn't send it"),
+            Cause::Unexpected(device) => format!("{device} sent a reply this version can't use"),
+        }
+    }
+    /// What the person can do about it, as a sentence with no full stop.
+    pub(in crate::app) fn recovery(&self) -> Option<&'static str> {
+        use chat::attachment_assets::ReadErrorKind;
+        match self.cause {
+            Cause::Store(ReadErrorKind::Invalid | ReadErrorKind::Missing) => {
+                Some("Attach the image again")
+            }
+            Cause::Store(ReadErrorKind::Foreign) => Some("Attach the image again on this computer"),
+            _ => None,
+        }
+    }
+    /// What the store or device said, for a notice's details, when it says
+    /// more than [`Self::reason`] and [`Self::recovery`]: the store's own
+    /// words for its other refusals only restate them.
+    pub(in crate::app) fn detail(&self) -> Option<&str> {
+        use chat::attachment_assets::ReadErrorKind;
+        match self.cause {
+            Cause::Store(ReadErrorKind::Storage) | Cause::Device(_) | Cause::Unexpected(_) => {
+                Some(&self.detail)
+            }
+            Cause::Store(_) => None,
+        }
+    }
+    /// The store's answer for a stored copy that is gone or changed.
+    #[cfg(test)]
+    pub(in crate::app) fn missing(label: &str) -> Self {
+        Self {
+            label: label.into(),
+            cause: Cause::Store(chat::attachment_assets::ReadErrorKind::Missing),
+            detail: format!("{label} has changed or is missing. Attach the image again."),
+        }
+    }
+    /// The viewer's caption for it.
+    fn preview(&self) -> String {
+        format!(
+            "Cannot preview {} on its originating device: {}",
+            self.label, self.detail
+        )
     }
 }
 /// A draft attachment's full-size pixels, for the viewer the composer's
@@ -886,7 +1124,9 @@ struct Entry {
     id: String,
     /// The mounted image this entry may borrow previews from.
     row: Option<RowTarget>,
-    managed: bool,
+    /// The app's own stored image this picture is, read only through its
+    /// receipt. Its path is then a hint that authorizes nothing.
+    stored: Option<chat::ImageReference>,
     path: String,
     label: String,
     /// The transcript's preview, drawn until the whole picture is read.
@@ -895,6 +1135,10 @@ struct Entry {
     full: Option<iced::widget::image::Handle>,
     /// Why the whole picture could not be read.
     error: Option<String>,
+    /// Why the app's stored copy of it couldn't be read, as its last whole
+    /// read found. Kept while a read tries again, so another app isn't
+    /// offered a copy that may not be there until the read says it is.
+    unreadable: Option<Unreadable>,
     /// The item the whole picture is read from; a device file is opened
     /// whole already.
     source: Option<Arc<chat::Item>>,
@@ -916,7 +1160,7 @@ impl Entry {
         Some(Self {
             id: runtime.cache_key(item).to_owned(),
             row: Some(runtime.row_target(item)),
-            managed: reference.is_some(),
+            stored: reference.clone(),
             path: if Path::new(path).is_absolute() || path.starts_with("data:image/") {
                 path.clone()
             } else {
@@ -933,13 +1177,14 @@ impl Entry {
             full: preview.clone().filter(|_| whole),
             preview,
             error: None,
+            unreadable: None,
             source: Some(item.clone()),
         })
     }
     /// The entry's literal file path, for Copy image path. Managed snapshot
     /// paths are non-authority hints and inline data has no path.
     fn file_path(&self) -> Option<String> {
-        if self.managed {
+        if self.stored.is_some() {
             return None;
         }
         clipboard::local_file(&self.path).map(|path| path.to_string_lossy().into_owned())
@@ -957,8 +1202,32 @@ enum ViewerSource {
 }
 
 impl ViewerSource {
-    fn read(&self) -> Loaded {
-        match self {
+    fn read(&self) -> Viewed {
+        let stored = match self {
+            Self::Transcript(item, origin) => match &item.content {
+                ItemContent::Image {
+                    reference: Some(reference),
+                    ..
+                } => Some((reference, origin.device.is_some())),
+                _ => None,
+            },
+            Self::Attachment(attachment) => attachment
+                .reference
+                .as_ref()
+                .map(|reference| (reference, crate::device::is_remote())),
+            Self::File(..) => None,
+        };
+        if let Some((reference, remote)) = stored {
+            return managed_read(
+                reference,
+                remote,
+                Fit::Full.bound(),
+                DecodeAdmission::Wait,
+                crate::device_service::request,
+            )
+            .map_or_else(Viewed::Unreadable, Viewed::Loaded);
+        }
+        Viewed::Loaded(match self {
             Self::Transcript(item, origin) => load(item, origin, Fit::Full, DecodeAdmission::Wait),
             Self::Attachment(attachment) => attachment_preview(attachment),
             Self::File(path, origin) => load_file_with_request(
@@ -968,7 +1237,22 @@ impl ViewerSource {
                 DecodeAdmission::Wait,
                 crate::device_service::request,
             ),
-        }
+        })
+    }
+}
+
+/// What the viewer's read of a whole picture found.
+#[derive(Clone)]
+pub enum Viewed {
+    /// Its pixels, or why they couldn't be drawn.
+    Loaded(Loaded),
+    /// The app's stored copy of it couldn't be read.
+    Unreadable(Unreadable),
+}
+
+impl From<Loaded> for Viewed {
+    fn from(loaded: Loaded) -> Self {
+        Self::Loaded(loaded)
     }
 }
 
@@ -1009,7 +1293,7 @@ impl Gallery {
             entries: vec![Entry {
                 id: "file".into(),
                 row: None,
-                managed: false,
+                stored: None,
                 // Keep non-UTF8 filenames and literal URL characters exact.
                 path: Url::from_file_path(&path)
                     .map(|url| url.to_string())
@@ -1018,6 +1302,7 @@ impl Gallery {
                 preview: None,
                 full: Some(handle),
                 error: None,
+                unreadable: None,
                 source: None,
             }],
             selected: 0,
@@ -1059,12 +1344,13 @@ impl Gallery {
             entries: vec![Entry {
                 id: "attachment".into(),
                 row: None,
-                managed: true,
+                stored: attachment.reference.clone(),
                 path: String::new(),
                 label: attachment.label(),
                 preview: None,
                 full: Some(handle),
                 error: None,
+                unreadable: None,
                 source: None,
             }],
             selected: 0,
@@ -1154,6 +1440,14 @@ impl Gallery {
             .into_iter()
             .map(Some)
             .collect();
+        // A stored image found unreadable stays withheld from other apps
+        // when its entry is rebuilt, even from the transcript's whole
+        // preview, until a read of its stored copy says otherwise.
+        let unreadable: Vec<_> = old
+            .iter()
+            .flatten()
+            .filter_map(|entry| Some((entry.stored.clone()?, entry.unreadable.clone()?)))
+            .collect();
         let mut shown = old[self.selected].take();
         let run_for = |entry: &Entry| {
             entry
@@ -1220,7 +1514,26 @@ impl Gallery {
                 }
             }
         }
+        for entry in &mut entries {
+            if entry.unreadable.is_none()
+                && let Some(stored) = &entry.stored
+            {
+                entry.unreadable = unreadable
+                    .iter()
+                    .find(|(reference, _)| reference == stored)
+                    .map(|(_, unreadable)| unreadable.clone());
+            }
+        }
         self.entries = entries;
+    }
+    /// Its entries for the stored image `reference` names offer it to
+    /// another app again, or no longer do, for `unreadable`'s reason.
+    fn readable(&mut self, reference: &chat::ImageReference, unreadable: Option<&Unreadable>) {
+        for entry in &mut self.entries {
+            if entry.stored.as_ref() == Some(reference) {
+                entry.unreadable = unreadable.cloned();
+            }
+        }
     }
     /// Keep the source and selection while returning the pane's pixel budget.
     fn suspend(&mut self) {
@@ -1261,14 +1574,13 @@ impl Gallery {
     }
     fn read_whole(&mut self, host: ViewerHost, patient: bool) -> Task<Message> {
         let entry = &self.entries[self.selected];
-        if self.suspended || entry.full.is_some() || entry.error.is_some() {
+        // Pixels a stored copy found unreadable came with are read again,
+        // so Open can be offered again once the copy is back.
+        let whole = entry.full.is_some() && entry.unreadable.is_none();
+        if self.suspended || whole || entry.error.is_some() {
             return Task::none();
         }
-        let source = if let Some(source) = &self.reload {
-            source.clone()
-        } else if let (Some(item), Some(origin)) = (&entry.source, &self.origin) {
-            ViewerSource::Transcript(item.clone(), origin.clone())
-        } else {
+        let Some(source) = self.source() else {
             return Task::none();
         };
         let serial = next_viewer_serial();
@@ -1277,10 +1589,15 @@ impl Gallery {
         let (task, handle) = cosmic::task::future(async move {
             let loaded = loop {
                 let source = source.clone();
-                match worker(move || source.read()).await {
+                match run_worker(move || source.read())
+                    .await
+                    .unwrap_or(Viewed::Loaded(Loaded::Unavailable))
+                {
                     // Once previews have made what room they can, the reader
                     // asked for it, so it waits for the rest.
-                    Loaded::Deferred(pressure) if patient => pressure.available().await,
+                    Viewed::Loaded(Loaded::Deferred(pressure)) if patient => {
+                        pressure.available().await;
+                    }
                     loaded => break loaded,
                 }
             };
@@ -1289,6 +1606,29 @@ impl Gallery {
         .abortable();
         self.reading = Some(handle.abort_on_drop());
         task
+    }
+    /// Where the shown picture's whole pixels are read from, if anywhere.
+    fn source(&self) -> Option<ViewerSource> {
+        let entry = &self.entries[self.selected];
+        if let Some(source) = &self.reload {
+            Some(source.clone())
+        } else if let (Some(item), Some(origin)) = (&entry.source, &self.origin) {
+            Some(ViewerSource::Transcript(item.clone(), origin.clone()))
+        } else {
+            None
+        }
+    }
+    /// Reads the shown picture again, here and now, as [`Self::read`] does
+    /// on a worker.
+    #[cfg(test)]
+    pub(in crate::app) fn read_again_here(&mut self) {
+        let entry = &mut self.entries[self.selected];
+        entry.full = None;
+        entry.error = None;
+        let viewed = self.source().expect("a picture to read").read();
+        self.serial = next_viewer_serial();
+        let id = self.entries[self.selected].id.clone();
+        self.loaded(self.serial, &id, viewed);
     }
     /// The serial and entry a read for the shown picture reports with.
     #[cfg(test)]
@@ -1304,16 +1644,29 @@ impl Gallery {
             && self.entries[self.selected].id == id
     }
     /// The whole picture of the entry `id`, read for this gallery.
-    pub(in crate::app) fn loaded(&mut self, serial: u64, id: &str, loaded: Loaded) {
+    pub(in crate::app) fn loaded(&mut self, serial: u64, id: &str, loaded: impl Into<Viewed>) {
         if !self.awaits(serial, id) {
             return;
         }
         let entry = &mut self.entries[self.selected];
-        match loaded {
-            Loaded::Ready(handle) => entry.full = Some(handle),
-            Loaded::Failed(error) => entry.error = Some(error),
-            Loaded::Unavailable | Loaded::Deferred(_) => {
-                entry.error = Some("This image could not be read at full size.".into());
+        match loaded.into() {
+            Viewed::Loaded(loaded) => {
+                // Its bytes were read, whether or not they could be drawn; a
+                // read that never finished says nothing of them.
+                if !matches!(loaded, Loaded::Unavailable) {
+                    entry.unreadable = None;
+                }
+                match loaded {
+                    Loaded::Ready(handle) => entry.full = Some(handle),
+                    Loaded::Failed(error) => entry.error = Some(error),
+                    Loaded::Unavailable | Loaded::Deferred(_) => {
+                        entry.error = Some("This image could not be read at full size.".into());
+                    }
+                }
+            }
+            Viewed::Unreadable(unreadable) => {
+                entry.error = Some(unreadable.preview());
+                entry.unreadable = Some(unreadable);
             }
         }
     }
@@ -1347,11 +1700,79 @@ impl Gallery {
         self.read(host)
     }
     fn reset_view(&mut self) {
+        self.set_view(Default::default());
+    }
+    /// Draws the picture with `state`'s zoom and pan from the next frame.
+    fn set_view(&mut self, state: iced::widget::image::viewer::State) {
         self.reset = self.reset.wrapping_add(1);
-        self.geometry.set(Default::default());
+        self.geometry.state.set(state);
+    }
+    /// Zooms in or out by one step about the viewer's center.
+    fn zoom(&mut self, zoom_in: bool) {
+        let factor = if zoom_in {
+            ZOOM_STEP
+        } else {
+            ZOOM_STEP.recip()
+        };
+        let state = self.geometry.state.get();
+        // Unmeasured, nothing has panned yet, so recentering loses nothing.
+        let (fitted, bounds) = self.geometry.measure.get().unwrap_or_default();
+        self.set_view(state.zoomed(factor, MIN_ZOOM, MAX_ZOOM, fitted, bounds));
+    }
+    /// The zoom relative to the fitted picture.
+    pub(in crate::app) fn zoom_scale(&self) -> f32 {
+        self.geometry.state.get().scale()
+    }
+    /// What the zoom readout says: "Fit" while the picture is fitted, else
+    /// how large it is drawn, as the canvas last measured it.
+    pub(in crate::app) fn zoom_label(&self) -> String {
+        match self.geometry.percent.get() {
+            Some(percent) if !self.geometry.fitted() => format!("{percent}%"),
+            _ => "Fit".to_owned(),
+        }
+    }
+    /// Zoom out, the zoom readout that fits the picture when pressed, and
+    /// zoom in.
+    fn zoom_controls(&self, host: ViewerHost) -> Element<'_, Message> {
+        let scale = self.zoom_scale();
+        let fitted = self.geometry.fitted();
+        let percent = self.geometry.percent.get();
+        let label = self.zoom_label();
+        let description = match percent {
+            Some(percent) if fitted => format!("Fitted to the viewer, at {percent}% of its size"),
+            Some(percent) => format!("Zoomed to {percent}% of its size"),
+            None => "Fitted to the viewer".to_owned(),
+        };
+        let readout = crate::interaction::tooltip(
+            crate::ui_controls::button::quiet(label)
+                // Room for a small picture zoomed far in, so the zoom
+                // buttons beside it stay under the pointer as it grows.
+                .keep_room_for(["Fit", "100%", "10000%"])
+                .name("Fit to the viewer")
+                .description(description)
+                .on_press(action(Action::ImageFit(host))),
+            crate::interaction::RichTip::new("Fit to the viewer").shortcut(primary_chord("0")),
+        );
+        crate::ui_controls::toolbar_actions(vec![
+            crate::ui_controls::icon_button(
+                Icon::ZoomOut,
+                crate::interaction::RichTip::new("Zoom out").shortcut(primary_chord("-")),
+            )
+            .on_press_maybe((scale > MIN_ZOOM).then(|| action(Action::ImageZoom(host, false))))
+            .disabled_reason("Zoomed out as far as it goes")
+            .into(),
+            readout,
+            crate::ui_controls::icon_button(
+                Icon::ZoomIn,
+                crate::interaction::RichTip::new("Zoom in").shortcut(primary_chord("=")),
+            )
+            .on_press_maybe((scale < MAX_ZOOM).then(|| action(Action::ImageZoom(host, true))))
+            .disabled_reason("Zoomed in as far as it goes")
+            .into(),
+        ])
     }
 
-    /// Where Open externally sends the shown image, if anywhere.
+    /// Where Open in another app sends the shown image, if anywhere.
     pub(super) fn external(&self) -> Option<External> {
         self.entry_external(&self.entries[self.selected])
     }
@@ -1359,14 +1780,21 @@ impl Gallery {
     pub(in crate::app) fn url(&self) -> Option<Url> {
         match self.external()? {
             External::Url(url) => Some(url),
-            External::Device(_) => None,
+            External::Device(_) | External::Stored { .. } => None,
         }
     }
     fn entry_external(&self, entry: &Entry) -> Option<External> {
-        // Managed snapshot paths are non-authority hints. The in-app viewer
-        // owns verified pixels; never hand an unverified hint to another app.
-        if entry.managed {
-            return None;
+        // Managed snapshot paths are non-authority hints: another app gets
+        // a copy of the verified bytes, never the hint. Bytes the viewer
+        // couldn't read, another app couldn't be given either.
+        if let Some(reference) = &entry.stored {
+            if entry.unreadable.is_some() {
+                return None;
+            }
+            return Some(External::Stored {
+                reference: reference.clone(),
+                remote: self.remote,
+            });
         }
         let path = &entry.path;
         let file = if Path::new(path).is_absolute() {
@@ -1423,25 +1851,19 @@ impl Gallery {
         })
     }
     /// The viewer over the transcript of the conversation `target` shows,
-    /// in a pane `width` wide whose trailing `clearance` belongs to a
+    /// in a pane whose trailing `clearance` belongs to a
     /// control floating over its corner, such as the inspector toggle. It
     /// holds the pane's keyboard while it is open (see [`viewer_focus`]);
     /// the composer below it keeps its own.
-    pub(in crate::app) fn pane_view(
-        &self,
-        target: Target,
-        width: f32,
-        clearance: f32,
-    ) -> Element<'_, Message> {
+    pub(in crate::app) fn pane_view(&self, target: Target, clearance: f32) -> Element<'_, Message> {
         let trailing = step::GAP_M.max(clearance);
-        let [toolbar, label, canvas, hint] = self.parts(
-            ViewerHost::Pane(target),
-            width - step::GAP_M - trailing < COMPACT_TOOLBAR,
-        );
+        let [toolbar, label, canvas, hint] = self.parts(ViewerHost::Pane(target));
         // The pane gives its keyboard to this holder while the viewer is
         // open (see `card_keyboard_focus`), so the arrows browse and Escape
         // closes the viewer. It takes no space, is no Tab stop and draws
-        // nothing, so the image keeps its own pointer and cursor.
+        // nothing, so the image keeps its own pointer and cursor. It leads
+        // the toolbar, so Tab from it reaches the viewer's commands first,
+        // and Shift+Tab from the composer reaches them on the way back.
         let holder = widget::button::custom(iced::widget::Space::new())
             .id(viewer_focus(target.card))
             .padding(0)
@@ -1451,10 +1873,10 @@ impl Gallery {
                 hovered: Box::new(|_, _| widget::button::Style::new()),
                 pressed: Box::new(|_, _| widget::button::Style::new()),
             });
-        let canvas = iced::widget::stack![canvas, holder]
+        let toolbar = widget::row::with_children(vec![holder.into(), toolbar])
             .width(Length::Fill)
-            .height(Length::Fill);
-        widget::column::with_children(vec![toolbar, label, canvas.into(), hint])
+            .align_y(iced::Alignment::Center);
+        widget::column::with_children(vec![toolbar.into(), label, canvas, hint])
             .spacing(step::GAP_S)
             .padding(iced::Padding::from([step::GAP_S, step::GAP_M]).right(trailing))
             .width(Length::Fill)
@@ -1468,7 +1890,7 @@ impl Gallery {
         let host = ViewerHost::Dialog;
         let dialog = dialog_ui::overlay(
             dialog_ui::surface(
-                widget::column::with_children(self.parts(host, false))
+                widget::column::with_children(self.parts(host))
                     .spacing(step::GAP_S)
                     .height(Length::Fill),
                 f32::MAX,
@@ -1485,40 +1907,23 @@ impl Gallery {
                     ..
                 }
             )
-            .then(|| action(Action::CloseImage(host)))
+            .then_some(action(Action::EscapeImageDialog))
         })
     }
     /// The toolbar, the image's label, the canvas and the gesture hint, each
-    /// acting on the viewer `host` shows. A `compact` toolbar names its
-    /// commands by icon and tooltip, so a narrow pane keeps all of them.
-    fn parts(&self, host: ViewerHost, compact: bool) -> [Element<'_, Message>; 4] {
+    /// acting on the viewer `host` shows. Every command is an icon with a
+    /// tooltip, so a narrow pane keeps all of them.
+    fn parts(&self, host: ViewerHost) -> [Element<'_, Message>; 4] {
         let entry = &self.entries[self.selected];
         let image = entry
             .shown()
             .map(|handle| ImageRef::Viewer(host, handle.id()));
-        let navigation = self.entries.len() > 1;
-        let command = |glyph: Icon,
-                       label: &'static str,
-                       tip: crate::interaction::TipBody<'static>,
-                       message: Option<Action>|
-         -> Element<'_, Message> {
-            if compact {
-                crate::ui_controls::icon_button(glyph, tip)
-                    .on_press_maybe(message.map(action))
-                    .into()
-            } else {
-                crate::interaction::tooltip(
-                    crate::ui_controls::button::secondary(label)
-                        .on_press_maybe(message.map(action)),
-                    tip,
-                )
-            }
-        };
         // A lone image has nothing to browse to, so it draws no "1 / 1"
-        // between two arrows that could never be pressed.
-        let mut toolbar = Vec::with_capacity(9);
-        if navigation {
-            toolbar.extend([
+        // between two arrows that could never be pressed. The browsing keeps
+        // its one slot either way, so a picture joining or leaving the gallery
+        // doesn't shift the commands after it and drop their focus.
+        let navigation: Element<'_, Message> = if self.entries.len() > 1 {
+            widget::row::with_children(vec![
                 icon(
                     Icon::ChevronLeft,
                     crate::interaction::RichTip::new("Previous image").shortcut("Left"),
@@ -1534,51 +1939,74 @@ impl Gallery {
                     true,
                     Action::ImageNext(host, true),
                 ),
-            ]);
-        }
-        toolbar.extend([
+            ])
+            .spacing(step::GAP_S)
+            .align_y(iced::Alignment::Center)
+            .into()
+        } else {
+            iced::widget::Space::new().into()
+        };
+        let open_externally: Element<'_, Message> =
+            crate::ui_controls::icon_button(Icon::PopOut, "Open in another app")
+                .on_press_maybe(self.external().map(|_| action(Action::ImageExternal(host))))
+                .disabled_reason(
+                    entry
+                        .unreadable
+                        .as_ref()
+                        .map_or(std::borrow::Cow::Borrowed(NO_EXTERNAL_FILE), |unreadable| {
+                            unreadable.reason().into()
+                        }),
+                )
+                .into();
+        let toolbar = vec![
+            navigation,
             iced::widget::Space::new().width(Length::Fill).into(),
-            command(
-                Icon::Copy,
-                "Copy",
-                crate::interaction::RichTip::new("Copy image")
-                    .shortcut(copy_chord())
-                    .into(),
-                image.map(|image| Action::Image(image, ImageCommand::Copy)),
-            ),
-            command(
-                Icon::Compress,
-                "Fit",
-                "Fit the image to the viewer".into(),
-                Some(Action::ImageFit(host)),
-            ),
-            command(
-                Icon::PopOut,
-                "Open externally",
-                "Open in another app".into(),
-                self.external().map(|_| Action::ImageExternal(host)),
-            ),
+            crate::ui_controls::toolbar_actions(vec![
+                crate::ui_controls::icon_button(
+                    Icon::Copy,
+                    crate::interaction::RichTip::new("Copy image").shortcut(copy_chord()),
+                )
+                .on_press_maybe(image.map(|image| action(Action::Image(image, ImageCommand::Copy))))
+                .disabled_reason(if entry.error.is_some() {
+                    "The image couldn't be read"
+                } else {
+                    "The image is still loading"
+                })
+                .into(),
+                open_externally,
+            ]),
+            self.zoom_controls(host),
             icon(
                 Icon::Close,
                 crate::interaction::RichTip::new("Close image").shortcut("Escape"),
                 true,
                 Action::CloseImage(host),
             ),
-        ]);
-        let toolbar = widget::row::with_children(toolbar)
-            .spacing(step::GAP_S)
-            .align_y(iced::Alignment::Center);
+        ];
+        // Tab reaches each command in turn, and Space presses the focused
+        // one as Enter does; the arrows stay the viewer's.
+        let toolbar = crate::interaction::space_presses(
+            widget::row::with_children(toolbar)
+                .spacing(step::GAP_S)
+                .align_y(iced::Alignment::Center),
+        );
         let canvas: Element<'_, Message> = match (entry.shown(), image) {
             (Some(handle), Some(image)) => {
                 let viewer: Element<'_, Message> = iced::widget::image::Viewer::new(handle.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .content_fit(iced::ContentFit::Contain)
-                    .min_scale(0.1)
-                    .max_scale(20.0)
+                    .content_fit(canvas::CONTENT_FIT)
+                    .min_scale(MIN_ZOOM)
+                    .max_scale(MAX_ZOOM)
                     .into();
                 crate::interaction::context_menu(
-                    canvas::resettable(self.reset, self.geometry.clone(), viewer),
+                    canvas::resettable(
+                        self.reset,
+                        self.geometry.clone(),
+                        host,
+                        handle.clone(),
+                        viewer,
+                    ),
                     clipboard::menu(
                         image,
                         entry.file_path().is_some(),
@@ -1602,7 +2030,7 @@ impl Gallery {
             }
             _ => design::caption(entry.label.as_str()).into(),
         };
-        [toolbar.into(), label, canvas, {
+        [toolbar, label, canvas, {
             let copy = copy_chord();
             let copy = [copy.as_str()];
             let browse = ["Left", "Right"];
@@ -1624,12 +2052,23 @@ impl Gallery {
 
 /// The chord that copies the image: the platform's command key with C.
 fn copy_chord() -> String {
-    format!("{}+C", crate::settings::ModifierNames::CURRENT.primary)
+    primary_chord("C")
 }
 
-/// Below this width of its row the viewer's toolbar names its commands by
-/// icon: their labels and the navigation no longer fit on one line.
-const COMPACT_TOOLBAR: f32 = 488.0;
+/// The platform's command key with `key`, as a tooltip shows it.
+fn primary_chord(key: &str) -> String {
+    format!("{}+{key}", crate::settings::ModifierNames::CURRENT.primary)
+}
+
+/// Why Open in another app can't be pressed: the picture came inline, with
+/// no file or stored copy, or from a path the viewer can't hand on.
+const NO_EXTERNAL_FILE: &str = "This image has no file another app can open";
+
+/// The zoom range, relative to the picture fitted to the viewer.
+const MIN_ZOOM: f32 = 0.1;
+const MAX_ZOOM: f32 = 20.0;
+/// How far one press of Zoom in or Zoom out goes.
+const ZOOM_STEP: f32 = 1.25;
 
 /// Where an open image viewer is drawn, and so which one an action means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1658,6 +2097,30 @@ impl Cagents {
                 _ => None,
             },
             ViewerHost::Dialog => self.chat_ui.image_dialog.as_ref(),
+        }
+    }
+    /// Every open viewer of the stored image `reference` names offers it to
+    /// another app again, or, with why its copy couldn't be read, no longer
+    /// does until a read of it finds it.
+    fn stored_image_readable(
+        &mut self,
+        reference: &chat::ImageReference,
+        unreadable: Option<&Unreadable>,
+    ) {
+        let panes = self.cards.values_mut().filter_map(|card| match card {
+            CardRuntime::Chat(runtime) => runtime.image_viewer.as_mut(),
+            _ => None,
+        });
+        let parked = self
+            .chat_ui
+            .parked
+            .values_mut()
+            .filter_map(|runtime| runtime.image_viewer.as_mut());
+        for gallery in panes
+            .chain(parked)
+            .chain(self.chat_ui.image_dialog.as_mut())
+        {
+            gallery.readable(reference, unreadable);
         }
     }
     fn image_viewer_mut(&mut self, host: ViewerHost) -> Option<&mut Gallery> {
@@ -1710,9 +2173,13 @@ impl Cagents {
                             );
                         }
                     }
-                    ViewerHost::Dialog => self.chat_ui.image_dialog = None,
+                    ViewerHost::Dialog => return Some(self.close_device_image()),
                 }
                 Some(Task::none())
+            }
+            Action::EscapeImageDialog => {
+                self.escape_answered = true;
+                Some(self.close_device_image())
             }
             Action::ImageNext(host, forward) => {
                 let read = self
@@ -1730,7 +2197,12 @@ impl Cagents {
             // The reader asked for the whole picture, so, like a preview they
             // asked for, it outranks the previews transcripts read on their
             // own: theirs go, the pane's own last, until it fits.
-            Action::ViewerLoaded(host, serial, ref id, Loaded::Deferred(ref pressure)) => {
+            Action::ViewerLoaded(
+                host,
+                serial,
+                ref id,
+                Viewed::Loaded(Loaded::Deferred(ref pressure)),
+            ) => {
                 if !self
                     .image_viewer(host)
                     .is_some_and(|gallery| gallery.awaits(serial, id))
@@ -1776,6 +2248,18 @@ impl Cagents {
                 }
                 Some(Task::none())
             }
+            Action::ImageZoom(host, zoom_in) => {
+                if let Some(gallery) = self.image_viewer_mut(host) {
+                    gallery.zoom(zoom_in);
+                }
+                Some(Task::none())
+            }
+            Action::ImageZoomed(host, percent) => {
+                if let Some(gallery) = self.image_viewer(host) {
+                    gallery.geometry.percent.set(percent);
+                }
+                Some(Task::none())
+            }
             // The file opens elsewhere whether or not its pixels decoded
             // here: one too large to show is exactly the one to open
             // externally.
@@ -1817,7 +2301,8 @@ impl Cagents {
         self.image_key(ViewerHost::Pane(runtime.target), event)
     }
     /// What `event` does in the open viewer `host`: Left and Right browse,
-    /// Ctrl+C copies the image shown and Escape closes a pane's viewer. The
+    /// Ctrl+C copies the image shown, Ctrl+=, Ctrl+- and Ctrl+0 zoom in, out
+    /// and to fit, and Escape closes a pane's viewer. The
     /// dialog answers its own Escape (see [`Gallery::dialog_view`]).
     pub(in crate::app) fn image_key(
         &mut self,
@@ -1836,6 +2321,17 @@ impl Cagents {
             return None;
         };
         let image = self.image_viewer(host)?.selected_image(host);
+        // The chords that size an editor's or a terminal's text zoom the
+        // picture, fitting it again for 0. Plain keys stay the draft's.
+        if let Some(delta) = crate::interaction::font_zoom_chord(key, *physical_key, *modifiers) {
+            let zoom = match delta {
+                0 => Action::ImageFit(host),
+                delta => Action::ImageZoom(host, delta > 0),
+            };
+            let task = self.image_viewer_action(&zoom).unwrap_or_else(Task::none);
+            // The toolbar shows the new zoom.
+            return Some((task, Projection::Full));
+        }
         let plain = modifiers.is_empty();
         match key {
             Key::Named(Named::Escape) if plain && matches!(host, ViewerHost::Pane(_)) => Some((
@@ -2037,6 +2533,7 @@ mod tests {
                 assert_eq!(&sent, reference);
                 chat::attachment_assets::read(&sent, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
                     .map(crate::device_service::Reply::Image)
+                    .map_err(String::from)
             });
             let Loaded::Ready(iced::widget::image::Handle::Rgba { pixels, .. }) = loaded else {
                 panic!("valid backend receipt bytes must decode");
@@ -2060,6 +2557,7 @@ mod tests {
                     crate::device_service::MAX_DEVICE_IMAGE_BYTES,
                 )
                 .map(crate::device_service::Reply::Image)
+                .map_err(String::from)
             });
             assert!(matches!(loaded, Loaded::Failed(error) if error.contains("device")));
             assert_eq!(
@@ -2166,7 +2664,7 @@ mod tests {
         );
         assert!(remote.entries[0].label.contains("FW16 fixture"));
         let local = Gallery::file(path.clone(), None, handle.clone());
-        assert!(!remote.entries[0].managed && !local.entries[0].managed);
+        assert!(remote.entries[0].stored.is_none() && local.entries[0].stored.is_none());
         assert_eq!(local.url().unwrap().to_file_path().unwrap(), path);
 
         use std::os::unix::ffi::OsStringExt;
@@ -2303,13 +2801,121 @@ mod tests {
                 CachedItem::new(&item.content, crate::settings::EditorSyntaxTheme::Auto);
             cached.image = bytes_handle(backend_bytes);
             runtime.cache.insert(item.id.clone(), cached);
-            let gallery = Gallery::new(runtime, &item.id).unwrap();
-            assert!(gallery.entries[0].managed);
+            let mut gallery = Gallery::new(runtime, &item.id).unwrap();
             assert!(
                 gallery.url().is_none(),
                 "verified internal pixels must never authorize a coincident external hint"
             );
+            // Another app gets a copy of the receipt's bytes, which names
+            // no path at all.
+            let stored = Some(External::Stored {
+                reference: backend_image.reference.clone().unwrap(),
+                remote: false,
+            });
+            assert_eq!(gallery.external(), stored);
+            // Bytes read but too large to preview may still open elsewhere.
+            gallery.entries[0].error = Some("Cannot preview Image 1".into());
+            assert_eq!(gallery.external(), stored);
         });
+    }
+
+    /// A stored image's kept copy goes to the system's opener under the
+    /// image's own label; a copy that couldn't be kept says why.
+    #[test]
+    fn a_kept_stored_image_opens_its_copy_and_a_failure_says_why() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let opened: Arc<std::sync::Mutex<Vec<Url>>> = Arc::default();
+        app.system_url_opener =
+            cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+        let copy = PathBuf::from("/cache/opened-images/picture.png");
+        let reference = chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            number: 3,
+            device: uuid::Uuid::new_v4(),
+            name: "picture.png".into(),
+            sha256: "0".repeat(64),
+            extension: "png".into(),
+        };
+        let task = app.stored_image_kept("Image 3".into(), reference, Ok(copy.clone()));
+        let messages = crate::app::tests::current_thread_runtime().block_on(async {
+            use iced::futures::StreamExt;
+            let mut messages = Vec::new();
+            if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                        messages.push(message);
+                    }
+                }
+            }
+            messages
+        });
+        assert_eq!(
+            *opened.lock().unwrap(),
+            [Url::from_file_path(&copy).unwrap()]
+        );
+        assert!(matches!(
+            messages.as_slice(),
+            [Message::SystemFileOpened { name, in_dialog: false, result: Ok(cagents_ui_kit::file_manager::Opened::WithApplication) }] if name == "Image 3"
+        ));
+
+        // A picture read from the device says so until its copy is kept,
+        // and pressing again meanwhile starts nothing new.
+        let reference = chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            number: 3,
+            device: uuid::Uuid::new_v4(),
+            name: "sketch.png".into(),
+            sha256: "1".repeat(64),
+            extension: "png".into(),
+        };
+        let digest = reference.sha256.clone();
+        drop(app.open_stored_image_in_system(reference.clone(), true));
+        let progress = app.status.clone().expect("a progress notice");
+        assert_eq!(
+            progress.key,
+            Some(crate::app::NoticeKey::StoredImageOpen(digest.clone()))
+        );
+        assert!(progress.message.starts_with("Opening Image 3 from "));
+        app.status = None;
+        drop(app.open_stored_image_in_system(reference.clone(), true));
+        assert_eq!(app.stored_image_opens.len(), 1, "one open at a time");
+        assert_eq!(app.status, Some(progress), "the dismissed notice returns");
+        drop(app.stored_image_kept(
+            "Image 3".into(),
+            reference.clone(),
+            Err(StoredCopyFailure::Altered),
+        ));
+        assert!(app.stored_image_opens.is_empty());
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some(
+                "Couldn't open Image 3 in another app. It doesn't match the image the conversation stored. Attach the image again."
+            )
+        );
+        assert_eq!(
+            app.status
+                .as_ref()
+                .and_then(|notice| notice.details.as_deref()),
+            None
+        );
+        // The device's own words name the image again, and go beneath.
+        let device_words = "Image 3 is unavailable. Attach the image again.";
+        drop(app.stored_image_kept(
+            "Image 3".into(),
+            reference,
+            Err(StoredCopyFailure::Unreadable(Unreadable {
+                label: "Image 3".into(),
+                cause: Cause::Device("studio".into()),
+                detail: device_words.into(),
+            })),
+        ));
+        let notice = app.status.as_ref().unwrap();
+        assert_eq!(
+            notice.message,
+            "Couldn't open Image 3 in another app. studio didn't send it."
+        );
+        assert_eq!(notice.details.as_deref(), Some(device_words));
+        assert!(opened.lock().unwrap().len() == 1, "nothing else opens");
     }
 
     #[test]
@@ -2399,7 +3005,7 @@ mod tests {
         let entry = |id: &str| Entry {
             id: id.into(),
             row: None,
-            managed: false,
+            stored: None,
             path: format!("/fixture/{id}.png"),
             label: id.into(),
             preview: None,
@@ -2409,6 +3015,7 @@ mod tests {
                 vec![0, 0, 0, 255],
             )),
             error: None,
+            unreadable: None,
             source: None,
         };
         let mut gallery = Gallery {
@@ -2449,8 +3056,23 @@ mod tests {
             Some(External::Device("/fixture/a.png".into())),
             "a remote path is the device's file, copied here to open"
         );
-        gallery.entries[0].managed = true;
-        assert_eq!(gallery.external(), None, "a managed hint never opens");
+        let reference = chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            number: 1,
+            device: uuid::Uuid::new_v4(),
+            name: "a.png".into(),
+            sha256: "0".repeat(64),
+            extension: "png".into(),
+        };
+        gallery.entries[0].stored = Some(reference.clone());
+        assert_eq!(
+            gallery.external(),
+            Some(External::Stored {
+                reference,
+                remote: true
+            }),
+            "a stored image opens from its receipt, read on its device, never its hint"
+        );
     }
     #[test]
     fn a_suspended_attachment_returns_pixels_and_rejects_an_older_read() {
@@ -2526,17 +3148,103 @@ mod tests {
     }
 
     #[test]
-    fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
+    fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
         let pixels = || iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        let reference = chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            number: 2,
+            device: uuid::Uuid::new_v4(),
+            name: "sketch.png".into(),
+            sha256: "0".repeat(64),
+            extension: "png".into(),
+        };
         let entry = |id: &str| Entry {
             id: id.into(),
             row: None,
-            managed: false,
+            stored: Some(reference.clone()),
             path: format!("/fixture/{id}.png"),
             label: id.into(),
             preview: Some(pixels()),
             full: None,
             error: None,
+            unreadable: None,
+            source: Some(Arc::new(chat::Item {
+                id: id.into(),
+                role: chat::Role::Assistant,
+                content: ItemContent::Image {
+                    path: format!("/fixture/{id}.png"),
+                    description: String::new(),
+                    reference: Some(reference.clone()),
+                },
+                started_at: None,
+                at: None,
+            })),
+        };
+        let mut gallery = Gallery {
+            entries: vec![entry("a"), entry("b")],
+            selected: 0,
+            remote: false,
+            reset: 0,
+            geometry: Default::default(),
+            transcript: None,
+            from_transcript: false,
+            origin: Some(Origin {
+                root: "/fixture".into(),
+                child: false,
+                device: None,
+            }),
+            serial: 0,
+            reading: None,
+            reload: None,
+            suspended: false,
+        };
+        let stored = Some(External::Stored {
+            reference: reference.clone(),
+            remote: false,
+        });
+        assert_eq!(gallery.external(), stored);
+        drop(gallery.read(ViewerHost::Dialog));
+        let (serial, first) = gallery.awaiting();
+        gallery.loaded(
+            serial,
+            &first,
+            Viewed::Unreadable(Unreadable {
+                label: "Image 2".into(),
+                cause: Cause::Store(chat::attachment_assets::ReadErrorKind::Missing),
+                detail: "Image 2 is unavailable. Attach the image again.".into(),
+            }),
+        );
+        assert_eq!(gallery.external(), None);
+        // Browsing away and back reads it again, and offers it to no other
+        // app until that read finds it.
+        drop(gallery.next(ViewerHost::Dialog, true));
+        drop(gallery.next(ViewerHost::Dialog, false));
+        assert_eq!(gallery.entries[0].error, None);
+        assert_eq!(gallery.external(), None);
+        // Bytes that were read, even ones too large to preview, may open
+        // in another app.
+        let (current, shown) = gallery.awaiting();
+        gallery.loaded(
+            current,
+            &shown,
+            Loaded::Failed("Cannot preview Image 2: larger than the 16 MiB preview limit.".into()),
+        );
+        assert_eq!(gallery.external(), stored);
+    }
+
+    #[test]
+    fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
+        let pixels = || iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        let entry = |id: &str| Entry {
+            id: id.into(),
+            row: None,
+            stored: None,
+            path: format!("/fixture/{id}.png"),
+            label: id.into(),
+            preview: Some(pixels()),
+            full: None,
+            error: None,
+            unreadable: None,
             source: Some(Arc::new(chat::Item {
                 id: id.into(),
                 role: chat::Role::Assistant,

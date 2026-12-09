@@ -195,6 +195,132 @@ fn refused_seed_is_reported_to_the_window() {
 }
 
 #[test]
+fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the_pane() {
+    use crate::workspace_model::views::{Change, Pane, Scope, View};
+
+    for (moved, prior_send, read_sequence) in [
+        (false, false, 2),
+        (true, false, 2),
+        (true, true, 2),
+        (true, false, 4),
+    ] {
+        let proves_move = moved && !prior_send && read_sequence == 2;
+        let app = super::super::tests::context_inspector_test_app(true);
+        let before = Pane::from_card(&app.durable.cards[0], None).unwrap();
+        let mut desired = before.clone();
+        desired.user_title = Some("New pane title".into());
+        let scope = Scope::Channel(ChannelId::new());
+        let edit = ModelEdit::ChangeView {
+            scope: scope.clone(),
+            expected_revision: 1,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update {
+                before: before.clone(),
+                pane: desired.clone(),
+            },
+        };
+        let identity = uuid::Uuid::new_v4();
+        let expected = edit.clone();
+        let (mut client, server) = publisher_connection(move |peer, proof| {
+            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                request.request,
+                ClientRequest::ApplyWorkspaceEdit { edit: expected }
+            );
+            publisher_reply(
+                peer,
+                proof,
+                request.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceEdit(EditReceipt {
+                        identity,
+                        sequence: 2,
+                        effects: EditEffects::default(),
+                    }),
+                },
+            );
+
+            let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            assert_eq!(
+                read.request,
+                ClientRequest::ReadWorkspaceView {
+                    scope: scope.clone()
+                }
+            );
+            let mut source = View::empty(scope);
+            source.revision = 2;
+            if moved {
+                source.retired.push(before.id);
+            } else {
+                source.panes.push(desired);
+            }
+            publisher_reply(
+                peer,
+                proof,
+                read.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceView {
+                        view: Some(source.clone()),
+                        sequence: read_sequence,
+                    },
+                },
+            );
+            if proves_move {
+                let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+                assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);
+                let mut successor = View::empty(Scope::Channel(ChannelId::new()));
+                successor.panes.push(before);
+                publisher_reply(
+                    peer,
+                    proof,
+                    read.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::WorkspaceModel {
+                            model: WorkspaceModel {
+                                identity,
+                                sequence: 2,
+                                views: vec![source, successor],
+                                ..WorkspaceModel::default()
+                            },
+                        },
+                    },
+                );
+            }
+        });
+        let (send_updates, updates) = async_channel::unbounded();
+        let publication = ModelRequest {
+            may_have_been_sent: prior_send,
+            ..edit.clone().into()
+        };
+        send_with_mirror(
+            &mut client,
+            &publication,
+            &send_updates,
+            &mut Mirror::default(),
+        )
+        .unwrap();
+        if proves_move {
+            assert!(matches!(
+                updates.try_recv().unwrap(),
+                ModelUpdate::Read(model) if model.identity == identity && model.views.len() == 2
+            ));
+            assert!(matches!(
+                updates.try_recv().unwrap(),
+                ModelUpdate::MovedPresentationNoop { edit: committed, .. } if committed == edit
+            ));
+        } else {
+            assert!(matches!(
+                updates.try_recv().unwrap(),
+                ModelUpdate::Committed { edit: committed, .. } if committed == edit
+            ));
+        }
+        assert!(updates.try_recv().is_err());
+        drop(client);
+        server.join().unwrap();
+    }
+}
+
+#[test]
 fn successful_seed_publishes_its_attempt_with_the_scoped_delta_receipt() {
     use crate::workspace_model::{
         delta::ViewRevision,
@@ -5440,6 +5566,7 @@ fn shared(id: ChannelId, repository: &Path, title: &str, ordinal: u32) -> ModelC
         title: title.to_owned(),
         ordinal,
         checkout: None,
+        internal: false,
     }
 }
 
@@ -10436,5 +10563,160 @@ fn source_bound_closes_settle_on_replacement_or_retry_exhaustion() {
             ModelUpdate::ScopeConflicted { operation: refused, change: actual, views, .. }
                 if refused == operation && actual == change && views.views == [current]
         ));
+    }
+}
+
+fn device_project_open(repository: &str) -> (ModelRequest, Arc<DeviceProjectPick>) {
+    let pick = Arc::new(DeviceProjectPick::new(NO_REGISTRY, repository.into()));
+    let request = ModelRequest {
+        device_project_pick: Some(Arc::clone(&pick)),
+        ..ModelEdit::OpenProject {
+            repository: repository.into(),
+            name: "Project".into(),
+            kind: crate::model::ProjectKind::Folder,
+        }
+        .into()
+    };
+    (request, pick)
+}
+
+#[test]
+fn cancel_hangs_up_on_a_device_project_open_the_registry_has_not_answered() {
+    let (request, pick) = device_project_open("/srv/project");
+    let (admitted, waiting) = std::sync::mpsc::channel();
+    let (mut client, server) = publisher_connection(move |peer, _| {
+        let open: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            open.request,
+            ClientRequest::ApplyWorkspaceEdit {
+                edit: ModelEdit::OpenProject { .. }
+            }
+        ));
+        admitted.send(()).unwrap();
+        // The daemon refuses an open whose requester has left before the
+        // registry applies it; the window must leave rather than wait.
+        assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+    });
+    let (updates, received) = async_channel::unbounded();
+    let (queued, requests) = async_channel::unbounded();
+    queued.send_blocking(request).unwrap();
+    drop(queued);
+    let mut pending = None;
+    std::thread::scope(|scope| {
+        let publisher =
+            scope.spawn(|| publish_with_client(&updates, &requests, &mut pending, &mut client));
+        waiting.recv().unwrap();
+        pick.withdraw();
+        // Ending at once, rather than failing, reconnects without a pause.
+        assert_eq!(publisher.join().unwrap(), Ok(()));
+    });
+    server.join().unwrap();
+    assert!(pending.is_none());
+    assert!(
+        received.try_recv().is_err(),
+        "a withdrawn open has no answer to settle"
+    );
+}
+
+#[test]
+fn a_device_project_open_withdrawn_before_or_after_sending_leaves_the_connection_alone() {
+    let (withdrawn, early) = device_project_open("/srv/withdrawn");
+    let (answered, late) = device_project_open("/srv/answered");
+    let next = ModelEdit::RetitleChannel {
+        id: ChannelId::new(),
+        title: "Manual name".into(),
+    };
+    let expected = next.clone();
+    let (mut client, server) = publisher_connection(move |peer, proof| {
+        let open: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert!(matches!(
+            &open.request,
+            ClientRequest::ApplyWorkspaceEdit {
+                edit: ModelEdit::OpenProject { repository, .. }
+            } if repository == std::path::Path::new("/srv/answered")
+        ));
+        let mut model = WorkspaceModel::default();
+        model.projects.push(crate::workspace_model::ModelProject {
+            repository: "/srv/answered".into(),
+            name: "Project".into(),
+            kind: crate::model::ProjectKind::Folder,
+            ordinal: 0,
+        });
+        publisher_reply(
+            peer,
+            proof,
+            open.request_id,
+            ServerMessage::Response {
+                response: receipt_response(model),
+            },
+        );
+        let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(
+            read.request,
+            ClientRequest::ApplyWorkspaceEdit { edit: expected }
+        );
+        publisher_reply(
+            peer,
+            proof,
+            read.request_id,
+            ServerMessage::Response {
+                response: receipt_response(WorkspaceModel::default()),
+            },
+        );
+        assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+    });
+    early.withdraw();
+    let (updates, received) = async_channel::unbounded();
+    let (queued, requests) = async_channel::unbounded();
+    queued.send_blocking(withdrawn).unwrap();
+    queued.send_blocking(answered).unwrap();
+    // The window settles the answered pick before the next edit is sent.
+    let settle = updates.clone();
+    let mut pending = None;
+    std::thread::scope(|scope| {
+        let publisher =
+            scope.spawn(|| publish_with_client(&settle, &requests, &mut pending, &mut client));
+        loop {
+            if let ModelUpdate::DeviceProjectPicked { pick, result, .. } =
+                received.recv_blocking().unwrap()
+            {
+                assert!(Arc::ptr_eq(&pick, &late));
+                assert_eq!(result, Ok(()));
+                break;
+            }
+        }
+        late.withdraw();
+        queued.send_blocking(next.into()).unwrap();
+        drop(queued);
+        assert_eq!(
+            publisher.join().unwrap(),
+            Err("the window stopped publishing".into())
+        );
+    });
+    drop(client);
+    server.join().unwrap();
+    assert!(pending.is_none());
+}
+
+#[test]
+fn cancel_racing_the_answer_reports_the_connection_it_ended() {
+    for cancel_first in [true, false] {
+        let (_, pick) = device_project_open("/srv/raced");
+        let (client, server) = publisher_connection(|peer, _| {
+            assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+        });
+        assert!(pick.sending_on(&client));
+        // The answer is in; the publisher has not yet released the hangup.
+        if cancel_first {
+            pick.withdraw();
+            pick.answered();
+        } else {
+            pick.answered();
+            pick.withdraw();
+        }
+        assert_eq!(pick.hung_up(), cancel_first);
+        assert!(pick.is_withdrawn());
+        drop(client);
+        server.join().unwrap();
     }
 }

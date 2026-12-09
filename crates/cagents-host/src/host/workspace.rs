@@ -71,6 +71,14 @@ impl From<EditError> for TitleAdmission {
     }
 }
 
+fn withdrawn_open() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        EditError::ProjectOpenWithdrawn.to_string(),
+        false,
+    )
+}
+
 pub(super) fn writer(host: &SharedHost) -> Result<Arc<Mutex<Registry>>, ProtocolError> {
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -222,6 +230,40 @@ pub(super) fn edit_delta(
     edit_then(host, origin, edit, |_| Ok(())).map(|(applied, ())| applied.receipt)
 }
 
+/// A project open is a user's request to show a project. One whose requester
+/// hangs up before the registry applies it, as a window does when its user
+/// cancels the open, is withdrawn rather than applied: `withdrawn` is checked
+/// inside the write transaction, so the registry either never has the
+/// project, or had it before the requester left. Nothing is closed to undo an
+/// open already applied: the project may be one another window opened too.
+pub(super) fn open_project(
+    host: &SharedHost,
+    origin: ClientId,
+    edit: ModelEdit,
+    withdrawn: impl FnOnce() -> bool,
+) -> Result<crate::workspace_model::delta::EditReceipt, ProtocolError> {
+    debug_assert!(matches!(
+        edit,
+        ModelEdit::OpenProject { .. } | ModelEdit::ReopenProject { .. }
+    ));
+    edit_then_guarded(
+        host,
+        origin,
+        edit,
+        None,
+        |_, _| {
+            if withdrawn() {
+                Err(EditError::ProjectOpenWithdrawn)
+            } else {
+                Ok(())
+            }
+        },
+        |_, _| Ok(()),
+    )
+    .map(|(applied, ())| applied.receipt)
+}
+
+/// Like [`open_project`], through the close the requester observed.
 pub(super) fn reopen_observed_project(
     host: &SharedHost,
     origin: ClientId,
@@ -229,6 +271,7 @@ pub(super) fn reopen_observed_project(
     name: String,
     kind: crate::model::ProjectKind,
     observed: crate::workspace_model::ProjectCloseObservation,
+    withdrawn: impl FnOnce() -> bool,
 ) -> Result<crate::workspace_model::delta::EditReceipt, ProtocolError> {
     let edit = ModelEdit::ReopenProject {
         repository: repository.clone(),
@@ -251,9 +294,10 @@ pub(super) fn reopen_observed_project(
     let writer = writer(host)?;
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     let applied = registry
-        .apply_observed_project_reopen(&edit, observed)
+        .apply_observed_project_reopen(&edit, observed, withdrawn)
         .map_err(|error| match error {
             EditError::ProjectCloseChanged => invalid_close(),
+            EditError::ProjectOpenWithdrawn => withdrawn_open(),
             error => unavailable(error.to_string()),
         })?;
     announce_applied_edit(host, origin, &edit, &applied);
@@ -590,6 +634,7 @@ fn apply_delta_guarded<'edit, G>(
         .map_err(|error| {
             match error {
                 EditError::ProjectCloseChanged
+                | EditError::ProjectOpenWithdrawn
                 | EditError::RemovalConflict
                 | EditError::ForeignChatProof
                 | EditError::ChatPaneAlreadySaved

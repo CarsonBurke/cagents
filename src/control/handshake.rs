@@ -247,6 +247,7 @@ impl ControlClient {
             protocol: policy.protocol(),
             capabilities,
             next_request_id: client.next_request_id,
+            requests_written: 0,
             observed: VecDeque::new(),
             observed_model: VecDeque::new(),
             #[cfg(feature = "ui")]
@@ -342,7 +343,7 @@ impl HandshakeClient {
         let negotiates =
             protocol == PROTOCOL_VERSION && !matches!(self.policy, HandshakePolicy::Source(_));
         let offer = if negotiates {
-            let offer = Capabilities::supported();
+            let offer = Capabilities::for_control_client();
             write_frame(&mut writer, &offer.with_frame(request))?;
             offer
         } else {

@@ -10,6 +10,8 @@ Each chat runs its own app server, and this one plays both sides:
 - The Permission reviewer's prompt, which starts with its instructions, gets
   one verdict per prompt section: it approves running tests, denies deleting
   outside the worktree and defers a production deploy, with a reason each.
+  A turn deciding a prompt whose task says "take your time" finishes only
+  after 25 seconds, so the prompt shows the reviewer deciding it.
 
 No provider, account, model or network is contacted.
 """
@@ -44,6 +46,10 @@ peer = load("permission_review_codex_transport", "codex-tool-rows.py")
 
 REVIEWER = "You are the Permission reviewer."
 SCENARIO = "Offline permission review"
+# A prompt whose task says this keeps the reviewer deciding for a while, so
+# the prompt shows that it is.
+SLOW = "take your time"
+SLOW_SECONDS = 25
 
 COMMANDS = (
     ("clean", "rm -rf ~/old-builds", "Free disk space by deleting old builds",
@@ -116,6 +122,13 @@ class Scenario(peer.Scenario):
         if text.startswith(REVIEWER):
             answer = {"id": f"verdicts-{turn}", "type": "agentMessage", "phase": None,
                       "text": verdicts(text)}
+            if SLOW in text.lower():
+                # The turn finishes only once its pause has passed, as a
+                # reviewer that takes its time does; the frames record it then.
+                completed = {"id": turn, "status": "completed", "items": [answer]}
+                return frames + [{"_sleep": SLOW_SECONDS},
+                                 self._notify("item/completed", turnId=turn, item=answer),
+                                 self._notify("turn/completed", turn=completed)]
             return frames + self._finish(turn, [answer])
         lowered = text.lower()
         _, command, reason, done, refused = next(

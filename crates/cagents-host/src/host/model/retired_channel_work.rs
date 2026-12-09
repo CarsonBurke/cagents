@@ -313,15 +313,22 @@ mod tests {
     /// schema 35 chat-pane successions, schema 39 agent browser panes and
     /// schema 42 local draft provenance, and schemas 44 and 46 saved commands.
     /// Schema 43 adds a nullable courier claim to each message. Schema 49
-    /// records the sequence of each active project close.
+    /// records the sequence of each active project close. Schema 51 marks a
+    /// channel internal, which none of these is.
     fn schema_26_rows(
         mut rows: BTreeMap<String, Vec<Vec<Value>>>,
     ) -> BTreeMap<String, Vec<Vec<Value>>> {
         for channel in rows.get_mut("channels").unwrap() {
+            assert_eq!(channel.pop(), Some(Value::Integer(0)));
             assert_eq!(channel.pop(), Some(Value::Null));
         }
         for message in rows.get_mut("messages").unwrap() {
             assert_eq!(message.pop(), Some(Value::Null));
+        }
+        // Schema 50's generated census columns; the fixture's ownership is
+        // not JSON, so it names no allocation or boot.
+        for ownership in rows.get_mut("native_actor_ownerships").unwrap() {
+            assert_eq!(ownership.split_off(2), [Value::Null, Value::Null]);
         }
         rows.remove("project_close_sequences").unwrap();
         for table in [

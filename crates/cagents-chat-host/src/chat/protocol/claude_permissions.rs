@@ -20,6 +20,19 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn flag_setting(&self, update: &PermissionSettingsUpdate) -> (&'static str, Value) {
+        match update {
+            PermissionSettingsUpdate::AddRule { .. }
+            | PermissionSettingsUpdate::RemoveRule { .. } => {
+                ("permissions", Value::Object(self.permissions.clone()))
+            }
+            PermissionSettingsUpdate::AddEnvironment { .. }
+            | PermissionSettingsUpdate::RemoveEnvironment { .. } => {
+                ("autoMode", Value::Object(self.auto_mode.clone()))
+            }
+        }
+    }
+
     pub fn parse(response: &Value) -> Result<Self, String> {
         let effective = response["effective"]
             .as_object()

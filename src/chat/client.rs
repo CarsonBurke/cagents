@@ -55,9 +55,11 @@ fn chat_stream(intent: Intent) -> Result<ChatStream, StartFailure> {
     if intent == Intent::RestoreExisting {
         let socket = crate::terminal::existing_daemon_socket_path()
             .map_err(|error| StartFailure::from(error.to_string()))?;
+        // Nothing answered: whatever the conversation's state, the daemon
+        // or the device that hosts it is out of reach.
         connect_daemon(&socket)
             .map(ChatStream::from)
-            .map_err(|e| format!("Cannot connect to the proven chat daemon: {e}").into())
+            .map_err(|e| unreached(format!("Cannot connect to the proven chat daemon: {e}")))
     } else {
         crate::terminal::connect_ready_daemon_for_explicit_action()
             .map(ChatStream::from)
@@ -1596,6 +1598,37 @@ fn connect_failure(error: HandshakeError, expected: bool) -> StartFailure {
         }
     }
 }
+/// An attach-only restore whose connection failed before its request was
+/// written. A connection that closed or a handshake nobody answered reached
+/// no daemon to ask, which says nothing of the conversation: the daemon, or
+/// the device that hosts it, is out of reach for now, or the device has no
+/// daemon running.
+fn attach_unasked(error: HandshakeError, expected: bool) -> StartFailure {
+    match error {
+        HandshakeError::Unanswered(message) => StartFailure {
+            message,
+            recovery: super::Recovery::Unresponsive,
+        },
+        HandshakeError::Transport(message) => unreached(message),
+        error => connect_failure(error, expected),
+    }
+}
+/// An attach-only restore that reached no daemon. A device's no-start bridge
+/// that reached the device and found no daemon running there says so, since
+/// that isn't an outage to wait out.
+fn unreached(message: String) -> StartFailure {
+    if crate::device::existing_daemon_missing() {
+        StartFailure {
+            message: "The device is reachable, but its cagents daemon isn't running, so there was nothing to rejoin and nothing was started there.".into(),
+            recovery: super::Recovery::DaemonStopped,
+        }
+    } else {
+        StartFailure {
+            message,
+            recovery: super::Recovery::Unreached,
+        }
+    }
+}
 /// An account switch whose connection failed before its request was
 /// written. Nothing was asked of the daemon, so the conversation it would
 /// have moved is untouched whatever the cause, as with [`switch_unadmitted`]
@@ -2133,7 +2166,7 @@ fn restore(
         // Read-only restoration must not start a provider, nor turn a typed
         // permanent refusal into permission to repeat the same request.
         return Err(refusal.unwrap_or_else(|| StartFailure::retry(
-            "This recovery pane could not attach to an existing conversation. Its saved conversation is kept; use the pane's Start or Resume action to continue it explicitly. No exact daemon-owned conversation was available.",
+            "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; continue it from this pane when you're ready.",
         )));
     }
     if matches!(
@@ -3214,6 +3247,8 @@ impl ClientHandle {
                 |error| {
                     if unasked {
                         switch_unasked(error)
+                    } else if intent == Intent::RestoreExisting {
+                        attach_unasked(error, expected.is_some())
                     } else {
                         connect_failure(error, expected.is_some())
                     }

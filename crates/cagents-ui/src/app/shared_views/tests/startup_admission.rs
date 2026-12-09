@@ -546,6 +546,7 @@ fn model(
                 title_source: Default::default(),
                 ordinal: 1,
                 checkout: None,
+                internal: false,
             })
             .collect(),
         views: vec![View::empty(active), view],
@@ -703,6 +704,37 @@ fn visible_text(app: &Cagents, card: CardId) -> String {
     element_text(app.chat_view(card))
 }
 
+/// Each button `card`'s chat draws, by its accessible name, and whether it
+/// can be pressed.
+fn accessible_buttons(app: &Cagents, card: CardId) -> Vec<(String, bool)> {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    use iced_accessibility::accesskit::Role;
+    let mut element = app.chat_view(card);
+    let renderer = crate::app::tests::headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(
+            cosmic::iced::Size::ZERO,
+            cosmic::iced::Size::new(900.0, 980.0),
+        ),
+    );
+    let accessible = element.as_widget().a11y_nodes(
+        Layout::new(&node),
+        &tree,
+        cosmic::iced::mouse::Cursor::Unavailable,
+    );
+    accessible
+        .root()
+        .iter()
+        .chain(accessible.children())
+        .map(iced_accessibility::A11yNode::node)
+        .filter(|node| node.role() == Role::Button)
+        .filter_map(|node| Some((node.label()?.to_owned(), !node.is_disabled())))
+        .collect()
+}
+
 fn element_text(mut element: cosmic::Element<'_, Message>) -> String {
     use cosmic::iced::advanced::{
         Layout, layout,
@@ -757,8 +789,13 @@ fn retired_cached_draft_stays_readable_and_cannot_start_provider() {
     assert!(app.chat_awaiting_admission(pane.id));
     let visible = visible_text(&app, pane.id);
     assert!(
-        visible.contains(text) && visible.contains("Copy saved draft"),
+        visible.contains(text) && visible.contains("Saved draft"),
         "{visible}"
+    );
+    let buttons = accessible_buttons(&app, pane.id);
+    assert!(
+        buttons.contains(&("Copy saved draft".to_owned(), true)),
+        "the saved draft can be copied: {buttons:?}"
     );
     assert!(
         !visible.contains("Closed in another window"),

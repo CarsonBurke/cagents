@@ -91,6 +91,10 @@ fn remote_lifecycle<T: serde::de::DeserializeOwned>(
 
 pub(super) use table::Sort;
 
+/// How tall the popover's weekly chart is, axis labels included: compact,
+/// beside the window rows it sits under.
+const POPOVER_CHART_HEIGHT: f32 = 84.0;
+
 /// How often a visible, focused window re-reads the clock and asks the
 /// schedule whether an account is due.
 const TICK: Duration = Duration::from_secs(30);
@@ -148,9 +152,6 @@ pub(super) struct State {
     /// function of the state and a test can state the time.
     now_ms: Millis,
     popover: Option<AccountId>,
-    /// Whether the open popover or menu has just answered an Escape on its
-    /// own surface, so the key reaching the window after is spent.
-    pub(super) escape_answered: bool,
     cache: Option<Cache>,
     logins: Vec<Login>,
     /// A dismissed preparation may still return a newly created pending home.
@@ -384,7 +385,6 @@ impl State {
             remote_system_homes: BTreeMap::new(),
             now_ms: now_ms(),
             popover: None,
-            escape_answered: false,
             cache,
             logins: Vec::new(),
             cancelled_code_preparations: BTreeSet::new(),
@@ -517,7 +517,12 @@ impl State {
     fn referred_name(&self, account: &AccountState) -> String {
         let name = self.name(account, false);
         if account.account.is_system() && self.registry.label(&account.account).is_none() {
-            format!("System default ({name})")
+            let own = format!("{}'s own login", probe::cli_name(account.account.provider));
+            if name == own {
+                name
+            } else {
+                format!("{own} ({name})")
+            }
         } else {
             name
         }
@@ -559,7 +564,9 @@ impl State {
             return format!("{} · {hint}", account.name());
         }
         if account.account.is_system() {
-            "System default".into()
+            // Named for its CLI rather than as a "default", which another
+            // account may be.
+            format!("{}'s own login", probe::cli_name(account.account.provider))
         } else if let Some(number) = self.unnamed_number(account) {
             format!("{} account {number}", account.name())
         } else {
@@ -757,15 +764,18 @@ impl State {
         })
     }
 
-    fn account_origin(&self, account: &AccountState) -> &'static str {
+    /// Where an account's login lives, under its name in the switcher. The
+    /// system login is named for its CLI, as the pane names it, rather than
+    /// a "default" that need not be the account new work starts on.
+    fn account_origin(&self, account: &AccountState) -> Cow<'static, str> {
         if account.account.registry_key().is_none() && !account.account.is_brokered() {
-            "System default"
+            format!("{}'s own login", probe::cli_name(account.account.provider)).into()
         } else if account.account.is_linked() {
-            "Linked account"
+            "Linked account".into()
         } else if account.account.is_brokered() {
-            "Provider account"
+            "Provider account".into()
         } else {
-            "Managed account"
+            "Managed account".into()
         }
     }
 
@@ -842,7 +852,101 @@ impl State {
         {
             self.table.link = None;
         }
+        // A provider turned off takes the reader's filter on it with it, so
+        // turning it back on later does not narrow the pane by surprise.
+        if self
+            .table
+            .filter
+            .is_some_and(|provider| !self.uses(provider))
+        {
+            self.table.filter = None;
+        }
         true
+    }
+
+    /// The account `provider` starts new work on outside a project at
+    /// `now`, where there is a choice of accounts to start on. Omp picks
+    /// between its accounts itself.
+    fn starts_new_work(&self, provider: Provider, now: Millis) -> Option<StartsNewWork> {
+        if provider == Provider::Omp
+            || self
+                .of(provider)
+                .filter(|account| table::listed(self, account))
+                .take(2)
+                .count()
+                < 2
+        {
+            return None;
+        }
+        Some(StartsNewWork {
+            account: self.new_work_account(provider, now).id(),
+            automatic: self.registry.automatic(provider),
+        })
+    }
+
+    /// The account `provider` starts new work on outside a project at
+    /// `now`: the default, or while cagents chooses, the account it has
+    /// moved to once the default ran out.
+    fn new_work_account(&self, provider: Provider, now: Millis) -> Account {
+        let preferred = self.registry.default_account(provider, self.homes.as_ref());
+        let preferred = self
+            .account(&preferred.id())
+            .map_or(preferred.clone(), |state| state.account.clone());
+        if self.registry.automatic(provider) {
+            self.automatic_alternate(&preferred, now)
+                .unwrap_or(preferred)
+        } else {
+            preferred
+        }
+    }
+
+    /// The account automatic switching moves to from `current` at `now`,
+    /// once `current` reports exhaustion. Alternatives need current
+    /// successful quota evidence and a nonconflicting identity.
+    fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
+        let source = self.account(&current.id())?;
+        if !source
+            .usage()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
+        {
+            return None;
+        }
+        self.of(current.provider)
+            .filter(|candidate| {
+                candidate.id != source.id
+                    && candidate.usage().present
+                    && candidate.usage().failure.is_none()
+            })
+            .filter(|candidate| self.login_conflict(candidate).is_none())
+            .filter(|candidate| {
+                !candidate
+                    .account
+                    .registry_key()
+                    .is_some_and(|key| self.registry.is_archived(key))
+            })
+            .filter(|candidate| {
+                candidate
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| account::routing::available(snapshot, now))
+            })
+            .max_by(|left, right| {
+                let allowance = |candidate: &AccountState| {
+                    candidate
+                        .usage()
+                        .snapshot
+                        .as_ref()
+                        .and_then(UsageSnapshot::binding_window)
+                        .map_or(1.0, UsageWindow::left)
+                };
+                allowance(left)
+                    .total_cmp(&allowance(right))
+                    .then_with(|| right.id.cmp(&left.id))
+            })
+            .map(|candidate| candidate.account.clone())
     }
 
     /// Whether `account` is listed, rather than archived.
@@ -1617,6 +1721,11 @@ pub enum Action {
     AddMenu(bool),
     OwnCodexConfig(bool),
     Sort(Sort),
+    /// Shows one provider's accounts alone, or every provider's with
+    /// `None`.
+    Filter(Option<Provider>),
+    /// How far back and ahead the pooled charts reach.
+    ChartRange(forecast::ChartRange),
 }
 
 impl Action {
@@ -1679,6 +1788,8 @@ impl Action {
                 | Self::AddMenu(true)
                 | Self::OwnCodexConfig(_)
                 | Self::Sort(_)
+                | Self::Filter(_)
+                | Self::ChartRange(_)
         )
     }
 }
@@ -1696,10 +1807,7 @@ fn store_live(
     catalogs: Vec<(Provider, CatalogObservation)>,
 ) {
     for (account, entry) in entries {
-        let Some(key) = account.cache_key() else {
-            continue;
-        };
-        if let Err(error) = cache.store(&key, entry) {
+        if let Err(error) = cache.store_account(&account, entry) {
             tracing::debug!(%error, "live account usage could not be cached");
         }
     }
@@ -2455,6 +2563,28 @@ fn window_row_at(
     }
 }
 
+/// The account new work starts on, for its tag in the pane and switcher.
+pub(super) struct StartsNewWork {
+    account: AccountId,
+    /// Whether cagents chooses it, and moves on once it runs out, rather
+    /// than the reader having set it as the default.
+    automatic: bool,
+}
+
+impl StartsNewWork {
+    /// `id`'s tag and what it means, if new work starts on it.
+    pub(super) fn tag(&self, id: &AccountId) -> Option<(&'static str, &'static str)> {
+        (&self.account == id).then_some(if self.automatic {
+            (
+                "Used for new chats",
+                "New conversations start on this account until it runs out; then cagents picks another. Set an account as the default to stay on it.",
+            )
+        } else {
+            ("Default", "New conversations start on this account.")
+        })
+    }
+}
+
 /// What a conversation's footer shows of the account it runs on: the
 /// allowance the account has least of, as a ring in place of an avatar, and
 /// every window and limit reset behind it in words.
@@ -2992,6 +3122,7 @@ struct Choice {
 
 impl ProviderChoices {
     fn of(state: &State, provider: Provider, display: AccountUsageDisplay) -> Self {
+        let starts = state.starts_new_work(provider, state.now_ms);
         let mut choices = Self {
             provider,
             accounts: Vec::new(),
@@ -3047,8 +3178,8 @@ impl ProviderChoices {
                 }
                 _ => {}
             }
-            if state.registry.is_default(&account.account) {
-                detail.push("Default".into());
+            if let Some((label, _)) = starts.as_ref().and_then(|starts| starts.tag(&account.id)) {
+                detail.push(label.into());
             }
             choices.accounts.push(Choice {
                 id: account.id.clone(),
@@ -3553,17 +3684,30 @@ impl Cagents {
             .accounts
             .iter()
             .filter(|account| !account.account.is_brokered())
-            .map(|account| forecast::Input {
-                id: account.id.clone(),
-                account: account.account.clone(),
-                snapshot: account.usage().snapshot.clone(),
-                listed: table::listed(state, account),
+            .map(|account| {
+                let usage = account.usage();
+                forecast::Input {
+                    id: account.id.clone(),
+                    name: state.display_name(account),
+                    account: account.account.clone(),
+                    snapshot: usage.snapshot.clone(),
+                    listed: table::listed(state, account),
+                    enabled: usage.present
+                        && state.listed(account)
+                        && state.login_conflict(account).is_none(),
+                    signed_in: usage.present
+                        && usage
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.status != UsageStatus::NeedsLogin),
+                }
             })
             .collect();
         let previous = state.forecasts.clone();
+        let range = state.table.range;
         cosmic::task::future(async move {
             let forecasts = tokio::task::spawn_blocking(move || {
-                forecast::compute(inputs, &cache, &previous, now_ms())
+                forecast::compute(inputs, &cache, &previous, now_ms(), range)
             })
             .await
             .unwrap_or_default();
@@ -4645,7 +4789,7 @@ impl Cagents {
                 stored.chain(self.refresh_forecasts())
             }
             Action::Escape(opener) => {
-                self.account_ui.escape_answered = true;
+                self.escape_answered = true;
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {
@@ -5311,6 +5455,17 @@ impl Cagents {
             Action::Sort(sort) => {
                 self.account_ui.table.sort = sort;
                 Task::none()
+            }
+            Action::Filter(provider) => {
+                self.account_ui.table.filter = provider;
+                Task::none()
+            }
+            Action::ChartRange(range) => {
+                if self.account_ui.table.range == range {
+                    return Task::none();
+                }
+                self.account_ui.table.range = range;
+                self.refresh_forecasts()
             }
         }
     }
@@ -6805,21 +6960,49 @@ impl Cagents {
         })
     }
 
+    /// The account of `provider` with the most to spare, where the reader
+    /// leaves the choice to cagents: the provider has no default account and
+    /// the pane's project chose none.
+    pub(super) fn most_to_spare(&self, provider: Provider) -> Option<&forecast::NextUp> {
+        let registry = &self.account_ui.registry;
+        if !registry.automatic(provider)
+            || self.accounts_project().is_some_and(|(_, _, repository)| {
+                registry.project_choice(repository, provider).is_some()
+            })
+        {
+            return None;
+        }
+        // The forecast is a tick old at most; an account archived or found
+        // in conflict since then is no longer one work can start on.
+        let state = &self.account_ui;
+        state.forecasts.next_up.get(&provider).filter(|next| {
+            state.account(&next.account).is_some_and(|account| {
+                table::listed(state, account)
+                    && state.listed(account)
+                    && state.login_conflict(account).is_none()
+            })
+        })
+    }
+
+    /// Which of `provider`'s accounts new work started from the pane's
+    /// project, or outside one, starts on, and whether the reader chose it
+    /// or cagents does. None where the project's own choice decides, which
+    /// the pane tags "This project".
+    pub(super) fn starts_new_work(&self, provider: Provider) -> Option<StartsNewWork> {
+        let registry = &self.account_ui.registry;
+        if registry.automatic(provider)
+            && self.accounts_project().is_some_and(|(_, _, repository)| {
+                registry.project_choice(repository, provider).is_some()
+            })
+        {
+            return None;
+        }
+        self.account_ui.starts_new_work(provider, now_ms())
+    }
+
     /// The account `provider` starts new work on outside a project.
     pub(super) fn default_account(&self, provider: Provider) -> Account {
-        let preferred = self
-            .account_ui
-            .registry
-            .default_account(provider, self.account_ui.homes.as_ref());
-        let preferred = self
-            .account_ui
-            .account(&preferred.id())
-            .map_or(preferred.clone(), |state| state.account.clone());
-        if self.account_ui.registry.automatic(provider) {
-            self.automatic_account(&preferred).unwrap_or(preferred)
-        } else {
-            preferred
-        }
+        self.account_ui.new_work_account(provider, now_ms())
     }
 
     pub(super) fn automatic_accounts_for_directory(
@@ -6841,51 +7024,7 @@ impl Cagents {
     /// Keep an account until the provider reports exhaustion. Alternatives
     /// need current successful quota evidence and a nonconflicting identity.
     pub(super) fn automatic_account(&self, current: &Account) -> Option<Account> {
-        let now = now_ms();
-        let source = self.account_ui.account(&current.id())?;
-        if !source
-            .usage()
-            .snapshot
-            .as_ref()
-            .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
-        {
-            return None;
-        }
-        self.account_ui
-            .of(current.provider)
-            .filter(|candidate| {
-                candidate.id != source.id
-                    && candidate.usage().present
-                    && candidate.usage().failure.is_none()
-            })
-            .filter(|candidate| self.account_ui.login_conflict(candidate).is_none())
-            .filter(|candidate| {
-                !candidate
-                    .account
-                    .registry_key()
-                    .is_some_and(|key| self.account_ui.registry.is_archived(key))
-            })
-            .filter(|candidate| {
-                candidate
-                    .usage()
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| account::routing::available(snapshot, now))
-            })
-            .max_by(|left, right| {
-                let allowance = |candidate: &AccountState| {
-                    candidate
-                        .usage()
-                        .snapshot
-                        .as_ref()
-                        .and_then(UsageSnapshot::binding_window)
-                        .map_or(1.0, UsageWindow::left)
-                };
-                allowance(left)
-                    .total_cmp(&allowance(right))
-                    .then_with(|| right.id.cmp(&left.id))
-            })
-            .map(|candidate| candidate.account.clone())
+        self.account_ui.automatic_alternate(current, now_ms())
     }
 
     /// The longest known worktree or repository root containing `directory`
@@ -7390,6 +7529,10 @@ impl Cagents {
     ) -> Element<'a, Message> {
         let mode = self.settings.account_usage_display;
         let state = &self.account_ui;
+        // The account the pane names as having the most to spare, so the
+        // two agree.
+        let next_up = self.most_to_spare(provider);
+        let starts = self.starts_new_work(provider);
         let rows: Vec<Element<'a, Message>> = state
             .of(provider)
             .filter(|account| state.shown_in_switcher(account))
@@ -7427,16 +7570,57 @@ impl Cagents {
                     None if !account.usage().present => ("Unavailable".to_owned(), ChipTone::Stale),
                     None => (summary.text, summary.tone),
                 };
+                let name: Element<'a, Message> =
+                    crate::ui_controls::fade_text(state.display_name(account).to_owned())
+                        .edge(crate::ui_controls::FadeEdge::Middle)
+                        .width(Length::Fill)
+                        .into();
+                // Which account new work starts on, and which has the most
+                // to spare, each named the same as in the pane, so the two
+                // are not mistaken for one another.
+                let mut tags = Vec::new();
+                if let Some((label, why)) =
+                    starts.as_ref().and_then(|starts| starts.tag(&account.id))
+                {
+                    tags.push(crate::interaction::tooltip(
+                        design::caption(label).wrapping(cosmic::iced::widget::text::Wrapping::None),
+                        why,
+                    ));
+                }
+                if let Some(next) = next_up.filter(|next| next.account == account.id) {
+                    // Why, as the pane's caption says it, so the tag does
+                    // not sit unexplained above a forecast that runs the
+                    // account out.
+                    tags.push(crate::interaction::tooltip(
+                        design::caption("Most to spare")
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                        next.caption(state.forecasts.accounts.get(&account.id)),
+                    ));
+                }
+                let name = if tags.is_empty() {
+                    name
+                } else {
+                    widget::row::with_children(
+                        std::iter::once(name).chain(tags).collect::<Vec<_>>(),
+                    )
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
                 items.push(
                     widget::column::with_children(vec![
-                        crate::ui_controls::fade_text(state.display_name(account).to_owned())
-                            .edge(crate::ui_controls::FadeEdge::Middle)
-                            .width(Length::Fill)
-                            .into(),
+                        name,
                         widget::row::with_children(vec![
-                            crate::ui_controls::FadeText::caption(
-                                state.account_origin(account).to_owned(),
-                            )
+                            crate::ui_controls::FadeText::caption({
+                                // An unnamed system login is already named
+                                // for where it lives.
+                                let origin = state.account_origin(account).into_owned();
+                                if origin == state.display_name(account) {
+                                    String::new()
+                                } else {
+                                    origin
+                                }
+                            })
                             .width(Length::Fill)
                             .into(),
                             design::caption(usage)
@@ -7611,6 +7795,15 @@ impl Cagents {
                             self.settings.account_usage_display,
                         )
                     }));
+                    if let Some(chart) = self
+                        .account_ui
+                        .forecasts
+                        .accounts
+                        .get(&account.id)
+                        .and_then(|forecast| forecast.chart.clone())
+                    {
+                        rows.push(crate::ui_controls::usage_chart(chart, POPOVER_CHART_HEIGHT));
+                    }
                     if let Some(words) = self
                         .account_ui
                         .forecasts
@@ -12189,7 +12382,7 @@ mod app_tests {
         assert_eq!(app.account_ui.account_origin(state), "Linked account");
         assert!(app.account_ui.shown_in_switcher(state));
         let system = AccountState::new(Account::system(Provider::Codex));
-        assert_eq!(app.account_ui.account_origin(&system), "System default");
+        assert_eq!(app.account_ui.account_origin(&system), "Codex's own login");
         assert_eq!(
             app.account_ui.display_name(state),
             "home-0 · expected@example.com"
@@ -14135,7 +14328,10 @@ mod app_tests {
                             assert!(previous.plan.is_some() && previous.credits.is_some());
                             assert!(state.usage().identity.is_some() && state.usage().present);
                             assert!(app.account_ui.shown_in_switcher(state));
-                            assert_eq!(app.account_ui.account_origin(state), "System default");
+                            assert_eq!(
+                                app.account_ui.account_origin(state),
+                                format!("{}'s own login", probe::cli_name(provider))
+                            );
                             assert!(app.provider_chip(provider, finished, false).is_some());
                             assert!(
                                 chip(state, "Fixture system", finished, AccountUsageDisplay::Left)

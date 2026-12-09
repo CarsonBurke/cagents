@@ -2464,9 +2464,9 @@ impl Acp {
                     name.clone()
                 },
                 description: match kind.as_str() {
-                    "allow_once" => "Allow this time",
+                    "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION,
                     "allow_always" => "Allow from now on",
-                    "reject_once" => "Refuse this time",
+                    "reject_once" => chat::ACP_REJECT_ONCE_DESCRIPTION,
                     "reject_always" => "Refuse from now on",
                     _ => "",
                 }
@@ -3864,6 +3864,32 @@ impl Adapter for Acp {
                     .any(|(option, kind)| option == action && kind.ends_with("_always")),
                 Asks::Form { .. } => false,
             })
+    }
+
+    fn plain_answer(
+        &self,
+        request: &crate::chat::Request,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        use crate::chat::PlainAnswer;
+        // An agent's option IDs are its own; their kinds say what they give.
+        let permission = self.permissions.get(&request.id)?;
+        let reading = match &permission.asks {
+            Asks::Approval(options) => {
+                let (_, kind) = options.iter().find(|(option, _)| option == action)?;
+                match kind.as_str() {
+                    "allow_once" => PlainAnswer::Allow,
+                    "reject_once" => PlainAnswer::Refuse,
+                    _ => return None,
+                }
+            }
+            Asks::Form { .. } => match action {
+                "accept" => PlainAnswer::Allow,
+                "decline" => PlainAnswer::Refuse,
+                _ => return None,
+            },
+        };
+        request.answers_alone(action).then_some(reading)
     }
 
     fn command_for_run(

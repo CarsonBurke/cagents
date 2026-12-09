@@ -91,6 +91,10 @@ pub(in crate::host::model) const VIEW_OPERATIONS: &str = "CREATE TABLE view_oper
 ) STRICT, WITHOUT ROWID";
 pub(in crate::host::model) const VIEW_OPERATIONS_BY_AGE: &str =
     "CREATE INDEX view_operations_by_age ON view_operations(applied_at_unix_ms)";
+/// Schema 50: deleting a scope cascades to its operations through this index
+/// rather than a scan of the whole retention window.
+pub(in crate::host::model) const OPERATIONS_BY_SCOPE: &str =
+    "CREATE INDEX view_operations_by_scope ON view_operations(scope)";
 /// Pane-owned rows that schema 23 points at `panes` instead of the ownership
 /// index. Their columns are unchanged.
 pub(in crate::host::model) const TERMINAL_SOURCES: &str =

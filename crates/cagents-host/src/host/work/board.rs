@@ -137,6 +137,7 @@ fn project_items(
         column: Column::InProgress,
         derived: Column::InProgress,
         pinned: false,
+        head_comparison: None,
     };
 
     if let Some(local) = project.local {
@@ -188,6 +189,8 @@ fn project_items(
             item.pull_request = worktree.branch.as_deref().and_then(|branch| {
                 pull_request_for(project, local, branch, worktree.head.as_ref())
             });
+            item.head_comparison =
+                head_comparison(local, item.head.as_ref(), item.pull_request.as_ref());
             item.linear = match &worktree.link {
                 Some(link) => Some(linked_ticket(&link.issue_id, context.tickets)),
                 None => worktree
@@ -250,6 +253,8 @@ fn project_items(
             item.comparison = branch.comparison.clone();
             item.head = Some(head);
             item.pull_request = pull_request;
+            item.head_comparison =
+                head_comparison(local, item.head.as_ref(), item.pull_request.as_ref());
             item.linear = branch_ticket(name, context.tickets);
             item.last_activity = crate::work::last_activity(
                 item.head.as_ref(),
@@ -321,6 +326,29 @@ fn pull_request_for(
                 .unwrap_or(false)
     });
     Some(project.snapshot?.to_work(pull_request, contains))
+}
+
+/// How the card's commit at `head` compares with its open pull request's
+/// head, as the scan read it.
+fn head_comparison(
+    local: &scan::Local,
+    head: Option<&Head>,
+    pull_request: Option<&PullRequest>,
+) -> Option<crate::work::HeadComparison> {
+    let pull_request =
+        pull_request.filter(|pull_request| pull_request.state == PullRequestState::Open)?;
+    let head = head?.oid.as_str();
+    if head == pull_request.head_oid {
+        return Some(crate::work::HeadComparison {
+            unpushed: Some(false),
+            unpulled: Some(false),
+        });
+    }
+    let pair = (head.to_owned(), pull_request.head_oid.clone());
+    Some(crate::work::HeadComparison {
+        unpushed: local.ancestry.get(&pair).map(|held| !held),
+        unpulled: local.behind.get(&pair).copied(),
+    })
 }
 
 /// A card with no local activity at all is dated by its pull request.
@@ -628,6 +656,35 @@ mod tests {
             !contains(&fixture),
             "the worktree is ahead of its pull request"
         );
+    }
+
+    #[test]
+    fn a_card_compares_its_commit_with_its_open_pull_request_s_head() {
+        let compared = |fixture: &Fixture| {
+            fixture
+                .board()
+                .items
+                .iter()
+                .find(|item| item.branch.as_deref() == Some("feature"))
+                .unwrap()
+                .head_comparison
+        };
+        let comparison =
+            |unpushed, unpulled| Some(crate::work::HeadComparison { unpushed, unpulled });
+        let mut fixture = fixture();
+        assert_eq!(compared(&fixture), comparison(Some(false), Some(false)));
+        // Its author pushed again: what the scan did not read is not known.
+        fixture.snapshot.pull_requests[0].head_ref_oid = "suggestion-oid".into();
+        assert_eq!(compared(&fixture), comparison(None, None));
+        let key = ("feature-oid".to_owned(), "suggestion-oid".to_owned());
+        fixture.local.ancestry.insert(key.clone(), true);
+        fixture.local.behind.insert(key.clone(), true);
+        assert_eq!(compared(&fixture), comparison(Some(false), Some(true)));
+        fixture.local.ancestry.insert(key.clone(), false);
+        assert_eq!(compared(&fixture), comparison(Some(true), Some(true)));
+        // A merged pull request is not compared.
+        fixture.snapshot.pull_requests[0].state.0 = "MERGED".into();
+        assert_eq!(compared(&fixture), None);
     }
 
     #[test]

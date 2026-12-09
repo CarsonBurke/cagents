@@ -1103,8 +1103,8 @@ mod tests {
 
     #[test]
     fn unacknowledged_sqlite_journal_survives_actual_store_drop() {
-        let store = super::super::super::Store::new().unwrap();
-        let directory = store.directory().to_owned();
+        let mut store = super::super::super::Store::new().unwrap();
+        let directory = store.retained_directory().unwrap().to_owned();
         struct Cleanup(std::path::PathBuf);
         impl Drop for Cleanup {
             fn drop(&mut self) {
@@ -1154,9 +1154,10 @@ mod tests {
 
     #[test]
     fn checked_retirement_fences_mutation_and_allows_delayed_reader_store_drop() {
-        let store = std::rc::Rc::new(super::super::super::Store::new().unwrap());
+        let mut store = super::super::super::Store::new().unwrap();
+        let directory = store.retained_directory().unwrap().to_owned();
+        let store = std::rc::Rc::new(store);
         let reader = store.clone();
-        let directory = store.directory().to_owned();
         let mut journal = Journal::open(&directory).unwrap();
         let update = Update::Attention(crate::notifications::Evidence {
             key: "durably-committed".into(),

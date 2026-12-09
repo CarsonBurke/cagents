@@ -25,7 +25,7 @@ use super::{Glyph, Id, Labels, PullRequestKey, Repository};
 use crate::model::{CardId, ChannelId, ProjectId, WorktreeId};
 use crate::sidebar::{AttentionSummary, Revisioned, SidebarProject, SidebarPullRequest};
 use crate::ui_controls::WorktreePullRequestState;
-use crate::work::{CheckOutcome, CheckState, ConversationPullRequest, Relation, Review};
+use crate::work::{CheckOutcome, Relation, Review};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
@@ -75,47 +75,10 @@ impl Details {
             read_at: None,
         }
     }
-
-    /// What the inspector's list says of `row`, read at `read_at`.
-    pub(crate) fn of_conversation(row: &ConversationPullRequest, read_at: Option<u64>) -> Self {
-        let Some(pull_request) = &row.pull_request else {
-            return Self::default();
-        };
-        let checks = pull_request
-            .checks
-            .filter(|counts| counts.outcome().is_some());
-        let failing = checks
-            .filter(|counts| counts.failed == 1)
-            .and_then(|_| {
-                row.checks
-                    .iter()
-                    .find(|check| check.state == CheckState::Failed)
-            })
-            .map(|check| FailingCheck {
-                name: check.name.clone(),
-                url: (!check.url.is_empty()).then(|| check.url.clone()),
-            });
-        Self {
-            author: None,
-            head: None,
-            base: None,
-            updated_at: timestamp(&pull_request.updated_at),
-            checks: checks.map(|counts| Checks::Counted { counts, failing }),
-            review: pull_request.review,
-            merges_cleanly: None,
-            size: row.diff.map(|diff| Size {
-                additions: diff.additions,
-                deletions: diff.deletions,
-                files: None,
-            }),
-            relation: Some(row.relation).filter(|relation| relation.worked_on()),
-            read_at,
-        }
-    }
 }
 
 /// An RFC 3339 time as Unix milliseconds.
-fn timestamp(text: &str) -> Option<u64> {
+pub(super) fn timestamp(text: &str) -> Option<u64> {
     let at = text.parse::<jiff::Timestamp>().ok()?;
     u64::try_from(at.as_millisecond()).ok()
 }
@@ -681,7 +644,7 @@ mod tests {
     use super::super::{Board, Inspected, Tooled, pull_request};
     use super::*;
     use crate::sidebar::{CheckStatus, PullRequestSize, SidebarCard, SidebarChannel};
-    use crate::work::{Check, ConversationPullRequests, DiffStat, PullRequestState};
+    use crate::work::{Check, CheckState, ConversationPullRequests, DiffStat, PullRequestState};
 
     const CONVERSATION: crate::model::TerminalId =
         crate::model::TerminalId::from_uuid(uuid::Uuid::from_u128(1));

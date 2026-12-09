@@ -6,7 +6,9 @@ mod observation_retry;
 mod owned_late_decision;
 mod pane_move;
 mod resume;
+pub(in crate::host) use resume::confirmed_conversation;
 mod retained_automation;
+pub(in crate::host) use retained_automation::isolated_retained;
 mod transcript;
 mod working_directory;
 
@@ -175,9 +177,15 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+if [ -e "$HOME/../runtime-settings" ]; then
+  confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
+fi
 while IFS= read -r frame; do
   case "$frame" in
     *'"type":"control_request"'*)
+      if [ -e "$HOME/../runtime-settings" ]; then
+        printf '%s\n' "$frame" >> "$HOME/../settings-frames"
+      fi
       case "$frame" in
         *'"subtype":"interrupt"'*)
           printf 'interrupt\n' >> "$HOME/../interrupts"
@@ -195,7 +203,17 @@ while IFS= read -r frame; do
       esac
       id=${frame#*'"request_id":"'}
       id=${id%%'"'*}
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$confirmed"
+      result=$confirmed
+      if [ -e "$HOME/../compact-provider" ]; then
+        result='{"commands":[{"name":"compact","builtin":true}]}'
+      fi
+      if [ -e "$HOME/../runtime-settings" ]; then
+        case "$frame" in
+          *'"subtype":"initialize"'*) ;;
+          *) result='{}' ;;
+        esac
+      fi
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$result"
       ;;
     *'"type":"control_response"'*)
       # The answer to a permission request raised below finishes its turn;
@@ -223,12 +241,24 @@ while IFS= read -r frame; do
       ;;
     *'"type":"user"'*)
       n=$((n + 1))
+      if [ -e "$HOME/../runtime-settings" ]; then
+        printf 'first prompt\n' >> "$HOME/../settings-frames"
+      fi
       printf 'prompt\n' >> "$HOME/../prompts"
       if [ -e "$HOME/../capture-user-frames" ]; then
         printf '%s\n' "$frame" >> "$HOME/../user-frames"
       fi
       # Read the prompt, then exit cleanly without a result.
       [ ! -e "$HOME/../exit-before-result" ] || exit 0
+      case "$frame" in
+        *'"/compact"'*)
+          if [ -e "$HOME/../compact-provider" ]; then
+            printf 'compact\n' >> "$HOME/../compactions"
+            printf '{"type":"system","subtype":"status","status":"compacting"}\n'
+            printf '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual"}}\n'
+          fi
+          ;;
+      esac
       case "$frame" in
         # Records the order queued work reaches the provider; carrying on
         # a turn an update stopped comes first, as 0.
@@ -279,6 +309,9 @@ while IFS= read -r frame; do
           ;;
       esac
       case "$frame" in
+        *START_DETACHED_WORK*)
+          /usr/bin/setsid /bin/sh -c 'printf "%s\n" "$$" > "$1"; exec sleep 30' fixture "$HOME/../detached-pid" </dev/null >/dev/null 2>&1 &
+          ;;
         *BACKGROUND_PERMISSION*)
           # A background subagent asks, then the main turn ends without it.
           printf '{"type":"control_request","request_id":"background-%s","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tool-%s","input":{"command":"true"}}}\n' "$n" "$n"
@@ -1972,7 +2005,7 @@ pub(in crate::host) fn fixture() -> (SharedHost, Submit, std::path::PathBuf) {
     )
 }
 
-fn settled(host: &SharedHost, run: RunId) -> Run {
+pub(in crate::host) fn settled(host: &SharedHost, run: RunId) -> Run {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let run = registry(host)

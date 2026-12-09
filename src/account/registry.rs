@@ -15,6 +15,8 @@
 //! windows never lose each other's changes and a reader never sees half a
 //! file.
 
+pub use super::remote::Restored;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -1203,19 +1205,6 @@ impl Drop for RestoreProbe {
     }
 }
 
-/// What restoring an unregistered home recorded.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Restored {
-    /// The home is listed again under its original key.
-    Listed,
-    /// Its login is the one this account already uses, so the home was
-    /// recorded archived: hidden from new work, but its saved conversations
-    /// still resume.
-    Archived { duplicate_of: AccountId },
-    /// Another window or command restored or registered it first.
-    AlreadyRegistered,
-}
-
 /// Keep this lease only across the child-spawn step, never a provider turn or
 /// handshake. Removal uses the same lifecycle lock before forgetting a home.
 pub struct LaunchAccountLease {
@@ -1854,11 +1843,10 @@ impl Store {
         read(&self.path())
     }
 
-    /// Reads the list for the restore sweep and repairs missing markers for
-    /// releases saved by earlier versions or interrupted before marking.
-    /// Keep the lock through marking so an actual registration takes
-    /// precedence over an old release record. Marker failures can be retried
-    /// on the next pass without preventing restoration of other homes.
+    /// Repairs missing markers for releases saved by earlier versions or
+    /// interrupted before marking. Keep the lock through marking so a current
+    /// registration takes precedence over an old release record. The next
+    /// maintenance pass can retry failed writes.
     #[cfg(feature = "host")]
     pub fn load_for_restore(&self, homes: &Homes) -> io::Result<Registry> {
         let _lock = self.lock()?;

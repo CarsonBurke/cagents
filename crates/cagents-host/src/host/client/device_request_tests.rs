@@ -112,6 +112,94 @@ fn terminal_transcript_path_comes_from_the_negotiated_daemon() {
     }
 }
 
+#[test]
+fn a_project_open_withdrawn_while_it_waits_for_the_registry_is_not_applied() {
+    use crate::terminal_ipc::{
+        ClientEnvelope, ServerEnvelope, ServerMessage, read_frame, write_frame,
+    };
+    use crate::{model::ProjectKind, workspace_model::ModelEdit};
+    use std::{os::unix::net::UnixStream, thread};
+
+    let root = tempfile::tempdir().unwrap();
+    let host = fixture();
+    host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&root.path().join("model.sqlite3")).unwrap(),
+    );
+    let proof = host.lock().unwrap().proof().clone();
+    for (client, withdraw) in [(11, true), (12, false)] {
+        let repository = root.path().join(format!("project-{client}"));
+        let (mut stream, peer) = UnixStream::pair().unwrap();
+        stream
+            .set_read_timeout(Some(super::HANDSHAKE_TIMEOUT))
+            .unwrap();
+        let daemon = Arc::clone(&host);
+        let server = thread::spawn(move || super::serve(peer, client, daemon));
+        let envelope = |request_id, proof, request| ClientEnvelope {
+            version: crate::terminal_ipc::PROTOCOL_VERSION,
+            request_id,
+            proof,
+            request,
+        };
+        write_frame(
+            &mut stream,
+            &envelope(
+                1,
+                None,
+                ClientRequest::Connect {
+                    expected_host: Some(proof.clone()),
+                    resume: Vec::new(),
+                },
+            ),
+        )
+        .unwrap();
+        let _: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+        // The registry is busy with other work, so the open waits for it
+        // after the daemon has admitted it.
+        let writer = super::super::workspace::writer(&host).unwrap();
+        let busy = writer.lock().unwrap();
+        write_frame(
+            &mut stream,
+            &envelope(
+                2,
+                Some(proof.clone()),
+                ClientRequest::ApplyWorkspaceEdit {
+                    edit: ModelEdit::OpenProject {
+                        repository: repository.clone(),
+                        name: "Project".into(),
+                        kind: ProjectKind::Folder,
+                    },
+                },
+            ),
+        )
+        .unwrap();
+        if withdraw {
+            // As a window does when its user cancels the open.
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        drop(busy);
+        if !withdraw {
+            let reply: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+            assert_eq!(reply.request_id, Some(2));
+            assert!(
+                !matches!(reply.message, ServerMessage::Error(_)),
+                "{:?}",
+                reply.message
+            );
+        }
+        drop(stream);
+        server.join().unwrap();
+        let opened = writer
+            .lock()
+            .unwrap()
+            .model()
+            .unwrap()
+            .projects
+            .iter()
+            .any(|project| project.repository == repository);
+        assert_eq!(opened, !withdraw, "withdrawn: {withdraw}");
+    }
+}
+
 fn invalid_removal(root: &Path) -> ClientRequest {
     let source = GitHubRepoKey::new("github.com", None, "fixture", "repository").unwrap();
     ClientRequest::DeviceOperation {

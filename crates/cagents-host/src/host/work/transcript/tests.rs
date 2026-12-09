@@ -298,7 +298,20 @@ fn the_conversation_work_fixture_reads_as_its_documented_work() {
             (pushed("feat/cache-metrics"), Relation::Pushed),
             (Reference::Number(35), Relation::Updated),
             (edited("locale-notes/docs"), Relation::Edited),
+            (Reference::Number(47), Relation::Mentioned),
+            (
+                Reference::Branch {
+                    repository: None,
+                    name: "pr-47-rework".into(),
+                },
+                Relation::CheckedOut
+            ),
+            (edited("page-rework/src"), Relation::Edited),
             (pull_request(41), Relation::Mentioned),
+            (
+                bare(47, std::slice::from_ref(&repository)),
+                Relation::Mentioned
+            ),
         ]
     );
 }

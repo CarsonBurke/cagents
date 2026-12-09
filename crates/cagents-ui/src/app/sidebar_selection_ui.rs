@@ -957,6 +957,7 @@ impl Cagents {
     fn group_cascade(&self, dialog: &Dialog) -> (Option<String>, Cow<'static, str>) {
         match dialog.kind() {
             SelectionRow::Project(_) => {
+                let internal = self.internal_channels();
                 let channels = dialog
                     .targets
                     .iter()
@@ -968,7 +969,9 @@ impl Cagents {
                         self.durable
                             .channels
                             .iter()
-                            .filter(|channel| channel.project_id == id)
+                            .filter(|channel| {
+                                channel.project_id == id && !internal.contains(&channel.id)
+                            })
                             .count()
                     })
                     .sum::<usize>();

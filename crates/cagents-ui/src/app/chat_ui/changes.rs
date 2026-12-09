@@ -8,6 +8,8 @@ use crate::chat::{FileChangeKey, FileChangeSource, FilePatchCursor};
 static NEXT_REVIEW_REQUEST: AtomicU64 = AtomicU64::new(1);
 /// Shown when the agent's process was too busy to answer a query in time.
 const UNANSWERED: &str = "The agent was too busy to answer. Refresh again in a moment.";
+/// Why the reported edits can't be read again: no running agent answers.
+const UNREADABLE: &str = "The agent isn't connected";
 
 #[derive(Default)]
 pub(super) struct State {
@@ -363,17 +365,23 @@ impl Runtime {
         let mut heading: Vec<Element<'_, Message>> = Vec::new();
         if narrow && self.changes.selected.is_some() {
             heading.push(
-                crate::ui_controls::button::quiet("Back to files")
-                    .on_press(action(Action::ChangeBack(target)))
-                    .into(),
+                crate::ui_controls::icon_button(
+                    crate::ui_controls::Icon::ChevronLeft,
+                    "Back to files",
+                )
+                .on_press(action(Action::ChangeBack(target)))
+                .into(),
             );
         }
         heading.push(design::heading("Files changed").width(Length::Fill).into());
         heading.push(
-            crate::ui_controls::button::quiet("Close")
-                .id(card_control_id(target.card, "chat-changes-close"))
-                .on_press(action(Action::ChangesPicker(target, false)))
-                .into(),
+            crate::ui_controls::icon_button(
+                crate::ui_controls::Icon::Close,
+                crate::interaction::RichTip::new("Close files changed").shortcut("Escape"),
+            )
+            .id(card_control_id(target.card, "chat-changes-close"))
+            .on_press(action(Action::ChangesPicker(target, false)))
+            .into(),
         );
         let mut rows: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(heading)
@@ -509,9 +517,13 @@ impl Runtime {
             let after = summary.files.last().map(|file| file.key.clone());
             files.push(
                 widget::row::with_children(vec![
-                    crate::ui_controls::button::quiet("Refresh files")
-                        .on_press_maybe(readable.then(|| action(Action::ChangeFiles(target, None))))
-                        .into(),
+                    crate::ui_controls::icon_button(
+                        crate::ui_controls::Icon::Refresh,
+                        "Refresh files",
+                    )
+                    .on_press_maybe(readable.then(|| action(Action::ChangeFiles(target, None))))
+                    .disabled_reason(UNREADABLE)
+                    .into(),
                     crate::ui_controls::button::quiet("More files")
                         .on_press_maybe(
                             (readable && summary.has_more)
@@ -596,19 +608,34 @@ impl Runtime {
         let Some(key) = &self.changes.selected else {
             return design::caption("Choose a file to review its reported edits.").into();
         };
-        let mut rows: Vec<Element<'_, Message>> = vec![
-            design::body(&key.path).font(iced::Font::MONOSPACE).into(),
-            design::caption(self.change_source(key)).into(),
-        ];
-        if let Some(path) = self.changes.resolved_path.as_deref() {
-            rows.push(
-                crate::ui_controls::button::quiet("Open file")
-                    .on_press(action(Action::OpenChangedFile(target, PathBuf::from(path))))
+        let path = design::body(&key.path)
+            .font(iced::Font::MONOSPACE)
+            .width(Length::Fill);
+        let mut rows: Vec<Element<'_, Message>> = match self.changes.resolved_path.as_deref() {
+            Some(resolved) => vec![
+                widget::row::with_children(vec![
+                    path.into(),
+                    crate::ui_controls::icon_button(
+                        crate::ui_controls::Icon::OpenFile,
+                        "Open file",
+                    )
+                    .on_press(action(Action::OpenChangedFile(
+                        target,
+                        PathBuf::from(resolved),
+                    )))
                     .into(),
-            );
-        } else {
-            rows.push(design::caption("The file location was not reported.").into());
-        }
+                ])
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .into(),
+                design::caption(self.change_source(key)).into(),
+            ],
+            None => vec![
+                path.into(),
+                design::caption(self.change_source(key)).into(),
+                design::caption("The file location was not reported.").into(),
+            ],
+        };
         let page = self.changes.page();
         if self
             .changes
@@ -659,6 +686,7 @@ impl Runtime {
                                     patch_view::Options {
                                         width,
                                         theme: self.syntax_theme,
+                                        sides: patch_view::Sides::Change,
                                     },
                                     move |event| action(Action::ChangePatchView(target, event)),
                                     patch_view::plain,
@@ -683,6 +711,7 @@ impl Runtime {
                                 } else {
                                     "Copy patch"
                                 })
+                                .icon(crate::ui_controls::Icon::Copy)
                                 .on_press(action(Action::CopyLiteral(patch.diff.clone())))
                                 .into(),
                             );

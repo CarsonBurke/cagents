@@ -69,8 +69,11 @@ pub(in crate::app) struct Context {
     pub(in crate::app) pull_request: Option<u64>,
 }
 
+/// Which command a run is of, and how far it has got.
+pub(super) type Step = (Uuid, std::mem::Discriminant<Stage>);
+
 #[derive(Debug)]
-enum Stage {
+pub(super) enum Stage {
     Asking(Option<String>),
     Running,
     /// Started, with where it went and why, named when it arrived.
@@ -129,6 +132,10 @@ pub(in crate::app) struct Flow {
 }
 
 impl Flow {
+    pub(super) fn step(&self) -> Step {
+        (self.command.id, std::mem::discriminant(&self.stage))
+    }
+
     fn new(command: Chosen, context: Context) -> Self {
         let subject = match (command.accepts, context.pull_request) {
             (Accepts::PullRequest, Some(number)) => number.to_string(),
@@ -444,7 +451,7 @@ impl Cagents {
         }
         if self.palette.query.is_none() {
             self.chrome_ui.close();
-            self.palette.query = Some("/".into());
+            self.palette.open_page("/".into());
             self.palette.move_pane = None;
             self.refresh_palette();
         }
@@ -835,6 +842,15 @@ impl Cagents {
             && modifiers.is_empty()
             && !captured
         {
+            // An Enter held from the step before, which may have been the
+            // palette entry that started the run, takes no action here.
+            let page = self.palette.page();
+            if !self
+                .held_key
+                .admits(event, held_key::Surface::Palette(page))
+            {
+                return Some((Task::none(), Projection::Unchanged));
+            }
             let task = match self.command_run_primary() {
                 Some(action) => self.update_command_run(action),
                 None if matches!(flow.stage, Stage::Done(..)) => {

@@ -2,12 +2,12 @@
 //! This proves one predecessor closed; ordinary launch/account and concurrent
 //! conversation admission still run for the new pane and its new writer.
 use super::{Handle, Provider, Session, SharedHost};
-use crate::chat::protocol::SetupError;
+use crate::chat::protocol::{SetupError, claude::ResumeSettings};
 use crate::{
     account::scope::LaunchAccountScope,
     daemon::holder_registry::{OriginalRole, Record},
-    host::model::{ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
-    model::{HostSessionProof, TerminalId},
+    host::model::{ActorCensus, ArchivedHistory, NativeActorOwnership, NativeActorRetirement},
+    model::HostSessionProof,
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
 
@@ -27,6 +27,77 @@ fn same_scope(left: &LaunchAccountScope, right: &LaunchAccountScope) -> bool {
         && left.canonical_home == right.canonical_home
         && left.device == right.device
         && left.inode == right.inode
+}
+
+/// A prepared successor carries the same issued recipe. Get its private
+/// overlay from the authenticated final receipt of the closest predecessor
+/// that confirmed this exact conversation and selected this physical home.
+pub(super) fn settings_for_successor(
+    host: &SharedHost,
+    session: &Session,
+    launch: &crate::chat::Launch,
+    proof: &HostSessionProof,
+) -> Result<Option<ResumeSettings>, SetupError> {
+    if !crate::chat::is_unstarted_resume_successor(session) {
+        return Ok(None);
+    }
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return Ok(None);
+    };
+    let predecessors = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_predecessors(session.id)
+        .map_err(SetupError::Unavailable)?;
+    for predecessor in predecessors {
+        let owners = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_actor_owners_of(predecessor)
+            .map_err(SetupError::Unavailable)?;
+        for (owner, retired) in owners.into_iter().rev() {
+            if !retired || owner.boot != proof.boot_id {
+                continue;
+            }
+            let crate::chat::runtime::RetirementInspection::Verified(verified) =
+                Handle::inspect_retained_retirement(&owner, proof)
+                    .map_err(SetupError::Unavailable)?
+            else {
+                continue;
+            };
+            let receipt = verified.receipt();
+            if !receipt.installed
+                || receipt.confirmed_session != session.launch.session_id
+                || !std::iter::once(&receipt.source)
+                    .chain(&receipt.previous_sources)
+                    .any(|source| crate::chat::is_retained_resume_successor(source, session))
+            {
+                continue;
+            }
+            if verified.claude_settings().is_some() {
+                let scope = receipt.launch_account_scope.as_ref().map_err(
+                    |_| "Claude conversation settings have no captured account identity",
+                )?;
+                let selected = LaunchAccountScope::resolve_for_start(
+                    Provider::Claude,
+                    &launch.recipe.working_directory,
+                    &launch.recipe.arguments,
+                    |name| {
+                        launch
+                            .recipe
+                            .environment
+                            .get(name)
+                            .map(std::ffi::OsString::from)
+                    },
+                )?;
+                if !same_scope(scope, &selected) {
+                    return Err("The Claude conversation settings belong to a different physical account home".into());
+                }
+            }
+            return Ok(verified.claude_settings().cloned());
+        }
+    }
+    Ok(None)
 }
 
 // Evidence is projected only from a VerifiedRetirement on the production path.
@@ -227,9 +298,9 @@ pub(super) fn ensure_prior_boot_account(host: &SharedHost, source: &Session) -> 
 /// A kernel boot change proves an earlier owner of this pane is gone, but not
 /// that the recorded launch still selects the account home it ran under. The
 /// newest earlier-boot ownership row of the pane names that home; refuse if
-/// the launch would now select another one. Rows are never deleted, and an
-/// older boot's home may have been changed deliberately since, so only the
-/// newest counts. A pane with no such row, or whose newest row captured no
+/// the launch would now select another one. Collection keeps the rows of any
+/// pane something still saves, and an older boot's home may have been changed
+/// deliberately since, so only the newest counts. A pane with no such row, or whose newest row captured no
 /// home, has nothing to compare; the launch's own account checks still apply.
 pub(super) fn ensure_prior_boot_account_for_start(
     host: &SharedHost,
@@ -356,7 +427,7 @@ pub(super) fn inspect_resume_retirement_for_start(
     host: &SharedHost,
     source: &Session,
 ) -> Result<ResumeRetirement, SetupError> {
-    inspect_retirement(host, source, None)
+    inspect_retirement(host, source)
 }
 
 /// Read only an attested final queue for this allocation. Keep the same
@@ -365,16 +436,12 @@ pub(super) fn confirmed_retired_queue(
     host: &SharedHost,
     source: &Session,
 ) -> Result<Option<crate::chat::ExitedQueue>, SetupError> {
-    Ok(inspect_retirement(host, source, Some(source.id))?
+    Ok(inspect_retirement(host, source)?
         .verified()
         .and_then(|retirement| retirement.confirmed_queue_for(source)))
 }
 
-fn inspect_retirement(
-    host: &SharedHost,
-    source: &Session,
-    pane: Option<TerminalId>,
-) -> Result<ResumeRetirement, SetupError> {
+fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetirement, SetupError> {
     if !matches!(
         source.native_continuity,
         crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
@@ -405,7 +472,7 @@ fn inspect_retirement(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownership_page(after, 128, pane)?;
+            .native_actor_ownership_page(after, 128, ActorCensus::Allocation(source.id))?;
         if page.is_empty() {
             // The census is keyed by actor, not pane. A historical retired
             // actor cannot hide a current owner of the same pane allocation.
@@ -535,7 +602,7 @@ pub(super) fn unstarted_for_start(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_for_start(after, 128)?;
+            .native_actor_ownership_page(after, 128, ActorCensus::Boot(&proof.boot_id))?;
         if page.is_empty() {
             break;
         }
@@ -598,7 +665,9 @@ const UNRECORDED: &str = "The saved Claude actor ended without a retirement that
 /// proves that none confirmed one, so the pane starts a conversation in
 /// place: Claude names a conversation it was given before it answers
 /// anything, so an actor that never confirmed one never had a prompt
-/// accepted.
+/// accepted. The census rows this reads are collected only once no saved
+/// pane or window card names the allocation, closed ones included, so a
+/// pane that can still ask has kept them.
 pub(super) fn unnamed_conversation_for_start(
     host: &SharedHost,
     source: &Session,
@@ -624,7 +693,7 @@ pub(super) fn unnamed_conversation_for_start(
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_for_start(after, 128)?;
+            .native_actor_ownership_page(after, 128, ActorCensus::Allocation(source.id))?;
         if page.is_empty() {
             break;
         }
@@ -755,44 +824,47 @@ pub(super) fn prepare_resume_verified_for_start(
     let mut after = None;
     let mut matched = false;
     let mut archived_history = None;
+    // Only this boot can have surviving writers, including writers from
+    // earlier daemon incarnations in this boot.
     loop {
         let page = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .native_actor_ownerships_for_start(after, 128)?;
+            .native_actor_ownership_page(after, 128, ActorCensus::Boot(&proof.boot_id))?;
         if page.is_empty() {
             break;
         }
         for ownership in page {
             after = Some(ownership.actor());
-            if ownership.source().id != source.id
-                && !super::same_conversation(&ownership.source().launch, &source.launch)
+            let this_pane = ownership.source().id == source.id;
+            if ownership.owner().boot != proof.boot_id
+                || !(this_pane
+                    || super::same_conversation(&ownership.source().launch, &source.launch))
             {
                 continue;
             }
-            if ownership.is_pending() && ownership.source().id != source.id {
+            if ownership.is_pending() && !this_pane {
                 return Err("Pending cleanup intent never grants disk resume authority".into());
             }
             let retirement = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .native_actor_retirement_for_start(ownership.actor())?;
-            if retirement
-                .as_ref()
-                .is_some_and(|receipt| receipt.is_pending())
-                && ownership.source().id != source.id
-            {
-                return Err("Pending cleanup retirement never grants disk resume authority".into());
-            }
-            if ownership.source().id != source.id {
+            if !this_pane {
+                if retirement
+                    .as_ref()
+                    .is_some_and(NativeActorRetirement::is_pending)
+                {
+                    return Err(
+                        "Pending cleanup retirement never grants disk resume authority".into(),
+                    );
+                }
                 // A known second writer is never made safe by this actor's
                 // receipt. Unknown provider identities remain the ordinary
                 // launch admission's responsibility, not an inferred absence.
-                if super::same_conversation(&ownership.source().launch, &source.launch)
-                    && retirement.is_none()
-                    && (ownership.is_pending()
-                        || !Handle::inspect_abandoned_actor(ownership.owner(), &proof)
-                            .map_err(SetupError::Unavailable)?)
+                if retirement.is_none()
+                    && !Handle::inspect_abandoned_actor(ownership.owner(), &proof)
+                        .map_err(SetupError::Unavailable)?
                 {
                     return Err(SetupError::Unavailable(
                         "Another registered Claude owner has no completed retirement".into(),

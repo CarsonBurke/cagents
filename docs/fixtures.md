@@ -17,6 +17,7 @@ person.
 | GitHub availability, project avatars or a worktree's pull request in the sidebar, offline | The fixture's forge, [`tests/fixtures/fixture-gh.sh`](#an-offline-github), switched on by `home/.config/fixture-forge` |
 | A saved Claude conversation damaged by a crash and a huge tool output, to resume | [`tests/fixtures/claude-damaged-history.py`](../tests/fixtures/claude-damaged-history.py)` PROJECT`, run in a session's fixture with `scripts/native-evidence env python3 ...`; it writes the transcript under the fixture HOME's `.claude` |
 | A chat whose agent writes a bare `#339` meaning another repository's pull request, while the chat's repository has a #339 of its own | [`tests/fixtures/pull-request-reference-scope.py`](../tests/fixtures/pull-request-reference-scope.py), run through `scripts/native-evidence env python3 ...` before starting a Claude chat in the project; its header says what the turn replays |
+| A chat whose agent reports a table naming 42 older pull requests by bare number, some as chains, to time how soon they link | [`tests/fixtures/pull-request-reference-table.py`](../tests/fixtures/pull-request-reference-table.py)` [--delay SECONDS] [--trace]`, run through `scripts/native-evidence env python3 ...` before starting a Claude chat in the project; its header says what it seeds |
 | A chat whose inspector lists the pull requests and worktrees it worked on | [`tests/fixtures/conversation-work.py`](#conversation-work), run through `scripts/native-evidence env python3 ...` before starting a Claude chat, or an Antigravity or Muse chat prompted with `work` |
 | The website's screenshots, in both themes from one state | [The website scene](#the-website-scene) |
 | A project of 256 worktrees whose main checkout holds over 80 open chats, some under placeholder titles, for the Worktrees view (<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd>) | `scripts/native-evidence seed --profile busy-checkout`; see [Fixture workspaces](fixture-workspace.md#profiles) |
@@ -153,9 +154,9 @@ is the fixture's one, so its pull requests then head the device project's
 commits rather than this computer's. Open that project on the device before
 starting the chat there.
 
-It adds four worktrees of the fixture project under `.worktrees/`, gives the
+It adds five worktrees of the fixture project under `.worktrees/`, gives the
 project the remote `https://github.com/octo-org/fixture-app`, turns the
-[forge](#an-offline-github) on with six seeded pull requests, and writes
+[forge](#an-offline-github) on with seven seeded pull requests, and writes
 [`conversation-work/frames.jsonl`](../tests/fixtures/conversation-work/frames.jsonl)
 as the provider's `fixture-frames.jsonl`, with this fixture's paths. Its turn
 replays Claude Code `Edit` and `Bash` calls and their output, in the shape
@@ -168,11 +169,15 @@ Claude Code records them:
 | #44 Count cache misses per locale, **Pushed**, worktree `feat/cache-metrics` | edited it, committed and pushed its branch | merged after `main` was merged into it on GitHub, so its head there is not the worktree's commit; the worktree is shown on its row |
 | #35 Drop the legacy cache flag, **Updated** | `gh pr merge 35` | merged |
 | `docs/locale-notes`, a worktree with no pull request | edited `docs/locales.md`, uncommitted | |
+| #47 Page the archive by number, **Edited**, worktree `pr-47-rework` | read it with `gh pr view 47`, added a worktree on a new local branch `pr-47-rework` from its head, edited and committed there without pushing | open, octocat's; its head is the worktree's parent, so the row marks commits not pushed to it |
 | #12 and #29, **Mentioned** | named by URL and by `#29` in prose | merged; closed |
 
 Every Claude turn in the fixture replays the same frames until
 `home/.claude/fixture-frames.jsonl` is removed. Running the script again
-rewrites the seeds and frames and keeps the worktrees. Commit IDs differ
+rewrites the seeds and frames and keeps the worktrees. Run it again with
+`--author-pushed` to have octocat push to #47 from elsewhere: its head becomes
+a commit the project has not fetched, so the #47 row also marks commits not
+pulled here, and keeps its worktree. Commit IDs differ
 between sessions, since the fixture project's first commit does, so the
 pushed range in the retry-budget output differs between Before and After.
 `host::work::transcript::tests` checks that the daemon reads from these frames
@@ -453,6 +458,19 @@ command replaces only that device, keeps the rest of the fixture, and saves
 the seed, so both sides of a comparison start with the same histories. Use a
 seed other than the fixture's own so the two computers' conversations differ.
 
+To exercise **Device files** with 20,000 entries, start a native evidence
+session with `--ui-trace`. Seed the folder once inside that session:
+
+```sh
+evidence env /usr/bin/python3 -c "$(cat tests/fixtures/device-files-large.py)"
+```
+
+Open the fixture device's window and choose **Browse device files…** from
+its device menu. Paste the printed directory into **Directory** and press
+Enter. Use the same viewport and scroll gestures for both revisions, then
+compare the frame work in their `logs/ui-SIDE.log`. Stop the first session
+and run `evidence save-seed` to use the same folder on the other revision.
+
 To see a transfer's progress, slow the link: a positive whole number in
 `devices/fixture-device/link-bytes-per-second` paces what this computer sends
 the device from the next connection on, so `400000` takes about eight seconds
@@ -479,6 +497,28 @@ a cut link does once SSH notices, and refuses new ones while it exists.
 `freeze` instead stops open connections carrying anything either way until it
 is removed, as a link that silently drops packets would.
 
+The device's private runtime directory hides this computer's systemd user
+manager, so its daemon starts outside a user scope, and a terminal check
+after a daemon restart can't rule out another `sshd-session` on this account,
+which a real device reached over SSH can. Its terminals' scopes don't depend
+on this: they are always created through this computer's manager at
+`/run/user/$UID/systemd/private`. To check recovery as a device with a user
+manager would, create `devices/fixture-device/user-manager` before the
+device's daemon starts. The device's daemon then starts in a transient scope
+of this computer's manager too, until it exits, whether `stop` or
+`--fresh-daemon` ends it. Anything on the device that runs
+`systemctl --user` reaches this computer's manager while the marker exists.
+Only on a device without a user manager does the refusal stand, as #7017
+tracks.
+
+Whenever the fixture's leftover processes are ended, the user-manager scopes
+they ran in are checked afterwards: on `stop`, when a session finishes, and
+before each session starts. A scope that lingers empty is stopped, and the
+check fails if it survives or its stop times out. A scope that still holds a
+process fails the check and is named, without being stopped. The check never
+touches the scope it or its caller runs in, or a unit no fixture process was
+seen in.
+
 To drop a file-save reply after the write reaches disk, create
 `devices/fixture-device/drop-after-published-file` before opening the
 device. Write the file's path relative to that device on the first line
@@ -486,6 +526,15 @@ and the exact new content on the following bytes. Start with different
 file contents and use distinctive new text. The fixture drops the reply
 once it has seen those bytes in a request and on disk, then removes the
 marker so the editor can reconnect and read the file.
+
+To hold a project open that the daemon has already admitted, as a registry
+busy with other work would, create `.cagents-fixture-hold-project-open` in the
+`HOME` of the daemon the window uses: the fixture's own, or
+`devices/fixture-device/home/` for a device window. A debug daemon in a
+native-evidence task keeps every project open it admits waiting before the
+registry applies it while the file exists, for at most two minutes. Choose a
+folder and press **Open**, then **Cancel** while it waits, and remove the file
+to let the daemon go on.
 
 Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
 reaps its daemon with the session's.
@@ -512,7 +561,7 @@ no pull requests and no review requests except those seeded below:
 | `gh pr view N` | a seeded pull request, or gh's error for an unknown number |
 | `gh pr checks N` | gh's `no checks reported` for a seeded pull request; a seed's checks reach the app through `statusCheckRollup` in `gh pr view` and the queries below instead |
 | `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
-| `gh api graphql` | seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
+| `gh api graphql` | seeded pull requests by number for `CagentsPullRequestsByNumber`, with GitHub's `NOT_FOUND` for a number no seed has, seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -521,8 +570,9 @@ shows as connected to GitHub only when its checkout has a github.com remote,
 so add one: `git remote add origin https://github.com/OWNER/NAME`. The fixture
 sets `GIT_ALLOW_PROTOCOL=file`, so Git never fetches from or pushes to it.
 
-The named `SidebarPullRequests` and `SidebarHistory` GraphQL queries, and the
-Work board's `CagentsAuthoredPullRequests`, use seeded rows too; the board's
+The sidebar's named `SidebarPullRequests` GraphQL query, with its open and
+history pages, and the Work board's `CagentsAuthoredPullRequests`, use seeded
+rows too; the board's
 lists `fixture`'s seeds, newest `updatedAt` first, and moves each check run's
 `workflowName` to `checkSuite.workflowRun.workflow.name`, where GraphQL keeps
 it. The open query computes the aggregate check state from the seed's
@@ -575,7 +625,9 @@ copy what it needs from the host's disk instead.
 
 Web links the app hands to the desktop, such as a Work card's pull request,
 reach the fixture's `xdg-open` through the desktop portal or the app's
-fallback. The recorder appends the link to
+fallback. A local file or folder skips the portal, which refuses `file:`
+links, and reaches it directly; a program or another item that could run is
+only selected in the file manager instead. The recorder appends the link to
 `$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls`, where a step can check it.
 
 Avatars never come from the network. Put an
@@ -891,7 +943,7 @@ the separate option below.
 | `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
-| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. The Permission reviewer's prompt gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person |
+| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, anything else to run the tests. The Permission reviewer's prompt gets its verdicts instead: approve the tests, deny the deletion, leave the deploy for the person. A prompt whose words include "take your time" keeps the reviewer deciding for 25 seconds first |
 
 `start` copies the peers and their shared helpers into
 `TASK/fixture/libexec/codex`, since the peers load their transport from beside them, creates `home/.codex`, and
@@ -924,6 +976,12 @@ result in `home/.codex/fixture-rate-limits.json`, such as
 The `usage-resets` peer also exercises account usage and explicit reset
 consumption with invented credits. The other peers leave the app's account and
 usage-limit handling unexercised, and no peer verifies live account credentials.
+
+With `home/.codex/fixture-saturated-children` present, the `child-errors` peer
+starts with 32 followed children and one listed child. Send `Add a subagent`
+to exercise retirement while Atlas receives another transcript item. Then send
+`Restart Cedar` to see fresh activity from a listed child while all transcript
+slots are occupied.
 
 With `home/.codex/fixture-unnamed-child` present, the `tool-rows` peer's
 collaboration calls and thread listing report its child without a nickname,

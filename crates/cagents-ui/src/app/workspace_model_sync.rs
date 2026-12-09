@@ -116,6 +116,8 @@ pub(super) struct ModelRequest {
     saved_checkout_attempt: Option<uuid::Uuid>,
     placement_close: Option<(uuid::Uuid, Box<crate::workspace_model::views::Pane>)>,
     close_committed_at: Option<std::time::SystemTime>,
+    may_have_been_sent: bool,
+    peer_presentation_retry: bool,
     #[cfg(feature = "development")]
     fixture_unchanged_edge: bool,
 }
@@ -131,6 +133,8 @@ impl From<ModelEdit> for ModelRequest {
             saved_checkout_attempt: None,
             placement_close: None,
             close_committed_at: None,
+            may_have_been_sent: false,
+            peer_presentation_retry: false,
             #[cfg(feature = "development")]
             fixture_unchanged_edge: false,
         }
@@ -148,11 +152,91 @@ pub struct ProjectReopen {
 }
 
 /// Correlates a Device folder selection with its own publisher answer.
+///
+/// Cancel withdraws the open. One the publisher has not sent is never sent.
+/// One on its way is withdrawn by hanging up the connection carrying it: the
+/// registry refuses an open whose requester left before it was applied, and
+/// the publisher reconnects. If the registry applied the open before it saw
+/// the hangup, the project stays open, as any open project does. Closing it
+/// again could close a project another window had open.
 #[derive(Debug)]
 pub struct DeviceProjectPick {
     pub(super) registry: uuid::Uuid,
-    pub(super) cancelled: CancellationToken,
+    cancelled: CancellationToken,
     pub(super) repository: PathBuf,
+    /// Ends the connection that carries this open, while it does.
+    in_flight: std::sync::Mutex<InFlight>,
+}
+
+#[derive(Debug, Default)]
+struct InFlight {
+    connection: Option<crate::control::Hangup>,
+    /// [`DeviceProjectPick::withdraw`] ended the connection, perhaps just
+    /// after the daemon answered.
+    hung_up: bool,
+}
+
+impl DeviceProjectPick {
+    pub(super) fn new(registry: uuid::Uuid, repository: PathBuf) -> Self {
+        Self {
+            registry,
+            cancelled: CancellationToken::new(),
+            repository,
+            in_flight: std::sync::Mutex::default(),
+        }
+    }
+
+    /// Withdraws the open, wherever it is.
+    pub(super) fn withdraw(&self) {
+        // Held while cancelling, so the publisher either sees the withdrawal
+        // before it sends, or has left the hangup here to take.
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        self.cancelled.cancel();
+        if let Some(connection) = in_flight.connection.take() {
+            connection.hang_up();
+            in_flight.hung_up = true;
+        }
+    }
+
+    pub(super) fn is_withdrawn(&self) -> bool {
+        self.cancelled.is_cancelled()
+    }
+
+    /// Lets [`Self::withdraw`] end `client` until the daemon answers. False
+    /// when the open was withdrawn already and must not be sent.
+    fn sending_on(&self, client: &ControlClient) -> bool {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
+        if self.cancelled.is_cancelled() {
+            return false;
+        }
+        match client.hangup() {
+            Ok(connection) => in_flight.connection = Some(connection),
+            // Still worth sending: Cancel then stops only the navigation.
+            Err(error) => {
+                tracing::warn!(%error, "a Device project open cannot be withdrawn once sent")
+            }
+        }
+        true
+    }
+
+    /// The daemon answered, or the connection ended: another edit may use it
+    /// unless [`Self::hung_up`].
+    fn answered(&self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connection
+            .take();
+    }
+
+    /// Whether Cancel ended the connection that carried this open, even if
+    /// the answer arrived first.
+    fn hung_up(&self) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .hung_up
+    }
 }
 
 /// Issued after checking the workspace hold for an edit or actor dispatch.
@@ -221,6 +305,12 @@ pub enum ModelUpdate {
     },
     /// One local write, including canonical rows and only its affected scopes.
     Committed {
+        receipt: EditReceipt,
+        edit: ModelEdit,
+        views: ViewChanges,
+    },
+    /// A first write did not apply and a fresh read found its pane has left the source.
+    MovedPresentationNoop {
         receipt: EditReceipt,
         edit: ModelEdit,
         views: ViewChanges,
@@ -1174,10 +1264,15 @@ pub(super) fn publish_workspace_model(
         .spawn(move || {
             let mut pending = None;
             while !requests.is_closed() || pending.is_some() {
-                if let Err(error) = publish(&updates, &requests, &mut pending) {
-                    tracing::debug!(%error, "shared workspace model publishing ended");
+                match publish(&updates, &requests, &mut pending) {
+                    // Cancel ended the connection, not the daemon: reconnect
+                    // at once for the edits behind it.
+                    Ok(()) => {}
+                    Err(error) => {
+                        tracing::debug!(%error, "shared workspace model publishing ended");
+                        std::thread::sleep(RECONNECT_DELAY);
+                    }
                 }
-                std::thread::sleep(RECONNECT_DELAY);
             }
         });
     if let Err(error) = publisher {
@@ -1244,6 +1339,8 @@ fn publish_with_client(
     publish_with_mirror(updates, requests, pending, client, &mut Mirror::default())
 }
 
+/// Sends edits until the connection fails, or ends it to withdraw a Device
+/// project open, which returns `Ok`.
 fn publish_with_mirror(
     updates: &async_channel::Sender<ModelUpdate>,
     requests: &async_channel::Receiver<ModelRequest>,
@@ -1309,7 +1406,7 @@ fn publish_with_mirror(
             || request
                 .device_project_pick
                 .as_ref()
-                .is_some_and(|pick| pick.cancelled.is_cancelled())
+                .is_some_and(|pick| pick.is_withdrawn())
         {
             continue;
         }
@@ -1344,18 +1441,38 @@ fn publish_with_mirror(
         }
         // Retained until it is sent, so a daemon replaced mid-publish costs a
         // reconnection rather than the edit.
-        *pending = Some((request.clone(), first));
-        let model_request = request;
-        let seed_attempt = model_request.seed_attempt;
-        let saved_checkout_attempt = model_request.saved_checkout_attempt;
-        let reopen = model_request.reopen.clone();
-        let request = &model_request.edit;
-        match send_with_mirror(client, &model_request, updates, mirror) {
+        *pending = Some((
+            ModelRequest {
+                may_have_been_sent: true,
+                ..request.clone()
+            },
+            first,
+        ));
+        let publication = request;
+        let seed_attempt = publication.seed_attempt;
+        let saved_checkout_attempt = publication.saved_checkout_attempt;
+        let reopen = publication.reopen.clone();
+        let request = &publication.edit;
+        let pick = publication.device_project_pick.as_deref();
+        if pick.is_some_and(|pick| !pick.sending_on(client)) {
+            *pending = None;
+            continue;
+        }
+        match send_with_mirror(client, &publication, updates, mirror) {
             Ok(()) => {
                 *pending = None;
                 if matches!(&request, ModelEdit::ReorderProjects { .. }) {
                     let _ =
                         updates.send_blocking(ModelUpdate::ProjectMoveAnswered { refused: false });
+                }
+                if publication
+                    .device_project_pick
+                    .as_ref()
+                    .is_some_and(|pick| pick.hung_up())
+                {
+                    // Cancel arrived with the answer and ended a connection
+                    // the next edit would otherwise fail on.
+                    return Ok(());
                 }
             }
             Err(error) => {
@@ -1500,7 +1617,7 @@ fn publish_with_mirror(
                             error: error.to_string(),
                         });
                     }
-                    if let Some(pick) = model_request.device_project_pick
+                    if let Some(pick) = publication.device_project_pick
                         && let Some(registry) = mirror.identity()
                     {
                         let _ = updates.send_blocking(ModelUpdate::DeviceProjectPicked {
@@ -1513,6 +1630,15 @@ fn publish_with_mirror(
                     // Keep draining independent edits; only an unknown outcome
                     // needs reconnection and its backoff.
                     continue;
+                }
+                if publication
+                    .device_project_pick
+                    .as_ref()
+                    .is_some_and(|pick| pick.is_withdrawn())
+                {
+                    // Cancel hung up to withdraw this open.
+                    *pending = None;
+                    return Ok(());
                 }
                 return Err(error.to_string());
             }
@@ -1527,11 +1653,11 @@ fn send(
     seed_attempt: Option<uuid::Uuid>,
     updates: &async_channel::Sender<ModelUpdate>,
 ) -> Result<(), ControlError> {
-    let request = ModelRequest {
+    let publication = ModelRequest {
         seed_attempt,
         ..edit.into()
     };
-    send_with_mirror(client, &request, updates, &mut Mirror::default())
+    send_with_mirror(client, &publication, updates, &mut Mirror::default())
 }
 
 const VIEW_CONFLICT_RETRIES: u64 = 8;
@@ -1590,6 +1716,10 @@ fn send_with_mirror(
             ),
             _ => client.apply_workspace_edit(request.clone()),
         };
+        // Before the window can hear the answer and settle the pick.
+        if let Some(pick) = &publication.device_project_pick {
+            pick.answered();
+        }
         match result {
             Ok(receipt) => break receipt,
             Err(ControlError::Remote {
@@ -1673,6 +1803,17 @@ fn send_with_mirror(
                     });
                     return Ok(());
                 }
+                if publication.peer_presentation_retry
+                    && let Change::Update { before, pane } = change
+                    && let Some(current) = view
+                        .as_ref()
+                        .and_then(|view| view.panes.iter().find(|current| current.id == pane.id))
+                {
+                    // Another window may have edited the destination since
+                    // its owner was read. Recheck the editable fields.
+                    *pane = super::shared_views::moved_presentation(before, pane, current);
+                    before.clone_from(current);
+                }
                 mirror.install_at(scope.clone(), view.clone(), read_sequence);
                 *expected_revision = view.as_ref().map_or(0, |view| view.revision);
             }
@@ -1699,8 +1840,31 @@ fn send_with_mirror(
             _ => {}
         }
     }
+    let moved_presentation = match &request {
+        ModelEdit::ChangeView { scope, change, .. }
+            if !publication.may_have_been_sent && receipt.effects.views.is_empty() =>
+        {
+            super::shared_views::peer_transfer_presentation(change).map(|card| (scope, card))
+        }
+        _ => None,
+    };
+    let mut moved_noop = false;
     for scope in scopes {
         let (view, read_sequence) = client.read_workspace_view(scope.clone())?;
+        if moved_presentation.is_some_and(|(source, card)| {
+            source == &scope
+                && read_sequence == receipt.sequence
+                && view
+                    .as_ref()
+                    .is_none_or(|view| !view.panes.iter().any(|pane| pane.id == card))
+        }) {
+            // Prove the old owner lacked the pane when the write ran. A
+            // later read could instead reflect a move after a legitimate
+            // no-op. Once proved, a complete read identifies the new owner.
+            let model = client.read_workspace_model()?;
+            let _ = updates.send_blocking(ModelUpdate::Read(model));
+            moved_noop = true;
+        }
         let installed = mirror.install_at(scope, view, read_sequence);
         views.observed.extend(installed.observed);
         views.views.extend(installed.views);
@@ -1731,6 +1895,12 @@ fn send_with_mirror(
     } else if let Some(reopen) = reopen {
         ModelUpdate::ReopenCommitted {
             reopen: Arc::clone(reopen),
+            receipt,
+            edit: request,
+            views,
+        }
+    } else if moved_noop {
+        ModelUpdate::MovedPresentationNoop {
             receipt,
             edit: request,
             views,
@@ -2370,6 +2540,22 @@ impl Cagents {
         // A registry receipt can arrive after this scope began another seed.
         // Fence it before installing rows or capturing any projection source.
         let update = match update {
+            ModelUpdate::MovedPresentationNoop {
+                receipt,
+                edit,
+                views,
+            } => {
+                if self.workspace_model.observes_registry(receipt.identity)
+                    && let ModelEdit::ChangeView { operation, .. } = &edit
+                {
+                    self.allow_peer_presentation_retry(*operation);
+                }
+                ModelUpdate::Committed {
+                    receipt,
+                    edit,
+                    views,
+                }
+            }
             ModelUpdate::ReopenCommitted {
                 reopen,
                 receipt,
@@ -2786,7 +2972,9 @@ impl Cagents {
                 };
                 Task::batch([reconcile, activation, self.sync_chrome()])
             }
-            ModelUpdate::SeedCommitted { .. } | ModelUpdate::ReopenCommitted { .. } => {
+            ModelUpdate::SeedCommitted { .. }
+            | ModelUpdate::ReopenCommitted { .. }
+            | ModelUpdate::MovedPresentationNoop { .. } => {
                 unreachable!("scoped receipts are fenced before projection")
             }
             ModelUpdate::ConnectedClosed {
@@ -4217,8 +4405,12 @@ impl Cagents {
             None => self.reconcile_shared_views(),
         });
         phase.mark("reconcile_shared_views");
+        // A channel marked internal since the sidebar was drawn changes no
+        // channel the window keeps, but its row and selection must go.
+        changed |= self.shows_internal_channel();
         if changed {
             self.refresh_sidebar_channels();
+            tasks.push(self.leave_internal_channel());
             tasks.push(self.sync_chrome());
         }
         // The reconcile oracle compares everything before this stage, which a
@@ -5520,6 +5712,17 @@ impl Cagents {
         edit: ModelEdit,
     ) -> bool {
         self.publish_model_request(admission, edit.into())
+    }
+
+    pub(super) fn publish_peer_presentation_retry(&mut self, edit: ModelEdit) -> bool {
+        let Some(admission) = self.workspace_write_admission() else {
+            return false;
+        };
+        let request = ModelRequest {
+            peer_presentation_retry: true,
+            ..edit.into()
+        };
+        self.publish_model_request(&admission, request)
     }
 
     pub(super) fn publish_pending_pane_close(

@@ -268,6 +268,23 @@ where
             window_id: winit::window::WindowId,
             event: winit::event::WindowEvent,
         ) {
+            let arrived_at = if matches!(
+                event,
+                WindowEvent::KeyboardInput {
+                    event: winit::event::KeyEvent {
+                        state: winit::event::ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                    is_synthetic: false,
+                    ..
+                }
+            ) {
+                runtime::frame::timestamp()
+            } else {
+                None
+            };
+
             #[cfg(feature = "a11y")]
             for (_, window, adapter) in self.adapters.values_mut() {
                 if window.id() == window_id {
@@ -292,6 +309,7 @@ where
                         _ = self.sender.start_send(Event::Winit(
                             id,
                             WindowEvent::RedrawRequested,
+                            None,
                         ));
                     }
                 } else if matches!(event, WindowEvent::CloseRequested) {
@@ -301,6 +319,7 @@ where
                         _ = self.sender.start_send(Event::Winit(
                             id,
                             WindowEvent::CloseRequested,
+                            None,
                         ));
                     }
                 }
@@ -308,7 +327,7 @@ where
 
             self.process_event(
                 event_loop,
-                Some(Event::Winit(window_id, event)),
+                Some(Event::Winit(window_id, event, arrived_at)),
             );
 
             // TODO: Remove when unnecessary
@@ -610,6 +629,7 @@ where
                                             _ = self.sender.unbounded_send(Event::Winit(
                                                 id,
                                                 WindowEvent::RedrawRequested,
+                                                None,
                                             ));
                                         }
                                     } else if matches!(
@@ -620,13 +640,14 @@ where
                                             _ = self.sender.start_send(Event::Winit(
                                                 id,
                                                 WindowEvent::CloseRequested,
+                                                None,
                                             ));
                                         }
                                     }
                                 }
 
                                 self.sender
-                                    .start_send(Event::Winit(id, e))
+                                    .start_send(Event::Winit(id, e, None))
                                     .expect("Send event");
                             }
                             Control::StartDnd => {
@@ -838,7 +859,11 @@ enum Event<Message: 'static> {
     A11yAdapter(window::Id, u64),
     #[cfg(feature = "a11y")]
     A11yClosed(window::Id),
-    Winit(winit::window::WindowId, winit::event::WindowEvent),
+    Winit(
+        winit::window::WindowId,
+        winit::event::WindowEvent,
+        Option<std::time::Instant>,
+    ),
     AboutToWait,
     UserEvent(Action<Message>),
     NewEvents(winit::event::StartCause),
@@ -1166,7 +1191,7 @@ async fn run_instance<P>(
                 }
                 actions += 1;
             }
-            Event::Winit(window_id, event::WindowEvent::RedrawRequested) => {
+            Event::Winit(window_id, event::WindowEvent::RedrawRequested, _) => {
                 let Some(mut current_compositor) = compositor.as_mut() else {
                     continue;
                 };
@@ -1496,7 +1521,7 @@ async fn run_instance<P>(
                     window.schedule_animation(Instant::now());
                 }
             }
-            Event::Winit(window_id, event) => {
+            Event::Winit(window_id, event, arrived_at) => {
                 if !is_daemon
                     && matches!(event, winit::event::WindowEvent::Destroyed)
                     && !is_window_opening
@@ -1593,6 +1618,11 @@ async fn run_instance<P>(
                         window.raw.as_ref(),
                     ) {
                         events.push((Some(id), event));
+                        if let (Some(clock), Some(arrived_at)) =
+                            (&frame_clock, arrived_at)
+                        {
+                            clock.queue_key_press(arrived_at);
+                        }
                     }
                 }
             }
@@ -1780,6 +1810,10 @@ async fn run_instance<P>(
                         event,
                         status: core::event::Status::Ignored,
                     });
+                }
+
+                if let Some(clock) = &frame_clock {
+                    clock.dispatch_key_presses();
                 }
 
                 if !messages.is_empty() || uis_stale {

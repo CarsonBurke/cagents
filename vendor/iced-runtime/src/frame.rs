@@ -2,13 +2,15 @@
 //!
 //! A shell that supports it reports each presented frame to the observer the
 //! application installs, if any. Without one it reads no clock.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// One presented frame.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Frame {
+    /// When the shell finished presenting this frame.
+    pub presented_at: Instant,
     /// Time the shell spent handling events since it presented the previous
     /// frame, up to presenting this one: updates, views, layout, drawing and
     /// presentation. Time spent waiting for events is excluded.
@@ -17,6 +19,8 @@ pub struct Frame {
     /// After an idle stretch this is the idle time, since shells draw on
     /// demand.
     pub interval: Option<Duration>,
+    /// Arrival times of key presses dispatched since the previous frame.
+    pub key_presses: Vec<Instant>,
 }
 
 static OBSERVER: OnceLock<fn(Frame)> = OnceLock::new();
@@ -27,6 +31,11 @@ pub fn observe(observer: fn(Frame)) {
     let _ = OBSERVER.set(observer);
 }
 
+/// Takes an event timestamp only while a frame observer is installed.
+pub fn timestamp() -> Option<Instant> {
+    OBSERVER.get().map(|_| Instant::now())
+}
+
 /// Accounts a shell's event handling into frames, while an observer is set.
 #[derive(Debug)]
 pub struct Clock {
@@ -34,6 +43,8 @@ pub struct Clock {
     busy: Cell<Duration>,
     since: Cell<Instant>,
     presented: Cell<Option<Instant>>,
+    key_presses: RefCell<Vec<Instant>>,
+    dispatched_keys: Cell<usize>,
 }
 
 impl Clock {
@@ -49,6 +60,8 @@ impl Clock {
             busy: Cell::new(Duration::ZERO),
             since: Cell::new(Instant::now()),
             presented: Cell::new(None),
+            key_presses: RefCell::new(Vec::new()),
+            dispatched_keys: Cell::new(0),
         }
     }
 
@@ -56,6 +69,17 @@ impl Clock {
     pub fn handling(&self) -> Handling<'_> {
         self.since.set(Instant::now());
         Handling(self)
+    }
+
+    /// Queues the arrival of a key press that the shell will dispatch.
+    pub fn queue_key_press(&self, arrived_at: Instant) {
+        self.key_presses.borrow_mut().push(arrived_at);
+    }
+
+    /// Marks the pending input batch as dispatched. Presentations before
+    /// this point cannot show the effect of any key in this batch.
+    pub fn dispatch_key_presses(&self) {
+        self.dispatched_keys.set(self.key_presses.borrow().len());
     }
 
     /// Reports the frame just presented. The rest of the current event's
@@ -69,7 +93,17 @@ impl Clock {
             .presented
             .replace(Some(now))
             .map(|previous| now.saturating_duration_since(previous));
-        (self.observer)(Frame { work, interval });
+        let key_presses = self
+            .key_presses
+            .borrow_mut()
+            .drain(..self.dispatched_keys.take())
+            .collect();
+        (self.observer)(Frame {
+            presented_at: now,
+            work,
+            interval,
+            key_presses,
+        });
     }
 }
 

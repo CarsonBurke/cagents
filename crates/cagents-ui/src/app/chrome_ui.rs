@@ -1,6 +1,23 @@
 use super::*;
 use crate::interaction::tooltip;
 
+/// A tab's status line and the mark it shows in place of the card's own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct TabStatus {
+    pub(super) label: Cow<'static, str>,
+    pub(super) mark: TabMark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabMark {
+    /// Work is under way.
+    Spinner,
+    /// The pane can't show what it holds.
+    Warning,
+    /// The card's own mark: the status is news, not trouble.
+    Own,
+}
+
 mod notice_visibility;
 
 /// What a tab spends beside its title at its natural width: its frame and
@@ -2998,6 +3015,10 @@ fn notice_retry_close_id(id: u64) -> String {
     format!("chrome.notices.retry-close.{id}")
 }
 
+fn notice_device_copy_id(id: u64, choice: &str) -> String {
+    format!("chrome.notices.device-copy.{choice}.{id}")
+}
+
 fn notice_copy_id(id: u64) -> String {
     format!("chrome.notices.copy.{id}")
 }
@@ -3138,6 +3159,11 @@ impl Cagents {
                     if entry.worktree_close_retry().is_some() {
                         ring.push(Cow::Owned(notice_retry_close_id(entry.id)));
                     }
+                    if let Some(NoticeKey::DeviceCopy(copy)) = entry.notice.key {
+                        ring.extend(self.device_copy_choices(copy).into_iter().map(
+                            |(_, _, _, choice)| Cow::Owned(notice_device_copy_id(entry.id, choice)),
+                        ));
+                    }
                     if super::command_text::trailing_command(&entry.notice.message).is_some() {
                         ring.push(Cow::Owned(notice_copy_id(entry.id)));
                     }
@@ -3207,6 +3233,46 @@ impl Cagents {
             return crate::ui_controls::focus_within(scope, crate::ui_controls::FocusStep::First);
         }
         let ring = self.popup_focus_ring(popup);
+        self.focus_popup_control(ring)
+    }
+
+    /// The control the open popup's keyboard is on.
+    #[cfg(test)]
+    pub(super) fn focused_popup_control(&self) -> Option<String> {
+        let ring = self.popup_focus_ring(self.chrome_ui.popup?);
+        ring.get(self.chrome_ui.focus_index)
+            .map(|id| id.to_string())
+    }
+
+    /// Puts the keyboard on the choice `choice` of the notice about the
+    /// device file copy `copy`, while the notices popup or the device
+    /// dialog's banner shows it: a choice that replaced its notice took the
+    /// control the keyboard was on.
+    pub(super) fn focus_device_copy_choice(
+        &mut self,
+        copy: uuid::Uuid,
+        choice: &str,
+    ) -> Task<Message> {
+        if self.device_ui.open {
+            let id = super::device_copy::banner_choice_id(copy, choice);
+            return iced::widget::operation::focus(widget::Id::new(id)).map(cosmic::Action::App);
+        }
+        if self.chrome_ui.popup != Some(Popup::Notices) {
+            return Task::none();
+        }
+        let Some(entry) = self
+            .notices
+            .recent()
+            .find(|entry| entry.notice.key == Some(NoticeKey::DeviceCopy(copy)))
+        else {
+            return Task::none();
+        };
+        let target = notice_device_copy_id(entry.id, choice);
+        let ring = self.popup_focus_ring(Popup::Notices);
+        let Some(index) = ring.iter().position(|id| *id == target) else {
+            return Task::none();
+        };
+        self.chrome_ui.focus_index = index;
         self.focus_popup_control(ring)
     }
 
@@ -4388,6 +4454,31 @@ impl Cagents {
                     Message::RetrySharedWorktreeClose(entry.id),
                 ));
             }
+            if let Some(NoticeKey::DeviceCopy(copy)) = entry.notice.key {
+                let choices = self.device_copy_choices(copy);
+                if !choices.is_empty() {
+                    // The choices wrap rather than squeeze one another in
+                    // the notice's narrow column.
+                    extra.push(
+                        widget::flex_row(
+                            choices
+                                .into_iter()
+                                .map(|(label, name, message, choice)| {
+                                    super::notice_surface_action(
+                                        severity,
+                                        label,
+                                        name,
+                                        widget::Id::new(notice_device_copy_id(entry.id, choice)),
+                                        message,
+                                    )
+                                })
+                                .collect(),
+                        )
+                        .spacing(space::XS as u16)
+                        .into(),
+                    );
+                }
+            }
             if let Some(trailing) = &trailing {
                 extra.push(super::notice_command(
                     severity,
@@ -4968,6 +5059,63 @@ impl Cagents {
         }
     }
 
+    /// What a tab says about its pane besides its title, if anything: the
+    /// line its tip adds and the mark that stands in for the card's own.
+    pub(super) fn tab_status(&self, id: CardId, starting: &'static str) -> Option<TabStatus> {
+        let busy = |label: &'static str| TabStatus {
+            label: Cow::Borrowed(label),
+            mark: TabMark::Spinner,
+        };
+        let from_pair = |(label, busy): (&'static str, bool)| TabStatus {
+            label: Cow::Borrowed(label),
+            mark: if busy {
+                TabMark::Spinner
+            } else {
+                TabMark::Warning
+            },
+        };
+        match self.cards.get(&id) {
+            _ if self.close_waiting_its_turn(id) => Some(busy("Waiting to close")),
+            _ if self.terminal_close_in_progress(id) => Some(busy("Checking before closing")),
+            _ if self.pane_transfer_pending(id) => Some(busy("Moving to channel")),
+            _ if self.reopen_preparing(id) => Some(busy("Reopening conversation")),
+            _ if self.first_send_held(id) => Some(busy("Waiting to send")),
+            _ if self.terminal_switch_pending(id) => Some(busy("Switching to native chat")),
+            _ if self.chat_account_move_pending(id) => Some(busy("Moving account")),
+            _ if self.chat_start_pending(id) => Some(busy("Updating conversation")),
+            _ if self.saved_terminal_current(id).is_some() => {
+                self.saved_terminal_status(id).map(from_pair)
+            }
+            Some(CardRuntime::Loading) if self.startup_terminal_tab_status(id).is_some() => self
+                .startup_terminal_tab_status(id)
+                .flatten()
+                .map(from_pair),
+            None | Some(CardRuntime::Loading) => Some(busy(starting)),
+            // A terminal waiting for its device keeps its own mark, as a
+            // waiting chat does: nothing in it went wrong, and the pane
+            // already says what it waits for.
+            Some(CardRuntime::Failed(_)) if self.terminal_waits_to_rejoin(id) => Some(TabStatus {
+                label: Cow::Owned(self.terminal_rejoin_title()),
+                mark: TabMark::Own,
+            }),
+            Some(CardRuntime::Failed(_)) => Some(TabStatus {
+                label: Cow::Borrowed("Unavailable"),
+                mark: TabMark::Warning,
+            }),
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Browser(browser))
+                if browser.lifecycle == BrowserLifecycle::Restoring =>
+            {
+                Some(busy("Restoring"))
+            }
+            #[cfg(feature = "integrated-browser")]
+            Some(CardRuntime::Browser(browser)) if browser.load_state.is_some() => {
+                Some(busy("Loading"))
+            }
+            _ => None,
+        }
+    }
+
     fn column_header(&self, id: CardId, focused: bool, width: f32) -> Element<'_, Message> {
         let card = self.card_state(id);
         let labels = self.card_labels(card.map(|card| &card.kind));
@@ -4988,47 +5136,23 @@ impl Cagents {
         let visible_title = suffix
             .and_then(|suffix| title.strip_suffix(suffix))
             .unwrap_or(title);
-        let status = match self.cards.get(&id) {
-            _ if self.close_waiting_its_turn(id) => Some(("Waiting to close", true)),
-            _ if self.terminal_close_in_progress(id) => Some(("Checking before closing", true)),
-            _ if self.pane_transfer_pending(id) => Some(("Moving to channel", true)),
-            _ if self.reopen_preparing(id) => Some(("Reopening conversation", true)),
-            _ if self.first_send_held(id) => Some(("Waiting to send", true)),
-            _ if self.terminal_switch_pending(id) => Some(("Switching to native chat", true)),
-            _ if self.chat_account_move_pending(id) => Some(("Moving account", true)),
-            _ if self.chat_start_pending(id) => Some(("Updating conversation", true)),
-            _ if self.saved_terminal_current(id).is_some() => self.saved_terminal_status(id),
-            Some(CardRuntime::Loading) if self.startup_terminal_tab_status(id).is_some() => {
-                self.startup_terminal_tab_status(id).flatten()
-            }
-            None | Some(CardRuntime::Loading) => Some((labels.starting, true)),
-            Some(CardRuntime::Failed(_)) => Some(("Unavailable", false)),
-            #[cfg(feature = "integrated-browser")]
-            Some(CardRuntime::Browser(browser))
-                if browser.lifecycle == BrowserLifecycle::Restoring =>
-            {
-                Some(("Restoring", true))
-            }
-            #[cfg(feature = "integrated-browser")]
-            Some(CardRuntime::Browser(browser)) if browser.load_state.is_some() => {
-                Some(("Loading", true))
-            }
-            _ => None,
-        };
+        let status = self.tab_status(id, labels.starting);
         // A status takes the place of the tab's mark, as a browser's loading
         // or crashed tab does, rather than a slot after the title: on a
         // shrunk tab every trailing icon is title the reader cannot see.
-        let mark: Element<'_, Message> = match status {
-            Some((_, true)) => crate::ui_controls::activity_spinner(
+        let mark: Element<'_, Message> = match status.as_ref().map(|status| status.mark) {
+            Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
                 design::accent_color,
             ),
-            Some((_, false)) => Icon::Warning
+            Some(TabMark::Warning) => Icon::Warning
                 .handle()
                 .icon()
                 .size(design::TAB_STATUS_ICON_SIZE)
                 .into(),
-            None => self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
+            Some(TabMark::Own) | None => {
+                self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into()
+            }
         };
         let mut title_children = vec![
             widget::container(mark)
@@ -5096,7 +5220,7 @@ impl Cagents {
         // The mark the status replaced had no tip of its own, so the tab's
         // says what the status is.
         let tip = match status {
-            Some((label, _)) => Cow::Owned(format!("{tip}\n{label}")),
+            Some(TabStatus { label, .. }) => Cow::Owned(format!("{tip}\n{label}")),
             None => tip,
         };
         let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];

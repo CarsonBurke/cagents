@@ -7,23 +7,36 @@ package dev.cagents.mobile.android.ui
 // **bold** and *emphasis* are styled when shown.
 // ---------------------------------------------------------------------------
 
-sealed interface MarkdownBlock {
+internal sealed interface MarkdownBlock {
     /**
      * Prose. A line break within it reads as a space, as on the desktop;
      * only a hard break, two spaces or a backslash ending the line, stays.
      */
-    data class Paragraph(val text: String) : MarkdownBlock
-    data class Heading(val level: Int, val text: String) : MarkdownBlock
+    data class Paragraph(private val content: BlockText) : MarkdownBlock {
+        constructor(text: String) : this(BlockText(text))
+        val text by lazy(LazyThreadSafetyMode.NONE) { content.toString() }
+    }
+
+    data class Heading(val level: Int, private val content: BlockText) : MarkdownBlock {
+        constructor(level: Int, text: String) : this(level, BlockText(text))
+        val text by lazy(LazyThreadSafetyMode.NONE) { content.toString() }
+    }
 
     /** [depth] is how many list items it sits within, which indents it under their text. */
-    data class Code(val text: String, val depth: Int = 0) : MarkdownBlock
+    data class Code(private val content: BlockText, val depth: Int = 0) : MarkdownBlock {
+        constructor(text: String, depth: Int = 0) : this(BlockText(text), depth)
+        val text by lazy(LazyThreadSafetyMode.NONE) { content.toString() }
+    }
 
     /**
      * A paragraph of a list item [depth] lists deep, 0 for a list of its own.
      * Its first paragraph carries the item's [marker]; a later one, after a
      * blank line, carries [ListMarker.None] and lines up with the first's text.
      */
-    data class ListItem(val depth: Int, val marker: ListMarker, val text: String) : MarkdownBlock
+    data class ListItem(val depth: Int, val marker: ListMarker, private val content: BlockText) : MarkdownBlock {
+        constructor(depth: Int, marker: ListMarker, text: String) : this(depth, marker, BlockText(text))
+        val text by lazy(LazyThreadSafetyMode.NONE) { content.toString() }
+    }
 
     /** A block quote: the [blocks] its lines make without their `>`s; [depth] as for [Code]. */
     data class Quote(val blocks: List<MarkdownBlock>, val depth: Int = 0) : MarkdownBlock
@@ -55,7 +68,7 @@ sealed interface ListMarker {
  * The blocks of [text]; one [finished] has no more to come after its last
  * line. Unfinished, a last line that may yet turn out otherwise is held back.
  */
-fun markdownBlocks(text: String, finished: Boolean = false): List<MarkdownBlock> {
+internal fun markdownBlocks(text: String, finished: Boolean = false): List<MarkdownBlock> {
     val lines = text.lines()
     val reader = BlockReader()
     for (i in 0 until lines.lastIndex) reader.line(lines[i])
@@ -72,8 +85,15 @@ private sealed interface Leaf {
     data class Item(val depth: Int, val marker: ListMarker) : Leaf
 
     /** Fenced code, closed by [length] or more of [fence]; its lines lose up to [indent] leading spaces. */
-    data class Code(val depth: Int, val fence: Char, val length: Int, val indent: Int) : Leaf
-    data class Quote(val depth: Int) : Leaf
+    data class Code(
+        val depth: Int,
+        val fence: Char,
+        val length: Int,
+        val indent: Int,
+        val text: BlockText = BlockText.Empty,
+        val breaks: Int = 0,
+    ) : Leaf
+    data class Quote(val depth: Int, val reader: BlockReader) : Leaf
 
     /** Lines starting with a pipe, a table once its second line is a delimiter row. */
     data class Table(val depth: Int) : Leaf
@@ -85,60 +105,82 @@ private class ItemStart(val indent: Int, val contentIndent: Int, val kind: Char,
     val interrupts: Boolean get() = content.isNotBlank() && (start == null || start == 1)
 }
 
+/** The text of a quote line and whether it continued without a `>`. */
+private data class QuoteLine(val text: String, val lazy: Boolean)
+
+internal class ParseWork(var lines: Int = 0, var characters: Long = 0)
+
 /**
- * Markdown's blocks read a whole line at a time, so text that grows is read
- * once: the open block keeps growing until a line closes it. [ending] reads
- * a last, unfinished line on a copy of what is open, so the same reader goes
- * on with the text and gives what a reading of the whole would.
+ * Each open quote has its own reader, with its completed blocks and current
+ * leaf. [ending] previews the physical last line without committing it at
+ * any level, then presents the open leaves alongside the completed blocks.
  */
 private class BlockReader private constructor(
     /** The lists the open block sits within, outermost first. */
     private val levels: MutableList<ListLevel>,
     private var leaf: Leaf,
-    /** The open block's lines as written. */
-    private val lines: MutableList<String>,
+    /** Table lines, with indentation removed. */
+    private var lines: MutableList<String>,
+    private var prose: Prose,
     /** Whether the last line was blank, which ends a paragraph's lazy continuation. */
     private var afterBlank: Boolean,
+    private val work: ParseWork?,
+    private val preview: Boolean,
+    private val unfinished: Boolean,
 ) {
-    constructor() : this(mutableListOf(), Leaf.None, mutableListOf(), false)
+    constructor(work: ParseWork? = null) : this(mutableListOf(), Leaf.None, mutableListOf(), Prose(), false, work, false, false)
 
     /** The blocks closed so far. */
     private val closed = mutableListOf<MarkdownBlock>()
 
-    fun line(line: String) = read(line, closed)
+    private var quoteTail: QuoteLine? = null
+
+    fun line(line: String, lazy: Boolean = false) = read(line, closed, lazy)
 
     /**
      * The blocks of the text read, ending with [last], a line with no line
      * break after it. Leaves this reader as it was, for the text to go on.
      */
-    fun ending(last: String, unfinished: Boolean = true): List<MarkdownBlock> {
-        // Only the open block is copied: its lines, not their text.
-        val rest = BlockReader(levels.toMutableList(), leaf, lines.toMutableList(), afterBlank)
-        rest.unfinished = unfinished
+    fun ending(last: String? = null, unfinished: Boolean = false, lazy: Boolean = false): List<MarkdownBlock> {
         val open = ArrayList<MarkdownBlock>(2)
-        rest.read(last, open)
-        rest.close(open, tailUnfinished = unfinished)
-        return if (open.isEmpty()) closed.toList() else closed + open
+        if (last == null) {
+            emit(open)
+        } else {
+            // Only table lines share a mutable buffer. Closing a table replaces it.
+            val lineCount = lines.size
+            val rest = BlockReader(levels.toMutableList(), leaf, lines, prose, afterBlank, work, true, unfinished)
+            try {
+                rest.read(last, open, lazy)
+                rest.emit(open)
+            } finally {
+                if (lines.size > lineCount) lines.subList(lineCount, lines.size).clear()
+            }
+        }
+        return if (closed.isEmpty()) open else BlockSnapshot(closed, open)
     }
 
-    /** Whether the line being read, and the open block it ends, are the last so far of text still arriving. */
-    private var unfinished = false
-
-    private fun read(line: String, out: MutableList<MarkdownBlock>) {
-        if (line.startsWith(LAZY)) {
-            // A quote's line without its >, carrying on its prose: text, whatever it looks like.
-            val text = line.substring(1)
-            if (inProse()) {
-                lines += if (leaf is Leaf.Quote) line else text
-                return
-            }
-            return read(text, out)
+    private fun read(line: String, out: MutableList<MarkdownBlock>, lazy: Boolean) {
+        work?.let {
+            it.lines++
+            it.characters += line.length
+        }
+        if (lazy && inProse()) {
+            val quote = leaf as? Leaf.Quote
+            if (quote == null) prose = prose.line(line, work) else quoteLine(quote, line, lazy = true)
+            return
         }
         (leaf as? Leaf.Code)?.let { code ->
             // Code within a list item ends, with the item, at a line less indented than the item's text.
             val leavesItem = code.depth > 0 && line.isNotBlank() && indentOf(line) < levels[code.depth - 1].contentIndent
             if (!leavesItem) {
-                if (closesFence(line, code)) close(out) else lines += line.dropIndent(code.indent)
+                if (closesFence(line, code)) {
+                    close(out)
+                } else {
+                    val text = line.dropIndent(code.indent)
+                    // Keep blank lines pending so the fence's last newlines stay invisible.
+                    leaf = if (text.isEmpty()) code.copy(breaks = code.breaks + 1)
+                    else code.copy(text = code.text.append(text, '\n', code.breaks, work), breaks = 1)
+                }
                 return
             }
             close(out)
@@ -157,8 +199,9 @@ private class BlockReader private constructor(
             lines += trimmed
             return
         }
-        if (leaf is Leaf.Quote && trimmed.startsWith('>')) {
-            lines += unquoted(trimmed)
+        val quote = leaf as? Leaf.Quote
+        if (quote != null && trimmed.startsWith('>')) {
+            quoteLine(quote, unquoted(trimmed))
             return
         }
         fenceOf(trimmed)?.let { (fence, length) ->
@@ -177,9 +220,9 @@ private class BlockReader private constructor(
             // Unless it is the start of a list item still arriving: until
             // the line says which, the prose shows as it was.
             if (unfinished && trimmed[0] == '-' && trimmed.count { it == '-' } < 3) return
-            out += MarkdownBlock.Heading(if (trimmed[0] == '=') 1 else 2, prose().orEmpty())
+            out += MarkdownBlock.Heading(if (trimmed[0] == '=') 1 else 2, prose.visible)
             leaf = Leaf.None
-            lines.clear()
+            prose = Prose()
             return
         }
         if (thematicBreak.matches(trimmed)) {
@@ -201,30 +244,32 @@ private class BlockReader private constructor(
                 leaf = Leaf.Table(depth)
                 lines += trimmed
             } else {
-                leaf = Leaf.Quote(depth)
-                lines += unquoted(trimmed)
+                val opened = Leaf.Quote(depth, BlockReader(work))
+                leaf = opened
+                quoteLine(opened, unquoted(trimmed))
             }
             return
         }
         // A line straight after prose carries it on, however indented; after
         // a quote, only if what the quote ends with is prose.
-        if (!blankBefore && inProse()) {
-            when {
-                leaf !is Leaf.Quote -> lines += line
-                quoteEndsInProse(lines) -> lines += LAZY + line
-                else -> null
-            }?.let { return }
+        if (!blankBefore && endsInProse()) {
+            if (quote == null) prose = prose.line(line, work) else quoteLine(quote, line, lazy = true)
+            return
         }
         close(out)
         val depth = keepLevelsFor(indent)
         leaf = if (depth == 0) Leaf.Paragraph else Leaf.Item(depth - 1, ListMarker.None)
-        lines += line
+        prose = prose.line(line, work)
+    }
+
+    private fun quoteLine(quote: Leaf.Quote, text: String, lazy: Boolean = false) {
+        if (preview) quoteTail = QuoteLine(text, lazy) else quote.reader.line(text, lazy)
     }
 
     /** Whether what this reader has open is prose, within any quotes it has open. */
-    fun endsInProse(): Boolean = when (leaf) {
+    private fun endsInProse(): Boolean = when (val open = leaf) {
         Leaf.Paragraph, is Leaf.Item -> true
-        is Leaf.Quote -> quoteEndsInProse(lines)
+        is Leaf.Quote -> open.reader.endsInProse()
         else -> false
     }
 
@@ -240,22 +285,30 @@ private class BlockReader private constructor(
         return item.indent < list.contentIndent && list.kind == item.kind
     }
 
-    /** Ends the open block, adding it to [out]; a [tailUnfinished] one's last line is still arriving. */
-    private fun close(out: MutableList<MarkdownBlock>, tailUnfinished: Boolean = false) {
+    private fun emit(out: MutableList<MarkdownBlock>) {
         when (val open = leaf) {
             Leaf.None -> Unit
-            Leaf.Paragraph -> prose()?.let { out += MarkdownBlock.Paragraph(it) }
-            is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, prose().orEmpty())
-            is Leaf.Code -> out += MarkdownBlock.Code(lines.joinToString("\n").trimEnd('\n'), open.depth)
-            is Leaf.Quote -> quoted(lines, finished = !tailUnfinished).takeIf { it.isNotEmpty() }?.let { out += MarkdownBlock.Quote(it, open.depth) }
+            Leaf.Paragraph -> if (prose.visible.length > 0) out += MarkdownBlock.Paragraph(prose.visible)
+            is Leaf.Item -> out += MarkdownBlock.ListItem(open.depth, open.marker, prose.visible)
+            is Leaf.Code -> out += MarkdownBlock.Code(open.text, open.depth)
+            is Leaf.Quote -> {
+                val tail = quoteTail
+                val blocks = open.reader.ending(tail?.text, unfinished, tail?.lazy == true)
+                if (blocks.isNotEmpty()) out += MarkdownBlock.Quote(blocks, open.depth)
+            }
             is Leaf.Table -> out += table(lines, open.depth)
                 // Not a table after all: the lines as written.
                 ?: lines.joinToString("\n").let {
                     if (open.depth == 0) MarkdownBlock.Paragraph(it) else MarkdownBlock.ListItem(open.depth - 1, ListMarker.None, it)
                 }
         }
+    }
+
+    private fun close(out: MutableList<MarkdownBlock>) {
+        emit(out)
         leaf = Leaf.None
-        lines.clear()
+        if (lines.isNotEmpty()) lines = mutableListOf()
+        prose = Prose()
     }
 
     /**
@@ -280,30 +333,101 @@ private class BlockReader private constructor(
             levels.lastIndex,
             if (number == null) ListMarker.Bullet else ListMarker.Number(number, item.kind),
         )
-        lines += item.content
+        prose = prose.line(item.content, work)
     }
-
-    /**
-     * The open lines as prose: each line's text, joined by a space where the
-     * line merely wrapped and by a line break where it ended in a hard break.
-     */
-    private fun prose(): String? {
-        val text = StringBuilder()
-        lines.forEachIndexed { i, line ->
-            val content = line.trim()
-            if (content.isEmpty()) return@forEachIndexed
-            if (text.isNotEmpty()) text.append(if (hardBreak(lines[i - 1])) '\n' else ' ')
-            text.append(if (i < lines.lastIndex && content.endsWith('\\')) content.dropLast(1).trimEnd() else content)
-        }
-        return text.takeIf { it.isNotEmpty() }?.toString()
-    }
-
-    private fun hardBreak(line: String) = line.endsWith("  ") || line.trimEnd().endsWith('\\')
 
     private fun closesFence(line: String, code: Leaf.Code): Boolean {
         val trimmed = line.trimStart()
         val run = trimmed.takeWhile { it == code.fence }.length
         return run >= code.length && trimmed.substring(run).isBlank()
+    }
+}
+
+/** A fixed-size view of append-only completed blocks followed by one preview's blocks. */
+private class BlockSnapshot(
+    private val closed: List<MarkdownBlock>,
+    private val open: List<MarkdownBlock>,
+) : AbstractList<MarkdownBlock>(), RandomAccess {
+    private val stableSize = closed.size
+    override val size = stableSize + open.size
+
+    override fun get(index: Int): MarkdownBlock =
+        if (index < stableSize) closed[index] else open[index - stableSize]
+}
+
+/**
+ * An immutable prefix and one appended piece. Open blocks can publish a preview
+ * without copying their text or changing any preview already handed to a reader.
+ * Materialize the string when the UI needs it for text layout.
+ */
+internal class BlockText private constructor(
+    private val prefix: BlockText?,
+    private val text: String,
+    private val separator: Char,
+    private val separators: Int,
+    private val work: ParseWork?,
+) {
+    constructor(text: String) : this(null, text, ' ', 0, null)
+
+    val length: Int = (prefix?.length ?: 0) + separators + text.length
+
+    fun append(text: String, separator: Char, separators: Int, work: ParseWork?): BlockText {
+        if (text.isEmpty() && separators == 0) return this
+        work?.let { it.characters += text.length + 1 }
+        return BlockText(this, text, separator, separators, work)
+    }
+
+    override fun toString(): String {
+        if ((prefix?.length ?: 0) == 0 && separators == 0) return text
+        work?.let { it.characters += length }
+        val chars = CharArray(length)
+        var part: BlockText? = this
+        while (part != null) {
+            val textStart = part.length - part.text.length
+            part.text.toCharArray(chars, destinationOffset = textStart)
+            chars.fill(part.separator, textStart - part.separators, textStart)
+            part = part.prefix
+        }
+        return chars.concatToString()
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (other !is BlockText || length != other.length) return false
+        var left: BlockText? = this
+        var right: BlockText? = other
+        while (left !== right) {
+            if (left == null || right == null || left.text.length != right.text.length || left.separators != right.separators) {
+                // A snapshot constructed from a String can have different piece boundaries.
+                return toString() == other.toString()
+            }
+            if ((left.separators > 0 && left.separator != right.separator) || left.text != right.text) return false
+            left = left.prefix
+            right = right.prefix
+        }
+        return true
+    }
+
+    override fun hashCode(): Int = toString().hashCode()
+
+    companion object {
+        val Empty = BlockText("")
+    }
+}
+
+/** A trailing backslash is visible until the prose continues on another line. */
+private class Prose(
+    val visible: BlockText = BlockText.Empty,
+    private val continued: BlockText = BlockText.Empty,
+    private val separator: Char = ' ',
+) {
+    fun line(line: String, work: ParseWork?): Prose {
+        val text = line.trim()
+        val separators = if (continued.length > 0 && text.isNotEmpty()) 1 else 0
+        val visible = continued.append(text, separator, separators, work)
+        val backslash = text.endsWith('\\')
+        val continued = if (backslash) continued.append(text.dropLast(1).trimEnd(), separator, separators, work) else visible
+        val nextSeparator = if (backslash || line.endsWith("  ")) '\n' else ' '
+        return Prose(visible, continued, nextSeparator)
     }
 }
 
@@ -329,23 +453,6 @@ private fun heading(trimmed: String): MarkdownBlock {
 private val closingHashes = Regex("""\s#+$""")
 private val setextUnderline = Regex("""(=+|-+)[ \t]*""")
 private val thematicBreak = Regex("""([-*_])[ \t]*(\1[ \t]*){2,}""")
-
-/**
- * Marks a line a quote carries on without its `>`, a lazy continuation line,
- * so the quote's own reading takes it as its prose's text, never a block's
- * start or a heading's underline. No answer's text holds one.
- */
-private const val LAZY = '\u0000'
-
-/** The blocks of a quote's [lines]. */
-private fun quoted(lines: List<String>, finished: Boolean): List<MarkdownBlock> {
-    val reader = BlockReader()
-    for (i in 0 until lines.lastIndex) reader.line(lines[i])
-    return reader.ending(lines.last(), unfinished = !finished)
-}
-
-/** Whether a quote of [lines] ends in prose, which a line without its `>` may carry on. */
-private fun quoteEndsInProse(lines: List<String>): Boolean = BlockReader().apply { lines.forEach(::line) }.endsInProse()
 
 /** A quoted line's text, without its > and the space after it. */
 private fun unquoted(trimmed: String): String = trimmed.drop(1).let { if (it.startsWith(' ')) it.drop(1) else it }
@@ -433,47 +540,68 @@ private fun String.dropIndent(indent: Int): String {
 }
 
 /**
- * [markdownBlocks] for text that grows, as an answer streams. Each whole
- * line is read once, so an append costs its own length and the block still
- * open, not the whole answer. Text that doesn't extend the last is read
- * again from the start.
+ * [markdownBlocks] for text that grows, as an answer streams. The parser
+ * commits each whole line once at each quote level. The last line is
+ * speculative. Text whose committed prefix changes is read from the start.
  */
-class IncrementalMarkdown {
-    private var reader = BlockReader()
+internal class IncrementalMarkdown {
+    private val work = ParseWork()
+    internal val parsedLines: Int get() = work.lines
+    internal val characterWork: Long get() = work.characters
+    private var reader = BlockReader(work)
     private var text = ""
+    private var appendOrigin: Any? = null
 
     /** How much of [text] [reader] has read: whole lines, as [String.lines] has them. */
     private var read = 0
 
-    /** Whether the last line read ended in a \r at the end of [text], which a \n may yet join. */
+    /** How far the line-ending scan reached, including the speculative last line. */
+    private var scanned = 0
+
+    /** Whether the last committed line ended in a lone \r, which a \n may yet join. */
     private var lastEndedInReturn = false
 
-    /** The blocks of [new], the text so far; [finished] when no more is coming. */
-    fun blocks(new: String, finished: Boolean = false): List<MarkdownBlock> {
-        if (new.length < read || !new.regionMatches(0, text, 0, read)) {
-            reader = BlockReader()
+    /**
+     * The blocks of [new], the text so far. A shared [appendOrigin] means both
+     * strings were built by appending to the same source, including when the UI
+     * skipped some intermediate updates. A replacement has no such guarantee.
+     */
+    fun blocks(new: String, finished: Boolean = false, appendOrigin: Any? = null): List<MarkdownBlock> {
+        val knownPrefix = new === text || (appendOrigin != null && appendOrigin === this.appendOrigin)
+        if (new.length < read || (!knownPrefix && !matchesCommittedPrefix(new))) {
+            reader = BlockReader(work)
             read = 0
+            scanned = 0
             lastEndedInReturn = false
         }
         text = new
-        if (lastEndedInReturn && read < new.length) {
-            if (new[read] == '\n') read++
+        this.appendOrigin = appendOrigin
+        if (lastEndedInReturn && new.getOrNull(read) == '\n') {
+            read++
             lastEndedInReturn = false
         }
         var start = read
-        var i = read
+        var i = if (knownPrefix) scanned.coerceIn(read, new.length) else read
+        work.characters += new.length - i
         while (i < new.length) {
             val c = new[i]
             if (c == '\n' || c == '\r') {
                 reader.line(new.substring(start, i))
-                lastEndedInReturn = c == '\r' && i + 1 == new.length
-                i += if (c == '\r' && i + 1 < new.length && new[i + 1] == '\n') 2 else 1
+                val crlf = c == '\r' && new.getOrNull(i + 1) == '\n'
+                lastEndedInReturn = c == '\r' && !crlf
+                i += if (crlf) 2 else 1
                 start = i
             } else {
                 i++
             }
         }
         read = start
+        scanned = new.length
         return reader.ending(new.substring(read), unfinished = !finished)
+    }
+
+    private fun matchesCommittedPrefix(new: String): Boolean {
+        work.characters += read
+        return new.regionMatches(0, text, 0, read)
     }
 }

@@ -1,15 +1,47 @@
-use std::{io::Read, time::Instant};
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
 
 use crate::terminal_ipc::{
-    ServerEnvelope, ServerMessage,
+    ProtocolErrorCode, ServerEnvelope, ServerMessage,
     client_session::{DeadlineReader, DeadlineWriter},
-    named::{Frame, NamedEnvelope, Operation, read_response},
+    named::{
+        Frame, NamedEnvelope, Operation, RecoverTerminal, TerminalRecoveryAttachment, read_response,
+    },
     write_frame,
 };
 
 use super::{ControlClient, ControlError, Signer, message_name, reply_error, sign_here};
 
+struct RequestBudget {
+    max_write_time: Option<Duration>,
+    reply: Instant,
+}
+
 impl ControlClient {
+    pub fn recover_terminal_on_device(
+        &mut self,
+        recovery: RecoverTerminal,
+    ) -> Result<Option<Box<TerminalRecoveryAttachment>>, ControlError> {
+        let now = Instant::now();
+        let reply = self.request_named_at(
+            recovery,
+            sign_here,
+            Some(RequestBudget {
+                max_write_time: Some(super::io_timeout()),
+                reply: now + super::TERMINAL_SPAWN_REPLY_TIMEOUT,
+            }),
+        );
+        self.restore_request_timeouts(reply)?
+            .ok_or_else(|| ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: "Update cagents on the selected device to recover this saved terminal"
+                    .into(),
+                retryable: false,
+            })
+    }
+
     pub(super) fn request_named<R: Operation>(
         &mut self,
         request: R,
@@ -30,7 +62,14 @@ impl ControlClient {
         request: R,
         deadline: Instant,
     ) -> Result<Option<R::Reply>, ControlError> {
-        let result = self.request_named_at(request, sign_here, Some(deadline));
+        let result = self.request_named_at(
+            request,
+            sign_here,
+            Some(RequestBudget {
+                max_write_time: None,
+                reply: deadline,
+            }),
+        );
         self.restore_request_timeouts(result)
     }
 
@@ -38,12 +77,13 @@ impl ControlClient {
         &mut self,
         request: R,
         sign: Signer,
-        deadline: Option<Instant>,
+        budget: Option<RequestBudget>,
     ) -> Result<Option<R::Reply>, ControlError> {
         let capability = R::CAPABILITY;
         if !self.supports(capability) {
             return Ok(None);
         }
+        let deadline = budget.as_ref().map(|budget| budget.reply);
         self.renew_device_peer(sign, deadline)?;
         let request_id = self.take_request_id();
         let request = NamedEnvelope::new(
@@ -56,14 +96,18 @@ impl ControlClient {
         let timeout = deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .or_else(|| self.stream.read_timeout().ok().flatten());
-        if let Some(deadline) = deadline {
+        if let Some(budget) = budget {
+            let write_deadline = budget.max_write_time.map_or(budget.reply, |timeout| {
+                budget.reply.min(Instant::now() + timeout)
+            });
             write_frame(
-                &mut DeadlineWriter::new(&mut self.stream, deadline),
+                &mut DeadlineWriter::new(&mut self.stream, write_deadline),
                 &request.wire(),
             )?;
         } else {
             write_frame(&mut self.stream, &request.wire())?;
         }
+        self.requests_written += 1;
         loop {
             let (frame, frame_bytes) = if let Some(deadline) = deadline {
                 read_counted(DeadlineReader::new(&mut self.stream, deadline))

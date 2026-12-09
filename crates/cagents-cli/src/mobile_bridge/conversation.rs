@@ -27,10 +27,7 @@ use std::{
 
 use cagents_mobile_api as api;
 
-use super::{
-    Failure, Outbox, WatchSocket, daemon_lost, details,
-    translate::{self, Mirror},
-};
+use super::{Failure, Outbox, WatchSocket, daemon_lost, details, translate::Mirror};
 use cagents::{
     agent::Provider,
     chat,
@@ -1238,9 +1235,8 @@ pub(super) fn submission(
     Ok(command)
 }
 
-/// An answer completed as the desktop completes it: the action must be one
-/// the request still offers, and every field is answered, a field the phone
-/// left out with no values.
+/// An answer completed as the desktop completes it, to a request the
+/// conversation still shows; see [`chat::Request::complete_answer`].
 fn answerable(
     snapshot: &chat::Snapshot,
     request_id: String,
@@ -1257,48 +1253,14 @@ fn answerable(
                 "That request was already answered or withdrawn.",
             )
         })?;
-    if !request.actions.iter().any(|choice| choice.id == action) {
-        return Err(api_error(
-            api::ErrorCode::BadRequest,
-            "That request doesn't offer this choice.",
-        ));
-    }
-    let noted = answers.iter().any(|answer| {
-        answer.field == chat::DENIAL_NOTE
-            && answer.values.iter().any(|value| !value.trim().is_empty())
-    });
-    if noted && !(action == chat::DENY && translate::takes_denial_note(request)) {
-        return Err(api_error(
-            api::ErrorCode::BadRequest,
-            "That choice doesn't take a note.",
-        ));
-    }
-    if let Some(unknown) = answers
-        .iter()
-        .find(|answer| !request.fields.iter().any(|field| field.id == answer.field))
-    {
-        return Err(api_error(
-            api::ErrorCode::BadRequest,
-            &format!("That request has no field {:?}.", unknown.field),
-        ));
-    }
-    let answers = request
-        .fields
-        .iter()
-        .map(|field| chat::Answer {
-            field: field.id.clone(),
-            values: answers
-                .iter()
-                .find(|answer| answer.field == field.id)
-                .map(|answer| answer.values.clone())
-                .unwrap_or_default(),
-        })
-        .collect();
-    Ok(chat::Command::Answer {
-        request_id,
-        action,
-        answers,
-    })
+    request
+        .complete_answer(action, answers)
+        .map_err(|error| unanswerable(&error))
+}
+
+/// How an answer that doesn't fit its request reads on the phone.
+pub(super) fn unanswerable(error: &chat::AnswerError) -> api::Error {
+    api_error(api::ErrorCode::BadRequest, &error.to_string())
 }
 
 /// How a refusal from the daemon reads on the phone.

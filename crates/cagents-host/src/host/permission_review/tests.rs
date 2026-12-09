@@ -14,6 +14,7 @@ fn decision(session: TerminalId, at_ms: u64) -> Decision {
         reason: "The task runs tests.".into(),
         at_ms,
         reviewer: None,
+        summary: String::new(),
     }
 }
 

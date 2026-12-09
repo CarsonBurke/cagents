@@ -275,6 +275,26 @@ impl Operation for ListFocus {
     }
 }
 
+/// Keys that move focus between controls. A tooltip that follows focus
+/// watches for them while it has none, to tell a key's focus from a click's.
+pub(crate) fn moves_focus(key: &cosmic::iced::keyboard::Key) -> bool {
+    use cosmic::iced::keyboard::{Key, key::Named};
+    matches!(
+        key,
+        Key::Named(
+            Named::Tab
+                | Named::ArrowUp
+                | Named::ArrowDown
+                | Named::ArrowLeft
+                | Named::ArrowRight
+                | Named::Home
+                | Named::End
+                | Named::PageUp
+                | Named::PageDown
+        )
+    )
+}
+
 struct MoveListFocus {
     target: usize,
     index: usize,
@@ -804,6 +824,55 @@ pub fn disabled_tooltip<'a, Message: 'a>(
     .into()
 }
 
+/// Why a control can't be pressed, kept only while it can't: the
+/// [`disabled_tooltip`] it shows then instead of hiding its tip, and its
+/// accessible description. The kit's icon and text buttons both take one, so
+/// a reason reads and announces the same on either.
+pub(crate) struct DisabledReason<'a>(Option<Cow<'a, str>>);
+
+impl<'a> DisabledReason<'a> {
+    /// `reason` while the control has no press message; nothing once it can
+    /// be pressed, when the reason no longer holds.
+    pub(crate) fn new(reason: Option<Cow<'a, str>>, enabled: bool) -> Self {
+        Self(reason.filter(|_| !enabled))
+    }
+
+    /// The description it gives a control named `name`: none where it would
+    /// only say the name again, as a busy "Opening agent…" control's would.
+    pub(crate) fn description(&self, name: &str) -> Option<Cow<'a, str>> {
+        self.0.clone().filter(|reason| reason != name)
+    }
+
+    /// `control` in the tooltip that says the reason, while there is one;
+    /// otherwise `control` as `otherwise` wraps it.
+    pub(crate) fn wrap<Message: 'a>(
+        self,
+        control: Element<'a, Message>,
+        otherwise: impl FnOnce(Element<'a, Message>) -> Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        match self.0 {
+            Some(reason) => disabled_tooltip(control, reason),
+            None => otherwise(control),
+        }
+    }
+}
+
+/// `content` in the tooltip wrapper a [`disabled_tooltip`] puts it in, with
+/// no tip. A control that wraps itself in one only while disabled takes this
+/// while it can be pressed, so its widget tree keeps one shape and the
+/// keyboard stays on it when it greys out.
+pub(crate) fn tipless_tooltip<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Tooltip,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// Where a tooltip opens around its control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TipPlacement {
@@ -1068,6 +1137,24 @@ pub fn focus_scope<'a, Message: 'a>(
     .into()
 }
 
+/// Lets Space press whichever button inside `content` holds focus, as Enter
+/// does, for a row of controls outside a [`focus_scope`], such as a toolbar
+/// over content that keeps its own arrows. A held Space presses once, and
+/// Space on a focused button that can't act presses nothing; neither is
+/// typed elsewhere. A Space a focused text field typed is its own, and one
+/// with nothing inside focused is left for the window.
+pub fn space_presses<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::SpacePresses,
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// Whether Tab within a scope stops on a control. Selectable text registers
 /// as focusable without an id; it is for the pointer to copy from, not a stop
 /// on the way between a dialog's choices. A disabled button is no stop either,
@@ -1181,7 +1268,7 @@ fn is_typed_text(event: &Event) -> bool {
 /// A fresh, unmodified Space press: the key that, with Enter, presses a
 /// focused button. The pinned COSMIC button answers only Enter, so a control
 /// outside a [`focus_scope`] that should answer Space too routes it with
-/// [`focused_key`].
+/// [`focused_key`], or a row of them with [`space_presses`].
 pub fn is_space_press(event: &cosmic::iced::keyboard::Event) -> bool {
     use cosmic::iced::keyboard;
     matches!(
@@ -2780,6 +2867,7 @@ enum Kind {
     KeyboardModal,
     UnclaimedKey,
     FocusScope,
+    SpacePresses,
     NotesInput,
     WindowInput {
         keyboard_nav: bool,
@@ -2860,6 +2948,7 @@ struct OpaqueTag;
 struct PressedTag;
 struct KeyboardModalTag;
 struct FocusScopeTag;
+struct SpacePressesTag;
 struct ContextMenuTag;
 struct RevealWidthTag;
 struct NotesInputTag;
@@ -2973,25 +3062,6 @@ impl Default for FocusTracker {
 }
 
 impl FocusTracker {
-    /// Keys that move focus between controls.
-    fn navigates(key: &cosmic::iced::keyboard::Key) -> bool {
-        use cosmic::iced::keyboard::{Key, key::Named};
-        matches!(
-            key,
-            Key::Named(
-                Named::Tab
-                    | Named::ArrowUp
-                    | Named::ArrowDown
-                    | Named::ArrowLeft
-                    | Named::ArrowRight
-                    | Named::Home
-                    | Named::End
-                    | Named::PageUp
-                    | Named::PageDown
-            )
-        )
-    }
-
     fn settling(&self, now: Instant) -> bool {
         self.key_at
             .is_some_and(|key| now.saturating_duration_since(key) < FOCUS_SETTLE)
@@ -3006,7 +3076,7 @@ impl FocusTracker {
             Event::Keyboard(
                 cosmic::iced::keyboard::Event::KeyPressed { key, .. }
                 | cosmic::iced::keyboard::Event::KeyReleased { key, .. },
-            ) => self.focused || Self::navigates(key),
+            ) => self.focused || moves_focus(key),
             Event::Window(window::Event::RedrawRequested(at)) => {
                 self.settling(*at) || matches!(self.tip, FocusTip::Since(_))
             }
@@ -3037,7 +3107,7 @@ impl FocusTracker {
         match event {
             Event::Keyboard(
                 Keyboard::KeyPressed { key, .. } | Keyboard::KeyReleased { key, .. },
-            ) if Self::navigates(key) => {
+            ) if moves_focus(key) => {
                 self.key_at = Some(now);
             }
             Event::Keyboard(Keyboard::KeyPressed { key, .. }) => {
@@ -3235,6 +3305,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Pressed(_) => tree::Tag::of::<PressedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
             Kind::FocusScope => tree::Tag::of::<FocusScopeTag>(),
+            Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
             Kind::NotesInput | Kind::WindowInput { .. } => tree::Tag::of::<NotesInputTag>(),
@@ -3585,6 +3656,36 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell,
             viewport,
         );
+        if matches!(self.kind, Kind::SpacePresses) {
+            if !shell.is_event_captured()
+                && let Some(enter) = space_as_enter(event)
+            {
+                let mut focus = ChildFocus::default();
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut focus,
+                );
+                if focus.0 {
+                    // A held Space would press again with every repeat.
+                    if !is_held_activation(event) {
+                        self.content.as_widget_mut().update(
+                            &mut tree.children[0],
+                            &enter,
+                            layout,
+                            cursor,
+                            renderer,
+                            clipboard,
+                            shell,
+                            viewport,
+                        );
+                    }
+                    shell.capture_event();
+                }
+            }
+            return;
+        }
         if matches!(self.kind, Kind::FocusScope) {
             if !shell.is_event_captured()
                 && let Some(backwards) = scope_step(event)
@@ -3807,7 +3908,11 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             state.tip_suppressed = None;
         }
         let explains_disabled = self.tip.as_ref().is_some_and(|tip| tip.explains_disabled);
+        // A [`tipless_tooltip`] keeps a tooltip's place with nothing to
+        // show, so it never opens, to the pointer or to focus.
+        let has_tip = self.tip.is_some();
         if matches!(self.kind, Kind::Tooltip)
+            && has_tip
             && !explains_disabled
             && ((inside && state.inspect_control)
                 || (state.inspect_focus && state.focus.opens_at().is_some()))
@@ -3826,6 +3931,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             state.inspect_focus = false;
         }
         inside &= explains_disabled || !state.disabled;
+        inside &= has_tip || !matches!(self.kind, Kind::Tooltip);
         // A press acts, so the tip steps aside. A press on a control that is
         // unavailable does nothing, and is when its reason is most wanted.
         if matches!(self.kind, Kind::Tooltip)
@@ -3884,6 +3990,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 let mut focused = false;
                 if let Some(deadline) = state.focus.opens_at().filter(|_| {
                     state.focused
+                        && has_tip
                         && layout.bounds().intersects(viewport)
                         && (explains_disabled || !state.disabled)
                 }) {
@@ -5707,7 +5814,13 @@ mod tests {
                 &bounds,
             );
         }
-        tree.state.downcast_ref::<State>().tip_open
+        // A control without a tooltip has none to open.
+        match &tree.state {
+            tree::State::Some(state) => state
+                .downcast_ref::<State>()
+                .is_some_and(|state| state.tip_open),
+            tree::State::None => false,
+        }
     }
 
     /// A tooltip that names a control hides on a disabled one, whose name is
@@ -5770,6 +5883,39 @@ mod tests {
         assert!(
             tip_opens(control(true, true), false),
             "a reason doesn't hide the name"
+        );
+        assert!(
+            !tip_opens(control(false, false), false),
+            "disabled without a reason"
+        );
+        for press in [false, true] {
+            assert!(
+                tip_opens(control(false, true), press),
+                "disabled with a reason (pressed: {press})"
+            );
+        }
+    }
+
+    /// A text button has no tooltip while it can be pressed, as its label
+    /// names it; while disabled, a reason given for it shows, even after a
+    /// press, which is when it is wanted.
+    #[test]
+    fn a_disabled_text_button_shows_its_reason() {
+        use crate::ui_controls::button;
+        let control = |enabled: bool, reason: bool| -> Element<'static, u8> {
+            let mut control = button::secondary("Add rule for this conversation")
+                .on_press_maybe(enabled.then_some(1));
+            if reason {
+                control = control.disabled_reason("Type a rule first");
+            }
+            control.into()
+        };
+        let opened = TIPS_OPENED.get();
+        assert!(!tip_opens(control(true, true), false), "enabled");
+        assert_eq!(
+            TIPS_OPENED.get(),
+            opened,
+            "an enabled button's empty tip counts as no tip opening"
         );
         assert!(
             !tip_opens(control(false, false), false),

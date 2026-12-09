@@ -21,10 +21,10 @@ const HIGHLIGHT_LIMIT: usize = 256 * 1024;
 /// most 2 MiB, so this only bounds a future larger limit.
 const COMPARED: usize = 8 * 1024 * 1024;
 /// The widest the dialog grows: a diff reads best at a code editor's width.
-const MAX_WIDTH: f32 = 1040.0;
+pub(in crate::app) const MAX_WIDTH: f32 = 1040.0;
 /// About what the dialog's padding, two-line header and actions take, which
 /// the change's scrolled region leaves them.
-const CHROME_HEIGHT: f32 = 2.0 * space::L + 2.0 * space::M + 84.0;
+pub(in crate::app) const CHROME_HEIGHT: f32 = 2.0 * space::L + 2.0 * space::M + 84.0;
 
 pub(in crate::app) struct Diff {
     key: ActiveWorktreeKey,
@@ -166,6 +166,82 @@ fn prepare(
     Prepared::Note { title, detail }
 }
 
+/// `before` and `after`, two versions of the file at `path` labelled so,
+/// read for drawing as one comparison, off the update thread.
+pub(in crate::app) fn prepare_texts(
+    before: String,
+    after: String,
+    before_label: String,
+    after_label: String,
+    path: &Path,
+    theme: crate::settings::EditorSyntaxTheme,
+) -> Prepared {
+    let side = |text: String| DiffSide::Text {
+        bytes: text.len() as u64,
+        text,
+    };
+    prepare(
+        &DiffContent::Comparison {
+            old: side(before),
+            new: side(after),
+            old_label: before_label,
+            new_label: after_label,
+        },
+        path,
+        theme,
+    )
+}
+
+impl Prepared {
+    /// What it adds and removes, once its patch is read.
+    pub(in crate::app) fn counts(&self) -> Option<(u32, u32)> {
+        match self {
+            Self::Patch { model, .. } => model.counts(),
+            _ => None,
+        }
+    }
+
+    /// The comparison drawn `width` wide in `theme`, scrolled and expanded
+    /// as `view` says, which `on_event` changes.
+    pub(in crate::app) fn view<'a>(
+        &'a self,
+        view: &patch_view::ViewState,
+        width: f32,
+        theme: crate::settings::EditorSyntaxTheme,
+        sides: patch_view::Sides,
+        on_event: impl Fn(patch_view::Event) -> Message,
+    ) -> Element<'a, Message> {
+        match self {
+            Self::Same => design::body("Both sides hold the same text.").into(),
+            Self::Note { title, detail } => widget::column::with_children(vec![
+                design::heading(title.as_str()).into(),
+                design::body(detail.as_str())
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .into(),
+            Self::Patch { model, text } => model
+                .view(
+                    view,
+                    patch_view::Options {
+                        width,
+                        theme,
+                        sides,
+                    },
+                    on_event,
+                    patch_view::plain,
+                )
+                .unwrap_or_else(|| {
+                    widget::text(text.as_ref())
+                        .font(iced::Font::MONOSPACE)
+                        .size(design::TEXT_CAPTION)
+                        .into()
+                }),
+        }
+    }
+}
+
 impl PreparedRead {
     fn new(
         content: DiffContent,
@@ -231,6 +307,15 @@ impl Diff {
 }
 
 impl Cagents {
+    /// Opens the device dialog on what it shows in place of its tools, such
+    /// as a change's diff.
+    pub(in crate::app) fn open_device_page(&mut self) {
+        self.device_ui.open = true;
+        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+        self.device_ui.configure = false;
+        self.device_ui.choosing = false;
+    }
+
     /// Opens `request`'s comparison in the device dialog. `area` is the
     /// Changes group it belongs to, for a working change.
     pub(in crate::app) fn open_device_diff(
@@ -239,10 +324,7 @@ impl Cagents {
         request: DiffRequest,
         area: Option<ChangeArea>,
     ) -> Task<Message> {
-        self.device_ui.open = true;
-        self.chrome_ui.close_popup(chrome_ui::Popup::Device);
-        self.device_ui.configure = false;
-        self.device_ui.choosing = false;
+        self.open_device_page();
         self.device_ui.notice = None;
         // A step keeps showing as much of the next change as of the last.
         let (view, settling) = match &self.device_ui.diff {
@@ -627,9 +709,7 @@ impl Cagents {
             context.push(format!("{} · Read only", file.label));
         } else {
             context.push(crate::repository_widget::basis_label(&diff.request.basis));
-            if let Some(Prepared::Patch { model, .. }) = prepared.map(|read| &read.patch)
-                && let Some((added, removed)) = model.counts()
-            {
+            if let Some((added, removed)) = prepared.and_then(|read| read.patch.counts()) {
                 context.push(format!("+{added} −{removed}"));
             }
         }
@@ -698,33 +778,13 @@ impl Cagents {
                 ])
                 .spacing(space::XS)
                 .into(),
-                Content::Ready(read) => match &read.patch {
-                    Prepared::Same => design::body("Both sides hold the same text.").into(),
-                    Prepared::Note { title, detail } => widget::column::with_children(vec![
-                        design::heading(title.as_str()).into(),
-                        design::body(detail.as_str())
-                            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                            .into(),
-                    ])
-                    .spacing(space::XS)
-                    .into(),
-                    Prepared::Patch { model, text } => model
-                        .view(
-                            &diff.view,
-                            patch_view::Options {
-                                width: body_width,
-                                theme: self.settings.editor_syntax_theme,
-                            },
-                            move |event| action(Action::View(event)),
-                            patch_view::plain,
-                        )
-                        .unwrap_or_else(|| {
-                            widget::text(text.as_ref())
-                                .font(iced::Font::MONOSPACE)
-                                .size(design::TEXT_CAPTION)
-                                .into()
-                        }),
-                },
+                Content::Ready(read) => read.patch.view(
+                    &diff.view,
+                    body_width,
+                    self.settings.editor_syntax_theme,
+                    patch_view::Sides::Change,
+                    move |event| action(Action::View(event)),
+                ),
             }
         };
         let mut actions: Vec<Element<'_, Message>> = Vec::new();
@@ -819,7 +879,7 @@ fn step_index(index: Option<usize>, forward: bool) -> Option<usize> {
 }
 
 /// A newly opened diff shows the whole change, not a preview of it.
-fn opened_view() -> patch_view::ViewState {
+pub(in crate::app) fn opened_view() -> patch_view::ViewState {
     let mut view = patch_view::ViewState::default();
     view.apply(patch_view::Event::ShowMore);
     view

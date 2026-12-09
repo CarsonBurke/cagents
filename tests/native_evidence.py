@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
@@ -318,6 +320,262 @@ class GitAncestry(unittest.TestCase):
                     assert_marker(inner)
             finally:
                 inner.chmod(0o700)
+
+
+class FixtureScopes(unittest.TestCase):
+    """The scope check `stop` runs after the fixture's processes have exited,
+    with the user manager, the cgroup tree and the clock stubbed."""
+
+    @staticmethod
+    def session_helper() -> dict:
+        code = SCRIPT.read_text().split("session_processes() {", 1)[1]
+        code = code.split("<<'PYTHON'\n", 1)[1].split("\naction,", 1)[0]
+        helper = {"__name__": "native_evidence_scopes"}
+        exec(compile(code, "native-evidence session helper", "exec"), helper)
+        return helper
+
+    def setUp(self) -> None:
+        self.helper = self.session_helper()
+        self.calls: list[tuple[str, ...]] = []
+        self.loaded: set[str] = set()
+        self.unanswered: set[str] = set()
+        self.members: dict[str, set[int]] = {}
+        self.marked: set[int] = set()
+        self.starts: dict[int, int] = {}
+        self.survives_stop: set[str] = set()
+        self.unrunnable: set[str] = set()
+        self.slow_stop: set[str] = set()
+        self.timeouts: list[float] = []
+
+        def systemctl(*arguments, timeout=20):
+            self.calls.append(arguments)
+            self.timeouts.append(timeout)
+            unit = arguments[-1]
+            if arguments[0] == "show":
+                if unit in self.unrunnable:
+                    raise OSError("systemctl could not run")
+                if unit in self.unanswered:
+                    # A query that gets no answer waits out its timeout.
+                    Clock.now += timeout
+                    raise subprocess.TimeoutExpired(["systemctl", *arguments], timeout)
+                state = "loaded" if unit in self.loaded else "not-found"
+                return subprocess.CompletedProcess(arguments, 0, f"{state}\n", "")
+            if arguments[0] == "stop" and unit in self.slow_stop:
+                raise subprocess.TimeoutExpired(["systemctl", *arguments], timeout)
+            if arguments[0] == "stop" and unit not in self.survives_stop:
+                self.loaded.discard(unit)
+                self.unanswered.discard(unit)
+            return subprocess.CompletedProcess(arguments, 0, "", "")
+
+        class Clock:
+            now = 0.0
+
+            @classmethod
+            def monotonic(cls):
+                return cls.now
+
+            @classmethod
+            def sleep(cls, seconds):
+                cls.now += seconds
+
+        class Manager:
+            """Only the user manager's private socket is asked about."""
+
+            def __init__(self, path):
+                self.path = path
+
+            def exists(self):
+                return self.path.endswith("/systemd/private")
+
+        self.helper.update(
+            systemctl=systemctl,
+            scope_pids=lambda path: self.members.get(path, set()),
+            fixture_processes=lambda task, excluded, candidates: (self.marked & candidates) - excluded,
+            process_stat=lambda pid: (1, self.starts[pid]) if pid in self.starts else None,
+            time=Clock,
+            Path=Manager,
+        )
+
+    def settle(self, *units: str, foreign=frozenset(), identities=frozenset()) -> None:
+        scopes = {(unit, f"/cgroup/{unit}") for unit in units}
+        callers = {scope for scope in scopes if scope[0] in foreign}
+        self.helper["settle_scopes"](scopes, callers, "/task", {99}, identities)
+
+    def commands(self, verb: str) -> list[str]:
+        return [call[-1] for call in self.calls if call[0] == verb]
+
+    def test_a_scope_systemd_collected_needs_nothing(self) -> None:
+        self.settle("run-gone.scope")
+        self.assertEqual(self.commands("stop"), [])
+
+    def test_an_empty_lingering_scope_is_stopped(self) -> None:
+        self.loaded.add("run-empty.scope")
+        self.settle("run-empty.scope")
+        self.assertEqual(self.commands("stop"), ["run-empty.scope"])
+        self.assertEqual(self.commands("reset-failed"), ["run-empty.scope"])
+
+    def test_an_empty_scope_that_survives_stop_fails(self) -> None:
+        self.loaded.add("run-stuck.scope")
+        self.survives_stop.add("run-stuck.scope")
+        with self.assertRaisesRegex(RuntimeError, "run-stuck.scope survived stop"):
+            self.settle("run-stuck.scope")
+
+    def test_a_shared_scope_with_only_unrelated_processes_is_left_running(self) -> None:
+        unit = "app-launcher.scope"
+        self.loaded.add(unit)
+        self.members[f"/cgroup/{unit}"] = {41, 42}
+        self.starts[42] = 200
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            # PID 42 has been recycled since the fixture was recorded.
+            self.settle(unit, identities={(42, 100)})
+        self.assertIn(f"leaving {unit} running for unrelated processes: 41 42", output.getvalue())
+        self.assertEqual(self.commands("stop"), [])
+        self.assertEqual(self.commands("reset-failed"), [])
+
+    def test_a_scope_with_fixture_survivors_fails_without_being_stopped(self) -> None:
+        unit = "app-launcher.scope"
+        self.loaded.add(unit)
+        self.members[f"/cgroup/{unit}"] = {41, 42, 43}
+        self.marked.add(42)
+        self.starts[43] = 300
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, rf"{unit} still runs fixture processes: 42, 43$"):
+                self.settle(unit, identities={(43, 300)})
+        self.assertIn(f"leaving {unit} running for unrelated processes: 41", output.getvalue())
+        self.assertEqual(self.commands("stop"), [])
+        self.assertEqual(self.commands("reset-failed"), [])
+
+    def test_the_callers_own_scope_is_never_stopped(self) -> None:
+        unit = "session-1.scope"
+        self.loaded.add(unit)
+        self.members[f"/cgroup/{unit}"] = {99}
+        self.settle(unit, foreign={unit})
+        self.assertEqual(self.calls, [])
+
+        self.members[f"/cgroup/{unit}"].add(43)
+        self.starts[43] = 300
+        with self.assertRaisesRegex(RuntimeError, "still runs fixture processes: 43"):
+            self.settle(unit, foreign={unit}, identities={(43, 300)})
+        self.assertEqual(self.calls, [])
+
+    def test_snapshot_records_fixture_descendants_in_their_own_scopes(self) -> None:
+        helper = self.session_helper()
+        # 13 is a sibling of the fixture root. 14 predates the occupant of
+        # its recorded parent PID, which was recycled during the scan.
+        processes = {10: (1, 100), 11: (10, 110), 12: (11, 120), 13: (1, 130), 14: (10, 90)}
+        root_scope = ("app-launcher.scope", "/cgroup/app-launcher.scope")
+        child_scope = ("run-child.scope", "/cgroup/run-child.scope")
+
+        class Proc:
+            def __init__(self, path):
+                self.path = Path(path)
+
+            def iterdir(self):
+                return (self.path / str(pid) for pid in processes)
+
+        helper.update(
+            Path=Proc,
+            fixture_processes=lambda *_args, **_kwargs: [10],
+            process_stat=processes.get,
+            user_scope={10: root_scope, 12: child_scope}.get,
+        )
+        self.assertEqual(helper["fixture_snapshot"]("/task", set()),
+                         ({(10, 100), (11, 110), (12, 120)}, {root_scope, child_scope}))
+
+    def test_settle_saves_newly_discovered_ancestry_before_signaling(self) -> None:
+        helper = self.session_helper()
+        with tempfile.TemporaryDirectory(prefix="fixture-snapshot-") as root:
+            receipt = Path(root, "stop")
+            receipt.write_text(helper["encode_snapshot"]({(10, 100)}, {("old.scope", "/old")}))
+
+            def interrupted(*_args):
+                self.assertEqual(json.loads(receipt.read_text()), [
+                    [[10, 100], [11, 110]], [["new.scope", "/new"], ["old.scope", "/old"]],
+                ])
+                raise RuntimeError("interrupted cleanup")
+
+            helper.update(
+                fixture_snapshot=lambda *_: ({(11, 110)}, {("new.scope", "/new")}),
+                settle_processes=interrupted,
+            )
+            with self.assertRaisesRegex(RuntimeError, "interrupted cleanup"):
+                helper["settle"](root, set(), str(receipt))
+
+    def test_a_process_is_placed_in_its_user_manager_scope(self) -> None:
+        helper = self.session_helper()
+        manager = f"user@{os.getuid()}.service"
+        cgroups = {
+            1: f"0::/user.slice/user-{os.getuid()}.slice/{manager}/app.slice/run-p1.scope/inner\n",
+            2: f"0::/user.slice/user-{os.getuid()}.slice/session-4.scope\n",
+        }
+
+        class Proc:
+            def __init__(self, path):
+                self.path = path
+
+            def read_text(self):
+                pid = int(self.path.split("/")[2])
+                if pid not in cgroups:
+                    raise FileNotFoundError(self.path)
+                return cgroups[pid]
+
+        helper["Path"] = Proc
+        self.assertEqual(
+            helper["user_scope"](1),
+            ("run-p1.scope",
+             f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/{manager}/app.slice/run-p1.scope"),
+        )
+        self.assertIsNone(helper["user_scope"](2), "a login session is no user-manager scope")
+        self.assertIsNone(helper["user_scope"](3), "a process that is gone has no scope")
+
+    def test_scope_members_include_processes_in_nested_cgroups(self) -> None:
+        members = self.session_helper()["scope_pids"]
+        with tempfile.TemporaryDirectory(prefix="fixture-scope-") as scope:
+            nested = Path(scope, "inner")
+            nested.mkdir()
+            Path(scope, "cgroup.procs").write_text("")
+            (nested / "cgroup.procs").write_text("")
+            self.assertEqual(members(scope), set())
+            (Path(scope) / "cgroup.procs").write_text("4141\n")
+            (nested / "cgroup.procs").write_text("4242\n")
+            (nested / "disappearing").mkdir()
+            self.assertEqual(members(scope), {4141, 4242})
+            self.assertEqual(members(str(Path(scope, "absent"))), set())
+
+    def test_a_stop_that_times_out_is_reported(self) -> None:
+        self.loaded.update({"run-slow.scope", "run-empty.scope"})
+        self.slow_stop.add("run-slow.scope")
+        with self.assertRaisesRegex(RuntimeError, "run-slow.scope stop timed out") as raised:
+            self.settle("run-slow.scope", "run-empty.scope")
+        self.assertNotIn("run-empty.scope", str(raised.exception))
+        self.assertEqual(self.commands("stop"), ["run-empty.scope", "run-slow.scope"])
+
+    def test_a_query_systemctl_cannot_run_counts_as_loaded(self) -> None:
+        self.unrunnable.add("run-unasked.scope")
+        self.assertTrue(self.helper["loaded"]("run-unasked.scope"))
+        with self.assertRaisesRegex(RuntimeError, "run-unasked.scope survived stop"):
+            self.settle("run-unasked.scope")
+
+    def test_the_wait_for_collection_ends_at_its_deadline(self) -> None:
+        self.unanswered.update({"run-a.scope", "run-b.scope"})
+        self.survives_stop.update({"run-a.scope", "run-b.scope"})
+        with self.assertRaises(RuntimeError):
+            self.settle("run-a.scope", "run-b.scope")
+        # Neither scope answers, and each query waits out its timeout: the
+        # wait still ends five seconds in, before either is stopped.
+        first_stop = next(i for i, call in enumerate(self.calls) if call[0] == "stop")
+        self.assertLessEqual(sum(self.timeouts[:first_stop]), 5)
+
+    def test_an_unanswered_query_counts_as_loaded(self) -> None:
+        self.unanswered.add("run-silent.scope")
+        self.settle("run-silent.scope")
+        self.assertEqual(self.commands("stop"), ["run-silent.scope"])
+        self.unanswered.add("run-mute.scope")
+        self.survives_stop.add("run-mute.scope")
+        with self.assertRaisesRegex(RuntimeError, "run-mute.scope survived stop"):
+            self.settle("run-mute.scope")
 
 
 class Evidence(unittest.TestCase):
@@ -741,6 +999,20 @@ class Evidence(unittest.TestCase):
         self.assertTrue((prebuilt / "cagents-ui").exists())
         self.run_tool("start", "after")
         self.assertTrue((self.logs / "ui-ran").exists())
+
+    def test_a_pair_reuses_its_sentinel_copy_after_cache_eviction(self) -> None:
+        checkout = self.checkout()
+        prebuilt = self.main_build(checkout)
+        self.run_tool("build", "before", str(checkout), "--reuse-main")
+        shutil.rmtree(prebuilt)
+        result = self.run_tool("build", "before", str(checkout), "--reuse-main")
+        self.assertIn("reused before", result.stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+
+        (self.task / "target-before/dev-runtime/cagentsd").unlink()
+        result = self.run_tool("build", "before", str(checkout), "--reuse-main")
+        self.assertIn("built before", result.stdout)
+        self.assertTrue((self.logs / "cargo").exists())
 
     def test_a_build_with_its_own_compiler_settings_skips_main_prebuilt(self) -> None:
         checkout = self.checkout()
@@ -2014,6 +2286,15 @@ class Evidence(unittest.TestCase):
             poller.register(fd, select.POLLIN)
         self.assertEqual({fd for fd, _ in poller.poll(0)}, {actor_fd, provider_fd})
         self.assertIn("session: none", self.run_tool("status").stdout)
+
+    def test_an_empty_stop_marker_from_an_older_version_allows_start(self) -> None:
+        self.built()
+        stop = self.task / "session" / "stop"
+        stop.touch()
+        self.run_tool("start", "after")
+        self.assertFalse(stop.exists())
+        self.run_tool("stop")
+        self.assertFalse(stop.exists())
 
     def test_start_waits_for_stop_to_settle_the_old_fixture(self) -> None:
         self.built()
@@ -3470,10 +3751,17 @@ class RemoteEvidence(unittest.TestCase):
             import signal
             from pathlib import Path
             root = Path(os.environ["STUB_LOG"])
+
+            def publish(name, pid):
+                receipt = root / name
+                pending = receipt.with_suffix(".pending")
+                pending.write_text(str(pid))
+                pending.replace(receipt)
+
             signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-            (root / "held").write_text(str(os.getpid()))
+            publish("held", os.getpid())
             sent = signal.sigwaitinfo({signal.SIGTERM})
-            (root / "held-ended").write_text(str(sent.si_pid))
+            publish("held-ended", sent.si_pid)
             raise SystemExit(128 + signal.SIGTERM)
         """))
         checkout = self.checkout("after", {"src.rs": "fn main() {}\n"})
@@ -3495,9 +3783,12 @@ class RemoteEvidence(unittest.TestCase):
             with process.stdin:
                 process.stdin.write(script)
 
-        def wait_for(condition) -> None:
+        def wait_for(observe):
             deadline = time.monotonic() + HANG_GUARD
-            while not condition() and time.monotonic() < deadline:
+            while True:
+                observed = observe()
+                if observed or time.monotonic() >= deadline:
+                    return observed
                 time.sleep(0.02)
 
         held = None
@@ -3518,36 +3809,42 @@ class RemoteEvidence(unittest.TestCase):
             def children(pid: int) -> set[int]:
                 try:
                     return set(map(int, Path(f"/proc/{pid}/task/{pid}/children").read_text().split()))
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     return set()
 
             def comm(pid: int) -> str:
                 try:
                     return Path(f"/proc/{pid}/comm").read_text().strip()
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     return ""
 
             def watchers() -> list[int]:
                 return [pid for pid in children(host) - {main}
                         if any(comm(nap) == "sleep" for nap in children(pid))]
 
-            wait_for(lambda: len(watchers()) == 1)
-            self.assertEqual(len(watchers()), 1, children(host))
-            watcher = watchers()[0]
+            observed_watchers = wait_for(watchers)
+            self.assertEqual(len(observed_watchers), 1, children(host))
+            (watcher,) = observed_watchers
             # The connection is the stand-in sshd above it; its client, the
             # ssh this machine runs, goes as if the network had.
             connection = host
             while Path(f"/proc/{connection}/comm").read_text().strip() != "sshd-session":
                 connection = parent(connection)
                 self.assertGreater(connection, 1, "no stand-in sshd above the host's work")
-            os.kill(parent(connection), signal.SIGKILL)
-            self.assertNotEqual(process.wait(timeout=HANG_GUARD), 0)
-            wait_for(lambda: (self.logs / "held-ended").exists())
-            self.assertTrue((self.logs / "held-ended").exists(), "the host's work outlived its connection")
-            # Ended by the watcher, for its connection's end, not by anything here.
-            self.assertEqual(int((self.logs / "held-ended").read_text()), watcher)
-            self.assertFalse(Path(f"/proc/{connection}").exists() and
-                             Path(f"/proc/{connection}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z")
+            self.assertEqual(parent(connection), process.pid)
+            connection_exit = os.pidfd_open(connection)
+            try:
+                watch = select.poll()
+                watch.register(connection_exit, select.POLLIN)
+                process.kill()
+                self.assertNotEqual(process.wait(timeout=HANG_GUARD), 0)
+                wait_for(lambda: (self.logs / "held-ended").exists())
+                self.assertTrue((self.logs / "held-ended").exists(), "the host's work outlived its connection")
+                # The recorded signal came from the watcher after the connection ended.
+                self.assertEqual(int((self.logs / "held-ended").read_text()), watcher)
+                self.assertTrue(watch.poll(0), "the watched connection did not exit")
+            finally:
+                os.close(connection_exit)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -4036,6 +4333,85 @@ class RemoteEvidence(unittest.TestCase):
         self.run_tool("build", "after", str(checkout))
         self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "5")
         self.assertIn("seed-device fixture-device --profile website --seed 5", self.tool_calls())
+
+    def cache_pair_build(self, revision: str) -> Path:
+        builds = self.remote_home / ".local/state/cagents-main-sentinel/builds"
+        directory = builds / revision
+        directory.mkdir(parents=True)
+        (builds / ".lock").touch()
+        binaries = ("cagents", "cagentsd", "cagents-ui")
+        (directory / "arguments").write_text("".join(f"--profile dev-runtime --bin {name}\n" for name in binaries))
+        for name in binaries:
+            (directory / name).touch(mode=0o755)
+        return directory
+
+    def test_pair_pins_the_nearest_safe_sentinel_build_and_keeps_it_on_retry(self) -> None:
+        # A literal pathspec, so this covers a filename that Git could
+        # otherwise interpret as a wildcard. The reverted edit still counts.
+        patch_file = "panel[1].rs"
+        checkout = self.checkout("pair", {patch_file: "base", "other": "base"})
+        older = self.git(checkout, "rev-parse", "HEAD")
+
+        def commit(path, value):
+            (checkout / path).write_text(value)
+            self.git(checkout, "add", "--", path)
+            self.git(checkout, "commit", "-qm", value)
+            return self.git(checkout, "rev-parse", "HEAD")
+
+        safe = commit("other", "cached")
+        commit(patch_file, "intervening edit")
+        requested = commit(patch_file, "base")
+        selected = commit("other", "cached descendant")
+        farther = commit("other", "farther descendant")
+        self.git(checkout, "branch", "baseline", requested)
+        self.git(checkout, "checkout", "-qb", "feature", requested)
+        after = commit(patch_file, "feature")
+
+        for revision in (older, safe, farther):
+            self.cache_pair_build(revision)
+        evicted = self.cache_pair_build(selected)
+        # The requested commit itself has a stale receipt that still names
+        # existing executables. It is closer than either compatible build.
+        incompatible = self.cache_pair_build(requested)
+        with (incompatible / "arguments").open("a") as arguments:
+            arguments.write("--bin cagents\n")
+        steps = self.root / "steps.sh"
+        steps.write_text("exit 23\n")
+        args = ("pair", "--before", "baseline", "--after", "feature", "--steps", str(steps))
+        first = self.run_tool(*args, cwd=checkout, check=False)
+        self.assertEqual(first.returncode, 23, first.stderr)
+        self.assertIn(f"before pinned to {selected}", first.stdout)
+        sources = self.task / "sources.tsv"
+        self.assertIn(f"before\t{checkout}\t{requested}\t{selected}", sources.read_text())
+        self.assertIn(f"after\t{checkout}\t{after}\t{after}", sources.read_text())
+
+        self.git(checkout, "branch", "-f", "baseline", safe)
+        shutil.rmtree(evicted)
+        steps.write_text("evidence shot home\n")
+        retried = self.run_tool(*args, cwd=checkout)
+        self.assertIn(f"before pinned to {selected} (retry", retried.stdout)
+
+        after = commit("other", "new patch path")
+        reconsidered = self.run_tool(*args, cwd=checkout)
+        self.assertIn(f"before pinned to {safe} (baseline resolved to {safe})", reconsidered.stdout)
+        self.assertIn(f"after\t{checkout}\t{after}\t{after}", sources.read_text())
+
+    def test_pair_rejects_a_cached_baseline_across_a_reverted_patch_path(self) -> None:
+        checkout = self.checkout("pair", {"panel.rs": "base"})
+        cached = self.git(checkout, "rev-parse", "HEAD")
+        for value in ("changed", "base"):
+            (checkout / "panel.rs").write_text(value)
+            self.git(checkout, "commit", "-qam", value)
+        requested = self.git(checkout, "rev-parse", "HEAD")
+        self.git(checkout, "branch", "baseline")
+        (checkout / "panel.rs").write_text("feature")
+        self.git(checkout, "commit", "-qam", "feature")
+        self.cache_pair_build(cached)
+        steps = self.root / "steps.sh"
+        steps.write_text("evidence shot home\n")
+        result = self.run_tool("pair", "--before", "baseline", "--after", "HEAD", "--steps", str(steps),
+                               cwd=checkout)
+        self.assertIn(f"before pinned to {requested}", result.stdout)
 
     def test_pair_refuses_a_missing_startup_timeout_before_remote_work(self) -> None:
         result = self.run_tool("pair", "--startup-timeout", check=False)

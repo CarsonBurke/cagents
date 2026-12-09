@@ -108,7 +108,8 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Retained chat copies (`local_only_cards`) | window | no | window store |
 | Worktree operations journal (`pending_operations`) | window host | no | window store |
 | Review cache | window host | no | review cache store |
-| Retained actor receipts, transcript caches | runtime | n/a | `$XDG_RUNTIME_DIR/cagents` |
+| Retained actor receipts and journals, bounded child diagnostic caches | runtime | n/a | `$XDG_RUNTIME_DIR/cagents` |
+| Live transcript databases and inline images | chat Store | n/a | `transcript-caches/` in the instance's per-user cache directory |
 | What a Claude transcript omits: confirmed stops, calls the permission check blocked | chat adapter | n/a | local data directory, `claude-stop-markers/` and `claude-blocked-calls/` by session |
 
 Rules:
@@ -437,6 +438,24 @@ files.
 
 ## Lifecycle and garbage collection
 
+Live transcripts use the instance's local cache directory so the OS can
+reclaim their clean file pages. On Linux the production path is
+`${XDG_CACHE_HOME:-$HOME/.cache}/cagents/transcript-caches/`; named development
+instances have their own cache namespace. Each Store creates a mode-0700
+directory and holds a lease until it closes. If the chat cannot open a
+private WAL database there, it uses its runtime directory. A retained helper
+keeps its Store and lease through a daemon update, and the new daemon reads
+through the helper. The actor journal and spawn settings stay in its runtime
+directory.
+
+SQLite batches streaming deltas, writes in WAL mode with
+`synchronous=OFF`, and still truncates the WAL when a turn settles. No
+process reopens a dead Store's database. An abrupt exit can leave private
+files on disk across logout or reboot until the next startup sweep. The
+runtime sweep continues to clean up old tmpfs databases after their leases
+end, subject to the existing journal retention. Live helpers from an older
+version keep their existing files until they exit.
+
 | Data | Kept while | Then |
 | --- | --- | --- |
 | `closed_panes` chat rows with a provider session or a stopped capture (planned stage 5 store) | retained without an age or count limit | see [Conversation history retention](#conversation-history-retention) |
@@ -447,9 +466,11 @@ files.
 | `.final` receipt snapshot | until the daemon commits the actor's retirement | rewritten without the transcript and marked `compacted`; the proof fields stay so same-boot readers keep validating, and reading it as a transcript is an error |
 | `.final` of an actor that ended without retiring | until reboot | kept whole: a close whose reply was lost publishes its transcript from it |
 | `.final` and `.retired` receipts | until their ownership row is collected | deleted, `.retired` first; ownership rows need their own lifecycle (below) |
-| Transcript cache, drained | until its store drops | deleted (today) |
-| Transcript cache, undrained, unleased | 24 hours after the newest write in the directory | deleted |
-| `native_actor_ownerships`, `native_actor_retirements` | not collected today | to be designed: collectable once the boot has changed, or the pane is permanently closed and its retirement committed |
+| Live transcript database and inline images | until its Store drops | deleted on close, or swept when unleased after a crash |
+| Runtime chat cache with a drained journal or no journal | until its owner drops | deleted on close, or swept when unleased |
+| Runtime chat cache with an undrained, unleased journal | 24 hours after the newest write in the directory | deleted |
+| `native_actor_ownerships`, `native_actor_retirements`, `native_actor_cursors` | while the actor may still run (this boot, no committed retirement), a console relaunch names it, or a saved pane, open agent, window card (closed conversations included, since they reopen under their allocation) or update record names its allocation | deleted by the runtime collector once two passes in a row find it unreferenced, at most 512 actors a pass, after removing a current-boot actor's receipts. Census reads narrow by indexed `allocation` and `boot` columns (schema 50), so earlier boots' rows no longer count toward this boot's 4096-row census bound |
+| `agent_runs` of a closed agent, with their dispatch claims | 30 days after the run finished; always the agent's first, newest and interrupted runs; any run a command run, automation firing or attention, message, continuation or update record names; every run of an agent whose conversation a pending retained actor claims, since archived history compares its complete run list | deleted by the runtime collector once a day, 1000 runs a transaction |
 
 Collection runs in the daemon on a background thread every 10 minutes and
 once at start, each pass bounded in rows so a large backlog drains over a few

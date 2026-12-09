@@ -376,6 +376,146 @@ fn the_update_that_stages_a_streamed_publication_can_install_it() {
 }
 
 #[test]
+fn an_update_does_not_wait_for_a_parse_its_last_one_says_will_outlast_the_budget() {
+    use iced::futures::StreamExt;
+    let executor = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let target = target();
+    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let first = item("The answer");
+    let mut state = configured(target, &first);
+    state.set_provider(Provider::Claude);
+    state.stage(&first, true, theme, |_, _| false);
+    state.rank("message", TAIL);
+    let Settled::Ready(id, run, ready) = settle_one(&mut state, target, Duration::from_secs(10))
+    else {
+        panic!("a free parser prepares the tail within the budget");
+    };
+    state
+        .accept(target, &id, run, ready)
+        .expect("current run")
+        .discard();
+    let shared = job(&state).1;
+    assert!(
+        shared.parsed_in.load(Ordering::Relaxed) > 0,
+        "the parse records how long it took"
+    );
+
+    // As a long answer's parse comes to take longer than an update may
+    // wait, the next update hands the growth to a parser without waiting:
+    // waiting would hold it for the whole budget and the parse would still
+    // arrive through the task.
+    shared.parsed_in.store(
+        Duration::from_secs(60).as_micros() as u64,
+        Ordering::Relaxed,
+    );
+    let second = item("The answer grows");
+    state.stage(&second, true, theme, |_, _| true);
+    // The parse cannot finish while its request is held, so an update that
+    // waited for it would wait out the whole budget.
+    let held = shared.latest.lock().unwrap();
+    let started = std::time::Instant::now();
+    let Settled::Pending(task) = settle_one(&mut state, target, Duration::from_secs(30)) else {
+        panic!("the update leaves a parse expected to outlast its budget to the task");
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the update did not wait for the parse"
+    );
+    drop(held);
+    assert!(
+        state.subscriptions(target).is_empty(),
+        "the handed-over run is not parsed again by a subscription"
+    );
+    let message = executor.block_on(async {
+        iced::runtime::task::into_stream(task)
+            .expect("a pending parse")
+            .next()
+            .await
+    });
+    let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+        Action::MarkdownPrepared(_, id, run, ready),
+    )))) = message
+    else {
+        panic!("the task delivers the prepared publication");
+    };
+    let prepared = state.accept(target, &id, run, ready).expect("current run");
+    assert!(Arc::ptr_eq(prepared.item(), &second));
+    prepared.discard();
+    assert!(
+        shared.parsed_in.load(Ordering::Relaxed) < Duration::from_secs(60).as_micros() as u64,
+        "the parse it skipped waiting for records its own time"
+    );
+    drop(state);
+    retirement_barrier();
+}
+
+#[test]
+fn an_update_installs_a_parse_it_did_not_wait_for_once_that_parse_has_finished() {
+    let executor = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let target = target();
+    let theme = crate::settings::EditorSyntaxTheme::Auto;
+    let named = |id: &str, body: &str| {
+        let mut item = (*item(body)).clone();
+        item.id = id.into();
+        Arc::new(item)
+    };
+    let message = named("message", "The answer so far.");
+    let earlier = named("earlier", "The step before it.");
+    let mut state = State::default();
+    state.context(
+        target,
+        Some("session"),
+        None,
+        &[earlier.clone(), message.clone()],
+    );
+    state.set_provider(Provider::Claude);
+    for staged in [&message, &earlier] {
+        state.stage(staged, false, theme, |_, _| false);
+    }
+    state.rank("message", TAIL);
+    state.rank("earlier", 6);
+    // `earlier` last took longer than any budget, so the update does not
+    // wait for it. It is looked at only after the update has waited for the
+    // tail, which is held until `earlier`'s short parse has long finished.
+    state.entries["earlier"].shared.parsed_in.store(
+        Duration::from_secs(60).as_micros() as u64,
+        Ordering::Relaxed,
+    );
+    let tail = state.entries["message"].shared.clone();
+    let (locked, holding) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _held = tail.latest.lock().unwrap();
+        locked.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    });
+    holding.recv().unwrap();
+    let settled = state.settle_staged(target, Duration::from_secs(10));
+    holder.join().unwrap();
+    let mut installed = Vec::new();
+    for settled in settled {
+        let Settled::Ready(id, run, ready) = settled else {
+            panic!("a finished parse is installed by the update that handed it over");
+        };
+        let prepared = state.accept(target, &id, run, ready).expect("current run");
+        installed.push(prepared.item().id.clone());
+        prepared.discard();
+    }
+    assert_eq!(installed, ["message", "earlier"]);
+    drop(state);
+    retirement_barrier();
+}
+
+#[test]
 fn the_update_that_stages_a_step_installs_every_message_it_brought() {
     let executor = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)

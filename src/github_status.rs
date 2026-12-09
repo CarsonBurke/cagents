@@ -671,7 +671,7 @@ pub(crate) fn lock(
     }
 }
 
-fn host_paths(root: &Path, credentials: &str, host: &str) -> (PathBuf, PathBuf) {
+pub(crate) fn host_paths(root: &Path, credentials: &str, host: &str) -> (PathBuf, PathBuf) {
     let name = digest(&["host-v2", credentials, &host.to_ascii_lowercase()]);
     (
         root.join(format!("{name}.lock")),
@@ -719,6 +719,23 @@ pub(crate) fn shared_cooldown(
         .limit(resource, now()))
 }
 
+/// The cooldown last recorded, read without the host's lock: [`store`]
+/// replaces the file whole, so a reader never sees half of one. For a poller
+/// that must not wait behind another process's status read.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn peek_cooldown(
+    root: &Path,
+    credentials: &str,
+    host: &str,
+    resource: &str,
+) -> Option<RateLimit> {
+    let (_, path) = host_paths(root, credentials, host);
+    load::<HostBudget>(&path)
+        .ok()
+        .flatten()?
+        .limit(resource, now())
+}
+
 pub(crate) fn record_cooldown(
     root: &Path,
     credentials: &str,
@@ -728,7 +745,28 @@ pub(crate) fn record_cooldown(
 ) -> Result<(), String> {
     let (lock_path, path) = host_paths(root, credentials, host);
     let _host = lock(&lock_path, cancellation)?;
-    let mut budget = load::<HostBudget>(&path)
+    record_held(&path, limit)
+}
+
+/// Records `limit` only when the host's lock is free now, rather than
+/// waiting for it: the caller keeps the limit in its own budget, so a lost
+/// update costs another process one rate-limited request, while waiting
+/// could stall it behind a stopped holder.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn try_record_cooldown(
+    root: &Path,
+    credentials: &str,
+    host: &str,
+    limit: &RateLimit,
+) -> Result<(), String> {
+    let (lock_path, path) = host_paths(root, credentials, host);
+    let _host = crate::instance::owned_lock(&lock_path, libc::LOCK_EX | libc::LOCK_NB)
+        .map_err(|error| format!("Cannot lock the GitHub cache: {error}"))?;
+    record_held(&path, limit)
+}
+
+fn record_held(path: &Path, limit: &RateLimit) -> Result<(), String> {
+    let mut budget = load::<HostBudget>(path)
         .map_err(|error| error.to_string())?
         .unwrap_or_default();
     budget.primary.retain(|_, due| *due > now());
@@ -745,7 +783,7 @@ pub(crate) fn record_cooldown(
         }
         None => budget.secondary = budget.secondary.max(limit.retry_at),
     }
-    store(&path, &budget).map_err(|error| error.to_string())
+    store(path, &budget).map_err(|error| error.to_string())
 }
 
 pub(crate) fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {

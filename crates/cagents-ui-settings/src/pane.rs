@@ -671,6 +671,16 @@ fn settings_category_controls<'a>(
                 },
             )
             .keywords("Pane focus pane_focus");
+            let commit_credit = settings_widgets::toggle(
+                "Credit cagents in agents' commits",
+                "Add a Co-authored-by: cagents line to commits by the chats and agent terminals this computer runs, from their next start. Your own commits, from a shell terminal or Source Control, are unchanged. Needs Git 2.54 or later.",
+                draft.credit_cagents_in_commits,
+                |enabled| Action::SettingsChanged {
+                    field: SettingsField::CreditCagentsInCommits,
+                    value: enabled.to_string(),
+                },
+            )
+            .keywords("co-author coauthor attribution trailer git commit");
             let hot_panes = setting_input(
                 "At least 1 pane. Extra background panes may hibernate.",
                 &draft.max_hot_cards,
@@ -704,6 +714,11 @@ fn settings_category_controls<'a>(
                     "Workspace",
                     "Channels and pane focus.",
                     vec![channel_pane, activation],
+                ),
+                settings_group(
+                    "Commits",
+                    "Credit for the commits agents make on this computer.",
+                    vec![commit_credit],
                 ),
                 settings_group(
                     "Performance",

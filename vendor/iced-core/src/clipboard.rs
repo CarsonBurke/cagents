@@ -152,7 +152,7 @@ pub type ReadResult<T> = Result<Option<T>, ReadError>;
 
 /// Text reads waiting to be applied by a widget in request order.
 #[derive(Debug, Default)]
-pub struct PendingText(VecDeque<Receiver<Option<String>>>);
+pub struct PendingText(VecDeque<(Kind, Receiver<Option<String>>)>);
 
 impl Clone for PendingText {
     fn clone(&self) -> Self {
@@ -171,7 +171,7 @@ impl PendingText {
             return;
         }
         let (sender, receiver) = mpsc::channel();
-        self.0.push_back(receiver);
+        self.0.push_back((kind, receiver));
         clipboard.read_text(
             kind,
             Box::new(move |text| {
@@ -182,17 +182,26 @@ impl PendingText {
 
     /// Take completed reads up to the first outstanding request.
     pub fn drain_ready(&mut self) -> impl Iterator<Item = String> + '_ {
+        self.drain_replies().filter_map(|(_, text)| text)
+    }
+
+    /// Take completed reads up to the first outstanding request, including
+    /// those that found no text, each with the clipboard it read. A widget
+    /// that can paste something other than text learns this way that the
+    /// clipboard holds none.
+    pub fn drain_replies(
+        &mut self,
+    ) -> impl Iterator<Item = (Kind, Option<String>)> + '_ {
         std::iter::from_fn(|| {
-            loop {
-                let result = self.0.front()?.try_recv();
-                if result == Err(TryRecvError::Empty) {
-                    return None;
-                }
-                self.0.pop_front();
-                if let Ok(Some(text)) = result {
-                    return Some(text);
-                }
+            let (kind, receiver) = self.0.front()?;
+            let kind = *kind;
+            let result = receiver.try_recv();
+            if result == Err(TryRecvError::Empty) {
+                return None;
             }
+            self.0.pop_front();
+            // A dropped sender is a read that never answered: no text.
+            Some((kind, result.ok().flatten()))
         })
     }
 

@@ -34,8 +34,33 @@ pub(super) struct State {
     /// A saved command being run, which the palette shows instead of its
     /// results.
     command_run: Option<command_run::Flow>,
+    /// Counts the pages the palette has opened on, for [`Page`].
+    pages: u64,
 }
+
+/// The palette's page as the keys held on it see it: a page the palette
+/// opens on, and each stage of a saved command it runs, is another, so an
+/// Enter held from the one before does not choose on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Page {
+    opened: u64,
+    run: Option<command_run::Step>,
+}
+
 impl State {
+    /// Opens the palette's field on `query`, as a new page.
+    fn open_page(&mut self, query: String) {
+        self.query = Some(query);
+        self.pages = self.pages.wrapping_add(1);
+    }
+
+    pub(super) fn page(&self) -> Page {
+        Page {
+            opened: self.pages,
+            run: self.command_run.as_ref().map(command_run::Flow::step),
+        }
+    }
+
     pub(super) fn pressed_key_filter(&self) -> Option<&keyboard::Event> {
         self.pressed_key_filter.as_ref()
     }
@@ -514,7 +539,7 @@ impl Cagents {
                 }
                 self.chrome_ui.close();
                 self.palette.command_run = None;
-                self.palette.query = Some(String::new());
+                self.palette.open_page(String::new());
                 self.palette.move_pane = None;
                 self.refresh_palette();
                 self.capture_first_palette_entry();
@@ -535,7 +560,7 @@ impl Cagents {
                 }
                 self.chrome_ui.close();
                 self.palette.command_run = None;
-                self.palette.query = Some("/".into());
+                self.palette.open_page("/".into());
                 self.palette.move_pane = None;
                 self.refresh_palette();
                 self.capture_first_palette_entry();
@@ -583,9 +608,11 @@ impl Cagents {
             }
             Action::Query(query) => {
                 // A query opens a closed palette, which holds no entries yet.
-                if self.palette.query.replace(query).is_none() {
+                if self.palette.query.is_none() {
+                    self.palette.open_page(query);
                     self.refresh_palette();
                 } else {
+                    self.palette.query = Some(query);
                     self.filter_palette();
                 }
                 self.capture_first_palette_entry();
@@ -897,6 +924,19 @@ impl Cagents {
         }
         if is_escape_press(event) {
             return Some((self.update_palette(Action::Close), Projection::Full));
+        }
+        // Enter answers the page it was pressed on: held from one that
+        // opened this, such as the entry that opened the commands, its
+        // repeats choose nothing here.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            ..
+        } = event
+            && !self
+                .held_key
+                .admits(event, held_key::Surface::Palette(self.palette.page()))
+        {
+            return Some((Task::none(), Projection::Unchanged));
         }
         // Shift+Enter edits the selected saved command, rather than run it.
         if let keyboard::Event::KeyPressed {

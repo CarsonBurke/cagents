@@ -96,7 +96,7 @@ impl Cagents {
     pub(super) fn apply_automation_ui(
         &mut self,
         action: Action,
-        host: Option<HostSessionProof>,
+        receipt_source: Option<(CardId, HostSessionProof)>,
     ) -> Task<Message> {
         let starts_work = matches!(action, Action::RunNow | Action::CancelRun)
             || matches!(action, Action::Confirm(token)
@@ -125,6 +125,11 @@ impl Cagents {
         let was_asking = self.automation_ui.question();
         let cancels_question = matches!(action, Action::CancelConfirmation);
         let opens_run = matches!(action, Action::OpenSession);
+        let receipt_card = if matches!(action, Action::Run(_) | Action::InspectRun(_)) {
+            self.utility_card(&CardKind::Automations)
+        } else {
+            None
+        };
         match self.automation_ui.update(action) {
             None if self.automation_ui.question().is_some()
                 && self.automation_ui.question() != was_asking =>
@@ -158,15 +163,8 @@ impl Cagents {
             }
             None => Task::none(),
             Some(Effect::ReadRun(run)) => {
-                if let Some(host) = host
-                    && !self.modal_is_open()
-                    && self
-                        .workspace
-                        .focused()
-                        .and_then(|id| self.card_state(id))
-                        .is_some_and(|card| matches!(card.kind, CardKind::Automations))
-                {
-                    self.read_run_attention(run, host);
+                if let Some((card, host)) = receipt_source {
+                    self.defer_run_attention(card, run, host);
                 }
                 Task::none()
             }
@@ -202,7 +200,7 @@ impl Cagents {
                     let received = cosmic::task::message(Message::AutomationReceived {
                         sequence,
                         result: Arc::new(result),
-                        host,
+                        receipt_source: receipt_card.zip(host),
                     });
                     if labels.is_empty() {
                         received

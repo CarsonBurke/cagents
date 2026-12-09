@@ -4630,7 +4630,8 @@ fn retiring_verifier_recovers_interrupted_checkpoint_custody() {
                 // A legacy postcard decoder reads Connect and skips the
                 // capability trailer. This fixture looks up complete bytes.
                 let offer = matches!(&request.request, ClientRequest::Connect { .. }).then(|| {
-                    postcard::to_stdvec(&Capabilities::supported().with_frame(&request)).unwrap()
+                    postcard::to_stdvec(&Capabilities::for_control_client().with_frame(&request))
+                        .unwrap()
                 });
                 let response = postcard::to_stdvec(&response).unwrap();
                 std::iter::once(postcard::to_stdvec(&request).unwrap())

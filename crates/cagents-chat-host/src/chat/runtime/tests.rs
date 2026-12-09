@@ -1358,7 +1358,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
     handle
         .0
         .commands
-        .send((
+        .send(CommandRequest::Actor(
             ActorCommand::Provider {
                 run: None,
                 decline_only: false,
@@ -1379,7 +1379,10 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
     handle
         .0
         .commands
-        .send((ActorCommand::CheckUpdateReadiness(result), reply))
+        .send(CommandRequest::Actor(
+            ActorCommand::CheckUpdateReadiness(result),
+            reply,
+        ))
         .unwrap();
     handle.wake();
     assert!(matches!(
@@ -1544,6 +1547,22 @@ fn late_outcome_does_not_settle_a_new_turn_with_continuous_activity() {
 
 use super::super::Role;
 use super::*;
+
+#[test]
+fn a_child_output_delta_without_an_item_does_not_create_work() {
+    let mut state = Snapshot::default();
+    project_events_for_test(
+        &mut state,
+        vec![Event::SubagentOutputDelta {
+            id: "missing-child".into(),
+            item_id: "command".into(),
+            offset: 0,
+            delta: "late output".into(),
+        }],
+    );
+    assert!(state.subagents.is_empty());
+    assert!(!state.holds_work());
+}
 
 #[test]
 fn unloaded_catalog_rows_do_not_take_followed_history_slots() {
@@ -1932,7 +1951,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
     handle
         .0
         .commands
-        .send((
+        .send(CommandRequest::Actor(
             ActorCommand::Provider {
                 run: None,
                 decline_only: false,
@@ -1951,7 +1970,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
     handle
         .0
         .commands
-        .send((
+        .send(CommandRequest::Actor(
             ActorCommand::Interrupt {
                 run: None,
                 including_subagents: false,
@@ -6676,6 +6695,7 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         reason: reason.into(),
         at_ms: 1,
         reviewer: None,
+        summary: String::new(),
     };
     let review = |expected: super::super::Request, reason: &str| crate::chat::ReviewedAnswer {
         answer: Some(Command::Answer {
@@ -6766,6 +6786,400 @@ fn a_reviewed_answer_goes_only_to_the_request_it_read_and_notes_who_gave_it() {
         Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
     ));
     assert_eq!(notes(&handle.snapshot(None).unwrap()), 1);
+}
+
+#[test]
+fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::tempdir().unwrap();
+    prepare_python_provider_fixture(directory.path());
+    let agent = directory.path().join("fake-acp-agent");
+    std::fs::write(
+        &agent,
+        include_str!("../../../../../tests/fixtures/fake-acp-agent.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launch = super::super::Launch {
+        provider: crate::agent::Provider::Omp,
+        recipe: crate::model::LaunchRecipe {
+            program: agent.to_string_lossy().into_owned(),
+            arguments: vec!["--model".into(), "gemini-3.8-flash".into()],
+            working_directory: directory.path().into(),
+            environment: BTreeMap::from([
+                (
+                    "HOME".into(),
+                    directory.path().to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_ACP_STATE".into(),
+                    directory
+                        .path()
+                        .join("state")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            ]),
+            unset_environment: Default::default(),
+        },
+        session_id: None,
+        draft_model: None,
+    };
+    let (spec, mut adapter) =
+        super::super::protocol::acp::create(&super::super::protocol::acp::TEST_PROFILE, &launch)
+            .unwrap();
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    handle
+        .command(Command::Prompt {
+            text: "Ask permission".into(),
+            attachments: Vec::new(),
+            mode: super::super::PromptMode::Send,
+        })
+        .unwrap();
+    let snapshot = until(&handle, |snapshot| {
+        snapshot.waiting && !snapshot.requests.is_empty()
+    });
+    let request = snapshot.requests[0].clone();
+    // The agent's refusal is named `cancel`; its kind, not its ID, makes it
+    // the plain refusal, and the lasting option reads neither way. An
+    // agent's request states no line, so it offers nothing in one tap.
+    assert_eq!(
+        snapshot.request_readings.get(&request.id),
+        Some(&crate::chat::RequestReading {
+            line: None,
+            answers: BTreeMap::from([
+                ("cancel".to_string(), crate::chat::PlainAnswer::Refuse),
+                ("proceed_once".to_string(), crate::chat::PlainAnswer::Allow),
+            ]),
+        })
+    );
+    assert!(handle.request_summary(None).unwrap().quick.is_empty());
+    let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
+        answer: Command::Answer {
+            request_id: expected.id.clone(),
+            action: action.into(),
+            answers: Vec::new(),
+        },
+        expected,
+        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
+    };
+
+    // The person read a request that has since changed, as when a provider
+    // asks again under the same ID: refused, and the prompt still waits.
+    let mut changed = request.clone();
+    changed.description = "Delete the repository".into();
+    assert!(matches!(
+        handle.answer_pending(answer(changed, "proceed_once")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
+    ));
+    // An answer to anything but its own request is refused outright.
+    let mut mismatched = answer(request.clone(), "proceed_once");
+    mismatched.answer = Command::Answer {
+        request_id: "another".into(),
+        action: "proceed_once".into(),
+        answers: Vec::new(),
+    };
+    assert!(handle.answer_pending(mismatched).is_err());
+    // A lasting permission is given in the conversation.
+    assert!(matches!(
+        handle.answer_pending(answer(request.clone(), "proceed_always")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LASTING
+    ));
+    // One its sender stopped waiting for is refused.
+    let mut late = answer(request.clone(), "proceed_once");
+    late.expires_at_ms = 1;
+    assert!(matches!(
+        handle.answer_pending(late),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LATE
+    ));
+    let snapshot = handle.snapshot(None).unwrap();
+    assert_eq!(snapshot.requests, std::slice::from_ref(&request));
+
+    // The request as read takes it.
+    handle
+        .answer_pending(answer(request.clone(), "proceed_once"))
+        .unwrap();
+    let answered = until(&handle, |snapshot| {
+        !snapshot.busy && snapshot.requests.is_empty()
+    });
+    assert!(answered.request_readings.is_empty());
+    // Sent again, as by a retry, it finds nothing to answer.
+    assert!(matches!(
+        handle.answer_pending(answer(request.clone(), "proceed_once")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
+    ));
+}
+
+#[test]
+fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
+    struct Planning;
+    impl Adapter for Planning {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::Request(plan()),
+                    Event::Waiting(true),
+                ],
+                ..Default::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let Command::Answer { request_id, .. } = command else {
+                return Ok(Step::default());
+            };
+            Ok(Step {
+                events: vec![
+                    Event::RequestResolved { id: request_id },
+                    Event::Waiting(false),
+                ],
+                ..Default::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    fn plan() -> super::super::Request {
+        let choice = |id: &str| super::super::Choice {
+            id: id.into(),
+            label: id.into(),
+            description: String::new(),
+        };
+        super::super::Request {
+            kind: super::super::RequestKind::Plan,
+            id: "plan".into(),
+            title: "Plan".into(),
+            description: "Add the table".into(),
+            fields: Vec::new(),
+            actions: vec![
+                choice("approve:manual"),
+                choice("approve:bypassPermissions"),
+                choice("deny"),
+                choice("cancel"),
+            ],
+        }
+    }
+    let spec = json_lines_spec(Vec::new(), "/bin/cat");
+    let mut initial = Planning.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle =
+        LocalHandle::start(spec, Box::new(Planning), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| {
+        snapshot.waiting && !snapshot.requests.is_empty()
+    });
+    let answer = |action: &str| crate::chat::PendingAnswer {
+        answer: Command::Answer {
+            request_id: "plan".into(),
+            action: action.into(),
+            answers: Vec::new(),
+        },
+        expected: plan(),
+        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
+    };
+    // A mode that edits without asking is chosen in the conversation.
+    assert!(matches!(
+        handle.answer_pending(answer("approve:bypassPermissions")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LASTING
+    ));
+    // Nor is one that ends the turn rather than refusing the plan.
+    assert!(matches!(
+        handle.answer_pending(answer("cancel")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_NOT_PLAIN
+    ));
+    assert_eq!(handle.snapshot(None).unwrap().requests, [plan()]);
+    handle.answer_pending(answer("approve:manual")).unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
+/// An adapter that asks what `inner` asked and reads it as `inner` does,
+/// answering any request itself, for an actor test that needs a provider's
+/// own reading without its process.
+struct Asking {
+    inner: Box<dyn Adapter>,
+    asked: Vec<super::super::Request>,
+    /// Requests `inner` is made to let go of before it is asked again.
+    forget: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Adapter for Asking {
+    fn initialize(&mut self) -> Result<Step, String> {
+        let mut events = vec![Event::Ready(true)];
+        events.extend(self.asked.iter().cloned().map(Event::Request));
+        events.push(Event::Waiting(true));
+        Ok(Step {
+            events,
+            ..Default::default()
+        })
+    }
+    fn command(&mut self, command: Command) -> Result<Step, String> {
+        let Command::Answer { request_id, .. } = command else {
+            return Ok(Step::default());
+        };
+        Ok(Step {
+            events: vec![
+                Event::RequestResolved { id: request_id },
+                Event::Waiting(false),
+            ],
+            ..Default::default()
+        })
+    }
+    fn receive(&mut self, _: Value) -> Result<Step, String> {
+        Ok(Step::default())
+    }
+    fn answer_lasts(&self, request_id: &str, action: &str) -> bool {
+        self.inner.answer_lasts(request_id, action)
+    }
+    fn plain_answer(
+        &self,
+        request: &super::super::Request,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        if self.forget.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.inner.plain_answer(request, action)
+    }
+    fn approval_line(&self, request: &super::super::Request) -> Option<crate::chat::ApprovalLine> {
+        self.inner.approval_line(request)
+    }
+}
+
+/// A Codex adapter attached to `parent-exact`, without its process, and the
+/// request it shows for `params` asked with `method`.
+fn codex_asked(
+    directory: &std::path::Path,
+    method: &str,
+    params: Value,
+) -> (Box<dyn Adapter>, super::super::Request) {
+    let mut adapter = codex_child_name_adapter(directory);
+    let hello = adapter.initialize().unwrap();
+    let initialized = adapter
+        .receive(json!({"id":hello.writes[0]["id"],"result":{
+            "codexHome":directory.to_str().unwrap(),"userAgent":"codex-answer-fixture"
+        }}))
+        .unwrap();
+    let attach = initialized
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/resume")
+        .unwrap();
+    adapter
+        .receive(json!({"id":attach["id"],"result":{
+            "thread":{"id":"parent-exact","status":{"type":"idle"}},
+            "initialTurnsPage":{"data":[],"nextCursor":null}
+        }}))
+        .unwrap();
+    let mut params = params;
+    params["threadId"] = json!("parent-exact");
+    params["turnId"] = json!("turn");
+    params["itemId"] = json!("item");
+    let step = adapter
+        .receive(json!({"id": 41, "method": method, "params": params}))
+        .unwrap();
+    let request = step
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    (adapter, request)
+}
+
+fn pending_answer(expected: &super::super::Request, action: &str) -> crate::chat::PendingAnswer {
+    crate::chat::PendingAnswer {
+        answer: Command::Answer {
+            request_id: expected.id.clone(),
+            action: action.into(),
+            answers: Vec::new(),
+        },
+        expected: expected.clone(),
+        expires_at_ms: crate::chat::now_ms().unwrap() + 60_000,
+    }
+}
+
+fn asking(
+    inner: Box<dyn Adapter>,
+    asked: &super::super::Request,
+) -> (LocalHandle, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let forget = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut adapter = Asking {
+        inner,
+        asked: vec![asked.clone()],
+        forget: forget.clone(),
+    };
+    let spec = json_lines_spec(Vec::new(), "/bin/cat");
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| {
+        snapshot.waiting && !snapshot.requests.is_empty()
+    });
+    (handle, forget)
+}
+
+/// Codex grants a permission for the rest of the turn, past this one
+/// request, so only refusing it is answered outside the conversation.
+#[test]
+fn a_codex_grant_for_the_turn_is_not_answered_outside_its_conversation() {
+    let directory = tempfile::tempdir().unwrap();
+    let (codex, request) = codex_asked(
+        directory.path(),
+        "item/permissions/requestApproval",
+        json!({"permissions": {"network": true}}),
+    );
+    let (handle, _) = asking(codex, &request);
+    assert!(handle.request_summary(None).unwrap().quick.is_empty());
+    assert!(matches!(
+        handle.answer_pending(pending_answer(&request, "grant-session")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_LASTING
+    ));
+    assert!(matches!(
+        handle.answer_pending(pending_answer(&request, "grant-turn")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_NOT_PLAIN
+    ));
+    handle
+        .answer_pending(pending_answer(&request, "deny"))
+        .unwrap();
+    until(&handle, |snapshot| snapshot.requests.is_empty());
+}
+
+/// A Codex command run as asked in the session's directory is offered in
+/// one tap; once Codex lets go of the request, an answer to it finds it
+/// gone rather than not allowed.
+#[test]
+fn a_codex_command_is_answered_by_its_reading_until_codex_lets_it_go() {
+    let directory = tempfile::tempdir().unwrap();
+    let (codex, request) = codex_asked(
+        directory.path(),
+        "item/commandExecution/requestApproval",
+        json!({"command": "cargo fetch", "cwd": directory.path()}),
+    );
+    let (handle, forget) = asking(codex, &request);
+    let summary = handle.request_summary(Some(directory.path())).unwrap();
+    assert_eq!(summary.summary, "Run: cargo fetch");
+    assert_eq!(
+        summary
+            .quick
+            .iter()
+            .map(|quick| quick.action.as_str())
+            .collect::<Vec<_>>(),
+        ["accept", "decline"]
+    );
+    assert!(matches!(
+        handle.answer_pending(pending_answer(&request, "cancel")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::ANSWER_NOT_PLAIN
+    ));
+    forget.store(true, std::sync::atomic::Ordering::Release);
+    assert!(matches!(
+        handle.answer_pending(pending_answer(&request, "accept")),
+        Err(Rejection::Refused(reason)) if reason == crate::chat::REVIEW_SUPERSEDED
+    ));
 }
 
 fn json_lines_spec(arguments: Vec<String>, program: &str) -> ProcessSpec {
@@ -9323,6 +9737,130 @@ fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() 
         assert_eq!(running.detail, crate::chat::WAITING_ON_BACKGROUND_WORK);
     }
     handle.close().unwrap();
+}
+
+#[test]
+fn idle_close_expired_request_leaves_the_actor_available() {
+    let (handle, release) = pause_idle_stdio_actor();
+    drop(queue_idle_close(
+        &handle,
+        IdleClose::Capacity(DetachedWork::Stop),
+        Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
+    ));
+    // The deadline also applies if the caller has not dropped its receiver yet.
+    let expired = queue_idle_close(
+        &handle,
+        IdleClose::AccountSwitch(DetachedWork::Spare),
+        Instant::now(),
+    );
+
+    release.send(()).unwrap();
+    assert_eq!(handle.check_update_readiness(), Ok(UpdateReadiness::Idle));
+    assert_eq!(
+        expired.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Disconnected)
+    );
+    assert!(!handle.0.stop.load(Ordering::Acquire));
+    assert!(handle.0.detached_work.get().is_none());
+    assert!(!handle.0.retain_cleanup_receipt.load(Ordering::Acquire));
+    handle.close().unwrap();
+}
+
+#[test]
+fn idle_close_accepted_request_tears_down_without_another_wake() {
+    let (handle, release) = pause_idle_stdio_actor();
+    let response = queue_idle_close(
+        &handle,
+        IdleClose::Capacity(DetachedWork::Spare),
+        Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
+    );
+    release.send(()).unwrap();
+    assert!(
+        response
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+    );
+    // Keep the provider quiet and leave the handle open until teardown finishes.
+    let stopped = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+    assert!(stopped.error.is_none());
+    assert_eq!(handle.0.detached_work.get(), Some(DetachedWork::Spare));
+    handle.close().unwrap();
+}
+
+fn queue_idle_close(
+    handle: &LocalHandle,
+    mode: IdleClose,
+    deadline: Instant,
+) -> crossbeam_channel::Receiver<Result<bool, Rejection>> {
+    let (reply, response) = crossbeam_channel::bounded(1);
+    handle
+        .0
+        .commands
+        .send(CommandRequest::CloseIfIdle(IdleCloseRequest {
+            generation: handle.snapshot(None).unwrap().generation,
+            mode,
+            reply,
+            deadline,
+            acknowledgement: Arc::new(Mutex::new(())),
+        }))
+        .unwrap();
+    response
+}
+
+fn pause_idle_stdio_actor() -> (LocalHandle, crossbeam_channel::Sender<()>) {
+    struct Idle;
+    impl Adapter for Idle {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![Value::Null],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            assert_eq!(frame, Value::Null);
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+    }
+
+    let (entered, parked) = crossbeam_channel::bounded(1);
+    let (release, wait) = crossbeam_channel::bounded(1);
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Idle.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    // Pause on the first ready frame so the test can queue a request that
+    // the actor will discover without any notification on the wake socket.
+    let handle = LocalHandle::start(spec, Box::new(Idle), initial, store, None, move |update| {
+        if matches!(update, Update::Ready) {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    })
+    .unwrap();
+    parked.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.0.state.lock().unwrap().native_continuity = super::super::NativeContinuity::Durable {
+        provider_version: "fixture".into(),
+    };
+    (handle, release)
 }
 
 #[test]

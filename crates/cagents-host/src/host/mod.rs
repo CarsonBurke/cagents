@@ -692,9 +692,22 @@ fn start_runtime_collection(
     recovered_archives: Option<Arc<Mutex<bool>>>,
 ) -> io::Result<()> {
     let mut next_daily_collection = std::time::Instant::now();
+    let mut next_run_expiry = next_daily_collection;
     let mut closed_session_attention = notifications::orphaned::Scan::default();
+    let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
     runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
+        if model.is_none() {
+            let writer = host.lock().unwrap_or_else(|p| p.into_inner()).workspace_registry.clone();
+            if let Some(writer) = writer {
+                model = writer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .execution_connection()
+                    .inspect_err(|error| tracing::warn!(%error, "cannot open workspace maintenance connection"))
+                    .ok();
+            }
+        }
         let now = std::time::Instant::now();
         if now >= next_daily_collection {
             next_daily_collection = now + DAILY_COLLECTION_INTERVAL;
@@ -734,18 +747,28 @@ fn start_runtime_collection(
                 tracing::warn!(%error, "abandoned Codex account history copies were not fully swept");
             }
         }
-        if model.is_none() {
-            let writer = host.lock().unwrap_or_else(|p| p.into_inner()).workspace_registry.clone();
-            if let Some(writer) = writer {
-                model = writer
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .execution_connection()
-                    .inspect_err(|error| tracing::warn!(%error, "cannot open workspace maintenance connection"))
-                    .ok();
+        // On its own deadline, so a pass before the model opens does not
+        // put it off a day.
+        if let Some(model) = &model
+            && now >= next_run_expiry
+        {
+            next_run_expiry = now + DAILY_COLLECTION_INTERVAL;
+            match service::attempt("closed agent run expiry", || {
+                model.expire_closed_agent_runs(crate::chat::now_ms().unwrap_or(0))
+            }) {
+                Ok(0) => {}
+                Ok(runs) => tracing::info!(runs, "forgot closed agents' runs past their retention"),
+                Err(error) => tracing::warn!(%error, "closed agents' runs were not expired"),
             }
         }
-        collect_runtime_directory(host, &root, model.as_ref(), &mut closed_session_attention, first)
+        collect_runtime_directory(
+            host,
+            &root,
+            model.as_ref(),
+            &mut closed_session_attention,
+            &mut ended_actors,
+            first,
+        )
     })
     .map(drop)
 }
@@ -774,22 +797,11 @@ fn collect_runtime_directory(
     root: &std::path::Path,
     model: Option<&model::Registry>,
     closed_session_attention: &mut notifications::orphaned::Scan,
+    ended_actors: &mut chat::retained_actor::EndedActorCollection,
     first: bool,
 ) {
     if !first {
-        match service::attempt("transcript cache cleanup", || {
-            crate::transcript_cache::sweep(root).map_err(|error| error.to_string())
-        }) {
-            Ok(usage) if usage.count > 0 => tracing::info!(
-                caches = usage.count,
-                bytes = usage.bytes,
-                "reclaimed transcript caches"
-            ),
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "transcript cache cleanup was refused; evidence preserved")
-            }
-        }
+        collect_transcript_caches(root);
     }
     match service::attempt("retired actor receipt compaction", || {
         chat::retained_actor::compact_retired_receipts(&host)
@@ -810,6 +822,13 @@ fn collect_runtime_directory(
                 tracing::debug!(%error, "closed-session attention inventory is incomplete")
             }
         }
+        match service::attempt("ended actor collection", || {
+            chat::retained_actor::collect_ended_actors(&host, model, ended_actors)
+        }) {
+            Ok(0) => {}
+            Ok(rows) => tracing::info!(rows, "forgot ended actors no saved pane names"),
+            Err(error) => tracing::warn!(%error, "ended actors were not collected"),
+        }
         match service::attempt("pane change collection", || model.collect_view_operations()) {
             Ok(0) => {}
             Ok(rows) => tracing::info!(rows, "forgot pane changes applied over a week ago"),
@@ -827,6 +846,36 @@ fn collect_runtime_directory(
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "worktree view compaction did not finish"),
+        }
+    }
+}
+
+fn collect_transcript_caches(runtime_root: &std::path::Path) {
+    // Also sweep the old layout. A previous daemon's live helper can still
+    // own its tmpfs transcript and journal until it retires.
+    for (storage, result) in [
+        (
+            "runtime",
+            service::attempt("runtime chat cache cleanup", || {
+                crate::transcript_cache::sweep(runtime_root).map_err(|error| error.to_string())
+            }),
+        ),
+        (
+            "disk",
+            service::attempt("disk transcript cache cleanup", || {
+                crate::transcript_cache::sweep_disk().map_err(|error| error.to_string())
+            }),
+        ),
+    ] {
+        match result {
+            Ok(usage) if usage.count > 0 => tracing::info!(
+                storage,
+                caches = usage.count,
+                bytes = usage.bytes,
+                "reclaimed chat caches"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(storage, %error, "chat cache cleanup was refused"),
         }
     }
 }
@@ -1284,10 +1333,7 @@ fn initialize_serving_host(
         state.notifications = Some(broker.handle());
         state.mobile_relay = broker.mobile_relay();
     }
-    // Cache sweeps preserve unretired helper journals and live Store leases.
-    if let Err(error) = crate::transcript_cache::sweep(&paths.directory) {
-        tracing::warn!(%error, "transcript cache cleanup was refused; evidence preserved");
-    }
+    collect_transcript_caches(&paths.directory);
     if let Err(error) = daemon::codex_temp::sweep() {
         tracing::warn!(%error, "stale Codex temporary directories could not be swept");
     }
@@ -1770,9 +1816,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .startup_recovery()
             .is_some();
     if !recovery_only
-        && let Err(error) = account_lifecycle::restore_unregistered_homes(Arc::downgrade(&host))
+        && let Err(error) = account_lifecycle::repair_released_home_markers(Arc::downgrade(&host))
     {
-        tracing::warn!(%error, "lost accounts will not be restored automatically");
+        tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
     if !recovery_only {
         if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
@@ -1873,6 +1919,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     observe_fixture_startup("startup services started", None);
     if let Err(error) = chat::history_retirement::start(&host) {
         tracing::warn!(%error, "Automatic history reader retirement is unavailable");
+    }
+    if let Err(error) = chat::capacity::provider_retirement::start(&host) {
+        tracing::warn!(%error, "Automatic idle provider retirement is unavailable");
     }
     // Restoring a checkpoint above may hold the host for as long as its
     // inventory takes; from here on a hold that long is a deadlock.

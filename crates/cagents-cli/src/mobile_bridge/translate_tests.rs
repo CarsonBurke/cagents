@@ -477,14 +477,53 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     member.request = Some(cagents::chat::RequestSummary {
         kind: cagents::chat::RequestKind::Plan,
         summary: "Move invoices to the new ledger".into(),
+        id: "plan-1".into(),
+        token: "token-1".into(),
+        quick: Vec::new(),
     });
     assert_eq!(
         session(&member, &HashMap::new(), &mut unnamed).request,
         Some(api::RequestSummary {
             kind: api::RequestKind::Approval,
             summary: "Move invoices to the new ledger".into(),
+            id: "plan-1".into(),
+            token: "token-1".into(),
+            quick: Vec::new(),
         })
     );
+    // An approval read whole carries the answers it can take in one tap,
+    // each complete.
+    member.session.state = ActivityState::Approval;
+    member.request = Some(cagents::chat::RequestSummary {
+        kind: cagents::chat::RequestKind::Approval,
+        summary: "Bash: cargo test".into(),
+        id: "toolu_1".into(),
+        token: "token-2".into(),
+        quick: vec![cagents::chat::QuickAnswer {
+            label: "Deny".into(),
+            action: "deny".into(),
+            answers: vec![cagents::chat::Answer {
+                field: cagents::chat::DENIAL_NOTE.into(),
+                values: Vec::new(),
+            }],
+            declines: true,
+        }],
+    });
+    assert_eq!(
+        session(&member, &HashMap::new(), &mut unnamed)
+            .request
+            .map(|request| request.quick),
+        Some(vec![api::QuickAnswer {
+            label: "Deny".into(),
+            action: "deny".into(),
+            answers: vec![api::FieldAnswer {
+                field: cagents::chat::DENIAL_NOTE.into(),
+                values: Vec::new(),
+            }],
+            declines: true,
+        }])
+    );
+    member.session.state = ActivityState::Plan;
     // Once it stops waiting, or exits, a summary left behind is not sent.
     member.session.state = ActivityState::Working;
     assert_eq!(
@@ -514,6 +553,7 @@ fn projects_and_channels_follow_the_desktop_sidebar_order() {
         title_source: Default::default(),
         ordinal,
         checkout: checkout.map(PathBuf::from),
+        internal: false,
     };
     let old = channel("/p/app", "old", 1, None);
     let arranged = channel("/p/app", "arranged", 2, Some("/p/app-wt/feature"));

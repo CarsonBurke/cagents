@@ -16,11 +16,13 @@ pub(super) struct OutputObservation {
 /// The frame last recorded as sent to one subscription.
 pub(super) struct SentFrame {
     pub(super) snapshot: Arc<RenderSnapshot>,
-    /// Whether the frame was queued in the same hold that recorded it, as a
-    /// redraw broadcast's are. A `ClientRequest::Snapshot` reply is recorded
-    /// under the lock but queued by its connection after the lock is
-    /// released, so a broadcast can reach the queue first: it must not be a
-    /// delta against a frame the subscriber may not hold yet.
+    /// Whether the subscriber holds the frame, or will before any later one:
+    /// it was queued in the same hold that recorded it, as a redraw
+    /// broadcast's are, or the subscriber has since acknowledged it. A
+    /// `ClientRequest::Snapshot` reply is recorded under the lock but queued
+    /// by its connection after the lock is released, so a broadcast can reach
+    /// the queue first: it must not be a delta against a frame the subscriber
+    /// may not hold yet.
     pub(super) queued: bool,
 }
 

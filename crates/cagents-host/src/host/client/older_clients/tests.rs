@@ -356,6 +356,7 @@ fn expanded_work_counts_require_a_matching_client_before_reading_or_pinning() {
             column: crate::work::Column::InProgress,
             derived: crate::work::Column::InProgress,
             pinned: false,
+            head_comparison: None,
         }))),
     }));
 }

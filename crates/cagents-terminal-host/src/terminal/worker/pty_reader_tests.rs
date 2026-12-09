@@ -61,14 +61,14 @@ fn stop(reader: &mut Reader) {
 fn a_full_parser_inbox_does_not_block_another_pty_or_lose_carry_bytes() {
     let (master, mut slave) = private_pty();
     let mut successor = master.try_clone().unwrap();
-    let mut reader = Reader::prepare_file(master, 1, b"earlier output".to_vec()).unwrap();
+    let mut reader = Reader::prepare_file(master, 1, b"earlier output".to_vec(), None).unwrap();
     activate(&mut reader);
     slave.write_all(b"unread output").unwrap();
 
     // The other stream completes on the same reactor while this one has no
     // room for another message.
     let (other_master, mut other_slave) = private_pty();
-    let mut other = Reader::prepare_file(other_master, 1, Vec::new()).unwrap();
+    let mut other = Reader::prepare_file(other_master, 1, Vec::new(), None).unwrap();
     activate(&mut other);
     other_slave.write_all(b"another terminal").unwrap();
     expect_bytes(&other, b"another terminal");
@@ -87,7 +87,7 @@ fn a_full_parser_inbox_does_not_block_another_pty_or_lose_carry_bytes() {
 #[test]
 fn parser_capacity_resumes_the_reader_and_preserves_output_order_through_eof() {
     let (master, mut slave) = private_pty();
-    let mut reader = Reader::prepare_file(master, 1, b"earlier output".to_vec()).unwrap();
+    let mut reader = Reader::prepare_file(master, 1, b"earlier output".to_vec(), None).unwrap();
     activate(&mut reader);
     slave.write_all(b"later output").unwrap();
 
@@ -105,7 +105,7 @@ fn parser_capacity_resumes_the_reader_and_preserves_output_order_through_eof() {
 fn a_parked_reader_releases_the_pty_without_consuming_output() {
     let (master, mut slave) = private_pty();
     let mut successor = master.try_clone().unwrap();
-    let mut reader = Reader::prepare_file(master, 1, b"retained prefix".to_vec()).unwrap();
+    let mut reader = Reader::prepare_file(master, 1, b"retained prefix".to_vec(), None).unwrap();
     slave.write_all(b"still in the PTY").unwrap();
     stop(&mut reader);
     expect_bytes(&reader, b"retained prefix");
@@ -118,7 +118,7 @@ fn a_parked_reader_releases_the_pty_without_consuming_output() {
 fn destructive_shutdown_drains_a_full_pty_output_inbox() {
     let (master, mut slave) = private_pty();
     let watch = master.try_clone().unwrap();
-    let mut reader = Reader::prepare_file(master, 1, b"already queued".to_vec()).unwrap();
+    let mut reader = Reader::prepare_file(master, 1, b"already queued".to_vec(), None).unwrap();
     activate(&mut reader);
     slave
         .write_all(b"drain while the renderer is closing")

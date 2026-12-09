@@ -5,6 +5,7 @@ mod close_processes;
 #[cfg(test)]
 mod close_tests;
 mod conversation_reports;
+mod crash_history;
 #[cfg(test)]
 mod event_dispatch_tests;
 pub(crate) mod holder;
@@ -16,10 +17,13 @@ mod pty_reader;
 mod pty_reader_tests;
 mod scrollback_compression;
 mod search;
+mod viewport;
 mod visual;
 
 use close_processes::{FrozenFamily, ObservedFamily, RootIdentity, SessionStatus};
 use pty_reader::Reader;
+pub use viewport::ViewportAnchor;
+use viewport::{ViewportAnchors, ViewportPosition};
 
 use std::{
     cell::{Cell, RefCell},
@@ -211,7 +215,7 @@ enum Command {
     Key(KeyInput),
     Mouse(MouseInput),
     ReadViewport {
-        offset: Option<u64>,
+        position: ViewportPosition,
         /// `None` reads as many rows as the terminal has.
         rows: Option<u16>,
         share_rows: bool,
@@ -469,6 +473,7 @@ enum Effect {
 /// the final parser state of this batch.
 #[derive(Default)]
 struct Effects {
+    replaying: bool,
     ordered: Vec<Effect>,
     bell: bool,
     title: Option<usize>,
@@ -1179,13 +1184,13 @@ impl PublishedState {
                         return Ok(());
                     }
                     Command::ReadViewport {
-                        offset,
+                        position,
                         rows,
                         reply,
                         ..
                     } => {
                         let _ = reply.send(Ok(history.snapshot_at(
-                            offset,
+                            position.offset(),
                             rows,
                             self.published_generation.load(Ordering::Acquire),
                         )));
@@ -1925,19 +1930,38 @@ impl TerminalHandle {
         rows: Option<u16>,
         shown: bool,
     ) -> Result<Arc<RenderSnapshot>, String> {
-        self.viewport_snapshot_admitted(offset, rows, shown, false, || ())
+        self.read_viewport(
+            ViewportPosition::Absolute(offset),
+            rows,
+            shown,
+            false,
+            || (),
+        )
     }
 
     /// `shown` says the host has asked this worker to show the terminal.
     /// Until the worker has published a screen since, what it published is a
     /// hibernation marker, nothing, or the screen from before it was hidden.
     /// Such a read is answered on the worker, after the reveal queued ahead
-    /// of it. `share_rows` allows retention when several views are shown.
+    /// of it. `share_rows` also allows retaining active rows when several
+    /// views are shown.
     /// What `admit` returns is held only while the read is queued to
     /// the worker, not while it waits for the frame.
     pub fn viewport_snapshot_admitted<A>(
         &self,
-        offset: Option<u64>,
+        anchor: Option<Arc<ViewportAnchor>>,
+        rows: Option<u16>,
+        shown: bool,
+        share_rows: bool,
+        admit: impl FnOnce() -> A,
+    ) -> Result<Arc<RenderSnapshot>, String> {
+        let position = anchor.map_or(ViewportPosition::Absolute(None), ViewportPosition::Anchored);
+        self.read_viewport(position, rows, shown, share_rows, admit)
+    }
+
+    fn read_viewport<A>(
+        &self,
+        position: ViewportPosition,
         rows: Option<u16>,
         shown: bool,
         share_rows: bool,
@@ -1953,7 +1977,7 @@ impl TerminalHandle {
         // published screen is the one from before the terminal was hidden.
         let current = !shown || self.inner.published.presents(&published);
         let default_view = drawn
-            && offset.is_none()
+            && matches!(position, ViewportPosition::Absolute(None))
             && rows.is_none_or(|rows| rows == published.rows)
             && published.scroll.offset == published.scroll.max_offset();
         if current && default_view {
@@ -1962,7 +1986,7 @@ impl TerminalHandle {
         let (reply, receive) = crossbeam_channel::bounded(1);
         let admission = admit();
         let queued = self.try_command(Command::ReadViewport {
-            offset,
+            position,
             rows,
             share_rows,
             reply,
@@ -3617,7 +3641,7 @@ struct InputHandoff {
 }
 
 struct ViewportRead {
-    offset: Option<u64>,
+    position: ViewportPosition,
     rows: Option<u16>,
     share_rows: bool,
     reply: Sender<Result<Arc<RenderSnapshot>, String>>,
@@ -3667,6 +3691,7 @@ struct Worker {
     generation: u64,
     capture_dirty: bool,
     viewport_cache: visual::ViewportCache,
+    viewport_anchors: ViewportAnchors,
     viewport_reads: Vec<ViewportRead>,
     force_capture: bool,
     /// When a capture was first withheld for the synchronized update still in
@@ -3675,6 +3700,7 @@ struct Worker {
     /// Size the widget last asked for; the size a resumed or upgraded terminal
     /// is rebuilt with.
     current_size: TerminalSize,
+    crash_history: Option<crash_history::Recorder>,
     /// Sizes actually in effect. A failed ioctl must never be remembered as
     /// applied: the widget re-sends the same steady-state size, and a cached
     /// failure would short-circuit that retry and leave the child on its old
@@ -3760,6 +3786,24 @@ fn nonblocking_writer(writer: &File) -> Result<(), String> {
     Ok(())
 }
 
+/// Registers the co-author hook in a provider's environment when `enabled`
+/// says the person asked for it. Only a provider's own process commits as an
+/// agent. A shell is the person's, so it never keeps a hook it inherited, and
+/// costs no settings read.
+fn apply_commit_credit(
+    command: &mut CommandBuilder,
+    execution: &LaunchRecipe,
+    enabled: impl FnOnce() -> bool,
+) {
+    use crate::agent::coauthor::{Change, ENVIRONMENT, change};
+    let credit = crate::agent::Provider::launched(execution).is_some() && enabled();
+    match change(credit, command.get_env(ENVIRONMENT)) {
+        Some(Change::Set(value)) => command.env(ENVIRONMENT, value),
+        Some(Change::Remove) => command.env_remove(ENVIRONMENT),
+        None => {}
+    }
+}
+
 impl Worker {
     fn prepare(
         session: TerminalSession,
@@ -3805,7 +3849,10 @@ impl Worker {
             .on_pty_write({
                 let effects = Rc::clone(&effects);
                 move |_terminal, bytes| {
-                    effects.borrow_mut().push(Effect::PtyWrite(bytes.to_vec()));
+                    let mut effects = effects.borrow_mut();
+                    if !effects.replaying {
+                        effects.push(Effect::PtyWrite(bytes.to_vec()));
+                    }
                 }
             })
             .map_err(|error| format!("register PTY response effect: {error}"))?;
@@ -3876,6 +3923,9 @@ impl Worker {
                 );
             }
         }
+        if config.adoption.is_none() {
+            apply_commit_credit(&mut command, &execution, crate::agent::coauthor::enabled);
+        }
         for name in [
             reports::REPORTER_ENV,
             reports::SOCKET_ENV,
@@ -3937,9 +3987,11 @@ impl Worker {
             .then(|| RootIdentity::launch_executable(&command))
             .flatten();
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
+        let mut applied_parser_size = current_size;
+        let mut recorder = None;
         let (held, output, redraw_on_promotion) = match &config.adoption {
             Some(socket) => {
-                let adopted = if parked {
+                let mut adopted = if parked {
                     holder::attach_parked(socket, child_exit_tx, config.holder_recovery.clone())?
                         .prepare_worker()
                 } else {
@@ -3949,8 +4001,65 @@ impl Worker {
                 // Drawing the screen again is not news, except for the title
                 // it sets: whatever it provoked, a reply or a bell, happened
                 // when its predecessor drew it.
-                terminal.vt_write(&adopted.screen);
-                effects.borrow_mut().retain_title();
+                effects.borrow_mut().replaying = true;
+                let replayed = adopted
+                    .held
+                    .history
+                    .clone()
+                    .filter(|_| adopted.replay_history)
+                    .and_then(|history| {
+                        match crash_history::Recorder::replay(Arc::clone(&history), &mut terminal) {
+                            Ok(replayed) => Some(replayed),
+                            Err(error) => {
+                                tracing::warn!(%error, "terminal history could not be replayed");
+                                history.invalidate();
+                                None
+                            }
+                        }
+                    });
+                if let Some((replayed, size, mut unread)) = replayed {
+                    recorder = Some(replayed);
+                    applied_parser_size = size;
+                    if !unread.is_empty() {
+                        unread.append(&mut adopted.output);
+                        adopted.output = unread;
+                    }
+                } else {
+                    if adopted.replay_history {
+                        adopted.screen_lost = true;
+                        terminal.vt_write(b"\x18\x1bc");
+                        terminal
+                            .resize(
+                                current_size.columns,
+                                current_size.rows,
+                                current_size.cell_width_px,
+                                current_size.cell_height_px,
+                            )
+                            .map_err(|error| {
+                                format!("reset terminal after an unreplayable history: {error}")
+                            })?;
+                    }
+                    if adopted.screen_lost
+                        && (adopted.screen.is_empty() || adopted.held.child.unreaped())
+                    {
+                        lost_output_marker(&mut terminal, !adopted.screen.is_empty())?;
+                    }
+                    terminal.vt_write(&adopted.screen);
+                    recorder = adopted.held.history.clone().map(|history| {
+                        // A carried screen is the history's baseline. Without
+                        // one, count from this parser until a checkpoint.
+                        if history.available().is_none() {
+                            history.rebase();
+                        }
+                        let written = history.written();
+                        crash_history::Recorder::new(history, written)
+                    });
+                }
+                {
+                    let mut effects = effects.borrow_mut();
+                    effects.replaying = false;
+                    effects.retain_title();
+                }
                 if adopted.screen_lost && !parked {
                     // A crash has no emulator snapshot. Nudge full-screen
                     // clients to redraw on their surviving controlling PTY.
@@ -4120,7 +4229,12 @@ impl Worker {
         }
         // Output an adopted terminal produced between daemons comes first, as
         // any other output would.
-        let reader = Reader::prepare(&held.master, config.pty_capacity, output)?;
+        let reader = Reader::prepare(
+            &held.master,
+            config.pty_capacity,
+            output,
+            held.history.clone(),
+        )?;
 
         let transcript_options = session.transcript_path.map(|path| TranscriptOptions {
             path,
@@ -4223,12 +4337,18 @@ impl Worker {
             generation: 0,
             capture_dirty: false,
             viewport_cache: visual::ViewportCache::default(),
+            viewport_anchors: ViewportAnchors::default(),
             viewport_reads: Vec::new(),
             force_capture: false,
             synchronized_since: None,
             current_size,
             applied_pty_size: current_size,
-            applied_parser_size: current_size,
+            applied_parser_size,
+            crash_history: recorder.or_else(|| {
+                held.history
+                    .clone()
+                    .map(|history| crash_history::Recorder::new(history, 0))
+            }),
             commands,
             pty_rx: reader.output,
             events,
@@ -4295,6 +4415,18 @@ impl Worker {
         #[cfg(not(any(test, feature = "test-support")))]
         let retained = self.holder.commit_adoption().err();
         let mut retained = retained;
+        if retained.is_none() && self.applied_parser_size != self.current_size {
+            // A daemon can die between resizing the PTY and its parser.
+            // Replay the original geometry first, then match the live PTY
+            // before processing any unread or detached output.
+            self.resize(self.current_size);
+        }
+        if retained.is_none()
+            && let Some(recorder) = &mut self.crash_history
+        {
+            // An adopter that could not replay starts its history here.
+            recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
+        }
         if retained.is_none()
             && let Some(start) = self.reader.as_mut().and_then(|reader| reader.start.take())
             && start.send(()).is_err()
@@ -4541,6 +4673,7 @@ impl Worker {
             {
                 self.refresh_resume_hint(true);
             } else if self.last_foreground_observation.elapsed() >= self.foreground_poll {
+                self.viewport_anchors.forget_dead();
                 self.observe_foreground();
             }
             self.publish_input_settling(carried_command.is_some());
@@ -4723,6 +4856,10 @@ impl Worker {
                 reader.done.recv_timeout(READER_SHUTDOWN_GRACE),
                 Err(RecvTimeoutError::Timeout)
             ) {
+                // The abandoned reader may still write the ring.
+                if let Some(recorder) = self.crash_history.take() {
+                    recorder.invalidate();
+                }
                 tracing::warn!(terminal_id = %self.terminal_id, "PTY reader cancellation timed out");
             }
         }
@@ -4776,6 +4913,12 @@ impl Worker {
                 holder::MAX_SCREEN,
             );
             if let Ok(history) = &history {
+                if matches!(
+                    self.terminal.active_screen(),
+                    Ok(ghostty_vt::screen::Screen::Primary)
+                ) {
+                    self.viewport_anchors.freeze(history.omitted);
+                }
                 let generation = self
                     .published
                     .published_generation
@@ -4949,7 +5092,14 @@ impl Worker {
         let parse_started =
             tracing::enabled!(target: "cagents::terminal_pipeline", tracing::Level::TRACE)
                 .then(std::time::Instant::now);
-        self.terminal.vt_write(&bytes);
+        self.viewport_cache.write_output(&mut self.terminal, &bytes);
+        if let Some(recorder) = &mut self.crash_history {
+            recorder.parsed(&bytes);
+            // Format a checkpoint only once the parser has caught up.
+            if self.pty_rx.is_empty() {
+                recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
+            }
+        }
         if let Some(started) = parse_started {
             tracing::trace!(target: "cagents::terminal_pipeline", stage = "parse",
                 terminal_id = %self.terminal_id, bytes = bytes.len(),
@@ -4969,7 +5119,7 @@ impl Worker {
         }
 
         self.drain_effects();
-        self.publish_snapshot(false);
+        self.mark_capture_dirty(false);
     }
 
     /// Returns true when shutdown was requested.
@@ -5048,7 +5198,7 @@ impl Worker {
             }
 
             Command::ReadViewport {
-                offset,
+                position,
                 rows,
                 share_rows,
                 reply,
@@ -5061,18 +5211,18 @@ impl Worker {
                     let _ = reply.send(if self.visual.is_none() {
                         Ok(base)
                     } else {
-                        visual::capture_viewport(
-                            &self.terminal,
-                            &base,
-                            offset,
-                            rows.unwrap_or(base.rows),
-                        )
-                        .map_err(|error| error.to_string())
+                        let rows = rows.unwrap_or(base.rows);
+                        self.viewport_anchors
+                            .resolve(&self.terminal, &position, rows)
+                            .and_then(|offset| {
+                                visual::capture_viewport(&self.terminal, &base, offset, rows)
+                            })
+                            .map_err(|error| error.to_string())
                     });
                     return false;
                 }
                 self.viewport_reads.push(ViewportRead {
-                    offset,
+                    position,
                     rows,
                     share_rows,
                     reply,
@@ -5361,6 +5511,12 @@ impl Worker {
                     match apply_theme(&mut self.terminal, theme) {
                         Ok(()) => {
                             self.theme.set(theme);
+                            if let Some(recorder) = &mut self.crash_history {
+                                // Replay cannot repeat a theme change; start
+                                // again from the themed screen.
+                                recorder.invalidate();
+                                recorder.checkpoint(&mut self.terminal, self.applied_parser_size);
+                            }
                             if self
                                 .terminal
                                 .mode(Mode::COLOR_SCHEME_REPORT)
@@ -5400,6 +5556,9 @@ impl Worker {
             }
             Command::Hide => self.set_hidden(),
             Command::ClearScrollback => {
+                if let Some(recorder) = &self.crash_history {
+                    recorder.clear();
+                }
                 self.terminal.vt_write(b"\x1b[3J");
                 self.publish_snapshot(true);
             }
@@ -5585,6 +5744,7 @@ impl Worker {
             }
         }
         if size != self.applied_parser_size {
+            self.viewport_cache.clear();
             match self.terminal.resize(
                 size.columns,
                 size.rows,
@@ -5593,11 +5753,19 @@ impl Worker {
             ) {
                 Ok(()) => {
                     self.applied_parser_size = size;
+                    if let Some(recorder) = &self.crash_history {
+                        recorder.resize(size);
+                    }
                     // The parser ends an update when it resizes; the next one
                     // gets its own full hold.
                     self.synchronized_since = None;
                 }
-                Err(error) => self.error("resize terminal", error.to_string()),
+                Err(error) => {
+                    if let Some(recorder) = &self.crash_history {
+                        recorder.invalidate();
+                    }
+                    self.error("resize terminal", error.to_string());
+                }
             }
         }
         self.current_size = size;
@@ -5716,6 +5884,10 @@ impl Worker {
         // Even a mutation outside the published viewport can change an
         // independent read without advancing the visible generation.
         self.viewport_cache.clear();
+        self.mark_capture_dirty(force);
+    }
+
+    fn mark_capture_dirty(&mut self, force: bool) {
         self.capture_dirty = true;
         self.force_capture |= force;
         self.capture_if_ready();
@@ -5792,15 +5964,25 @@ impl Worker {
             return;
         }
         let base = self.published.snapshot.load_full();
+        let reuse_published = self
+            .visual
+            .as_ref()
+            .is_some_and(|visual| visual.can_reuse_published_rows(&base));
         for request in std::mem::take(&mut self.viewport_reads) {
             let rows = request.rows.unwrap_or(base.rows);
-            let result = if request.share_rows {
-                self.viewport_cache
-                    .capture(&self.terminal, &base, request.offset, rows)
-            } else {
-                self.viewport_cache.clear();
-                visual::capture_viewport(&self.terminal, &base, request.offset, rows)
-            };
+            let result = self
+                .viewport_anchors
+                .resolve(&self.terminal, &request.position, rows)
+                .and_then(|offset| {
+                    self.viewport_cache.capture(
+                        &self.terminal,
+                        &base,
+                        offset,
+                        rows,
+                        request.share_rows,
+                        reuse_published,
+                    )
+                });
             let _ = request
                 .reply
                 .send(result.map_err(|error| error.to_string()));
@@ -6092,8 +6274,10 @@ impl Worker {
             // Formatting can leave the parser in the primary screen even
             // when the holder refuses to detach.
             self.viewport_cache.clear();
-            carry::screen(&mut self.terminal, holder::MAX_SCREEN)
-                .and_then(|screen| self.holder.detach(socket, &screen))?;
+            carry::screen(&mut self.terminal, holder::MAX_SCREEN).and_then(|screen| {
+                self.holder
+                    .detach(socket, &screen, Some(self.applied_parser_size))
+            })?;
             self.carried = true;
             self.complete_input_handoff();
             Ok(Carried {
@@ -6136,7 +6320,14 @@ impl Worker {
                 return Ok(false);
             }
         }
-        let reader = Reader::start(&self.master, self.pty_capacity, Vec::new())?;
+        let reader = Reader::start(
+            &self.master,
+            self.pty_capacity,
+            Vec::new(),
+            self.crash_history
+                .as_ref()
+                .map(|recorder| Arc::clone(recorder.history())),
+        )?;
         self.reader = Some(reader.task);
         self.pty_rx = reader.output;
         self.pty_eof = false;
@@ -7963,6 +8154,22 @@ fn terminal_environment(command: &mut CommandBuilder) {
     command.env("COLORTERM", "truecolor");
     command.env("TERM_PROGRAM", "cagents");
     command.env("TERM_PROGRAM_VERSION", crate::version());
+}
+
+/// Keep a recovery gap visible on a clean screen. When the holder also
+/// retained an older screen, place the marker in scrollback before restoring it.
+fn lost_output_marker(terminal: &mut Terminal<'_>, has_screen: bool) -> Result<(), String> {
+    terminal.vt_write(
+        b"\x1b[2mEarlier terminal output was not kept when cagents restarted.\x1b[0m\r\n",
+    );
+    if has_screen {
+        let rows = terminal.rows().map_err(|error| error.to_string())?;
+        for _ in 0..rows {
+            terminal.vt_write(b"\r\n");
+        }
+        terminal.vt_write(b"\x1b[H");
+    }
+    Ok(())
 }
 
 fn pty_size(size: TerminalSize) -> PtySize {

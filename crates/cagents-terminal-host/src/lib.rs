@@ -27,6 +27,7 @@ pub mod terminal {
     pub use worker::TerminalHandle;
     pub use worker::TerminalRetirement;
     pub use worker::TerminalStartError;
+    pub use worker::ViewportAnchor;
     pub use worker::WeakTerminalHandle;
     #[cfg(any(test, feature = "test-support"))]
     pub use worker::flush_archived_notices;

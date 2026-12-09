@@ -1593,6 +1593,24 @@ pub enum Page {
     Latest,
 }
 
+/// The rows and unloaded space whose measurements a scroll report describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HistoryLayout {
+    pub(super) presentation: u64,
+    pub(super) extent: chat::HistoryExtent,
+    pub(super) pages: scroll::Pages,
+    pub(super) boundaries: u64,
+}
+
+impl HistoryLayout {
+    /// A remount can change the presentation without changing the loaded page.
+    pub(super) fn same_window(self, other: Self) -> bool {
+        self.extent == other.extent
+            && self.pages == other.pages
+            && self.boundaries == other.boundaries
+    }
+}
+
 /// Where the transcript's viewport sits in the conversation it is scrolling.
 ///
 /// The transcript is anchored to its bottom, because a conversation grows at
@@ -1612,6 +1630,8 @@ pub struct Scroll {
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
     unloaded: Unloaded,
+    /// The settled main transcript layout, absent during provisional restoration.
+    history_layout: Option<HistoryLayout>,
 }
 
 /// Where the halves a page keeps end, in the transcript's laid-out
@@ -1678,7 +1698,17 @@ impl Scroll {
             window,
             kept: None,
             unloaded: Unloaded::default(),
+            history_layout: None,
         }
+    }
+    pub(super) fn with_history_layout(self, history_layout: Option<HistoryLayout>) -> Self {
+        Self {
+            history_layout,
+            ..self
+        }
+    }
+    pub(super) fn history_layout(self) -> Option<HistoryLayout> {
+        self.history_layout
     }
     pub(super) fn with_kept(self, kept: Option<Kept>) -> Self {
         Self { kept, ..self }
@@ -2752,6 +2782,32 @@ impl Runtime {
         Unloaded {
             before: super::unloaded::height(before, estimate.per_item()),
             after: super::unloaded::height(after, estimate.per_item()),
+        }
+    }
+
+    pub(super) fn history_layout(&self) -> HistoryLayout {
+        use std::hash::{Hash, Hasher};
+        // Projection joins byte ranges of one answer under a single row ID.
+        // The page still belongs to the actual parts the daemon loaded.
+        let items = self
+            .logical_prose
+            .raw_items()
+            .unwrap_or(&self.snapshot.items);
+        let mut boundary = crate::fingerprint::hasher();
+        (
+            items.first().map(|item| item.id.as_str()),
+            items.last().map(|item| item.id.as_str()),
+            items.len(),
+        )
+            .hash(&mut boundary);
+        HistoryLayout {
+            presentation: self.presentation_revision,
+            extent: self.snapshot.history,
+            pages: scroll::Pages {
+                earlier: self.snapshot.has_earlier,
+                later: self.snapshot.has_later,
+            },
+            boundaries: boundary.finish(),
         }
     }
 
@@ -4777,6 +4833,8 @@ impl Runtime {
                             unloaded,
                             landing: self.landing_item(),
                             earlier_failure: self.earlier_page_failed.then_some(snapshot.history),
+                            window_layout: Some(self.history_layout()),
+                            awaiting_navigation: self.awaits_history_viewport(),
                         }
                     } else {
                         scroll::History::default()
@@ -4831,9 +4889,9 @@ impl Runtime {
                     .into()
                 })
                 .or_else(|| {
-                    self.image_viewer.as_ref().map(|gallery| {
-                        gallery.pane_view(target, content_width, transcript_clearance)
-                    })
+                    self.image_viewer
+                        .as_ref()
+                        .map(|gallery| gallery.pane_view(target, transcript_clearance))
                 }),
         ));
         // A draft starting for its first message says so on the message
@@ -4950,9 +5008,9 @@ impl Runtime {
                                         }),
                                         available,
                                         RequestSurface::Transcript,
-                                        permission_reviewer
-                                            .as_ref()
-                                            .map(|review| review.prompt(&request.id)),
+                                        permission_reviewer.as_ref().map(|review| {
+                                            (review.prompt(&request.id), review.error.clone())
+                                        }),
                                     )
                                     .map(move |message| {
                                         capture_document_link(message, target, &document)
@@ -5818,8 +5876,9 @@ impl Runtime {
         };
         let footer = crate::ui_controls::scrolling_popover(
             footer_row,
-            self.permission_picker
-                .then(|| self.permissions_view(available, content_width - 32.0)),
+            self.permission_picker.then(|| {
+                self.permissions_view(available, content_width - 32.0, permission_reviewer.clone())
+            }),
             widget::popover::Position::Top,
             // The footer only places the picker above itself: a press on it,
             // such as on its spend or status, is outside the picker, but for
@@ -9747,7 +9806,7 @@ pub(super) fn request_view<'a>(
     plan: Option<PlanView<'a>>,
     available: bool,
     surface: RequestSurface,
-    permission_reviewer: Option<crate::permission_review_ui::PromptReview>,
+    permission_reviewer: Option<(crate::permission_review_ui::PromptReview, Option<String>)>,
 ) -> Element<'a, Message> {
     // A plan is Markdown to read, not a question with material beside it.
     let (question, context) = if request.kind == chat::RequestKind::Plan {
@@ -9820,8 +9879,8 @@ pub(super) fn request_view<'a>(
         ));
     }
     rows.push(answers_view(target, request, answers, available, surface));
-    if let Some(review) = permission_reviewer {
-        rows.push(permission_reviewer_view(target, review));
+    if let Some((review, error)) = permission_reviewer {
+        rows.push(permission_reviewer_view(target, review, error));
     }
     widget::container(
         widget::column::with_children(rows)
@@ -9840,9 +9899,12 @@ pub(super) fn request_view<'a>(
 
 /// Whether the Permission reviewer will answer this prompt, with the
 /// session's own switch for it. Shown only while the reviewer is on.
+/// A failed change of the switch says why beneath it, since the person
+/// pressed it here.
 fn permission_reviewer_view<'a>(
     target: Target,
     review: crate::permission_review_ui::PromptReview,
+    error: Option<String>,
 ) -> Element<'a, Message> {
     use crate::permission_review_ui::PromptReview;
     let (note, switch, enabled) = match review {
@@ -9862,7 +9924,7 @@ fn permission_reviewer_view<'a>(
             true,
         ),
     };
-    widget::row::with_children(vec![
+    let row = widget::row::with_children(vec![
         design::caption(note)
             .class(cosmic::theme::Text::Custom(design::muted_text))
             .into(),
@@ -9872,8 +9934,18 @@ fn permission_reviewer_view<'a>(
     ])
     .spacing(step::GAP_S)
     .align_y(Alignment::Center)
-    .wrap()
-    .into()
+    .wrap();
+    match error {
+        Some(error) => widget::column::with_children(vec![
+            row.into(),
+            design::caption(error)
+                .class(cosmic::theme::Text::Custom(design::destructive_text))
+                .into(),
+        ])
+        .spacing(step::GAP_XS)
+        .into(),
+        None => row.into(),
+    }
 }
 
 /// What a pending plan's request draws beside the request itself.

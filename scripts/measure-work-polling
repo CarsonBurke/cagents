@@ -1,14 +1,14 @@
 #!/bin/bash
-# Measure how much Git the daemon's Work board runs for a large project that
-# the watcher cannot cover, in a private fixture. See "Work board polling" in
-# docs/performance.md.
+# Measure how much Git the daemon's Work board runs for a large project in a
+# private fixture. See "Work board polling" in docs/performance.md.
 #
 #   scripts/measure-work-polling BIN_DIR [WORKTREES] [SECONDS] [ACTIVE]
 #       [DIRECTORIES]
 #
 # BIN_DIR holds a matched `cagents` and `cagentsd`. The fixture project has
 # WORKTREES (default 250) worktrees of DIRECTORIES (default 40) tracked
-# directories each, more than the watcher's directory budget. ACTIVE (default
+# directories each. To measure polling, choose a fixture larger than the
+# binary's directory budget on this host. ACTIVE (default
 # 3) of them have an edit from ten minutes ago, Active on the board, and ten
 # more an edit outside the active window. The fixture runs no agent and edits
 # nothing while it measures, so it measures the idle-after-edit case.
@@ -54,9 +54,6 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 }
 checkout=$(cd "$(dirname "$0")/.." && pwd)
 . "$checkout/tests/fixtures/lib/fixture-home.sh"
-watcher=crates/cagents-git-watch/src/lib.rs
-budget=$(sed -n 's/^const MAX_DIRECTORIES: usize = \([0-9]*\);$/\1/p' "$checkout/$watcher")
-[ -n "$budget" ] || { printf '%s\n' "The watcher budget was not found in $watcher" >&2; exit 2; }
 root=$(mktemp -d "$HOME/.local/state/work-polling.XXXXXX")
 # Unix socket paths are short: keep the runtime beneath the real one.
 runtime=$(mktemp -d "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wp.XXXXXX")
@@ -103,15 +100,10 @@ git -C "$project" -c user.name=fixture -c user.email=fixture@example.test \
 for index in $(seq 1 "$worktrees"); do
     git -C "$project" worktree add -q -b "w$index" "$project/.worktrees/w$index"
 done
-# The watcher needs one watch per tracked directory, root included, in every
-# checkout. Within its budget the project is watched, not polled.
+# Count content directories across the fixture for comparison with the
+# native watch count reported below.
 per_checkout=$(git -C "$project" ls-files | awk -F/ '{p=""; for (i = 1; i < NF; i++) {p = p $i "/"; print p}}' | sort -u | wc -l)
 directories=$(( (worktrees + 1) * (per_checkout + 1) ))
-if [ "$directories" -le "$budget" ]; then
-    printf '%s directories fit the watcher budget of %s; use more worktrees\n' \
-        "$directories" "$budget" >&2
-    exit 2
-fi
 # Old edits: dirty, but outside the active window.
 for index in $(seq $((active + 1)) $((active + 10))); do
     [ "$index" -le "$worktrees" ] || break
@@ -139,8 +131,8 @@ daemon=$(fixture_processes | while read -r pid; do
     if [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = cagentsd ]; then echo "$pid"; fi
 done | head -n 1)
 [ -n "$daemon" ] || { printf '%s\n' 'The fixture daemon is not running' >&2; exit 1; }
-printf 'worktrees=%s active=%s directories=%s budget=%s\n' \
-    "$worktrees" "$active" "$directories" "$budget"
+printf 'worktrees=%s active=%s content_directories=%s\n' \
+    "$worktrees" "$active" "$directories"
 /usr/bin/python3 -I - "$daemon" "$seconds" "$((worktrees + 1))" "$root/trace" <<'EOF'
 import collections, glob, os, sys, time
 

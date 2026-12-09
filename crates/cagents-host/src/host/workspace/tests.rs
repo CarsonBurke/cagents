@@ -838,7 +838,7 @@ fn project_close_distinguishes_late_publication_from_replayed_creation() {
     assert!(closed.channels.is_empty());
     assert!(closed.closed_projects.contains(&repository));
 
-    let reopen = || {
+    let reopen_unless = |withdrawn: bool| {
         super::reopen_observed_project(
             &host,
             1,
@@ -849,8 +849,15 @@ fn project_close_distinguishes_late_publication_from_replayed_creation() {
                 registry: closed.identity,
                 through: closed.sequence,
             },
+            move || withdrawn,
         )
     };
+    let reopen = || reopen_unless(false);
+    // A reopen its requester withdrew while it waited leaves no trace.
+    let withdrawn = reopen_unless(true).unwrap_err();
+    assert_eq!(withdrawn.code, ProtocolErrorCode::InvalidRequest);
+    assert!(!withdrawn.retryable);
+    assert_eq!(snapshot(&host, None).unwrap(), closed);
     let receipt = reopen().unwrap();
     assert!(
         receipt

@@ -5,7 +5,9 @@ run directly: no app, daemon or real provider."""
 import json
 import os
 from pathlib import Path
+import selectors
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,6 +22,86 @@ HANG_GUARD = 60
 def prompt(number):
     return {"type": "user", "uuid": f"prompt-{number}", "origin": {"kind": "human"},
             "message": {"role": "user", "content": "Run the check."}}
+
+
+def control(subtype, request_id=None, **fields):
+    return {"type": "control_request", "request_id": request_id or subtype,
+            "request": {"subtype": subtype, **fields}}
+
+
+class Peer:
+    def __init__(self, project, config):
+        self.process = subprocess.Popen(
+            [str(SCRIPT)], cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, start_new_session=True, env={"HOME": str(config.parent),
+                                       "CLAUDE_CONFIG_DIR": str(config),
+                                       "PATH": "/usr/local/bin:/usr/bin:/bin"})
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.process.stdout, selectors.EVENT_READ)
+        self.buffer = b""
+        self.frames = []
+        self.closed = False
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        # This peer created its own process group. Settle a sleeper as well as
+        # the shell if a replay regression fails before graceful interruption.
+        if self.process.returncode is None:
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            self.process.wait(timeout=HANG_GUARD)
+        self.selector.close()
+        for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
+            pipe.close()
+
+    def send(self, *frames):
+        self.write("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+
+    def write(self, data):
+        self.process.stdin.write(data)
+        self.process.stdin.flush()
+
+    def until(self, predicate, timeout=HANG_GUARD):
+        deadline = time.monotonic() + timeout
+        while True:
+            while b"\n" in self.buffer:
+                line, self.buffer = self.buffer.split(b"\n", 1)
+                frame = json.loads(line)
+                self.frames.append(frame)
+                if predicate(frame):
+                    return frame
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.selector.select(remaining):
+                raise AssertionError("Provider did not emit the expected frame before the deadline")
+            data = os.read(self.process.stdout.fileno(), 65536)
+            if not data:
+                raise AssertionError(f"Provider closed stdout before the expected frame: {self.frames[-4:]}")
+            self.buffer += data
+
+    def response(self, request_id):
+        return self.until(lambda f: f.get("response", {}).get("request_id") == request_id)
+
+    def result(self):
+        return self.until(lambda frame: frame.get("type") == "result")
+
+    def finish(self):
+        stdout, stderr = self.process.communicate(timeout=HANG_GUARD)
+        self.frames.extend(json.loads(line) for line in (self.buffer + stdout).splitlines() if line)
+        self.buffer = b""
+        if self.process.returncode:
+            raise AssertionError(f"Provider exited {self.process.returncode}: {stderr.decode()}")
+        return self.frames
+
+    def interrupt(self):
+        self.send(control("interrupt"))
+        self.response("interrupt")
+        self.result()
+        self.send(control("initialize", "barrier"))
+        self.response("barrier")
 
 
 class Provider(unittest.TestCase):
@@ -41,6 +123,11 @@ class Provider(unittest.TestCase):
                  "PATH": "/usr/local/bin:/usr/bin:/bin"})
         output = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
         return result, output, time.monotonic() - started
+
+    def start_peer(self):
+        peer = Peer(self.project, self.config)
+        self.addCleanup(peer.close)
+        return peer
 
     def frames(self, *lines):
         (self.config / "fixture-frames.jsonl").write_text(
@@ -459,19 +546,12 @@ esac
     def test_a_first_turn_that_finishes_by_itself_then_starts_what_was_queued(self):
         (self.config / "fixture-first-turn-seconds").write_text("1\n")
         queued = [dict(prompt(2), uuid="queued-a"), dict(prompt(3), uuid="queued-b")]
-        provider = subprocess.Popen(
-            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True,
-            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
-                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
-        self.addCleanup(provider.kill)
-        provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in (prompt(1), *queued)))
-        provider.stdin.flush()
-        # The input stays open past the first turn's end, as the app keeps it.
-        time.sleep(2)
-        stdout, stderr = provider.communicate(timeout=HANG_GUARD)
-        self.assertEqual(provider.returncode, 0, stderr)
-        output = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        peer = self.start_peer()
+        peer.send(prompt(1), *queued)
+        # Keep stdin open until the first turn and its queued successor end.
+        peer.result()
+        peer.result()
+        output = peer.finish()
         lifecycle = [(frame["command_uuid"], frame["state"]) for frame in output
                      if frame.get("type") == "command_lifecycle"]
         self.assertEqual(lifecycle[-4:], [("queued-a", "started"), ("queued-b", "started"),
@@ -484,23 +564,7 @@ esac
     def test_every_turn_takes_its_set_time_and_the_turn_log_names_its_process_and_prompts(self):
         (self.config / "fixture-turn-seconds").write_text("1\n")
         (self.config / "fixture-turns.jsonl").touch()
-        provider = subprocess.Popen(
-            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True,
-            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
-                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
-        self.addCleanup(provider.kill)
-
-        def send(*frames):
-            provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in frames))
-            provider.stdin.flush()
-
-        def result():
-            for line in provider.stdout:
-                frame = json.loads(line)
-                if frame.get("type") == "result":
-                    return frame
-            self.fail("the provider ended before its result")
+        peer = self.start_peer()
 
         def numbered(number):
             return dict(prompt(number), message={"role": "user", "content": f"Queued prompt {number}"})
@@ -508,21 +572,19 @@ esac
         # A later turn takes the set time too, unlike the default fixture's.
         for number in (1, 2):
             started = time.monotonic()
-            send(numbered(number))
-            self.assertFalse(result()["is_error"])
+            peer.send(numbered(number))
+            self.assertFalse(peer.result()["is_error"])
             self.assertGreaterEqual(time.monotonic() - started, 1)
-        send(numbered(3), {"type": "control_request", "request_id": "stop",
-                           "request": {"subtype": "interrupt"}})
-        self.assertTrue(result()["is_error"])
-        provider.stdin.close()
-        self.assertEqual(provider.wait(timeout=HANG_GUARD), 0, provider.stderr.read())
+        peer.send(numbered(3), control("interrupt", "stop"))
+        self.assertTrue(peer.result()["is_error"])
+        peer.finish()
         log = [json.loads(line) for line in (self.config / "fixture-turns.jsonl").read_text().splitlines()]
         self.assertEqual([(row["event"], row["turn"]) for row in log],
                          [("started", 1), ("succeeded", 1), ("started", 2), ("succeeded", 2),
                           ("started", 3), ("interrupted", 3)])
         self.assertEqual([row["prompts"] for row in log if row["event"] == "started"],
                          [["Queued prompt 1"], ["Queued prompt 2"], ["Queued prompt 3"]])
-        self.assertEqual({row["pid"] for row in log}, {provider.pid})
+        self.assertEqual({row["pid"] for row in log}, {peer.process.pid})
         # The test runner started the provider, so it heads the processes above it.
         self.assertEqual(log[0]["ancestors"][0]["pid"], os.getpid())
         self.assertEqual(log[0]["ancestors"][0]["executable"], os.path.realpath(sys.executable))
@@ -546,24 +608,12 @@ esac
                         "content": [{"type": "text", "text": "The build finished."}]}})
         steer = dict(prompt(2), uuid="steer-a", priority="next")
         later = dict(prompt(3), uuid="later-a", priority="later")
-        provider = subprocess.Popen(
-            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True,
-            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
-                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
-        self.addCleanup(provider.kill)
-        provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in (prompt(1), steer, later)))
-        provider.stdin.flush()
+        peer = self.start_peer()
+        peer.send(prompt(1), steer, later)
         # The input stays open until both turns end, as the app keeps it.
-        output = []
-        deadline = time.monotonic() + HANG_GUARD
-        while sum(frame.get("type") == "result" for frame in output) < 2:
-            self.assertLess(time.monotonic(), deadline, output)
-            line = provider.stdout.readline()
-            self.assertTrue(line, output)
-            output.append(json.loads(line))
-        _, stderr = provider.communicate(timeout=HANG_GUARD)
-        self.assertEqual(provider.returncode, 0, stderr)
+        peer.result()
+        peer.result()
+        output = peer.finish()
         lifecycle = [(frame["command_uuid"], frame["state"]) for frame in output
                      if frame.get("type") == "command_lifecycle" and frame["command_uuid"] != "prompt-1"]
         self.assertEqual(lifecycle, [("steer-a", "queued"), ("later-a", "queued"),
@@ -710,6 +760,37 @@ esac
         self.assertEqual([json.loads(line)["type"] for line in history.read_text().splitlines()],
                          ["user", "assistant"])
 
+    def test_send_now_withdraws_a_waiting_question_before_starting_the_queue(self):
+        (self.config / "fixture-send-now").touch()
+        self.frames(
+            {"type": "assistant", "uuid": "ask-message",
+             "message": {"role": "assistant", "content": [
+                 {"type": "tool_use", "id": "ask-tool", "name": "AskUserQuestion", "input": {}}
+             ]}},
+            control("can_use_tool", "waiting question", tool_name="AskUserQuestion",
+                    tool_use_id="ask-tool", input={}),
+            {"_await": "answer"},
+        )
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.until(lambda frame: frame.get("request_id") == "waiting question")
+        now = control("interrupt", "send-now", send_now=True, message_uuid="prompt-2")
+
+        peer.send(now)
+        self.assertEqual(peer.response("send-now")["response"]["response"],
+                         {"still_queued": [], "send_now": "nothing_waiting"})
+        self.assertFalse(any(frame["type"] == "control_cancel_request" for frame in peer.frames))
+
+        peer.send(dict(prompt(2), priority="later"), now)
+        self.assertEqual(peer.response("send-now")["response"]["response"],
+                         {"still_queued": ["prompt-2"], "send_now": "stopped"})
+        self.assertEqual(peer.frames[-2],
+                         {"type": "control_cancel_request", "request_id": "waiting question"})
+        self.assertEqual(peer.result()["terminal_reason"], "aborted_tools")
+        peer.until(lambda frame: frame.get("command_uuid") == "prompt-2"
+                   and frame.get("state") == "started")
+        self.assertEqual(peer.result()["terminal_reason"], "completed")
+
     def test_send_now_stopped_records_a_stop_then_starts_the_queue(self):
         _, answer, after = self.send_now("stopped")
         self.assertEqual(answer["send_now"], "stopped")
@@ -720,34 +801,30 @@ esac
     def compacting_after_send_now(self, result="success", *, stop=False):
         (self.config / "fixture-send-now").write_text("stopped\n0\n")
         (self.config / "fixture-compaction").write_text(f"{result}\n")
-        provider = subprocess.Popen(
-            [str(SCRIPT)], cwd=self.project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True,
-            env={"HOME": str(self.root / "home"), "CLAUDE_CONFIG_DIR": str(self.config),
-                 "PATH": "/usr/local/bin:/usr/bin:/bin"})
-        self.addCleanup(provider.kill)
-
-        def send(*frames):
-            provider.stdin.write("".join(json.dumps(frame) + "\n" for frame in frames))
-            provider.stdin.flush()
+        peer = self.start_peer()
 
         def now(request_id, uuid):
-            return {"type": "control_request", "request_id": request_id,
-                    "request": {"subtype": "interrupt", "send_now": True, "message_uuid": uuid}}
+            return control("interrupt", request_id, send_now=True, message_uuid=uuid)
 
-        send(prompt(1), dict(prompt(2), uuid="queued-a"), now("now-1", "queued-a"))
-        time.sleep(1)
+        peer.send(prompt(1), dict(prompt(2), uuid="queued-a"), now("now-1", "queued-a"))
+        peer.until(lambda frame: frame.get("subtype") == "status" and frame.get("status") == "compacting")
         # Queued and sent now while the turn that took the first one compacts.
-        send(dict(prompt(3), uuid="queued-b"), now("now-2", "queued-b"))
+        peer.send(dict(prompt(3), uuid="queued-b"), now("now-2", "queued-b"))
+        peer.response("now-2")
         if stop:
-            send({"type": "control_request", "request_id": "stop",
-                  "request": {"subtype": "interrupt"}})
-        time.sleep(1)
-        (self.config / "fixture-release.compacted").touch()
-        time.sleep(1)
-        stdout, stderr = provider.communicate(timeout=HANG_GUARD)
-        self.assertEqual(provider.returncode, 0, stderr)
-        return [json.loads(line) for line in stdout.splitlines() if line.strip()]
+            peer.send(control("interrupt", "stop"))
+            peer.response("stop")
+        else:
+            (self.config / "fixture-release.compacted").touch()
+        peer.result()
+        if stop:
+            # Keep stdin open and compaction unreleased. A stopped provider
+            # starts this prompt immediately, while a stuck one queues it.
+            peer.send(dict(prompt(4), uuid="after-stop"))
+            lifecycle = peer.until(lambda frame: frame.get("command_uuid") == "after-stop")
+            self.assertEqual(lifecycle["state"], "started")
+            peer.result()
+        return peer.finish()
 
     def test_a_queued_turn_compacts_first_and_a_send_now_meanwhile_goes_in_after_it(self):
         output = self.compacting_after_send_now()
@@ -784,8 +861,9 @@ esac
         self.assertEqual([frame.get("status") for frame in output
                           if frame.get("subtype") == "status"], ["compacting"])
         self.assertFalse(any(frame.get("isReplay") for frame in output))
-        self.assertEqual(output[-1]["type"], "result")
-        self.assertEqual(output[-1]["subtype"], "error_during_execution")
+        results = [frame for frame in output if frame.get("type") == "result"]
+        self.assertEqual(results[-2]["subtype"], "error_during_execution")
+        self.assertFalse(results[-1]["is_error"])
 
     def test_send_now_with_nothing_waiting_leaves_the_turn_running(self):
         _, answer, after = self.send_now("nothing_waiting")

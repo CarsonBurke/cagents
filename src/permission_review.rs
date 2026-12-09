@@ -152,7 +152,7 @@ impl Outcome {
             Self::Denied => "Denied",
             Self::Answered => "Answered",
             Self::Deferred => "Left for you",
-            Self::Superseded => "Answered first by you",
+            Self::Superseded => "Answered or withdrawn before it could answer",
             Self::TimedOut => "Timed out",
             Self::Failed => "Failed",
             Self::Withdrawn => "Turned off first",
@@ -183,6 +183,30 @@ pub struct Decision {
     pub reason: String,
     pub at_ms: u64,
     pub reviewer: Option<AgentId>,
+    /// What the prompt asked, in a line: the command's, the question's or the
+    /// plan's first line, cut short (see [`chat::Request::headline`]). Empty
+    /// when the prompt says nothing a line can carry, and for decisions
+    /// recorded before it was kept.
+    #[serde(default)]
+    pub summary: String,
+}
+
+impl Decision {
+    /// What the prompt asked, as a list of decisions names it: its line,
+    /// or its title when it has none.
+    pub fn asked(&self) -> &str {
+        if self.summary.is_empty() {
+            &self.prompt
+        } else {
+            &self.summary
+        }
+    }
+}
+
+/// What `request` asks, in a line, as a [`Decision`] records it: only its
+/// first line, kept as long as the decision is.
+pub fn summary(request: &chat::Request) -> String {
+    request.headline()
 }
 
 /// The transcript note that records `decision` in its session, shown where
@@ -570,9 +594,13 @@ pub fn resolve(request: &chat::Request, verdict: &Verdict) -> Result<Resolution,
             ));
         }
     }
-    let declines = chat::declines(&action.id)
-        || (request.kind == chat::RequestKind::Plan
-            && chat::plan_approval_mode(&action.id).is_none());
+    let declines = match (request.kind, action.description.as_str()) {
+        // ACP option IDs are opaque, even when they collide with a known ID.
+        (chat::RequestKind::Approval, chat::ACP_REJECT_ONCE_DESCRIPTION) => true,
+        (chat::RequestKind::Approval, chat::ACP_ALLOW_ONCE_DESCRIPTION) => false,
+        (chat::RequestKind::Plan, _) => chat::plan_approval_mode(&action.id).is_none(),
+        _ => chat::declines(&action.id),
+    };
     let outcome = match request.kind {
         _ if declines => Outcome::Denied,
         chat::RequestKind::Approval | chat::RequestKind::Plan => Outcome::Approved,

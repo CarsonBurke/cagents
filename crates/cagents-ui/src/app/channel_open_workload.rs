@@ -225,6 +225,7 @@ pub(super) fn large_workspace(scale: &Scale) -> (Cagents, Vec<ChannelId>, tempfi
                 title_source: Default::default(),
                 ordinal: index as u32 + 1,
                 checkout: None,
+                internal: false,
             });
         durable.cards.extend(members);
         channels.push(id);

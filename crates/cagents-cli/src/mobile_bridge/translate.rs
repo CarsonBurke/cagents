@@ -62,7 +62,8 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
             let mut newest_first = model
                 .channels
                 .iter()
-                .filter(|channel| channel.repository == project.repository)
+                // An automation's own channel isn't the person's to open.
+                .filter(|channel| channel.repository == project.repository && !channel.internal)
                 .collect::<Vec<_>>();
             newest_first.sort_by_key(|channel| std::cmp::Reverse(channel.ordinal));
             let mut order = model
@@ -138,10 +139,7 @@ pub fn session(
             .request
             .as_ref()
             .filter(|_| activity(entry.state) == api::Activity::Waiting && !member.exited)
-            .map(|request| api::RequestSummary {
-                kind: request_kind(request.kind),
-                summary: request.summary.clone(),
-            }),
+            .map(request_summary),
         exited: member.exited,
         failure: member.failure.clone(),
         active_at: member.active_at,
@@ -408,19 +406,37 @@ fn request(request: &chat::Request) -> api::PendingRequest {
             .actions
             .iter()
             .map(|action| api::Choice {
-                note: action.id == chat::DENY && takes_denial_note(request),
+                note: action.id == chat::DENY && request.takes_denial_note(),
                 ..choice(action)
             })
             .collect(),
     }
 }
 
-/// Whether denying `request` can carry a note to the agent.
-pub(super) fn takes_denial_note(request: &chat::Request) -> bool {
-    request
-        .fields
-        .iter()
-        .any(|field| field.id == chat::DENIAL_NOTE)
+fn request_summary(request: &chat::RequestSummary) -> api::RequestSummary {
+    api::RequestSummary {
+        kind: request_kind(request.kind),
+        summary: request.summary.clone(),
+        id: request.id.clone(),
+        token: request.token.clone(),
+        quick: request
+            .quick
+            .iter()
+            .map(|quick| api::QuickAnswer {
+                label: quick.label.clone(),
+                action: quick.action.clone(),
+                answers: quick
+                    .answers
+                    .iter()
+                    .map(|answer| api::FieldAnswer {
+                        field: answer.field.clone(),
+                        values: answer.values.clone(),
+                    })
+                    .collect(),
+                declines: quick.declines,
+            })
+            .collect(),
+    }
 }
 
 fn choice(choice: &chat::Choice) -> api::Choice {

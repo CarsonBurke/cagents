@@ -83,7 +83,7 @@ impl Process {
     /// later process, or it is a zombie its parent has not reaped yet, which
     /// [`Self::is_current`] still counts. A process that cannot be inspected
     /// counts as exited.
-    #[cfg(all(feature = "host", target_os = "linux"))]
+    #[cfg(all(any(feature = "host", feature = "ui"), target_os = "linux"))]
     pub fn exited(&self) -> bool {
         let Ok(stat) = fs::read(format!("/proc/{}/stat", self.pid)) else {
             return true;
@@ -100,7 +100,7 @@ impl Process {
 
     /// As on Linux. A pin refuses a process that has already exited, a zombie
     /// included, and the start ticks tell a later process holding the pid.
-    #[cfg(all(feature = "host", target_os = "macos"))]
+    #[cfg(all(any(feature = "host", feature = "ui"), target_os = "macos"))]
     pub fn exited(&self) -> bool {
         u32::try_from(self.pid)
             .ok()

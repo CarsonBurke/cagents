@@ -676,6 +676,7 @@ pub struct State<Highlighter: text::Highlighter> {
     pending_edit: Option<Action>,
     pending_paste: clipboard::PendingText,
     content_id: usize,
+    held: keyboard::Held,
 }
 
 #[derive(Debug, Clone)]
@@ -762,6 +763,7 @@ where
             pending_edit: None,
             pending_paste: clipboard::PendingText::default(),
             content_id: self.content.id,
+            held: keyboard::Held::default(),
         })
     }
 
@@ -951,6 +953,14 @@ where
             _ => {}
         }
 
+        // A key held down on the control that gave this editor focus keeps
+        // repeating here: a held Enter would send or break lines in a draft
+        // its press never reached.
+        let refused = matches!(
+            event,
+            Event::Keyboard(key) if !state.held.admits(key, state.focus.is_some())
+        );
+
         if let Some(update) = Update::from_event(
             event,
             state,
@@ -959,6 +969,12 @@ where
             cursor,
             self.key_binding.as_deref(),
         ) {
+            // Taken but not acted on; a key the editor leaves alone, such
+            // as a held Tab moving on through the window, still passes.
+            if refused {
+                shell.capture_event();
+                return;
+            }
             match update {
                 Update::Click(click) => {
                     let action = match click.kind() {

@@ -45,6 +45,7 @@ full = []
 # library's. Only a dev-dependency selects it.
 test-support = []
 host = [
+    "dep:blake3",
     "dep:yaml-rust",
     "dep:croner",
     "dep:jiff",
@@ -66,6 +67,7 @@ ui = [
     "dep:accesskit_unix",
     "dep:ashpd",
     "dep:async-channel",
+    "dep:blake3",
     "dep:croner",
     "dep:iced_accessibility",
     "dep:image",
@@ -99,6 +101,7 @@ arc-swap = "1.7"
 async-channel = { version = "2.5", optional = true }
 base64 = "0.22"
 bitflags = { version = "2.9", features = ["serde"] }
+blake3 = { version = "1.8", optional = true }
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "=4.5.61"
 crossbeam-channel = "0.5"
@@ -285,6 +288,11 @@ debug = "line-tables-only"
 
 [profile.test.package."*"]
 debug = 0
+
+# The HOST harness re-executes itself as a recovery daemon. Keep linked debug
+# sections from pushing it over the recovery executable's 512 MiB limit.
+[profile.test.package.cagents-host]
+strip = "debuginfo"
 
 # Lifecycle tests hash their actual executables within the startup budget.
 # Keep SHA-256 at production speed without changing ordinary dev builds.

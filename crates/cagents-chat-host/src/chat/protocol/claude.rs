@@ -172,6 +172,8 @@ fn has_frame_shape(value: &Value) -> bool {
 pub struct PreparedIdentity {
     session_id: String,
     resumed: bool,
+    #[serde(default)]
+    settings: ResumeSettings,
 }
 impl PreparedIdentity {
     fn validate(&self, launch: &Launch) -> Result<(), String> {
@@ -188,6 +190,54 @@ impl PreparedIdentity {
         }
         Ok(())
     }
+}
+
+/// Settings confirmed by the running Claude process after launch. Keep the
+/// overlay private to the actor so it cannot change an issued launch recipe.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct ResumeSettings {
+    model: Option<String>,
+    permission_mode: Option<String>,
+    flags: serde_json::Map<String, Value>,
+}
+
+impl ResumeSettings {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.model.is_none() && self.permission_mode.is_none() && self.flags.is_empty()
+    }
+
+    fn controls(&self) -> VecDeque<Value> {
+        let mut requests = VecDeque::new();
+        if let Some(model) = &self.model {
+            requests.push_back(json!({"subtype":"set_model", "model":model}));
+        }
+        if !self.flags.is_empty() {
+            requests.push_back(json!({"subtype":"apply_flag_settings", "settings":self.flags}));
+        }
+        if let Some(mode) = &self.permission_mode {
+            requests.push_back(json!({"subtype":"set_permission_mode", "mode":mode}));
+        }
+        requests
+    }
+}
+
+pub fn create_with_resume_settings(
+    launch: &Launch,
+    settings: ResumeSettings,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    let session_id = launch
+        .session_id
+        .clone()
+        .ok_or("Claude settings require an exact conversation to resume")?;
+    create_inner(
+        launch,
+        Some(PreparedIdentity {
+            session_id,
+            resumed: true,
+            settings,
+        }),
+        false,
+    )
 }
 
 pub(crate) fn create_prepared(
@@ -235,10 +285,15 @@ fn create_inner(
         .map(|id| History::locate(launch, id).map(|place| (place, id)))
         .transpose()?;
     let saved_root = saved::root();
-    let session_id = prepared
-        .map(|identity| identity.session_id)
-        .or_else(|| launch.session_id.clone())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let identity = prepared.unwrap_or_else(|| PreparedIdentity {
+        session_id: launch
+            .session_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        resumed: launch.session_id.is_some(),
+        settings: ResumeSettings::default(),
+    });
+    let session_id = identity.session_id.clone();
     let saved_source = saved_root.as_ref().and_then(|_| {
         let (config, cwd) = match &transcript {
             Some(((config, cwd), _)) => (config.clone(), cwd.clone()),
@@ -268,10 +323,8 @@ fn create_inner(
     Ok((
         spec,
         Box::new(Claude {
-            prepared_identity: Some(PreparedIdentity {
-                session_id: session_id.clone(),
-                resumed: launch.session_id.is_some(),
-            }),
+            restore_settings: identity.settings.controls(),
+            prepared_identity: Some(identity),
             session_id: Some(session_id),
             resumed: launch.session_id.is_some(),
             history_only,
@@ -1072,6 +1125,9 @@ fn side_failure(response: &Value) -> String {
 struct Claude {
     session_id: Option<String>,
     prepared_identity: Option<PreparedIdentity>,
+    settings: ResumeSettings,
+    restore_settings: VecDeque<Value>,
+    reported_permission_mode: Option<String>,
     titles: Option<super::claude_titles::ClaudeTitles>,
     /// Whether this process was launched to resume `session_id`, as opposed
     /// to being handed a new one that names nothing until its first prompt.
@@ -1448,10 +1504,35 @@ impl Claude {
         wire.remove("_cagents_permission_update");
         wire.remove("_cagents_automatic");
         wire.remove("_cagents_side");
+        wire.remove("_cagents_restore_setting");
         Ok(Step {
             writes: vec![json!({"type":"control_request","request_id":id,"request":request})],
             ..Step::default()
         })
+    }
+
+    fn restore_next_setting(&mut self, step: &mut Step) -> Result<(), String> {
+        if let Some(mut request) = self.restore_settings.pop_front() {
+            request["_cagents_restore_setting"] = json!(true);
+            step.writes.extend(self.control(request)?.writes);
+        } else {
+            self.ready = true;
+            step.events.push(Event::Ready(true));
+            if self.resumed {
+                // The initialize reply proves --resume loaded this exact
+                // conversation. Publish it after restoring its settings.
+                if let Some(id) = &self.session_id {
+                    step.events.push(Event::Session {
+                        id: id.clone(),
+                        title: None,
+                    });
+                }
+                self.observe_title(step);
+            } else {
+                step.events.push(Event::OpeningHistoryComplete);
+            }
+        }
+        Ok(())
     }
     /// Ask `/btw` the way the CLI does: a control request beside the
     /// conversation, which Claude answers without tools, from the
@@ -2760,7 +2841,7 @@ impl Claude {
                 ..Step::default()
             };
             if let Some(mode) = approved {
-                self.permission_mode(&mode, &mut step);
+                self.permission_mode(&mode, true, &mut step);
             }
             self.retire(id, &mut step);
             return Ok(step);
@@ -2949,7 +3030,7 @@ impl Claude {
             vec![denial_note_field()]
         };
         let description = if question {
-            "Claude is waiting for your answers.".to_owned()
+            crate::chat::CLAUDE_QUESTION_WAITING.to_owned()
         } else {
             permission_description(
                 name,
@@ -5405,6 +5486,17 @@ impl Adapter for Claude {
         self.prepared_identity.clone()
     }
 
+    fn approval_line(&self, request: &Request) -> Option<chat::ApprovalLine> {
+        if request.kind != chat::RequestKind::Approval {
+            return None;
+        }
+        let asked = &self.pending.get(&request.id)?["request"];
+        if string(asked, "subtype") != "can_use_tool" {
+            return None;
+        }
+        approval_line(string(asked, "tool_name"), &asked["input"])
+    }
+
     fn command_for_run(
         &mut self,
         run: crate::model::RunId,
@@ -5446,8 +5538,21 @@ impl Adapter for Claude {
     fn initialization_pending(&self) -> bool {
         !self.history_only && !self.ready
     }
+    fn stopped_claude_settings(&self) -> Option<ResumeSettings> {
+        // A failed restart may have confirmed its session on another frame.
+        // Keep the last complete overlay for a retry if only part was applied.
+        let settings = if self.ready {
+            &self.settings
+        } else {
+            &self.prepared_identity.as_ref()?.settings
+        };
+        (!settings.is_empty()).then(|| settings.clone())
+    }
     fn outcome_pending(&self) -> bool {
         !self.deferred_attention.is_empty()
+    }
+    fn control_pending(&self) -> bool {
+        !self.controls.is_empty()
     }
     fn outcome_deadline(&self) -> Option<Instant> {
         self.deferred_attention
@@ -6557,11 +6662,32 @@ impl Claude {
                 let Some(request) = request else {
                     return Ok(step);
                 };
+                let restoring_settings = request["_cagents_restore_setting"] == true;
                 let send_now = self
                     .send_now_request
                     .as_ref()
                     .is_some_and(|request| request.id == id);
                 if string(response, "subtype") == "error" {
+                    if restoring_settings {
+                        let control = string(&request, "subtype");
+                        let setting = match control {
+                            "set_model" => "model",
+                            "set_permission_mode" => "permission mode",
+                            _ => "runtime settings",
+                        };
+                        tracing::warn!(
+                            control,
+                            error = %string(response, "error"),
+                            "Claude refused a saved setting during resume"
+                        );
+                        step.events.push(Event::Item(notice_item(
+                            format!("restore-setting:{id}"),
+                            &format!("Claude could not restore the previous {setting}"),
+                            "The conversation continues with the launch defaults for the settings Claude could not restore.".into(),
+                        )));
+                        self.restore_next_setting(&mut step)?;
+                        return Ok(step);
+                    }
                     if send_now {
                         self.send_now_request = None;
                         self.set_send_now(None, &mut step);
@@ -6619,34 +6745,13 @@ impl Claude {
                                 .push(Event::SideAnswer(side_answer(id, &response["response"])));
                         }
                         "initialize" => {
-                            self.ready = true;
-                            step.events.push(Event::Ready(true));
-                            // The CLI names its session only on frames of a
-                            // turn, so an idle resumed conversation would stay
-                            // unconfirmed until its next prompt and could not
-                            // be checkpointed or restored meanwhile. A
-                            // `--resume` the CLI cannot load ends the process
-                            // instead of answering, which makes this reply its
-                            // confirmation of that exact conversation.
-                            if self.resumed
-                                && let Some(id) = &self.session_id
-                            {
-                                step.events.push(Event::Session {
-                                    id: id.clone(),
-                                    title: None,
-                                });
-                            }
-                            if self.resumed {
-                                self.observe_title(&mut step);
-                            } else {
-                                step.events.push(Event::OpeningHistoryComplete);
-                            }
+                            self.restore_next_setting(&mut step)?;
                             self.metadata(&response["response"], &mut step);
                             self.fast_mode_metadata(&response["response"], &mut step);
                             if let Some(mode) =
                                 response["response"]["current_permission_mode"].as_str()
                             {
-                                self.permission_mode(mode, &mut step);
+                                self.permission_mode(mode, false, &mut step);
                             }
                             self.status(self.activity.is_busy(), "Claude connected", &mut step);
                             self.context_usage_stale = true;
@@ -6665,6 +6770,7 @@ impl Claude {
                         }
                         "set_model" => {
                             self.selected = request["model"].as_str().map(str::to_owned);
+                            self.settings.model.clone_from(&self.selected);
                             if !self.activity.is_busy() {
                                 if let Some(model) = request["model"].as_str() {
                                     self.observe_context_model(model, &mut step);
@@ -6675,8 +6781,10 @@ impl Claude {
                                     .map(|id| self.resolved.get(id).unwrap_or(id).clone());
                             }
                             self.metadata(&Value::Null, &mut step);
-                            let next = self.control(json!({"subtype":"apply_flag_settings", "settings":{"effortLevel":request["_cagents_reasoning"]}}))?;
-                            step.writes.extend(next.writes);
+                            if !restoring_settings {
+                                let next = self.control(json!({"subtype":"apply_flag_settings", "settings":{"effortLevel":request["_cagents_reasoning"]}}))?;
+                                step.writes.extend(next.writes);
+                            }
                             self.context_usage_stale = true;
                         }
                         "get_settings" => {
@@ -6697,6 +6805,9 @@ impl Claude {
                                         message,
                                         fatal: false,
                                     });
+                                } else {
+                                    let (key, value) = snapshot.flag_setting(&update);
+                                    self.settings.flags.insert(key.into(), value);
                                 }
                             }
                             self.permissions = Some(snapshot);
@@ -6708,37 +6819,41 @@ impl Claude {
                             let next = self.control(json!({"subtype":"get_settings", "_cagents_permission_update":request["_cagents_permission_update"]}))?;
                             step.writes.extend(next.writes);
                         }
-                        "apply_flag_settings" if request["settings"].get("fastMode").is_some() => {
-                            // Only the acknowledged session overlay changes this setting.
-                            self.fast_mode = Some(chat::FastMode {
-                                state: if request["settings"]["fastMode"].as_bool() == Some(true) {
-                                    chat::FastModeState::On
-                                } else {
-                                    chat::FastModeState::Off
-                                },
-                                disabled_reason: None,
-                            });
-                            step.events
-                                .push(Event::FastMode(self.fast_mode.clone().unwrap()));
-                            step.events.push(Event::Capabilities(self.capabilities()));
-                            self.fast_mode_metadata(&response["response"], &mut step);
-                        }
                         "apply_flag_settings" => {
-                            self.reasoning = request["settings"]["effortLevel"]
-                                .as_str()
-                                .map(str::to_owned);
-                            if !self.activity.is_busy() {
-                                self.running_reasoning = self.reasoning.clone();
+                            let flags = request["settings"]
+                                .as_object()
+                                .ok_or("Malformed Claude flag settings request")?;
+                            self.settings.flags.extend(flags.clone());
+                            if let Some(enabled) = flags.get("fastMode").and_then(Value::as_bool) {
+                                let mode = chat::FastMode {
+                                    state: if enabled {
+                                        chat::FastModeState::On
+                                    } else {
+                                        chat::FastModeState::Off
+                                    },
+                                    disabled_reason: None,
+                                };
+                                self.fast_mode = Some(mode.clone());
+                                step.events.push(Event::FastMode(mode));
+                                step.events.push(Event::Capabilities(self.capabilities()));
+                                self.fast_mode_metadata(&response["response"], &mut step);
                             }
-                            self.metadata(&Value::Null, &mut step);
+                            if let Some(effort) = flags.get("effortLevel") {
+                                self.reasoning = effort.as_str().map(str::to_owned);
+                                if !self.activity.is_busy() {
+                                    self.running_reasoning = self.reasoning.clone();
+                                }
+                                self.metadata(&Value::Null, &mut step);
+                            }
                         }
                         "set_permission_mode" => {
-                            self.permission_mode(string(&request, "mode"), &mut step);
-                            let event = self.progress(format!(
-                                "Claude permission mode: {}",
-                                string(&request, "mode")
-                            ));
-                            step.events.push(event);
+                            let mode = string(&request, "mode");
+                            self.permission_mode(mode, true, &mut step);
+                            if !restoring_settings {
+                                let event =
+                                    self.progress(format!("Claude permission mode: {mode}"));
+                                step.events.push(event);
+                            }
                         }
                         "interrupt" if request["send_now"] == true => {
                             // The turn's result or the messages starting say
@@ -6772,6 +6887,9 @@ impl Claude {
                             }
                         }
                         _ => {}
+                    }
+                    if restoring_settings {
+                        self.restore_next_setting(&mut step)?;
                     }
                 }
             }
@@ -7446,6 +7564,11 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         .filter(|sentence| !sentence.is_empty())
         .collect();
     let changes = super::claude_edits::changes(name, input);
+    let bash_notes = if name == "Bash" {
+        bash_notes(input)
+    } else {
+        Vec::new()
+    };
     let (language, payload) = match (&changes, name) {
         (Some(changes), _) => {
             // A patch does not say which file it is for.
@@ -7459,8 +7582,10 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
             )
         }
         (None, "Bash") if !string(input, "command").is_empty() => {
-            // Claude's own account of the command, where it gave one.
+            // Claude's own account of the command, where it gave one, then
+            // what else the command is asked with.
             question.push(string(input, "description").trim());
+            question.extend(bash_notes.iter().map(String::as_str));
             question.retain(|sentence| !sentence.is_empty());
             ("sh", string(input, "command").to_owned())
         }
@@ -7480,6 +7605,126 @@ fn permission_description(name: &str, input: &Value, sentences: &[&str]) -> Stri
         question.join("\n"),
         payload.trim_end_matches('\n')
     )
+}
+
+/// What a tool call would do, as the line that summarizes its approval:
+/// the command `Bash` runs, or another tool's single argument. Whole only
+/// when the call carries nothing else that changes what it does. `None`
+/// for an edit, whose patch a line can't show, or a call of several
+/// arguments.
+fn approval_line(name: &str, input: &Value) -> Option<chat::ApprovalLine> {
+    if matches!(
+        name,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "AskUserQuestion"
+    ) || super::claude_edits::changes(name, input).is_some()
+    {
+        return None;
+    }
+    if name == "Bash" {
+        let command = string(input, "command");
+        return (!command.trim().is_empty()).then(|| chat::ApprovalLine {
+            tool: name.to_owned(),
+            target: chat::ApprovalTarget::Command(command.to_owned()),
+            whole: command_alone(input),
+        });
+    }
+    chat::ApprovalLine::single_argument(name, input)
+}
+
+/// The arguments of Claude's Bash that its command and Claude's account
+/// of it fully convey. A time limit is conveyed only up to Claude's own
+/// default; see [`BASH_DEFAULT_TIMEOUT_MS`].
+const BASH_CONVEYED: [&str; 3] = ["command", "description", "timeout"];
+
+/// How long Claude's Bash lets a command run when no time limit is given.
+/// A longer limit lets the command go on longer than the person expects.
+const BASH_DEFAULT_TIMEOUT_MS: u64 = 120_000;
+
+/// Bash arguments known to widen what a command does, with how the
+/// request says so. Each counts only when set: Claude sends them as
+/// `false` too.
+const BASH_WIDENING: [(&str, &str); 2] = [
+    (
+        "dangerouslyDisableSandbox",
+        "The command would run outside the sandbox.",
+    ),
+    (
+        "run_in_background",
+        "The command would keep running in the background.",
+    ),
+];
+
+/// Whether a Bash call's input is its command and nothing that widens
+/// it. Anything not known to be conveyed, including an argument Claude
+/// adds later, keeps the request from reading as the command alone.
+fn command_alone(input: &Value) -> bool {
+    input.as_object().is_some_and(|input| {
+        input.iter().all(|(key, value)| match key.as_str() {
+            "timeout" => !long_timeout(value),
+            key if BASH_CONVEYED.contains(&key) => true,
+            key => BASH_WIDENING.iter().any(|(known, _)| *known == key) && absent(value),
+        })
+    })
+}
+
+/// A Bash time limit longer than Claude's default, or one that isn't a
+/// number of milliseconds.
+fn long_timeout(value: &Value) -> bool {
+    !value.is_null()
+        && value
+            .as_u64()
+            .is_none_or(|limit| limit > BASH_DEFAULT_TIMEOUT_MS)
+}
+
+/// What a Bash call is asked with beyond its command, as lines beside it:
+/// a sentence for each flag known to widen it and a time limit longer
+/// than the default, then any other argument as `key: value`.
+fn bash_notes(input: &Value) -> Vec<String> {
+    let mut notes: Vec<String> = BASH_WIDENING
+        .iter()
+        .filter(|(key, _)| !absent(&input[key]))
+        .map(|(_, sentence)| (*sentence).to_owned())
+        .collect();
+    let timeout = &input["timeout"];
+    let readable_limit = timeout.as_u64().filter(|_| long_timeout(timeout));
+    if let Some(limit) = readable_limit {
+        notes.push(format!(
+            "The command may run for up to {}.",
+            duration_words(limit)
+        ));
+    }
+    let others: serde_json::Map<String, Value> = input
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| match key.as_str() {
+            "timeout" => readable_limit.is_none() && long_timeout(timeout),
+            key => {
+                !BASH_CONVEYED.contains(&key)
+                    && !BASH_WIDENING.iter().any(|(known, _)| *known == key)
+            }
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if !others.is_empty() {
+        notes.push(crate::chat::readable::value(&Value::Object(others)));
+    }
+    notes
+}
+
+/// `milliseconds` in words: `10 minutes`, `150 seconds`.
+fn duration_words(milliseconds: u64) -> String {
+    let (count, unit) = if milliseconds.is_multiple_of(60_000) {
+        (milliseconds / 60_000, "minute")
+    } else {
+        (milliseconds.div_ceil(1_000), "second")
+    };
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
+/// An argument given as unset.
+fn absent(value: &Value) -> bool {
+    matches!(value, Value::Null | Value::Bool(false))
 }
 
 fn clean_permission_text(value: &str) -> String {
@@ -9844,8 +10089,20 @@ impl Claude {
 
     /// Report the permission mode Claude says the session is in, remembering
     /// the last one other than plan for approving a plan back into.
-    fn permission_mode(&mut self, mode: &str, step: &mut Step) {
+    fn permission_mode(&mut self, mode: &str, changed: bool, step: &mut Step) {
         let mode = if mode == "default" { "manual" } else { mode };
+        if MODES.contains(&mode) {
+            if changed
+                || (self.ready
+                    && self
+                        .reported_permission_mode
+                        .as_deref()
+                        .is_some_and(|previous| previous != mode))
+            {
+                self.settings.permission_mode = Some(mode.into());
+            }
+            self.reported_permission_mode = Some(mode.into());
+        }
         if mode != "plan" && !mode.is_empty() {
             self.mode_before_plan = Some(mode.into());
         }
@@ -9856,8 +10113,13 @@ impl Claude {
         let subtype = required(frame, "subtype")?;
         // Both initial metadata and autonomous plan-mode transitions report
         // the effective permission mode, independent of our control replies.
-        if let Some(mode) = frame["permissionMode"].as_str() {
-            self.permission_mode(mode, step);
+        if let Some(mode) = frame["permissionMode"].as_str()
+            && frame["parent_tool_use_id"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            && frame["isReplay"] != true
+        {
+            self.permission_mode(mode, false, step);
         }
         match subtype {
             "permission_denied" => {

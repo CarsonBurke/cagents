@@ -2,6 +2,7 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.protocol.Catalog
+import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.ConversationUpdate
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
@@ -11,6 +12,7 @@ import dev.cagents.mobile.protocol.TextAppend
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
@@ -40,6 +42,109 @@ class ConversationTest {
         assertEquals(listOf("a" to "Earlier", "b" to "On it, done."), next.texts)
         assertEquals(9L, next.items[1].at)
         assertSame(held.items[0], next.items[0], "an untouched item stays the same object, so it isn't drawn again")
+    }
+
+    @Test
+    fun appendOriginSurvivesAppendsAndEndsOnReplacement() {
+        val held = loaded(text("answer", "Start"))
+        val first = held.apply(ConversationUpdate(s, appends = listOf(TextAppend("answer", 5, " here")))).conversation
+        val second = first.apply(ConversationUpdate(s, appends = listOf(TextAppend("answer", 10, ".")))).conversation
+        val origin = assertNotNull((first.items.single().body as ItemBody.Text).appendOrigin)
+        assertSame(origin, (second.items.single().body as ItemBody.Text).appendOrigin)
+
+        val replaced = second.apply(ConversationUpdate(s, items = listOf(text("answer", "Revised")))).conversation
+        assertEquals(null, (replaced.items.single().body as ItemBody.Text).appendOrigin)
+    }
+
+    @Test
+    fun anEarlierAnswerWaitsForNewTextAfterASteer() {
+        val busy = ConversationState(busy = true)
+        var held = loaded().apply(
+            ConversationUpdate(s, state = busy, items = listOf(text("answer", "Steps:\n-"))),
+        ).conversation
+        assertEquals("answer", held.streamingTextId)
+
+        val steer = Item("steer", Role.User, ItemBody.Text("Keep it short"))
+        held = held.apply(ConversationUpdate(s, state = busy, order = listOf("answer", "steer"), items = listOf(steer))).conversation
+        assertEquals(null, held.streamingTextId, "the steer may follow a completed answer")
+
+        held = held.apply(ConversationUpdate(s, state = busy, appends = listOf(TextAppend("answer", 8, "", at = 1)))).conversation
+        assertEquals(null, held.streamingTextId, "a timestamp update did not add text")
+
+        held = held.apply(ConversationUpdate(s, state = busy, appends = listOf(TextAppend("answer", 8, " first")))).conversation
+        assertEquals("answer", held.streamingTextId)
+        assertEquals("Steps:\n- first", (held.items.first().body as ItemBody.Text).text)
+        held = held.apply(ConversationUpdate(s, state = busy.copy(title = "Steps"))).conversation
+        assertEquals("answer", held.streamingTextId, "unrelated updates keep the confirmed answer streaming")
+        assertEquals(null, held.apply(ConversationUpdate(s)).conversation.streamingTextId)
+    }
+
+    @Test
+    fun aSteerCanArriveWithTextFromBeforeIt() {
+        val busy = ConversationState(busy = true)
+        val answer = text("answer", "Steps:").copy(at = 1)
+        val held = loaded().apply(ConversationUpdate(s, state = busy, items = listOf(answer))).conversation
+        val steer = Item("steer", Role.User, ItemBody.Text("Keep it short"), startedAt = 3, at = 3)
+        val steering = held.apply(
+            ConversationUpdate(s, state = busy, items = listOf(steer), appends = listOf(TextAppend("answer", 6, "\n-", at = 2))),
+        ).conversation
+        assertEquals(null, steering.streamingTextId)
+
+        for (at in listOf(4L, null)) {
+            val streaming = steering.apply(
+                ConversationUpdate(s, state = busy, appends = listOf(TextAppend("answer", 8, " first", at = at))),
+            ).conversation
+            assertEquals("answer", streaming.streamingTextId)
+        }
+    }
+
+    @Test
+    fun onlyNewAssistantProseCanStartStreamingInTheNextTurn() {
+        val busy = ConversationState(busy = true)
+        val next = Item("prompt", Role.User, ItemBody.Text("Next question"))
+        val thought = Item("thinking", Role.Assistant, ItemBody.Text("Checking", thinking = true))
+        var held = loaded(text("old", "Done"))
+        held = held.apply(ConversationUpdate(s, state = busy)).conversation
+        assertEquals(null, held.streamingTextId, "the turn is busy before its prompt arrives")
+        held = held.apply(ConversationUpdate(s, state = busy, items = listOf(next))).conversation
+        assertEquals(null, held.streamingTextId)
+        held = held.apply(ConversationUpdate(s, state = busy, items = listOf(text("answer", "On it")))).conversation
+        assertEquals("answer", held.streamingTextId)
+        held = held.apply(ConversationUpdate(s, state = busy, items = listOf(thought))).conversation
+        assertEquals(null, held.streamingTextId, "the newer agent item ended the prose")
+    }
+
+    @Test
+    fun aBusySnapshotEndingInAUserMessageWaitsForAProseUpdate() {
+        val busy = ConversationState(busy = true)
+        val prompt = Item("prompt", Role.User, ItemBody.Text("Keep it short"))
+        val held = Conversation(s).apply(
+            ConversationUpdate(s, reset = true, state = busy, items = listOf(text("answer", "Steps:"), prompt)),
+        ).conversation
+        assertEquals(null, held.streamingTextId)
+        val next = held.apply(ConversationUpdate(s, state = busy, appends = listOf(TextAppend("answer", 6, "\n-")))).conversation
+        assertEquals("answer", next.streamingTextId)
+    }
+
+    @Test
+    fun aBusyReloadDoesNotStartStreamingThePreviousAnswerAheadOfTheNewPrompt() {
+        val busy = ConversationState(busy = true)
+        val answer = text("answer", "Steps:\n-")
+        val reset = ConversationUpdate(s, reset = true, state = busy, items = listOf(answer))
+        val fresh = Conversation(s).apply(reset).conversation
+        assertEquals(null, fresh.streamingTextId)
+
+        // A read checkpoint can refresh a live watch, while a reconnect
+        // cannot know how many turns passed while the watch was away.
+        val active = loaded().apply(ConversationUpdate(s, state = busy, items = listOf(answer))).conversation
+        assertEquals("answer", active.apply(reset).conversation.streamingTextId)
+        val reloaded = active.copy(stale = true).apply(reset).conversation
+        assertEquals(null, reloaded.streamingTextId)
+
+        val updateTime = ConversationUpdate(s, state = busy, items = listOf(answer.copy(at = 2)))
+        assertEquals(null, reloaded.apply(updateTime).conversation.streamingTextId)
+        val append = ConversationUpdate(s, state = busy, appends = listOf(TextAppend("answer", 8, " first")))
+        assertEquals("answer", reloaded.apply(append).conversation.streamingTextId)
     }
 
     @Test

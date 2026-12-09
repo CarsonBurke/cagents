@@ -63,6 +63,42 @@ fn skill_source<'a>(path: &str, others: impl Iterator<Item = &'a str>) -> String
     }
 }
 
+/// What a command approval carries that its command and working directory
+/// convey, or that never widens what accepting it alone allows: the IDs,
+/// when it was asked, the reason given, the command's parsed reading, the
+/// decisions it offers and the lasting rules only a lasting decision adds.
+const COMMAND_APPROVAL_CONVEYED: [&str; 12] = [
+    "threadId",
+    "turnId",
+    "itemId",
+    "approvalId",
+    "startedAtMs",
+    "reason",
+    "command",
+    "cwd",
+    "commandActions",
+    "availableDecisions",
+    "proposedExecpolicyAmendment",
+    "proposedNetworkPolicyAmendments",
+];
+
+/// What a command approval carries beyond what its command and working
+/// directory convey; see [`COMMAND_APPROVAL_CONVEYED`]. `kind: "command"`
+/// is what running the command already says.
+fn command_approval_details(params: &Value) -> serde_json::Map<String, Value> {
+    params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, value)| {
+            !value.is_null()
+                && !COMMAND_APPROVAL_CONVEYED.contains(&key.as_str())
+                && !(key.as_str() == "kind" && *value == "command")
+        })
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 const MAX_PENDING: usize = 128;
 const MAX_EARLY_TURNS: usize = 8;
 const MAX_MODELS: usize = 512;
@@ -81,14 +117,56 @@ struct OutputWindow {
     head: usize,
 }
 
+/// What a delta did to the displayed output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputChange {
+    Unchanged,
+    /// The delta was appended in place, so the prefix is unchanged.
+    Appended,
+    /// The output was clipped, so it must be republished whole.
+    Rewritten,
+}
+
+/// The share of the tail budget a streamed window leaves free when it clips.
+///
+/// Clipping rewrites the whole window, and the store rewrites every cached
+/// chunk of it. With no headroom, each delta after the first clip triggers
+/// another clip, so a command that keeps writing past the limit pays for the
+/// whole window on every delta. Leaving a quarter of the tail free means a
+/// clip happens once per quarter of the tail, and the deltas in between are
+/// appended in place.
+const OUTPUT_TAIL_HEADROOM: usize = 4;
+
+/// Appends a streamed delta, leaving headroom whenever it has to clip.
 fn append_display_output(
     output: &mut String,
     delta: &str,
     limit: usize,
     window: &mut OutputWindow,
-) -> bool {
+) -> OutputChange {
+    window_display_output(output, delta, limit, window, OUTPUT_TAIL_HEADROOM)
+}
+
+/// Clips complete output, keeping as much of its tail as fits.
+fn clip_display_output(output: &mut String, full: &str, limit: usize, window: &mut OutputWindow) {
+    window_display_output(output, full, limit, window, 0);
+}
+
+fn window_display_output(
+    output: &mut String,
+    delta: &str,
+    limit: usize,
+    window: &mut OutputWindow,
+    headroom: usize,
+) -> OutputChange {
     if delta.is_empty() {
-        return false;
+        return OutputChange::Unchanged;
+    }
+    // Text after the marker is the tail, so a delta that fits extends it
+    // without changing the head, the marker or how much was omitted.
+    if output.len().saturating_add(delta.len()) <= limit {
+        output.push_str(delta);
+        return OutputChange::Appended;
     }
     if limit < OUTPUT_MARKER_BYTES + 4 {
         // Large command identity fields can leave very little output budget.
@@ -103,11 +181,7 @@ fn append_display_output(
         }
         window.omitted = 0;
         window.head = 0;
-        return true;
-    }
-    if window.omitted == 0 && output.len().saturating_add(delta.len()) <= limit {
-        output.push_str(delta);
-        return true;
+        return OutputChange::Rewritten;
     }
     // Reserve enough space for the largest usize count and marker punctuation.
     let budget = limit.saturating_sub(OUTPUT_MARKER_BYTES);
@@ -126,6 +200,7 @@ fn append_display_output(
         (output[..window.head].to_owned(), tail)
     };
     let tail_budget = budget.saturating_sub(head.len());
+    let tail_budget = tail_budget - tail_budget.checked_div(headroom).unwrap_or(0);
     let mut start = tail.ceil_char_boundary(tail.len().saturating_sub(tail_budget));
     // A rolling tail begins on a complete line where possible. For long
     // single-line output preserve a UTF-8-safe suffix instead.
@@ -145,7 +220,7 @@ fn append_display_output(
     } else {
         output.truncate(output.floor_char_boundary(limit));
     }
-    true
+    OutputChange::Rewritten
 }
 /// How many skills one conversation will carry into the composer's completion
 /// list. A directory tree with a pathological number of skill files must not
@@ -586,6 +661,7 @@ fn create_inner(
             listing_generation: 0,
             parent_child: None,
             listed_unloaded: BTreeMap::new(),
+            retired_children: VecDeque::new(),
             spawn_calls: std::collections::BTreeSet::new(),
             turn_diffs: BTreeMap::new(),
             repo_root: None,
@@ -773,6 +849,7 @@ enum Pending {
     QueueDelete(String),
     QueueList,
     ChildResume(String),
+    ChildUnsubscribe(String),
     ChildRpc {
         child: String,
         original_id: Value,
@@ -1010,7 +1087,7 @@ struct Codex {
     /// Where the nickname shown for each child was learned, by child ID. It
     /// outlives a child's parser, which a crowded conversation can evict and
     /// readmit.
-    child_names: BTreeMap<String, ChildName>,
+    child_names: BTreeMap<String, (ChildName, String)>,
     branch_points: Vec<chat::BranchPoint>,
     is_child: bool,
     /// The turn and message of the last final error a child reported, which
@@ -1019,11 +1096,11 @@ struct Codex {
     child_buffer: BTreeMap<String, ChildFrameBuffer>,
     /// Children whose thread read waits for their parent child's, by parent.
     waiting_child_resumes: BTreeMap<String, Vec<String>>,
-    /// The children a subagent listing published without reading them,
-    /// because the conversation already had all the children it keeps live,
-    /// until one is loaded: a child they started is published the same way,
-    /// and a loaded one's notice that its transcript isn't loaded goes.
-    listed_unloaded: BTreeMap<String, bool>,
+    /// Children with rows but no subscribed transcript. A live observation
+    /// can hold work even while a child waits for a place in `children`.
+    listed_unloaded: BTreeMap<String, UnloadedChild>,
+    /// A listing or an old call must not present these as unread again.
+    retired_children: VecDeque<String>,
     /// Which subagent listing is current: each attachment starts another.
     listing_generation: u64,
     /// For a child, the thread that started it, as its discovery reported.
@@ -1078,6 +1155,37 @@ enum ChildName {
     Listed,
     /// From a live notification or the child's own thread read.
     Current,
+}
+
+struct UnloadedChild {
+    parent: Option<String>,
+    status: ToolStatus,
+    /// Catalog observations cannot replace live evidence.
+    observed: bool,
+    turn: Option<String>,
+}
+
+impl UnloadedChild {
+    fn listed(parent: Option<&str>, status: ToolStatus) -> Self {
+        Self {
+            parent: parent.map(str::to_owned),
+            status,
+            observed: false,
+            turn: None,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.observed && self.status == ToolStatus::Running
+    }
+
+    fn detail(&self) -> &'static str {
+        if self.status == ToolStatus::Running && !self.observed {
+            chat::UNLOADED_CHILD_RUNNING
+        } else {
+            chat::UNLOADED_CHILD
+        }
+    }
 }
 
 /// The most children a conversation keeps live: subscribed, read and routed.
@@ -1352,6 +1460,34 @@ impl Codex {
             .map(drop)
     }
 
+    fn discover_collab_children(
+        &mut self,
+        item: &Value,
+        parent: &str,
+        step: &mut Step,
+    ) -> Result<(), String> {
+        for id in item["receiverThreadIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(32)
+        {
+            let mut metadata = item["agentsStates"][id].clone();
+            if !metadata.is_object() {
+                metadata = json!({});
+            }
+            // Only a spawn says the calling thread started the receiver.
+            if matches!(item["tool"].as_str(), Some("spawnAgent" | "spawn_agent"))
+                && parent_thread(&metadata).is_none()
+            {
+                metadata["parentThreadId"] = parent.into();
+            }
+            self.discover_child(id, &metadata, step)?;
+        }
+        Ok(())
+    }
+
     /// Discover the child a `subAgentActivity` item of thread `parent`
     /// reports. Codex's second multi-agent version announces a spawn with
     /// this item alone: no collaboration call names the child and no
@@ -1442,75 +1578,37 @@ impl Codex {
                 parent_thread(metadata).filter(|parent| *parent != id && valid_child_id(parent))
             })
             .map(str::to_owned);
+        let reported = agent_status(&metadata["status"]);
         let discovered = !self.children.contains_key(id);
-        let status = agent_status(&metadata["status"]);
+        let retired = discovered && self.retired_children.iter().any(|child| child == id);
+        if retired && !(origin == ChildName::Current && reported == Some(ToolStatus::Running)) {
+            return Ok(false);
+        }
+        let unloaded = self.listed_unloaded.get(id);
+        // A list page can predate a notification or a child's own read.
+        let mut status = match origin {
+            ChildName::Listed if !discovered => None,
+            ChildName::Listed | ChildName::Recorded
+                if unloaded.is_some_and(|child| child.observed) =>
+            {
+                None
+            }
+            _ => reported,
+        };
         let only_listed_running =
             origin == ChildName::Listed && status == Some(ToolStatus::Running);
-        // A listing that says nothing of an unread child, not last seen
-        // running, must not leave the runtime to take it for a working one.
-        let status = status.or_else(|| {
-            (!load && self.listed_unloaded.get(id) != Some(&true)).then_some(ToolStatus::Ended)
-        });
+        let observed_settlement = unloaded.is_some()
+            && origin == ChildName::Current
+            && status.is_some_and(|status| !status.is_live());
+        let unsubscribing = discovered && self.child_unsubscribe_pending(id);
+        let mut load = load && !observed_settlement && !unsubscribing;
+        let mut new_notice = false;
         let mut newly_loaded = false;
+        let mut awaiting_observation = only_listed_running;
         if discovered && load {
-            if self.children.len() >= MAX_LIVE_CHILDREN {
-                // Codex reads a nested child only through its loaded parent,
-                // so the child's ancestors never make room for it.
-                let mut ancestors = std::collections::BTreeSet::new();
-                let mut ancestor = parent.as_deref();
-                while let Some(parent) = ancestor
-                    && ancestors.len() < MAX_LIVE_CHILDREN
-                    && ancestors.insert(parent)
-                {
-                    ancestor = self
-                        .children
-                        .get(parent)
-                        .and_then(|child| child.parent_child.as_deref());
-                }
-                let completed = self
-                    .children
-                    .iter()
-                    .find(|(child_id, child)| {
-                        !ancestors.contains(child_id.as_str())
-                            && child.ready
-                            && !child.activity.is_busy()
-                            && !self.child_buffer.contains_key(*child_id)
-                            // Keep the lineage of the children still loaded.
-                            && !self.children.values().any(|nested| {
-                                nested.parent_child.as_deref() == Some(child_id.as_str())
-                            })
-                            && !self.requests.values().any(|request| {
-                                request.frame["params"]["threadId"].as_str()
-                                    == Some(child_id.as_str())
-                            })
-                    })
-                    .map(|(id, _)| id.clone());
-                if let Some(completed) = completed {
-                    let unloaded_running = self
-                        .children
-                        .remove(&completed)
-                        .is_some_and(|child| child.subagent_detail == chat::UNLOADED_CHILD_RUNNING);
-                    if unloaded_running && self.listed_unloaded.len() < MAX_CHILD_NAMES {
-                        self.listed_unloaded.insert(completed.clone(), true);
-                    }
-                    self.call(
-                        step,
-                        "thread/unsubscribe",
-                        json!({"threadId":completed}),
-                        Pending::Other,
-                    )?;
-                }
-            }
-            let waiting = self
-                .waiting_child_resumes
-                .values()
-                .map(Vec::len)
-                .sum::<usize>();
-            if self.children.len() >= MAX_LIVE_CHILDREN
-                || self.pending.len() + waiting >= MAX_PENDING
-            {
-                return Ok(false);
-            }
+            load = self.make_child_room(parent.as_deref(), step)?;
+        }
+        if discovered && load {
             let mut child = Codex::default();
             child.thread = Some(id.into());
             child.cwd = self.cwd.clone();
@@ -1518,15 +1616,25 @@ impl Codex {
             child.is_child = true;
             child.parent_child = parent;
             let previous = self.listed_unloaded.remove(id);
-            let awaiting_observation =
-                only_listed_running || (previous == Some(true) && status.is_none());
+            awaiting_observation |= status.is_none()
+                && previous
+                    .as_ref()
+                    .is_some_and(|child| child.detail() == chat::UNLOADED_CHILD_RUNNING);
+            status = status.or_else(|| previous.as_ref().map(|child| child.status));
+            if let Some(turn) = previous
+                .as_ref()
+                .filter(|child| child.active())
+                .and_then(|child| child.turn.clone())
+            {
+                child.observe_scalar_busy(true);
+                child.adopt_turn(turn);
+            }
             if awaiting_observation {
-                child.subagent_status = Some(ToolStatus::Running);
                 child.subagent_detail = chat::UNLOADED_CHILD_RUNNING.into();
             }
             child.unloaded_notice_pending = previous.is_some();
-            self.children.insert(id.into(), Box::new(child));
             newly_loaded = previous.is_some() && !awaiting_observation;
+            self.children.insert(id.into(), Box::new(child));
             self.child_buffer
                 .insert(id.into(), ChildFrameBuffer::default());
             // Codex resumes a nested child only through its loaded parent and
@@ -1544,6 +1652,37 @@ impl Codex {
                     .push(id.into()),
                 None => self.resume_child(id, step)?,
             }
+        } else if discovered {
+            new_notice = !self.listed_unloaded.contains_key(id);
+            if new_notice
+                && (self.listed_unloaded.len() >= MAX_CHILD_NAMES
+                    || origin != ChildName::Listed
+                        && !(origin == ChildName::Current && status == Some(ToolStatus::Running)))
+            {
+                return Ok(false);
+            }
+            let entry = self
+                .listed_unloaded
+                .entry(id.into())
+                .or_insert_with(|| UnloadedChild::listed(parent.as_deref(), ToolStatus::Ended));
+            if let Some(status) = status
+                && origin != ChildName::Recorded
+            {
+                if origin == ChildName::Current {
+                    if status == ToolStatus::Running && !entry.active() {
+                        entry.turn = None;
+                    }
+                    entry.observed = true;
+                    if entry.parent.is_none() {
+                        entry.parent = parent;
+                    }
+                }
+                entry.status = status;
+            }
+            status = Some(entry.status);
+        }
+        if retired {
+            self.retired_children.retain(|child| child != id);
         }
         let model = metadata["model"]
             .as_str()
@@ -1559,7 +1698,7 @@ impl Codex {
         {
             // Sparse collab metadata must not reset a known terminal outcome.
             child.subagent_status = Some(status);
-            if child.subagent_detail == chat::UNLOADED_CHILD_RUNNING && !only_listed_running {
+            if child.subagent_detail == chat::UNLOADED_CHILD_RUNNING && !awaiting_observation {
                 child.subagent_detail.clear();
                 newly_loaded = true;
             }
@@ -1571,20 +1710,20 @@ impl Codex {
             .children
             .get(id)
             .is_some_and(|child| child.subagent_detail == chat::UNLOADED_CHILD_RUNNING);
-        let detail = if projecting_unloaded || (!load && status == Some(ToolStatus::Running)) {
+        let detail = if let Some(unloaded) = self.listed_unloaded.get(id) {
+            Some(unloaded.detail().into())
+        } else if projecting_unloaded {
             Some(chat::UNLOADED_CHILD_RUNNING.into())
-        } else if !load && status.is_some() {
-            Some(chat::UNLOADED_CHILD.into())
         } else {
             newly_loaded.then(String::new)
         };
         let nickname = agent_nickname(metadata).filter(|_| {
-            self.child_names.get(id).is_none_or(|known| {
+            self.child_names.get(id).is_none_or(|(known, _)| {
                 origin > *known || origin == *known && (advance || origin != ChildName::Recorded)
             })
         });
-        if nickname.is_some() {
-            self.note_child_name(id, origin);
+        if let Some(nickname) = nickname {
+            self.note_child_name(id, origin, nickname);
         }
         step.events.push(Event::Subagent {
             model,
@@ -1595,7 +1734,15 @@ impl Codex {
             // role-only or superseded metadata publishes no name, so the
             // runtime keeps the nickname it already has; an unnamed child is
             // left to the tab's own fallback.
-            kind: nickname.unwrap_or_default().into(),
+            kind: nickname
+                .or_else(|| {
+                    self.child_names
+                        .get(id)
+                        .filter(|_| retired)
+                        .map(|(_, name)| name.as_str())
+                })
+                .unwrap_or_default()
+                .into(),
             description: metadata["message"]
                 .as_str()
                 .or_else(|| metadata["preview"].as_str())
@@ -1603,30 +1750,229 @@ impl Codex {
                 .map(str::to_owned)
                 .or_else(|| agent_task(metadata))
                 .unwrap_or_default(),
-            status,
+            status: status.or_else(|| {
+                (discovered && load && !projecting_unloaded && !newly_loaded)
+                    .then_some(ToolStatus::Ended)
+            }),
             // A child is a thread of its own, not work inside the parent's turn.
             background: Some(true),
         });
-        if discovered && !load {
-            step.events.extend(chat::child_events(
-                id,
-                vec![Event::Item(Item {
-                    id: unloaded_notice_id(id),
-                    role: Role::System,
-                    content: ItemContent::Text {
-                        text: format!(
-                            "This subagent's transcript isn't loaded: a conversation shows the transcripts of its {MAX_LIVE_CHILDREN} most recent subagents."
-                        ),
-                        thinking: false,
-                        phase: Phase::Commentary,
-                    },
-                    started_at: None,
-                    at: None,
-                })],
-            ));
+        if new_notice {
+            Self::publish_unloaded_notice(id, step);
         }
         Ok(nickname.is_some())
     }
+    fn make_child_room(&mut self, parent: Option<&str>, step: &mut Step) -> Result<bool, String> {
+        let waiting = self
+            .waiting_child_resumes
+            .values()
+            .map(Vec::len)
+            .sum::<usize>();
+        let pending = self.pending.len() + waiting;
+        if self.children.len() < MAX_LIVE_CHILDREN {
+            return Ok(pending < MAX_PENDING);
+        }
+        // Reserve both RPCs before retiring the existing row.
+        if pending + 1 < MAX_PENDING
+            && let Some(completed) = self.child_to_retire(parent)
+        {
+            self.retire_child(&completed, step)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn child_to_retire(&self, parent: Option<&str>) -> Option<String> {
+        // A child's thread read needs its parent to remain loaded.
+        let mut ancestors = std::collections::BTreeSet::new();
+        let waiting_parents = self
+            .listed_unloaded
+            .values()
+            .filter(|child| child.active())
+            .filter_map(|child| child.parent.as_deref());
+        for parent in parent.into_iter().chain(waiting_parents) {
+            let mut ancestor = Some(parent);
+            while let Some(parent) = ancestor
+                && ancestors.insert(parent)
+            {
+                ancestor = self
+                    .children
+                    .get(parent)
+                    .and_then(|child| child.parent_child.as_deref());
+            }
+        }
+        self.children
+            .iter()
+            .find(|(id, child)| {
+                !ancestors.contains(id.as_str())
+                && !child.activity.is_busy()
+                && (child.ready || child.subagent_status.is_some())
+                // Keep the lineage of the children still loaded.
+                && !self.children.values().any(|nested| {
+                    nested.parent_child.as_deref() == Some(id.as_str())
+                })
+                && (child.subagent_status.is_none_or(|status| !status.is_live())
+                    || child.subagent_detail == chat::UNLOADED_CHILD_RUNNING)
+                && !self.child_buffer.contains_key(*id)
+                && !self.child_resume_pending(id)
+                && !self.pending.values().any(|pending| {
+                    matches!(pending, Pending::ChildRpc { child, .. } if child == *id)
+                })
+                && !self.requests.values().any(|request| {
+                    request.frame["params"]["threadId"].as_str() == Some(id.as_str())
+                })
+            })
+            .map(|(id, _)| id.clone())
+    }
+
+    fn retire_child(&mut self, id: &str, step: &mut Step) -> Result<(), String> {
+        let child = &self.children[id];
+        let last_seen_running = child.subagent_detail == chat::UNLOADED_CHILD_RUNNING;
+        if child.ready {
+            self.call(
+                step,
+                "thread/unsubscribe",
+                json!({"threadId":id}),
+                Pending::ChildUnsubscribe(id.into()),
+            )?;
+        }
+        let child = self
+            .children
+            .remove(id)
+            .expect("the selected child is followed");
+        if last_seen_running && !child.materialized && self.listed_unloaded.len() < MAX_CHILD_NAMES
+        {
+            self.listed_unloaded.insert(
+                id.into(),
+                UnloadedChild::listed(child.parent_child.as_deref(), ToolStatus::Running),
+            );
+            if !child.unloaded_notice_pending {
+                Self::publish_unloaded_notice(id, step);
+            }
+        } else {
+            if self.retired_children.len() == MAX_CHILD_NAMES {
+                self.retired_children.pop_front();
+            }
+            self.retired_children.push_back(id.into());
+            step.events.push(Event::SubagentRetired { id: id.into() });
+        }
+        Ok(())
+    }
+
+    fn publish_unloaded_notice(id: &str, step: &mut Step) {
+        step.events.push(Event::SubagentItem {
+            id: id.into(),
+            item: Item {
+                id: unloaded_notice_id(id),
+                role: Role::System,
+                content: ItemContent::Text {
+                    text: format!(
+                        "This subagent's transcript isn't loaded: a conversation follows up to {MAX_LIVE_CHILDREN} subagent transcripts at a time."
+                    ),
+                    thinking: false,
+                    phase: Phase::Commentary,
+                },
+                started_at: None,
+                at: None,
+            },
+        });
+    }
+
+    fn resume_active_unloaded(&mut self, step: &mut Step) -> Result<(), String> {
+        let candidates = self
+            .listed_unloaded
+            .iter()
+            .filter(|(id, child)| {
+                child.active()
+                    && !self.child_unsubscribe_pending(id)
+                    && child.parent.as_deref().is_none_or(|parent| {
+                        self.thread.as_deref() == Some(parent) || self.children.contains_key(parent)
+                    })
+            })
+            .map(|(id, child)| (id.clone(), child.parent.clone()))
+            .collect::<Vec<_>>();
+        for (id, parent) in candidates {
+            // Without room, discovery would only republish the unread row.
+            if self.children.len() >= MAX_LIVE_CHILDREN
+                && self.child_to_retire(parent.as_deref()).is_none()
+            {
+                break;
+            }
+            let metadata = json!({"parentThreadId":parent,"status":"running"});
+            self.discover_child(&id, &metadata, step)?;
+            if !self.children.contains_key(&id) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Learn the exact turn for selective Stop and settle activity even if
+    /// no parser was available when the child started.
+    fn observe_unloaded_activity(
+        &mut self,
+        id: &str,
+        method: &str,
+        params: &Value,
+        step: &mut Step,
+    ) {
+        let Some(child) = self.listed_unloaded.get_mut(id) else {
+            return;
+        };
+        let status = match method {
+            "turn/started" => {
+                let Some(turn) = params["turn"]["id"]
+                    .as_str()
+                    .filter(|turn| !turn.is_empty())
+                else {
+                    return;
+                };
+                if child.turn.as_deref() == Some(turn) {
+                    return;
+                }
+                child.turn = Some(turn.into());
+                Some(ToolStatus::Running)
+            }
+            "turn/completed"
+                if child
+                    .turn
+                    .as_deref()
+                    .is_some_and(|turn| params["turn"]["id"] == turn) =>
+            {
+                agent_status(&params["turn"]["status"])
+            }
+            "thread/status/changed" => match agent_status(&params["status"]) {
+                Some(ToolStatus::Running) => {
+                    if !child.active() {
+                        child.turn = None;
+                    }
+                    Some(ToolStatus::Running)
+                }
+                Some(ToolStatus::Succeeded) if child.observed && !child.status.is_live() => None,
+                status => status,
+            },
+            // An idle thread the server unloads was not interrupted.
+            "thread/closed" if child.status.is_live() => Some(ToolStatus::Stopped),
+            _ => None,
+        };
+        if let Some(status) = status
+            && (status != child.status || !child.observed)
+        {
+            child.status = status;
+            child.observed = true;
+            step.events.push(Event::Subagent {
+                id: id.into(),
+                kind: String::new(),
+                description: String::new(),
+                status: Some(status),
+                background: None,
+                model: None,
+                waiting: Some(false),
+                detail: Some(chat::UNLOADED_CHILD.into()),
+            });
+        }
+    }
+
     fn resume_child(&mut self, id: &str, step: &mut Step) -> Result<(), String> {
         self.call(
             step,
@@ -1723,6 +2069,11 @@ impl Codex {
                 .values()
                 .any(|waiting| waiting.iter().any(|child| child == id))
     }
+    fn child_unsubscribe_pending(&self, id: &str) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::ChildUnsubscribe(child) if child == id))
+    }
     /// Read the children that waited for `parent`'s read, now answered. A
     /// failed parent read is still the earliest a child's read can succeed,
     /// and its own failure is reported like any other.
@@ -1805,10 +2156,14 @@ impl Codex {
         let Some(nickname) = agent_nickname(thread) else {
             return;
         };
-        if self.child_names.get(id) == Some(&ChildName::Current) {
+        if self
+            .child_names
+            .get(id)
+            .is_some_and(|(origin, _)| *origin == ChildName::Current)
+        {
             return;
         }
-        self.note_child_name(id, ChildName::Current);
+        self.note_child_name(id, ChildName::Current, nickname);
         step.events.push(Event::Subagent {
             id: id.into(),
             kind: nickname.into(),
@@ -1820,9 +2175,10 @@ impl Codex {
             detail: None,
         });
     }
-    fn note_child_name(&mut self, id: &str, origin: ChildName) {
+    fn note_child_name(&mut self, id: &str, origin: ChildName, nickname: &str) {
         if self.child_names.len() < MAX_CHILD_NAMES || self.child_names.contains_key(id) {
-            self.child_names.insert(id.into(), origin);
+            self.child_names
+                .insert(id.into(), (origin, nickname.into()));
         }
     }
     /// Whether item `value` of `turn` repeats a spawn the turn already
@@ -2829,7 +3185,10 @@ impl Codex {
             }
         }
         for id in threads {
-            let last_seen_running = self.listed_unloaded.remove(&id) == Some(true);
+            let last_seen_running = self
+                .listed_unloaded
+                .remove(&id)
+                .is_some_and(|child| child.status == ToolStatus::Running);
             let buffered = self.child_buffer.remove(&id).unwrap_or_default();
             if let Some(child) = self.children.get_mut(&id) {
                 // Preserve activity received before the deletion, even if
@@ -2933,12 +3292,9 @@ impl Codex {
                         .unwrap_or("(command not supplied)"),
                     params["cwd"].as_str().unwrap_or("(not supplied)")
                 );
-                let details: serde_json::Map<String, Value> =
-                    ["kind", "additionalPermissions", "networkApprovalContext"]
-                        .into_iter()
-                        .filter(|key| !params[*key].is_null())
-                        .map(|key| (key.to_owned(), params[key].clone()))
-                        .collect();
+                // Everything else the request carries is shown after where
+                // the command would run.
+                let details = command_approval_details(params);
                 if !details.is_empty() {
                     description.push('\n');
                     description.push_str(&crate::chat::readable::value(&Value::Object(details)));
@@ -2985,9 +3341,9 @@ impl Codex {
                 // the blocking kind, because overstating a question's urgency
                 // costs less than ending the session it was asked in.
                 description = if params["isBlocking"].as_bool().unwrap_or(true) {
-                    "Codex is waiting for your answer."
+                    crate::chat::CODEX_QUESTION_WAITING
                 } else {
-                    "Optional question; Codex can continue while you answer."
+                    crate::chat::CODEX_OPTIONAL_QUESTION
                 }
                 .into();
                 for question in array(params, "questions")? {
@@ -3233,6 +3589,59 @@ impl Adapter for Codex {
         }
     }
 
+    /// A command approval reads as `Run: <command>`, whole when it asks
+    /// nothing beyond running that command in the session's own working
+    /// directory: a relative command means something else elsewhere.
+    fn approval_line(&self, request: &crate::chat::Request) -> Option<crate::chat::ApprovalLine> {
+        let retained = self.requests.get(&request.id)?;
+        if retained.frame["method"] != "item/commandExecution/requestApproval" {
+            return None;
+        }
+        let params = &retained.frame["params"];
+        let command = params["command"]
+            .as_str()
+            .filter(|command| !command.trim().is_empty())?;
+        let here = params["cwd"]
+            .as_str()
+            .is_some_and(|cwd| std::path::Path::new(cwd) == self.cwd);
+        // A child agent's request keeps the name of the agent asking.
+        let asker = request
+            .title
+            .strip_suffix("Command approval")
+            .unwrap_or_default();
+        Some(crate::chat::ApprovalLine {
+            tool: format!("{asker}Run"),
+            target: crate::chat::ApprovalTarget::Command(command.to_owned()),
+            whole: here && command_approval_details(params).is_empty(),
+        })
+    }
+
+    fn plain_answer(
+        &self,
+        request: &crate::chat::Request,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        use crate::chat::PlainAnswer;
+        // Codex's action IDs are positional; the retained decision says what
+        // each one gives. Cancelling interrupts the turn, so it is no plain
+        // refusal.
+        let retained = self.requests.get(&request.id)?;
+        let choice = retained.actions.get(action)?;
+        let reading = match retained.kind {
+            RequestKind::Decision | RequestKind::Elicitation => match choice.as_str()? {
+                "accept" => PlainAnswer::Allow,
+                "decline" => PlainAnswer::Refuse,
+                _ => return None,
+            },
+            // Any grant outlasts this one request, if only for the turn,
+            // so none reads as allowing it once.
+            RequestKind::Permissions if action == "deny" => PlainAnswer::Refuse,
+            RequestKind::Permissions => return None,
+            RequestKind::Questions => return request.plain_answer_by_id(action),
+        };
+        request.answers_alone(action).then_some(reading)
+    }
+
     fn compaction_pending(&self) -> bool {
         self.compaction_starting
             || self
@@ -3425,6 +3834,11 @@ impl Adapter for Codex {
             // the parent nor its siblings. Unlike input, this is not refused
             // for a child the server keeps from direct use.
             Command::StopSubagent { id } => {
+                if let Some(child) = self.listed_unloaded.get(&id).filter(|child| child.active()) {
+                    let turn = child.turn.as_ref().ok_or("This Codex subagent's current turn isn't known yet; stop it again in a moment")?;
+                    self.call(&mut step, "turn/interrupt", json!({"threadId":id,"turnId":turn}), Pending::StopChild(id))?;
+                    return Ok(step);
+                }
                 let child = self.children.get(&id).ok_or("This Codex subagent is no longer followed")?;
                 match child.turn().map(str::to_owned) {
                     Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":id,"turnId":turn}), Pending::StopChild(id))?,
@@ -3563,7 +3977,23 @@ impl Adapter for Codex {
         self.held_stop
     }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
-        self.receive_frame(frame)
+        let reply = frame.get("id").is_some() && frame.get("method").is_none();
+        let mut step = self.receive_frame(frame)?;
+        if !self.listed_unloaded.is_empty()
+            && (reply
+                || step.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Subagent {
+                            status: Some(_),
+                            ..
+                        }
+                    )
+                }))
+        {
+            self.resume_active_unloaded(&mut step)?;
+        }
+        Ok(step)
     }
 }
 
@@ -3735,6 +4165,10 @@ impl Codex {
                         .as_str()
                         .unwrap_or("Unknown provider error");
                     self.child_read_failed(id, message, &mut step)?;
+                    return Ok(step);
+                }
+                if let Pending::ChildUnsubscribe(id) = &pending {
+                    tracing::debug!(%id, error = %error, "Codex could not unsubscribe a retired child");
                     return Ok(step);
                 }
                 if let Pending::SideQuestion { id, turn } = &pending {
@@ -4518,7 +4952,8 @@ impl Codex {
                             let Some(parent) = thread["parentThreadId"].as_str() else {
                                 continue;
                             };
-                            let unloaded = self.listed_unloaded.contains_key(parent);
+                            let unloaded = self.listed_unloaded.contains_key(parent)
+                                || self.retired_children.iter().any(|child| child == parent);
                             let parent_deleted = self.is_deleted_child(parent);
                             if self.thread.as_deref() != Some(parent)
                                 && !self.children.contains_key(parent)
@@ -4560,39 +4995,21 @@ impl Codex {
                                     agent_status(&thread["status"]) == Some(ToolStatus::Running);
                                 // The listing may have been taken before a
                                 // live notification that renamed the child.
-                                if !unloaded
-                                    && (self.children.contains_key(id)
-                                        || self.children.len() < MAX_LIVE_CHILDREN
-                                        || running)
-                                {
-                                    self.discover_child_as(
-                                        id,
-                                        thread,
-                                        ChildName::Listed,
-                                        false,
-                                        true,
-                                        &mut step,
-                                    )?;
-                                }
-                                if !self.children.contains_key(id)
-                                    && !self.is_deleted_child(id)
-                                    && (self.listed_unloaded.contains_key(id)
-                                        || self.listed_unloaded.len() < MAX_CHILD_NAMES)
-                                {
-                                    let listed =
-                                        self.listed_unloaded.entry(id.to_owned()).or_default();
-                                    if agent_status(&thread["status"]).is_some() {
-                                        *listed = running;
-                                    }
-                                    self.discover_child_as(
-                                        id,
-                                        thread,
-                                        ChildName::Listed,
-                                        false,
-                                        false,
-                                        &mut step,
-                                    )?;
-                                }
+                                let load = self.children.contains_key(id)
+                                    || !unloaded
+                                        && !self
+                                            .listed_unloaded
+                                            .get(id)
+                                            .is_some_and(UnloadedChild::active)
+                                        && (self.children.len() < MAX_LIVE_CHILDREN || running);
+                                self.discover_child_as(
+                                    id,
+                                    thread,
+                                    ChildName::Listed,
+                                    false,
+                                    load,
+                                    &mut step,
+                                )?;
                             }
                         }
                         if deferred.len() == before {
@@ -4719,7 +5136,7 @@ impl Codex {
                     unreachable!("child responses handled above")
                 }
                 // The child's own turn completion reports how it ended.
-                Pending::StopChild(_) | Pending::Prediction => {}
+                Pending::ChildUnsubscribe(_) | Pending::StopChild(_) | Pending::Prediction => {}
                 Pending::SideQuestion { id, .. } => {
                     let answer = match result["text"].as_str().map(str::trim) {
                         Some(text) if !text.is_empty() => chat::SideAnswer::answered(id, text),
@@ -4770,17 +5187,26 @@ impl Codex {
         if method == "thread/started" {
             let metadata = &params["thread"];
             let parent = parent_thread(metadata);
-            if parent.is_some_and(|id| {
-                self.thread.as_deref() == Some(id)
-                    || self.children.contains_key(id)
-                    || self.is_deleted_child(id)
-            }) && let Some(id) = thread
-            {
-                self.discover_child(id, metadata, &mut step)?;
-                // Discovery already consumed this metadata. Replaying its
-                // initial active state after hydration could revive a child
-                // that finished while the read was pending.
-                return Ok(step);
+            if let (Some(parent), Some(id)) = (parent, thread) {
+                let load =
+                    self.thread.as_deref() == Some(parent) || self.children.contains_key(parent);
+                if load
+                    || self.listed_unloaded.contains_key(parent)
+                    || self.is_deleted_child(parent)
+                {
+                    self.discover_child_as(
+                        id,
+                        metadata,
+                        ChildName::Current,
+                        false,
+                        load,
+                        &mut step,
+                    )?;
+                    // Discovery already consumed this metadata. Replaying its
+                    // initial active state after hydration could revive a
+                    // child that finished while the read was pending.
+                    return Ok(step);
+                }
             }
         }
         if let Some(id) = thread.filter(|id| Some(*id) != self.thread.as_deref()) {
@@ -4823,25 +5249,7 @@ impl Codex {
                     return Ok(step);
                 }
                 if params["item"]["type"] == "collabAgentToolCall" {
-                    let item = &params["item"];
-                    for receiver in item["receiverThreadIds"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .take(32)
-                    {
-                        let metadata = &item["agentsStates"][receiver];
-                        if matches!(item["tool"].as_str(), Some("spawnAgent" | "spawn_agent"))
-                            && parent_thread(metadata).is_none()
-                        {
-                            let mut metadata = metadata.as_object().cloned().unwrap_or_default();
-                            metadata.insert("parentThreadId".into(), json!(id));
-                            self.discover_child(receiver, &Value::Object(metadata), &mut step)?;
-                        } else {
-                            self.discover_child(receiver, metadata, &mut step)?;
-                        }
-                    }
+                    self.discover_collab_children(&params["item"], id, &mut step)?;
                 }
                 if params["item"]["type"] == "subAgentActivity"
                     && matches!(method, "item/started" | "item/completed")
@@ -4870,6 +5278,8 @@ impl Codex {
                     let content = child.receive(frame)?;
                     self.child_step(&id, content, &mut step)?;
                 }
+            } else {
+                self.observe_unloaded_activity(id, method, params, &mut step);
             }
             return Ok(step);
         }
@@ -5274,17 +5684,10 @@ impl Codex {
                     compaction.compacted |= done && context_compaction;
                     compaction.user_input |= params["item"]["type"] == "userMessage";
                 }
-                if params["item"]["type"] == "collabAgentToolCall" {
-                    let value = &params["item"];
-                    for id in value["receiverThreadIds"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .take(32)
-                    {
-                        self.discover_child(id, &value["agentsStates"][id], &mut step)?;
-                    }
+                if params["item"]["type"] == "collabAgentToolCall"
+                    && let Some(parent) = self.thread.clone()
+                {
+                    self.discover_collab_children(&params["item"], &parent, &mut step)?;
                 }
                 if params["item"]["type"] == "subAgentActivity"
                     && let Some(parent) = self.thread.clone()
@@ -5418,16 +5821,14 @@ impl Codex {
                             MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
                         let offset = output.len();
                         let window = self.output_windows.entry(id.clone()).or_default();
-                        let preserves_prefix =
-                            window.omitted == 0 && offset.saturating_add(delta.len()) <= limit;
-                        if append_display_output(output, delta, limit, window) {
-                            if preserves_prefix {
-                                step.events.push(Event::OutputDelta {
-                                    id,
-                                    offset,
-                                    delta: output[offset..].to_owned(),
-                                });
-                            } else {
+                        match append_display_output(output, delta, limit, window) {
+                            OutputChange::Unchanged => {}
+                            OutputChange::Appended => step.events.push(Event::OutputDelta {
+                                id,
+                                offset,
+                                delta: output[offset..].to_owned(),
+                            }),
+                            OutputChange::Rewritten => {
                                 step.events.push(Event::Item(item.clone()));
                             }
                         }
@@ -6686,7 +7087,12 @@ fn parse_item_with_windows(
             let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
             // Completed items replace streamed items, so apply the same bound.
             let full = std::mem::take(output);
-            append_display_output(output, &full, limit, &mut window);
+            if done {
+                clip_display_output(output, &full, limit, &mut window);
+            } else {
+                // A running item keeps streaming, so it leaves room to append.
+                append_display_output(output, &full, limit, &mut window);
+            }
         }
         if item.content.byte_len() > limit {
             return Err("Codex item exceeds native client size bound".into());

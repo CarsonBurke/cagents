@@ -4089,6 +4089,35 @@ impl<E: ProcessExecutor> GitQuery<'_, E> {
         self
     }
 
+    /// Read through `index`, a private copy of the checkout's index, instead
+    /// of `.git/index`. With `refresh`, Git may also rewrite the copy's stale
+    /// stat data under the copy's own lock, which a read of the real index
+    /// must never do. The copy must keep the real index's mtime, which Git's
+    /// racy-entry check compares file times against.
+    ///
+    /// A refresh writes the copy whole: a split index would otherwise put a
+    /// new shared index file in the checkout's Git directory.
+    pub fn private_index(mut self, index: &Path, refresh: bool) -> Self {
+        self.command = self.command.env("GIT_INDEX_FILE", index);
+        if refresh {
+            let arguments = &mut self.command.arguments;
+            if let Some(at) = arguments
+                .iter()
+                .position(|argument| argument == "--no-optional-locks")
+            {
+                arguments.splice(
+                    at..=at,
+                    [
+                        OsString::from("-c"),
+                        OsString::from("core.splitIndex=false"),
+                    ],
+                );
+            }
+            self.command = self.command.env("GIT_OPTIONAL_LOCKS", "1");
+        }
+        self
+    }
+
     pub fn run(self, cancellation: &CancellationToken) -> Result<ProcessOutput, ProcessFailure> {
         self.service.run_checked(&self.command, cancellation)
     }

@@ -1,18 +1,41 @@
 //! Stable child state with the standard layout's native accessibility tree.
 use super::*;
+use cosmic::iced::Padding;
+use std::{hash::Hash, rc::Rc};
 
 pub(super) fn view<'a, Message: 'a>(
     rows: Vec<([u8; 32], Element<'a, Message>)>,
     spacing: f32,
 ) -> Element<'a, Message> {
+    vertical_observed(rows, spacing, Padding::ZERO, None, None)
+}
+
+type ListPositions = (usize, Rc<[Option<usize>]>);
+
+pub(super) fn vertical_observed<'a, Key, Message: 'a>(
+    rows: Vec<(Key, Element<'a, Message>)>,
+    spacing: f32,
+    padding: Padding,
+    on_focus: Option<Box<dyn Fn(Option<usize>) + 'a>>,
+    positions: Option<ListPositions>,
+) -> Element<'a, Message>
+where
+    Key: Copy + Eq + Hash + 'static,
+{
     let (keys, children): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let mut column = widget::column::with_children(children)
+        .spacing(spacing)
+        .padding(padding)
+        .width(Length::Fill);
+    if let Some((count, positions)) = positions {
+        column = column.a11y_virtual_list(count, positions);
+    }
     Element::new(KeyedList {
         keys,
-        on_focus: None,
-        content: widget::column::with_children(children)
-            .spacing(spacing)
-            .width(Length::Fill)
-            .into(),
+        on_focus: on_focus.map(|observe| {
+            Box::new(move |_: &[Key], index| observe(index)) as FocusObserver<'a, Key>
+        }),
+        content: column.into(),
     })
 }
 
@@ -30,6 +53,11 @@ pub(super) fn horizontal_observed<'a, Message: 'a>(
     on_focus: Option<Box<dyn Fn(Option<[u8; 32]>) + 'a>>,
 ) -> Element<'a, Message> {
     let (keys, children): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let on_focus = on_focus.map(|observe| {
+        Box::new(move |keys: &[[u8; 32]], index: Option<usize>| {
+            observe(index.map(|index| keys[index]));
+        }) as FocusObserver<'a, [u8; 32]>
+    });
     Element::new(KeyedList {
         keys,
         on_focus,
@@ -40,11 +68,13 @@ pub(super) fn horizontal_observed<'a, Message: 'a>(
     })
 }
 
-struct Keys(Vec<[u8; 32]>);
+struct Keys<Key>(Vec<Key>);
 
-struct KeyedList<'a, Message> {
-    keys: Vec<[u8; 32]>,
-    on_focus: Option<Box<dyn Fn(Option<[u8; 32]>) + 'a>>,
+type FocusObserver<'a, Key> = Box<dyn Fn(&[Key], Option<usize>) + 'a>;
+
+struct KeyedList<'a, Key, Message> {
+    keys: Vec<Key>,
+    on_focus: Option<FocusObserver<'a, Key>>,
     content: Element<'a, Message>,
 }
 
@@ -61,7 +91,7 @@ impl Operation for FocusedId {
     }
 }
 
-impl<Message> KeyedList<'_, Message> {
+impl<Key, Message> KeyedList<'_, Key, Message> {
     fn observe_focus(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
         if self.on_focus.is_none() {
             return;
@@ -73,34 +103,32 @@ impl<Message> KeyedList<'_, Message> {
         fn contains(tree: &Tree, id: &Id) -> bool {
             tree.id.as_ref() == Some(id) || tree.children.iter().any(|child| contains(child, id))
         }
-        let key = focused
-            .0
-            .as_ref()
-            .and_then(|id| {
-                tree.children[0]
-                    .children
-                    .iter()
-                    .position(|child| contains(child, id))
-            })
-            .and_then(|index| self.keys.get(index).copied());
+        let index = focused.0.as_ref().and_then(|id| {
+            tree.children[0]
+                .children
+                .iter()
+                .position(|child| contains(child, id))
+        });
         if let Some(on_focus) = &self.on_focus {
-            on_focus(key);
+            on_focus(&self.keys, index);
         }
     }
 }
 
-impl<Message> Widget<Message, Theme, Renderer> for KeyedList<'_, Message> {
+impl<Key: Copy + Eq + Hash + 'static, Message> Widget<Message, Theme, Renderer>
+    for KeyedList<'_, Key, Message>
+{
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Keys>()
+        tree::Tag::of::<Keys<Key>>()
     }
     fn state(&self) -> tree::State {
         tree::State::new(Keys(self.keys.clone()))
     }
     fn diff(&mut self, tree: &mut Tree) {
-        let previous = &mut tree.state.downcast_mut::<Keys>().0;
+        let previous = &mut tree.state.downcast_mut::<Keys<Key>>().0;
         // Consume each retained tree once, in original order for duplicate
         // keys. Direct tab strips may contain many children, so index once
         // instead of searching the previous tree for every new control.

@@ -260,6 +260,8 @@ impl WorkspaceConnections {
 pub(crate) struct HostState {
     recover_holders: bool,
     pub(super) recovery_socket: Option<PathBuf>,
+    #[cfg(test)]
+    pub(super) terminal_recovery_proc_root: Option<PathBuf>,
     /// Shared, never mutated: a redraw broadcast hands the same proof to every
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
@@ -378,6 +380,8 @@ pub(crate) struct HostState {
     /// Work sent to each resident instance, including before agent adoption.
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
+    /// Conditional provider closes awaiting a definitive outcome.
+    pub(super) retiring_providers: BTreeSet<TerminalId>,
     pub(super) execution_startups: BTreeMap<
         crate::model::AgentId,
         (
@@ -401,6 +405,9 @@ pub(crate) struct HostState {
     notification_watchers: BTreeMap<ClientId, crate::notifications::Presence>,
     mobile_watchers: BTreeMap<ClientId, MobileSubscription>,
     mobile_bridges: BTreeMap<ClientId, MobileBridgeEndpoints>,
+    /// Which paired phones the mobile bridges' connections watch for; push
+    /// wake reads it on its own thread.
+    pub(super) phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
     notification_activation:
         BTreeMap<crate::notifications::Destination, crate::notifications::Target>,
     subscriptions: Subscriptions,
@@ -532,6 +539,15 @@ impl Drop for PreparedTerminalInput {
 }
 
 impl HostState {
+    /// Whether this conversation is available for work, including one that
+    /// will reopen its provider when the next work arrives.
+    pub(super) fn chat_availability(&self, id: TerminalId) -> super::chat::Availability {
+        use super::chat::Availability;
+        self.chats.get(&id).map_or(Availability::Exited, |record| {
+            Availability::of(&record.handle, self.retiring_providers.contains(&id))
+        })
+    }
+
     /// Publishes metadata from the chat `id`, just put in `chats`.
     pub(super) fn chat_added(&self, id: TerminalId) {
         if let (Some(work), Some(record)) = (&self.work, self.chats.get(&id)) {
@@ -565,6 +581,11 @@ impl HostState {
             return false;
         }
         self.chat_spawning.remove(&source.id);
+        if self.retiring_providers.remove(&source.id)
+            && let Some(courier) = &self.mailbox
+        {
+            courier.wake();
+        }
         if !self.chat_releases.remove(&source.id)
             && self
                 .chats
@@ -583,6 +604,8 @@ impl HostState {
         Self {
             recover_holders: false,
             recovery_socket: None,
+            #[cfg(test)]
+            terminal_recovery_proc_root: None,
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
             proof: Arc::new(proof),
@@ -642,6 +665,7 @@ impl HostState {
             reopened_runs: std::collections::VecDeque::new(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
+            retiring_providers: BTreeSet::new(),
             execution_startups: BTreeMap::new(),
             model_watchers: BTreeSet::new(),
             #[cfg(target_os = "linux")]
@@ -653,6 +677,7 @@ impl HostState {
             notification_watchers: BTreeMap::new(),
             mobile_watchers: BTreeMap::new(),
             mobile_bridges: BTreeMap::new(),
+            phone_watch: Arc::default(),
             notification_activation: BTreeMap::new(),
             subscriptions: Subscriptions::default(),
             last_viewport_epoch: 0,
@@ -1040,6 +1065,7 @@ impl HostState {
 
     fn forget_mobile_client(&mut self, client: ClientId) {
         self.mobile_watchers.remove(&client);
+        self.phone_watch.forget(client);
         if self.mobile_bridges.remove(&client).is_some() {
             self.mobile_changed(MobileWatch::BridgePresence);
         }
@@ -6129,7 +6155,9 @@ pub(crate) fn spawn_terminal(
         session,
         options,
         TerminalPaneStart::Unbound,
+        true,
     )
+    .map(|(terminal, _)| terminal)
 }
 
 pub(super) fn spawn_terminal_retry(
@@ -6145,7 +6173,43 @@ pub(super) fn spawn_terminal_retry(
         session,
         options,
         TerminalPaneStart::Retry(capture),
+        true,
     )
+    .map(|(terminal, _)| terminal)
+}
+
+/// Reuse ordinary spawn admission and return the worker paired with the
+/// descriptor during publication, even if the slot is reused afterwards.
+pub(super) fn spawn_recovered_terminal(
+    shared: &SharedHost,
+    client: ClientId,
+    request: crate::terminal_ipc::ClientRequest,
+) -> Result<(TerminalDescriptor, uuid::Uuid), ProtocolError> {
+    use crate::terminal_ipc::ClientRequest;
+    let (terminal, handle) = match request {
+        ClientRequest::Spawn { session, options } => spawn_client_terminal(
+            shared,
+            client,
+            session,
+            options,
+            TerminalPaneStart::Unbound,
+            false,
+        )?,
+        ClientRequest::SpawnTerminalRetry {
+            capture,
+            session,
+            options,
+        } => spawn_client_terminal(
+            shared,
+            client,
+            session,
+            options,
+            TerminalPaneStart::Retry(&capture),
+            false,
+        )?,
+        _ => unreachable!("recovery prepares an ordinary or shared terminal Spawn"),
+    };
+    Ok((terminal, handle.execution_instance()))
 }
 
 fn spawn_client_terminal(
@@ -6154,7 +6218,8 @@ fn spawn_client_terminal(
     mut session: TerminalSession,
     options: TerminalSpawnOptions,
     pane: TerminalPaneStart<'_>,
-) -> Result<TerminalDescriptor, ProtocolError> {
+    subscribe: bool,
+) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
     // Only a native actor's paired view or a trusted checkpoint can issue
     // allocation evidence. A generic client spawn is an ordinary terminal.
     session.owned_codex_listener = None;
@@ -6172,8 +6237,8 @@ fn spawn_client_terminal(
         None,
         None,
         super::agent_execution::terminals::acting_for(shared, client_id),
+        subscribe,
     )
-    .map(|(descriptor, _)| descriptor)
 }
 
 fn pending_save_conflict() -> ProtocolError {
@@ -6325,6 +6390,7 @@ pub(super) fn spawn_handoff_terminal(
         None,
         directory,
         None,
+        true,
     )
 }
 
@@ -6388,6 +6454,7 @@ fn start_terminal_view_owned(
         None,
         None,
         None,
+        true,
     )
 }
 
@@ -6413,6 +6480,7 @@ pub(super) fn spawn_codex_view_reserved(
         Some(transition),
         None,
         None,
+        true,
     )
 }
 
@@ -6466,6 +6534,7 @@ pub(super) fn spawn_console_replacement(
         )),
         None,
         None,
+        true,
     )?;
     let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
     state.adopt_upgrade_lineage(source, previous_sources, &relaunches)?;
@@ -6486,6 +6555,7 @@ fn start_terminal_view_owned_reserved(
     transition: Option<&super::chat::TerminalViewReservation<'_>>,
     mut directory: Option<ManagedTerminalDirectory>,
     owner: Option<crate::agent_execution::Lineage>,
+    subscribe: bool,
 ) -> Result<(TerminalDescriptor, TerminalHandle), ProtocolError> {
     let (pending_pane, transcript, retry) = match pane {
         TerminalPaneStart::Unbound => (None, None, None),
@@ -6517,11 +6587,9 @@ fn start_terminal_view_owned_reserved(
     }
     validate_launch(&session)?;
     validate_spawn_options(&options)?;
-    // A native chat starts its terminal from the chat's own connection, which
-    // reads only that chat's frames and ends its presentation on anything
-    // else. The window attaches the terminal on a terminal connection once it
-    // has the handoff, so that requester never subscribes to it here.
-    let subscriber = execution_environment.is_none().then_some(client_id);
+    // Chat and recovery control connections only carry acknowledgement of
+    // ownership. Their windows attach separately to get presentation.
+    let subscriber = (subscribe && execution_environment.is_none()).then_some(client_id);
     if owner.is_none() && retry.is_none() {
         let repair = {
             let state = shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -7558,15 +7626,15 @@ impl TerminalRedraw {
         if generation != 0
             && let Some(worker) = self.worker.get().and_then(|worker| worker.upgrade())
         {
-            self.broadcast(generation, &worker);
+            self.broadcast(generation, &worker, Recipients::Acknowledged);
         }
     }
 
-    fn broadcast(&self, generation: u64, worker: &TerminalHandle) {
+    fn broadcast(&self, generation: u64, worker: &TerminalHandle, recipients: Recipients) {
         // A visual callback can fail without taking down the dispatcher or
         // dropping a terminal event that still needs to be recorded.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            broadcast_redraw(&self.host, self.terminal_id, generation, worker);
+            broadcast_redraw_to(&self.host, self.terminal_id, generation, worker, recipients);
         }));
     }
 
@@ -7584,8 +7652,10 @@ impl TerminalRedraw {
         if retires_surface {
             // The published grid may still have a queued visual wake. Give
             // visible readers its frame before the event can hibernate their
-            // surface. A clean root exit leaves presentation active.
-            self.broadcast(worker.generation(), worker);
+            // surface. A clean root exit leaves presentation active. A
+            // subscriber still drawing its last frame gets this one too: it
+            // stops acknowledging once its surface retires.
+            self.broadcast(worker.generation(), worker, Recipients::Final);
         }
         record_event_from(&self.host, self.terminal_id, event, Some(worker));
         if completed {
@@ -7646,9 +7716,14 @@ impl HostHold {
 /// `Redraw` remains the message for a subscriber with no recorded base — attach,
 /// resume and reveal still fetch a full grid through the request path.
 ///
-/// The acknowledge/credit protocol is untouched: the worker still withholds the
-/// next capture until the client acknowledges this generation, so the daemon
-/// cannot run ahead of the UI.
+/// The worker's capture credit is shared: it captures again once any visible
+/// subscriber acknowledges, so the fastest one sets the pace. Each subscriber
+/// still holds at most one unacknowledged frame. A redraw skips a subscriber
+/// that has not acknowledged the last frame it was sent, and its
+/// acknowledgement brings it the current screen ([`acknowledge_redraw`]). A
+/// slow subscriber beside a fast one, such as a device window over ssh beside
+/// the phone, so skips frames instead of filling its delivery queue with
+/// frames that cannot be coalesced until the daemon disconnects it.
 ///
 /// Building wire rows copies every changed cell, and every cell of a full
 /// repaint, once per subscriber. That work happens outside the host lock,
@@ -7659,11 +7734,40 @@ impl HostHold {
 /// and queuing it happen under one hold, so the queue holds frames in the
 /// order they were recorded and every delta is relative to the frame queued
 /// before it.
+#[cfg(test)]
 fn broadcast_redraw(
     host: &Weak<HostLock>,
     terminal_id: TerminalId,
     generation: u64,
     worker: &TerminalHandle,
+) {
+    broadcast_redraw_to(
+        host,
+        terminal_id,
+        generation,
+        worker,
+        Recipients::Acknowledged,
+    );
+}
+
+/// Which visible subscribers a redraw broadcast may send a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recipients {
+    /// Each subscriber that acknowledged the last frame it was sent.
+    Acknowledged,
+    /// Every subscriber: the last screen before an exit retires surfaces.
+    Final,
+    /// Only this subscriber, which just acknowledged the frame it held while
+    /// a redraw skipped it.
+    Owed(ClientId),
+}
+
+fn broadcast_redraw_to(
+    host: &Weak<HostLock>,
+    terminal_id: TerminalId,
+    generation: u64,
+    worker: &TerminalHandle,
+    recipients: Recipients,
 ) {
     let Some(host) = host.upgrade() else {
         return;
@@ -7672,7 +7776,7 @@ fn broadcast_redraw(
     let planned = {
         let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         hold.acquired();
-        let planned = plan_redraw(&mut state, terminal_id, generation, worker);
+        let planned = plan_redraw(&mut state, terminal_id, generation, worker, recipients);
         hold.released();
         planned
     };
@@ -7694,6 +7798,43 @@ fn broadcast_redraw(
     // Dropped here, outside the lock: the replaced bases free the rows only
     // they still referenced, and refused frames free their wire rows.
     drop(committed);
+}
+
+/// Settles a subscriber's `AcknowledgeRedraw`. One host hold records it; the
+/// worker's capture credit is returned after releasing the lock, since that
+/// may wake the host synchronously. A subscriber a redraw skipped while this
+/// frame was in flight is then sent the current screen, as a delta against
+/// the frame it just acknowledged.
+pub(in crate::host) fn acknowledge_redraw(
+    host: &SharedHost,
+    client_id: ClientId,
+    terminal_id: TerminalId,
+    generation: u64,
+) -> Result<(), ProtocolError> {
+    let acknowledgement = host
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .acknowledge_redraw(client_id, terminal_id, generation)?;
+    let presentation::RedrawAcknowledgement {
+        handle,
+        source,
+        owed,
+    } = acknowledgement;
+    handle.acknowledge_redraw(source);
+    if owed {
+        // As on the redraw dispatcher, a failed visual callback must not take
+        // down the connection that acknowledged.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            broadcast_redraw_to(
+                &Arc::downgrade(host),
+                terminal_id,
+                handle.generation(),
+                &handle,
+                Recipients::Owed(client_id),
+            );
+        }));
+    }
+    Ok(())
 }
 
 /// A repaint whose subscriber state was read under the host lock, to be
@@ -7743,6 +7884,7 @@ fn plan_redraw(
     terminal_id: TerminalId,
     generation: u64,
     worker: &TerminalHandle,
+    recipients: Recipients,
 ) -> Vec<PlannedFrame> {
     // Retirement does not drain queued callbacks. Validate the original
     // worker under the same lock as visibility and viewport work; an earlier
@@ -7776,6 +7918,11 @@ fn plan_redraw(
     let capture = worker.snapshot();
     let mut planned = Vec::new();
     for client_id in visible {
+        if let Recipients::Owed(owed) = recipients
+            && owed != client_id
+        {
+            continue;
+        }
         // A closed connection refuses every frame. Building one for it would
         // only free it under the commit's hold.
         let Some(delivery) = state
@@ -7796,7 +7943,7 @@ fn plan_redraw(
         };
         let direct = !capture.detached
             && capture.scroll.offset == capture.scroll.max_offset()
-            && view.offset.is_none()
+            && view.anchor.is_none()
             && view.size.is_none_or(|size| size.rows == capture.rows);
         if !direct {
             let _ = delivery.push(Outbound::broadcast(
@@ -7819,6 +7966,15 @@ fn plan_redraw(
             }
             view.advance(capture.generation);
             revision = view.revision;
+        }
+        // One frame in flight per subscriber. Snapshots cannot be coalesced
+        // in its delivery queue, so pushing every capture the fastest
+        // subscriber paces would overflow a slower one.
+        if recipients != Recipients::Final
+            && recorded.is_some_and(|sent| sent.snapshot.generation > view.acknowledged)
+        {
+            view.owed = true;
+            continue;
         }
         let mut projected = (*capture).clone();
         projected.generation = revision;

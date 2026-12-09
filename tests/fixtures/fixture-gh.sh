@@ -566,7 +566,7 @@ review_not_found() {
 
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
-    node= review_path=
+    node= review_path= branches= numbers=
     search_open= search_all= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -598,6 +598,13 @@ api() {
                     pullRequest=*) node=${1#pullRequest=} ;;
                     pr=*) node=${1#pr=} ;;
                     path=*) review_path=${1#path=} ;;
+                    # A branch lookup's names, one per line: git allows no
+                    # control character in one.
+                    b[0-9]*=*) branches="$branches${1%%=*}	${1#*=}
+" ;;
+                    # A lookup by number's aliases and numbers, one per line.
+                    p[0-9]*=*) numbers="$numbers${1%%=*}	${1#*=}
+" ;;
                 esac
                 fields=true
                 ;;
@@ -655,20 +662,65 @@ api() {
         trace "api graphql ${operation:-anonymous} repository=$owner/$name"
         require_graphql_quota "$include"
         case $query in
-            'query SidebarPullRequests('* | 'query SidebarHistory('*)
+            'query SidebarPullRequests('*)
+                # The open page with its aggregate check state, and recent
+                # history in any state without it.
                 check_seed
                 ! "$include" || headers '200 OK' graphql
-                open=false
-                case $query in 'query SidebarPullRequests('*) open=true ;; esac
-                seeded "$owner/$name" | jq -c --argjson open "$open" --argjson limit "$limit" "$checks_jq"'
-                    map(select(($open | not) or .state == "OPEN")) | .[:$limit]
-                    | map(.headRepository.owner = .headRepositoryOwner
-                        | if $open then
-                            .commits = {nodes:[{commit:{statusCheckRollup:
+                seeded "$owner/$name" | jq -c --argjson limit "$limit" "$checks_jq"'
+                    map(.headRepository.owner = .headRepositoryOwner) as $seeds
+                    | {data: {rateLimit: {cost: 1}, repository: {
+                        open: {nodes: ($seeds | map(select(.state == "OPEN")) | .[:$limit]
+                            | map(.commits = {nodes: [{commit: {statusCheckRollup:
                                 (if (.statusCheckRollup // [] | length) == 0 then null
-                                 else {state:(.statusCheckRollup | aggregate)} end)}}]}
-                          else del(.statusCheckRollup, .commits) end)
-                    | {data:{rateLimit:{cost:1},repository:{pullRequests:{nodes:.}}}}'
+                                 else {state: (.statusCheckRollup | aggregate)} end)}}]}))},
+                        history: {nodes: ($seeds | .[:$limit]
+                            | map(del(.statusCheckRollup, .commits)))}}}}'
+                ;;
+            'query CagentsBranchPullRequests('*)
+                # Attached checkouts' pull requests, each branch's seeds under
+                # its variable's name, most recently updated first, with the
+                # check state of a head branch that still points at them.
+                check_seed
+                ! "$include" || headers '200 OK' graphql
+                seeded "$owner/$name" | jq -c --arg branches "$branches" "$checks_jq"'
+                    . as $seeds
+                    | ($branches | split("\n") | map(select(length > 0) | split("\t"))) as $asked
+                    | {data: {rateLimit: {cost: 1}, repository: ($asked | map({key: .[0], value: {nodes:
+                        (.[1] as $branch | $seeds | map(select(.headRefName == $branch))
+                        | sort_by(.updatedAt) | reverse
+                        | map(del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            | .headRepository.owner = .headRepositoryOwner
+                            | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
+                                (if (.statusCheckRollup // [] | length) == 0 then null
+                                 else {state: (.statusCheckRollup | aggregate)} end)}}
+                            | del(.statusCheckRollup)))}}) | from_entries)}}'
+                ;;
+            'query CagentsPullRequestsByNumber('*)
+                # Pull requests a conversation named, each seed under its
+                # alias; a number no seed has is null with GitHub's NOT_FOUND
+                # error at its alias, and gh then exits 1.
+                check_seed
+                ! "$include" || headers '200 OK' graphql
+                answer=$(seeded "$owner/$name" | jq -c --arg numbers "$numbers" "$checks_jq"'
+                    . as $seeds
+                    | ($numbers | split("\n") | map(select(length > 0) | split("\t"))) as $asked
+                    | ($asked | map(.[1] as $number | [.[0], ($seeds
+                        | map(select((.number | tostring) == $number)) | first
+                        | if . == null then null else
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            | .headRepository.owner = .headRepositoryOwner
+                            | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
+                                (if (.statusCheckRollup // [] | length) == 0 then null
+                                 else {state: (.statusCheckRollup | aggregate)} end)}}
+                            | del(.statusCheckRollup) end)])) as $found
+                    | {data: {rateLimit: {cost: 1}, repository: ($found | map({key: .[0], value: .[1]}) | from_entries)}}
+                    + (($found | map(select(.[1] == null)
+                        | {type: "NOT_FOUND", path: ["repository", .[0]],
+                           message: "Could not resolve to a PullRequest."})) as $errors
+                       | if ($errors | length) > 0 then {errors: $errors} else {} end)')
+                printf '%s\n' "$answer"
+                case $answer in *'"errors":'*) exit 1 ;; esac
                 ;;
             *'pullRequests(first:'*)
                 # The pull request browser, and the review-request poll, which

@@ -3144,6 +3144,14 @@ fn a_recorded_base_turns_a_redraw_edge_into_a_pushed_repaint() {
         state
             .subscriptions
             .record_sent(1, id, Arc::clone(&base), true);
+        // ... which the client has drawn and acknowledged.
+        state.presentation_observed(1, id, base.generation);
+        state
+            .subscriptions
+            .viewports
+            .get_mut(&(1, id))
+            .unwrap()
+            .acknowledged = base.generation;
         (delivery, handle, base)
     };
     // The shell's prompt repaints it, however long a busy host takes to

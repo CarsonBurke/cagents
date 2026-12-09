@@ -575,6 +575,20 @@ pub struct Options {
     /// The syntax theme the view is drawn in. A model coloured in another
     /// is drawn in the text colour until it is built again.
     pub theme: crate::settings::EditorSyntaxTheme,
+    /// What the two sides are, which decides the colours their lines take.
+    pub sides: Sides,
+}
+
+/// What a patch's two sides are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Sides {
+    /// A file before and after a change: its removed lines are drawn in the
+    /// tone of a failure and its added lines in that of a success.
+    #[default]
+    Change,
+    /// Two versions of a file, neither of them wrong, such as a conflict's:
+    /// each side's lines are drawn in a hue that names it without judging it.
+    Versions,
 }
 
 /// One line of code to draw, for the caller's code-text builder.
@@ -731,7 +745,10 @@ impl PatchModel {
     ) -> Option<Element<'a, M>> {
         let rows = self.rows.as_ref()?;
         let theme = cosmic::theme::active();
-        let palette = DiffPalette::new(&theme);
+        let palette = match options.sides {
+            Sides::Change => DiffPalette::new(&theme),
+            Sides::Versions => DiffPalette::versions(&theme),
+        };
         let syntax = self.theme == Some(options.theme);
         let narrow = options.width < NARROW_WIDTH;
         let gutters = Gutters::of(self.origin, narrow);

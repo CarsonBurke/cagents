@@ -233,6 +233,40 @@ impl Runtime {
             // The window is trying the connection again by itself (see
             // `reattach`); the button only saves the wait.
             let reattaching = self.disconnected && self.reattaching;
+            if reattaching && self.out_of_reach {
+                // The window's banner says once what cannot be reached, and
+                // pressing anything here could only fail the same way. The
+                // pane rejoins by itself once it is back.
+                return Stopped {
+                    guidance: match crate::device::selected() {
+                        Some(device) => format!(
+                            "This chat reconnects once {} is back. {provider} may still be working there, and your draft is kept.",
+                            device.name
+                        ),
+                        None => {
+                            "This chat reconnects once the cagents daemon answers again. Your draft is kept."
+                                .to_owned()
+                        }
+                    },
+                    primary: None,
+                    secondary: None,
+                    primary_labels: &[],
+                };
+            }
+            if self.daemon_stopped {
+                // Attaching again would find no daemon either; Reconnect is
+                // the reader's go-ahead to start one there.
+                let device = crate::device::selected()
+                    .map_or_else(|| "The device".to_owned(), |device| device.name.clone());
+                return Stopped {
+                    guidance: format!(
+                        "{device} is back, but cagents isn't running there, so this chat couldn't rejoin. Reconnect starts cagents on {device} and opens this chat again; your draft is kept."
+                    ),
+                    primary: Some(("Reconnect", Press::Reconnect, enabled)),
+                    secondary: None,
+                    primary_labels: &["Reconnect", "Reconnect now"],
+                };
+            }
             return Stopped {
                 guidance: if reattaching {
                     format!(

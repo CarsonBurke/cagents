@@ -51,6 +51,10 @@ class BridgeSession(
     var lastHeard: TimeMark = timeSource.markNow()
         private set
 
+    /** When this side last sent a line. */
+    @kotlin.concurrent.Volatile
+    private var lastSent: TimeMark = timeSource.markNow()
+
     private val lock = Mutex()
     private var nextId = 1L
     private val pending = HashMap<Long, CompletableDeferred<DetailPage?>>()
@@ -89,6 +93,7 @@ class BridgeSession(
         try {
             try {
                 channel.writeLine(encodeRequest(id, call))
+                lastSent = timeSource.markNow()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -188,6 +193,9 @@ class BridgeSession(
 
     /** How long nothing has arrived from the computer: no line, and no part of one. */
     fun quietFor(): Duration = minOf(lastHeard.elapsedNow(), channel.lastActivity?.elapsedNow() ?: Duration.INFINITE)
+
+    /** How long this side has sent nothing. */
+    fun silentFor(): Duration = lastSent.elapsedNow()
 
     /** Whether [close] has been called: nothing read from here on is this connection's to act on. */
     @kotlin.concurrent.Volatile

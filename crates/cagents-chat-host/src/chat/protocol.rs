@@ -737,6 +737,10 @@ pub trait Adapter: Send {
         None
     }
 
+    fn stopped_claude_settings(&self) -> Option<claude::ResumeSettings> {
+        None
+    }
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {
@@ -762,6 +766,10 @@ pub trait Adapter: Send {
     /// as the acknowledgement of an interrupt sent before its result arrived.
     /// Closing keeps reading while the outcome is pending.
     fn outcome_pending(&self) -> bool {
+        false
+    }
+    /// A user operation outside the parent turn still awaits the provider.
+    fn control_pending(&self) -> bool {
         false
     }
     /// The first pending outcome that can settle without another frame.
@@ -869,6 +877,28 @@ pub trait Adapter: Send {
             action,
             "allow_session" | "acceptForSession" | "grant-session"
         )
+    }
+    /// How this provider reads one action of a pending request when it is
+    /// offered as a one-tap answer: a plain allow, a plain refusal, or
+    /// neither. Only an action that answers this one request and nothing
+    /// more reads either way; providers whose action IDs carry no meaning
+    /// read their retained decision instead.
+    fn plain_answer(
+        &self,
+        request: &crate::chat::Request,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        if self.answer_lasts(&request.id, action) {
+            return None;
+        }
+        request.plain_answer_by_id(action)
+    }
+    /// What a pending approval would do, stated from the call this adapter
+    /// was asked about, never read back from the request's text; see
+    /// [`crate::chat::ApprovalLine`]. Without one the approval is never
+    /// offered in one tap.
+    fn approval_line(&self, _request: &crate::chat::Request) -> Option<crate::chat::ApprovalLine> {
+        None
     }
     fn command_for_run(
         &mut self,

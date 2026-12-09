@@ -17,6 +17,7 @@ import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.SendMode
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
@@ -1076,6 +1077,36 @@ class RemoteControllerTest {
     }
 
     @Test
+    fun aBusyComputerStillHearsFromThePhoneEveryInterval() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.seconds, pingTimeout = 10.seconds, unresponsiveAfter = 3.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        connection.ok(connection.expect("sessions.watch"))
+        connection.ok(connection.expect("notifications.watch"))
+        connection.send(sessionsEvent("working"))
+        controller.await { it.live }
+
+        // News keeps arriving, so the computer is never quiet; the phone still
+        // speaks up every interval, which keeps its watch alive there.
+        val news = launch {
+            while (true) {
+                delay(2.seconds)
+                connection.send(sessionsEvent("working"))
+            }
+        }
+        repeat(3) {
+            val since = testScheduler.currentTime
+            val ping = connection.next()
+            assertEquals("ping", ping.op)
+            assertEquals(10.seconds, (testScheduler.currentTime - since).milliseconds)
+            connection.ok(ping)
+            runCurrent()
+            assertTrue(controller.state.value.live)
+        }
+        news.cancel()
+    }
+
+    @Test
     fun aDroppedConnectionHoldsActionsUntilTheNextHasCaughtUp() = runTest {
         val controller = controller()
         controller.start()
@@ -1154,17 +1185,18 @@ class RemoteControllerTest {
         connection.send(sessionsEvent("working"))
         controller.await { it.live }
 
-        // While news keeps arriving, no check is needed.
-        repeat(10) {
+        // News arriving shows the computer is there, but the phone still
+        // speaks up once an interval.
+        repeat(4) {
             advanceTimeBy(2.seconds)
             connection.send(sessionsEvent("working"))
             runCurrent()
         }
         assertTrue(connection.isQuiet())
 
-        // Once quiet, one goes out; its answer is stuck behind a long update
-        // that takes longer than the deadline to arrive, a line at a time.
-        advanceTimeBy(10.seconds)
+        // Its answer is stuck behind a long update that takes longer than
+        // the deadline to arrive, a line at a time.
+        advanceTimeBy(2.seconds)
         val ping = connection.next()
         assertEquals("ping", ping.op)
         repeat(12) {

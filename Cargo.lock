@@ -1257,6 +1257,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "bitflags 2.13.1",
+ "blake3",
  "cagents-mobile-api",
  "cagents-source-control",
  "clap",
@@ -1453,6 +1454,7 @@ name = "cagents-git-watch"
 version = "0.0.0"
 dependencies = [
  "cagents",
+ "libc",
  "notify",
  "tempfile",
 ]
@@ -1566,6 +1568,7 @@ dependencies = [
  "directories",
  "ghostty-vt",
  "libc",
+ "memchr",
  "portable-pty",
  "postcard",
  "serde",

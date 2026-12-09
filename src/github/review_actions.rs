@@ -30,6 +30,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     ("number", number.into()),
                 ],
                 cancellation,
+                GraphQlRead::default(),
             )?;
             let value = data
                 .pointer("/repository/pullRequest")

@@ -314,6 +314,40 @@ fn unowned_aliases<'a>(
     aliases
 }
 
+/// A user title or width edit may follow a pane moved by another window.
+pub(super) fn peer_transfer_presentation(change: &Change) -> Option<CardId> {
+    let Change::Update { before, pane } = change else {
+        return None;
+    };
+    (before.kind == pane.kind
+        && !views::updates_source(before, pane)
+        && (before.user_title != pane.user_title || before.width_fraction != pane.width_fraction))
+        .then_some(pane.id)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeerPresentation {
+    /// A first-write receipt proved the former owner never applied the edit.
+    Unapplied,
+    /// A conditional presentation retry was queued for the new owner.
+    Retargeted,
+}
+
+/// Carry only the editable fields whose original value still matches the pane.
+pub(super) fn moved_presentation(before: &Pane, wanted: &Pane, current: &Pane) -> Pane {
+    let mut pane = current.clone();
+    if before.user_title != wanted.user_title && before.user_title == current.user_title {
+        pane.user_title.clone_from(&wanted.user_title);
+        pane.title.clone_from(&wanted.title);
+    }
+    if before.width_fraction != wanted.width_fraction
+        && before.width_fraction == current.width_fraction
+    {
+        pane.width_fraction = wanted.width_fraction;
+    }
+    pane
+}
+
 /// Whole descriptors can contain concurrently changed metadata even for the
 /// same process. Retry only while the complete base is still authoritative;
 /// the daemon must also enforce this fence when it applies the operation.
@@ -601,6 +635,7 @@ pub(super) struct State {
     deferred_transfer_updates: HashSet<CardId>,
     /// Old-scope receipts that cannot settle a retry against the destination.
     deferred_transfer_receipts: HashSet<uuid::Uuid>,
+    peer_presentation: HashMap<uuid::Uuid, PeerPresentation>,
     deferred_view_conflicts: Vec<DeferredViewConflict>,
     pub attached: Revisioned<HashSet<CardId>>,
     /// New terminals whose Insert has been published, until the view accepts
@@ -969,6 +1004,7 @@ impl State {
             moves_awaiting_channel,
             deferred_transfer_updates,
             deferred_transfer_receipts,
+            peer_presentation,
             deferred_view_conflicts,
             attached,
             sent_creations,
@@ -1031,6 +1067,7 @@ impl State {
             moves_awaiting_channel: moves_awaiting_channel.clone(),
             deferred_transfer_updates: deferred_transfer_updates.clone(),
             deferred_transfer_receipts: deferred_transfer_receipts.clone(),
+            peer_presentation: peer_presentation.clone(),
             deferred_view_conflicts: deferred_view_conflicts.clone(),
             attached: attached.clone(),
             sent_creations: sent_creations.clone(),
@@ -2752,7 +2789,10 @@ impl Cagents {
         crosses: bool,
         destination: &crate::workspace_model::ModelChannel,
     ) -> bool {
-        *source != Scope::Channel(destination.id)
+        // An internal channel holds an automation's own sessions; nothing
+        // the person works on moves there.
+        !destination.internal
+            && *source != Scope::Channel(destination.id)
             && (crosses || destination.repository == shown_in)
             && self
                 .workspace_model
@@ -3806,14 +3846,21 @@ impl Cagents {
             if self.workspace_write_held()
                 && self.shared_views.pending.iter().any(|(id, _, change)| {
                     *id == operation
-                        && matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
+                        && (matches!(change, Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
                             if self.shared_views.deferred_transfer_updates.contains(&pane.id)
                                 || self.shared_views.requested_transfers.values().any(|transfer| transfer.card == pane.id))
+                            || (self.shared_views.peer_presentation.get(&operation) == Some(&PeerPresentation::Unapplied)
+                                && peer_transfer_presentation(change).is_some_and(|card| {
+                                self.workspace_model.views.iter().any(|view| {
+                                    view.scope != scope && view.panes.iter().any(|pane| pane.id == card)
+                                })
+                            })))
                 })
             {
                 self.shared_views.deferred_transfer_receipts.insert(operation);
                 return;
             }
+            self.shared_views.peer_presentation.remove(&operation);
             self.shared_views.source_bases.remove(&operation);
             self.shared_views
                 .pending
@@ -4036,9 +4083,22 @@ impl Cagents {
             .collect()
     }
 
-    /// A transfer can commit before a later metadata edit reaches the daemon.
-    /// Keep that edit over the new owner and give its retry a distinct receipt:
-    /// the original old-scope operation can still acknowledge a harmless no-op.
+    /// A peer move may inherit only the exact edit the publisher proved did not apply.
+    pub(super) fn allow_peer_presentation_retry(&mut self, operation: uuid::Uuid) {
+        if self
+            .shared_views
+            .pending
+            .iter()
+            .any(|(id, _, change)| *id == operation && peer_transfer_presentation(change).is_some())
+        {
+            self.shared_views
+                .peer_presentation
+                .insert(operation, PeerPresentation::Unapplied);
+            self.retarget_transferred_pane_updates(None);
+        }
+    }
+
+    /// Move queued metadata to its proved owner and give the retry a new identity.
     pub(super) fn retarget_transferred_pane_updates(&mut self, acknowledged: Option<CardId>) {
         if self.workspace_write_held() {
             self.shared_views
@@ -4052,11 +4112,39 @@ impl Cagents {
             .values()
             .map(|transfer| transfer.card)
             .chain(acknowledged)
-            .chain(std::mem::take(
-                &mut self.shared_views.deferred_transfer_updates,
-            ))
+            .chain(self.shared_views.deferred_transfer_updates.iter().copied())
             .collect();
-        if moving.is_empty() {
+        let pending: HashSet<_> = self
+            .shared_views
+            .pending
+            .iter()
+            .filter_map(|(operation, _, change)| match change {
+                Change::Update { pane, .. } | Change::UpdateTerminalSource { pane, .. }
+                    if moving.contains(&pane.id) =>
+                {
+                    Some(pane.id)
+                }
+                _ if self.shared_views.peer_presentation.get(operation)
+                    == Some(&PeerPresentation::Unapplied) =>
+                {
+                    peer_transfer_presentation(change)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut owners = HashMap::new();
+        if !pending.is_empty() {
+            for view in &self.workspace_model.views {
+                for pane in view.panes.iter().filter(|pane| pending.contains(&pane.id)) {
+                    owners
+                        .entry(pane.id)
+                        .and_modify(|owner| *owner = None)
+                        .or_insert(Some((view, pane)));
+                }
+            }
+        }
+        self.shared_views.deferred_transfer_updates.clear();
+        if owners.is_empty() {
             return;
         }
         let mut edits = Vec::new();
@@ -4072,16 +4160,31 @@ impl Cagents {
                     .then_some(*operation)
             })
             .collect();
+        // The publisher can still be consuming old-scope writes while
+        // earlier retries wait at the destination. Walk the local queue in
+        // order and account only for already queued, conditional retries.
+        let mut projected = HashMap::<CardId, Pane>::new();
         for (operation, scope, change) in &mut self.shared_views.pending {
+            let presentation = self.shared_views.peer_presentation.get(operation).copied();
+            let peer_edit = presentation == Some(PeerPresentation::Unapplied);
             let (Change::Update { before, pane }
             | Change::UpdateTerminalSource { before, pane, .. }) = change
             else {
                 continue;
             };
             let card = pane.id;
+            let owner = owners.get(&card).copied().flatten();
+            if presentation == Some(PeerPresentation::Retargeted)
+                && !fenced.contains(&card)
+                && let Some((owner, current)) = owner
+                && owner.scope == *scope
+            {
+                let projected = projected.entry(card).or_insert_with(|| current.clone());
+                *projected = moved_presentation(before, pane, projected);
+            }
             // Fresh is a checked replacement of this exact shared source.
             // Let its original receipt settle if the pane moves meanwhile.
-            if !moving.contains(&card) || fresh_operations.contains(operation) {
+            if (!moving.contains(&card) && !peer_edit) || fresh_operations.contains(operation) {
                 continue;
             }
             if fenced.contains(&card) {
@@ -4089,15 +4192,10 @@ impl Cagents {
                 discarded.insert(*operation);
                 continue;
             }
-            let mut owners = self
-                .workspace_model
-                .views
-                .iter()
-                .filter(|view| view.panes.iter().any(|candidate| candidate.id == card));
-            let Some(owner) = owners.next() else {
+            let Some((owner, current)) = owner else {
                 continue;
             };
-            if owners.next().is_some() || owner.scope == *scope {
+            if owner.scope == *scope {
                 continue;
             }
             let repository_for = |scope: &Scope| match scope {
@@ -4113,7 +4211,7 @@ impl Cagents {
                         && repository_for(scope).as_deref() == Some(repository.as_path())
                         // A session or page may have moved to another
                         // project's channel (#6630) and is still this pane.
-                        && (pane.kind.moves_across_projects()
+                        && ((moving.contains(&card) && pane.kind.moves_across_projects())
                             || repository_for(&owner.scope).as_deref()
                                 == Some(repository.as_path()))
                 },
@@ -4125,8 +4223,13 @@ impl Cagents {
                 stale_actor = true;
                 continue;
             }
-            let current = owner.panes.iter().find(|pane| pane.id == card).unwrap();
-            if crate::workspace_model::views::updates_source(before, pane)
+            let retry_peer = peer_edit && !moving.contains(&card);
+            if retry_peer {
+                let current = projected.entry(card).or_insert_with(|| current.clone());
+                *pane = moved_presentation(before, pane, current);
+                *before = current.clone();
+                *current = pane.clone();
+            } else if crate::workspace_model::views::updates_source(before, pane)
                 && !can_retry_source_fields(before, current)
             {
                 before.kind = current.kind.clone();
@@ -4142,7 +4245,13 @@ impl Cagents {
                 continue;
             }
             let source_basis = self.shared_views.source_bases.remove(operation);
+            self.shared_views.peer_presentation.remove(operation);
             *operation = uuid::Uuid::new_v4();
+            if retry_peer {
+                self.shared_views
+                    .peer_presentation
+                    .insert(*operation, PeerPresentation::Retargeted);
+            }
             if let Some(source_basis) = source_basis {
                 self.shared_views
                     .source_bases
@@ -4157,12 +4266,15 @@ impl Cagents {
                     pane: pane.clone(),
                 };
             }
-            edits.push(ModelEdit::ChangeView {
-                scope: scope.clone(),
-                expected_revision: owner.revision,
-                operation: *operation,
-                change: change.clone(),
-            });
+            edits.push((
+                ModelEdit::ChangeView {
+                    scope: scope.clone(),
+                    expected_revision: owner.revision,
+                    operation: *operation,
+                    change: change.clone(),
+                },
+                retry_peer,
+            ));
         }
         self.shared_views
             .pending
@@ -4170,8 +4282,15 @@ impl Cagents {
         self.shared_views
             .source_bases
             .retain(|operation, _| !discarded.contains(operation));
-        for edit in edits {
-            self.publish_model_edit(edit);
+        self.shared_views
+            .peer_presentation
+            .retain(|operation, _| !discarded.contains(operation));
+        for (edit, retry_peer) in edits {
+            if retry_peer {
+                self.publish_peer_presentation_retry(edit);
+            } else {
+                self.publish_model_edit(edit);
+            }
         }
         if stale_actor {
             self.notices.record(TransientNotice::warning(
@@ -4608,6 +4727,9 @@ impl Cagents {
         settle(self, true);
         let receipts = std::mem::take(&mut self.shared_views.deferred_transfer_receipts);
         if !receipts.is_empty() {
+            self.shared_views
+                .peer_presentation
+                .retain(|id, _| !receipts.contains(id));
             self.shared_views
                 .pending
                 .retain(|(id, _, _)| !receipts.contains(id));
@@ -6677,9 +6799,12 @@ impl Cagents {
             _ => return Task::none(),
         };
         // Lightweight panes are ready immediately; terminal/browser engines
-        // continue through their deferred lifecycle hydration above.
-        self.lifecycle
-            .register(pane.id, Exposure::Offscreen, Residency::Hot, Instant::now());
+        // continue through their deferred lifecycle hydration above. A
+        // repository pane's attachment has already registered it.
+        if !matches!(pane.kind, CardKind::Repository(_)) {
+            self.lifecycle
+                .register(pane.id, Exposure::Offscreen, Residency::Hot, Instant::now());
+        }
         self.set_residency(pane.id, Residency::Hot);
         task
     }

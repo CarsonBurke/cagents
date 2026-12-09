@@ -893,7 +893,7 @@ fn pull_request_detail(
         let lines =
             crate::repository::line_change_counts(Some(diff.additions), Some(diff.deletions));
         if !lines.is_empty() {
-            detail.push(format!("{lines} in the pull request"));
+            detail.push(format!("{lines} lines in the pull request"));
         }
     }
     if let Some(list) = list
@@ -920,10 +920,36 @@ fn finished_state(
         .map(crate::sidebar::WorktreePullRequestState::from_work)
 }
 
+/// How the worktree listed with an open pull request differs from it.
+fn head_marks(
+    row: &ConversationPullRequest,
+    worktree: Option<&ConversationWorktree>,
+) -> Vec<crate::ui_controls::HeadMark> {
+    let open = row
+        .pull_request
+        .as_ref()
+        .is_some_and(|pull_request| pull_request.state == crate::work::PullRequestState::Open);
+    worktree
+        .filter(|_| open)
+        .and_then(|worktree| worktree.head_comparison)
+        .map(crate::ui_controls::HeadMark::of)
+        .unwrap_or_default()
+}
+
 /// An open pull request's checks and review as glyphs, as the board marks
-/// them, each with what it says in words.
-fn pull_request_marks<'a>(row: &ConversationPullRequest) -> Vec<(Element<'a, Action>, String)> {
-    let mut marks = Vec::with_capacity(2);
+/// them, after how its worktree differs from it, each with what it says in
+/// words.
+fn pull_request_marks<'a>(
+    row: &ConversationPullRequest,
+    worktree: Option<&ConversationWorktree>,
+) -> Vec<(Element<'a, Action>, String)> {
+    let mut marks = Vec::with_capacity(4);
+    for mark in head_marks(row, worktree) {
+        marks.push((
+            mark.glyph(design::COMPACT_ICON_SIZE),
+            mark.label().to_owned(),
+        ));
+    }
     let Some(pull_request) = row
         .pull_request
         .as_ref()
@@ -1052,12 +1078,23 @@ fn row_parts<'a>(
                 Some(state) => format!("{name}, {}, {number}", state.label().to_lowercase()),
                 None => format!("{name}, state unknown"),
             };
-            // The folder is said on hover of the name, and the pull
-            // request's size and staleness on hover of its number; a row
-            // without a number says them all on its name. Tooltips open
-            // below the row, so neither covers the other's text.
-            let folder = worktree.map(|worktree| folder(&worktree.path));
-            let number_detail = pull_request_detail(list, row);
+            // The branch and folder are said on hover of the name, and the
+            // pull request's size and staleness on hover of its number; a
+            // row without a number says them all on its name. Tooltips open
+            // below the row, so neither covers the other's text. The branch
+            // need not be the pull request's: a rework of someone else's is
+            // on a branch of its own.
+            let folder = worktree.map(|worktree| match &worktree.branch {
+                Some(branch) => format!("Branch {branch}\n{}", folder(&worktree.path)),
+                None => folder(&worktree.path),
+            });
+            let mut number_detail = pull_request_detail(list, row);
+            number_detail.splice(
+                0..0,
+                head_marks(row, worktree)
+                    .into_iter()
+                    .map(|mark| mark.label().to_owned()),
+            );
             let joined = |tip: Vec<String>| (!tip.is_empty()).then(|| tip.join("\n"));
             let (label_tip, faint_tip) = match faint {
                 Some(_) => (folder, joined(number_detail.clone())),
@@ -1074,7 +1111,7 @@ fn row_parts<'a>(
                 number_detail,
                 faint_tip,
                 label_tip,
-                marks: pull_request_marks(row),
+                marks: pull_request_marks(row, worktree),
                 uncommitted: worktree.and_then(uncommitted),
                 uncommitted_mark: true,
                 unlisted: worktree.and_then(|worktree| unlisted(&worktree.path)),
@@ -1610,7 +1647,7 @@ mod tests {
                 state: PullRequestState::Open,
                 draft: false,
                 head_oid: String::new(),
-                contains_local_head: false,
+                contains_local_head: true,
                 checks: None,
                 review: None,
                 updated_at: String::new(),
@@ -1820,6 +1857,7 @@ mod tests {
             diff: None,
             pull_request,
             last_activity_unix_ms: None,
+            head_comparison: None,
         }
     }
 
@@ -1882,6 +1920,7 @@ mod tests {
         };
         let edited = |path: &str, pull_request, changed: u64| ConversationWorktree {
             last_activity_unix_ms: Some(changed),
+            head_comparison: None,
             ..worktree(path, pull_request)
         };
         let mut merged = row(35, Relation::Updated);
@@ -2642,17 +2681,51 @@ mod tests {
             check("build", CheckState::Passed),
         ];
         open.pull_request.as_mut().unwrap().review = Some(crate::work::Review::ChangesRequested);
-        let said: Vec<String> = pull_request_marks(&open)
+        let said: Vec<String> = pull_request_marks(&open, None)
             .into_iter()
             .map(|(_, said)| said)
             .collect();
         assert_eq!(said, ["Checks: 1 failing, 2 passed", "Changes requested"]);
         let mut merged = open.clone();
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
-        assert!(pull_request_marks(&merged).is_empty());
+        assert!(pull_request_marks(&merged, None).is_empty());
+        // How its worktree differs from it leads, while it is open: commits
+        // not pushed to it, then its own not pulled here.
+        let mut reworked = worktree("/rework", Some(1));
+        reworked.head_comparison = Some(crate::work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: Some(true),
+        });
+        let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
+            .into_iter()
+            .map(|(_, said)| said)
+            .collect();
+        assert_eq!(
+            said,
+            [
+                "Commits not pushed to the pull request",
+                "Pull request has commits not pulled here",
+                "Checks: 1 failing, 2 passed",
+                "Changes requested"
+            ]
+        );
+        // Without a worktree here there is nothing local to push.
+        assert_eq!(pull_request_marks(&open, None).len(), 2);
+        assert!(pull_request_marks(&merged, Some(&reworked)).is_empty());
         open.checks.clear();
         open.pull_request.as_mut().unwrap().review = None;
-        assert!(pull_request_marks(&open).is_empty());
+        // Not known to be unpushed is not marked so.
+        reworked.head_comparison = Some(crate::work::HeadComparison {
+            unpushed: None,
+            unpulled: Some(true),
+        });
+        let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
+            .into_iter()
+            .map(|(_, said)| said)
+            .collect();
+        assert_eq!(said, ["Pull request has commits not pulled here"]);
+        reworked.head_comparison = Some(crate::work::HeadComparison::default());
+        assert!(pull_request_marks(&open, Some(&reworked)).is_empty());
     }
 
     /// A row's accessible name says what its glyphs and number draw, what
@@ -2689,28 +2762,31 @@ mod tests {
         };
         let parts = row_parts(list, work, &|_| true);
         assert_eq!(parts.faint.as_deref(), Some("#9"), "after the title");
-        // The folder is on the title's hover, the pull request's size on
-        // its number's.
-        assert_eq!(parts.label_tip.as_deref(), Some("/repo/fix-cache"));
+        // The branch and folder are on the title's hover, the pull
+        // request's size on its number's.
+        assert_eq!(
+            parts.label_tip.as_deref(),
+            Some("Branch repo/fix-cache\n/repo/fix-cache")
+        );
         assert_eq!(
             parts.faint_tip.as_deref(),
-            Some("+120 −30 in the pull request")
+            Some("+120 −30 lines in the pull request")
         );
         assert!(parts.uncommitted_mark, "its worktree's changes are a mark");
         assert_eq!(
             parts.described(work, false, false),
             "Show Change 9, draft, #9, Checks: 1 running, Review required, \
-             2 uncommitted changes, +8 −17, +120 −30 in the pull request"
+             2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
         assert_eq!(
             parts.described(work, true, false),
             "Change 9, draft, #9, shown below, press to list its checks, \
-             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 in the pull request"
+             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
         assert_eq!(
             parts.described(work, true, true),
             "Change 9, draft, #9, shown below, press to hide its checks, \
-             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 in the pull request"
+             Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
 
         // A merged one lists no checks, so pressing it unfolds nothing.

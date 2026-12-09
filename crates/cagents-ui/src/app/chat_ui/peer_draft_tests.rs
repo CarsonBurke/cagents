@@ -116,6 +116,7 @@ fn peer() -> Peer {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         });
     app.workspace_model.views.push(View {
         revision: 1,

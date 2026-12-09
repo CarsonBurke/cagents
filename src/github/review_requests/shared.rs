@@ -778,6 +778,7 @@ pub(crate) mod tests {
                             etag: Some(etag),
                             body: Vec::new(),
                             date: None,
+                            signed_in: true,
                         }
                     })
                 },
