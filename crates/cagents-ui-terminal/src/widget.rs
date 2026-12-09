@@ -2754,6 +2754,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
                 match self.handle.key(input) {
                     Ok(()) => {
+                        // A hold whose release went elsewhere, as when the
+                        // pane lost focus, ends when the child gets the key.
+                        state.image_keys.retain(|held| held != physical_key);
                         if !state.child_keys.contains(physical_key) {
                             state.child_keys.push(*physical_key);
                         }
@@ -2776,6 +2779,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 // sent below: the worker drops it, and knows better than this
                 // state which presses it wrote.
                 state.child_keys.retain(|held| held != physical_key);
+                // Kept before any other early return, so a hold can't
+                // outlive its own release and swallow a later one.
+                if let Some(index) = state.image_keys.iter().position(|key| key == physical_key) {
+                    state.image_keys.swap_remove(index);
+                    shell.capture_event();
+                    return;
+                }
                 if self.read_only {
                     shell.capture_event();
                     return;
@@ -2788,11 +2798,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     return;
                 }
                 if clipboard_chord(key, *physical_key, *modifiers).is_some() {
-                    shell.capture_event();
-                    return;
-                }
-                if let Some(index) = state.image_keys.iter().position(|key| key == physical_key) {
-                    state.image_keys.swap_remove(index);
                     shell.capture_event();
                     return;
                 }
