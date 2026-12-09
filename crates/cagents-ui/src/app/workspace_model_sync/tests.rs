@@ -10697,3 +10697,26 @@ fn a_device_project_open_withdrawn_before_or_after_sending_leaves_the_connection
     server.join().unwrap();
     assert!(pending.is_none());
 }
+
+#[test]
+fn cancel_racing_the_answer_reports_the_connection_it_ended() {
+    for cancel_first in [true, false] {
+        let (_, pick) = device_project_open("/srv/raced");
+        let (client, server) = publisher_connection(|peer, _| {
+            assert!(read_frame::<ClientEnvelope>(peer).unwrap().is_none());
+        });
+        assert!(pick.sending_on(&client));
+        // The answer is in; the publisher has not yet released the hangup.
+        if cancel_first {
+            pick.withdraw();
+            pick.answered();
+        } else {
+            pick.answered();
+            pick.withdraw();
+        }
+        assert_eq!(pick.hung_up(), cancel_first);
+        assert!(pick.is_withdrawn());
+        drop(client);
+        server.join().unwrap();
+    }
+}

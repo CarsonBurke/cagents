@@ -165,7 +165,15 @@ pub struct DeviceProjectPick {
     cancelled: CancellationToken,
     pub(super) repository: PathBuf,
     /// Ends the connection that carries this open, while it does.
-    in_flight: std::sync::Mutex<Option<crate::control::Hangup>>,
+    in_flight: std::sync::Mutex<InFlight>,
+}
+
+#[derive(Debug, Default)]
+struct InFlight {
+    connection: Option<crate::control::Hangup>,
+    /// [`DeviceProjectPick::withdraw`] ended the connection, perhaps just
+    /// after the daemon answered.
+    hung_up: bool,
 }
 
 impl DeviceProjectPick {
@@ -184,8 +192,9 @@ impl DeviceProjectPick {
         // before it sends, or has left the hangup here to take.
         let mut in_flight = self.in_flight.lock().unwrap_or_else(|p| p.into_inner());
         self.cancelled.cancel();
-        if let Some(connection) = in_flight.take() {
+        if let Some(connection) = in_flight.connection.take() {
             connection.hang_up();
+            in_flight.hung_up = true;
         }
     }
 
@@ -201,7 +210,7 @@ impl DeviceProjectPick {
             return false;
         }
         match client.hangup() {
-            Ok(connection) => *in_flight = Some(connection),
+            Ok(connection) => in_flight.connection = Some(connection),
             // Still worth sending: Cancel then stops only the navigation.
             Err(error) => {
                 tracing::warn!(%error, "a Device project open cannot be withdrawn once sent")
@@ -210,12 +219,23 @@ impl DeviceProjectPick {
         true
     }
 
-    /// The daemon answered, or the connection ended: another edit may use it.
+    /// The daemon answered, or the connection ended: another edit may use it
+    /// unless [`Self::hung_up`].
     fn answered(&self) {
         self.in_flight
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .connection
             .take();
+    }
+
+    /// Whether Cancel ended the connection that carried this open, even if
+    /// the answer arrived first.
+    fn hung_up(&self) -> bool {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .hung_up
     }
 }
 
@@ -1444,6 +1464,15 @@ fn publish_with_mirror(
                 if matches!(&request, ModelEdit::ReorderProjects { .. }) {
                     let _ =
                         updates.send_blocking(ModelUpdate::ProjectMoveAnswered { refused: false });
+                }
+                if publication
+                    .device_project_pick
+                    .as_ref()
+                    .is_some_and(|pick| pick.hung_up())
+                {
+                    // Cancel arrived with the answer and ended a connection
+                    // the next edit would otherwise fail on.
+                    return Ok(());
                 }
             }
             Err(error) => {
