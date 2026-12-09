@@ -451,7 +451,7 @@ impl Cagents {
                         .is_none_or(|error| error.may_have_opened()),
                 );
             }
-            Message::BrowserDocumentOpened(result.map_err(|error| error.into_message()))
+            Message::BrowserDocumentOpened(result.map(drop).map_err(|error| error.into_message()))
         })
     }
 

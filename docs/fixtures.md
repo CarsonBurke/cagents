@@ -616,10 +616,9 @@ copy what it needs from the host's disk instead.
 
 Web links the app hands to the desktop, such as a Work card's pull request,
 reach the fixture's `xdg-open` through the desktop portal or the app's
-fallback. A local file or folder the app opens skips the portal, which
-refuses `file:` links, and reaches it directly as a path; an executable or
-another item that could run is only selected in the file manager instead.
-The recorder appends the link or path to
+fallback. A local file or folder skips the portal, which refuses `file:`
+links, and reaches it directly; a program or another item that could run is
+only selected in the file manager instead. The recorder appends the link to
 `$CAGENTS_EVIDENCE_FIXTURE/state/opened-urls`, where a step can check it.
 
 Avatars never come from the network. Put an

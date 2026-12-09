@@ -4494,7 +4494,7 @@ pub enum Message {
     SystemFileOpened {
         name: String,
         in_dialog: bool,
-        result: Result<(), String>,
+        result: Result<file_manager::Opened, String>,
     },
     /// Bytes of a device file being opened here that have arrived, of how
     /// many.
@@ -21101,13 +21101,21 @@ impl Cagents {
                 in_dialog,
                 result,
             } => {
-                if let Err(error) = result {
-                    self.report_file_open(
+                match result {
+                    Ok(file_manager::Opened::WithApplication) => {}
+                    Ok(file_manager::Opened::ShownInFolder) => self.report_file_open(
+                        in_dialog,
+                        TransientNotice::warning(format!(
+                            "{name} can run as a program, so it is selected in your file \
+                             manager instead of opened"
+                        )),
+                    ),
+                    Err(error) => self.report_file_open(
                         in_dialog,
                         TransientNotice::error(format!(
                             "Couldn't open {name} in its default app: {error}"
                         )),
-                    );
+                    ),
                 }
                 Task::none()
             }

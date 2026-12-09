@@ -2855,7 +2855,7 @@ mod tests {
         );
         assert!(matches!(
             messages.as_slice(),
-            [Message::SystemFileOpened { name, in_dialog: false, result: Ok(()) }] if name == "Image 3"
+            [Message::SystemFileOpened { name, in_dialog: false, result: Ok(cagents_ui_kit::file_manager::Opened::WithApplication) }] if name == "Image 3"
         ));
 
         // A picture read from the device says so until its copy is kept,

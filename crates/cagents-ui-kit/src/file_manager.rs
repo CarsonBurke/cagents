@@ -130,6 +130,16 @@ pub enum SystemUrlOpener {
 
 impl SystemUrlOpener {
     pub fn open(&self, url: Url) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let opened = self.open_item(url);
+        async move { opened.await.map(drop) }
+    }
+
+    /// [`Self::open`], saying whether an application took the item or the
+    /// file manager only shows it.
+    pub fn open_item(
+        &self,
+        url: Url,
+    ) -> impl Future<Output = Result<Opened, String>> + Send + 'static {
         let opened = self.open_tracked(url);
         async move { opened.await.map_err(OpenFailure::into_message) }
     }
@@ -137,7 +147,7 @@ impl SystemUrlOpener {
     pub fn open_tracked(
         &self,
         url: Url,
-    ) -> impl Future<Output = Result<(), OpenFailure>> + Send + 'static {
+    ) -> impl Future<Output = Result<Opened, OpenFailure>> + Send + 'static {
         let opener = self.clone();
         async move {
             match opener {
@@ -145,11 +155,20 @@ impl SystemUrlOpener {
                 #[cfg(any(test, feature = "test-support"))]
                 Self::Recording(opened) => {
                     opened.lock().unwrap().push(url);
-                    Ok(())
+                    Ok(Opened::WithApplication)
                 }
             }
         }
     }
+}
+
+/// What the desktop did with an item it was asked to open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opened {
+    WithApplication,
+    /// The item could run as a program, so the file manager only shows it,
+    /// for the person to open deliberately.
+    ShownInFolder,
 }
 
 #[derive(Debug)]
@@ -171,6 +190,7 @@ impl OpenFailure {
 pub async fn open_system_url(url: Url) -> Result<(), String> {
     open_system_url_tracked(url)
         .await
+        .map(drop)
         .map_err(OpenFailure::into_message)
 }
 
@@ -192,26 +212,41 @@ pub async fn open_system_url(url: Url) -> Result<(), String> {
 /// folder with an application bundle in between would have Finder open
 /// the bundle.
 #[cfg(target_os = "macos")]
-async fn open_system_url_tracked(url: Url) -> Result<(), OpenFailure> {
+async fn open_system_url_tracked(url: Url) -> Result<Opened, OpenFailure> {
     let presented = SanitizedLocation::from(&url);
     let mut open = tokio::process::Command::new(MACOS_OPEN);
-    match macos_open(&url).await.map_err(|message| OpenFailure {
+    let opened = match macos_open(&url).await.map_err(|message| OpenFailure {
         message,
         may_have_opened: false,
     })? {
         // A URL begins with its scheme, so it cannot read as an option.
-        MacosOpen::Url => open.arg("-u").arg(url.as_str()),
-        MacosOpen::Document(path) => open.arg("--").arg(path),
-        MacosOpen::Folder(path) => open.args(["-a", "Finder", "--"]).arg(path),
-        MacosOpen::Reveal(path) => open.args(["-R", "--"]).arg(path),
+        MacosOpen::Url => {
+            open.arg("-u").arg(url.as_str());
+            Opened::WithApplication
+        }
+        MacosOpen::Document(path) => {
+            open.arg("--").arg(path);
+            Opened::WithApplication
+        }
+        MacosOpen::Folder(path) => {
+            open.args(["-a", "Finder", "--"]).arg(path);
+            Opened::WithApplication
+        }
+        MacosOpen::Reveal(path) => {
+            open.args(["-R", "--"]).arg(path);
+            Opened::ShownInFolder
+        }
     };
-    run_opener(open).await.map_err(|failure| OpenFailure {
-        message: format!(
-            "could not open {presented}; system opener {}",
-            failure.message
-        ),
-        ..failure
-    })
+    run_opener(open)
+        .await
+        .map(|()| opened)
+        .map_err(|failure| OpenFailure {
+            message: format!(
+                "could not open {presented}; system opener {}",
+                failure.message
+            ),
+            ..failure
+        })
 }
 
 /// How [`open_system_url`] has `open(1)` handle a URL.
@@ -280,14 +315,14 @@ async fn macos_open(url: &Url) -> Result<MacosOpen, String> {
 ///
 /// Web and other links go to the OpenURI portal, which may ask which
 /// application to use, and to `xdg-open` when the portal cannot take them.
-/// The portal refuses `file:` URIs in that method, so local items skip it:
-/// a folder opens in the file manager, and a file opens in the application
-/// its kind names, unless it could run, which an agent's file can do without
-/// anyone being asked. An executable file, or a kind whose usual handler runs
-/// it ([`RUNNABLE_EXTENSIONS`]), is only selected in the file manager, to be
-/// opened deliberately, as macOS does.
+/// The portal refuses `file:` URIs in that method, so local items go to
+/// `xdg-open` directly, which opens them without asking: a folder opens in
+/// the file manager and a document or script in the application its kind
+/// names, an editor for a script. A program, or a kind whose usual handler
+/// runs it ([`RUNNABLE_EXTENSIONS`]), is only selected in the file manager,
+/// to be opened deliberately, as macOS does.
 #[cfg(target_os = "linux")]
-async fn open_system_url_tracked(url: Url) -> Result<(), OpenFailure> {
+async fn open_system_url_tracked(url: Url) -> Result<Opened, OpenFailure> {
     if url.scheme() == "file" {
         return open_local_item(
             &url,
@@ -304,21 +339,23 @@ async fn open_system_url_tracked(url: Url) -> Result<(), OpenFailure> {
     }
     .await;
     match portal_result {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(Opened::WithApplication),
         // Portal diagnostics are also intentionally omitted: they are an
         // external error boundary and may include the URI supplied above.
-        Err(error) => {
-            fallback_from_portal(&url, error, tokio::process::Command::new("xdg-open")).await
-        }
+        Err(error) => fallback_from_portal(&url, error, tokio::process::Command::new("xdg-open"))
+            .await
+            .map(|()| Opened::WithApplication),
     }
 }
 
 /// Kinds whose usual Linux handlers run the file rather than show it:
-/// desktop entries, Windows programs and shortcuts under Wine, Java
-/// archives and Web Start files, and AppImages.
+/// desktop entries; AppImages; Java archives and Web Start files; and
+/// Windows programs, installers, shortcuts, scripts and registry files,
+/// which Wine registers itself for.
 #[cfg(target_os = "linux")]
 const RUNNABLE_EXTENSIONS: &[&str] = &[
-    "appimage", "bat", "cmd", "com", "desktop", "exe", "jar", "jnlp", "lnk", "msi", "pif", "scr",
+    "appimage", "bat", "cmd", "com", "cpl", "desktop", "exe", "hta", "jar", "jnlp", "lnk", "msi",
+    "msp", "pif", "reg", "scr", "vbe", "vbs", "wsf", "wsh",
 ];
 
 /// How [`open_system_url`] hands a local item to the Linux desktop.
@@ -329,36 +366,50 @@ enum LinuxOpen {
     Reveal(std::path::PathBuf),
 }
 
+/// Classifies a local item, or says why it can't be opened.
 #[cfg(target_os = "linux")]
 async fn linux_open(url: &Url) -> Result<LinuxOpen, String> {
     use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncReadExt;
 
     let path = url
         .to_file_path()
-        .map_err(|_| "Could not open a link to another computer's file".to_owned())?;
+        .map_err(|_| "it is on another computer".to_owned())?;
     // The opener follows a symbolic link, so what it leads to is what is
-    // classified and opened.
+    // classified, and opened or selected.
     let path = tokio::fs::canonicalize(&path)
         .await
-        .map_err(|error| format!("Could not open the item: {error}"))?;
+        .map_err(|error| error.to_string())?;
     let metadata = tokio::fs::metadata(&path)
         .await
-        .map_err(|error| format!("Could not open the item: {error}"))?;
+        .map_err(|error| error.to_string())?;
     if metadata.is_dir() {
         return Ok(LinuxOpen::Open(path));
     }
-    let runnable = metadata.permissions().mode() & 0o111 != 0
-        || !metadata.is_file()
-        || path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                RUNNABLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
-            });
-    Ok(if runnable {
-        LinuxOpen::Reveal(path)
-    } else {
+    let runnable_kind = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            RUNNABLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+        });
+    if !metadata.is_file() || runnable_kind {
+        return Ok(LinuxOpen::Reveal(path));
+    }
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Ok(LinuxOpen::Open(path));
+    }
+    // Openers show an executable script in its editor, or ask first, so it
+    // opens like any text; an executable that isn't one, such as a compiled
+    // program, can run.
+    let mut start = [0; 2];
+    let script = match tokio::fs::File::open(&path).await {
+        Ok(mut file) => file.read_exact(&mut start).await.is_ok() && start == *b"#!",
+        Err(_) => false,
+    };
+    Ok(if script {
         LinuxOpen::Open(path)
+    } else {
+        LinuxOpen::Reveal(path)
     })
 }
 
@@ -368,7 +419,7 @@ async fn open_local_item<S, SF>(
     url: &Url,
     mut opener: tokio::process::Command,
     select: S,
-) -> Result<(), OpenFailure>
+) -> Result<Opened, OpenFailure>
 where
     S: FnOnce(std::path::PathBuf) -> SF,
     SF: Future<Output = Result<RevealOutcome, String>>,
@@ -380,17 +431,31 @@ where
     };
     match linux_open(url).await.map_err(&failed)? {
         LinuxOpen::Open(path) => {
-            // A canonical path is absolute, so it cannot read as an option.
-            opener.arg(path);
-            run_opener(opener).await.map_err(|failure| OpenFailure {
-                message: format!(
-                    "could not open {presented}; system opener {}",
-                    failure.message
-                ),
-                ..failure
-            })
+            // What was classified is what opens, with the link's query and
+            // fragment, such as a saved page's section. A URL begins with
+            // its scheme, so it cannot read as an option.
+            let mut resolved = Url::from_file_path(&path)
+                .map_err(|()| failed("its location is not absolute".to_owned()))?;
+            resolved.set_query(url.query());
+            resolved.set_fragment(url.fragment());
+            opener.arg(resolved.as_str());
+            run_opener(opener)
+                .await
+                .map(|()| Opened::WithApplication)
+                .map_err(|failure| OpenFailure {
+                    message: format!(
+                        "could not open {presented}; system opener {}",
+                        failure.message
+                    ),
+                    ..failure
+                })
         }
-        LinuxOpen::Reveal(path) => select(path).await.map(drop).map_err(failed),
+        // A link is selected as what it leads to, which is what was judged
+        // unsafe to open, even when that is in another folder.
+        LinuxOpen::Reveal(path) => select(path)
+            .await
+            .map(|_| Opened::ShownInFolder)
+            .map_err(failed),
     }
 }
 
@@ -525,7 +590,7 @@ mod tests {
     }
 
     /// Local items never reach the portal, which refuses `file:` URIs: a
-    /// folder or document goes to the opener, by the path it resolves to,
+    /// folder, document or script goes to the opener as what it resolves to,
     /// and anything that could run is only selected.
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -534,30 +599,40 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let root_path = root.path().canonicalize().unwrap();
-        let write = |name: &str, mode: u32| {
+        let write = |name: &str, contents: &[u8], mode: u32| {
             let path = root_path.join(name);
-            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            std::fs::write(&path, contents).unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             path
         };
-        let notes = write("notes #1.md", 0o644);
-        let script = write("build.sh", 0o755);
-        let launcher = write("Start.desktop", 0o644);
-        let archive = write("tool.JAR", 0o600);
+        let notes = write("notes #1.md", b"# Notes\n", 0o644);
+        let script = write("build.sh", b"#!/bin/sh\n", 0o755);
+        let program = write("tool", b"\x7fELF", 0o755);
+        let launcher = write("Start.desktop", b"[Desktop Entry]\n", 0o644);
+        let archive = write("tool.JAR", b"PK", 0o600);
         let folder = root_path.join("folder");
         std::fs::create_dir(&folder).unwrap();
         let link = root_path.join("link.png");
-        std::os::unix::fs::symlink(&script, &link).unwrap();
-        let log = root_path.join("opened");
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        let pipe = root_path.join("pipe");
+        let name = std::ffi::CString::new(pipe.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let log = root.path().join("opened");
+        let link_to = |path: &Path| Url::from_file_path(path).unwrap();
+        let mut section = link_to(&notes);
+        section.set_fragment(Some("usage"));
 
         for (item, opened, revealed) in [
-            (&notes, Some(&notes), None),
-            (&folder, Some(&folder), None),
-            (&script, None, Some(&script)),
-            (&launcher, None, Some(&launcher)),
-            (&archive, None, Some(&archive)),
+            (link_to(&notes), Some(link_to(&notes)), None),
+            (section.clone(), Some(section.clone()), None),
+            (link_to(&folder), Some(link_to(&folder)), None),
+            (link_to(&script), Some(link_to(&script)), None),
+            (link_to(&program), None, Some(&program)),
+            (link_to(&launcher), None, Some(&launcher)),
+            (link_to(&archive), None, Some(&archive)),
+            (link_to(&pipe), None, Some(&pipe)),
             // A link is judged by what it leads to, whatever its own name.
-            (&link, None, Some(&script)),
+            (link_to(&link), None, Some(&program)),
         ] {
             let _ = std::fs::remove_file(&log);
             let mut opener = tokio::process::Command::new("/bin/sh");
@@ -565,42 +640,48 @@ mod tests {
                 .args(["-c", "printf '%s' \"$1\" > \"$LOG\"", "test-opener"])
                 .env("LOG", &log);
             let selected = std::sync::Mutex::new(None);
-            open_local_item(&Url::from_file_path(item).unwrap(), opener, |path| {
+            let outcome = open_local_item(&item, opener, |path| {
                 *selected.lock().unwrap() = Some(path);
                 async { Ok(RevealOutcome::Selected) }
             })
             .await
             .unwrap();
             assert_eq!(
-                std::fs::read_to_string(&log)
-                    .ok()
-                    .map(std::path::PathBuf::from)
-                    .as_ref(),
-                opened,
-                "{item:?}"
+                std::fs::read_to_string(&log).ok(),
+                opened.map(String::from),
+                "{item}"
             );
-            assert_eq!(
-                selected.into_inner().unwrap().as_ref(),
-                revealed,
-                "{item:?}"
-            );
+            assert_eq!(selected.into_inner().unwrap().as_ref(), revealed, "{item}");
+            let expected = if revealed.is_some() {
+                Opened::ShownInFolder
+            } else {
+                Opened::WithApplication
+            };
+            assert_eq!(outcome, expected, "{item}");
         }
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_missing_local_item_is_a_definite_failure() {
+    async fn an_unreachable_local_item_is_a_definite_failure() {
         let root = tempfile::tempdir().unwrap();
-        let url = Url::from_file_path(root.path().join("gone.txt")).unwrap();
-        let opener = tokio::process::Command::new(root.path().join("missing-opener"));
-        // Revealing reports success, so only a refusal can fail here.
-        let failure = open_local_item(&url, opener, |_| {
-            std::future::ready(Ok(RevealOutcome::Selected))
-        })
-        .await
-        .unwrap_err();
-        assert!(!failure.may_have_opened());
-        assert!(failure.into_message().contains("could not open"));
+        for url in [
+            Url::from_file_path(root.path().join("gone.txt")).unwrap(),
+            Url::parse("file://elsewhere.example/home/notes.md").unwrap(),
+        ] {
+            let opener = tokio::process::Command::new(root.path().join("missing-opener"));
+            // Revealing reports success, so only a refusal can fail here.
+            let failure = open_local_item(&url, opener, |_| {
+                std::future::ready(Ok(RevealOutcome::Selected))
+            })
+            .await
+            .unwrap_err();
+            assert!(!failure.may_have_opened(), "{url}");
+            assert!(
+                failure.into_message().starts_with("could not open"),
+                "{url}"
+            );
+        }
     }
 
     #[tokio::test]
