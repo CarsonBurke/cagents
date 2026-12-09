@@ -2733,6 +2733,13 @@ pub struct Snapshot {
     /// [`schedule`]. It lasts as long as the provider process.
     #[serde(default, skip_serializing_if = "crate::terminal_ipc::before_schedules")]
     pub schedule: Schedule,
+    /// The provider stopped after an idle retirement. The conversation can
+    /// start again for its next input.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_provider_parking"
+    )]
+    pub provider_parked: bool,
 }
 
 impl Serialize for Snapshot {
@@ -2744,20 +2751,23 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, SCHEDULES, SEND_QUEUED_NOW,
-            WithoutTrailing, decoding_before,
+            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, PROVIDER_PARKING, SCHEDULES,
+            SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(SCHEDULES) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(PROVIDER_PARKING) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)

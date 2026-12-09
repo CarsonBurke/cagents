@@ -1536,6 +1536,9 @@ impl LocalHandle {
                 }
                 // A provider can exit before the normal retry deadline.
                 actor.finish_receipt_retries();
+                if direct_closed && native_closed && actor.provider_parked.load(Ordering::Acquire) {
+                    actor.state.lock().unwrap_or_else(|p| p.into_inner()).provider_parked = true;
+                }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
@@ -1830,7 +1833,7 @@ impl LocalHandle {
         chat: crate::model::TerminalId,
         command: Command,
         key: DeliveryKey,
-        begin_work: impl FnOnce() -> F,
+        begin_work: impl FnOnce() -> Result<F, Rejection>,
     ) -> Result<(), Rejection> {
         deliveries.deliver_observed(
             chat,
@@ -1838,13 +1841,22 @@ impl LocalHandle {
             COMMAND_ACKNOWLEDGEMENT,
             unacknowledged_command,
             || {
-                let settled = begin_work();
-                let reply = self.enqueue_actor_command(ActorCommand::Provider {
-                    run: None,
-                    command,
-                    decline_only: false,
-                });
-                (reply, settled)
+                let (reply, settled) = match begin_work() {
+                    Ok(settled) => (
+                        self.enqueue_actor_command(ActorCommand::Provider {
+                            run: None,
+                            command,
+                            decline_only: false,
+                        }),
+                        Some(settled),
+                    ),
+                    Err(refusal) => (Err(refusal), None),
+                };
+                (reply, move |accepted| {
+                    if let Some(settled) = settled {
+                        settled(accepted);
+                    }
+                })
             },
         )
     }
@@ -1954,6 +1966,26 @@ impl LocalHandle {
         detached: DetachedWork,
     ) -> Result<bool, String> {
         if !self.claim_idle_close(generation, IdleClose::Capacity(detached))? {
+            return Ok(false);
+        }
+        self.close()?;
+        Ok(true)
+    }
+
+    fn try_retire_idle_provider(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<bool, String> {
+        let expires_at = crate::process::clock::since_boot().map_err(|error| error.to_string())?
+            + OWNERSHIP_ACKNOWLEDGEMENT;
+        if !self.claim_idle_close(
+            generation,
+            IdleClose::Retirement {
+                detached,
+                expires_at,
+            },
+        )? {
             return Ok(false);
         }
         self.close()?;
@@ -5551,6 +5583,8 @@ impl Actor {
             Err(Rejection::Refused("Chat is closing".into()))
         } else if readiness != UpdateReadiness::Idle {
             decline(idle_close_refusal(readiness, &state))
+        } else if retirement && !self.adapter.can_reopen_after_idle_retirement() {
+            decline("The provider has no exact idle resume".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
             && state.background_tasks != 0
         {

@@ -208,6 +208,13 @@ pub fn before_schedules<T>(_: &T) -> bool {
     encoding_before(SCHEDULES)
 }
 
+/// Chat snapshots carry whether the daemon parked the provider while idle.
+pub const PROVIDER_PARKING: u16 = 293;
+
+pub fn before_provider_parking<T>(_: &T) -> bool {
+    encoding_before(PROVIDER_PARKING)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -598,6 +605,7 @@ mod tests {
             },
             composer: Some("draft".into()),
             history_loading: true,
+            provider_parked: true,
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -609,6 +617,8 @@ mod tests {
             ACP_REASONING_OBSERVATIONS - 1,
             HISTORY_EXTENTS - 1,
             HISTORY_EXTENTS,
+            PROVIDER_PARKING - 1,
+            PROVIDER_PARKING,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -625,6 +635,9 @@ mod tests {
             }
             if protocol < SEND_QUEUED_NOW {
                 expected.send_now = None;
+            }
+            if protocol < PROVIDER_PARKING {
+                expected.provider_parked = false;
             }
             assert_eq!(following, 42);
             assert_eq!(read, expected, "protocol {protocol}");

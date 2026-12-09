@@ -936,7 +936,10 @@ pub(super) fn reopen(
             "This boot already ran this conversation, so it is not resumed by itself".into(),
         );
     }
-    if basis != Basis::Boot && super::super::chat::can_resume_stopped_login(host, source) {
+    if basis != Basis::Boot
+        && (super::super::chat::can_resume_stopped_login(host, source)
+            || super::super::chat::can_resume_parked_direct(host, source))
+    {
         let response = super::super::chat::resume_direct(
             host,
             EXECUTION_CLIENT,

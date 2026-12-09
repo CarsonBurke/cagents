@@ -4641,11 +4641,22 @@ impl ClientHandle {
     /// describes, so that sending it again after an unknown outcome cannot
     /// deliver it twice.
     pub fn send_once(&self, command: Command, key: super::DeliveryKey) -> Result<(), String> {
-        self.request(ClientRequest::ChatDeliver {
+        self.send_once_with_receipt(command, key)
+            .map_err(|failure| failure.message)
+    }
+
+    /// Keeps the daemon's admission classification with a refused delivery.
+    pub fn send_once_with_receipt(
+        &self,
+        command: Command,
+        key: super::DeliveryKey,
+    ) -> Result<(), StartFailure> {
+        self.request_response(ClientRequest::ChatDeliver {
             chat_id: self.inner.id,
             command,
             delivery: key,
         })
+        .map(|_| ())
     }
     pub fn known_append(&self, previous: &Arc<super::Item>, current: &Arc<super::Item>) -> bool {
         self.inner

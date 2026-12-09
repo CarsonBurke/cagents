@@ -196,6 +196,8 @@ impl Runtime {
                         "{provider} stopped before the saved conversation loaded. {}",
                         blocked_recovery::FRESH_EXPLANATION
                     )
+                } else if snapshot.provider_parked {
+                    format!("{provider} paused while idle. Send a message to resume.")
                 } else {
                     format!("{provider} stopped. The conversation and your draft are kept.")
                 },
@@ -377,6 +379,9 @@ impl Runtime {
                 "This chat is reconnecting by itself. Send once it's back; your message is kept."
                     .into(),
             );
+        }
+        if self.can_send_after_idle_resume() {
+            return None;
         }
         let stopped = self.disconnected || self.provider_stopped();
         if stopped || self.capacity_refused() {

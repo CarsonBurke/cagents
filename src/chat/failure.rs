@@ -734,6 +734,9 @@ macro_rules! delivery_notice {
 /// Each outcome names whether the request may have gone through (`unknown`)
 /// or certainly did not (`refused`), and whether it answers one `send` or
 /// describes the `conversation`.
+/// A fresh input reached the exact attachment after its idle retirement.
+pub const PARKED_BEFORE_INPUT: &str = "The provider paused before taking this input.";
+
 macro_rules! delivery_outcomes {
     ($($(#[$doc:meta])* $kind:ident $scope:ident $name:ident: $summary:literal, $action:literal;)*) => {
         /// The texts of every [`DeliveryOutcome`].

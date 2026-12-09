@@ -1,7 +1,10 @@
 //! Stop idle providers whose next managed prompt can reopen the same conversation.
 use super::*;
 use crate::host::{account_lifecycle, agent_execution, service};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Condvar, Mutex},
+};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -33,6 +36,7 @@ fn deadline(finished_at: u64, cache_expires_at: Option<u64>) -> u64 {
 struct Candidate {
     id: TerminalId,
     instance: uuid::Uuid,
+    provider: Provider,
     handle: Handle,
     generation: u64,
     finished_at: Option<u64>,
@@ -41,22 +45,21 @@ struct Candidate {
 fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<Candidate> {
     let handle = &record.handle;
     let generation = handle.resident_generation();
-    if state.window_claims_session(id)
-        || state.held_followups.contains_key(&id)
+    if state.held_followups.contains_key(&id)
         || state
             .mailbox
             .as_ref()
             .is_some_and(|courier| courier.has_pending_compaction(id))
-        || record
-            .subscribers
-            .keys()
-            .any(|client| *client != agent_execution::EXECUTION_CLIENT)
         || state
             .chat_work_instances
             .get(&id)
             .is_some_and(|(instance, work)| {
                 *instance == record.execution_instance && work.has_pending()
             })
+        || !matches!(
+            record.session.launch.provider,
+            Provider::Claude | Provider::Antigravity
+        )
         || !can_stop(state, id, record)
         || !handle.supports_provider_retirement()
         || handle.confirmed_session_id().is_none()
@@ -67,6 +70,7 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     Some(Candidate {
         id,
         instance: record.execution_instance,
+        provider: record.session.launch.provider,
         handle: handle.clone(),
         generation,
         finished_at: handle.finished_at(),
@@ -75,11 +79,15 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
 
 impl Candidate {
     fn due(&self, state: &HostState, now: u64, observed_idle_at: u64) -> bool {
-        let (activity, context_tokens) = self.handle.prompt_cache();
-        let cache_expires_at = state
-            .prompt_cache
-            .estimate(Provider::Claude, None, activity, context_tokens)
-            .map(|cache| cache.expires_at());
+        let cache_expires_at = if self.provider == Provider::Claude {
+            let (activity, context_tokens) = self.handle.prompt_cache();
+            state
+                .prompt_cache
+                .estimate(self.provider, None, activity, context_tokens)
+                .map(|cache| cache.expires_at())
+        } else {
+            None
+        };
         now >= deadline(
             self.finished_at.unwrap_or(observed_idle_at),
             cache_expires_at,
@@ -155,6 +163,34 @@ impl Sweep {
     }
 }
 
+/// Lets a send that raced an idle close wait for its disposition without
+/// holding the host lock or entering the provider's command queue.
+#[derive(Default)]
+pub(in crate::host) struct Completion {
+    finished: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl Completion {
+    pub(in crate::host) fn finish(&self) {
+        *self.finished.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        self.changed.notify_all();
+    }
+
+    pub(in crate::host) fn wait(&self, until: Instant) -> bool {
+        let finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
+        let (finished, _) = self
+            .changed
+            .wait_timeout_while(
+                finished,
+                until.saturating_duration_since(Instant::now()),
+                |finished| !*finished,
+            )
+            .unwrap_or_else(|p| p.into_inner());
+        *finished
+    }
+}
+
 struct Retirement {
     candidate: Candidate,
     _fence: Reservation,
@@ -197,7 +233,9 @@ impl Retirement {
         }
         let source = record.session.clone();
         let fence = Reservation::closing(host, &mut state, &source).ok()?;
-        state.retiring_providers.insert(id);
+        state
+            .retiring_providers
+            .insert(id, Arc::new(Completion::default()));
         Some(Self {
             candidate,
             _fence: fence,
@@ -213,7 +251,7 @@ impl Retirement {
             .try_retire_idle_provider(self.candidate.generation, detached)
         {
             Ok(true) => {
-                tracing::info!(chat = %id, "retired an idle Claude provider");
+                tracing::info!(chat = %id, provider = %self.candidate.provider.label(), "retired an idle provider");
                 true
             }
             Ok(false) => false,
@@ -425,7 +463,7 @@ mod tests {
         {
             let state = host.lock().unwrap();
             assert!(!state.chat_spawning.contains_key(&source.id));
-            assert!(!state.retiring_providers.contains(&source.id));
+            assert!(!state.retiring_providers.contains_key(&source.id));
             assert!(state.chat_availability(source.id) == super::super::Availability::Retiring);
         }
         assert!(agent_execution::begin_courier_work(&host, source.id, &handle).is_none());
@@ -508,6 +546,74 @@ mod tests {
     }
 
     #[test]
+    fn a_visible_chat_parks_and_refuses_fresh_input_before_delivery() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let provider = handle.provider_process().unwrap();
+        let client = 17;
+        crate::host::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap();
+        crate::host::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatVisibility {
+                chat_id: source.id,
+                visible: true,
+            },
+        )
+        .unwrap();
+
+        let mut sweep = Sweep::default();
+        let admitted = agent_execution::admit_chat_input(&host, source.id, &handle).unwrap();
+        sweep.collect(&host, u64::MAX);
+        assert!(provider.is_current());
+        admitted.finish(false);
+
+        sweep.collect(&host, u64::MAX);
+        assert!(provider.reaped());
+        let snapshot = handle.snapshot(None).unwrap();
+        assert!(snapshot.exited && snapshot.provider_parked);
+        let refusal = crate::host::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatDeliver {
+                chat_id: source.id,
+                command: chat::Command::Prompt {
+                    text: "This reaches only the resumed provider".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                },
+                delivery: chat::DeliveryKey::new_v4(),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refusal.code, ProtocolErrorCode::NotAdmitted);
+        assert_eq!(refusal.message, chat::failure::PARKED_BEFORE_INPUT);
+        assert_eq!(
+            std::fs::read_to_string(path.parent().unwrap().join("prompts"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
     fn a_prompt_racing_an_idle_close_reopens_the_same_conversation_once() {
         if isolated_retained() {
             return;
@@ -528,24 +634,6 @@ mod tests {
 
         sweep.collect(&host, expiry - 1);
         assert!(process.is_current());
-        // Even a hidden pane can send to its attachment at any moment.
-        let window = 17;
-        crate::host::chat::process(
-            &host,
-            window,
-            ClientRequest::ChatAttach {
-                session: source.clone(),
-            },
-        )
-        .unwrap();
-        sweep.collect(&host, expiry);
-        assert!(process.is_current());
-        crate::host::chat::process(
-            &host,
-            window,
-            ClientRequest::ChatDetach { chat_id: source.id },
-        )
-        .unwrap();
         {
             let gate = agent_execution::start_gate(&host, accepted.agent.id);
             let _starting = gate.lock().unwrap();

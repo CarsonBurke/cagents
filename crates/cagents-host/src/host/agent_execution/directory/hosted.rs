@@ -65,7 +65,7 @@ impl Hosted {
                 worker: Worker::Chat {
                     provider: record.session.launch.provider,
                     handle: record.handle.clone(),
-                    retiring: state.retiring_providers.contains(id),
+                    retiring: state.retiring_providers.contains_key(id),
                 },
             });
         }

@@ -2166,6 +2166,7 @@ impl RemoteActor {
         self.publish_closed_inner(snapshot, None);
     }
     fn publish_closed_inner(&self, snapshot: Snapshot, resident: Option<Resident>) {
+        let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
         *self
             .0
@@ -2202,9 +2203,14 @@ impl RemoteActor {
         closed.close.completed = true;
         closed.close.owns_work = false;
         closed.close.closing = true;
+        closed.provider_parked |= snapshot_parked;
+        let parked = closed.provider_parked;
         drop(state);
         if !settled {
             (self.0.notify)(Update::RetainedOutcomes);
+        }
+        if parked {
+            (self.0.notify)(Update::Presentation);
         }
     }
     fn endpoint_failed(&self, error: &str) -> bool {
@@ -3004,7 +3010,7 @@ impl RemoteActor {
         chat: crate::model::TerminalId,
         command: Command,
         key: chat::DeliveryKey,
-        begin_work: impl FnOnce() -> F,
+        begin_work: impl FnOnce() -> Result<F, Rejection>,
     ) -> Result<(), Rejection> {
         deliveries.deliver_observed(
             chat,
@@ -3012,11 +3018,18 @@ impl RemoteActor {
             ACKNOWLEDGEMENT_WAIT,
             || Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()),
             || {
-                let settled = begin_work();
-                (
-                    self.enqueue(None, command).map_err(Rejection::Refused),
-                    settled,
-                )
+                let (reply, settled) = match begin_work() {
+                    Ok(settled) => (
+                        self.enqueue(None, command).map_err(Rejection::Refused),
+                        Some(settled),
+                    ),
+                    Err(refusal) => (Err(refusal), None),
+                };
+                (reply, move |accepted| {
+                    if let Some(settled) = settled {
+                        settled(accepted);
+                    }
+                })
             },
         )
     }
@@ -3176,6 +3189,10 @@ impl RemoteActor {
             None => self.call("snapshot", json!([after])).ok().flatten(),
         };
         if let Some(snapshot) = snapshot.as_mut() {
+            if snapshot.exited && !snapshot.provider_parked {
+                let state = self.state();
+                snapshot.provider_parked = state.completed && state.provider_parked;
+            }
             if let Some(frames) = self.0.frames.get() {
                 frames.recognize_snapshot(snapshot);
             }

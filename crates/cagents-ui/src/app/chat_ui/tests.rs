@@ -16289,6 +16289,38 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
 }
 
 #[test]
+fn sending_a_parked_chat_resumes_with_the_composer_intact() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let handle = runtime.handle().unwrap();
+    let mut parked = (*handle.snapshot()).clone();
+    parked.generation += 1;
+    parked.exited = true;
+    parked.ready = false;
+    parked.provider_parked = true;
+    parked.session_id = Some(KNOWN_THREAD.into());
+    parked.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    handle.publish_snapshot_for_test(parked);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.replace_draft(text_editor::Content::with_text("Continue from here"));
+    let revision = runtime.revision;
+    assert!(runtime.composer_submit_available());
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+
+    let attempt = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.intent, chat::Intent::Resume);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Continue from here");
+    assert_eq!(
+        runtime.idle_resume_send,
+        Some((attempt.target, revision, PromptMode::Send))
+    );
+}
+
+#[test]
 fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
     use crate::app::workspace_model_sync::{EdgeChanges, ModelUpdate, test_model_channel};
     use crate::workspace_model::{
