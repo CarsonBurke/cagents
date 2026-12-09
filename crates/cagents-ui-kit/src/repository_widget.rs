@@ -1127,9 +1127,10 @@ struct EditorDocument {
     saved_snapshot: text_editor::TextSnapshot,
     disk_hash: blake3::Hash,
     device_revision: Option<crate::fs_safety::FileRevision>,
-    /// The texts of disconnected saves that may yet publish, even if Undo
-    /// returns the buffer to the last acknowledged bytes.
-    device_unconfirmed: Vec<blake3::Hash>,
+    /// Disconnected saves that may yet publish, even if Undo returns the
+    /// buffer to the last acknowledged bytes: the version each was held to,
+    /// and its text.
+    device_unconfirmed: Vec<(crate::fs_safety::FileRevision, blake3::Hash)>,
     /// Whether the buffer reads as Markdown, as [`EditorDocument::language`]
     /// last decided.
     markdown: bool,
@@ -1515,6 +1516,14 @@ impl EditorDocument {
         edits
     }
 
+    /// Forgets the disconnected saves that can no longer publish: a
+    /// revision never recurs, so only those held to `current`, the file's
+    /// version now, still can.
+    fn settle_unconfirmed(&mut self, current: Option<crate::fs_safety::FileRevision>) {
+        self.device_unconfirmed
+            .retain(|(held, _)| Some(*held) == current);
+    }
+
     /// Records that the file on disk now holds `text`, which the buffer has
     /// not taken, because it holds unsaved edits or a disk problem the
     /// reader has to see.
@@ -1535,7 +1544,7 @@ impl EditorDocument {
             self.saved_text = text;
             self.disk_hash = disk_hash;
             self.device_revision = device_revision;
-            self.device_unconfirmed.clear();
+            self.settle_unconfirmed(device_revision);
             self.saved_snapshot = self.content.text_snapshot();
             self.saved_history_revision = self.history.revision();
             self.dirty = false;
@@ -1579,7 +1588,7 @@ impl EditorDocument {
         self.saved_text = text;
         self.disk_hash = disk_hash;
         self.device_revision = device_revision;
-        self.device_unconfirmed.clear();
+        self.settle_unconfirmed(device_revision);
         // No state in the history holds the disk's bytes, so none may claim
         // to be saved until it is shown to match.
         self.saved_history_revision = self.history.reserve_revision();
@@ -7175,7 +7184,8 @@ impl RepositoryRuntime {
                     .unwrap_or_else(|error| device_host::DeviceSaved {
                         result: Err(FileIoError::Io(format!("save worker failed: {error}"))),
                         revision: None,
-                        earlier: EarlierSaves::Joined,
+                        // Whatever it sent, the file's version is unknown.
+                        earlier: EarlierSaves::Pending,
                     });
             RepositoryAction::DeviceSaveFinished {
                 identity,
@@ -8267,11 +8277,14 @@ impl RepositoryRuntime {
                 {
                     match earlier {
                         EarlierSaves::Pending => {}
-                        EarlierSaves::Settled => document.device_unconfirmed.clear(),
-                        EarlierSaves::Joined => {
-                            let hash = blake3::hash(saved_text.as_bytes());
-                            if !document.device_unconfirmed.contains(&hash) {
-                                document.device_unconfirmed.push(hash);
+                        EarlierSaves::Settled { current } => document.settle_unconfirmed(current),
+                        // Those held to versions the file has left can't
+                        // land, but their texts still name versions this
+                        // buffer wrote, until it reads or saves a newer one.
+                        EarlierSaves::Joined { held_to } => {
+                            let save = (held_to, blake3::hash(saved_text.as_bytes()));
+                            if !document.device_unconfirmed.contains(&save) {
+                                document.device_unconfirmed.push(save);
                             }
                         }
                     }
@@ -8453,7 +8466,7 @@ impl RepositoryRuntime {
                     }) = document.disk_version.take()
                 {
                     document.device_revision = device_revision;
-                    document.device_unconfirmed.clear();
+                    document.settle_unconfirmed(device_revision);
                     let reload = self.reload_in_place(card, text, disk_hash);
                     // Find keeps the keyboard while it is open.
                     if self.search_mode {

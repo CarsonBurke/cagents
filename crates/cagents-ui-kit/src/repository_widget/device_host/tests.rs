@@ -24,6 +24,8 @@ struct State {
     /// What the next save does besides answering: lose its answer, after
     /// saving or not.
     lose_next_answer: Option<bool>,
+    /// How many saves are answered before `lose_next_answer` applies.
+    lose_after: usize,
     delayed_save: Option<FileWriteRequest>,
     /// The device can't be reached.
     unreachable: bool,
@@ -128,7 +130,13 @@ impl DeviceFiles for FixtureDevice {
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
         let mut state = self.state();
         state.asked.push("WriteFile".into());
-        match state.lose_next_answer.take() {
+        let lose = if state.lose_after > 0 {
+            state.lose_after -= 1;
+            None
+        } else {
+            state.lose_next_answer.take()
+        };
+        match lose {
             Some(saved) => {
                 if saved {
                     Self::write(&mut state, &request);
@@ -363,7 +371,12 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             overwrite: false,
         },
     );
-    assert_eq!(saved.earlier, EarlierSaves::Settled);
+    assert_eq!(
+        saved.earlier,
+        EarlierSaves::Settled {
+            current: Some(device.revision())
+        }
+    );
     assert!(matches!(
         saved.result,
         Ok(SaveOutcome::Saved {
@@ -387,7 +400,12 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             overwrite: false,
         },
     );
-    assert_eq!(unknown.earlier, EarlierSaves::Joined);
+    assert_eq!(
+        unknown.earlier,
+        EarlierSaves::Joined {
+            held_to: old_revision
+        }
+    );
     assert!(
         matches!(&unknown.result, Err(FileIoError::Device(message)) if message.contains("may or may not have saved notes.md")),
         "{:?}",
@@ -405,7 +423,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             text: "again and more\n".into(),
             disk_hash: blake3::hash(b"?!first\n"),
             disk_revision: Some(old_revision),
-            unconfirmed: vec![blake3::hash(b"again\n")],
+            unconfirmed: vec![(old_revision, blake3::hash(b"again\n"))],
             overwrite: false,
         },
     );
@@ -420,7 +438,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
         "{:?}",
         again.result
     );
-    assert_eq!(again.earlier, EarlierSaves::Settled);
+    assert_eq!(again.earlier, EarlierSaves::Settled { current: None });
     assert_eq!(again.revision, Some(device.revision()));
     assert_eq!(device.file("notes.md"), "again and more\n");
 
@@ -434,7 +452,7 @@ async fn a_save_whose_answer_was_lost_is_read_back() {
             text: "mine\n".into(),
             disk_hash: blake3::hash(b"again and more\n"),
             disk_revision: again.revision,
-            unconfirmed: vec![blake3::hash(b"again\n")],
+            unconfirmed: vec![(old_revision, blake3::hash(b"again\n"))],
             overwrite: false,
         },
     );
@@ -728,4 +746,68 @@ async fn a_save_answered_without_a_revision_finds_it_before_saving_again() {
     settle(&mut runtime, task).await;
     assert_eq!(device.file("notes.md"), "edited on the device\n");
     assert_eq!(runtime.save_error(), Some(DEVICE_SAVE_CONFLICT));
+}
+
+/// A save held to a version it adopted, whose answer was lost, may still
+/// land on that version. Saving the same text the file already holds there
+/// must move the file past it, or the held save would replace what the
+/// pane reported saved.
+#[tokio::test]
+async fn an_adopted_save_that_was_lost_cannot_replace_a_later_one() {
+    let device = FixtureDevice::with(&[("notes.md", "first\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    open(&mut runtime, card, "notes.md").await;
+
+    // B, held to the first version, waits on the device and then lands.
+    device.state().lose_next_answer = Some(false);
+    type_and_save(&mut runtime, card, false).await;
+    {
+        let mut state = device.state();
+        let delayed = state.delayed_save.take().expect("a held save");
+        assert!(matches!(
+            FixtureDevice::write(&mut state, &delayed),
+            FileWriteOutcome::SavedObserved { .. }
+        ));
+    }
+    assert_eq!(device.file("notes.md"), "!first\n");
+
+    // C is refused at the first version, sent again held to B's, and that
+    // answer is lost while it waits.
+    {
+        let mut state = device.state();
+        state.lose_after = 1;
+        state.lose_next_answer = Some(false);
+    }
+    type_and_save(&mut runtime, card, false).await;
+    assert_eq!(device.file("notes.md"), "!first\n");
+    assert!(
+        runtime
+            .save_error()
+            .is_some_and(|error| error.contains("hasn't saved notes.md yet")),
+        "{:?}",
+        runtime.save_error()
+    );
+
+    // Back to B, which the file already holds; its answer is lost too.
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card,
+        action: text_editor::Action::Edit(text_editor::Edit::Backspace),
+    }));
+    assert_eq!(text(&runtime), "!first\n");
+    assert!(runtime.can_save());
+    let held_c = device.state().delayed_save.take().expect("C waits");
+    device.state().lose_next_answer = Some(true);
+    let task = runtime.request_save(card, false);
+    settle(&mut runtime, task).await;
+
+    // C finally reaches the device, and must find the file moved on.
+    let mut state = device.state();
+    assert!(matches!(
+        FixtureDevice::write(&mut state, &held_c),
+        FileWriteOutcome::Conflict { .. }
+    ));
+    drop(state);
+    assert_eq!(device.file("notes.md"), "!first\n");
+    assert!(!runtime.is_dirty());
+    assert_eq!(text(&runtime), "!first\n");
 }
