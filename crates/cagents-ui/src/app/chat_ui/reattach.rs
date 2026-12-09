@@ -2266,7 +2266,9 @@ mod tests {
         let card = live_chat(&mut app, Some("thread"));
         // A shown pane's transcript follows at once; a hidden one's when it
         // is shown.
-        chat_runtime(&app, card).visible.store(true, Ordering::Relaxed);
+        chat_runtime(&app, card)
+            .visible
+            .store(true, Ordering::Relaxed);
         lose(&mut app, card, Instant::now());
         let runtime = chat_runtime(&app, card);
         assert!(runtime.error.is_some());
