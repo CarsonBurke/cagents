@@ -667,6 +667,7 @@ impl Runtime {
                             design::caption(message).width(Length::Fill).into(),
                             crate::ui_controls::button::quiet(label)
                                 .on_press_maybe(readable.then(|| action(reload)))
+                                .disabled_reason(UNREADABLE)
                                 .into(),
                         ])
                         .align_y(Alignment::Center)

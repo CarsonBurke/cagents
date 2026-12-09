@@ -885,14 +885,14 @@ scripts/native-evidence env touch '{fixture}/refuse-chat-cache-read-attachment-c
 ```
 
 The development daemon consumes the marker on the next visible, attached
-cache read. A text copy can also consume it. Capture the notice with the chat
-still visible. Choose **Reload files**, **Reload more files**, or **Reload edits**
+Files changed read; text copies, which also run in the background for long
+messages, leave it alone. Capture the notice with the chat still visible. Choose **Reload files**, **Reload more files**, or **Reload edits**
 to retry. The fixture leaves the cached data, visibility, and attachment in
 place.
 
 To give the offline chat a file to review, configure a successful `Edit` in
 the synthetic provider's `fixture-tools.jsonl` and send a prompt before opening
-the panel. [Scripted tool calls](chat-composer-fixture.md)
+the panel, as described in [scripted tool calls](chat-composer-fixture.md).
 
 ## A copy whose text is unavailable
 

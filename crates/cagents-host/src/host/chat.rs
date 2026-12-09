@@ -5930,8 +5930,12 @@ fn chat_command(
     if reads_cache {
         // These reads leave daemon custody unchanged, like a transcript read.
         drop(shared);
+        // Text copies also read in the background to lay out long messages,
+        // so only the Files changed reads a person starts take the marker.
         #[cfg(feature = "development")]
-        if let Some(reason) = super::client::refuse_chat_cache_read() {
+        if !matches!(command, chat::Command::ReadTextCopy { .. })
+            && let Some(reason) = super::client::refuse_chat_cache_read()
+        {
             return Err(error(reason));
         }
         let response = match &command {
