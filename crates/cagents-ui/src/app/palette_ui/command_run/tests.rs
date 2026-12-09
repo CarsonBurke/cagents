@@ -1,3 +1,4 @@
+use super::super::tests::press_in_palette;
 use super::*;
 use crate::github_identity::GitHubRepoKey;
 
@@ -445,4 +446,64 @@ fn enter_held_on_one_palette_page_chooses_nothing_on_the_next() {
         matches!(flow(&app).stage, Stage::Running),
         "a press of its own runs it"
     );
+}
+
+fn enter_press(modifiers: keyboard::Modifiers) -> keyboard::Event {
+    crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+        .code(keyboard::key::Code::Enter)
+        .modifiers(modifiers)
+        .event()
+}
+
+#[test]
+fn enter_in_the_search_field_chooses_the_selection_once() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::Query("Tidy".into()))));
+    assert_eq!(
+        app.palette.selected,
+        Some(EntryIdentity::SavedCommand(tidy.id))
+    );
+    // The field captures the Enter, as every focused widget does, and the
+    // palette still chooses its selection.
+    press_in_palette(
+        &mut app,
+        widget::Id::new("palette.query"),
+        enter_press(keyboard::Modifiers::empty()),
+    );
+    assert!(
+        matches!(flow(&app).stage, Stage::Running),
+        "the selected command runs"
+    );
+}
+
+#[test]
+fn shift_enter_in_the_search_field_edits_the_selected_command() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    press_in_palette(
+        &mut app,
+        widget::Id::new("palette.query"),
+        enter_press(keyboard::Modifiers::SHIFT),
+    );
+    assert!(app.palette.command_run.is_none(), "nothing ran");
+    assert!(app.commands.shown(), "the Commands view opens on it");
+}
+
+#[test]
+fn a_captured_enter_the_field_did_not_answer_chooses_nothing() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    for modifiers in [keyboard::Modifiers::empty(), keyboard::Modifiers::SHIFT] {
+        drop(app.update(Message::KeyEvent {
+            event: enter_press(modifiers),
+            captured: true,
+        }));
+        assert!(app.palette.command_run.is_none(), "nothing ran");
+        assert!(!app.commands.shown(), "nothing was edited");
+        assert!(app.palette_shows_commands(), "the commands stay open");
+    }
 }
