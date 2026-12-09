@@ -25,6 +25,11 @@ impl Calendar {
         Self { now, zone }
     }
 
+    /// The moment this calendar reads as now.
+    pub fn at(&self) -> Timestamp {
+        self.now
+    }
+
     /// `at` on this calendar: today, tomorrow and yesterday by name, a day in
     /// the coming week by its weekday, and any other day by its date, with the
     /// year only when it is not the current one.
@@ -90,6 +95,115 @@ impl Calendar {
 
     fn day(&self, date: Date) -> String {
         day(date, self.now.to_zoned(self.zone.clone()).date())
+    }
+
+    /// When `at` happened, as a reader glancing back at it wants it: how long
+    /// ago while that is minutes or hours, then the day by name and the time,
+    /// then the date. `Just now`, `5 min ago`, `3 hours ago`, `Yesterday at
+    /// 23:42`, `Monday at 14:05`, `Dec 7 at 23:42`, `Dec 7, 2025`. A moment
+    /// still to come is named as [`Calendar::moment`] names it.
+    pub fn recent(&self, at: Timestamp) -> Recent {
+        let seconds = self.now.as_second() - at.as_second();
+        if seconds < 0 {
+            return Recent {
+                text: self.moment(at),
+                changes: Some(at),
+            };
+        }
+        let after = |seconds: i64| {
+            at.checked_add(jiff::SignedDuration::from_secs(seconds))
+                .ok()
+        };
+        let (text, changes) = match seconds {
+            0..60 => ("Just now".to_owned(), after(60)),
+            60..3_600 => {
+                let minutes = seconds / 60;
+                (format!("{minutes} min ago"), after((minutes + 1) * 60))
+            }
+            3_600..RECENT_HOURS => {
+                let hours = seconds / 3_600;
+                let text = if hours == 1 {
+                    "1 hour ago".to_owned()
+                } else {
+                    format!("{hours} hours ago")
+                };
+                (text, after((hours + 1) * 3_600))
+            }
+            _ => {
+                let here = at.to_zoned(self.zone.clone());
+                let today = self.now.to_zoned(self.zone.clone()).date();
+                let days = here
+                    .date()
+                    .until(today)
+                    .map_or(i32::MAX, |span| span.get_days());
+                let clock = here.strftime("%H:%M");
+                let text = match days {
+                    0 => format!("Today at {clock}"),
+                    1 => format!("Yesterday at {clock}"),
+                    2..=6 => format!("{} at {clock}", here.strftime("%A")),
+                    _ if here.year() == today.year() => {
+                        format!("{} at {clock}", here.strftime("%b %-d"))
+                    }
+                    _ => here.strftime("%b %-d, %Y").to_string(),
+                };
+                // Day names move on at the reader's midnight.
+                let changes = (days <= 6)
+                    .then(|| {
+                        self.now
+                            .to_zoned(self.zone.clone())
+                            .tomorrow()
+                            .ok()?
+                            .start_of_day()
+                            .ok()
+                    })
+                    .flatten()
+                    .map(|midnight| midnight.timestamp());
+                (text, changes)
+            }
+        };
+        Recent { text, changes }
+    }
+
+    /// `at` in full, for a tooltip under a [`Calendar::recent`] label:
+    /// `Monday, December 7, 2026 at 23:42`.
+    pub fn full(&self, at: Timestamp) -> String {
+        at.to_zoned(self.zone.clone())
+            .strftime("%A, %B %-d, %Y at %H:%M")
+            .to_string()
+    }
+}
+
+/// Up to this many seconds ago, a moment reads as hours ago rather than by
+/// its day; past half a day the time of day says more.
+const RECENT_HOURS: i64 = 12 * 3_600;
+
+/// A [`Calendar::recent`] label and when it next reads differently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recent {
+    pub text: String,
+    /// When the label next changes; `None` once it names a fixed date.
+    pub changes: Option<Timestamp>,
+}
+
+impl Recent {
+    /// The label inside a sentence, as `Finished 5 min ago` or `Finished
+    /// yesterday at 23:42`.
+    pub fn in_sentence(&self) -> String {
+        for (start, lower) in [
+            ("Just now", "just now"),
+            ("Today", "today"),
+            ("Yesterday", "yesterday"),
+            ("Tomorrow", "tomorrow"),
+        ] {
+            if let Some(rest) = self.text.strip_prefix(start) {
+                return format!("{lower}{rest}");
+            }
+        }
+        if self.text.starts_with(|c: char| c.is_ascii_digit()) {
+            return self.text.clone();
+        }
+        // A weekday or a date reads as a time of its own.
+        format!("on {}", self.text)
     }
 }
 
@@ -239,5 +353,57 @@ mod tests {
     fn a_time_outside_the_calendar_has_no_timestamp() {
         assert_eq!(timestamp_ms(60_000), Some(at("1970-01-01T00:01:00Z")));
         assert_eq!(timestamp_ms(u64::MAX), None);
+    }
+
+    #[test]
+    fn a_recent_moment_reads_as_time_ago_then_by_day() {
+        // Wednesday 9 December 2026, 15:00 in Berlin.
+        let berlin = calendar("2026-12-09T14:00:00Z", "Europe/Berlin");
+        let read = |text| berlin.recent(at(text)).text;
+        assert_eq!(read("2026-12-09T13:59:30Z"), "Just now");
+        assert_eq!(read("2026-12-09T13:55:00Z"), "5 min ago");
+        assert_eq!(read("2026-12-09T13:00:00Z"), "1 hour ago");
+        assert_eq!(read("2026-12-09T10:59:00Z"), "3 hours ago");
+        assert_eq!(read("2026-12-09T01:30:00Z"), "Today at 02:30");
+        assert_eq!(read("2026-12-08T22:42:00Z"), "Yesterday at 23:42");
+        assert_eq!(read("2026-12-07T13:05:00Z"), "Monday at 14:05");
+        assert_eq!(read("2026-12-02T13:05:00Z"), "Dec 2 at 14:05");
+        assert_eq!(read("2025-12-07T13:05:00Z"), "Dec 7, 2025");
+        assert_eq!(read("2026-12-10T07:30:00Z"), "Tomorrow at 08:30");
+    }
+
+    #[test]
+    fn a_recent_label_says_when_it_next_reads_differently() {
+        let berlin = calendar("2026-12-09T14:00:00Z", "Europe/Berlin");
+        let changes = |text| berlin.recent(at(text)).changes;
+        assert_eq!(
+            changes("2026-12-09T13:55:00Z"),
+            Some(at("2026-12-09T14:01:00Z"))
+        );
+        assert_eq!(
+            changes("2026-12-09T10:59:00Z"),
+            Some(at("2026-12-09T14:59:00Z"))
+        );
+        // A day name changes at the reader's midnight.
+        assert_eq!(
+            changes("2026-12-08T22:42:00Z"),
+            Some(at("2026-12-09T23:00:00Z"))
+        );
+        assert_eq!(changes("2026-12-02T13:05:00Z"), None);
+    }
+
+    #[test]
+    fn a_recent_label_reads_inside_a_sentence() {
+        let berlin = calendar("2026-12-09T14:00:00Z", "Europe/Berlin");
+        let phrase = |text| berlin.recent(at(text)).in_sentence();
+        assert_eq!(phrase("2026-12-09T13:59:30Z"), "just now");
+        assert_eq!(phrase("2026-12-09T13:55:00Z"), "5 min ago");
+        assert_eq!(phrase("2026-12-08T22:42:00Z"), "yesterday at 23:42");
+        assert_eq!(phrase("2026-12-07T13:05:00Z"), "on Monday at 14:05");
+        assert_eq!(phrase("2026-12-02T13:05:00Z"), "on Dec 2 at 14:05");
+        assert_eq!(
+            berlin.full(at("2026-12-08T22:42:00Z")),
+            "Tuesday, December 8, 2026 at 23:42"
+        );
     }
 }
