@@ -1162,6 +1162,9 @@ def main():
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(path))
     listener.listen()
+    if (home / "fixture-idle-goal.json").is_file():
+        with atomic_fixture_write("CODEX_HOME", home / "fixture-idle-server-pid") as output:
+            output.write(f"{os.getpid()}\n")
     command_pid = home / "fixture-command-pid"
     if command_pid.is_file():
         with atomic_fixture_write("CODEX_HOME", command_pid) as output:
