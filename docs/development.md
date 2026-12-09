@@ -3219,9 +3219,12 @@ harness, it provides:
 - **Cleanup.** `stop` gives the fixture daemon a chance to shut down, then
   waits for remaining fixture processes to exit, including retained actors
   and their providers. It identifies them by the task's private runtime and
-  provider paths or device marker. Cleanup also works after the session
-  supervisor or build receipt is gone. A failed cleanup returns an error
-  and leaves the fixture available for another stop.
+  provider paths or device marker. Before shutdown it records descendants so
+  it can recognize them if their parent exits. When only unrelated processes
+  remain in an attributed systemd scope, cleanup reports them and leaves the
+  scope running. Cleanup also works after the session supervisor or build
+  receipt is gone. A failed cleanup returns an error and leaves the fixture
+  available for another stop.
 - **Reclaimed builds.** `scripts/prune-build-dirs` removes a task's
   `target-before` and `target-after` once the task has gone unused for 12
   hours, or 1 hour while the disk is low. `build`, `start` and the end of a
