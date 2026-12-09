@@ -24,6 +24,12 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
         scope => {
             // Nothing named, or --list, shows what a resume would try.
             let listing = arguments.list || scope.is_none();
+            if !listing && arguments.limit.is_some() {
+                return Err(AppError::new(
+                    "resume",
+                    "--limit limits a listing, and a resume resumes every stopped session in scope; add --list to list them",
+                ));
+            }
             let scope = scope.unwrap_or(Scope::Sessions(Sessions::All));
             let found = match request(Operation::Stopped(scope.clone())).map_err(protocol_error)? {
                 Reply::Stopped(found) => found,
@@ -116,8 +122,12 @@ fn listed(
     program: &str,
     limit: Option<usize>,
 ) -> CommandOutput {
-    let rows: Vec<Value> = found
-        .sessions
+    // Scripts get every session unless they ask for fewer.
+    let shown = match limit {
+        Some(_) => super::budget::rows(limit).min(found.sessions.len()),
+        None => found.sessions.len(),
+    };
+    let rows: Vec<Value> = found.sessions[..shown]
         .iter()
         .map(|stopped| {
             json!({
@@ -136,10 +146,17 @@ fn listed(
         } else {
             String::new()
         },
-        data: json!({
-            "stopped": rows,
-            "in_app_only": found.in_app_only,
-        }),
+        data: match limit {
+            Some(_) => json!({
+                "stopped": rows,
+                "in_app_only": found.in_app_only,
+                "omitted": found.sessions.len() - shown,
+            }),
+            None => json!({
+                "stopped": rows,
+                "in_app_only": found.in_app_only,
+            }),
+        },
     }
 }
 
@@ -179,11 +196,19 @@ fn listed_human(
         ["stopped session", "stopped sessions"],
         "",
     ));
+    // Set apart from the line counting those left out of the page.
+    let besides = if found.sessions.is_empty() {
+        ""
+    } else {
+        "Besides these, "
+    };
     match found.in_app_only {
         0 => {}
-        1 => lines.push("1 more can be resumed only from its pane in the app.".to_owned()),
+        1 => lines.push(format!(
+            "{besides}1 can be resumed only from its pane in the app."
+        )),
         count => lines.push(format!(
-            "{count} more can be resumed only from their panes in the app."
+            "{besides}{count} can be resumed only from their panes in the app."
         )),
     }
     if !found.sessions.is_empty() {
@@ -396,7 +421,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("2 more can be resumed only from their panes"),
+            text.contains("Besides these, 2 can be resumed only from their panes"),
             "{text}"
         );
         assert!(
@@ -419,6 +444,17 @@ mod tests {
             text.contains("`cagents resume --list --all --limit 0` lists them all"),
             "{text}"
         );
+        // Scripts get them all unless they ask for fewer.
+        assert_eq!(
+            listed(&many, "--all", "cagents", None).data["stopped"]
+                .as_array()
+                .unwrap()
+                .len(),
+            50
+        );
+        let limited = listed(&many, "--all", "cagents", Some(5)).data;
+        assert_eq!(limited["stopped"].as_array().unwrap().len(), 5);
+        assert_eq!(limited["omitted"], 45);
         let empty = listed_human(&StoppedSessions::default(), "--all", "cagents", None);
         assert_eq!(empty, "No stopped sessions to resume.");
     }

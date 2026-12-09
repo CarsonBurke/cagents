@@ -146,11 +146,8 @@ pub(super) fn list(
 pub(super) fn show(terminal: &TerminalDescriptor, proof: &HostSessionProof) -> CommandOutput {
     CommandOutput {
         command: "terminal.show",
-        human: human(
-            &[entry(terminal, proof)],
-            super::budget::line_width(),
-            "No terminals",
-        ),
+        // One terminal's whole title is what `show` is for.
+        human: human(&[entry(terminal, proof)], usize::MAX, "No terminals"),
         data: json!({"terminal": terminal, "proof": proof}),
     }
 }

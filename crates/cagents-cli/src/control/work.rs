@@ -273,7 +273,7 @@ fn snapshots(
     ))
 }
 
-/// `snapshots`, newest first, as `--limit` cuts them: the human page ends
+/// `snapshots`, newest first as the daemon gives them, as `--limit` cuts them: the human page ends
 /// by saying how to list the rest, and scripts get all of them unless they
 /// ask for fewer. `again` is the command that listed them.
 fn snapshots_output(
@@ -282,18 +282,15 @@ fn snapshots_output(
     again: &str,
     now_ms: u64,
 ) -> CommandOutput {
-    let mut newest = snapshots.clone();
-    newest.sort_by_key(|snapshot| std::cmp::Reverse(snapshot.created_at_unix_ms));
     let shown = super::budget::rows(limit).min(snapshots.len());
     let omitted = snapshots.len() - shown;
-    let mut human = snapshots_human(&newest[..shown], super::budget::line_width(), now_ms);
+    let mut human = snapshots_human(&snapshots[..shown], super::budget::line_width(), now_ms);
     if let Some(ending) = super::budget::ending(omitted, ["snapshot", "snapshots"], again) {
         human.push('\n');
         human.push_str(&ending);
     }
     let data = match limit {
-        Some(_) => json!({ "snapshots": &newest[..shown], "omitted": omitted }),
-        // Scripts get every snapshot, in the daemon's order.
+        Some(_) => json!({ "snapshots": &snapshots[..shown], "omitted": omitted }),
         None => json!({ "snapshots": snapshots }),
     };
     CommandOutput {
@@ -1843,7 +1840,6 @@ mod tests {
                 ),
                 worktree: Some(format!("/home/person/notes/.worktrees/fix-{index}").into()),
             })
-            .rev()
             .collect();
         let output = snapshots_output(
             snapshots.clone(),
@@ -1866,7 +1862,7 @@ mod tests {
             "hint: `cagents work snapshots --project notes --limit 0` lists them all"
         );
         assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 60);
-        assert_eq!(output.data["snapshots"][0]["refname"], "stash@{59}");
+        assert_eq!(output.data["snapshots"][59]["refname"], "stash@{59}");
         assert!(output.data.get("omitted").is_none());
 
         let output = snapshots_output(snapshots, Some(5), "cagents work snapshots", 0);

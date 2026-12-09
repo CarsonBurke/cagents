@@ -149,10 +149,20 @@ pub(super) fn execute_with_context(
     })
 }
 
-/// The command that lists a page like the one `command` asks for, with its
-/// page size where it is not the default, for a hint to add its cursor to,
-/// such as "cagents automation history 0f3c… --limit 50"; and that page
-/// size. Empty for a command that lists nothing.
+/// The page a listing given `--limit` reads: that many, or a page as long
+/// as its output's reader wants by default.
+fn page(limit: Option<usize>) -> usize {
+    limit.unwrap_or(if super::human_output() {
+        super::budget::DEFAULT_ROWS
+    } else {
+        cagents::control::grammar::automations::JSON_PAGE
+    })
+}
+
+/// The command that lists a page like the one `command` asks for, with the
+/// `--limit` it was given, for a hint to add its cursor to, such as
+/// "cagents automation history 0f3c… --limit 50"; and that page's size.
+/// Empty for a command that lists nothing.
 fn again(command: &AutomationCommand, program: &str) -> (String, usize) {
     let (listing, limit) = match command {
         AutomationCommand::List { limit, .. } => ("list".to_owned(), *limit),
@@ -164,10 +174,10 @@ fn again(command: &AutomationCommand, program: &str) -> (String, usize) {
         _ => return (String::new(), 0),
     };
     let mut again = format!("{program} automation {listing}");
-    if limit != super::budget::DEFAULT_ROWS {
+    if let Some(limit) = limit {
         again.push_str(&format!(" --limit {limit}"));
     }
-    (again, limit)
+    (again, page(limit))
 }
 
 fn now_ms() -> u64 {
@@ -427,9 +437,13 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 definition: read_definition(&definition)?,
             },
         ),
-        AutomationCommand::List { after, limit } => {
-            ("automation.list", Request::List { after, limit })
-        }
+        AutomationCommand::List { after, limit } => (
+            "automation.list",
+            Request::List {
+                after,
+                limit: page(limit),
+            },
+        ),
         AutomationCommand::Show { id } => ("automation.show", Request::Show { id }),
         AutomationCommand::Edit {
             id,
@@ -485,9 +499,14 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         AutomationCommand::Cancel { id, firing } => {
             ("automation.cancel", Request::Cancel { id, firing })
         }
-        AutomationCommand::Audit { id, before, limit } => {
-            ("automation.audit", Request::Audit { id, before, limit })
-        }
+        AutomationCommand::Audit { id, before, limit } => (
+            "automation.audit",
+            Request::Audit {
+                id,
+                before,
+                limit: page(limit),
+            },
+        ),
         AutomationCommand::History {
             id,
             before_ms,
@@ -500,7 +519,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 before: before_ms
                     .zip(before_id)
                     .map(|(created_ms, id)| HistoryCursor { created_ms, id }),
-                limit,
+                limit: page(limit),
             },
         ),
         AutomationCommand::Run { firing } => ("automation.run", Request::ShowFiring { id: firing }),
