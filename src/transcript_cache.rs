@@ -24,6 +24,92 @@ pub struct Usage {
     pub bytes: u64,
 }
 
+pub fn disk_root() -> Option<PathBuf> {
+    crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join("transcript-caches"))
+}
+
+/// Both the daemon and its retained helpers can create stores. Avoid changing
+/// directory metadata on every open, and refuse a substituted cache root.
+#[cfg(feature = "host")]
+pub fn prepare_disk_root(root: &Path) -> io::Result<PathBuf> {
+    let (parent, _) = disk_root_parts(root)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let root = resolve_disk_root(root)?;
+    match validate_disk_root(&root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            crate::secure_file::prepare_private_directory(&root)?;
+        }
+        result => result?,
+    }
+    Ok(root)
+}
+
+fn disk_root_parts(root: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
+    root.parent()
+        .zip(root.file_name())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid transcript cache path"))
+}
+
+fn resolve_disk_root(root: &Path) -> io::Result<PathBuf> {
+    let (parent, name) = disk_root_parts(root)?;
+    // Respect a user-selected cache home on another volume, while checking
+    // the app-owned transcript directory itself without following a symlink.
+    Ok(fs::canonicalize(parent)?.join(name))
+}
+
+fn validate_disk_root(root: &Path) -> io::Result<()> {
+    crate::secure_file::reject_symlink_components(root)?;
+    crate::secure_file::validate_owned_directory(root)?;
+    if fs::symlink_metadata(root)?.mode() & 0o777 != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "transcript cache directory must have mode 0700",
+        ));
+    }
+    Ok(())
+}
+
+pub fn disk_usage(root: &Path) -> io::Result<Usage> {
+    with_disk_root(root, usage)
+}
+
+fn with_disk_root(root: &Path, scan: impl FnOnce(&Path) -> io::Result<Usage>) -> io::Result<Usage> {
+    match resolve_disk_root(root).and_then(|root| {
+        validate_disk_root(&root)?;
+        Ok(root)
+    }) {
+        Ok(root) => scan(&root),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Usage::default()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "host")]
+pub fn sweep_disk() -> io::Result<Usage> {
+    if crate::test_binary::is_test_binary() {
+        return Ok(Usage::default());
+    }
+    let root = disk_root().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no per-user transcript cache directory",
+        )
+    })?;
+    sweep_disk_at(&root)
+}
+
+#[cfg(feature = "host")]
+fn sweep_disk_at(root: &Path) -> io::Result<Usage> {
+    // Every disk store takes a lease before opening SQLite. The creation gate
+    // also makes a directory left by a crash before lease creation safe to reap.
+    with_disk_root(root, |root| {
+        sweep_at(root, None, std::time::SystemTime::now())
+    })
+}
+
 #[cfg(feature = "host")]
 fn private_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
@@ -202,21 +288,26 @@ pub(crate) const ORPHANED_JOURNAL_RETENTION: std::time::Duration =
 
 #[cfg(feature = "host")]
 fn sweep_with_procfs(root: &Path, proc_root: &Path) -> io::Result<Usage> {
-    sweep_at(root, proc_root, std::time::SystemTime::now())
+    sweep_at(root, Some(proc_root), std::time::SystemTime::now())
 }
 
 #[cfg(feature = "host")]
-fn sweep_at(root: &Path, proc_root: &Path, now: std::time::SystemTime) -> io::Result<Usage> {
+fn sweep_at(
+    root: &Path,
+    proc_root: Option<&Path>,
+    now: std::time::SystemTime,
+) -> io::Result<Usage> {
     let _gate = crate::instance::owned_file_lock(
         private_file(&root.join("transcript-cache.lock"))?,
         libc::LOCK_EX,
     )?;
     let directories = cache_directories(root)?;
-    let legacy_open = if directories.iter().any(|path| !path.join(LEASE).exists()) {
-        // Failure is conservative: leave legacy caches for a later startup.
-        legacy_open_directories(root, proc_root).ok()
-    } else {
-        Some(Default::default())
+    let legacy_open = match proc_root {
+        Some(proc_root) if directories.iter().any(|path| !path.join(LEASE).exists()) => {
+            // Failure is conservative: leave legacy caches for a later startup.
+            legacy_open_directories(root, proc_root).ok()
+        }
+        _ => Some(Default::default()),
     };
     let mut removed = Usage::default();
     for directory in directories {
@@ -274,6 +365,86 @@ fn sweep_at(root: &Path, proc_root: &Path, now: std::time::SystemTime) -> io::Re
 #[cfg(all(test, feature = "host"))]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn disk_path_uses_the_instance_xdg_cache_home() {
+        const EXPECTED: &str = "CAGENTS_TEST_TRANSCRIPT_CACHE_PATH";
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            let root = disk_root().unwrap();
+            assert_eq!(root, PathBuf::from(expected));
+            assert!(!root.exists(), "resolving a path must not create it");
+            return;
+        }
+        let paths = tempfile::tempdir().unwrap();
+        let cache = paths.path().join("cache");
+        for name in ["", "transcripts-fixture"] {
+            let namespace = if crate::instance::IS_DEVELOPMENT && !name.is_empty() {
+                format!("{}-{name}", crate::instance::STORAGE_NAME)
+            } else {
+                crate::instance::STORAGE_NAME.to_owned()
+            };
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(crate::instance::DEVELOPMENT_INSTANCE_ENV, name)
+                .env("XDG_CACHE_HOME", &cache)
+                .env("XDG_RUNTIME_DIR", paths.path().join("runtime"))
+                .env(EXPECTED, cache.join(namespace).join("transcript-caches"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+    }
+
+    #[test]
+    fn disk_sweep_preserves_leases_and_reclaims_incomplete_creations() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("transcript-caches");
+        assert_eq!(sweep_disk_at(&root).unwrap().count, 0);
+        assert!(!root.exists());
+        prepare_disk_root(&root).unwrap();
+        assert_eq!(root.metadata().unwrap().mode() & 0o777, 0o700);
+
+        let (live, lease) = create(&root).unwrap();
+        let (abandoned, abandoned_lease) = create(&root).unwrap();
+        fs::write(abandoned.join("transcript.sqlite-wal"), b"stale").unwrap();
+        drop(abandoned_lease);
+        let incomplete = root.join(format!("chat-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&incomplete).unwrap();
+
+        let removed = sweep_disk_at(&root).unwrap();
+        assert_eq!((removed.count, removed.bytes), (2, 5));
+        assert!(!abandoned.exists());
+        assert!(!incomplete.exists());
+        assert!(live.exists());
+        drop(lease);
+        assert_eq!(sweep_disk_at(&root).unwrap().count, 1);
+
+        let alias = parent.path().join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        assert!(prepare_disk_root(&alias).is_err());
+        assert!(sweep_disk_at(&alias).is_err());
+        assert!(root.exists());
+
+        let other_base = parent.path().join("other-base");
+        fs::create_dir(&other_base).unwrap();
+        let cache_base = parent.path().join("cache-base");
+        std::os::unix::fs::symlink(&other_base, &cache_base).unwrap();
+        let through_alias = cache_base.join("transcript-caches");
+        let physical = prepare_disk_root(&through_alias).unwrap();
+        assert_eq!(
+            physical,
+            other_base.canonicalize().unwrap().join("transcript-caches")
+        );
+        let (orphan, lease) = create(&physical).unwrap();
+        drop(lease);
+        assert_eq!(sweep_disk_at(&through_alias).unwrap().count, 1);
+        assert!(!orphan.exists());
+    }
 
     #[test]
     fn sweep_reclaims_orphans_and_preserves_live_and_legacy_open_caches() {

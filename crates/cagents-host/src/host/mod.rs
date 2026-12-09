@@ -801,19 +801,7 @@ fn collect_runtime_directory(
     first: bool,
 ) {
     if !first {
-        match service::attempt("transcript cache cleanup", || {
-            crate::transcript_cache::sweep(root).map_err(|error| error.to_string())
-        }) {
-            Ok(usage) if usage.count > 0 => tracing::info!(
-                caches = usage.count,
-                bytes = usage.bytes,
-                "reclaimed transcript caches"
-            ),
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, "transcript cache cleanup was refused; evidence preserved")
-            }
-        }
+        collect_transcript_caches(root);
     }
     match service::attempt("retired actor receipt compaction", || {
         chat::retained_actor::compact_retired_receipts(&host)
@@ -858,6 +846,36 @@ fn collect_runtime_directory(
             }
             Ok(None) => {}
             Err(error) => tracing::warn!(%error, "worktree view compaction did not finish"),
+        }
+    }
+}
+
+fn collect_transcript_caches(runtime_root: &std::path::Path) {
+    // Also sweep the old layout. A previous daemon's live helper can still
+    // own its tmpfs transcript and journal until it retires.
+    for (storage, result) in [
+        (
+            "runtime",
+            service::attempt("runtime chat cache cleanup", || {
+                crate::transcript_cache::sweep(runtime_root).map_err(|error| error.to_string())
+            }),
+        ),
+        (
+            "disk",
+            service::attempt("disk transcript cache cleanup", || {
+                crate::transcript_cache::sweep_disk().map_err(|error| error.to_string())
+            }),
+        ),
+    ] {
+        match result {
+            Ok(usage) if usage.count > 0 => tracing::info!(
+                storage,
+                caches = usage.count,
+                bytes = usage.bytes,
+                "reclaimed chat caches"
+            ),
+            Ok(_) => {}
+            Err(error) => tracing::warn!(storage, %error, "chat cache cleanup was refused"),
         }
     }
 }
@@ -1315,10 +1333,7 @@ fn initialize_serving_host(
         state.notifications = Some(broker.handle());
         state.mobile_relay = broker.mobile_relay();
     }
-    // Cache sweeps preserve unretired helper journals and live Store leases.
-    if let Err(error) = crate::transcript_cache::sweep(&paths.directory) {
-        tracing::warn!(%error, "transcript cache cleanup was refused; evidence preserved");
-    }
+    collect_transcript_caches(&paths.directory);
     if let Err(error) = daemon::codex_temp::sweep() {
         tracing::warn!(%error, "stale Codex temporary directories could not be swept");
     }

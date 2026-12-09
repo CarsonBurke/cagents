@@ -895,7 +895,7 @@ impl LocalHandle {
         mut spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
-        store: Store,
+        mut store: Store,
         source: super::Session,
         notify: impl Fn(Update, Option<String>) + Send + Sync + 'static,
         observer: RetainedObserver,
@@ -909,7 +909,7 @@ impl LocalHandle {
             &spec.arguments,
             |name| spec.environment.get(name).map(std::ffi::OsString::from),
         )?;
-        super::protocol::claude::apply_spawn_attribution(&mut spec, store.directory());
+        super::protocol::claude::apply_spawn_attribution(&mut spec, store.retained_directory()?);
         let confirmed_session = Arc::new(Mutex::new(None));
         let followed = confirmed_session.clone();
         Self::start_with_scope(

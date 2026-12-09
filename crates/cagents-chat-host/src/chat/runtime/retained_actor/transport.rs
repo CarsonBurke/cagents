@@ -3854,8 +3854,8 @@ impl Server {
         let environment = crate::terminal_ipc::ChatExecutionEnvironment(spec.environment.clone());
         let initial = spec_and_adapter.1.initialize()?;
         let mut initial = initial;
-        let store = super::super::preflight(spec, &mut initial)?;
-        let journal = Arc::new(Mutex::new(Journal::open(store.directory())?));
+        let mut store = super::super::preflight(spec, &mut initial)?;
+        let journal = Arc::new(Mutex::new(Journal::open(store.retained_directory()?)?));
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let published = changed.clone();
         let watcher = Arc::new(push::Watcher::default());
