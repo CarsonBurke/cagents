@@ -24,6 +24,12 @@ pub struct Usage {
     pub bytes: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct CacheUsage {
+    pub directories: Usage,
+    pub databases: Usage,
+}
+
 pub fn disk_root() -> Option<PathBuf> {
     crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join("transcript-caches"))
 }
@@ -72,17 +78,20 @@ fn validate_disk_root(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub fn disk_usage(root: &Path) -> io::Result<Usage> {
+pub(crate) fn disk_usage(root: &Path) -> io::Result<CacheUsage> {
     with_disk_root(root, usage)
 }
 
-fn with_disk_root(root: &Path, scan: impl FnOnce(&Path) -> io::Result<Usage>) -> io::Result<Usage> {
+fn with_disk_root<T: Default>(
+    root: &Path,
+    scan: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
     match resolve_disk_root(root).and_then(|root| {
         validate_disk_root(&root)?;
         Ok(root)
     }) {
         Ok(root) => scan(&root),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Usage::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(T::default()),
         Err(error) => Err(error),
     }
 }
@@ -199,23 +208,37 @@ fn cache_directories(root: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Never follows symlinks and never opens SQLite or contacts a daemon.
-pub fn usage(root: &Path) -> io::Result<Usage> {
-    let mut usage = Usage::default();
+pub(crate) fn usage(root: &Path) -> io::Result<CacheUsage> {
+    let mut usage = CacheUsage::default();
     for directory in cache_directories(root)? {
         let entries = match fs::read_dir(directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        usage.count += 1;
+        usage.directories.count += 1;
         for entry in entries {
-            let metadata = match fs::symlink_metadata(entry?.path()) {
+            let entry = entry?;
+            let metadata = match fs::symlink_metadata(entry.path()) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            if metadata.is_file() {
-                usage.bytes = usage.bytes.saturating_add(metadata.len());
+            if !metadata.is_file() {
+                continue;
+            }
+            usage.directories.bytes = usage.directories.bytes.saturating_add(metadata.len());
+            match entry.file_name().to_str() {
+                Some("transcript.sqlite") => {
+                    usage.databases.count += 1;
+                    usage.databases.bytes = usage.databases.bytes.saturating_add(metadata.len());
+                }
+                Some(
+                    "transcript.sqlite-wal" | "transcript.sqlite-shm" | "transcript.sqlite-journal",
+                ) => {
+                    usage.databases.bytes = usage.databases.bytes.saturating_add(metadata.len());
+                }
+                _ => {}
             }
         }
     }
@@ -481,7 +504,7 @@ mod tests {
             1
         );
         assert!(!legacy.exists());
-        assert_eq!(usage(root.path()).unwrap().count, 1);
+        assert_eq!(usage(root.path()).unwrap().directories.count, 1);
         drop(lease);
     }
 
@@ -632,7 +655,7 @@ mod tests {
         )
         .unwrap();
         fs::create_dir(root.path().join("chat-not-a-uuid")).unwrap();
-        assert_eq!(usage(root.path()).unwrap().count, 0);
+        assert_eq!(usage(root.path()).unwrap().directories.count, 0);
         assert_eq!(sweep(root.path()).unwrap().count, 0);
         assert!(unrelated.path().join("keep").exists());
     }
@@ -643,7 +666,7 @@ mod usage_tests {
     use super::*;
 
     #[test]
-    fn usage_counts_cache_directories_and_their_direct_regular_files() {
+    fn usage_counts_transcript_databases_separately_from_other_cache_files() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         fs::write(outside.path().join("payload"), b"outside").unwrap();
@@ -652,9 +675,15 @@ mod usage_tests {
             .join(format!("chat-{}", uuid::Uuid::from_u128(1)));
         fs::create_dir(&cache).unwrap();
         fs::write(cache.join("transcript.sqlite"), b"abc").unwrap();
+        fs::write(cache.join("transcript.sqlite-wal"), b"de").unwrap();
+        fs::write(cache.join("actor-journal.sqlite"), b"f").unwrap();
         fs::create_dir(cache.join("nested")).unwrap();
         fs::write(cache.join("nested/file"), b"not direct").unwrap();
-        std::os::unix::fs::symlink(outside.path().join("payload"), cache.join("link")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("payload"),
+            cache.join("transcript.sqlite-shm"),
+        )
+        .unwrap();
         std::os::unix::fs::symlink(
             outside.path(),
             root.path()
@@ -663,6 +692,10 @@ mod usage_tests {
         .unwrap();
         fs::create_dir(root.path().join("chat-not-a-uuid")).unwrap();
         let observed = usage(root.path()).unwrap();
-        assert_eq!((observed.count, observed.bytes), (1, 3));
+        assert_eq!(
+            (observed.directories.count, observed.directories.bytes),
+            (1, 6)
+        );
+        assert_eq!((observed.databases.count, observed.databases.bytes), (1, 5));
     }
 }
