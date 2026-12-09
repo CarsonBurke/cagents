@@ -496,15 +496,41 @@ fn prose_keeps_explicit_pull_request_mentions() {
 
 #[test]
 fn a_hash_number_after_a_multibyte_character_is_read_without_panicking() {
-    // A dash, accent or ideograph right before `#` is outside any token.
+    // A dash or ideograph right before `#` ends the word before it, as the
+    // chat reads it; an accented letter joins it.
     let text = "Four PRs are finished (#1084–#1090).\n\
         Café#12, 日本#13 and up/r#14 — #15.";
     assert_eq!(
         of(&prose(text)),
         vec![
             (key("up", "r", 14), Relation::Mentioned),
+            (bare(13, &[("up", "r")]), Relation::Mentioned),
             (bare(15, &[("up", "r")]), Relation::Mentioned),
             (bare(1084, &[("up", "r")]), Relation::Mentioned),
+            (bare(1090, &[("up", "r")]), Relation::Mentioned),
+        ]
+    );
+}
+
+/// Every reference the chat links is one the daemon asks about, however
+/// Markdown sets it: in emphasis, quotes or a run.
+#[test]
+fn a_reference_the_chat_links_is_a_mention() {
+    let text = "- **#12**: stacked on _#13_, ~~#14~~ and \"#15\".\n\
+        - #16, #17 and #18 (#19); **acme/tools#20**.\n\
+        Not `#21`, abc#22, #23abc or #24.5.";
+    assert_eq!(
+        of(&prose(text)),
+        vec![
+            (key("acme", "tools", 20), Relation::Mentioned),
+            (bare(12, &[("acme", "tools")]), Relation::Mentioned),
+            (bare(13, &[("acme", "tools")]), Relation::Mentioned),
+            (bare(14, &[("acme", "tools")]), Relation::Mentioned),
+            (bare(15, &[("acme", "tools")]), Relation::Mentioned),
+            (bare(16, &[("acme", "tools")]), Relation::Mentioned),
+            (bare(17, &[("acme", "tools")]), Relation::Mentioned),
+            (bare(18, &[("acme", "tools")]), Relation::Mentioned),
+            (bare(19, &[("acme", "tools")]), Relation::Mentioned),
         ]
     );
 }
