@@ -1,8 +1,8 @@
 #!/bin/sh
 # The native-evidence fixture's `xdg-open`, ahead of the system's on the
 # app's PATH and registered as the fixture desktop's web handler for the
-# OpenURI portal. It records what would have opened in
-# $FIXTURE/state/opened-urls, one per line.
+# OpenURI portal. It records what would have opened, a link or a local
+# path, in $FIXTURE/state/opened-urls, one per line.
 set -eu
 . "$(dirname -- "$(readlink -f -- "$0")")/lib/fixture-home.sh"
 require_fixture_home HOME

@@ -1,7 +1,7 @@
 //! Hands files, folders and URLs to the desktop: through the freedesktop
-//! file manager interface and portals on Linux, and through `open(1)` on
-//! macOS, which reveals an item selected in Finder and opens anything else
-//! with its default application.
+//! file manager interface, the OpenURI portal and `xdg-open` on Linux, and
+//! through `open(1)` on macOS, which reveals an item selected in Finder and
+//! opens anything else with its default application.
 use std::{future::Future, path::Path, process::Stdio};
 
 #[cfg(target_os = "linux")]
@@ -17,7 +17,23 @@ pub enum RevealOutcome {
 }
 
 pub async fn reveal(path: &Path) -> Result<RevealOutcome, String> {
-    reveal_with(path, show_item, open_system_url).await
+    reveal_with(path, show_item, open_folder).await
+}
+
+/// Opens a folder in the file manager. Linux runs the opener directly:
+/// [`open_system_url`] reveals some local items, which comes back here.
+#[cfg(target_os = "linux")]
+async fn open_folder(url: Url) -> Result<(), String> {
+    let mut opener = tokio::process::Command::new(FOLDER_OPENER);
+    opener.arg(url.as_str());
+    run_opener(opener)
+        .await
+        .map_err(|failure| format!("system opener {}", failure.message))
+}
+
+#[cfg(target_os = "macos")]
+async fn open_folder(url: Url) -> Result<(), String> {
+    open_system_url(url).await
 }
 
 #[cfg(target_os = "linux")]
@@ -170,7 +186,7 @@ pub async fn open_system_url(url: Url) -> Result<(), String> {
 /// a plain folder opens in Finder; and any other local item, scripts and
 /// bundles among them, is only selected in Finder, to be opened deliberately.
 /// Other schemes are refused: an `ssh:`, `x-apple.` or application link can
-/// act without asking. Linux leaves this to the portal, which asks.
+/// act without asking. Linux takes the same care with local items.
 ///
 /// The item is classified, then opened: an agent that replaced a plain
 /// folder with an application bundle in between would have Finder open
@@ -259,8 +275,27 @@ async fn macos_open(url: &Url) -> Result<MacosOpen, String> {
     })
 }
 
+/// Opens `url` with the desktop's default application without running
+/// anything the person did not choose to run.
+///
+/// Web and other links go to the OpenURI portal, which may ask which
+/// application to use, and to `xdg-open` when the portal cannot take them.
+/// The portal refuses `file:` URIs in that method, so local items skip it:
+/// a folder opens in the file manager, and a file opens in the application
+/// its kind names, unless it could run, which an agent's file can do without
+/// anyone being asked. An executable file, or a kind whose usual handler runs
+/// it ([`RUNNABLE_EXTENSIONS`]), is only selected in the file manager, to be
+/// opened deliberately, as macOS does.
 #[cfg(target_os = "linux")]
 async fn open_system_url_tracked(url: Url) -> Result<(), OpenFailure> {
+    if url.scheme() == "file" {
+        return open_local_item(
+            &url,
+            tokio::process::Command::new("xdg-open"),
+            |path| async move { reveal(&path).await },
+        )
+        .await;
+    }
     let portal_result = async {
         let request = ashpd::desktop::open_uri::OpenFileRequest::default()
             .send_uri(&url)
@@ -275,6 +310,87 @@ async fn open_system_url_tracked(url: Url) -> Result<(), OpenFailure> {
         Err(error) => {
             fallback_from_portal(&url, error, tokio::process::Command::new("xdg-open")).await
         }
+    }
+}
+
+/// Kinds whose usual Linux handlers run the file rather than show it:
+/// desktop entries, Windows programs and shortcuts under Wine, Java
+/// archives and Web Start files, and AppImages.
+#[cfg(target_os = "linux")]
+const RUNNABLE_EXTENSIONS: &[&str] = &[
+    "appimage", "bat", "cmd", "com", "desktop", "exe", "jar", "jnlp", "lnk", "msi", "pif", "scr",
+];
+
+/// How [`open_system_url`] hands a local item to the Linux desktop.
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum LinuxOpen {
+    Open(std::path::PathBuf),
+    Reveal(std::path::PathBuf),
+}
+
+#[cfg(target_os = "linux")]
+async fn linux_open(url: &Url) -> Result<LinuxOpen, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = url
+        .to_file_path()
+        .map_err(|_| "Could not open a link to another computer's file".to_owned())?;
+    // The opener follows a symbolic link, so what it leads to is what is
+    // classified and opened.
+    let path = tokio::fs::canonicalize(&path)
+        .await
+        .map_err(|error| format!("Could not open the item: {error}"))?;
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|error| format!("Could not open the item: {error}"))?;
+    if metadata.is_dir() {
+        return Ok(LinuxOpen::Open(path));
+    }
+    let runnable = metadata.permissions().mode() & 0o111 != 0
+        || !metadata.is_file()
+        || path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                RUNNABLE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str())
+            });
+    Ok(if runnable {
+        LinuxOpen::Reveal(path)
+    } else {
+        LinuxOpen::Open(path)
+    })
+}
+
+/// Opens a local item with `opener`, or has `select` show it in its folder.
+#[cfg(target_os = "linux")]
+async fn open_local_item<S, SF>(
+    url: &Url,
+    mut opener: tokio::process::Command,
+    select: S,
+) -> Result<(), OpenFailure>
+where
+    S: FnOnce(std::path::PathBuf) -> SF,
+    SF: Future<Output = Result<RevealOutcome, String>>,
+{
+    let presented = SanitizedLocation::from(url);
+    let failed = |message| OpenFailure {
+        message: format!("could not open {presented}: {message}"),
+        may_have_opened: false,
+    };
+    match linux_open(url).await.map_err(&failed)? {
+        LinuxOpen::Open(path) => {
+            // A canonical path is absolute, so it cannot read as an option.
+            opener.arg(path);
+            run_opener(opener).await.map_err(|failure| OpenFailure {
+                message: format!(
+                    "could not open {presented}; system opener {}",
+                    failure.message
+                ),
+                ..failure
+            })
+        }
+        LinuxOpen::Reveal(path) => select(path).await.map(drop).map_err(failed),
     }
 }
 
@@ -339,7 +455,7 @@ async fn open_system_url_with_opener_tracked(
     mut opener: tokio::process::Command,
 ) -> Result<(), OpenFailure> {
     let presented = SanitizedLocation::from(url);
-    // Linux reaches the opener only after the portal failed.
+    // Linux reaches the opener with a link only after the portal failed.
     let failed = if cfg!(target_os = "linux") {
         "desktop portal could not open"
     } else {
@@ -389,7 +505,7 @@ mod tests {
         use ashpd::zbus::Message;
 
         let root = tempfile::tempdir().unwrap();
-        let url = Url::from_file_path(root.path().join("cached.pdf")).unwrap();
+        let url = Url::parse("https://example.test/page").unwrap();
         let call = Message::method_call("/org/freedesktop/portal/desktop", "OpenURI")
             .unwrap()
             .build(&())
@@ -406,6 +522,85 @@ mod tests {
                 .unwrap_err();
             assert_eq!(failure.may_have_opened(), may_have_opened);
         }
+    }
+
+    /// Local items never reach the portal, which refuses `file:` URIs: a
+    /// folder or document goes to the opener, by the path it resolves to,
+    /// and anything that could run is only selected.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn local_items_open_directly_unless_they_could_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let write = |name: &str, mode: u32| {
+            let path = root_path.join(name);
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let notes = write("notes #1.md", 0o644);
+        let script = write("build.sh", 0o755);
+        let launcher = write("Start.desktop", 0o644);
+        let archive = write("tool.JAR", 0o600);
+        let folder = root_path.join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let link = root_path.join("link.png");
+        std::os::unix::fs::symlink(&script, &link).unwrap();
+        let log = root_path.join("opened");
+
+        for (item, opened, revealed) in [
+            (&notes, Some(&notes), None),
+            (&folder, Some(&folder), None),
+            (&script, None, Some(&script)),
+            (&launcher, None, Some(&launcher)),
+            (&archive, None, Some(&archive)),
+            // A link is judged by what it leads to, whatever its own name.
+            (&link, None, Some(&script)),
+        ] {
+            let _ = std::fs::remove_file(&log);
+            let mut opener = tokio::process::Command::new("/bin/sh");
+            opener
+                .args(["-c", "printf '%s' \"$1\" > \"$LOG\"", "test-opener"])
+                .env("LOG", &log);
+            let selected = std::sync::Mutex::new(None);
+            open_local_item(&Url::from_file_path(item).unwrap(), opener, |path| {
+                *selected.lock().unwrap() = Some(path);
+                async { Ok(RevealOutcome::Selected) }
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&log)
+                    .ok()
+                    .map(std::path::PathBuf::from)
+                    .as_ref(),
+                opened,
+                "{item:?}"
+            );
+            assert_eq!(
+                selected.into_inner().unwrap().as_ref(),
+                revealed,
+                "{item:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_missing_local_item_is_a_definite_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let url = Url::from_file_path(root.path().join("gone.txt")).unwrap();
+        let opener = tokio::process::Command::new(root.path().join("missing-opener"));
+        // Revealing reports success, so only a refusal can fail here.
+        let failure = open_local_item(&url, opener, |_| {
+            std::future::ready(Ok(RevealOutcome::Selected))
+        })
+        .await
+        .unwrap_err();
+        assert!(!failure.may_have_opened());
+        assert!(failure.into_message().contains("could not open"));
     }
 
     #[tokio::test]
