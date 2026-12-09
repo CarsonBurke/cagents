@@ -339,13 +339,15 @@ def memory_blockers(peak, slice_memory, outstanding=None):
                 with open(slice_memory) as file:
                     current = int(file.read())
                 # Page cache the slice's builds left inactive is what the
-                # cache trimmer drops once the slice nears its cap, so only
-                # what it keeps, its headroom, counts against the cap.
+                # cache trimmer drops once the slice nears its cap, down to
+                # its target, so only what it keeps there counts against
+                # the cap: past that target it trims nothing, and the
+                # kernel's own reclaim at the cap would swap builds out.
                 with contextlib.suppress(FileNotFoundError, StopIteration):
                     with open(os.path.join(os.path.dirname(slice_memory), "memory.stat")) as file:
                         inactive = next(int(line.split()[1]) for line in file
                                         if line.startswith("inactive_file "))
-                    current -= min(current, max(0, inactive - RECLAIM_HEADROOM))
+                    current -= min(current, max(0, inactive - RECLAIM_HEADROOM - RECLAIM_SLACK))
             except FileNotFoundError:
                 # Not started yet, under a user manager whose cgroup is where
                 # it is looked for; elsewhere the slice is not known.

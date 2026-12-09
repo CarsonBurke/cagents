@@ -864,8 +864,8 @@ reservations for other admitted builds must fit in `MemAvailable` less
 8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
 over 10 seconds) must be at most 1%. Both limits leave out reclaimable
 cache: `MemAvailable` already counts it as available, and the slice's charge
-counts its inactive page cache only up to the 2 GiB the cache trimmer below
-keeps under the cap, since the trimmer drops the rest as builds need it. So
+counts its inactive page cache only up to what the cache trimmer below
+keeps, 3 GiB, since the trimmer drops the rest as builds need it. So
 each admitted build is credited only with the memory reclaim cannot free,
 and the estimate measures the same: the maximum recent peak, for the same
 command kind and share count, of what reclaim could not free in a build's

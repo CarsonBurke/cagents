@@ -768,15 +768,15 @@ class ExtraShares(BuildHostFixture):
                 self.write(stat, "file 1\n")
                 self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)), {"memory_unavailable"})
 
-    def test_the_build_slice_counts_inactive_cache_only_up_to_the_trimmers_headroom(self):
+    def test_the_build_slice_credits_inactive_cache_the_trimmer_can_drop(self):
         current = self.root / "memory.current"
         budget = 32 * self.GiB
-        headroom = build_host.RECLAIM_HEADROOM
+        headroom = build_host.RECLAIM_HEADROOM + build_host.RECLAIM_SLACK
         self.write(current, str(budget - 2 * self.GiB))
         with unittest.mock.patch.object(build_host, "budget", return_value=budget), \
                 unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
             # Without the credit, 30 GiB charged leaves room for only 2 of
-            # the 4 GiB forecast: 2 GiB of inactive cache past the headroom fit it.
+            # the 4 GiB forecast: 2 GiB of inactive cache past the trimmer's target fit it.
             for inactive, expected in ((2 * self.GiB + headroom, set()),
                                        (2 * self.GiB + headroom - 1, {"slice_memory"})):
                 with self.subTest(inactive=inactive):
