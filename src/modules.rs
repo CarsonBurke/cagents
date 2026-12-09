@@ -95,6 +95,7 @@ pub mod layout_metrics;
 pub mod lineage_birth;
 pub mod linear;
 pub mod location;
+pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;
 pub mod notifications;
