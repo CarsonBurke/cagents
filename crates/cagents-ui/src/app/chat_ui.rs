@@ -36,7 +36,10 @@ const WORKSPACE_HOLDS_CHANGE: &str =
 /// What Enter and Send say while the shared workspace holds a first
 /// message back.
 const WORKSPACE_REFUSAL: &str = "The conversation can start once the shared workspace is ready. Try sending then; your message is kept.";
-const STALE_COMPOSER: &str = "The composer has changed. Check your draft and try again.";
+const STALE_COMPOSER: &str =
+    "This draft changed before it could be sent. Check it and send it again.";
+pub(super) const DIALOG_OPEN_REFUSAL: &str =
+    "Close or answer the open dialog first, then send again.";
 const FIRST_MESSAGE_PENDING: &str =
     "Your first message is still being sent. Send this one after it.";
 const STARTING_REFUSAL: &str =
@@ -10835,7 +10838,16 @@ impl Cagents {
         };
         match self.select_chat_draft_account(target, &account, false) {
             Ok(task) => task,
-            Err((_, note)) => {
+            Err((reason, note)) => {
+                let note = match reason {
+                    SendRefusal::Starting => {
+                        "This conversation is already starting, so its account can't be changed now. Your draft is kept.".into()
+                    }
+                    SendRefusal::StaleComposer => {
+                        "This draft changed before the account could be changed. Check it and choose the account again.".into()
+                    }
+                    _ => note,
+                };
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.note_attempt(note);
                 }
@@ -14699,7 +14711,20 @@ impl Cagents {
             return true;
         }
         if self.chat_runtime(target).is_none() {
-            let _ = self.decline_send(target, SendRefusal::StaleComposer, STALE_COMPOSER);
+            // A second press aimed at the composer a successful Send just
+            // replaced, such as a double press handled together, has
+            // nothing to warn about: its message went. Only a draft still
+            // waiting in the card's current composer is worth a word.
+            let current_holds_draft = !self.chat_start_pending(target.card)
+                && matches!(
+                    self.cards.get(&target.card),
+                    Some(CardRuntime::Chat(runtime)) if runtime.composer_has_draft()
+                );
+            if current_holds_draft {
+                let _ = self.decline_send(target, SendRefusal::StaleComposer, STALE_COMPOSER);
+            } else {
+                SendRefusal::StaleComposer.record(target.card, target.generation);
+            }
             return true;
         }
         false
@@ -16588,19 +16613,38 @@ impl Cagents {
         }
         runtime.draft_permission.checking_start = None;
         let same_permission = runtime.chosen_permission_mode() == Some(shown.as_str());
-        if self.refuse_chat_for_deleting_card(target.card) {
-            return Task::none();
+        if let Some(reason) = self.deleting_card_reason(target.card) {
+            return self.decline_send(
+                target,
+                SendRefusal::WorkspaceRemoving,
+                format!("{reason} This conversation can't start there."),
+            );
         }
         if self.pane_transfer_pending(target.card) {
             return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
         }
-        if !same_permission
-            || self.chat_start_pending(target.card)
-            || !self.draft_start_source_matches(&checkpoint)
+        if self.chat_start_pending(target.card) {
+            let (reason, note) = self
+                .chat_send_refusal(target)
+                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+            return self.decline_send(target, reason, note);
+        }
+        if self.modal_is_open() {
+            return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
+        }
+        if self.workspace_holds_chat_start(target.card) {
+            return self.decline_send(target, SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL);
+        }
+        if !same_permission {
+            return self.decline_send(
+                target,
+                SendRefusal::PermissionModeChanged,
+                "The permission mode changed during the device's permission check. Review it and send again.",
+            );
+        }
+        if !self.draft_start_source_matches(&checkpoint)
             || !self.draft_start_context_matches(&checkpoint)
             || !self.draft_start_message_matches(&checkpoint)
-            || self.workspace_holds_chat_start(target.card)
-            || self.modal_is_open()
         {
             return self.decline_send(
                 target,

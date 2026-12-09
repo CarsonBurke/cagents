@@ -2503,10 +2503,44 @@ fn a_send_from_a_replaced_composer_reports_where_it_stopped() {
         let notice = notices.next().expect("the stale Send is reported");
         assert_eq!(
             notice.notice.message,
-            "Couldn’t send from “Project chat”. The composer has changed. Check your draft and try again."
+            "Couldn’t send from “Project chat”. This draft changed before it could be sent. Check it and send it again."
         );
         assert_eq!(notice.repeats, 1);
         assert!(notices.next().is_none());
+    }
+}
+
+/// A second press aimed at the composer a successful Send replaced, such as
+/// a double press handled together, is recorded but says nothing: its
+/// message went, and the new composer holds nothing to send.
+#[test]
+fn a_repeated_send_after_the_message_went_stays_quiet() {
+    for control in [false, true] {
+        let mut peer = peer();
+        write(&mut peer.app, peer.card, "first prompt");
+        let sent = draft_runtime(&peer.app, peer.card).target;
+        drop(send(&mut peer));
+        assert!(
+            peer.app.chat_start_pending(peer.card),
+            "the first Send went"
+        );
+        peer.app.notices.clear();
+        peer.app.status = None;
+
+        assert_send_refusal(sent, SendRefusal::StaleComposer, "first prompt", || {
+            let action = if control {
+                Action::SubmitControl(sent, PromptMode::Send)
+            } else {
+                Action::Submit(sent, PromptMode::Send)
+            };
+            drop(peer.app.update(Message::ChatUi(action)));
+        });
+
+        assert!(peer.app.notices.recent().next().is_none());
+        assert!(peer.app.status.is_none());
+        if let Some(CardRuntime::Chat(runtime)) = peer.app.cards.get(&peer.card) {
+            assert!(runtime.composer_note().is_none());
+        }
     }
 }
 

@@ -19412,7 +19412,7 @@ impl Cagents {
                 let _ = self.decline_send(
                     target,
                     chat_ui::SendRefusal::DialogOpen,
-                    "Close or answer the open dialog first, then send again.",
+                    chat_ui::DIALOG_OPEN_REFUSAL,
                 );
             } else if let Some(card) = closing {
                 let me = self.pane_name(card);
