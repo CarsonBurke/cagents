@@ -2204,6 +2204,10 @@ fn parse_with<'a>(
     // Display math was just set apart from its paragraph, whose text resumes
     // after it on a line of its own.
     let mut after_display = false;
+    // A list item or quote has drawn nothing on its first line yet. A break
+    // there, such as a `<br>` opening the item, would leave the bullet or the
+    // quote bar beside an empty line, so it is dropped.
+    let mut opening_line = false;
 
     let inherited: Arc<HashMap<ReferenceLabel, Reference>> = match origin {
         Some(origin) => Arc::new(
@@ -2294,524 +2298,557 @@ fn parse_with<'a>(
 
     let parser = parser.into_offset_iter();
 
-    parser.filter_map(move |(event, source)| match event {
-        pulldown_cmark::Event::Start(tag) => match tag {
-            pulldown_cmark::Tag::Heading { level, .. } if !metadata => {
-                inline_heading = Some(level);
-                None
-            }
-            pulldown_cmark::Tag::Paragraph if !metadata => {
-                inline_heading = None;
-                after_display = false;
-                None
-            }
-            pulldown_cmark::Tag::Strong if !metadata => {
-                strong = true;
-                None
-            }
-            pulldown_cmark::Tag::Emphasis if !metadata => {
-                emphasis = true;
-                None
-            }
-            pulldown_cmark::Tag::Strikethrough if !metadata => {
-                strikethrough = true;
-                None
-            }
-            pulldown_cmark::Tag::Link { dest_url, id, .. } if !metadata => {
-                let definition = if id.is_empty() {
+    parser.filter_map(move |(event, source)| {
+        // Anything else drawn or opened on the first line, or the end of the
+        // item, quote or paragraph, leaves no empty line to avoid.
+        if !matches!(
+            event,
+            pulldown_cmark::Event::Start(
+                pulldown_cmark::Tag::Item
+                    | pulldown_cmark::Tag::BlockQuote(_)
+                    | pulldown_cmark::Tag::Paragraph
+            ) | pulldown_cmark::Event::TaskListMarker(_)
+                | pulldown_cmark::Event::Text(_)
+                | pulldown_cmark::Event::InlineHtml(_)
+                | pulldown_cmark::Event::SoftBreak
+                | pulldown_cmark::Event::HardBreak
+        ) {
+            opening_line = false;
+        }
+        match event {
+            pulldown_cmark::Event::Start(tag) => match tag {
+                pulldown_cmark::Tag::Heading { level, .. } if !metadata => {
+                    inline_heading = Some(level);
                     None
-                } else {
-                    let label = UniCase::new(id.into_string());
-                    RefCell::borrow_mut(&reference_labels).insert(label.clone());
-                    reference(external.as_deref(), &references, &label)
-                };
-                link = Some(definition.map_or_else(
-                    || Arc::from(dest_url.as_ref()),
-                    |reference| reference.destination.clone(),
-                ));
-                None
-            }
-            pulldown_cmark::Tag::Image {
-                dest_url,
-                title,
-                id,
-                ..
-            } if !metadata => {
-                if !spans.is_empty() {
-                    let text = spans.finish(true);
-                    RefCell::borrow_mut(&inline_items).push(match inline_heading {
-                        Some(level) => Item::Heading(level, text),
-                        None => Item::Paragraph(text),
-                    });
                 }
-                let definition = if id.is_empty() {
+                pulldown_cmark::Tag::Paragraph if !metadata => {
+                    inline_heading = None;
+                    after_display = false;
                     None
-                } else {
-                    let label = UniCase::new(id.into_string());
-                    RefCell::borrow_mut(&reference_labels).insert(label.clone());
-                    reference(external.as_deref(), &references, &label)
-                };
-                image = Some(definition.map_or_else(
-                    || (Arc::from(dest_url.as_ref()), title.into_string()),
-                    |reference| (reference.destination.clone(), reference.title.clone()),
-                ));
-                None
-            }
-            pulldown_cmark::Tag::List(first_item) if !metadata => {
-                // Blocks already set apart from a paragraph, such as display
-                // math, belong before the new scope, not in it.
-                let prev = if spans.is_empty() {
-                    flush_inline(state.borrow_mut(), &mut stack, source)
-                } else {
-                    produce(
-                        state.borrow_mut(),
-                        &mut stack,
-                        Item::Paragraph(spans.finish(true)),
-                        source,
-                    )
-                };
-
-                stack.push(Scope::List(List {
-                    start: first_item,
-                    bullets: Vec::new(),
-                }));
-
-                prev
-            }
-            pulldown_cmark::Tag::Item => {
-                after_display = false;
-                if let Some(Scope::List(list)) = stack.last_mut() {
-                    list.bullets.push(Bullet::Point { items: Vec::new() });
                 }
-
-                None
-            }
-            pulldown_cmark::Tag::BlockQuote(_kind) if !metadata => {
-                // Blocks already set apart from a paragraph, such as display
-                // math, belong before the new scope, not in it.
-                let prev = if spans.is_empty() {
-                    flush_inline(state.borrow_mut(), &mut stack, source)
-                } else {
-                    produce(
-                        state.borrow_mut(),
-                        &mut stack,
-                        Item::Paragraph(spans.finish(true)),
-                        source,
-                    )
-                };
-
-                stack.push(Scope::Quote(Vec::new()));
-
-                prev
-            }
-            pulldown_cmark::Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(language))
-                if !metadata =>
-            {
-                code_block = true;
-                code_language = (!language.is_empty()).then(|| language.into_string());
-
-                if spans.is_empty() {
+                pulldown_cmark::Tag::Strong if !metadata => {
+                    strong = true;
                     None
-                } else {
-                    produce(
-                        state.borrow_mut(),
-                        &mut stack,
-                        Item::Paragraph(spans.finish(true)),
-                        source,
-                    )
                 }
-            }
-            pulldown_cmark::Tag::MetadataBlock(_) => {
-                metadata = true;
-                None
-            }
-            pulldown_cmark::Tag::Table(alignment) => {
-                stack.push(Scope::Table {
-                    columns: Vec::with_capacity(alignment.len()),
-                    alignment,
-                    current: Vec::new(),
-                    rows: Vec::new(),
-                });
-
-                None
-            }
-            pulldown_cmark::Tag::TableHead => {
-                strong = true;
-                None
-            }
-            pulldown_cmark::Tag::TableRow => {
-                let Scope::Table { rows, .. } = stack.last_mut()? else {
-                    return None;
-                };
-
-                rows.push(Row { cells: Vec::new() });
-                None
-            }
-            _ => None,
-        },
-        pulldown_cmark::Event::End(tag) => match tag {
-            pulldown_cmark::TagEnd::Heading(level) if !metadata => {
-                inline_heading = None;
-                if spans.is_empty() {
-                    flush_inline(state.borrow_mut(), &mut stack, source)
-                } else {
-                    produce(
-                        state.borrow_mut(),
-                        &mut stack,
-                        Item::Heading(level, spans.finish(true)),
-                        source,
-                    )
+                pulldown_cmark::Tag::Emphasis if !metadata => {
+                    emphasis = true;
+                    None
                 }
-            }
-            pulldown_cmark::TagEnd::Strong if !metadata => {
-                strong = false;
-                None
-            }
-            pulldown_cmark::TagEnd::Emphasis if !metadata => {
-                emphasis = false;
-                None
-            }
-            pulldown_cmark::TagEnd::Strikethrough if !metadata => {
-                strikethrough = false;
-                None
-            }
-            pulldown_cmark::TagEnd::Link if !metadata => {
-                link = None;
-                None
-            }
-            pulldown_cmark::TagEnd::Paragraph if !metadata => {
-                if spans.is_empty() {
-                    flush_inline(state.borrow_mut(), &mut stack, source)
-                } else {
-                    produce(
-                        state.borrow_mut(),
-                        &mut stack,
-                        Item::Paragraph(spans.finish(true)),
-                        source,
-                    )
+                pulldown_cmark::Tag::Strikethrough if !metadata => {
+                    strikethrough = true;
+                    None
                 }
-            }
-            pulldown_cmark::TagEnd::Item if !metadata => {
-                if spans.is_empty() {
-                    flush_inline(state.borrow_mut(), &mut stack, source)
-                } else {
-                    produce(
-                        state.borrow_mut(),
-                        &mut stack,
-                        Item::Paragraph(spans.finish(true)),
-                        source,
-                    )
+                pulldown_cmark::Tag::Link { dest_url, id, .. } if !metadata => {
+                    let definition = if id.is_empty() {
+                        None
+                    } else {
+                        let label = UniCase::new(id.into_string());
+                        RefCell::borrow_mut(&reference_labels).insert(label.clone());
+                        reference(external.as_deref(), &references, &label)
+                    };
+                    link = Some(definition.map_or_else(
+                        || Arc::from(dest_url.as_ref()),
+                        |reference| reference.destination.clone(),
+                    ));
+                    None
                 }
-            }
-            pulldown_cmark::TagEnd::List(_) if !metadata => {
-                let scope = stack.pop()?;
-
-                let Scope::List(list) = scope else {
-                    return None;
-                };
-
-                produce(
-                    state.borrow_mut(),
-                    &mut stack,
-                    Item::List {
-                        start: list.start,
-                        bullets: list.bullets,
-                    },
-                    source,
-                )
-            }
-            pulldown_cmark::TagEnd::BlockQuote(_kind) if !metadata => {
-                let scope = stack.pop()?;
-
-                let Scope::Quote(quote) = scope else {
-                    return None;
-                };
-
-                produce(state.borrow_mut(), &mut stack, Item::Quote(quote), source)
-            }
-            pulldown_cmark::TagEnd::Image if !metadata => {
-                let (url, title) = image.take()?;
-                let alt = spans.finish(false);
-
-                let state = state.borrow_mut();
-                let _ = state.images.insert(url.clone());
-
-                let title_text = Text::new(vec![Span::Standard {
-                    text: title.clone(),
-                    strikethrough: false,
-                    link: None,
-                    strong: false,
-                    emphasis: false,
-                    code: false,
-                }]);
-                RefCell::borrow_mut(&inline_items).push(Item::Image {
-                    url,
+                pulldown_cmark::Tag::Image {
+                    dest_url,
                     title,
-                    title_text: Box::new(title_text),
-                    alt: Box::new(alt),
-                });
-                None
-            }
-            pulldown_cmark::TagEnd::CodeBlock if !metadata => {
-                code_block = false;
+                    id,
+                    ..
+                } if !metadata => {
+                    if !spans.is_empty() {
+                        let text = spans.finish(true);
+                        RefCell::borrow_mut(&inline_items).push(match inline_heading {
+                            Some(level) => Item::Heading(level, text),
+                            None => Item::Paragraph(text),
+                        });
+                    }
+                    let definition = if id.is_empty() {
+                        None
+                    } else {
+                        let label = UniCase::new(id.into_string());
+                        RefCell::borrow_mut(&reference_labels).insert(label.clone());
+                        reference(external.as_deref(), &references, &label)
+                    };
+                    image = Some(definition.map_or_else(
+                        || (Arc::from(dest_url.as_ref()), title.into_string()),
+                        |reference| (reference.destination.clone(), reference.title.clone()),
+                    ));
+                    None
+                }
+                pulldown_cmark::Tag::List(first_item) if !metadata => {
+                    // Blocks already set apart from a paragraph, such as display
+                    // math, belong before the new scope, not in it.
+                    let prev = if spans.is_empty() {
+                        flush_inline(state.borrow_mut(), &mut stack, source)
+                    } else {
+                        produce(
+                            state.borrow_mut(),
+                            &mut stack,
+                            Item::Paragraph(spans.finish(true)),
+                            source,
+                        )
+                    };
 
-                let display: Arc<str> = Arc::from(mem::take(&mut code));
-                produce(
-                    state.borrow_mut(),
-                    &mut stack,
-                    Item::CodeBlock {
-                        language: code_language.take(),
-                        source: display.clone(),
-                        reader_source: Box::new(super::reader_source::Source::new(&display)),
-                        code: display,
-                    },
-                    source,
-                )
-            }
-            pulldown_cmark::TagEnd::MetadataBlock(_) => {
-                metadata = false;
-                None
-            }
-            pulldown_cmark::TagEnd::Table => {
-                let scope = stack.pop()?;
+                    stack.push(Scope::List(List {
+                        start: first_item,
+                        bullets: Vec::new(),
+                    }));
 
-                let Scope::Table { columns, rows, .. } = scope else {
-                    return None;
-                };
+                    prev
+                }
+                pulldown_cmark::Tag::Item => {
+                    after_display = false;
+                    opening_line = true;
+                    if let Some(Scope::List(list)) = stack.last_mut() {
+                        list.bullets.push(Bullet::Point { items: Vec::new() });
+                    }
 
-                produce(
-                    state.borrow_mut(),
-                    &mut stack,
-                    Item::Table { columns, rows },
-                    source,
-                )
-            }
-            pulldown_cmark::TagEnd::TableHead => {
-                strong = false;
-                None
-            }
-            pulldown_cmark::TagEnd::TableCell => {
-                if !spans.is_empty() {
-                    let _ = produce(
+                    None
+                }
+                pulldown_cmark::Tag::BlockQuote(_kind) if !metadata => {
+                    // Blocks already set apart from a paragraph, such as display
+                    // math, belong before the new scope, not in it.
+                    let prev = if spans.is_empty() {
+                        flush_inline(state.borrow_mut(), &mut stack, source)
+                    } else {
+                        produce(
+                            state.borrow_mut(),
+                            &mut stack,
+                            Item::Paragraph(spans.finish(true)),
+                            source,
+                        )
+                    };
+
+                    stack.push(Scope::Quote(Vec::new()));
+                    opening_line = true;
+
+                    prev
+                }
+                pulldown_cmark::Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(language))
+                    if !metadata =>
+                {
+                    code_block = true;
+                    code_language = (!language.is_empty()).then(|| language.into_string());
+
+                    if spans.is_empty() {
+                        None
+                    } else {
+                        produce(
+                            state.borrow_mut(),
+                            &mut stack,
+                            Item::Paragraph(spans.finish(true)),
+                            source,
+                        )
+                    }
+                }
+                pulldown_cmark::Tag::MetadataBlock(_) => {
+                    metadata = true;
+                    None
+                }
+                pulldown_cmark::Tag::Table(alignment) => {
+                    stack.push(Scope::Table {
+                        columns: Vec::with_capacity(alignment.len()),
+                        alignment,
+                        current: Vec::new(),
+                        rows: Vec::new(),
+                    });
+
+                    None
+                }
+                pulldown_cmark::Tag::TableHead => {
+                    strong = true;
+                    None
+                }
+                pulldown_cmark::Tag::TableRow => {
+                    let Scope::Table { rows, .. } = stack.last_mut()? else {
+                        return None;
+                    };
+
+                    rows.push(Row { cells: Vec::new() });
+                    None
+                }
+                _ => None,
+            },
+            pulldown_cmark::Event::End(tag) => match tag {
+                pulldown_cmark::TagEnd::Heading(level) if !metadata => {
+                    inline_heading = None;
+                    if spans.is_empty() {
+                        flush_inline(state.borrow_mut(), &mut stack, source)
+                    } else {
+                        produce(
+                            state.borrow_mut(),
+                            &mut stack,
+                            Item::Heading(level, spans.finish(true)),
+                            source,
+                        )
+                    }
+                }
+                pulldown_cmark::TagEnd::Strong if !metadata => {
+                    strong = false;
+                    None
+                }
+                pulldown_cmark::TagEnd::Emphasis if !metadata => {
+                    emphasis = false;
+                    None
+                }
+                pulldown_cmark::TagEnd::Strikethrough if !metadata => {
+                    strikethrough = false;
+                    None
+                }
+                pulldown_cmark::TagEnd::Link if !metadata => {
+                    link = None;
+                    None
+                }
+                pulldown_cmark::TagEnd::Paragraph if !metadata => {
+                    if spans.is_empty() {
+                        flush_inline(state.borrow_mut(), &mut stack, source)
+                    } else {
+                        produce(
+                            state.borrow_mut(),
+                            &mut stack,
+                            Item::Paragraph(spans.finish(true)),
+                            source,
+                        )
+                    }
+                }
+                pulldown_cmark::TagEnd::Item if !metadata => {
+                    if spans.is_empty() {
+                        flush_inline(state.borrow_mut(), &mut stack, source)
+                    } else {
+                        produce(
+                            state.borrow_mut(),
+                            &mut stack,
+                            Item::Paragraph(spans.finish(true)),
+                            source,
+                        )
+                    }
+                }
+                pulldown_cmark::TagEnd::List(_) if !metadata => {
+                    let scope = stack.pop()?;
+
+                    let Scope::List(list) = scope else {
+                        return None;
+                    };
+
+                    produce(
                         state.borrow_mut(),
                         &mut stack,
-                        Item::Paragraph(spans.finish(true)),
-                        source.clone(),
+                        Item::List {
+                            start: list.start,
+                            bullets: list.bullets,
+                        },
+                        source,
+                    )
+                }
+                pulldown_cmark::TagEnd::BlockQuote(_kind) if !metadata => {
+                    let scope = stack.pop()?;
+
+                    let Scope::Quote(quote) = scope else {
+                        return None;
+                    };
+
+                    produce(state.borrow_mut(), &mut stack, Item::Quote(quote), source)
+                }
+                pulldown_cmark::TagEnd::Image if !metadata => {
+                    let (url, title) = image.take()?;
+                    let alt = spans.finish(false);
+
+                    let state = state.borrow_mut();
+                    let _ = state.images.insert(url.clone());
+
+                    let title_text = Text::new(vec![Span::Standard {
+                        text: title.clone(),
+                        strikethrough: false,
+                        link: None,
+                        strong: false,
+                        emphasis: false,
+                        code: false,
+                    }]);
+                    RefCell::borrow_mut(&inline_items).push(Item::Image {
+                        url,
+                        title,
+                        title_text: Box::new(title_text),
+                        alt: Box::new(alt),
+                    });
+                    None
+                }
+                pulldown_cmark::TagEnd::CodeBlock if !metadata => {
+                    code_block = false;
+
+                    let display: Arc<str> = Arc::from(mem::take(&mut code));
+                    produce(
+                        state.borrow_mut(),
+                        &mut stack,
+                        Item::CodeBlock {
+                            language: code_language.take(),
+                            source: display.clone(),
+                            reader_source: Box::new(super::reader_source::Source::new(&display)),
+                            code: display,
+                        },
+                        source,
+                    )
+                }
+                pulldown_cmark::TagEnd::MetadataBlock(_) => {
+                    metadata = false;
+                    None
+                }
+                pulldown_cmark::TagEnd::Table => {
+                    let scope = stack.pop()?;
+
+                    let Scope::Table { columns, rows, .. } = scope else {
+                        return None;
+                    };
+
+                    produce(
+                        state.borrow_mut(),
+                        &mut stack,
+                        Item::Table { columns, rows },
+                        source,
+                    )
+                }
+                pulldown_cmark::TagEnd::TableHead => {
+                    strong = false;
+                    None
+                }
+                pulldown_cmark::TagEnd::TableCell => {
+                    if !spans.is_empty() {
+                        let _ = produce(
+                            state.borrow_mut(),
+                            &mut stack,
+                            Item::Paragraph(spans.finish(true)),
+                            source.clone(),
+                        );
+                    }
+
+                    let _ = flush_inline(state.borrow_mut(), &mut stack, source.clone());
+
+                    let Scope::Table {
+                        alignment,
+                        columns,
+                        rows,
+                        current,
+                    } = stack.last_mut()?
+                    else {
+                        return None;
+                    };
+
+                    if columns.len() < alignment.len() {
+                        columns.push(Column {
+                            header: std::mem::take(current),
+                            alignment: alignment[columns.len()],
+                        });
+                    } else {
+                        rows.last_mut()
+                            .expect("table row")
+                            .cells
+                            .push(std::mem::take(current));
+                    }
+
+                    None
+                }
+                _ => None,
+            },
+            pulldown_cmark::Event::Text(text) if !metadata => {
+                if code_block {
+                    code.push_str(&text);
+                    return None;
+                }
+                let text = if after_display && spans.is_empty() {
+                    let rest = text.trim_start();
+                    if rest.is_empty() {
+                        return None;
+                    }
+                    pulldown_cmark::CowStr::from(rest.to_owned())
+                } else if opening_line && spans.is_empty() {
+                    // A `<br>` opening the line reaches here as its newline entity.
+                    let rest = text.trim_start_matches('\n');
+                    if rest.is_empty() {
+                        return None;
+                    }
+                    pulldown_cmark::CowStr::from(rest.to_owned())
+                } else {
+                    text
+                };
+                after_display = false;
+                opening_line = false;
+                spans.push(
+                    text,
+                    Attributes {
+                        strong,
+                        emphasis,
+                        strikethrough,
+                        code: false,
+                    },
+                    link.clone(),
+                );
+                None
+            }
+            pulldown_cmark::Event::Code(code) if !metadata => {
+                after_display = false;
+                spans.push(
+                    code,
+                    Attributes {
+                        strong,
+                        emphasis,
+                        strikethrough,
+                        code: true,
+                    },
+                    link.clone(),
+                );
+                None
+            }
+            // An HTML break (including its newline entity spelling) already
+            // advanced the line. The source newline adds no visible space.
+            pulldown_cmark::Event::SoftBreak | pulldown_cmark::Event::HardBreak
+                if (after_display || opening_line) && spans.is_empty() =>
+            {
+                None
+            }
+            pulldown_cmark::Event::InlineMath(tex) if !metadata => {
+                after_display = false;
+                let attributes = Attributes {
+                    strong,
+                    emphasis,
+                    strikethrough,
+                    code: false,
+                };
+                let (delimiters, tex) = Delimiters::of(&tex, false);
+                // A closing dollar sign straight before a digit is a price, as
+                // in "from $5 to $10" written "$5-$10" (Pandoc's rule), and one
+                // straight before a letter is a shell variable, as in
+                // "$PATH:$HOME"; math ends a word.
+                let not_math = delimiters == Delimiters::Dollar
+                    && markdown[source.end..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric);
+                // Alt text is plain text.
+                if not_math || image.is_some() {
+                    spans.push(delimiters.around(&tex).into(), attributes, link.clone());
+                } else {
+                    push_formula(
+                        &mut spans,
+                        &tex,
+                        false,
+                        delimiters,
+                        attributes,
+                        link.clone(),
                     );
                 }
-
-                let _ = flush_inline(state.borrow_mut(), &mut stack, source.clone());
-
-                let Scope::Table {
-                    alignment,
-                    columns,
-                    rows,
-                    current,
-                } = stack.last_mut()?
-                else {
+                None
+            }
+            pulldown_cmark::Event::DisplayMath(tex) if !metadata => {
+                after_display = false;
+                let attributes = Attributes {
+                    strong,
+                    emphasis,
+                    strikethrough,
+                    code: false,
+                };
+                let (delimiters, tex) = Delimiters::of(&tex, true);
+                if image.is_some() {
+                    spans.push(delimiters.around(&tex).into(), attributes, link.clone());
+                    return None;
+                }
+                // A heading, a table cell or a link has no room for a block of its
+                // own, so the formula stays in its line there, in text style.
+                let in_line = inline_heading.is_some()
+                    || link.is_some()
+                    || matches!(stack.last(), Some(Scope::Table { .. }));
+                if in_line {
+                    push_formula(
+                        &mut spans,
+                        &tex,
+                        false,
+                        delimiters,
+                        attributes,
+                        link.clone(),
+                    );
+                    return None;
+                }
+                let Some(formula) = math::typeset(&tex, true) else {
+                    push_formula(&mut spans, &tex, true, delimiters, attributes, None);
                     return None;
                 };
-
-                if columns.len() < alignment.len() {
-                    columns.push(Column {
-                        header: std::mem::take(current),
-                        alignment: alignment[columns.len()],
-                    });
+                // Display math is a block of its own, wherever in a paragraph
+                // it was written: the text before it ends there, and the text
+                // after it follows below.
+                if spans.is_blank() {
+                    spans.clear();
                 } else {
-                    rows.last_mut()
-                        .expect("table row")
-                        .cells
-                        .push(std::mem::take(current));
+                    spans.trim_end();
+                    let text = spans.finish(true);
+                    RefCell::borrow_mut(&inline_items).push(Item::Paragraph(text));
+                }
+                spans.push_math(formula, delimiters, attributes, None);
+                let text = spans.finish(true);
+                RefCell::borrow_mut(&inline_items).push(Item::Paragraph(text));
+                after_display = true;
+                None
+            }
+            pulldown_cmark::Event::SoftBreak if !metadata && !spans.text.ends_with('\n') => {
+                spans.push(
+                    " ".into(),
+                    Attributes {
+                        strong,
+                        emphasis,
+                        strikethrough,
+                        code: false,
+                    },
+                    link.clone(),
+                );
+                None
+            }
+            pulldown_cmark::Event::HardBreak if !metadata => {
+                spans.push(
+                    "\n".into(),
+                    Attributes {
+                        strong,
+                        emphasis,
+                        strikethrough,
+                        code: false,
+                    },
+                    link.clone(),
+                );
+                None
+            }
+            pulldown_cmark::Event::InlineHtml(h) if !metadata && h.eq_ignore_ascii_case("<br>") => {
+                if opening_line && spans.is_empty() {
+                    return None;
+                }
+                spans.push(
+                    "\n".into(),
+                    Attributes {
+                        strong,
+                        emphasis,
+                        strikethrough,
+                        code: false,
+                    },
+                    link.clone(),
+                );
+                None
+            }
+            pulldown_cmark::Event::Rule => {
+                produce(state.borrow_mut(), &mut stack, Item::Rule, source)
+            }
+            pulldown_cmark::Event::TaskListMarker(done) => {
+                if let Some(Scope::List(list)) = stack.last_mut()
+                    && let Some(item) = list.bullets.last_mut()
+                    && let Bullet::Point { items } = item
+                {
+                    *item = Bullet::Task {
+                        items: std::mem::take(items),
+                        done,
+                    };
                 }
 
                 None
             }
             _ => None,
-        },
-        pulldown_cmark::Event::Text(text) if !metadata => {
-            if code_block {
-                code.push_str(&text);
-                return None;
-            }
-            let text = if after_display && spans.is_empty() {
-                let rest = text.trim_start();
-                if rest.is_empty() {
-                    return None;
-                }
-                pulldown_cmark::CowStr::from(rest.to_owned())
-            } else {
-                text
-            };
-            after_display = false;
-            spans.push(
-                text,
-                Attributes {
-                    strong,
-                    emphasis,
-                    strikethrough,
-                    code: false,
-                },
-                link.clone(),
-            );
-            None
         }
-        pulldown_cmark::Event::Code(code) if !metadata => {
-            after_display = false;
-            spans.push(
-                code,
-                Attributes {
-                    strong,
-                    emphasis,
-                    strikethrough,
-                    code: true,
-                },
-                link.clone(),
-            );
-            None
-        }
-        // An HTML break (including its newline entity spelling) already
-        // advanced the line. The source newline adds no visible space.
-        pulldown_cmark::Event::SoftBreak | pulldown_cmark::Event::HardBreak
-            if after_display && spans.is_empty() =>
-        {
-            None
-        }
-        pulldown_cmark::Event::InlineMath(tex) if !metadata => {
-            after_display = false;
-            let attributes = Attributes {
-                strong,
-                emphasis,
-                strikethrough,
-                code: false,
-            };
-            let (delimiters, tex) = Delimiters::of(&tex, false);
-            // A closing dollar sign straight before a digit is a price, as
-            // in "from $5 to $10" written "$5-$10" (Pandoc's rule), and one
-            // straight before a letter is a shell variable, as in
-            // "$PATH:$HOME"; math ends a word.
-            let not_math = delimiters == Delimiters::Dollar
-                && markdown[source.end..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_alphanumeric);
-            // Alt text is plain text.
-            if not_math || image.is_some() {
-                spans.push(delimiters.around(&tex).into(), attributes, link.clone());
-            } else {
-                push_formula(
-                    &mut spans,
-                    &tex,
-                    false,
-                    delimiters,
-                    attributes,
-                    link.clone(),
-                );
-            }
-            None
-        }
-        pulldown_cmark::Event::DisplayMath(tex) if !metadata => {
-            after_display = false;
-            let attributes = Attributes {
-                strong,
-                emphasis,
-                strikethrough,
-                code: false,
-            };
-            let (delimiters, tex) = Delimiters::of(&tex, true);
-            if image.is_some() {
-                spans.push(delimiters.around(&tex).into(), attributes, link.clone());
-                return None;
-            }
-            // A heading, a table cell or a link has no room for a block of its
-            // own, so the formula stays in its line there, in text style.
-            let in_line = inline_heading.is_some()
-                || link.is_some()
-                || matches!(stack.last(), Some(Scope::Table { .. }));
-            if in_line {
-                push_formula(
-                    &mut spans,
-                    &tex,
-                    false,
-                    delimiters,
-                    attributes,
-                    link.clone(),
-                );
-                return None;
-            }
-            let Some(formula) = math::typeset(&tex, true) else {
-                push_formula(&mut spans, &tex, true, delimiters, attributes, None);
-                return None;
-            };
-            // Display math is a block of its own, wherever in a paragraph
-            // it was written: the text before it ends there, and the text
-            // after it follows below.
-            if spans.is_blank() {
-                spans.clear();
-            } else {
-                spans.trim_end();
-                let text = spans.finish(true);
-                RefCell::borrow_mut(&inline_items).push(Item::Paragraph(text));
-            }
-            spans.push_math(formula, delimiters, attributes, None);
-            let text = spans.finish(true);
-            RefCell::borrow_mut(&inline_items).push(Item::Paragraph(text));
-            after_display = true;
-            None
-        }
-        pulldown_cmark::Event::SoftBreak if !metadata && !spans.text.ends_with('\n') => {
-            spans.push(
-                " ".into(),
-                Attributes {
-                    strong,
-                    emphasis,
-                    strikethrough,
-                    code: false,
-                },
-                link.clone(),
-            );
-            None
-        }
-        pulldown_cmark::Event::HardBreak if !metadata => {
-            spans.push(
-                "\n".into(),
-                Attributes {
-                    strong,
-                    emphasis,
-                    strikethrough,
-                    code: false,
-                },
-                link.clone(),
-            );
-            None
-        }
-        pulldown_cmark::Event::InlineHtml(h) if !metadata && h.eq_ignore_ascii_case("<br>") => {
-            spans.push(
-                "\n".into(),
-                Attributes {
-                    strong,
-                    emphasis,
-                    strikethrough,
-                    code: false,
-                },
-                link.clone(),
-            );
-            None
-        }
-        pulldown_cmark::Event::Rule => produce(state.borrow_mut(), &mut stack, Item::Rule, source),
-        pulldown_cmark::Event::TaskListMarker(done) => {
-            if let Some(Scope::List(list)) = stack.last_mut()
-                && let Some(item) = list.bullets.last_mut()
-                && let Bullet::Point { items } = item
-            {
-                *item = Bullet::Task {
-                    items: std::mem::take(items),
-                    done,
-                };
-            }
-
-            None
-        }
-        _ => None,
     })
 }
 
@@ -3674,18 +3711,18 @@ mod tests {
                     "paragraph a",
                     "/bullet",
                     "bullet",
-                    "paragraph \nfollowing",
+                    "paragraph following",
                     "/bullet",
                     "/list",
                 ],
             ),
             (
                 "para\n> <br>\n> following",
-                vec!["paragraph para", "quote", "paragraph \nfollowing", "/quote"],
+                vec!["paragraph para", "quote", "paragraph following", "/quote"],
             ),
             (
                 "para\n>\t<br>\n> following",
-                vec!["paragraph para", "quote", "paragraph \nfollowing", "/quote"],
+                vec!["paragraph para", "quote", "paragraph following", "/quote"],
             ),
             (
                 "> a\n>\n> <br>\n> following",
@@ -3697,7 +3734,7 @@ mod tests {
                     "list None",
                     "bullet",
                     "quote",
-                    "paragraph \nfollowing",
+                    "paragraph following",
                     "/quote",
                     "/bullet",
                     "/list",
@@ -3708,10 +3745,74 @@ mod tests {
                 vec![
                     "list None",
                     "task true",
+                    "paragraph following",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            // A break opening an item or a quote would leave its first line
+            // empty, so the text starts beside the bullet or quote bar, also
+            // when it continues lazily or on the break's own line.
+            (
+                "- <br>\nfollowing",
+                vec![
+                    "list None",
+                    "bullet",
+                    "paragraph following",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "- <br>text\n  following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "paragraph text following",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "> <br>\nfollowing",
+                vec!["quote", "paragraph following", "/quote"],
+            ),
+            (
+                "- one\n\n  <br>\n  following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "paragraph one",
                     "paragraph \nfollowing",
                     "/bullet",
                     "/list",
                 ],
+            ),
+            // Only the item's or quote's own first line loses its break.
+            (
+                "- ```\n  x\n  ```\n  <br>\n  following",
+                vec![
+                    "list None",
+                    "bullet",
+                    "code None x\n",
+                    "paragraph \nfollowing",
+                    "/bullet",
+                    "/list",
+                ],
+            ),
+            (
+                "-\n\n<br>\nfollowing",
+                vec![
+                    "list None",
+                    "bullet",
+                    "/bullet",
+                    "/list",
+                    "paragraph \nfollowing",
+                ],
+            ),
+            (
+                ">\n\n<br>\nfollowing",
+                vec!["quote", "/quote", "paragraph \nfollowing"],
             ),
             (
                 "-    ## Notes\n      <br>\n     following",
