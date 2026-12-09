@@ -30630,6 +30630,49 @@ fn a_new_shared_proof_reattaches_without_waiting_for_the_old_recovery_receipt() 
 }
 
 #[test]
+fn a_reissued_attachment_the_daemon_does_not_confirm_keeps_the_draft_for_retry() {
+    let mut f = live_shared_recovery_fixture();
+    project_live_shared_recovery(&mut f);
+    let mut model = f.model.clone();
+    model.sequence += 1;
+    model.views[0].revision += 1;
+    let CardKind::Chat(reissued) = &mut model.views[0].panes[0].kind else {
+        unreachable!()
+    };
+    reissued.proof.as_mut().unwrap().host_incarnation = "reissued-daemon".into();
+    let reissued = reissued.clone();
+    drop(f.app.update(Message::WorkspaceModelObserved(
+        super::super::workspace_model_sync::ModelUpdate::Read(model),
+    )));
+    let replacement = f
+        .app
+        .chat_ui
+        .attempt(f.card)
+        .expect("the new proof attaches")
+        .target;
+    // An attachment that names a different thread did not confirm the
+    // published conversation, so it cannot take over the draft.
+    let unconfirmed = Arc::new(ClientHandle::fixture(
+        reissued.clone(),
+        Snapshot {
+            session_id: Some("another-thread".into()),
+            ready: true,
+            ..Snapshot::default()
+        },
+    ));
+    drop(f.app.update(Message::ChatUi(Action::Ready(
+        replacement,
+        Ready(Arc::new(Mutex::new(Some(Ok(unconfirmed))))),
+    ))));
+    assert!(f.app.chat_ui.attempt(f.card).is_none());
+    assert!(matches!(
+        f.app.cards.get(&f.card),
+        Some(CardRuntime::Failed(message)) if message.contains("Retry to reconnect")
+    ));
+    assert_draft_kept_without_copy(&mut f, &reissued);
+}
+
+#[test]
 fn a_new_shared_proof_cannot_attach_an_unnamed_actor_by_descriptor_alone() {
     let mut f = live_shared_recovery_fixture_for_identity(None);
     let target = project_live_shared_recovery(&mut f);

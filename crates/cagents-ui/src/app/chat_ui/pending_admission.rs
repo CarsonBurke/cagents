@@ -1288,13 +1288,16 @@ impl Cagents {
             if let CardKind::Chat(canonical) = &listed.kind
                 // Without a confirmed thread, only the daemon's exact upgrade
                 // grant can establish that the actor owns this draft.
-                && canonical.launch.session_id.as_deref().is_some_and(|id| !id.is_empty() && id.len() <= 1024)
+                && canonical.launch.session_id.as_deref().is_some_and(|id| !id.is_empty())
                 && let Some(proof) = canonical.proof.as_ref().filter(|proof| proof.is_complete())
                 && previous.proof.as_ref().is_some_and(HostSessionProof::is_complete)
                 && source.proof.as_ref().is_some_and(HostSessionProof::is_complete)
                 && exact_reopening_successor(previous, canonical, proof)
                 && exact_reopening_successor(&source, canonical, proof)
                 && self.shared_chat_close(card, canonical).is_none()
+                // A pending removal belongs to ordinary admission, which
+                // releases or honors it before reusing the pane.
+                && !self.durable.pending_chat_pane_removals.contains_key(&card)
                 && self.workspace_write_admission().is_some()
                 && !self.shared_views.quarantined.contains(&card)
             {

@@ -4197,7 +4197,7 @@ fn canonical_upgrade_requires_exact_lineage_before_attach_and_never_starts() {
             false,
             None,
             None,
-            Some(AttachmentTarget::Upgrade(expected.clone())),
+            Some(AttachmentTarget::Upgrade(Box::new(expected.clone()))),
             |_| {},
         );
         let requests = worker.join().unwrap();

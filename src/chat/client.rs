@@ -2470,7 +2470,7 @@ enum PaneConnection {
 }
 
 enum AttachmentTarget {
-    Upgrade(Session),
+    Upgrade(Box<Session>),
     Exact,
 }
 
@@ -3017,7 +3017,7 @@ impl ClientHandle {
             false,
             None,
             None,
-            Some(AttachmentTarget::Upgrade(expected)),
+            Some(AttachmentTarget::Upgrade(Box::new(expected))),
             wake,
         )
     }
@@ -3350,11 +3350,12 @@ impl ClientHandle {
                 .map_err(|error| error.to_string())?;
             match receive_upgrade_chat(&mut stream, &mut codec, request_id, &proof)? {
                 ServerResponse::UpgradeChatResolved { session: resolved }
-                    if resolved == expected => {}
+                    if resolved == *expected => {}
                 _ => {
                     return Err("The daemon did not authenticate the exact canonical chat".into());
                 }
             }
+            let expected = *expected;
             upgrade_recovery = Some((session, expected.clone()));
             AttachRequest::baseline(ClientRequest::ChatAttach { session: expected })
         } else if let Some((source, automatic)) = account_recovery {
