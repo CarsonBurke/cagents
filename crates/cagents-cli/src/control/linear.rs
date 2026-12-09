@@ -21,9 +21,13 @@ fn convert(error: linear::Error) -> AppError {
         details: error.details,
     }
 }
-fn output(command: &'static str, data: Value, list: Option<human::List>) -> CommandOutput {
+fn output(
+    command: &'static str,
+    data: Value,
+    list: Option<(human::List, human::Again)>,
+) -> CommandOutput {
     let human = match list {
-        Some(list) => human::render(list, &data, super::budget::line_width()),
+        Some((list, again)) => human::render(list, &data, super::budget::line_width(), &again),
         None => serde_json::to_string_pretty(&data).unwrap_or_default(),
     };
     CommandOutput {
@@ -202,7 +206,7 @@ fn page(client: &Client, field: &str, selection: &str, page: &Page) -> Result<Va
             &format!(
                 "query($first:Int!,$after:String) {{ {field}(first:$first,after:$after) {{ nodes {{ {selection} }} {PAGE_INFO} }} }}"
             ),
-            json!({"first":page.limit,"after":page.after}),
+            json!({"first":first(page),"after":page.after}),
             false,
         )?,
         field,
@@ -565,6 +569,123 @@ fn update(client: &Client, id: &str, input: Value) -> Result<Value, AppError> {
     )?)
 }
 
+/// How many rows a page asks Linear for: `--limit`, or a page as long as
+/// the output's reader wants by default.
+fn first(page: &Page) -> usize {
+    super::budget::page_size(page.limit.map(usize::from))
+}
+
+/// The command that lists `command`'s next page, given its cursor, with the
+/// workspace, filters and `--limit` it was given.
+fn again(command: &Operation, workspace: Option<&str>) -> human::Again {
+    use super::format::shell_word;
+    let mut words = vec![format!("{} linear", super::format::program())];
+    if let Some(workspace) = workspace {
+        words.push(format!("--workspace {}", shell_word(workspace)));
+    }
+    // A value clap would read as a flag must follow `--`, after the rest.
+    let mut trailing = Vec::new();
+    let mut positional = |words: &mut Vec<String>, value: &str| {
+        if value.starts_with('-') {
+            trailing.push(shell_word(value));
+        } else {
+            words.push(shell_word(value));
+        }
+    };
+    let target = |target: &Target| {
+        target.id.as_deref().map_or_else(
+            || "--current".to_owned(),
+            |id| format!("--id {}", shell_word(id)),
+        )
+    };
+    let page = match command {
+        Operation::Comments { target: t, page }
+        | Operation::Attachments { target: t, page }
+        | Operation::Children { target: t, page } => {
+            let listing = match command {
+                Operation::Comments { .. } => "comments",
+                Operation::Attachments { .. } => "attachments",
+                _ => "children",
+            };
+            words.push(format!("{listing} {}", target(t)));
+            page
+        }
+        Operation::Relations {
+            target: t,
+            page,
+            inverse,
+        } => {
+            words.push(format!("relations {}", target(t)));
+            if *inverse {
+                words.push("--inverse".into());
+            }
+            page
+        }
+        Operation::Search { query, page } => {
+            words.push("search".into());
+            positional(&mut words, query);
+            page
+        }
+        Operation::List {
+            page,
+            team,
+            state,
+            assignee,
+            priority,
+        } => {
+            words.push("list".into());
+            for (flag, value) in [
+                ("--team", team),
+                ("--state", state),
+                ("--assignee", assignee),
+            ] {
+                if let Some(value) = value {
+                    words.push(format!("{flag} {}", shell_word(value)));
+                }
+            }
+            if let Some(priority) = priority {
+                words.push(format!("--priority {priority}"));
+            }
+            page
+        }
+        Operation::Team { command } => match command {
+            TeamCommand::List { page } => {
+                words.push("team list".into());
+                page
+            }
+            TeamCommand::States { team, page }
+            | TeamCommand::Labels { team, page }
+            | TeamCommand::Members { team, page } => {
+                words.push(match command {
+                    TeamCommand::States { .. } => "team states".into(),
+                    TeamCommand::Labels { .. } => "team labels".into(),
+                    _ => "team members".into(),
+                });
+                positional(&mut words, team);
+                page
+            }
+        },
+        Operation::Project {
+            command: ProjectCommand::List { page },
+        } => {
+            words.push("project list".into());
+            page
+        }
+        _ => return human::Again::default(),
+    };
+    if let Some(limit) = page.limit {
+        words.push(format!("--limit {limit}"));
+    }
+    human::Again {
+        before: words.join(" "),
+        after: if trailing.is_empty() {
+            String::new()
+        } else {
+            format!(" -- {}", trailing.join(" "))
+        },
+    }
+}
+
 fn list_kind(command: &Operation) -> Option<human::List> {
     match command {
         Operation::List { .. } | Operation::Search { .. } | Operation::Children { .. } => {
@@ -585,8 +706,9 @@ fn list_kind(command: &Operation) -> Option<human::List> {
 }
 
 pub(super) fn execute(args: LinearCommand) -> Result<CommandOutput, AppError> {
-    let list = list_kind(&args.command);
     let workspace = args.workspace;
+    let list =
+        list_kind(&args.command).map(|list| (list, again(&args.command, workspace.as_deref())));
     let (name, data) = match args.command {
         Operation::Unlink => {
             linear::context::unlink().map_err(convert)?;
@@ -652,7 +774,7 @@ pub(super) fn execute(args: LinearCommand) -> Result<CommandOutput, AppError> {
                     request(
                         &c,
                         &q,
-                        json!({"term":query,"first":p.limit,"after":p.after}),
+                        json!({"term":query,"first":first(&p),"after":p.after}),
                         false,
                     )?,
                     "searchIssues",
@@ -695,7 +817,7 @@ pub(super) fn execute(args: LinearCommand) -> Result<CommandOutput, AppError> {
                     request(
                         &c,
                         &q,
-                        json!({"filter":filter,"first":p.limit,"after":p.after}),
+                        json!({"filter":filter,"first":first(&p),"after":p.after}),
                         false,
                     )?,
                     "issues",
@@ -724,7 +846,7 @@ pub(super) fn execute(args: LinearCommand) -> Result<CommandOutput, AppError> {
                             request(
                                 &c,
                                 &q,
-                                json!({"id":tid,"first":p.limit,"after":p.after}),
+                                json!({"id":tid,"first":first(p),"after":p.after}),
                                 false,
                             )?,
                             "team",
@@ -902,7 +1024,7 @@ fn issue_connection(
             request(
                 &c,
                 &q,
-                json!({"id":id,"first":p.limit,"after":p.after}),
+                json!({"id":id,"first":first(p),"after":p.after}),
                 false,
             )?,
             "issue",
@@ -1032,6 +1154,72 @@ mod tests {
         }
     }
 
+    /// #7395: a listing's next page is named by its whole command.
+    #[test]
+    fn a_next_page_is_named_by_the_whole_command() {
+        use clap::Parser;
+        let again_for = |args: &[&str]| {
+            let cli = super::super::Cli::try_parse_from(
+                ["cagents", "linear"].iter().chain(args).copied(),
+            )
+            .unwrap();
+            let super::super::TopCommand::Linear(command) = cli.command else {
+                panic!("expected Linear");
+            };
+            let again = again(&command.command, command.workspace.as_deref());
+            let program = super::super::format::program();
+            (
+                again.before.strip_prefix(&program).unwrap().to_owned(),
+                again.after,
+            )
+        };
+        assert_eq!(
+            again_for(&[
+                "--workspace",
+                "work",
+                "comments",
+                "--id",
+                "ENG-7",
+                "--limit",
+                "5"
+            ]),
+            (
+                " linear --workspace work comments --id ENG-7 --limit 5".into(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            again_for(&["relations", "--current", "--inverse"]),
+            (
+                " linear relations --current --inverse".into(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            again_for(&[
+                "list",
+                "--team",
+                "ENG",
+                "--assignee",
+                "Ada L",
+                "--priority",
+                "2"
+            ]),
+            (
+                " linear list --team ENG --assignee 'Ada L' --priority 2".into(),
+                String::new()
+            )
+        );
+        assert_eq!(
+            again_for(&["search", "--", "-draft"]),
+            (" linear search".into(), " -- -draft".into())
+        );
+        assert_eq!(
+            again_for(&["team", "states", "ENG"]),
+            (" linear team states ENG".into(), String::new())
+        );
+    }
+
     #[test]
     fn readable_linear_actual_commands_select_columns_and_preserve_json() {
         use clap::Parser;
@@ -1055,7 +1243,11 @@ mod tests {
             let super::super::TopCommand::Linear(command) = cli.command else {
                 panic!("expected Linear");
             };
-            let result = output("linear.test", data.clone(), list_kind(&command.command));
+            let result = output(
+                "linear.test",
+                data.clone(),
+                list_kind(&command.command).map(|list| (list, human::Again::default())),
+            );
             assert!(result.human.starts_with(header), "{}", result.human);
             assert_eq!(result.data, data);
         }
@@ -1072,7 +1264,11 @@ mod tests {
         let super::super::TopCommand::Linear(command) = cli.command else {
             panic!("expected Linear");
         };
-        let result = output("linear.set", data.clone(), list_kind(&command.command));
+        let result = output(
+            "linear.set",
+            data.clone(),
+            list_kind(&command.command).map(|list| (list, human::Again::default())),
+        );
         assert_eq!(result.human, serde_json::to_string_pretty(&data).unwrap());
         assert_eq!(result.data, data);
     }

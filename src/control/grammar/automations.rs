@@ -47,7 +47,7 @@ pub enum AutomationCommand {
         #[arg(help = "Continue after the last automation UUID in the previous page.")]
         after: Option<Uuid>,
         #[arg(long, value_parser = parse_page_limit)]
-        #[arg(help = PAGE_HELP)]
+        #[arg(help = super::PAGE_HELP)]
         limit: Option<usize>,
     },
     /// Read the current saved definition and its revision.
@@ -131,7 +131,7 @@ pub enum AutomationCommand {
         #[arg(help = "ID from the last history row; pair with --before-ms.")]
         before_id: Option<Uuid>,
         #[arg(long, value_parser = parse_page_limit)]
-        #[arg(help = PAGE_HELP)]
+        #[arg(help = super::PAGE_HELP)]
         limit: Option<usize>,
     },
     /// List an automation's lifecycle receipts.
@@ -144,7 +144,7 @@ pub enum AutomationCommand {
         /// Continue before the sequence returned as next by the previous page.
         #[arg(long)]
         before: Option<u64>,
-        #[arg(long, value_parser = parse_page_limit, help = PAGE_HELP)]
+        #[arg(long, value_parser = parse_page_limit, help = super::PAGE_HELP)]
         limit: Option<usize>,
     },
     /// Read one firing and its execution result.
@@ -154,13 +154,6 @@ pub enum AutomationCommand {
         firing: Uuid,
     },
 }
-
-/// The page a listing reads unless given `--limit`: [`super::DEFAULT_ROWS`]
-/// for a person or agent to read, and more for a script, which reads
-/// `--json`.
-pub const JSON_PAGE: usize = 50;
-
-const PAGE_HELP: &str = "Maximum page size, 1 through 100 [default: 20, or 50 with --json]";
 
 fn parse_page_limit(value: &str) -> Result<usize, String> {
     value

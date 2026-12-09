@@ -104,7 +104,11 @@ impl Fixture {
         .unwrap();
     }
     fn command(&self, args: &[&str]) -> CommandSpec {
-        isolated(CommandSpec::new(env!("CARGO_BIN_EXE_cagents")))
+        self.invocation(true, args)
+    }
+    /// The command `args` name, printing JSON when `json` says.
+    fn invocation(&self, json: bool, args: &[&str]) -> CommandSpec {
+        let command = isolated(CommandSpec::new(env!("CARGO_BIN_EXE_cagents")))
             .env("HOME", self.path())
             .env(
                 "PATH",
@@ -113,9 +117,8 @@ impl Fixture {
             .env("LINEAR_FIXTURE", self.path())
             .env("LINEAR_API_KEY", KEY)
             .env("CAGENTS_LINEAR_API_KEY_WORK", KEY)
-            .cwd(self.path())
-            .arg("--json")
-            .args(args.iter().copied())
+            .cwd(self.path());
+        if json { command.arg("--json") } else { command }.args(args.iter().copied())
     }
     fn without_api_key(&self, args: &[&str]) -> CommandSpec {
         let mut command = self.command(args);
@@ -223,6 +226,27 @@ fn paginated_search_preserves_cursor_and_truncation() {
     assert_eq!(v["pageInfo"]["hasNextPage"], true);
     assert!(f.request().contains("previous"));
     assert!(f.request().contains("first\\\":1"));
+}
+
+/// #7395: a page holds 20 rows for a reader and 50 for a script, and the
+/// text names the whole command for the next page.
+#[test]
+fn a_page_reads_as_many_as_its_reader_wants_and_names_the_next() {
+    let f = Fixture::new();
+    f.read(json!({"issue":{"comments":{"nodes":[{"id":"c1","body":"Looks good","user":{"name":"Ada"}}],"pageInfo":{"hasNextPage":true,"endCursor":"next_2"}}}}));
+    f.success(&["linear", "comments", "--id", "ENG-12"]);
+    assert!(f.request().contains("first\\\":50"), "{}", f.request());
+    let o = capture(f.invocation(false, &["linear", "comments", "--id", "ENG-12"]));
+    assert!(o.success, "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(f.request().contains("first\\\":20"), "{}", f.request());
+    let human = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        human
+            .trim_end()
+            .ends_with(" linear comments --id ENG-12 --after=next_2` lists the next page")
+            && human.contains("\nhint: `cagents "),
+        "{human}"
+    );
 }
 
 #[test]

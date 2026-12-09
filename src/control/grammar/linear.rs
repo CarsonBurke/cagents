@@ -169,9 +169,8 @@ impl From<IssueTarget> for Target {
 }
 #[derive(Debug, Args)]
 pub struct Page {
-    /// Maximum results in this page (1 through 100).
-    #[arg(long, default_value_t=50, value_parser=clap::value_parser!(u16).range(1..=100))]
-    pub limit: u16,
+    #[arg(long, value_parser=clap::value_parser!(u16).range(1..=100), help = super::PAGE_HELP)]
+    pub limit: Option<u16>,
     /// Continue from the preceding pageInfo.endCursor.
     #[arg(long, visible_alias = "cursor")]
     pub after: Option<String>,

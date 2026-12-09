@@ -104,7 +104,7 @@ fn whoami_human(
             "lists your channel, including ended sessions",
         ));
     }
-    with_hint(human, &steps)
+    with_hint(human, &steps, bounds.width)
 }
 
 /// How to read and message the listed `sessions`, where any has a
@@ -123,11 +123,12 @@ fn conversing<'a>(
     }
 }
 
-/// `human`, then a line of `steps` where there are any.
-fn with_hint(mut human: String, steps: &[(String, &str)]) -> String {
+/// `human`, then a hint of `steps` where there are any, its lines no
+/// wider than `width`.
+fn with_hint(mut human: String, steps: &[(String, &str)], width: usize) -> String {
     if !steps.is_empty() {
         human.push('\n');
-        human.push_str(&super::format::hint(steps));
+        human.push_str(&super::budget::hint(steps, width));
     }
     human
 }
@@ -328,7 +329,7 @@ fn sessions_human(
             "shows what is left of every account",
         ));
     }
-    with_hint(human, &steps)
+    with_hint(human, &steps, bounds.width)
 }
 
 /// Whether a peer works beside the caller: in its channel or its checkout.
@@ -885,7 +886,7 @@ fn members_human(
             "shows what is left of every account",
         ));
     }
-    with_hint(human, &steps)
+    with_hint(human, &steps, bounds.width)
 }
 
 /// One listed session, with what a member view adds to it.
@@ -1023,6 +1024,26 @@ pub(super) fn list_human<'a>(
                 + 2
         })
         .sum();
+    // Where the columns before it leave the context too little room, long
+    // account labels are cut to make it, keeping their start.
+    let account = cells
+        .iter()
+        .map(|row| unicode_width::UnicodeWidthStr::width(row[3].as_str()))
+        .max()
+        .unwrap_or(0);
+    let short = (before + MIN_CONTEXT_WIDTH).saturating_sub(bounds.width);
+    let before = if kept[3] && short > 0 && account > MIN_ACCOUNT_WIDTH {
+        let cut = account
+            .saturating_sub(short)
+            .max(MIN_ACCOUNT_WIDTH)
+            .max(HEADERS[3].len());
+        for cells in &mut cells {
+            cells[3] = super::format::clip(&cells[3], cut);
+        }
+        before - (account - cut)
+    } else {
+        before
+    };
     let room = bounds.width.saturating_sub(before).max(MIN_CONTEXT_WIDTH);
     for (cells, parts) in cells.iter_mut().zip(parts) {
         cells[4] = fitted(parts, room);
@@ -1096,6 +1117,11 @@ fn pressing(account: &SessionAccount, rows: &[Row<'_>]) -> bool {
 /// The fewest columns a row's context is cut to, however wide the columns
 /// before it, so that a narrow terminal still shows what a row is.
 const MIN_CONTEXT_WIDTH: usize = 40;
+
+/// The fewest columns an account's label is cut to so a row's context has
+/// [`MIN_CONTEXT_WIDTH`]; the account table under the rows names it as
+/// [`shown_label`] does.
+const MIN_ACCOUNT_WIDTH: usize = 12;
 
 /// The fewest columns a title is cut to before a row's optional facts give
 /// way, as much as reads as what the session is about.
@@ -1704,10 +1730,11 @@ pub(super) mod tests {
         let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
         let (lines, bytes) = size(&human);
         assert!(
-            lines <= 28 && bytes <= 3_200,
+            lines <= 30 && bytes <= 3_200,
             "{lines} lines, {bytes} bytes:\n{human}"
         );
-        for line in human.lines().take(1 + bounds.rows) {
+        // Every line keeps to the width, the hint's too.
+        for line in human.lines() {
             assert!(
                 unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
                 "{line}"
@@ -1749,9 +1776,9 @@ pub(super) mod tests {
         assert!(
             human.ends_with(
                 "\nhint: `cagents ls --limit 0` lists them all; \
-                 `cagents ls --project NAME` lists one project's; \
+                 `cagents ls --project NAME` lists one project's;\n      \
                  `cagents transcript SESSION` reads one; \
-                 `cagents send SESSION MESSAGE` messages one; \
+                 `cagents send SESSION MESSAGE` messages one;\n      \
                  `cagents account list` shows what is left of every account"
             ),
             "{human}"
@@ -1776,11 +1803,55 @@ pub(super) mod tests {
         assert_eq!(listed, 151, "{all}");
         assert!(!all.contains(" more session"), "{all}");
         assert!(
-            all.lines().all(
-                |line| unicode_width::UnicodeWidthStr::width(line) <= bounds.width
-                    || line.starts_with("hint: ")
-            ),
+            all.lines()
+                .all(|line| unicode_width::UnicodeWidthStr::width(line) <= bounds.width),
             "{all}"
+        );
+    }
+
+    /// #7395: a plain shell's whole ID and long account labels leave a row's
+    /// context too little room, so the labels are cut and the row still fits.
+    #[test]
+    fn long_account_labels_give_way_beside_a_shells_whole_id() {
+        let now = 1_800_000_000_000;
+        let mut directory = large_directory(now);
+        for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
+            if let Some(account) = &mut member.account {
+                account.label = Some(format!(
+                    "{}-on-a-long-label",
+                    account.label.as_deref().unwrap_or("someone")
+                ));
+            }
+        }
+        let bounds = Bounds {
+            rows: usize::MAX,
+            width: super::super::budget::LINE_WIDTH,
+        };
+        let listing = Listing {
+            program: "cagents",
+            again: "cagents ls",
+            widened: true,
+        };
+        let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
+        assert!(
+            human.contains("ffffffff-0000-4000-8000-000000000000"),
+            "{human}"
+        );
+        for line in human.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
+                "{line}\n{human}"
+            );
+        }
+        // The account table under the rows names the account as a label is
+        // shown elsewhere, which the rows' cut names begin.
+        assert!(
+            human.contains("\nperson0@example.com-on-…  0% of Weekly"),
+            "{human}"
+        );
+        assert!(
+            human.contains("  person0@example.com-…  stopped, resets in 5 hr"),
+            "{human}"
         );
     }
 
@@ -1799,7 +1870,7 @@ pub(super) mod tests {
         let who = whoami_human(&directory, &peers, "cagents", bounds, now);
         let (lines, bytes) = size(&who);
         assert!(
-            lines <= 28 && bytes <= 3_200,
+            lines <= 30 && bytes <= 3_200,
             "{lines} lines, {bytes} bytes:\n{who}"
         );
         assert!(
@@ -1820,7 +1891,7 @@ pub(super) mod tests {
         let human = members_human(&members, "cagents", "cagents ls --channel", bounds, now);
         let (lines, bytes) = size(&human);
         assert!(
-            lines <= 28 && bytes <= 3_200,
+            lines <= 30 && bytes <= 3_200,
             "{lines} lines, {bytes} bytes:\n{human}"
         );
         assert!(

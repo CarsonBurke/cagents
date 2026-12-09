@@ -73,9 +73,11 @@ fn execute_with(
     project_path: impl FnOnce(Option<PathBuf>) -> Result<PathBuf, AppError>,
     transport: &mut impl Transport,
 ) -> Result<CommandOutput, AppError> {
-    let (name, request, page_limit) = match command {
+    let (name, request, page) = match command {
         CommandCommand::List { after, limit } => {
-            ("command.list", Request::List { after, limit }, Some(limit))
+            let page = Page::of(String::from("list"), limit);
+            let limit = page.size;
+            ("command.list", Request::List { after, limit }, Some(page))
         }
         CommandCommand::Show { command } => {
             let details = command_details(&command, transport)?;
@@ -127,17 +129,20 @@ fn execute_with(
             before_ms,
             before_run,
             limit,
-        } => (
-            "command.history",
-            Request::History {
-                command: command_id(&command, transport)?,
-                before: before_ms
-                    .zip(before_run)
-                    .map(|(accepted_ms, run)| HistoryCursor { accepted_ms, run }),
-                limit,
-            },
-            Some(limit),
-        ),
+        } => {
+            let page = Page::of(format!("history {}", format::shell_word(&command)), limit);
+            (
+                "command.history",
+                Request::History {
+                    command: command_id(&command, transport)?,
+                    before: before_ms
+                        .zip(before_run)
+                        .map(|(accepted_ms, run)| HistoryCursor { accepted_ms, run }),
+                    limit: page.size,
+                },
+                Some(page),
+            )
+        }
         CommandCommand::Proposals { id: Some(id), .. } => {
             ("command.proposals", Request::Proposal { id }, None)
         }
@@ -145,11 +150,15 @@ fn execute_with(
             id: None,
             after,
             limit,
-        } => (
-            "command.proposals",
-            Request::Proposals { after, limit },
-            Some(limit),
-        ),
+        } => {
+            let page = Page::of(String::from("proposals"), limit);
+            let limit = page.size;
+            (
+                "command.proposals",
+                Request::Proposals { after, limit },
+                Some(page),
+            )
+        }
         CommandCommand::Approve { id, revision } => (
             "command.approve",
             Request::ResolveProposal {
@@ -249,7 +258,43 @@ fn execute_with(
         };
         retry_error(error, &hint, details)
     })?;
-    output(name, response, page_limit)
+    output(name, response, page.as_ref())
+}
+
+/// A page of a listing: how many rows it asked for, and the command that
+/// lists it, with the `--limit` it was given, for a hint to add the next
+/// page's cursor to, such as "cagents command history deploy --limit 5".
+struct Page {
+    size: u32,
+    again: String,
+    width: usize,
+}
+
+impl Page {
+    /// The page `cagents command LISTING` reads given `limit`.
+    fn of(listing: String, limit: Option<u32>) -> Self {
+        let mut again = format!("{} command {listing}", format::program());
+        if let Some(limit) = limit {
+            again.push_str(&format!(" --limit {limit}"));
+        }
+        Self {
+            // A page is at most 100 rows, as `--limit` is parsed.
+            size: super::budget::page_size(limit.map(|limit| limit as usize)) as u32,
+            again,
+            width: super::budget::line_width(),
+        }
+    }
+
+    /// Whether `rows` fill this page, so more may follow it: the daemon says
+    /// nothing of what follows.
+    fn full(&self, rows: usize) -> bool {
+        rows >= self.size as usize
+    }
+
+    /// The hint that lists the page after this one, from `cursor`.
+    fn next(&self, cursor: &str, what: &str) -> String {
+        format::hint(&[(format!("{} {cursor}", self.again), what)])
+    }
 }
 
 fn command_id(reference: &str, transport: &mut impl Transport) -> Result<Uuid, AppError> {
@@ -293,9 +338,9 @@ fn command_details(
 fn output(
     name: &'static str,
     response: Response,
-    page_limit: Option<u32>,
+    page: Option<&Page>,
 ) -> Result<CommandOutput, AppError> {
-    let (data, human) = render(checked(response)?, page_limit)?;
+    let (data, human) = render(checked(response)?, page)?;
     Ok(CommandOutput {
         command: name,
         data,
@@ -569,8 +614,10 @@ fn wait_for_run(
     Ok(Waited::default())
 }
 
-fn render(response: Response, limit: Option<u32>) -> Result<(Value, String), AppError> {
-    let full = |count| limit.is_some_and(|limit| count == limit as usize);
+/// `response` as JSON and text. A listing's text ends, where it fills
+/// `page`, with the command that lists the next.
+fn render(response: Response, page: Option<&Page>) -> Result<(Value, String), AppError> {
+    let full = |rows| page.filter(|page| page.full(rows));
     Ok(match response {
         Response::Listed(commands) => {
             let mut human = format::table(
@@ -595,11 +642,15 @@ fn render(response: Response, limit: Option<u32>) -> Result<(Value, String), App
             );
             let next = commands
                 .last()
-                .filter(|_| full(commands.len()))
-                .map(|command| command.id);
-            if let Some(id) = next {
-                human.push_str(&format!("\nContinue with --after {id}"));
-            }
+                .zip(full(commands.len()))
+                .map(|(command, page)| {
+                    human.push('\n');
+                    human.push_str(&page.next(
+                        &format!("--after {}", command.id),
+                        "lists the commands after these",
+                    ));
+                    command.id
+                });
             (json!({ "commands": commands, "next": next }), human)
         }
         Response::Command(command) => {
@@ -625,7 +676,9 @@ fn render(response: Response, limit: Option<u32>) -> Result<(Value, String), App
             "Command removed. Its runs remain in history.".into(),
         ),
         Response::History(history) => {
-            let mut human = format::table(
+            // An input can be 4 KiB, so each run's is cut to its line, then
+            // its project's path; `--json` has them whole.
+            let mut human = super::budget::fitted_table(
                 ["RUN", "REVISION", "STATE", "PROJECT", "INPUT"],
                 history
                     .iter()
@@ -634,26 +687,29 @@ fn render(response: Response, limit: Option<u32>) -> Result<(Value, String), App
                             run.id.to_string(),
                             run.provenance.revision.to_string(),
                             super::agents::state_label(run.state).into(),
-                            run.project.display().to_string(),
+                            format::location(&run.project, None),
                             run.input.clone().unwrap_or_default(),
                         ]
                     })
                     .collect(),
+                super::budget::Fit {
+                    flex: 4,
+                    paths: &[3],
+                },
+                page.map_or(super::budget::LINE_WIDTH, |page| page.width),
                 "No command runs",
             );
-            let next = history
-                .last()
-                .filter(|_| full(history.len()))
-                .map(|last| HistoryCursor {
+            let next = history.last().zip(full(history.len())).map(|(last, page)| {
+                human.push('\n');
+                human.push_str(&page.next(
+                    &format!("--before-ms {} --before-run {}", last.accepted_ms, last.id),
+                    "lists earlier runs",
+                ));
+                HistoryCursor {
                     accepted_ms: last.accepted_ms,
                     run: last.id,
-                });
-            if let Some(cursor) = next {
-                human.push_str(&format!(
-                    "\nContinue with --before-ms {} --before-run {}",
-                    cursor.accepted_ms, cursor.run,
-                ));
-            }
+                }
+            });
             (json!({ "runs": history, "next": next }), human)
         }
         Response::Proposals(proposals) => {
@@ -674,11 +730,15 @@ fn render(response: Response, limit: Option<u32>) -> Result<(Value, String), App
             );
             let next = proposals
                 .last()
-                .filter(|_| full(proposals.len()))
-                .map(|proposal| proposal.id);
-            if let Some(id) = next {
-                human.push_str(&format!("\nContinue with --after {id}"));
-            }
+                .zip(full(proposals.len()))
+                .map(|(proposal, page)| {
+                    human.push('\n');
+                    human.push_str(&page.next(
+                        &format!("--after {}", proposal.id),
+                        "lists the proposals after these",
+                    ));
+                    proposal.id
+                });
             (json!({ "proposals": proposals, "next": next }), human)
         }
         Response::Proposal(proposal) => {
