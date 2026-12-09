@@ -81,6 +81,19 @@ impl State {
             .min()
     }
 
+    /// A returning window is the moment a user checks whether a remounted
+    /// checkout came back, so it retries every waiting checkout at once
+    /// instead of leaving the row stale for up to the backoff cap.
+    fn expedite_retries(&mut self, now: Instant) {
+        for retry in self
+            .checkouts
+            .values_mut()
+            .filter_map(|checkout| checkout.retry.as_mut())
+        {
+            retry.due = retry.due.min(now);
+        }
+    }
+
     pub(super) fn alias(&self, repository: &Path) -> Option<(ProjectId, &Path)> {
         self.aliases
             .get(repository)
@@ -146,7 +159,10 @@ impl Cagents {
             if new_registry
                 || self.project_ui.closed.contains(repository)
                 || !names_checkout(repository)
-                || checkout.model.as_ref() != projects.get(repository.as_path()).copied()
+                || !same_project(
+                    checkout.model.as_ref(),
+                    projects.get(repository.as_path()).copied(),
+                )
             {
                 if let Some(id) = checkout.loading.take() {
                     state.loads.remove(&id);
@@ -217,7 +233,14 @@ impl Cagents {
         ))
     }
 
-    pub(super) fn retry_shared_checkouts(&mut self, now: Instant) -> Task<Message> {
+    pub(super) fn retry_shared_checkouts(
+        &mut self,
+        now: Instant,
+        regained_focus: bool,
+    ) -> Task<Message> {
+        if regained_focus {
+            self.shared_project_recovery.expedite_retries(now);
+        }
         let due = self
             .shared_project_recovery
             .checkouts
@@ -335,6 +358,16 @@ impl Cagents {
         if !rows.is_empty() && matches!(self.sidebar_model.data_state, SidebarDataState::Error(_)) {
             self.sidebar_model.data_state = SidebarDataState::Ready;
         }
+    }
+}
+
+/// Whether a model entry still describes the checkout a read started for.
+/// A reorder elsewhere changes only the ordinal, which neither the read nor
+/// the unavailable row uses, so it keeps the read and its backoff.
+fn same_project(held: Option<&ModelProject>, current: Option<&ModelProject>) -> bool {
+    match (held, current) {
+        (Some(held), Some(current)) => held.name == current.name && held.kind == current.kind,
+        (held, current) => held.is_none() && current.is_none(),
     }
 }
 

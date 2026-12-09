@@ -854,7 +854,7 @@ impl Cagents {
                 });
         }
         let now = Instant::now();
-        let mut tasks = vec![self.retry_shared_checkouts(now)];
+        let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
         tasks.push(self.git_fallback_tick());
         tasks.push(self.commit_terminal_handoffs());
         for (&card, runtime) in &mut self.cards {

@@ -6779,12 +6779,11 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
         "unchanged model reads respect backoff"
     );
     drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
-    app.shared_project_recovery.make_retry_due(&repository);
     let loaded = first_matching_message(
         app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))),
         |message| matches!(message, Message::RepositoryLoaded { .. }),
     )
-    .expect("returning focus retries the shared checkout when due");
+    .expect("returning focus retries the shared checkout before its backoff elapses");
     assert!(matches!(
         &loaded,
         Message::RepositoryLoaded { result: Ok(_), .. }
@@ -6898,6 +6897,18 @@ fn a_model_project_change_resets_only_its_own_backoff() {
     assert_eq!(app.sidebar_model.unavailable_projects.len(), 2);
 
     let sequence = app.repository_load_sequence;
+    model.sequence += 1;
+    model.projects[0].ordinal = 3;
+    drop(
+        app.update(Message::WorkspaceModelObserved(ModelUpdate::Read(
+            model.clone(),
+        ))),
+    );
+    assert_eq!(
+        app.repository_load_sequence, sequence,
+        "a reorder elsewhere keeps the backoff"
+    );
+
     std::fs::create_dir(&model.projects[1].repository).unwrap();
     model.sequence += 1;
     model.projects[1].name = "Renamed second".into();
