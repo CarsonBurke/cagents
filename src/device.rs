@@ -987,6 +987,12 @@ fn bridge_no_start() -> bool {
             == crate::instance::WindowRestorePolicy::ExistingOnly
 }
 
+/// Whether work nobody asked for, such as restoring this window's panes, may
+/// start its daemon or device bridge.
+pub fn unattended_start_allowed() -> bool {
+    !bridge_no_start()
+}
+
 /// An explicit provider action can use autostart without changing the bridge
 /// used by ordinary restoration and background recovery readers.
 pub(crate) fn socket_path_for_explicit_action() -> io::Result<Option<PathBuf>> {

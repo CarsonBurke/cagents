@@ -15283,7 +15283,7 @@ impl Cagents {
             return Task::none();
         }
         let intent = self
-            .saved_history_restore_intent(card, &session)
+            .saved_history_start_intent(card, &session, intent)
             .unwrap_or(intent);
         let resume_origin = if source.is_none()
             && !terminate_source
@@ -15498,7 +15498,7 @@ impl Cagents {
         } else if let Some(origin) = resume_origin {
             ClientHandle::resume_in_pane(origin, session, intent, wake)
         } else if attach_history_resume {
-            history_resume::attach(session, wake)
+            history_resume::attach(session, crate::device::unattended_start_allowed(), wake)
         } else {
             ClientHandle::connect(session, intent, source, terminate_source, None, wake)
         }
