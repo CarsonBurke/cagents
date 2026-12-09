@@ -1,245 +1,453 @@
-//! Clipboard images and dropped files given to a terminal pane, kept where
-//! the terminal's shell runs and pasted there as paths.
-//!
-//! A terminal's program opens files only on the computer it runs on. An
-//! image on the clipboard is no file at all, and in a device window a file
-//! dropped from this computer isn't on the device. Agent CLIs such as Claude
-//! Code and Codex read their own clipboard for an image on Ctrl+V, but a
-//! device's can't reach this computer's clipboard. So the window keeps a copy
-//! where the shell runs and pastes its path, which those CLIs attach as an
-//! image and any other program reads as the file it names.
+//! Turns clipboard images and files into paths readable by the terminal.
 
-use std::path::PathBuf;
+use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
 
-use cagents_ui_kit::file_drop::{Dropped, Item, Spelling};
-use cagents_ui_terminal::ImagePaste;
+use cagents_terminal_client::PendingInput;
+use cagents_ui_kit::file_drop::{Dropped, Insertion, Item, Spelling, URI_LIST};
+use cagents_ui_terminal::ClipboardPaste;
 use cagents_ui_transcript::chat_ui::clipboard_image::{self, Image};
+use cosmic::iced::clipboard::mime::AllowedMimeTypes;
+use cosmic::iced::futures::SinkExt;
+use iced::runtime::clipboard::{self, ReadResult};
 
 use super::*;
+use crate::{device_service::file_upload::Cancellation, terminal::PasteOrigin};
 
-/// The terminal process a transfer was started for. Its paste lands only if
-/// the card still shows that process when the copy is kept.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Target {
+pub(super) struct Transfer {
     card: CardId,
-    terminal: TerminalId,
-    execution: Option<uuid::Uuid>,
-    /// This transfer among any others under way, for its notice.
-    transfer: uuid::Uuid,
+    input: Option<PendingInput>,
+    cancellation: Arc<Cancellation>,
+    label: &'static str,
+}
+
+impl Transfer {
+    fn finish(mut self) -> PendingInput {
+        self.input.take().expect("active input reservation")
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        if let Some(input) = &self.input {
+            input.discard();
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub enum Action {
-    /// A paste gesture that may find an image on the clipboard.
-    Requested(CardId, ImagePaste),
-    /// The clipboard's image, if it holds one. `key` is the Ctrl+V the
-    /// terminal held back, owed to its program when there is none.
+    Requested(CardId, ClipboardPaste),
     Read {
-        target: Target,
+        id: uuid::Uuid,
         key: Option<crate::terminal::KeyInput>,
-        image: iced::runtime::clipboard::ReadResult<Image>,
+        contents: ReadResult<Clipboard>,
     },
-    /// The text naming the kept copies, and why anything was left out.
+    Progress {
+        id: uuid::Uuid,
+        received: u64,
+        total: u64,
+        file: Option<String>,
+    },
     Kept {
-        target: Target,
+        id: uuid::Uuid,
         result: Result<String, String>,
         note: Option<String>,
     },
 }
 
 impl Action {
-    /// Only a paste gesture is the person's; a reply finishes work they
-    /// began. A held Ctrl+V is let through even so: it was pressed before
-    /// any dialog opened, and the key is owed to the terminal's program if
-    /// the clipboard holds no image.
     pub(super) fn is_user_action(&self) -> bool {
-        matches!(self, Self::Requested(_, ImagePaste::WithoutText))
+        matches!(self, Self::Requested(_, ClipboardPaste { key: None, .. }))
+    }
+}
+
+#[derive(Clone)]
+pub enum Clipboard {
+    Text(String),
+    Files(crate::file_drop::Payload),
+    Image(Image),
+}
+
+impl std::fmt::Debug for Clipboard {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Clipboard contents must not appear in app-message diagnostics.
+        formatter.write_str(match self {
+            Self::Text(_) => "Text",
+            Self::Files(_) => "Files",
+            Self::Image(_) => "Image",
+        })
+    }
+}
+
+struct FileList(crate::file_drop::Payload);
+
+impl AllowedMimeTypes for FileList {
+    fn allowed() -> Cow<'static, [String]> {
+        Cow::Owned(vec![URI_LIST.into()])
+    }
+}
+
+impl TryFrom<(Vec<u8>, String)> for FileList {
+    type Error = &'static str;
+
+    fn try_from((bytes, mime): (Vec<u8>, String)) -> Result<Self, Self::Error> {
+        if mime != URI_LIST {
+            return Err("Unsupported clipboard file list");
+        }
+        Ok(Self(crate::file_drop::Payload::new(mime, bytes)))
+    }
+}
+
+fn read_clipboard(remote: bool, explicit: bool) -> iced::Task<ReadResult<Clipboard>> {
+    let ordinary = move || {
+        let image = || {
+            clipboard::read_data_result::<Image>()
+                .map(|result| result.map(|image| image.map(Clipboard::Image)))
+        };
+        if explicit {
+            clipboard::read_result().then(move |result| match result {
+                Ok(Some(text)) => iced::Task::done(Ok(Some(Clipboard::Text(text)))),
+                Ok(None) => image(),
+                Err(error) => iced::Task::done(Err(error)),
+            })
+        } else {
+            image()
+        }
+    };
+    if remote {
+        clipboard::read_data_result::<FileList>().then(move |result| match result {
+            Ok(Some(FileList(payload))) => iced::Task::done(Ok(Some(Clipboard::Files(payload)))),
+            Ok(None) => ordinary(),
+            Err(error) => iced::Task::done(Err(error)),
+        })
+    } else {
+        ordinary()
     }
 }
 
 impl Cagents {
-    fn transfer_target(&self, card: CardId) -> Option<Target> {
-        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
-            return None;
-        };
-        (self.ended_terminal(card).is_none() && !self.terminal_close_pending(card)).then(|| {
-            Target {
-                card,
-                terminal: handle.terminal_id(),
-                execution: handle.execution_instance(),
-                transfer: uuid::Uuid::new_v4(),
+    fn live_transfer_terminal(&self, card: CardId) -> Option<&TerminalSurface> {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Terminal(handle))
+                if self.ended_terminal(card).is_none() && !self.terminal_close_pending(card) =>
+            {
+                Some(handle)
             }
-        })
+            _ => None,
+        }
     }
 
-    /// The terminal `target` names, if the card still shows that process.
-    fn transfer_terminal(&self, target: Target) -> Option<&TerminalSurface> {
-        let current = self.transfer_target(target.card)?;
-        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&target.card) else {
-            return None;
+    pub(super) fn reserve_terminal_paste(&mut self, card: CardId) -> Task<Message> {
+        let Some(handle) = self.live_transfer_terminal(card) else {
+            return Task::none();
         };
-        (current.terminal == target.terminal && current.execution == target.execution)
-            .then_some(handle)
+        match handle.reserve_input() {
+            Ok(input) => self.handle_terminal_transfer(Action::Requested(
+                card,
+                ClipboardPaste { input, key: None },
+            )),
+            Err(error) => {
+                self.status = Some(TransientNotice::error(error.to_string()));
+                Task::none()
+            }
+        }
+    }
+
+    fn begin_transfer(
+        &mut self,
+        card: CardId,
+        input: PendingInput,
+        label: &'static str,
+    ) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        self.terminal_transfers.insert(
+            id,
+            Transfer {
+                card,
+                input: Some(input),
+                cancellation: Arc::default(),
+                label,
+            },
+        );
+        id
+    }
+
+    fn transfer_is_live(&self, transfer: &Transfer) -> bool {
+        self.live_transfer_terminal(transfer.card)
+            .is_some_and(|handle| {
+                transfer
+                    .input
+                    .as_ref()
+                    .is_some_and(|input| input.belongs_to(handle))
+            })
+    }
+
+    pub(super) fn cancel_stale_terminal_transfers(&mut self) {
+        let stale: Vec<_> = self
+            .terminal_transfers
+            .iter()
+            .filter(|(_, transfer)| !self.transfer_is_live(transfer))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.terminal_transfers.remove(&id);
+            self.resolve_notice(NoticeKey::TerminalTransfer(id));
+        }
     }
 
     pub(super) fn handle_terminal_transfer(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Requested(card, request) => {
-                let Some(target) = self.transfer_target(card) else {
+            Action::Requested(card, ClipboardPaste { input, key }) => {
+                if !self
+                    .live_transfer_terminal(card)
+                    .is_some_and(|handle| input.belongs_to(handle))
+                {
+                    input.discard();
                     return Task::none();
-                };
-                let key = match request {
-                    ImagePaste::WithoutText => None,
-                    ImagePaste::Key(key) => Some(key),
-                };
-                iced::runtime::clipboard::read_data_result::<Image>().map(move |image| {
+                }
+                let id = self.begin_transfer(card, input, "the pasted image");
+                read_clipboard(crate::device::is_remote(), key.is_none()).map(move |contents| {
                     cosmic::Action::App(Message::TerminalTransfer(Action::Read {
-                        target,
+                        id,
                         key: key.clone(),
-                        image,
+                        contents,
                     }))
                 })
             }
-            Action::Read { target, key, image } => {
-                let image = match image {
-                    Ok(Some(image)) => image,
-                    // No image: the held Ctrl+V was the program's all along.
+            Action::Read { id, key, contents } => {
+                self.cancel_stale_terminal_transfers();
+                let Some(transfer) = self.terminal_transfers.get_mut(&id) else {
+                    return Task::none();
+                };
+                match contents {
+                    Ok(Some(Clipboard::Image(image))) => {
+                        let cancellation = transfer.cancellation.clone();
+                        self.announce_transfer(id, None);
+                        transfer_task(id, move |progress| {
+                            let path = clipboard_image::stage_for_terminal(
+                                &image,
+                                &mut |received, total| progress(received, total, None),
+                                &cancellation,
+                            )?;
+                            Ok((
+                                Dropped::Items(vec![Item::File(path)]).insertion(Spelling::Shell),
+                                Vec::new(),
+                            ))
+                        })
+                    }
+                    Ok(Some(Clipboard::Files(payload))) => {
+                        self.transfer_files(id, payload.decode(), "the copied files")
+                    }
+                    Ok(Some(Clipboard::Text(text))) => {
+                        let transfer = self.terminal_transfers.remove(&id).expect("active paste");
+                        let card = transfer.card;
+                        self.paste_terminal_text(card, text, Some(&transfer.finish()))
+                    }
                     Ok(None) | Err(_) if key.is_some() => {
-                        if let Some(handle) = self.transfer_terminal(target)
-                            && let Some(key) = key
-                            && let Err(error) = handle.key(key)
-                        {
+                        let transfer = self.terminal_transfers.remove(&id).expect("active paste");
+                        self.report_terminal_input(
+                            transfer.finish().key(key.expect("held keystroke")),
+                        );
+                        Task::none()
+                    }
+                    result => {
+                        let transfer = self.terminal_transfers.remove(&id).expect("active paste");
+                        self.report_terminal_input(transfer.finish().release());
+                        if let Err(error) = result {
                             self.status = Some(TransientNotice::error(error.to_string()));
                         }
-                        return Task::none();
+                        Task::none()
                     }
-                    Ok(None) => return Task::none(),
-                    Err(error) => {
-                        self.status = Some(TransientNotice::error(error.to_string()));
-                        return Task::none();
-                    }
-                };
-                if self.transfer_terminal(target).is_none() {
-                    return Task::none();
                 }
-                self.announce_transfer(target, "the pasted image");
-                transfer_task(target, move || {
-                    let path = clipboard_image::stage_for_terminal(&image)?;
-                    Ok((
-                        Dropped::Items(vec![Item::File(path)]).insertion(Spelling::Shell),
-                        Vec::new(),
-                    ))
-                })
             }
-            Action::Kept {
-                target,
-                result,
-                note,
+            Action::Progress {
+                id,
+                received,
+                total,
+                file,
             } => {
-                self.resolve_notice(NoticeKey::TerminalTransfer(target.transfer));
-                let text = match result {
-                    Ok(text) => text,
-                    Err(error) => {
-                        self.status = Some(TransientNotice::error(error));
-                        return Task::none();
-                    }
-                };
-                let Some(handle) = self.transfer_terminal(target) else {
+                self.announce_transfer(id, Some((received, total, file.as_deref())));
+                Task::none()
+            }
+            Action::Kept { id, result, note } => {
+                self.cancel_stale_terminal_transfers();
+                let Some(transfer) = self.terminal_transfers.remove(&id) else {
                     return Task::none();
                 };
-                if !text.is_empty()
-                    && let Err(error) = handle.paste(&text, crate::terminal::PasteOrigin::Drop)
-                {
-                    self.status = Some(TransientNotice::error(error.to_string()));
-                } else if let Some(note) = note {
-                    self.status = Some(TransientNotice::warning(note));
+                self.resolve_notice(NoticeKey::TerminalTransfer(id));
+                let input = transfer.finish();
+                match result {
+                    Ok(text) => {
+                        let delivered = if text.is_empty() {
+                            input.release()
+                        } else {
+                            input.paste(text, PasteOrigin::Drop)
+                        };
+                        if delivered.is_ok()
+                            && let Some(note) = note
+                        {
+                            self.status = Some(TransientNotice::warning(note));
+                        }
+                        self.report_terminal_input(delivered);
+                    }
+                    Err(error) => {
+                        let _ = input.release();
+                        self.status = Some(TransientNotice::error(error));
+                    }
                 }
                 Task::none()
             }
         }
     }
 
-    /// Sends the files of a drop on a device window's terminal to the device,
-    /// and pastes the drop with each file named by its copy's path there.
     pub(super) fn transfer_drop_to_device(
         &mut self,
         card: CardId,
         dropped: Dropped,
     ) -> Task<Message> {
-        let Some(target) = self.transfer_target(card) else {
+        let Some(handle) = self.live_transfer_terminal(card) else {
             return Task::none();
         };
-        let Dropped::Items(items) = dropped else {
-            unreachable!("only a drop of files needs sending");
+        let input = match handle.reserve_input() {
+            Ok(input) => input,
+            Err(error) => {
+                self.report_terminal_input(Err(error));
+                return Task::none();
+            }
         };
-        let files = items
-            .iter()
-            .filter(|item| matches!(item, Item::File(_)))
-            .count();
-        self.announce_transfer(
-            target,
-            if files == 1 {
-                "the dropped file"
-            } else {
-                "the dropped files"
-            },
-        );
-        transfer_task(target, move || {
+        let id = self.begin_transfer(card, input, "the dropped files");
+        self.transfer_files(id, dropped, "the dropped files")
+    }
+
+    fn transfer_files(
+        &mut self,
+        id: uuid::Uuid,
+        dropped: Dropped,
+        label: &'static str,
+    ) -> Task<Message> {
+        let transfer = self
+            .terminal_transfers
+            .get_mut(&id)
+            .expect("active file transfer");
+        transfer.label = label;
+        let cancellation = transfer.cancellation.clone();
+        self.announce_transfer(id, None);
+        transfer_task(id, move |progress| {
+            let Dropped::Items(items) = dropped else {
+                unreachable!("only a list of files needs sending");
+            };
             let mut left_out = Vec::new();
-            let sent = items
-                .into_iter()
-                .filter_map(|item| match item {
-                    Item::File(path) => match send_file(&path) {
-                        Ok(copy) => Some(Item::File(copy)),
-                        Err(reason) => {
-                            let name = path.file_name().unwrap_or(path.as_os_str());
-                            left_out.push(format!("{}: {reason}", name.to_string_lossy()));
-                            None
-                        }
-                    },
-                    item => Some(item),
-                })
-                .collect();
+            let mut sent = Vec::with_capacity(items.len());
+            for item in items {
+                cancellation.check()?;
+                let Item::File(path) = item else {
+                    sent.push(item);
+                    continue;
+                };
+                let name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy();
+                match send_file(
+                    &path,
+                    &mut |received, total| progress(received, total, Some(&name)),
+                    &cancellation,
+                ) {
+                    Ok(copy) => sent.push(Item::File(copy)),
+                    Err(reason) => {
+                        left_out.push(format!("{name}: {}", reason.trim_end_matches('.')))
+                    }
+                }
+            }
             Ok((Dropped::Items(sent).insertion(Spelling::Shell), left_out))
         })
     }
 
-    /// A device copy can take a while on a slow connection, so the window
-    /// says what it is waiting for until the paste lands.
-    fn announce_transfer(&mut self, target: Target, what: &str) {
-        let Some(device) = crate::device::selected() else {
+    fn announce_transfer(&mut self, id: uuid::Uuid, progress: Option<(u64, u64, Option<&str>)>) {
+        let (Some(device), Some(transfer)) =
+            (crate::device::selected(), self.terminal_transfers.get(&id))
+        else {
             return;
         };
-        self.status = Some(TransientNotice::progress(
-            NoticeKey::TerminalTransfer(target.transfer),
-            format!(
-                "Sending {what} to {}… Its path is pasted into the terminal when it arrives.",
-                device.name
-            ),
+        let label = transfer.label;
+        let detail = progress.map_or_else(String::new, |(received, total, file)| {
+            const MIB: f64 = 1024.0 * 1024.0;
+            let amount = format!(
+                "{:.1} of {:.1} MiB",
+                received as f64 / MIB,
+                total as f64 / MIB
+            );
+            match file {
+                Some(name) => format!(" {amount} sent for {name}."),
+                None => format!(" {amount} sent."),
+            }
+        });
+        self.report_notice(TransientNotice::progress(
+            NoticeKey::TerminalTransfer(id),
+            format!("Sending {label} to {}…{detail} The path will be pasted when the transfer finishes.", device.name),
         ));
-        self.report_status_notice();
+    }
+
+    pub(super) fn report_terminal_input(
+        &mut self,
+        result: Result<(), crate::terminal::TerminalSendError>,
+    ) {
+        if let Err(error) = result {
+            self.status = Some(TransientNotice::error(error.to_string()));
+        }
     }
 }
 
-/// A folder has no single copy to name, and a device's upload store keeps
-/// files only.
-fn send_file(path: &std::path::Path) -> Result<PathBuf, String> {
-    if !path.is_file() {
+fn send_file(
+    path: &Path,
+    progress: clipboard_image::Progress<'_>,
+    cancellation: &Cancellation,
+) -> Result<PathBuf, String> {
+    if path.is_dir() {
         return Err("only files can be sent to another computer".into());
     }
-    clipboard_image::send_for_terminal(path)
+    clipboard_image::send_for_terminal(path, progress, cancellation)
 }
 
-/// Runs `keep` off the interface's thread: it reads files and waits on the
-/// device, and answers the insertion to paste with any copies it left out.
+type Progress<'a> = &'a mut dyn FnMut(u64, u64, Option<&str>);
+
 fn transfer_task(
-    target: Target,
-    keep: impl FnOnce() -> Result<(cagents_ui_kit::file_drop::Insertion, Vec<String>), String>
-    + Send
-    + 'static,
+    id: uuid::Uuid,
+    keep: impl FnOnce(Progress<'_>) -> Result<(Insertion, Vec<String>), String> + Send + 'static,
 ) -> Task<Message> {
-    cosmic::task::future(async move {
-        let kept = tokio::task::spawn_blocking(keep)
+    Task::stream(iced::stream::channel(8, move |mut output| async move {
+        let (reports, mut receiver) = tokio::sync::mpsc::channel(1);
+        let work = tokio::task::spawn_blocking(move || {
+            let mut last = None::<Instant>;
+            keep(&mut |received, total, file| {
+                let now = Instant::now();
+                if total >= 1024 * 1024
+                    && (received == total
+                        || last.is_none_or(|last| {
+                            now.duration_since(last) >= Duration::from_millis(250)
+                        }))
+                {
+                    last = Some(now);
+                    let _ = reports.try_send(Action::Progress {
+                        id,
+                        received,
+                        total,
+                        file: file.map(str::to_owned),
+                    });
+                }
+            })
+        });
+        while let Some(report) = receiver.recv().await {
+            if output
+                .send(cosmic::Action::App(Message::TerminalTransfer(report)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+        let kept = work
             .await
             .map_err(|error| format!("Couldn't keep the pasted copy: {error}"))
             .and_then(|kept| kept);
@@ -255,10 +463,63 @@ fn transfer_task(
             }
             Err(error) => (Err(error), None),
         };
-        Message::TerminalTransfer(Action::Kept {
-            target,
-            result,
-            note,
-        })
-    })
+        let _ = output
+            .send(cosmic::Action::App(Message::TerminalTransfer(
+                Action::Kept { id, result, note },
+            )))
+            .await;
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copied_file_lists_keep_the_drop_parser_and_its_file_order() {
+        let FileList(payload) = FileList::try_from((
+            b"# copied files\r\nfile:///tmp/first%20file\r\nfile:///tmp/second\r\n".to_vec(),
+            URI_LIST.into(),
+        ))
+        .unwrap();
+        assert_eq!(
+            payload.decode(),
+            Dropped::Items(vec![
+                Item::File("/tmp/first file".into()),
+                Item::File("/tmp/second".into()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_replaced_terminal_discards_a_pending_clipboard_reply() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
+            panic!("terminal fixture");
+        };
+        let terminal = session.id;
+        let surface = || {
+            let (handle, receiver) =
+                cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(terminal);
+            (TerminalSurface::from(handle), receiver)
+        };
+        let (original, _original_receiver) = surface();
+        app.cards
+            .insert(card, CardRuntime::Terminal(original.clone()));
+        let id = app.begin_transfer(card, original.reserve_input().unwrap(), "the pasted image");
+        let cancellation = app.terminal_transfers[&id].cancellation.clone();
+        let (replacement, _replacement_receiver) = surface();
+        app.cards.insert(card, CardRuntime::Terminal(replacement));
+        app.settings.confirm_multiline_paste = true;
+
+        drop(app.handle_terminal_transfer(Action::Read {
+            id,
+            key: None,
+            contents: Ok(Some(Clipboard::Text("first line\nsecond line".into()))),
+        }));
+        assert!(app.terminal_paste.is_none());
+        assert!(app.terminal_transfers.is_empty());
+        assert!(cancellation.check().is_err());
+    }
 }

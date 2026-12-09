@@ -13,6 +13,6 @@ pub use hosted::RetainedPresentationFixture;
 pub use hosted::{HostedTerminalHandle, ScrollbackClearUpdates, TerminalCommandRefusal};
 pub use projection::{SnapshotApplyError, apply_snapshot};
 #[cfg(feature = "ui")]
-pub use surface::TerminalSurface;
+pub use surface::{PendingInput, TerminalSurface};
 
 cagents::test_binary_setup!();

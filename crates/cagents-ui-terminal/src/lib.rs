@@ -5,7 +5,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 mod widget;
 
 pub use widget::{
-    CellMetrics, ImagePaste, ReviewInputBarrier, SnapshotPreview, TerminalWidget,
+    CellMetrics, ClipboardPaste, ReviewInputBarrier, SnapshotPreview, TerminalWidget,
     drop_faces_without_advances, monospace_font,
 };
 
