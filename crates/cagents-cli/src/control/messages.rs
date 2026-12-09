@@ -74,121 +74,122 @@ pub(super) fn reply(arguments: ReplyArgs) -> Result<CommandOutput, AppError> {
 
 pub(super) fn inbox(arguments: InboxArgs) -> Result<CommandOutput, AppError> {
     let mut client = Mailbox::connect()?;
+    if arguments.all {
+        let received = client.receive(Inbox {
+            all: true,
+            replies_to: None,
+        })?;
+        return Ok(recent_inbox(
+            received,
+            arguments.limit,
+            arguments.full,
+            &super::format::program(),
+            super::budget::line_width(),
+        ));
+    }
     let query = Inbox {
         all: false,
         replies_to: None,
     };
-    let fresh = if arguments.wait {
+    let messages = if arguments.wait {
         client.wait(query, arguments.timeout)?.unwrap_or_default()
     } else {
         client.read(query)?
     };
-    if !arguments.all {
-        let human = if fresh.is_empty() {
-            "No new messages".to_owned()
-        } else {
-            let mut lines: Vec<_> = fresh.iter().map(message_lines).collect();
-            lines.push(reply_hint(&super::format::program(), &fresh));
-            lines.join("\n\n")
-        };
-        return Ok(CommandOutput {
-            command: "inbox",
-            human,
-            data: json!({ "messages": fresh }),
-        });
-    }
-    // The new messages were read first, so what the recent ones add was
-    // already received and can be shown in brief.
-    let recent = client.read(Inbox {
-        all: true,
-        replies_to: None,
-    })?;
-    Ok(recent_inbox(
-        fresh,
-        recent,
-        arguments.limit,
-        arguments.full,
-        &super::format::program(),
-        super::budget::line_width(),
-    ))
+    let human = if messages.is_empty() {
+        "No new messages".to_owned()
+    } else {
+        let mut lines: Vec<_> = messages.iter().map(message_lines).collect();
+        lines.push(reply_hint(&super::format::program(), &messages));
+        lines.join("\n\n")
+    };
+    Ok(CommandOutput {
+        command: "inbox",
+        human,
+        data: json!({ "messages": messages }),
+    })
 }
 
 /// The lines of a received message's body `inbox --all` shows unless given
 /// `--full`.
 const RECEIVED_LINES: usize = 2;
 
-/// What `inbox --all` prints: `fresh` messages, new to this read, whole;
-/// then those of `recent` already received, newest first, at most `limit`
-/// of them and each in its first lines unless `full`; then how to see the
-/// rest. Scripts get every recent message unless they ask for fewer.
+/// What `inbox --all` prints of the recent messages it `received`, oldest
+/// first as the daemon gives them. Those it newly received are shown whole,
+/// since this read is how their recipient gets them; of those received
+/// before, the newest `limit` are shown, each in its first lines unless
+/// `full`, after a line counting the earlier ones. Scripts get every recent
+/// message unless they ask for fewer.
 fn recent_inbox(
-    fresh: Vec<Message>,
-    recent: Vec<Message>,
+    received: cagents::control::Received,
     limit: Option<usize>,
     full: bool,
     program: &str,
     width: usize,
 ) -> CommandOutput {
-    let earlier: Vec<&Message> = recent
+    let cagents::control::Received { messages, new } = received;
+    let (fresh, earlier): (Vec<&Message>, Vec<&Message>) = messages
         .iter()
-        .filter(|message| !fresh.iter().any(|new| new.id == message.id))
-        .collect();
+        .partition(|message| new.contains(&message.id));
     let shown = super::budget::rows(limit).min(earlier.len());
-    let mut parts: Vec<String> = fresh.iter().map(message_lines).collect();
-    if !fresh.is_empty() && shown > 0 {
-        parts.push("Already received:".to_owned());
+    let omitted = earlier.len() - shown;
+    let earlier = &earlier[omitted..];
+    let mut parts: Vec<String> = Vec::new();
+    if omitted > 0 {
+        parts.push(format!(
+            "+{omitted} earlier message{}",
+            if omitted == 1 { "" } else { "s" }
+        ));
     }
-    parts.extend(earlier[..shown].iter().map(|message| {
+    parts.extend(earlier.iter().map(|message| {
         if full {
             message_lines(message)
         } else {
             received_lines(message, width)
         }
     }));
-    let omitted = earlier.len() - shown;
+    if !fresh.is_empty() && !earlier.is_empty() {
+        parts.push("New:".to_owned());
+    }
+    parts.extend(fresh.iter().map(|message| message_lines(message)));
     let human = if parts.is_empty() {
         "No messages".to_owned()
     } else {
         let mut steps = Vec::new();
-        if let Some(more) = super::budget::more(omitted, ["message", "messages"], "") {
-            parts.push(more);
+        if omitted > 0 {
             let full = if full { " --full" } else { "" };
             steps.push((
                 format!("{program} inbox --all{full} --limit 0"),
                 "lists them all",
             ));
         }
-        let clipped = !full
-            && earlier[..shown].iter().any(|message| {
-                received_lines(message, width)
-                    != message_lines(&Message {
-                        state: State::Read,
-                        ..(*message).clone()
-                    })
-            });
-        if clipped {
+        if !full
+            && earlier
+                .iter()
+                .any(|message| received_lines(message, width) != message_lines(message))
+        {
             steps.push((
                 format!("{program} inbox --all --full --limit {shown}"),
                 "shows these whole",
             ));
         }
-        let listed: Vec<Message> = fresh
+        let listed: Vec<Message> = earlier
             .iter()
-            .chain(earlier[..shown].iter().copied())
-            .cloned()
+            .chain(&fresh)
+            .map(|message| (*message).clone())
             .collect();
         steps.push(reply_step(program, &listed));
         parts.push(super::format::hint(&steps));
         parts.join("\n\n")
     };
-    let messages: Vec<&Message> = fresh
-        .iter()
-        .filter(|message| !recent.iter().any(|known| known.id == message.id))
-        .chain(&recent)
-        .collect();
     let data = match limit {
         Some(_) => json!({
-            "messages": fresh.iter().chain(earlier[..shown].iter().copied()).collect::<Vec<_>>(),
+            "messages": messages
+                .iter()
+                .filter(|message| {
+                    new.contains(&message.id) || earlier.iter().any(|shown| shown.id == message.id)
+                })
+                .collect::<Vec<_>>(),
             "omitted": omitted,
         }),
         None => json!({ "messages": messages }),
@@ -200,19 +201,22 @@ fn recent_inbox(
     }
 }
 
-/// A message already received, as `inbox --all` shows it by default: its
+/// A message received before, as `inbox --all` shows it by default: its
 /// heading and the first [`RECEIVED_LINES`] lines of its body, each cut to
-/// `width` columns, and how many lines it left out.
+/// `width` columns, how many lines it left out, and whether its receipt was
+/// confirmed.
 fn received_lines(message: &Message, width: usize) -> String {
     let whole = message_lines(&Message {
         state: State::Read,
         ..message.clone()
     });
     let mut lines = whole.lines();
+    // A tab is as wide as the terminal makes it, so it is spaced out to be
+    // measured.
     let mut shown: Vec<String> = lines
         .by_ref()
         .take(1 + RECEIVED_LINES)
-        .map(|line| super::format::clip(line, width))
+        .map(|line| super::format::clip(&line.replace('\t', "    "), width))
         .collect();
     let rest = lines.count();
     if rest > 0 {
@@ -220,6 +224,9 @@ fn received_lines(message: &Message, width: usize) -> String {
             "  … {rest} more line{}",
             if rest == 1 { "" } else { "s" }
         ));
+    }
+    if message.state == State::Pending {
+        shown.push("Receipt not confirmed; this message may appear again.".to_owned());
     }
     shown.join("\n")
 }
@@ -540,6 +547,19 @@ impl Mailbox {
         }
     }
 
+    /// Reads as [`Self::read`] does, and says which messages the read newly
+    /// received.
+    fn receive(&mut self, query: Inbox) -> Result<cagents::control::Received, AppError> {
+        match self
+            .client
+            .receive_before(self.authority.clone(), query, None)
+            .map_err(protocol_error)?
+        {
+            Ok(received) => Ok(received),
+            Err(_) => Err(AppError::new("inbox", "Unexpected inbox response")),
+        }
+    }
+
     fn read(&mut self, query: Inbox) -> Result<Vec<Message>, AppError> {
         let reply = self
             .client
@@ -697,8 +717,9 @@ mod tests {
         );
     }
 
-    /// #7377: `inbox --all` shows new messages whole, then a page of those
-    /// already received, each in its first lines, and says how to see the
+    /// #7377: `inbox --all` shows the newest page of messages received
+    /// before, each in its first lines, after a line counting the earlier
+    /// ones, then those it newly received whole, and says how to see the
     /// rest; scripts still get every recent message unless they ask for
     /// fewer.
     #[test]
@@ -714,23 +735,26 @@ mod tests {
                 .join("\n"),
             wait_until_ms: None,
             state: State::Read,
-            created_ms: 1_000 - index as u64,
+            created_ms: 1_000 + index as u64,
         };
-        let fresh = vec![message(0)];
-        let recent: Vec<Message> = std::iter::once(fresh[0].clone())
-            .chain((1..50).map(message))
-            .collect();
-        let before: usize = recent.iter().map(|m| message_lines(m).len()).sum();
-        let output = recent_inbox(fresh.clone(), recent.clone(), None, false, "cagents", 120);
+        // Oldest first, as the daemon gives them; the newest is new.
+        let messages: Vec<Message> = (0..50).map(message).collect();
+        let received = || cagents::control::Received {
+            messages: messages.clone(),
+            new: vec![messages[49].id],
+        };
+        let before: usize = messages.iter().map(|m| message_lines(m).len()).sum();
+        let output = recent_inbox(received(), None, false, "cagents", 120);
         let human = &output.human;
-        // The new message is whole.
-        assert!(human.contains("message 0, line 39: "), "{human}");
-        assert!(human.contains("\n\nAlready received:\n\n"), "{human}");
-        assert!(human.contains("message 20, line 1: "), "{human}");
-        assert!(!human.contains("message 20, line 2: "), "{human}");
+        assert!(human.starts_with("+29 earlier messages\n\n"), "{human}");
+        assert!(!human.contains("message 28,"), "{human}");
+        assert!(human.contains("message 29, line 1: "), "{human}");
+        assert!(!human.contains("message 29, line 2: "), "{human}");
         assert!(human.contains("\n  … 38 more lines\n"), "{human}");
-        assert!(!human.contains("message 21,"), "{human}");
-        assert!(human.contains("\n\n+29 more messages\n\n"), "{human}");
+        let (received_before, fresh) = human.split_once("\n\nNew:\n\n").unwrap();
+        assert!(received_before.contains("message 48, line 1: "), "{human}");
+        // The new message is whole.
+        assert!(fresh.contains("message 49, line 39: "), "{human}");
         assert!(
             human.ends_with(
                 "hint: `cagents inbox --all --limit 0` lists them all; \
@@ -739,12 +763,9 @@ mod tests {
             ),
             "{human}"
         );
-        // Those already received keep to the line; the new one is whole.
-        let (_, received) = human.split_once("Already received:").unwrap();
         assert!(
-            received
+            received_before
                 .lines()
-                .filter(|line| !line.starts_with("hint: "))
                 .all(|line| unicode_width::UnicodeWidthStr::width(line) <= 120),
             "{human}"
         );
@@ -756,18 +777,34 @@ mod tests {
         assert_eq!(output.data["messages"].as_array().unwrap().len(), 50);
         assert!(output.data.get("omitted").is_none());
 
-        let limited = recent_inbox(fresh, recent, Some(3), true, "cagents", 120);
+        let limited = recent_inbox(received(), Some(3), true, "cagents", 120);
         assert_eq!(limited.data["messages"].as_array().unwrap().len(), 4);
         assert_eq!(limited.data["omitted"], 46);
-        assert!(limited.human.contains("message 3, line 39: "));
+        assert!(limited.human.contains("message 46, line 39: "));
+        assert!(!limited.human.contains("message 45,"));
         assert!(!limited.human.contains("shows these whole"));
         assert!(
             limited
                 .human
                 .contains("`cagents inbox --all --full --limit 0` lists them all")
         );
+
+        // A receipt not confirmed is said even in brief.
+        let mut unconfirmed = message(0);
+        unconfirmed.state = State::Pending;
+        assert!(received_lines(&unconfirmed, 120).ends_with("this message may appear again."));
         assert_eq!(
-            recent_inbox(Vec::new(), Vec::new(), None, false, "cagents", 120).human,
+            recent_inbox(
+                cagents::control::Received {
+                    messages: Vec::new(),
+                    new: Vec::new(),
+                },
+                None,
+                false,
+                "cagents",
+                120
+            )
+            .human,
             "No messages"
         );
     }

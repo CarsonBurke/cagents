@@ -78,9 +78,6 @@ pub(in crate::control) fn execute(
             let data = if limit.is_some() {
                 let kept: Vec<_> = images[..shown].iter().map(|image| image.id).collect();
                 inventory.images.retain(|image| kept.contains(&image.id));
-                inventory
-                    .images
-                    .sort_by_key(|image| std::cmp::Reverse(image.number));
                 let mut data = json!(inventory);
                 data["omitted"] = json!(omitted);
                 data
