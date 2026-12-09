@@ -1262,6 +1262,22 @@ def tick_locked(repository, directory, github_repository):
         return True
 
 
+def rustup_first(environment):
+    """`environment` with rustup's proxies first on its PATH, so every Cargo
+    the watcher runs, the gate's and native evidence's included, builds with
+    the toolchain `rust-toolchain.toml` pins, as agents' builds do. A systemd
+    unit's PATH names only system directories, where a distribution's own
+    Cargo of another version may be found first, and no rustup at all, which
+    native evidence needs to build main's executables. Unchanged without a
+    rustup in Cargo's home."""
+    proxies = Path(environment.get("CARGO_HOME") or Path.home() / ".cargo") / "bin"
+    if not os.access(proxies / "rustup", os.X_OK):
+        return environment
+    rest = [entry for entry in environment.get("PATH", "").split(os.pathsep)
+            if entry and Path(entry) != proxies]
+    return dict(environment, PATH=os.pathsep.join([str(proxies), *rest]))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, required=True)
@@ -1274,6 +1290,7 @@ def main():
     args = parser.parse_args()
     if socket.gethostname().split(".")[0] != "fw16":
         parser.error("run this watcher on fw16; builds still go through scripts/cargo-gate")
+    os.environ.update(rustup_first(os.environ))
     # Some UI test runs need more files than a service's default limit of 1024.
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))

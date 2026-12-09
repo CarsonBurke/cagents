@@ -1136,7 +1136,12 @@ Environment=PATH=%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/
 The user manager's default `PATH` has no mise shims, and without them the
 host and daemon lanes fail in `ghostty-vt-sys`'s build script because it can't
 find Zig. Adjust the shim directory if mise keeps its data elsewhere, or set
-`Environment=ZIG=` to a Zig 0.17.1 executable instead.
+`Environment=ZIG=` to a Zig 0.17.1 executable instead. Nor does it have
+rustup's proxies, so the sentinel puts `$CARGO_HOME/bin` (by default
+`~/.cargo/bin`) first on its `PATH` itself whenever rustup is there. Without
+that it would check main with whatever Cargo the system installs, not the
+toolchain `rust-toolchain.toml` pins, and could not build the executables
+native evidence takes its Before side from, so every Before would compile.
 
 Put this in `~/.config/systemd/user/cagents-main-sentinel.timer`:
 
