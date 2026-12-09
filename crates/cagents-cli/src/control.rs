@@ -21,6 +21,7 @@ mod accounts;
 #[cfg(test)]
 mod agent_start_authority_tests;
 mod agents;
+mod artifact;
 mod boot;
 mod browsers;
 mod budget;
@@ -983,6 +984,7 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Project { .. }
         | TopCommand::Channel { .. }
         | TopCommand::Browser { .. }
+        | TopCommand::Artifact { .. }
         | TopCommand::Automation { .. }
         | TopCommand::Command { .. }
         | TopCommand::PermissionReviewer { .. }
@@ -1123,6 +1125,7 @@ fn execute_with_model_context(
         TopCommand::Chat { command } => chat::execute(command),
         TopCommand::Sessions(arguments) => sessions::list(arguments),
         TopCommand::Transcript(arguments) => transcript::read(arguments),
+        TopCommand::Artifact { command } => artifact::execute(command),
         TopCommand::Resume(arguments) => resume::resume(arguments),
         TopCommand::Send(arguments) => messages::send(arguments),
         TopCommand::Compact(arguments) => compact::execute(arguments),

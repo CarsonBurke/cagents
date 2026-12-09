@@ -1,0 +1,297 @@
+//! The daemon's copies of shown pages, in one private directory.
+//!
+//! A page is written to a fresh temporary file, synced, and published under
+//! its own name, then its record; a copy without a record is one a later step
+//! may finish or remove, and is still counted. Nothing is replaced and nothing
+//! is evicted: past the store's limits a page is refused, so the copies a
+//! conversation already shows stay as they were.
+
+use super::{Kind, MAX_PAGE_BYTES, Record, Shown, clean_title, page_name};
+use crate::fs_safety::{self, Root};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsStr,
+    io::Write,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+/// What all the copies together may hold.
+pub const MAX_STORE_BYTES: u64 = 256 * 1024 * 1024;
+/// How many copies the store may hold.
+pub const MAX_STORE_PAGES: usize = 2048;
+const RECORD_VERSION: u32 = 1;
+const LOCK: &str = "store.lock";
+/// More names than this means something else writes here; refuse rather
+/// than read an unbounded directory.
+const MAX_ENTRIES: usize = 3 * MAX_STORE_PAGES + 64;
+
+/// A page to keep, as the daemon received it.
+pub struct Page<'a> {
+    pub title: &'a str,
+    pub source: &'a str,
+    pub session: Uuid,
+    pub bytes: &'a [u8],
+}
+
+/// Keeps `page` in the store at `directory`, creating the store if need be.
+pub fn save(directory: &Path, page: Page<'_>) -> Result<Shown, String> {
+    let size = page.bytes.len() as u64;
+    if page.bytes.is_empty() {
+        return Err("The page is empty.".into());
+    }
+    if size > MAX_PAGE_BYTES {
+        return Err(format!(
+            "The page is {}; a page may be at most {}.",
+            super::size_label(size),
+            super::size_label(MAX_PAGE_BYTES)
+        ));
+    }
+    let title = clean_title(page.title);
+    if title.is_empty() {
+        return Err("The page needs a title.".into());
+    }
+    let store = open(directory)?;
+    let _lock = lock(&store)?;
+    let (pages, bytes) = usage(&store)?;
+    if pages >= MAX_STORE_PAGES || bytes.saturating_add(size) > MAX_STORE_BYTES {
+        return Err(format!(
+            "Artifact storage is full ({} pages, {}). No page was removed to make room; pages no conversation needs can be deleted from {}.",
+            MAX_STORE_PAGES,
+            super::size_label(MAX_STORE_BYTES),
+            directory.display()
+        ));
+    }
+    let id = Uuid::new_v4();
+    let record = Record {
+        version: RECORD_VERSION,
+        id,
+        kind: Kind::Html,
+        title: title.clone(),
+        session: page.session,
+        source: clean_title(page.source),
+        bytes: size,
+        sha256: format!("{:x}", Sha256::digest(page.bytes)),
+        created_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            }),
+    };
+    let record_bytes = serde_json::to_vec_pretty(&record).map_err(storage_error)?;
+    let name = page_name(id);
+    write_new(&store, &name, page.bytes)?;
+    write_new(&store, &record_name(id), &record_bytes)?;
+    Ok(Shown {
+        id,
+        title,
+        path: directory.join(name),
+        bytes: size,
+    })
+}
+
+/// The record kept for `id`, for a later reader such as a snapshot.
+pub fn record(directory: &Path, id: Uuid) -> Result<Record, String> {
+    let store = open_existing(directory)?;
+    let mut file =
+        fs_safety::open_beneath(&store, Path::new(&record_name(id))).map_err(storage_error)?;
+    validate_private(&file)?;
+    let bytes = fs_safety::read_bounded(&mut file, 64 * 1024).map_err(storage_error)?;
+    serde_json::from_slice(&bytes).map_err(|_| "The page's record is damaged.".into())
+}
+
+fn record_name(id: Uuid) -> String {
+    format!("{}.json", id.as_hyphenated())
+}
+
+fn open(directory: &Path) -> Result<Root, String> {
+    crate::secure_file::prepare_private_directory(directory).map_err(storage_error)?;
+    open_existing(directory)
+}
+
+fn open_existing(directory: &Path) -> Result<Root, String> {
+    crate::secure_file::reject_symlink_components(directory).map_err(storage_error)?;
+    crate::secure_file::validate_owned_directory(directory).map_err(storage_error)?;
+    let root = Root::open_local(directory).map_err(storage_error)?;
+    if root.metadata().map_err(storage_error)?.mode() & 0o077 != 0 {
+        return Err("Artifact storage must be private to this account.".into());
+    }
+    Ok(root)
+}
+
+fn lock(store: &Root) -> Result<crate::instance::OwnedLock, String> {
+    let file =
+        fs_safety::open_or_create_within(store, OsStr::new(LOCK), 0o600).map_err(storage_error)?;
+    validate_private(&file)?;
+    crate::instance::owned_file_lock(file, libc::LOCK_EX).map_err(storage_error)
+}
+
+/// How many pages the store holds, and their bytes.
+fn usage(store: &Root) -> Result<(usize, u64), String> {
+    let names = fs_safety::directory_entries_beneath(store, Path::new(""), MAX_ENTRIES)
+        .map_err(storage_error)?;
+    let mut pages = 0;
+    let mut bytes = 0u64;
+    for name in names {
+        let Some(id) = Path::new(&name)
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|stem| stem.parse::<Uuid>().ok())
+        else {
+            continue;
+        };
+        if name != OsStr::new(&page_name(id)) {
+            continue;
+        }
+        let metadata =
+            fs_safety::metadata_beneath(store, Path::new(&name)).map_err(storage_error)?;
+        pages += 1;
+        bytes = bytes.saturating_add(metadata.len());
+    }
+    Ok((pages, bytes))
+}
+
+fn write_new(store: &Root, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let (mut file, temporary) =
+        fs_safety::create_temporary_in(store, 0o600).map_err(storage_error)?;
+    let result = (|| {
+        file.write_all(bytes).map_err(storage_error)?;
+        file.sync_all().map_err(storage_error)?;
+        fs_safety::rename_new_within(store, &temporary, OsStr::new(name)).map_err(storage_error)?;
+        fs_safety::sync_directory(store).map_err(storage_error)
+    })();
+    if result.is_err() {
+        let _ = fs_safety::unlink_within(store, &temporary);
+    }
+    result
+}
+
+fn validate_private(file: &std::fs::File) -> Result<(), String> {
+    let metadata = file.metadata().map_err(storage_error)?;
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_file()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err("Artifact storage requires singly linked private regular files.".into());
+    }
+    Ok(())
+}
+
+fn storage_error(error: impl std::fmt::Display) -> String {
+    format!("Artifact storage: {error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn page<'a>(bytes: &'a [u8]) -> Page<'a> {
+        Page {
+            title: " Bytes\nsaved ",
+            source: "report.html",
+            session: Uuid::from_u128(9),
+            bytes,
+        }
+    }
+
+    #[test]
+    fn a_page_is_kept_unchanged_and_private_beside_its_record() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("artifacts");
+        let body = b"<title>x</title><script>alert(1)</script>\0\xff";
+        let shown = save(&directory, page(body)).unwrap();
+        assert_eq!(shown.title, "Bytes saved");
+        assert_eq!(shown.path, directory.join(page_name(shown.id)));
+        assert!(super::super::is_page_path(&shown.path, shown.id));
+        assert_eq!(std::fs::read(&shown.path).unwrap(), body);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&directory), 0o700);
+        assert_eq!(mode(&shown.path), 0o600);
+        let record = record(&directory, shown.id).unwrap();
+        assert_eq!(
+            (record.version, record.kind, record.session, record.bytes),
+            (1, Kind::Html, Uuid::from_u128(9), body.len() as u64)
+        );
+        assert_eq!(record.sha256, format!("{:x}", Sha256::digest(body)));
+        // A second page is a second copy; the first stays.
+        let again = save(&directory, page(b"<p>two</p>")).unwrap();
+        assert_ne!(again.id, shown.id);
+        assert_eq!(std::fs::read(&shown.path).unwrap(), body);
+    }
+
+    #[test]
+    fn a_record_with_fields_added_later_still_reads() {
+        let mut value = serde_json::to_value(Record {
+            version: 1,
+            id: Uuid::from_u128(1),
+            kind: Kind::Html,
+            title: "t".into(),
+            session: Uuid::from_u128(2),
+            source: "s.html".into(),
+            bytes: 1,
+            sha256: "ab".into(),
+            created_ms: 3,
+        })
+        .unwrap();
+        value["snapshot"] = serde_json::json!({ "width": 800 });
+        assert!(serde_json::from_value::<Record>(value).is_ok());
+    }
+
+    #[test]
+    fn empty_oversized_and_untitled_pages_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("artifacts");
+        assert!(save(&directory, page(b"")).unwrap_err().contains("empty"));
+        let large = vec![b'a'; MAX_PAGE_BYTES as usize + 1];
+        assert!(
+            save(&directory, page(&large))
+                .unwrap_err()
+                .contains("at most 1 MB")
+        );
+        let untitled = Page {
+            title: " \n ",
+            ..page(b"x")
+        };
+        assert!(save(&directory, untitled).unwrap_err().contains("title"));
+        assert!(save(&directory, page(&large[..MAX_PAGE_BYTES as usize])).is_ok());
+    }
+
+    #[test]
+    fn a_full_store_refuses_without_removing_anything() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("artifacts");
+        let first = save(&directory, page(b"first")).unwrap();
+        // Stand-in pages that fill the store's bytes.
+        let filler = directory.join(page_name(Uuid::from_u128(1)));
+        let file = std::fs::File::create(&filler).unwrap();
+        file.set_len(MAX_STORE_BYTES - 5).unwrap();
+        assert!(
+            save(&directory, page(b"x"))
+                .unwrap_err()
+                .contains("Artifact storage is full")
+        );
+        assert!(first.path.exists() && filler.exists());
+    }
+
+    #[test]
+    fn a_linked_store_is_refused_and_a_shared_one_made_private() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        save(&real, page(b"x")).unwrap();
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        assert!(save(&linked, page(b"x")).is_err());
+    }
+}
