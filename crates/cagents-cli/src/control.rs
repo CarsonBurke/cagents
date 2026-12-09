@@ -3235,7 +3235,7 @@ fn channel_output(
 }
 
 /// `channels` in a table whose lines fit in `width` columns, their titles
-/// cut to fit.
+/// cut to fit, then their paths.
 fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
     // Most channels work in the main checkout, so the column appears only when
     // one does not.
@@ -3246,17 +3246,20 @@ fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
             .map(|channel| {
                 [
                     channel.id.to_string(),
-                    channel.repository.display().to_string(),
+                    format::location(&channel.repository, None),
                     channel.title.clone(),
                     channel
                         .checkout
                         .as_ref()
-                        .map(|checkout| checkout.display().to_string())
+                        .map(|checkout| format::location(checkout, None))
                         .unwrap_or_default(),
                 ]
             })
             .collect(),
-        2,
+        budget::Fit {
+            flex: 2,
+            paths: &[1, 3],
+        },
         width,
         "No channels",
     )

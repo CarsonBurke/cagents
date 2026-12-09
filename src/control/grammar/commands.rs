@@ -14,9 +14,8 @@ pub enum CommandCommand {
         /// Continue after the last command ID in the previous page.
         #[arg(long)]
         after: Option<Uuid>,
-        /// Maximum page size.
-        #[arg(long, default_value_t = 50, value_parser = page_limit)]
-        limit: u32,
+        #[arg(long, value_parser = page_limit, help = super::PAGE_HELP)]
+        limit: Option<u32>,
     },
     /// Show a command's definition and revision.
     Show {
@@ -103,9 +102,8 @@ pub enum CommandCommand {
         /// Last run ID from the previous page.
         #[arg(long, requires = "before_ms")]
         before_run: Option<RunId>,
-        /// Maximum page size.
-        #[arg(long, default_value_t = 50, value_parser = page_limit)]
-        limit: u32,
+        #[arg(long, value_parser = page_limit, help = super::PAGE_HELP)]
+        limit: Option<u32>,
     },
     /// List pending proposals or inspect one proposal's full definition.
     Proposals {
@@ -115,9 +113,8 @@ pub enum CommandCommand {
         /// Continue after the last proposal ID in the previous page.
         #[arg(long)]
         after: Option<Uuid>,
-        /// Maximum page size.
-        #[arg(long, default_value_t = 50, value_parser = page_limit)]
-        limit: u32,
+        #[arg(long, value_parser = page_limit, help = super::PAGE_HELP)]
+        limit: Option<u32>,
     },
     /// Approve the exact definition shown in a proposal.
     Approve {

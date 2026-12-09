@@ -1,6 +1,6 @@
 //! Human projections of the existing GraphQL connection responses.
-use super::super::budget::fitted_table;
-use super::super::format::table;
+use super::super::budget::{Fit, fitted_table};
+use super::super::format::{hint, table};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug)]
@@ -14,6 +14,15 @@ pub(super) enum List {
     Labels,
     Members,
     Projects,
+}
+
+/// The command that lists the page after a listing's, once given that
+/// page's cursor: `before`, then `--after=CURSOR`, then `after`, which
+/// holds the arguments that must follow `--`, such as a search for "-x".
+#[derive(Debug, Default)]
+pub(super) struct Again {
+    pub before: String,
+    pub after: String,
 }
 
 fn text(row: &Value, pointer: &str) -> String {
@@ -37,7 +46,8 @@ fn priority(row: &Value) -> String {
 
 /// `data`'s rows in a table whose lines fit in `width` columns: an issue's
 /// title and a comment's body are cut to fit, and `--json` has them whole.
-pub(super) fn render(list: List, data: &Value, width: usize) -> String {
+/// Where more follow, it ends with `again`, the command that lists them.
+pub(super) fn render(list: List, data: &Value, width: usize, again: &Again) -> String {
     let Some(rows) = data.get("nodes").and_then(Value::as_array) else {
         return "Linear returned an unrecognized list response; use --json to inspect it".into();
     };
@@ -59,7 +69,7 @@ pub(super) fn render(list: List, data: &Value, width: usize) -> String {
                     ]
                 })
                 .collect(),
-            1,
+            Fit::flex(1),
             width,
             "No Linear issues",
         ),
@@ -68,15 +78,17 @@ pub(super) fn render(list: List, data: &Value, width: usize) -> String {
             rows.iter()
                 .map(|r| [text(r, "/id"), text(r, "/user/name"), text(r, "/body")])
                 .collect(),
-            2,
+            Fit::flex(2),
             width,
             "No Linear comments",
         ),
-        List::Attachments => table(
+        List::Attachments => fitted_table(
             ["ATTACHMENT", "TITLE", "URL"],
             rows.iter()
                 .map(|r| [text(r, "/id"), text(r, "/title"), text(r, "/url")])
                 .collect(),
+            Fit::flex(1),
+            width,
             "No Linear attachments",
         ),
         List::Relations => table(
@@ -134,18 +146,23 @@ pub(super) fn render(list: List, data: &Value, width: usize) -> String {
         .and_then(Value::as_bool)
         == Some(true)
     {
-        human.push_str("\nMore results available");
-        if let Some(cursor) = data.pointer("/pageInfo/endCursor").and_then(Value::as_str) {
-            if !cursor.is_empty()
-                && cursor
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_=/+".contains(&c))
-            {
-                human.push_str("; continue with --after=");
-                human.push_str(cursor);
-            } else {
-                human.push_str("; use the exact pageInfo.endCursor from --json with --after");
-            }
+        human.push('\n');
+        match data
+            .pointer("/pageInfo/endCursor")
+            .and_then(Value::as_str)
+            .filter(|cursor| {
+                !cursor.is_empty()
+                    && cursor
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_=/+".contains(&c))
+            }) {
+            Some(cursor) => human.push_str(&hint(&[(
+                format!("{} --after={cursor}{}", again.before, again.after),
+                "lists the next page",
+            )])),
+            None => human.push_str(
+                "More results available; use the exact pageInfo.endCursor from --json with --after",
+            ),
         }
     }
     human
@@ -191,8 +208,16 @@ mod tests {
         ];
         let row = json!({"id":"id1","identifier":"ENG-7","title":"Fix it","name":"A name","key":"ENG","type":"started","url":"https://example.invalid","email":"member@example.invalid","priority":2,"state":{"name":"In progress"},"assignee":null,"user":{"name":"Writer"},"body":"Comment text","issue":{"identifier":"ENG-7"},"relatedIssue":{"identifier":"ENG-8"}});
         for (kind, header, empty, expected) in cases {
-            assert_eq!(render(kind, &json!({"nodes":[]}), 120), empty);
-            let result = render(kind, &json!({"nodes":[row.clone()]}), 120);
+            assert_eq!(
+                render(kind, &json!({"nodes":[]}), 120, &Again::default()),
+                empty
+            );
+            let result = render(
+                kind,
+                &json!({"nodes":[row.clone()]}),
+                120,
+                &Again::default(),
+            );
             assert!(result.starts_with(header), "{kind:?}: {result}");
             assert_eq!(result.lines().count(), 2);
             assert!(result.contains(expected), "{kind:?}: {result}");
@@ -200,7 +225,12 @@ mod tests {
                 assert!(!result.contains(debug));
             }
         }
-        let issues = render(List::Issues, &json!({"nodes":[row]}), 120);
+        let issues = render(
+            List::Issues,
+            &json!({"nodes":[row]}),
+            120,
+            &Again::default(),
+        );
         assert_eq!(
             issues,
             "ISSUE  TITLE   STATE        PRIORITY  ASSIGNEE\nENG-7  Fix it  In progress  high      unassigned"
@@ -214,7 +244,12 @@ mod tests {
         let rows: Vec<Value> = (0..50)
             .map(|index| json!({"id": format!("comment-{index}"), "user": {"name": "Writer"}, "body": body}))
             .collect();
-        let human = render(List::Comments, &json!({ "nodes": rows }), 120);
+        let human = render(
+            List::Comments,
+            &json!({ "nodes": rows }),
+            120,
+            &Again::default(),
+        );
         assert_eq!(human.lines().count(), 51, "{human}");
         assert!(
             human
@@ -229,7 +264,7 @@ mod tests {
     fn readable_linear_output_sanitizes_controls_and_keeps_pagination_visible() {
         let data = json!({"nodes":[{"name":"界\n\u{1b}label","id":"one"}],"pageInfo":{"hasNextPage":true,"endCursor":"cursor\nnext"}});
         let before = data.clone();
-        let output = render(List::Labels, &data, 120);
+        let output = render(List::Labels, &data, 120, &Again::default());
         assert!(output.starts_with("LABEL"));
         assert!(output.contains("界  label"));
         assert!(output.contains(
@@ -240,13 +275,26 @@ mod tests {
             List::Labels,
             &json!({"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":"-cursor_2+/="}}),
             120,
+            &Again {
+                before: "cagents linear search --limit 5".into(),
+                after: " -- -draft".into(),
+            },
         );
-        assert!(next.contains("--after=-cursor_2+/="));
+        assert!(
+            next.ends_with(
+                "\nhint: `cagents linear search --limit 5 --after=-cursor_2+/= -- -draft` \
+                 lists the next page"
+            ),
+            "{next}"
+        );
         assert!(!output.contains('\u{1b}'));
         assert_eq!(
             data, before,
             "the API JSON is never normalized by presentation"
         );
-        assert!(render(List::Issues, &json!({"errors":[]}), 120).contains("unrecognized list"));
+        assert!(
+            render(List::Issues, &json!({"errors":[]}), 120, &Again::default())
+                .contains("unrecognized list")
+        );
     }
 }

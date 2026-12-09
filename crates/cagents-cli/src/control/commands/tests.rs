@@ -594,7 +594,7 @@ fn by_uuid_history_does_not_require_the_command_to_still_exist() {
                 Request::History {
                     command: id,
                     before: None,
-                    limit: 50,
+                    limit: super::super::budget::DEFAULT_ROWS as u32,
                 },
             );
             Ok(Response::History(vec![]))
@@ -690,4 +690,51 @@ fn proposal_review_shows_requested_and_capped_permission_settings() {
     assert!(human.contains("on-request/workspace-write"));
     assert_eq!(data["proposal"]["requested"]["input_label"], "Focus");
     assert_eq!(data["proposal"]["created_ms"], 123);
+}
+
+/// #7395: a full page of runs ends with the whole command for the next, and
+/// each run keeps to one line however long its input or deep its project.
+#[test]
+fn a_full_page_of_runs_names_the_command_for_the_next() {
+    let id = Uuid::from_u128(1);
+    let runs: Vec<RunSummary> = (0..2)
+        .map(|_| RunSummary {
+            input: Some("Check the nightly job\nand fix what fails. ".repeat(100)),
+            project: format!("/srv/{}checkout", "deeply/nested/".repeat(12)).into(),
+            ..accepted(id, State::Succeeded).summary
+        })
+        .collect();
+    let last = runs[1].id;
+    let output = execute_with(
+        arguments(&["history", &id.to_string(), "--limit", "2"]),
+        |_| unreachable!(),
+        |request, _| {
+            assert!(
+                matches!(request, Request::History { limit: 2, .. }),
+                "{request:?}"
+            );
+            Ok(Response::History(runs.clone()))
+        },
+    )
+    .unwrap();
+    let human = &output.human;
+    assert!(
+        human.ends_with(&format!(
+            "\nhint: `{} command history {id} --limit 2 --before-ms 123 --before-run {last}` \
+             lists earlier runs",
+            format::program()
+        )),
+        "{human}"
+    );
+    let (table, _) = human.rsplit_once("\nhint: ").unwrap();
+    assert_eq!(table.lines().count(), 3, "{human}");
+    assert!(
+        table
+            .lines()
+            .all(|line| unicode_width::UnicodeWidthStr::width(line)
+                <= super::super::budget::LINE_WIDTH),
+        "{human}"
+    );
+    assert!(table.contains("/nested/checkout  "), "{human}");
+    assert_eq!(output.data["next"]["run"], json!(last));
 }
