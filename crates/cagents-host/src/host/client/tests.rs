@@ -6066,6 +6066,61 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
 }
 
 #[test]
+fn a_device_says_which_refusal_kept_a_stored_image_and_an_older_reader_gets_words() {
+    use crate::{
+        chat::attachment_assets::ReadErrorKind, control::ControlClient,
+        device_service::stored_image,
+    };
+
+    let (_proof, host) = panic_test_host("device-stored-image");
+    let (client, peer) = UnixStream::pair().unwrap();
+    let server = {
+        let host = Arc::clone(&host);
+        thread::spawn(move || serve(peer, 1, host))
+    };
+    let mut client = ControlClient::from_stream(client).unwrap();
+    // A receipt no store on this computer holds, whether or not it has one.
+    let reference = crate::chat::ImageReference {
+        id: uuid::Uuid::new_v4(),
+        number: 7,
+        device: uuid::Uuid::new_v4(),
+        name: "gone.png".into(),
+        sha256: "a".repeat(64),
+        extension: "png".into(),
+    };
+    let Some(Err(refusal)) = client
+        .read_image_asset(stored_image::Request {
+            reference: reference.clone(),
+        })
+        .unwrap()
+    else {
+        panic!("the device must say why its store has no such image");
+    };
+    assert!(
+        matches!(
+            refusal.kind,
+            ReadErrorKind::Missing | ReadErrorKind::Foreign
+        ),
+        "{refusal:?}"
+    );
+    assert!(refusal.to_string().contains("Image 7"));
+    // The baseline read words the same refusal for an older window.
+    let error = client
+        .device_operation(crate::device_service::Operation::ReadImageAsset { reference })
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message,
+            ..
+        } if message == refusal.to_string()
+    ));
+    drop(client);
+    server.join().unwrap();
+}
+
+#[test]
 fn a_newer_device_save_of_the_original_bytes_fences_an_unadmitted_write() {
     use crate::{control::ControlClient, device_service::editor};
 

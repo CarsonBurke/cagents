@@ -213,7 +213,14 @@ impl Origin {
     }
 }
 fn load(item: &chat::Item, origin: &Origin, fit: Fit, admission: DecodeAdmission) -> Loaded {
-    load_fit_with_request(item, origin, fit, admission, crate::device_service::request)
+    load_fit_with_request(
+        item,
+        origin,
+        fit,
+        admission,
+        crate::device_service::request,
+        crate::device_service::stored_image::read,
+    )
 }
 #[cfg(test)]
 fn load_with_request(
@@ -225,7 +232,31 @@ fn load_with_request(
 ) -> Loaded {
     // These fixtures assert the result after decoding, as the viewer does.
     // Other tests in this process can temporarily hold the shared decoder.
-    load_fit_with_request(item, origin, Fit::Full, DecodeAdmission::Wait, request)
+    load_fit_with_request(
+        item,
+        origin,
+        Fit::Full,
+        DecodeAdmission::Wait,
+        request,
+        |_| panic!("a file image must not be read as a stored one"),
+    )
+}
+/// [`load_with_request`] for a stored image, read from the device through
+/// `read_device`.
+#[cfg(test)]
+fn load_stored_with(
+    item: &chat::Item,
+    origin: &Origin,
+    read_device: impl FnOnce(&chat::ImageReference) -> Result<Vec<u8>, DeviceFailure>,
+) -> Loaded {
+    load_fit_with_request(
+        item,
+        origin,
+        Fit::Full,
+        DecodeAdmission::Wait,
+        |_| panic!("a stored image must not be read by path"),
+        read_device,
+    )
 }
 fn load_fit_with_request(
     item: &chat::Item,
@@ -235,6 +266,7 @@ fn load_fit_with_request(
     request: impl FnOnce(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
+    read_device: impl FnOnce(&chat::ImageReference) -> Result<Vec<u8>, DeviceFailure>,
 ) -> Loaded {
     let ItemContent::Image {
         path, reference, ..
@@ -248,7 +280,7 @@ fn load_fit_with_request(
             origin.device.is_some(),
             fit.bound(),
             admission,
-            request,
+            read_device,
         );
     }
     if path.starts_with("data:image/") {
@@ -410,11 +442,9 @@ fn managed_with_request(
     remote: bool,
     bound: Option<(u32, u32)>,
     admission: DecodeAdmission,
-    request: impl FnOnce(
-        crate::device_service::Operation,
-    ) -> Result<crate::device_service::Reply, String>,
+    read_device: impl FnOnce(&chat::ImageReference) -> Result<Vec<u8>, DeviceFailure>,
 ) -> Loaded {
-    managed_read(reference, remote, bound, admission, request)
+    managed_read(reference, remote, bound, admission, read_device)
         .unwrap_or_else(|unreadable| Loaded::Failed(unreadable.preview()))
 }
 /// [`managed_with_request`], telling a stored copy that couldn't be read
@@ -424,11 +454,9 @@ fn managed_read(
     remote: bool,
     bound: Option<(u32, u32)>,
     admission: DecodeAdmission,
-    request: impl FnOnce(
-        crate::device_service::Operation,
-    ) -> Result<crate::device_service::Reply, String>,
+    read_device: impl FnOnce(&chat::ImageReference) -> Result<Vec<u8>, DeviceFailure>,
 ) -> Result<Loaded, Unreadable> {
-    let bytes = managed_bytes(reference, remote, request)?;
+    let bytes = managed_bytes(reference, remote, read_device)?;
     Ok(
         match decode_handle(
             &bytes,
@@ -446,14 +474,12 @@ fn managed_read(
     )
 }
 /// The encoded bytes of the managed image `reference` names, from its
-/// receipt in this computer's store or, when `remote`, the device's. A UI
-/// path hint never takes part.
+/// receipt in this computer's store or, when `remote`, through `read_device`
+/// from the device's. A UI path hint never takes part.
 fn managed_bytes(
     reference: &chat::ImageReference,
     remote: bool,
-    request: impl FnOnce(
-        crate::device_service::Operation,
-    ) -> Result<crate::device_service::Reply, String>,
+    read_device: impl FnOnce(&chat::ImageReference) -> Result<Vec<u8>, DeviceFailure>,
 ) -> Result<Vec<u8>, Unreadable> {
     let unreadable = |cause, detail| Unreadable {
         label: reference.label(),
@@ -462,7 +488,7 @@ fn managed_bytes(
     };
     if let Err(error) = reference.validate() {
         return Err(unreadable(
-            Cause::Store(chat::attachment_assets::ReadErrorKind::Invalid),
+            Cause::Store(ReadErrorKind::Invalid, None),
             error,
         ));
     }
@@ -471,27 +497,28 @@ fn managed_bytes(
             crate::device::selected()
                 .map_or_else(|| "The device".to_owned(), |device| device.name.clone())
         };
-        match request(crate::device_service::Operation::ReadImageAsset {
-            reference: reference.clone(),
-        }) {
-            Ok(crate::device_service::Reply::Image(bytes))
-                if bytes.len() <= crate::device_service::MAX_DEVICE_IMAGE_BYTES =>
-            {
-                Ok(bytes)
-            }
-            Ok(_) => Err(unreadable(
+        match read_device(reference) {
+            Ok(bytes) if bytes.len() <= crate::device_service::MAX_DEVICE_IMAGE_BYTES => Ok(bytes),
+            Ok(_) | Err(DeviceFailure::Unexpected) => Err(unreadable(
                 Cause::Unexpected(device()),
                 "The selected device did not return this image in a form this version reads. If it runs another cagents version, update it from the device banner or with `cagents device update`.".into(),
             )),
-            Err(error) => Err(unreadable(Cause::Device(device()), error)),
+            Err(DeviceFailure::Store(error)) => Err(unreadable(
+                Cause::Store(error.kind, Some(device())),
+                error.to_string(),
+            )),
+            Err(DeviceFailure::Failed(error)) => Err(unreadable(Cause::Device(device()), error)),
         }
     } else {
         // This computer's store is read as large as it keeps them, so one
         // too large to preview can still open in another app.
         chat::attachment_assets::read(reference, MAX_STORED_IMAGE_BYTES)
-            .map_err(|error| unreadable(Cause::Store(error.kind), error.to_string()))
+            .map_err(|error| unreadable(Cause::Store(error.kind, None), error.to_string()))
     }
 }
+
+use crate::device_service::stored_image::Failure as DeviceFailure;
+use chat::attachment_assets::ReadErrorKind;
 
 /// The most a stored image may be: as large as the store keeps.
 const MAX_STORED_IMAGE_BYTES: usize = chat::attachment_assets::MAX_IMAGE_BYTES as usize;
@@ -510,9 +537,11 @@ pub struct Unreadable {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Cause {
-    /// This computer's store, for the reason it gave.
-    Store(chat::attachment_assets::ReadErrorKind),
-    /// The named device didn't send it.
+    /// A store, for the reason it gave: this computer's, or the named
+    /// device's.
+    Store(ReadErrorKind, Option<String>),
+    /// The named device didn't send it, and said why only in words, if at
+    /// all.
     Device(String),
     /// The named device sent something other than an image this version
     /// can take.
@@ -523,23 +552,31 @@ impl Unreadable {
     /// Why, in a sentence that doesn't name the image and has no full stop,
     /// for a disabled control's tooltip or to follow a notice that names it.
     pub(in crate::app) fn reason(&self) -> String {
-        use chat::attachment_assets::ReadErrorKind;
         match &self.cause {
-            Cause::Store(ReadErrorKind::Invalid) => {
+            Cause::Store(ReadErrorKind::Invalid, _) => {
                 "The conversation's record of it is damaged".into()
             }
-            Cause::Store(ReadErrorKind::Foreign) => "It's stored on another computer".into(),
-            Cause::Store(ReadErrorKind::Missing) => {
+            Cause::Store(ReadErrorKind::Foreign, None) => "It's stored on another computer".into(),
+            Cause::Store(ReadErrorKind::Foreign, Some(device)) => {
+                format!("{device} doesn't keep it: it's stored on another computer")
+            }
+            Cause::Store(ReadErrorKind::Missing, _) => {
                 "Its stored copy is missing or has changed".into()
             }
-            Cause::Store(ReadErrorKind::TooLarge { limit }) => {
-                format!(
-                    "It's larger than the {} MiB an image may be",
-                    limit.div_ceil(1024 * 1024)
-                )
+            Cause::Store(ReadErrorKind::TooLarge { limit }, device) => {
+                let limit = limit.div_ceil(1024 * 1024);
+                match device {
+                    None => format!("It's larger than the {limit} MiB an image may be"),
+                    Some(device) => {
+                        format!("{device} can send at most {limit} MiB, and it's larger")
+                    }
+                }
             }
-            Cause::Store(ReadErrorKind::Storage) => {
+            Cause::Store(ReadErrorKind::Storage, None) => {
                 "This computer's image storage couldn't be read".into()
+            }
+            Cause::Store(ReadErrorKind::Storage, Some(device)) => {
+                format!("{device}'s image storage couldn't be read")
             }
             Cause::Device(device) => format!("{device} didn't send it"),
             Cause::Unexpected(device) => format!("{device} sent a reply this version can't use"),
@@ -547,12 +584,15 @@ impl Unreadable {
     }
     /// What the person can do about it, as a sentence with no full stop.
     pub(in crate::app) fn recovery(&self) -> Option<&'static str> {
-        use chat::attachment_assets::ReadErrorKind;
         match self.cause {
-            Cause::Store(ReadErrorKind::Invalid | ReadErrorKind::Missing) => {
+            Cause::Store(ReadErrorKind::Invalid | ReadErrorKind::Missing, _) => {
                 Some("Attach the image again")
             }
-            Cause::Store(ReadErrorKind::Foreign) => Some("Attach the image again on this computer"),
+            Cause::Store(ReadErrorKind::Foreign, None) => {
+                Some("Attach the image again on this computer")
+            }
+            // A device window attaches it on the device.
+            Cause::Store(ReadErrorKind::Foreign, Some(_)) => Some("Attach the image again"),
             _ => None,
         }
     }
@@ -560,12 +600,11 @@ impl Unreadable {
     /// more than [`Self::reason`] and [`Self::recovery`]: the store's own
     /// words for its other refusals only restate them.
     pub(in crate::app) fn detail(&self) -> Option<&str> {
-        use chat::attachment_assets::ReadErrorKind;
         match self.cause {
-            Cause::Store(ReadErrorKind::Storage) | Cause::Device(_) | Cause::Unexpected(_) => {
+            Cause::Store(ReadErrorKind::Storage, _) | Cause::Device(_) | Cause::Unexpected(_) => {
                 Some(&self.detail)
             }
-            Cause::Store(_) => None,
+            Cause::Store(..) => None,
         }
     }
     /// The store's answer for a stored copy that is gone or changed.
@@ -573,16 +612,33 @@ impl Unreadable {
     pub(in crate::app) fn missing(label: &str) -> Self {
         Self {
             label: label.into(),
-            cause: Cause::Store(chat::attachment_assets::ReadErrorKind::Missing),
+            cause: Cause::Store(ReadErrorKind::Missing, None),
             detail: format!("{label} has changed or is missing. Attach the image again."),
         }
     }
-    /// The viewer's caption for it.
+    /// Why, and what to do about it, as sentences that don't name the image.
+    fn explanation(&self) -> String {
+        let mut explanation = self.reason();
+        if let Some(detail) = self.detail() {
+            explanation.push_str(": ");
+            explanation.push_str(detail.trim_end_matches('.'));
+        }
+        explanation.push('.');
+        if let Some(recovery) = self.recovery() {
+            explanation.push(' ');
+            explanation.push_str(recovery);
+            explanation.push('.');
+        }
+        explanation
+    }
+    /// The caption in place of a picture that couldn't be shown at all.
     fn preview(&self) -> String {
-        format!(
-            "Cannot preview {} on its originating device: {}",
-            self.label, self.detail
-        )
+        format!("Can't show {}. {}", self.label, self.explanation())
+    }
+    /// The caption beside a smaller preview drawn in place of the picture,
+    /// whose full-size copy couldn't be read.
+    fn full_size(&self) -> String {
+        format!("Full-size copy unavailable. {}", self.explanation())
     }
 }
 /// A draft attachment's full-size pixels, for the viewer the composer's
@@ -596,7 +652,7 @@ pub(super) fn attachment_preview(attachment: &chat::Attachment) -> Loaded {
             crate::device::is_remote(),
             None,
             DecodeAdmission::Wait,
-            crate::device_service::request,
+            crate::device_service::stored_image::read,
         );
     }
     if crate::device::is_remote() {
@@ -623,7 +679,7 @@ pub(super) fn managed_thumbnail(reference: &chat::ImageReference) -> Loaded {
         crate::device::is_remote(),
         Some((128, 128)),
         DecodeAdmission::Defer,
-        crate::device_service::request,
+        crate::device_service::stored_image::read,
     )
 }
 
@@ -1223,7 +1279,7 @@ impl ViewerSource {
                 remote,
                 Fit::Full.bound(),
                 DecodeAdmission::Wait,
-                crate::device_service::request,
+                crate::device_service::stored_image::read,
             )
             .map_or_else(Viewed::Unreadable, Viewed::Loaded);
         }
@@ -1665,7 +1721,13 @@ impl Gallery {
                 }
             }
             Viewed::Unreadable(unreadable) => {
-                entry.error = Some(unreadable.preview());
+                // The transcript's preview stays drawn; only its full size
+                // is missing.
+                entry.error = Some(if entry.preview.is_some() {
+                    unreadable.full_size()
+                } else {
+                    unreadable.preview()
+                });
                 entry.unreadable = Some(unreadable);
             }
         }
@@ -2524,16 +2586,13 @@ mod tests {
                 child: false,
                 device: Some("backend-with-another-home".into()),
             };
-            let loaded = load_with_request(&item, &origin, |operation| {
-                let crate::device_service::Operation::ReadImageAsset { reference: sent } =
-                    operation
-                else {
-                    panic!("managed preview must not send any caller path");
-                };
-                assert_eq!(&sent, reference);
-                chat::attachment_assets::read(&sent, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
-                    .map(crate::device_service::Reply::Image)
-                    .map_err(String::from)
+            let read_device = |sent: &chat::ImageReference| {
+                chat::attachment_assets::read(sent, crate::device_service::MAX_DEVICE_IMAGE_BYTES)
+                    .map_err(DeviceFailure::Store)
+            };
+            let loaded = load_stored_with(&item, &origin, |sent| {
+                assert_eq!(sent, reference);
+                read_device(sent)
             });
             let Loaded::Ready(iced::widget::image::Handle::Rgba { pixels, .. }) = loaded else {
                 panic!("valid backend receipt bytes must decode");
@@ -2547,19 +2606,11 @@ mod tests {
             {
                 *slot = Some(foreign);
             }
-            let loaded = load_with_request(&item, &origin, |operation| {
-                let crate::device_service::Operation::ReadImageAsset { reference } = operation
-                else {
-                    panic!("no path fallback");
-                };
-                chat::attachment_assets::read(
-                    &reference,
-                    crate::device_service::MAX_DEVICE_IMAGE_BYTES,
-                )
-                .map(crate::device_service::Reply::Image)
-                .map_err(String::from)
-            });
-            assert!(matches!(loaded, Loaded::Failed(error) if error.contains("device")));
+            // The device's store says why, as this computer's would.
+            let loaded = load_stored_with(&item, &origin, read_device);
+            assert!(
+                matches!(&loaded, Loaded::Failed(error) if error.contains("it's stored on another computer"))
+            );
             assert_eq!(
                 std::fs::read(ui_hint).unwrap(),
                 ui_pixels,
@@ -3210,7 +3261,7 @@ mod tests {
             &first,
             Viewed::Unreadable(Unreadable {
                 label: "Image 2".into(),
-                cause: Cause::Store(chat::attachment_assets::ReadErrorKind::Missing),
+                cause: Cause::Store(chat::attachment_assets::ReadErrorKind::Missing, None),
                 detail: "Image 2 is unavailable. Attach the image again.".into(),
             }),
         );
@@ -3230,6 +3281,141 @@ mod tests {
             Loaded::Failed("Cannot preview Image 2: larger than the 16 MiB preview limit.".into()),
         );
         assert_eq!(gallery.external(), stored);
+    }
+
+    #[test]
+    fn a_device_window_gives_its_stores_reasons_as_this_computer_does() {
+        use chat::attachment_assets::ReadErrorKind;
+        chat::attachment_assets::with_test_image(|image| {
+            let reference = image.reference.unwrap();
+            // A device whose store refuses says which refusal, so the
+            // window words it as it would this computer's.
+            let refused = |kind: ReadErrorKind| {
+                // As the device's store words it.
+                let error: chat::attachment_assets::ReadError = serde_json::from_value(
+                    serde_json::json!({ "kind": kind, "message": "The store said so." }),
+                )
+                .unwrap();
+                managed_bytes(&reference, true, |_| Err(DeviceFailure::Store(error))).unwrap_err()
+            };
+            let missing = refused(ReadErrorKind::Missing);
+            assert_eq!(
+                missing.reason(),
+                "Its stored copy is missing or has changed"
+            );
+            assert_eq!(missing.recovery(), Some("Attach the image again"));
+            assert_eq!(missing.detail(), None);
+            let label = reference.label();
+            assert_eq!(
+                missing.preview(),
+                format!(
+                    "Can't show {label}. Its stored copy is missing or has changed. Attach the image again."
+                )
+            );
+            assert_eq!(
+                missing.full_size(),
+                "Full-size copy unavailable. Its stored copy is missing or has changed. Attach the image again."
+            );
+            let large = refused(ReadErrorKind::TooLarge {
+                limit: 2 * 1024 * 1024,
+            });
+            assert!(
+                large
+                    .reason()
+                    .ends_with("can send at most 2 MiB, and it's larger")
+            );
+            let storage = refused(ReadErrorKind::Storage);
+            assert!(
+                storage
+                    .reason()
+                    .ends_with("'s image storage couldn't be read")
+            );
+            assert!(storage.detail().is_some());
+            let foreign = refused(ReadErrorKind::Foreign);
+            assert_eq!(foreign.recovery(), Some("Attach the image again"));
+
+            // An older device, or one that wasn't reached, says why only in
+            // words, which the window passes on.
+            let unreached = managed_bytes(&reference, true, |_| {
+                Err(DeviceFailure::Failed("connection reset".into()))
+            })
+            .unwrap_err();
+            assert!(unreached.reason().ends_with(" didn't send it"));
+            assert_eq!(unreached.detail(), Some("connection reset"));
+            assert!(
+                unreached
+                    .preview()
+                    .ends_with(" didn't send it: connection reset.")
+            );
+            let unexpected =
+                managed_bytes(&reference, true, |_| Err(DeviceFailure::Unexpected)).unwrap_err();
+            assert!(
+                unexpected
+                    .reason()
+                    .ends_with(" sent a reply this version can't use")
+            );
+        });
+    }
+
+    #[test]
+    fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
+        let pixels = || iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
+        let entry = |preview| Entry {
+            id: "a".into(),
+            row: None,
+            stored: None,
+            path: "/fixture/a.png".into(),
+            label: "Image 1".into(),
+            preview,
+            full: None,
+            error: None,
+            unreadable: None,
+            source: None,
+        };
+        let mut gallery = Gallery {
+            entries: vec![entry(Some(pixels()))],
+            selected: 0,
+            remote: false,
+            reset: 0,
+            geometry: Default::default(),
+            transcript: None,
+            from_transcript: false,
+            origin: None,
+            serial: 0,
+            reading: None,
+            reload: None,
+            suspended: false,
+        };
+        drop(gallery.read(ViewerHost::Dialog));
+        let (serial, id) = gallery.awaiting();
+        gallery.loaded(
+            serial,
+            &id,
+            Viewed::Unreadable(Unreadable::missing("Image 1")),
+        );
+        // The transcript's preview stays drawn beside why there's no more.
+        assert_eq!(
+            gallery.entries[0].error.as_deref(),
+            Some(
+                "Full-size copy unavailable. Its stored copy is missing or has changed. Attach the image again."
+            )
+        );
+        assert!(gallery.entries[0].shown().is_some());
+
+        gallery.entries = vec![entry(None)];
+        drop(gallery.read(ViewerHost::Dialog));
+        let (serial, id) = gallery.awaiting();
+        gallery.loaded(
+            serial,
+            &id,
+            Viewed::Unreadable(Unreadable::missing("Image 1")),
+        );
+        assert_eq!(
+            gallery.entries[0].error.as_deref(),
+            Some(
+                "Can't show Image 1. Its stored copy is missing or has changed. Attach the image again."
+            )
+        );
     }
 
     #[test]

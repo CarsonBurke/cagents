@@ -44,6 +44,7 @@ pub mod editor;
 pub mod file_download;
 pub mod file_upload;
 pub mod image_upload;
+pub mod stored_image;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
     Home,

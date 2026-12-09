@@ -871,6 +871,78 @@ mod tests {
     }
 
     #[test]
+    fn device_stored_image_frames_match_the_recording() {
+        use crate::chat::attachment_assets::{ReadError, ReadErrorKind};
+        use crate::device_service::stored_image::Request;
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.read_image_asset.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 288;
+        let request = Request {
+            reference: crate::chat::ImageReference {
+                id: uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f),
+                number: 3,
+                device: uuid::Uuid::from_u128(0x101112131415161718191a1b1c1d1e1f),
+                name: "a.png".into(),
+                sha256: "ab".into(),
+                extension: "png".into(),
+            },
+        };
+        // Its refusal names which, in the order `ReadErrorKind` declares.
+        let refusal: ReadError = serde_json::from_value(serde_json::json!({
+            "kind": ReadErrorKind::TooLarge { limit: 300 },
+            "message": "Image 3 is too large.",
+        }))
+        .unwrap();
+        let replies: [(&str, Result<Vec<u8>, ReadError>); 2] =
+            [("response", Ok(vec![1, 2, 3])), ("refusal", Err(refusal))];
+        let mut exchange = vec![(
+            "request",
+            NamedEnvelope::new(version, 41, proof.clone(), feature, &request).unwrap(),
+        )];
+        for (name, reply) in &replies {
+            exchange.push((
+                *name,
+                NamedEnvelope::new(version, 41, proof.clone(), feature, reply).unwrap(),
+            ));
+        }
+        for (name, envelope) in &exchange {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[*name].as_str().unwrap(), "{name}");
+            let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
+            else {
+                panic!("expected a named frame");
+            };
+            assert_eq!(decoded.capability(), Some(feature));
+            assert_eq!(decoded.request_id, 41);
+        }
+        assert_eq!(exchange[0].1.decode_payload::<Request>().unwrap(), request);
+        for ((_, reply), (_, envelope)) in replies.iter().zip(&exchange[1..]) {
+            assert_eq!(
+                &envelope
+                    .decode_payload::<<Request as Operation>::Reply>()
+                    .unwrap(),
+                reply
+            );
+        }
+    }
+
+    #[test]
     fn terminal_prepare_transcript_frames_match_the_recording() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/wire-formats/capabilities/terminal.prepare_transcript.v1.json"

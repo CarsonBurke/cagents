@@ -23,6 +23,7 @@ pub enum Capability {
     ChatAnswerPending,
     ChatPendingRequests,
     PhoneWatching,
+    DeviceReadImageAsset,
 }
 
 impl Capability {
@@ -38,6 +39,7 @@ impl Capability {
         Self::ChatAnswerPending,
         Self::ChatPendingRequests,
         Self::PhoneWatching,
+        Self::DeviceReadImageAsset,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -53,6 +55,7 @@ impl Capability {
             Self::ChatAnswerPending => "chat.answer_pending.v1",
             Self::ChatPendingRequests => "chat.pending_requests.v1",
             Self::PhoneWatching => "mobile.phone_watching.v1",
+            Self::DeviceReadImageAsset => "device.read_image_asset.v1",
         }
     }
 

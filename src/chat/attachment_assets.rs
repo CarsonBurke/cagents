@@ -718,15 +718,17 @@ pub fn read(reference: &ImageReference, limit: usize) -> Result<Vec<u8>, ReadErr
 
 /// Why [`read`] has no bytes for a stored image: what went wrong, for a
 /// caller that words it its own way, and the store's own sentence about it,
-/// which names the image.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// which names the image. A device sends it to the window reading its store
+/// (see [`crate::device_service::stored_image`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadError {
     pub kind: ReadErrorKind,
     message: String,
 }
 
-/// What kept a stored image's bytes from being read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What kept a stored image's bytes from being read. Its variants are a wire
+/// contract: append, never reorder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReadErrorKind {
     /// The conversation's reference to it is malformed.
     Invalid,
