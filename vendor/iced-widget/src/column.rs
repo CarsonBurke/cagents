@@ -42,6 +42,14 @@ pub struct Column<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
     align: Alignment,
     clip: bool,
     children: Vec<Element<'a, Message, Theme, Renderer>>,
+    #[cfg(feature = "a11y")]
+    accessible_list: Option<(usize, std::rc::Rc<[Option<usize>]>)>,
+}
+
+#[cfg(feature = "a11y")]
+struct AccessibleListState {
+    id: crate::core::widget::Id,
+    rows: std::cell::RefCell<std::collections::HashMap<usize, crate::core::widget::Id>>,
 }
 
 impl<'a, Message, Theme, Renderer> Column<'a, Message, Theme, Renderer>
@@ -86,6 +94,8 @@ where
             align: Alignment::Start,
             clip: false,
             children,
+            #[cfg(feature = "a11y")]
+            accessible_list: None,
         }
     }
 
@@ -133,6 +143,20 @@ where
     /// overflow.
     pub fn clip(mut self, clip: bool) -> Self {
         self.clip = clip;
+        self
+    }
+
+    /// Exposes a virtualized list of `count` rows. Supply one zero-based
+    /// position per child and use `None` for layout spacers.
+    #[cfg(feature = "a11y")]
+    pub fn a11y_virtual_list(
+        mut self,
+        count: usize,
+        positions: impl Into<std::rc::Rc<[Option<usize>]>>,
+    ) -> Self {
+        let positions = positions.into();
+        assert_eq!(positions.len(), self.children.len());
+        self.accessible_list = Some((count, positions));
         self
     }
 
@@ -212,6 +236,29 @@ impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
 where
     Renderer: crate::core::Renderer,
 {
+    #[cfg(feature = "a11y")]
+    fn tag(&self) -> crate::core::widget::tree::Tag {
+        use crate::core::widget::tree::Tag;
+        if self.accessible_list.is_some() {
+            Tag::of::<AccessibleListState>()
+        } else {
+            Tag::stateless()
+        }
+    }
+
+    #[cfg(feature = "a11y")]
+    fn state(&self) -> crate::core::widget::tree::State {
+        use crate::core::widget::tree::State;
+        if self.accessible_list.is_some() {
+            State::new(AccessibleListState {
+                id: crate::core::widget::Id::unique(),
+                rows: Default::default(),
+            })
+        } else {
+            State::None
+        }
+    }
+
     fn children(&self) -> Vec<Tree> {
         self.children.iter().map(Tree::new).collect()
     }
@@ -391,20 +438,56 @@ where
         state: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        use iced_accessibility::A11yTree;
-        A11yTree::join(
-            self.children
-                .iter()
-                .zip(layout.children())
-                .zip(state.children.iter())
-                .map(|((c, c_layout), state)| {
-                    c.as_widget().a11y_nodes(
-                        c_layout.with_virtual_offset(layout.virtual_offset()),
-                        state,
-                        cursor,
-                    )
-                }),
-        )
+        use iced_accessibility::{
+            A11yNode, A11yTree,
+            accesskit::{Node, Rect, Role},
+        };
+        let children = self
+            .children
+            .iter()
+            .zip(layout.children())
+            .zip(state.children.iter())
+            .map(|((child, child_layout), state)| {
+                let child_layout =
+                    child_layout.with_virtual_offset(layout.virtual_offset());
+                (child.as_widget(), child_layout, state)
+            });
+        let Some((count, positions)) = &self.accessible_list else {
+            return A11yTree::join(children.map(|(child, layout, state)| {
+                child.a11y_nodes(layout, state, cursor)
+            }));
+        };
+
+        let list = state.state.downcast_ref::<AccessibleListState>();
+        let mut previous = list.rows.borrow_mut();
+        let mut mounted = std::collections::HashMap::with_capacity(positions.len());
+        let bounds = |layout: Layout<'_>| {
+            let Rectangle { x, y, width, height } =
+                layout.bounds() - layout.virtual_offset();
+            Rect::new(x.into(), y.into(), (x + width).into(), (y + height).into())
+        };
+        let items = A11yTree::join(children.zip(positions.iter()).filter_map(
+            |((child, layout, state), &position)| {
+                let position = position?;
+                let id = previous
+                    .remove(&position)
+                    .unwrap_or_else(crate::core::widget::Id::unique);
+                mounted.insert(position, id.clone());
+                let mut item = Node::new(Role::ListItem);
+                item.set_bounds(bounds(layout));
+                item.set_position_in_set(position);
+                item.set_size_of_set(*count);
+                Some(A11yTree::node_with_child_tree(
+                    A11yNode::new(item, id),
+                    child.a11y_nodes(layout, state, cursor),
+                ))
+            },
+        ));
+        *previous = mounted;
+        let mut node = Node::new(Role::List);
+        node.set_bounds(bounds(layout));
+        node.set_size_of_set(*count);
+        A11yTree::node_with_child_tree(A11yNode::new(node, list.id.clone()), items)
     }
 
     fn drag_destinations(
