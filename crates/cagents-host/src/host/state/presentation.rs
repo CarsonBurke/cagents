@@ -1,10 +1,11 @@
 //! Per-attachment presentation. No observer can scroll another client's view.
 use super::*;
+use crate::terminal::ViewportAnchor;
 
 #[derive(Default)]
 pub(super) struct Viewport {
     pub epoch: u64,
-    pub offset: Option<u64>,
+    pub anchor: Option<Arc<ViewportAnchor>>,
     pub size: Option<crate::terminal::TerminalSize>,
     pub focused: bool,
     pub source_generation: u64,
@@ -138,18 +139,18 @@ impl HostState {
         let view = self.viewport_mut(client, id);
         let rows = view.size.map_or(snapshot.rows, |size| size.rows);
         let maximum = snapshot.scroll.total.saturating_sub(u64::from(rows));
-        let current = view.offset.unwrap_or(maximum).min(maximum);
-        view.offset = match scroll {
+        view.anchor = match scroll {
             crate::terminal::ipc::TerminalScroll::Bottom => None,
-            crate::terminal::ipc::TerminalScroll::Top => Some(0),
-            crate::terminal::ipc::TerminalScroll::Row(row) => Some(row.min(maximum)),
-            crate::terminal::ipc::TerminalScroll::Lines(delta) if delta < 0 => {
-                Some(current.saturating_sub(delta.unsigned_abs()))
+            crate::terminal::ipc::TerminalScroll::Top => Some(ViewportAnchor::new(0)),
+            crate::terminal::ipc::TerminalScroll::Row(row) => {
+                Some(ViewportAnchor::new(row.min(maximum)))
             }
-            crate::terminal::ipc::TerminalScroll::Lines(delta) => {
-                Some(current.saturating_add(delta as u64).min(maximum))
-            }
-        };
+            crate::terminal::ipc::TerminalScroll::Lines(delta) => Some(match &view.anchor {
+                Some(anchor) => anchor.scroll_by(delta, maximum),
+                None => ViewportAnchor::new(maximum.saturating_add_signed(delta).min(maximum)),
+            }),
+        }
+        .map(Arc::new);
         self.viewport_changed(client, id, snapshot.generation);
         self.notify_viewport(client, id);
         Ok(())
@@ -447,7 +448,7 @@ pub(in crate::host) fn snapshot(
     after: u64,
 ) -> Result<Option<TerminalSnapshot>, ProtocolError> {
     for _ in 0..4 {
-        let (handle, offset, rows, epoch, shown, share_rows, gate, requested_base) = {
+        let (handle, anchor, rows, epoch, shown, share_rows, gate, requested_base) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             let handle = state.history_handle(client, id)?;
             let revision = state.presentation_revision(client, id);
@@ -466,7 +467,7 @@ pub(in crate::host) fn snapshot(
             let share_rows = visible.next().is_some();
             (
                 handle.clone(),
-                view.offset,
+                view.anchor.clone(),
                 view.size.map(|size| size.rows),
                 view.epoch,
                 shown,
@@ -482,7 +483,7 @@ pub(in crate::host) fn snapshot(
         // Queue the read as terminal I/O, so no read enters a worker while an
         // exclusive request holds the gate; wait for its frame outside it.
         let captured = handle
-            .viewport_snapshot_admitted(offset, rows, shown, share_rows, || gate.terminal_io())
+            .viewport_snapshot_admitted(anchor, rows, shown, share_rows, || gate.terminal_io())
             .map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
             })?;
@@ -620,6 +621,12 @@ mod tests {
         )
     }
     fn fixture_with(script: &str) -> (SharedHost, TerminalHandle, TerminalId, tempfile::TempDir) {
+        fixture_with_config(script, TerminalConfig::default())
+    }
+    fn fixture_with_config(
+        script: &str,
+        config: TerminalConfig,
+    ) -> (SharedHost, TerminalHandle, TerminalId, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let recipe = LaunchRecipe {
             program: "/bin/sh".into(),
@@ -642,8 +649,7 @@ mod tests {
             },
         };
         let id = session.id;
-        let handle =
-            TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+        let handle = TerminalHandle::spawn(session.clone(), config, |_| {}).unwrap();
         let mut state = HostState::new(HostSessionProof {
             host_session_id: HostSessionId::new("view-test"),
             boot_id: BootId::new("boot"),
@@ -678,6 +684,98 @@ mod tests {
             id,
             directory,
         )
+    }
+
+    #[test]
+    fn scrolled_clients_keep_their_rows_when_scrollback_prunes() {
+        use crate::terminal::ipc::TerminalScroll;
+        use cagents_terminal_client::apply_snapshot;
+
+        let (host, handle, id, _dir) = fixture_with_config(
+            r#"stty -echo
+               i=1
+               while [ "$i" -le 5600 ]; do printf 'ROW-%05d\n' "$i"; i=$((i+1)); done
+               printf 'READY\n'
+               while IFS= read -r phase; do
+                   stop=$((i+48))
+                   while [ "$i" -lt "$stop" ]; do printf 'ROW-%05d\n' "$i"; i=$((i+1)); done
+                   printf 'PHASE-%s\n' "$phase"
+               done"#,
+            TerminalConfig {
+                max_scrollback_bytes: 2 * 1024 * 1024,
+                ..TerminalConfig::default()
+            },
+        );
+        let wait_for_line = |expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let live = handle.snapshot();
+                if live.lines.iter().any(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                        .trim_end()
+                        == expected
+                }) {
+                    return live;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "terminal did not print {expected}"
+                );
+                handle.acknowledge_redraw(live.generation);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let ready = wait_for_line("READY");
+        assert!(ready.scroll.total < 5602, "fixture must fill scrollback");
+        let start = ready.scroll.max_offset().checked_sub(80).unwrap();
+        {
+            let mut state = host.lock().unwrap();
+            for client in [1, 2] {
+                state
+                    .scroll_client(client, id, TerminalScroll::Row(start))
+                    .unwrap();
+            }
+        }
+        let read = |client| {
+            apply_snapshot(snapshot(&host, client, id, 0).unwrap().unwrap(), None).unwrap()
+        };
+        let before = read(1);
+        assert_eq!(read(2).lines, before.lines);
+
+        let mut previous_total = ready.scroll.total;
+        let mut pruned = false;
+        for phase in 1..=30 {
+            handle.input(format!("{phase}\n").into_bytes()).unwrap();
+            let live = wait_for_line(&format!("PHASE-{phase}"));
+            if live.scroll.total < previous_total {
+                pruned = true;
+                break;
+            }
+            previous_total = live.scroll.total;
+        }
+        assert!(pruned, "fixture must evict a scrollback page");
+
+        let after = read(1);
+        assert!(after.scroll.offset < before.scroll.offset);
+        assert_eq!(after.lines, before.lines);
+        {
+            let mut state = host.lock().unwrap();
+            // This client still has the pre-prune presentation. Two wheel
+            // events must continue from its pinned row before the next read.
+            state
+                .scroll_client(2, id, TerminalScroll::Lines(1))
+                .unwrap();
+            state
+                .scroll_client(2, id, TerminalScroll::Lines(2))
+                .unwrap();
+        }
+        let moved = read(2);
+        assert_eq!(moved.scroll.offset, after.scroll.offset + 3);
+        assert_eq!(moved.lines[..moved.lines.len() - 3], before.lines[3..]);
+        handle.shutdown().unwrap();
     }
     #[test]
     fn scrolling_one_client_does_not_move_another_or_the_parser_viewport() {

@@ -1568,6 +1568,7 @@ dependencies = [
  "directories",
  "ghostty-vt",
  "libc",
+ "memchr",
  "portable-pty",
  "postcard",
  "serde",

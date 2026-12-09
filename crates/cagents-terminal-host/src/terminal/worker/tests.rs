@@ -1221,7 +1221,7 @@ fn a_host_reveal_reaches_a_worker_whose_command_queue_is_full() {
     let (reply, read) = crossbeam_channel::bounded(0);
     handle
         .try_command(Command::ReadViewport {
-            offset: None,
+            position: ViewportPosition::Absolute(None),
             rows: None,
             share_rows: false,
             reply,
@@ -2900,7 +2900,7 @@ fn read_worker_viewport(
 ) -> Arc<RenderSnapshot> {
     let (reply, result) = crossbeam_channel::bounded(1);
     assert!(!worker.handle_command(Command::ReadViewport {
-        offset,
+        position: ViewportPosition::Absolute(offset),
         rows: Some(rows),
         share_rows,
         reply
@@ -2919,8 +2919,8 @@ fn independent_viewport_reads_share_a_window_until_the_parser_changes() {
         .collect::<String>();
     worker.process_output(history.into_bytes());
 
-    let lone = read_worker_viewport(&mut worker, Some(3), 18, false);
-    let again = read_worker_viewport(&mut worker, Some(3), 18, false);
+    let lone = read_worker_viewport(&mut worker, None, 18, false);
+    let again = read_worker_viewport(&mut worker, None, 18, false);
     assert_eq!(lone, again);
     assert!(!Arc::ptr_eq(&lone, &again));
 
@@ -2952,6 +2952,70 @@ fn independent_viewport_reads_share_a_window_until_the_parser_changes() {
 }
 
 #[test]
+fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_and_resize() {
+    let (mut worker, _) = capture_worker();
+    worker.process_output(
+        (0..640)
+            .map(|row| format!("\x1b[31moutput row {row:03}\x1b[0m\r\n"))
+            .collect::<String>()
+            .into_bytes(),
+    );
+    let offset = Some(100);
+    let first = read_worker_viewport(&mut worker, offset, 24, false);
+    assert!(first.scroll.max_offset() >= 600);
+    worker.process_output(b"output continues\r\n".to_vec());
+    let next = read_worker_viewport(&mut worker, offset, 24, false);
+    assert!(next.generation > first.generation);
+    assert!(next.scroll.total > first.scroll.total);
+    assert!(
+        first
+            .lines
+            .iter()
+            .zip(next.lines.iter())
+            .all(|(a, b)| Arc::ptr_eq(a, b))
+    );
+
+    worker.process_output(b"\x1b]4;1;#123456\x07".to_vec());
+    let recolored = read_worker_viewport(&mut worker, offset, 24, false);
+    assert_ne!(
+        next.lines[0].cells[0].foreground,
+        recolored.lines[0].cells[0].foreground
+    );
+    let resized_size = TerminalSize {
+        columns: 40,
+        rows: 20,
+        cell_width_px: 9,
+        cell_height_px: 18,
+    };
+    present(&worker);
+    worker.resize(resized_size);
+    let resized = read_worker_viewport(&mut worker, offset, 20, false);
+    let base = worker.published.snapshot.load_full();
+    assert_eq!(resized.columns, 40);
+    assert!(resized.generation > recolored.generation);
+    assert_eq!(
+        resized,
+        visual::capture_viewport(&worker.terminal, &base, offset, 20).unwrap()
+    );
+
+    // An in-band erase can replace every row at the same absolute offsets
+    // before the next presentation ever sees the smaller scrollback.
+    let replacement = (0..640)
+        .map(|row| format!("replacement row {row:03}\r\n"))
+        .collect::<String>();
+    worker.process_output(format!("\x1b[3J{replacement}").into_bytes());
+    let replaced = read_worker_viewport(&mut worker, offset, 20, false);
+    let base = worker.published.snapshot.load_full();
+    assert_eq!(replaced.scroll.offset, resized.scroll.offset);
+    assert_ne!(replaced.lines, resized.lines);
+    assert_eq!(
+        replaced,
+        visual::capture_viewport(&worker.terminal, &base, offset, 20).unwrap()
+    );
+    worker.run();
+}
+
+#[test]
 fn refused_carry_invalidates_an_independent_alternate_screen_viewport() {
     let (mut worker, _) = capture_worker();
     worker.process_output(b"primary\x1b[?1049halternate".to_vec());
@@ -2976,7 +3040,7 @@ fn independent_viewport_can_read_a_dirty_parser_without_ack_deadlock() {
     assert!(worker.capture_dirty);
     let (reply, receive) = crossbeam_channel::bounded(1);
     worker.handle_command(Command::ReadViewport {
-        offset: Some(0),
+        position: ViewportPosition::Absolute(Some(0)),
         rows: Some(10),
         share_rows: false,
         reply,
@@ -3004,7 +3068,7 @@ fn independent_viewport_waits_for_the_complete_synchronized_frame() {
     worker.process_output(b"\x1b[?2026h\x1b[H\x1b[2Jpartial".to_vec());
     let (reply, receive) = crossbeam_channel::bounded(1);
     worker.handle_command(Command::ReadViewport {
-        offset: Some(0),
+        position: ViewportPosition::Absolute(Some(0)),
         rows: Some(10),
         share_rows: false,
         reply,
@@ -3037,7 +3101,7 @@ fn assert_waiting_read_settled_by(handoff: impl FnOnce(&mut Worker) -> Option<St
     worker.process_output(b"\x1b[?2026h\x1b[H\x1b[2Jpartial".to_vec());
     let (read, answer) = crossbeam_channel::bounded(1);
     worker.handle_command(Command::ReadViewport {
-        offset: Some(0),
+        position: ViewportPosition::Absolute(Some(0)),
         rows: Some(10),
         share_rows: false,
         reply: read,
@@ -6210,7 +6274,7 @@ fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing(
     // an update never waits for one.
     let (read, _) = crossbeam_channel::bounded(1);
     worker.viewport_reads.push(ViewportRead {
-        offset: None,
+        position: ViewportPosition::Absolute(None),
         rows: None,
         share_rows: false,
         reply: read,
@@ -6275,7 +6339,7 @@ fn asking_whether_input_settled_matches_the_handoff_refusal_and_changes_nothing(
     // A handoff names a pending read of the screen before control.
     let (read, _) = crossbeam_channel::bounded(1);
     worker.viewport_reads.push(ViewportRead {
-        offset: None,
+        position: ViewportPosition::Absolute(None),
         rows: None,
         share_rows: false,
         reply: read,

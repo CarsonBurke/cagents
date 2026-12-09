@@ -144,6 +144,18 @@ impl<'cb> Terminal<'cb> {
         Ok(unsafe { GridRef::from_raw(grid_ref) })
     }
 
+    /// Tracks a grid position across updates to the terminal.
+    pub fn track_grid_ref(&self, point: Point) -> Result<TrackedGridRef> {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: The terminal is live and the output is writable.
+        from_result(unsafe {
+            ffi::ghostty_terminal_grid_ref_track(self.as_raw(), point.into(), &raw mut raw)
+        })?;
+        Ok(TrackedGridRef(
+            NonNull::new(raw).ok_or(Error::InvalidValue)?,
+        ))
+    }
+
     /// Whether `mode` is set.
     pub fn mode(&self, mode: Mode) -> Result<bool> {
         let mut config = ffi::TerminalModeConfig {
@@ -381,6 +393,38 @@ impl From<Point> for ffi::Point {
                 coordinate: ffi::PointCoordinate { x, y },
             },
         }
+    }
+}
+
+/// An owned reference to a grid position. Ghostty updates its position
+/// when rows move and invalidates it when they are erased or evicted.
+pub struct TrackedGridRef(NonNull<ffi::TrackedGridRefImpl>);
+
+impl TrackedGridRef {
+    /// Its current position within the owning screen's scrollback, if any.
+    pub fn history_row(&self) -> Result<Option<u32>> {
+        self.row(ffi::PointTag::HISTORY)
+    }
+
+    /// Its current row from the top of the owning screen, including scrollback.
+    pub fn screen_row(&self) -> Result<Option<u32>> {
+        self.row(ffi::PointTag::SCREEN)
+    }
+
+    fn row(&self, tag: ffi::PointTag::Type) -> Result<Option<u32>> {
+        let mut point = ffi::PointCoordinate { x: 0, y: 0 };
+        // SAFETY: The handle remains valid even if the owning terminal is
+        // gone. Ghostty then reports that the reference has no value.
+        let result =
+            unsafe { ffi::ghostty_tracked_grid_ref_point(self.0.as_ptr(), tag, &raw mut point) };
+        from_optional_result(result, point.y)
+    }
+}
+
+impl Drop for TrackedGridRef {
+    fn drop(&mut self) {
+        // SAFETY: This handle is uniquely owned and is freed only here.
+        unsafe { ffi::ghostty_tracked_grid_ref_free(self.0.as_ptr()) };
     }
 }
 

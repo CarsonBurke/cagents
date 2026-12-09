@@ -31,6 +31,7 @@ arc-swap = "1.7"
 base64 = "0.22"
 crossbeam-channel = "0.5"
 libc = "0.2.189"
+memchr = "2.8"
 ghostty-vt = { path = "../ghostty-vt" }
 portable-pty = { version = "0.9", features = ["serde_support"] }
 postcard = { version = "1.1", default-features = false, features = ["use-std"] }
