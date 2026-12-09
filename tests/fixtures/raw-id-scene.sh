@@ -92,6 +92,16 @@ channel() {
     evidence cli channel spawn --repository "$fixture/project" --title "$1" | cut -f1
 }
 
+# Click the sidebar row of the channel titled $1, once it is listed.
+open_channel_row() {
+    local x y w h
+    read -r x y w h < <(evidence drive observe 2>/dev/null |
+        grep -F -- "Open channel $1," |
+        sed -nE '1s/^ *\[[a-z0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+) .*/\1 \2 \3 \4/p') || return 1
+    [ -n "${h:-}" ] || return 1
+    evidence drive click "$((x + w / 2)),$((y + h / 2))" >/dev/null 2>&1
+}
+
 # Start a Claude conversation in channel $1 with prompt $2, then show that
 # channel by its title $3.
 converse() {
@@ -99,9 +109,11 @@ converse() {
         --repository "$fixture/project" --channel "$1" --prompt "$2" >/dev/null
     # The channel's sidebar row opens it; the command palette is the
     # fallback, since a session that has only just started can miss a
-    # shortcut.
+    # shortcut. The row's accessible name goes on with the channel's
+    # provider and state ("Open channel T, Claude Code, working"), so it is
+    # clicked at its centre.
     local tries=0
-    until evidence drive click "$3" >/dev/null 2>&1; do
+    until open_channel_row "$3"; do
         tries=$((tries + 1))
         [ "$tries" -lt 15 ] || break
         sleep 2
