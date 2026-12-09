@@ -2110,6 +2110,110 @@ mod tests {
     use super::*;
     use crate::sidebar::SidebarChannel;
 
+    /// Presses `event` in the open palette as the window does: the palette's
+    /// widgets answer it first, with keyboard focus on `focus`, and then the
+    /// window hears the key, captured or not, after their messages.
+    pub(super) fn press_in_palette(app: &mut Cagents, focus: widget::Id, event: keyboard::Event) {
+        use iced::{
+            Size,
+            advanced::{clipboard, widget::operation::Outcome},
+            futures::{StreamExt, executor::block_on},
+            mouse,
+            runtime::user_interface::{Cache, UserInterface},
+        };
+
+        let mut renderer = super::super::tests::headless_renderer();
+        let (messages, statuses) = {
+            let surface = app.palette_surface().expect("the palette is open");
+            let mut ui = UserInterface::build(
+                surface,
+                Size::new(800.0, 600.0),
+                Cache::default(),
+                &mut renderer,
+            );
+            let mut stream =
+                iced::runtime::task::into_stream(iced::widget::operation::focus::<Message>(focus))
+                    .expect("a focus operation");
+            while let Some(action) = block_on(stream.next()) {
+                if let iced::runtime::Action::Widget(mut operation) = action {
+                    loop {
+                        ui.operate(&renderer, operation.as_mut());
+                        match operation.finish() {
+                            Outcome::Chain(next) => operation = next,
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                &[iced::Event::Keyboard(event.clone())],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            (messages, statuses)
+        };
+        for message in messages {
+            drop(app.update(message));
+        }
+        drop(app.update(Message::KeyEvent {
+            event,
+            captured: statuses == [iced::event::Status::Captured],
+        }));
+    }
+
+    #[test]
+    fn enter_on_a_focused_row_that_cannot_open_chooses_nothing_else() {
+        let (mut app, _, ids) = super::super::sidebar_selection_ui::tests::fixture();
+        drop(app.update(Message::Palette(Action::Query("#Channel".into()))));
+        let row = |app: &Cagents, channel| {
+            app.palette
+                .results()
+                .find_map(|entry| match &entry.message {
+                    Message::Sidebar(SidebarAction::ActivateRow(activation))
+                        if activation.row() == SelectionRow::Channel(channel) =>
+                    {
+                        entry.identity.clone()
+                    }
+                    _ => None,
+                })
+                .expect("the channel is a palette result")
+        };
+        let selected = app.palette.selected.clone().expect("a selection");
+        let (focused, other) = if selected == row(&app, ids[0]) {
+            (ids[1], ids[0])
+        } else {
+            (ids[0], ids[1])
+        };
+        assert_eq!(selected, row(&app, other));
+        let focus = row(&app, focused).widget_id();
+        // The focused row's channel moved to another checkout since the
+        // palette listed it, so its activation is refused and the palette
+        // stays open on the selection, another channel.
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == focused)
+            .unwrap()
+            .checkout = Some("/selection-project/new-checkout".into());
+        app.refresh_sidebar_channels();
+        press_in_palette(
+            &mut app,
+            focus,
+            crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+                .code(keyboard::key::Code::Enter)
+                .event(),
+        );
+        assert!(app.palette.is_open(), "the refused row keeps the palette");
+        assert_eq!(
+            app.durable.active_channel,
+            Some(ids[2]),
+            "the Enter the row answered did not also open the selection"
+        );
+    }
+
     #[test]
     fn a_held_reopen_leaves_the_palette_and_closed_pane_intact() {
         let mut app = crate::app::tests::context_inspector_test_app(true);
