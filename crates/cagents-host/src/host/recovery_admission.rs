@@ -354,6 +354,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         // Source control reads and changes the index, as Git's Stage and
         // Commit above do, and removes nothing a recovery holds.
         | O::Repository(_)
+        | O::RepositorySave(_)
         // Reads transcripts and asks an agent for its conversations, as an
         // account probe does.
         | O::ConversationHistory(_) => Access::Open,
