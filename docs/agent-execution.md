@@ -282,7 +282,7 @@ for the full report contract.
 
 `cagents sessions` (alias `ls`) lists the live provider conversations in the current project, whoever started them. That includes native chats, provider CLIs running in terminals, delegated agents, and automations. `--project PATH` selects another open project; `--all` lists every project; `--channel` lists the caller's channel (see [Reading your channel](#reading-your-channel)). A directory outside every open project lists every project, and the listing and the reply's `scope` say so.
 
-The listing is a page that fits an agent's context: at most 20 sessions, each on one line. The caller comes first, then its parent and agents, then sessions held up (limited, waiting on the user, failed, or running an agent that needs attention), working sessions, peers in the caller's channel, and the rest, the most recently active first within each. A line then counts the sessions left out by state and, where they span projects, by project, and the hint names `--limit 0`, which lists them all, and `--project NAME`. `--limit N` shows N. A line is as wide as the terminal, or 120 columns when standard output is not one: a row's title is cut first, then its directory, view, activity, cold cache and project are left out in that order, and then its title is cut further. `--json` and `--fields` list every session unless given `--limit`, which ranks and cuts them in the same way and adds `data.omitted`.
+The listing is a page that fits an agent's context: at most 20 sessions, each on one line. The caller comes first, then its parent and agents, then live sessions held up (limited, waiting on the user, failed, or running an agent that needs attention), working sessions, peers in the caller's channel or checkout, and the rest, the most recently active first within each. A line below the rows counts the sessions left out by state and, where they span projects, by project, and the hint names `--limit 0`, which lists them all, and `--project NAME`. `--limit N` shows N. A line is as wide as the terminal, or 120 columns when standard output is not one: a row's title is cut first, then its directory, view, activity and cold cache are left out in that order, then its title is cut further, and only then its project. A limited row says when its limit resets before what the limit is, so a row cut short keeps it. `--json` and `--fields` list every session unless given `--limit`, which ranks and cuts them in the same way and adds `data.omitted`.
 
 ```sh
 cagents ls
@@ -291,15 +291,16 @@ cagents whoami
 ```
 
 ```text
+$ cagents ls --limit 3
 SESSION   PROVIDER  STATE    ACCOUNT   CONTEXT
 9f005968  claude    working  system    me
 7c0fba49  claude    idle     work      .worktrees/fix; "Fix flaky login test"; my agent 51c3e8a2, run succeeded
 3e81d0aa  codex     working  09f8da2b
++14 more sessions (idle 12, exited 2)
 (project cagents at ~/src/cagents)
 
 ACCOUNT   LEFT          RESETS
 work      6% of Weekly  in 3 days
-+14 more sessions (idle 12, exited 2)
 hint: `cagents ls --limit 0` lists them all; `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` messages one; `cagents ls --all` lists every project; `cagents account list` shows what is left of every account
 ```
 
