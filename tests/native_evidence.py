@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import re
@@ -327,7 +329,7 @@ class FixtureScopes(unittest.TestCase):
     @staticmethod
     def session_helper() -> dict:
         code = SCRIPT.read_text().split("session_processes() {", 1)[1]
-        code = code.split("<<'PYTHON'\n", 1)[1].split("\naction, task, *shells", 1)[0]
+        code = code.split("<<'PYTHON'\n", 1)[1].split("\naction,", 1)[0]
         helper = {"__name__": "native_evidence_scopes"}
         exec(compile(code, "native-evidence session helper", "exec"), helper)
         return helper
@@ -337,7 +339,9 @@ class FixtureScopes(unittest.TestCase):
         self.calls: list[tuple[str, ...]] = []
         self.loaded: set[str] = set()
         self.unanswered: set[str] = set()
-        self.busy: set[str] = set()
+        self.members: dict[str, set[int]] = {}
+        self.marked: set[int] = set()
+        self.starts: dict[int, int] = {}
         self.survives_stop: set[str] = set()
         self.unrunnable: set[str] = set()
         self.slow_stop: set[str] = set()
@@ -385,15 +389,17 @@ class FixtureScopes(unittest.TestCase):
 
         self.helper.update(
             systemctl=systemctl,
-            occupied=lambda path: path in self.busy,
+            scope_pids=lambda path: self.members.get(path, set()),
+            fixture_processes=lambda task, excluded, candidates: (self.marked & candidates) - excluded,
+            process_stat=lambda pid: (1, self.starts[pid]) if pid in self.starts else None,
             time=Clock,
             Path=Manager,
         )
 
-    def settle(self, *units: str, foreign: frozenset = frozenset()) -> None:
+    def settle(self, *units: str, foreign=frozenset(), identities=frozenset()) -> None:
         scopes = {(unit, f"/cgroup/{unit}") for unit in units}
         callers = {scope for scope in scopes if scope[0] in foreign}
-        self.helper["settle_scopes"](scopes, callers)
+        self.helper["settle_scopes"](scopes, callers, "/task", {99}, identities)
 
     def commands(self, verb: str) -> list[str]:
         return [call[-1] for call in self.calls if call[0] == verb]
@@ -414,19 +420,88 @@ class FixtureScopes(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "run-stuck.scope survived stop"):
             self.settle("run-stuck.scope")
 
-    def test_a_scope_still_running_a_process_fails_without_being_stopped(self) -> None:
-        self.loaded.add("run-busy.scope")
-        self.busy.add("/cgroup/run-busy.scope")
-        with self.assertRaisesRegex(RuntimeError, "run-busy.scope still runs processes"):
-            self.settle("run-busy.scope")
+    def test_a_shared_scope_with_only_unrelated_processes_is_left_running(self) -> None:
+        unit = "app-launcher.scope"
+        self.loaded.add(unit)
+        self.members[f"/cgroup/{unit}"] = {41, 42}
+        self.starts[42] = 200
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            # PID 42 has been recycled since the fixture was recorded.
+            self.settle(unit, identities={(42, 100)})
+        self.assertIn(f"leaving {unit} running for unrelated processes: 41 42", output.getvalue())
         self.assertEqual(self.commands("stop"), [])
         self.assertEqual(self.commands("reset-failed"), [])
 
-    def test_the_callers_own_scope_is_never_touched(self) -> None:
-        self.loaded.add("session-1.scope")
-        self.busy.add("/cgroup/session-1.scope")
-        self.settle("session-1.scope", foreign=frozenset({"session-1.scope"}))
+    def test_a_scope_with_fixture_survivors_fails_without_being_stopped(self) -> None:
+        unit = "app-launcher.scope"
+        self.loaded.add(unit)
+        self.members[f"/cgroup/{unit}"] = {41, 42, 43}
+        self.marked.add(42)
+        self.starts[43] = 300
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaisesRegex(RuntimeError, rf"{unit} still runs fixture processes: 42, 43$"):
+                self.settle(unit, identities={(43, 300)})
+        self.assertIn(f"leaving {unit} running for unrelated processes: 41", output.getvalue())
+        self.assertEqual(self.commands("stop"), [])
+        self.assertEqual(self.commands("reset-failed"), [])
+
+    def test_the_callers_own_scope_is_never_stopped(self) -> None:
+        unit = "session-1.scope"
+        self.loaded.add(unit)
+        self.members[f"/cgroup/{unit}"] = {99}
+        self.settle(unit, foreign={unit})
         self.assertEqual(self.calls, [])
+
+        self.members[f"/cgroup/{unit}"].add(43)
+        self.starts[43] = 300
+        with self.assertRaisesRegex(RuntimeError, "still runs fixture processes: 43"):
+            self.settle(unit, foreign={unit}, identities={(43, 300)})
+        self.assertEqual(self.calls, [])
+
+    def test_snapshot_records_fixture_descendants_in_their_own_scopes(self) -> None:
+        helper = self.session_helper()
+        # 13 is a sibling of the fixture root. 14 predates the occupant of
+        # its recorded parent PID, which was recycled during the scan.
+        processes = {10: (1, 100), 11: (10, 110), 12: (11, 120), 13: (1, 130), 14: (10, 90)}
+        root_scope = ("app-launcher.scope", "/cgroup/app-launcher.scope")
+        child_scope = ("run-child.scope", "/cgroup/run-child.scope")
+
+        class Proc:
+            def __init__(self, path):
+                self.path = Path(path)
+
+            def iterdir(self):
+                return (self.path / str(pid) for pid in processes)
+
+        helper.update(
+            Path=Proc,
+            fixture_processes=lambda *_args, **_kwargs: [10],
+            process_stat=processes.get,
+            user_scope={10: root_scope, 12: child_scope}.get,
+        )
+        self.assertEqual(helper["fixture_snapshot"]("/task", set()),
+                         ({(10, 100), (11, 110), (12, 120)}, {root_scope, child_scope}))
+
+    def test_settle_saves_newly_discovered_ancestry_before_signaling(self) -> None:
+        helper = self.session_helper()
+        with tempfile.TemporaryDirectory(prefix="fixture-snapshot-") as root:
+            receipt = Path(root, "stop")
+            receipt.write_text(helper["encode_snapshot"]({(10, 100)}, {("old.scope", "/old")}))
+
+            def interrupted(*_args):
+                self.assertEqual(json.loads(receipt.read_text()), [
+                    [[10, 100], [11, 110]], [["new.scope", "/new"], ["old.scope", "/old"]],
+                ])
+                raise RuntimeError("interrupted cleanup")
+
+            helper.update(
+                fixture_snapshot=lambda *_: ({(11, 110)}, {("new.scope", "/new")}),
+                settle_processes=interrupted,
+            )
+            with self.assertRaisesRegex(RuntimeError, "interrupted cleanup"):
+                helper["settle"](root, set(), str(receipt))
 
     def test_a_process_is_placed_in_its_user_manager_scope(self) -> None:
         helper = self.session_helper()
@@ -455,17 +530,19 @@ class FixtureScopes(unittest.TestCase):
         self.assertIsNone(helper["user_scope"](2), "a login session is no user-manager scope")
         self.assertIsNone(helper["user_scope"](3), "a process that is gone has no scope")
 
-    def test_a_scope_is_occupied_by_a_process_anywhere_beneath_it(self) -> None:
-        occupied = self.session_helper()["occupied"]
+    def test_scope_members_include_processes_in_nested_cgroups(self) -> None:
+        members = self.session_helper()["scope_pids"]
         with tempfile.TemporaryDirectory(prefix="fixture-scope-") as scope:
             nested = Path(scope, "inner")
             nested.mkdir()
             Path(scope, "cgroup.procs").write_text("")
             (nested / "cgroup.procs").write_text("")
-            self.assertFalse(occupied(scope))
+            self.assertEqual(members(scope), set())
+            (Path(scope) / "cgroup.procs").write_text("4141\n")
             (nested / "cgroup.procs").write_text("4242\n")
-            self.assertTrue(occupied(scope))
-            self.assertFalse(occupied(str(Path(scope, "absent"))))
+            (nested / "disappearing").mkdir()
+            self.assertEqual(members(scope), {4141, 4242})
+            self.assertEqual(members(str(Path(scope, "absent"))), set())
 
     def test_a_stop_that_times_out_is_reported(self) -> None:
         self.loaded.update({"run-slow.scope", "run-empty.scope"})
@@ -2209,6 +2286,15 @@ class Evidence(unittest.TestCase):
             poller.register(fd, select.POLLIN)
         self.assertEqual({fd for fd, _ in poller.poll(0)}, {actor_fd, provider_fd})
         self.assertIn("session: none", self.run_tool("status").stdout)
+
+    def test_an_empty_stop_marker_from_an_older_version_allows_start(self) -> None:
+        self.built()
+        stop = self.task / "session" / "stop"
+        stop.touch()
+        self.run_tool("start", "after")
+        self.assertFalse(stop.exists())
+        self.run_tool("stop")
+        self.assertFalse(stop.exists())
 
     def test_start_waits_for_stop_to_settle_the_old_fixture(self) -> None:
         self.built()
