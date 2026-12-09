@@ -948,6 +948,13 @@ pub enum Action {
         Box<chat::Session>,
         Result<(), String>,
     ),
+    /// The daemon recorded a private pane's new draft, under this ID.
+    LocalFreshRecorded(
+        Target,
+        Box<chat::Session>,
+        Box<chat::Session>,
+        Result<TerminalId, String>,
+    ),
     ToggleBlockedDetails(CardId, chat::Session),
     CopyBlockedDetails(CardId, chat::Session),
     /// Copies the unsent message an unreachable agent's card would discard.
@@ -1274,6 +1281,7 @@ impl Action {
             Self::ResumeAfterSignIn(..) => "ResumeAfterSignIn",
             Self::StartFresh(..) => "StartFresh",
             Self::FreshCloseFinished(..) => "FreshCloseFinished",
+            Self::LocalFreshRecorded(..) => "LocalFreshRecorded",
             Self::ToggleBlockedDetails(..) => "ToggleBlockedDetails",
             Self::CopyBlockedDetails(..) => "CopyBlockedDetails",
             Self::CopyBlockedDraft(..) => "CopyBlockedDraft",
@@ -1540,6 +1548,7 @@ impl Action {
                 | Self::CloseFinished(..)
                 | Self::HeldCloseFinished(..)
                 | Self::FreshCloseFinished(..)
+                | Self::LocalFreshRecorded(..)
                 | Self::CloseHolders(..)
                 | Self::CloseHoldersEnded(..)
                 | Self::UnnamedAgentRunning(..)
@@ -15431,11 +15440,17 @@ impl Cagents {
                 intent,
                 chat::Intent::Start | chat::Intent::RetryStart | chat::Intent::Resume
             )
-            && self.pane_is_shared(card)
+            && (self.pane_is_shared(card) || self.pane_is_private(card))
             && !session.is_unstarted()
         {
+            // A private pane's origin names only the pane: no other window
+            // shows it, so the conversation it resumes is the one it shows.
             let shown = match self.card_state(card).map(|card| &card.kind) {
-                Some(CardKind::Chat(shown)) if !shown.is_unstarted() => shown,
+                Some(CardKind::Chat(shown))
+                    if !shown.is_unstarted() && self.pane_is_shared(card) =>
+                {
+                    shown
+                }
                 _ => &session,
             };
             Some(crate::terminal_ipc::PaneResumeOrigin {
@@ -16595,6 +16610,14 @@ impl Cagents {
                 }
             }
         }
+    }
+
+    /// A pane no other window can show, whose first send starts without a
+    /// published descriptor. The daemon fences its resumes by its binding.
+    pub(super) fn pane_is_private(&self, card: CardId) -> bool {
+        !self.pane_is_shared(card)
+            && (self.draft_start_scope(card).is_none()
+                || self.durable.local_only_cards.contains(&card))
     }
 
     fn draft_start_scope(&self, card: CardId) -> Option<crate::workspace_model::views::Scope> {
@@ -21088,6 +21111,9 @@ impl Cagents {
             Action::StartFresh(card) => return self.begin_fresh_conversation(card),
             Action::FreshCloseFinished(target, source, requested, result) => {
                 return self.finish_fresh_conversation(target, *source, *requested, result);
+            }
+            Action::LocalFreshRecorded(target, source, requested, result) => {
+                return self.install_local_fresh_draft(target, *source, *requested, result);
             }
             Action::ToggleBlockedDetails(card, source) => {
                 if self.blocked_details_source(card) == Some(&source) {

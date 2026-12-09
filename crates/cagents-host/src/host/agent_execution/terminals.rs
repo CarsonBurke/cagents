@@ -181,6 +181,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatPrepareResume { .. }
         | R::ChatPrepareResumeWithQueue { .. }
         | R::ChatPreparePaneResume { .. }
+        | R::ChatReplaceLocalDraft { .. }
         | R::ChatQueueRecipientScope { .. }
         | R::ChatReadExitedQueuePage { .. }
         | R::ChatReadExitedQueue { .. }

@@ -763,6 +763,7 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
             | ClientRequest::ChatPrepareResume { .. }
             | ClientRequest::ChatPrepareResumeWithQueue { .. }
             | ClientRequest::ChatPreparePaneResume { .. }
+            | ClientRequest::ChatReplaceLocalDraft { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
             | ClientRequest::ChatReadRetiredQueueAttestation { .. }
@@ -2907,6 +2908,7 @@ fn process_admitted_request(
         | ClientRequest::ChatPrepareResume { .. }
         | ClientRequest::ChatPrepareResumeWithQueue { .. }
         | ClientRequest::ChatPreparePaneResume { .. }
+        | ClientRequest::ChatReplaceLocalDraft { .. }
         | ClientRequest::ChatQueueRecipientScope { .. }
         | ClientRequest::ChatReadExitedQueuePage { .. }
         | ClientRequest::ChatReadExitedQueue { .. }

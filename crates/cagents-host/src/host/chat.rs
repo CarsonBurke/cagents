@@ -6729,6 +6729,12 @@ fn process_inner(
             let session = prepare_resume(host, source, Some(&origin), None)?;
             Ok(ServerResponse::ChatResumePrepared { session })
         }
+        ClientRequest::ChatReplaceLocalDraft {
+            registry,
+            card,
+            source,
+        } => pane_start::replace_local_draft(host, registry, card, &source)
+            .map(ServerResponse::ChatLocalDraftReplaced),
         ClientRequest::ChatCommitExitedQueue { source, queue_ids } => {
             commit_completed_queue(host, &source, queue_ids)?;
             Ok(ServerResponse::Accepted)

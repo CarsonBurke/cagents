@@ -90,7 +90,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 51;
+const SCHEMA_VERSION: u32 = 52;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -1830,6 +1830,12 @@ fn migrate_through(
     if version < INTERNAL_CHANNELS_SCHEMA && target >= INTERNAL_CHANNELS_SCHEMA {
         permission_review::migrate_internal_channels(tx)?;
         schema::migration_checkpoint(INTERNAL_CHANNELS_SCHEMA)?;
+    }
+    // Remember which allocations Start a new conversation replaced in an
+    // unpublished pane, so they resume only from History.
+    if version < 52 && target >= 52 {
+        pane_chat_starts::migrate_local_replacements(tx)?;
+        schema::migration_checkpoint(52)?;
     }
     Ok(())
 }

@@ -21,7 +21,7 @@ struct ResumePreparation<'a> {
 impl ResumePreparation<'_> {
     fn pane(self, db: &Connection) -> Result<Option<ResumePane>, String> {
         match self.origin {
-            Some(origin) => ResumePane::captured(db, origin).map(Some),
+            Some(origin) => ResumePane::captured(db, origin),
             None => ResumePane::find(db, self.source),
         }
     }
