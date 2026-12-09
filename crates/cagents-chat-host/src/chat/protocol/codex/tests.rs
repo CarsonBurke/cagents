@@ -2773,6 +2773,7 @@ fn adapter() -> Codex {
         listing_generation: 0,
         parent_child: None,
         listed_unloaded: BTreeMap::new(),
+        retired_children: VecDeque::new(),
         spawn_calls: std::collections::BTreeSet::new(),
         turn_diffs: BTreeMap::new(),
         repo_root: None,
@@ -4734,9 +4735,10 @@ fn a_history_page_of_activity_items_alone_discovers_its_children() {
     parent.page(page, &mut step, false).unwrap();
     assert!(parent.children.contains_key(V2_CHILD));
     assert_eq!(resumes(&step).len(), 1);
-    // A record says nothing of how the child stands now; its read does.
+    // A record carries no current activity. The child's own read can
+    // replace this neutral state.
     assert!(step.events.iter().any(|event| matches!(event,
-        Event::Subagent { id, description, status: None, .. }
+        Event::Subagent { id, description, status: Some(ToolStatus::Ended), .. }
             if id == V2_CHILD && description == "Single word")));
     let Some(Event::LatestHistory { items, .. }) = step
         .events
@@ -5149,6 +5151,238 @@ fn a_listed_unread_subagent_of_unknown_status_is_not_shown_working() {
     assert!(!state.is_working());
 }
 
+fn list_subagents(parent: &mut Codex, threads: Vec<Value>) -> Step {
+    let mut request = Step::default();
+    parent
+        .list_children(&mut request, None, 0, Vec::new())
+        .unwrap();
+    parent
+        .receive(json!({"id":request.writes[0]["id"],"result":{"data":threads}}))
+        .unwrap()
+}
+
+fn listed_subagent(id: &str, status: &str) -> Value {
+    json!({"id":id,"parentThreadId":"thread-exact","agentNickname":id,"status":{"type":status}})
+}
+
+fn child_activity(parent: &mut Codex, id: &str, kind: &str) -> Step {
+    parent
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact",
+        "turnId":"parent-turn","item":{"type":"subAgentActivity","id":kind,"kind":kind,
+        "agentThreadId":id}}}),
+        )
+        .unwrap()
+}
+
+#[test]
+fn saturation_retires_the_unsubscribed_row_and_catalog_reads_cannot_recreate_it() {
+    let mut parent = adapter();
+    let mut state = chat::Snapshot::default();
+    let project = crate::chat::runtime::project_events_for_test;
+    let mut threads = vec![
+        listed_subagent("z-first-row", "idle"),
+        listed_subagent("a-first-id", "idle"),
+    ];
+    threads.extend(
+        (2..MAX_LIVE_CHILDREN).map(|index| listed_subagent(&format!("m-{index}"), "active")),
+    );
+    let listing = list_subagents(&mut parent, threads);
+    let reads = resumes(&listing);
+    assert_eq!(reads.len(), MAX_LIVE_CHILDREN);
+    project(&mut state, listing.events);
+    for (read, id) in reads {
+        let (status, turn_status) = match id.as_str() {
+            "z-first-row" => ("idle", "failed"),
+            "a-first-id" => ("idle", "interrupted"),
+            _ => ("active", "inProgress"),
+        };
+        let step = parent
+            .receive(
+                json!({"id":read,"result":{"thread":{"id":id,"status":{"type":status}},
+                "initialTurnsPage":{"data":[{"id":"child-turn","status":turn_status,"items":[
+                    {"id":"original","type":"agentMessage","text":"Original transcript"}
+                ]}]}}}),
+            )
+            .unwrap();
+        project(&mut state, step.events);
+    }
+    assert_eq!(state.subagents[0].id, "z-first-row");
+    let spawned = child_activity(&mut parent, "new", "started");
+    assert!(
+        spawned
+            .writes
+            .iter()
+            .any(|frame| frame["method"] == "thread/unsubscribe"
+                && frame["params"]["threadId"] == "a-first-id")
+    );
+    project(&mut state, spawned.events);
+
+    let relisted = list_subagents(
+        &mut parent,
+        vec![
+            listed_subagent("a-first-id", "idle"),
+            listed_subagent("z-first-row", "idle"),
+        ],
+    );
+    assert!(resumes(&relisted).is_empty());
+    assert!(!unloaded_notice(&relisted.events, "a-first-id"));
+    project(&mut state, relisted.events);
+    let late = parent
+        .receive(json!({"method":"item/completed","params":{
+        "threadId":"z-first-row","turnId":"child-turn",
+        "item":{"id":"more","type":"agentMessage","text":"Later transcript"}}}))
+        .unwrap();
+    project(&mut state, late.events);
+    assert_eq!(state.subagents.len(), MAX_LIVE_CHILDREN);
+    assert!(!state.subagents.iter().any(|agent| agent.id == "a-first-id"));
+    let kept = &state.subagents[0];
+    assert_eq!(kept.id, "z-first-row");
+    assert_eq!(kept.kind, "z-first-row");
+    assert_eq!(kept.status, ToolStatus::Failed);
+    assert_eq!(kept.items.len(), 2);
+}
+
+#[test]
+fn confirmed_activity_holds_work_at_capacity_and_promotes_after_a_close() {
+    let mut parent = adapter();
+    let mut state = chat::Snapshot::default();
+    let project = crate::chat::runtime::project_events_for_test;
+    let followed = list_subagents(
+        &mut parent,
+        (0..MAX_LIVE_CHILDREN)
+            .map(|index| listed_subagent(&format!("followed-{index}"), "idle"))
+            .collect(),
+    );
+    let mut reads = resumes(&followed);
+    project(&mut state, followed.events);
+    let unloaded = list_subagents(&mut parent, vec![listed_subagent("overflow", "idle")]);
+    project(&mut state, unloaded.events);
+    assert!(!state.holds_work());
+
+    let started = child_activity(&mut parent, "overflow", "interacted");
+    assert!(started.writes.is_empty());
+    project(&mut state, started.events);
+    let overflow = |state: &chat::Snapshot| {
+        state
+            .subagents
+            .iter()
+            .position(|agent| agent.id == "overflow")
+            .unwrap()
+    };
+    assert!(state.subagents[overflow(&state)].outlives_turn());
+    assert!(state.holds_work());
+
+    let old_listing = list_subagents(&mut parent, vec![listed_subagent("overflow", "idle")]);
+    project(&mut state, old_listing.events);
+    assert!(state.subagents[overflow(&state)].is_running());
+    let stop = Command::StopSubagent {
+        id: "overflow".into(),
+    };
+    assert!(parent.command(stop.clone()).is_err());
+    let turn = parent.receive(json!({"method":"turn/started","params":{
+        "threadId":"overflow","turn":{"id":"exact-overflow-turn","status":"inProgress","items":[]}}})).unwrap();
+    project(&mut state, turn.events);
+    let interrupt = parent.command(stop).unwrap();
+    assert_eq!(
+        interrupt.writes[0]["params"],
+        json!({"threadId":"overflow","turnId":"exact-overflow-turn"})
+    );
+    let idle = parent
+        .receive(json!({"method":"thread/status/changed","params":{
+            "threadId":"overflow","status":{"type":"idle"}}}))
+        .unwrap();
+    project(&mut state, idle.events);
+    let stopped = parent.receive(json!({"method":"turn/completed","params":{
+        "threadId":"overflow","turn":{"id":"exact-overflow-turn","status":"interrupted","items":[]}}})).unwrap();
+    project(&mut state, stopped.events);
+    assert_eq!(
+        state.subagents[overflow(&state)].status,
+        ToolStatus::Stopped
+    );
+    assert!(!state.holds_work());
+    let stale = list_subagents(&mut parent, vec![listed_subagent("overflow", "idle")]);
+    project(&mut state, stale.events);
+    assert_eq!(
+        state.subagents[overflow(&state)].status,
+        ToolStatus::Stopped
+    );
+    let restarted = parent
+        .receive(json!({"method":"turn/started","params":{
+        "threadId":"overflow","turn":{"id":"new-overflow-turn","status":"inProgress","items":[]}}}))
+        .unwrap();
+    project(&mut state, restarted.events);
+
+    let (read, id) = reads.pop().unwrap();
+    let attached = parent
+        .receive(
+            json!({"id":read,"result":{"thread":{"id":id,"status":{"type":"active"}},
+        "initialTurnsPage":{"data":[]}}}),
+        )
+        .unwrap();
+    assert!(resumes(&attached).is_empty());
+    project(&mut state, attached.events);
+    let closed = parent
+        .receive(json!({"method":"thread/closed","params":{"threadId":id}}))
+        .unwrap();
+    assert_eq!(resumes(&closed).len(), 1);
+    let (read, _) = resumes(&closed).pop().unwrap();
+    assert!(parent.children.contains_key("overflow"));
+    assert!(!parent.children.contains_key(&id));
+    project(&mut state, closed.events);
+    assert!(state.subagents[overflow(&state)].is_running());
+    assert!(state.subagents[overflow(&state)].items.is_empty());
+    assert_eq!(state.subagents.len(), MAX_LIVE_CHILDREN);
+    let stop = parent
+        .command(Command::StopSubagent {
+            id: "overflow".into(),
+        })
+        .unwrap();
+    assert_eq!(
+        stop.writes[0]["params"],
+        json!({"threadId":"overflow","turnId":"new-overflow-turn"})
+    );
+
+    let done = parent.receive(json!({"method":"turn/completed","params":{
+        "threadId":"overflow","turn":{"id":"new-overflow-turn","status":"interrupted","items":[]}}})).unwrap();
+    assert!(
+        done.events.is_empty(),
+        "completion waits for initial history"
+    );
+    let resumed = parent
+        .receive(
+            json!({"id":read,"result":{"thread":{"id":"overflow","status":{"type":"active"}},
+        "initialTurnsPage":{"data":[]}}}),
+        )
+        .unwrap();
+    project(&mut state, resumed.events);
+    assert_eq!(
+        state.subagents[overflow(&state)].status,
+        ToolStatus::Stopped
+    );
+    assert!(!state.holds_work());
+}
+
+#[test]
+fn transcript_only_content_does_not_make_an_unconfirmed_codex_child_run() {
+    let mut parent = adapter();
+    let mut state = chat::Snapshot::default();
+    let mut discovered = Step::default();
+    parent
+        .discover_child("child", &json!({"agentNickname":"Scout"}), &mut discovered)
+        .unwrap();
+    crate::chat::runtime::project_events_for_test(&mut state, discovered.events);
+    let content = parent.receive(json!({"id":discovered.writes[0]["id"],"result":{
+        "thread":{"id":"child"},"initialTurnsPage":{"data":[{"id":"turn",
+        "status":"unknown","items":[{"type":"agentMessage","id":"answer","text":"Existing transcript"}]
+        }]}}})).unwrap();
+    crate::chat::runtime::project_events_for_test(&mut state, content.events);
+    assert_eq!(state.subagents[0].kind, "Scout");
+    assert_eq!(state.subagents[0].status, ToolStatus::Ended);
+    assert_eq!(state.subagents[0].items.len(), 1);
+    assert!(!state.holds_work());
+}
+
 #[test]
 fn sparse_child_discovery_keeps_the_last_observation_until_codex_confirms_state() {
     for (relisted, confirmed, buffered_turn) in [
@@ -5160,7 +5394,6 @@ fn sparse_child_discovery_keeps_the_last_observation_until_codex_confirms_state(
     ] {
         let mut parent = adapter();
         let id = "older-child";
-        parent.listed_unloaded.insert(id.into(), true);
         let mut listed = Step::default();
         parent
             .discover_child_as(
@@ -5273,7 +5506,6 @@ fn paging_a_recorded_collaboration_cannot_replace_a_newer_catalog_observation() 
     for recorded in ["running", "completed"] {
         let mut parent = adapter();
         let mut listed = Step::default();
-        parent.listed_unloaded.insert("older".into(), true);
         parent
             .discover_child_as(
                 "older",
@@ -5755,7 +5987,7 @@ fn paging_historical_collaboration_cannot_restart_a_finished_child() {
 }
 
 #[test]
-fn older_history_cannot_rename_a_child_evicted_after_its_live_name() {
+fn older_history_cannot_readmit_a_retired_child_or_rename_it_when_it_returns() {
     let mut parent = adapter();
     let mut live = Step::default();
     for index in 0..32 {
@@ -5767,10 +5999,14 @@ fn older_history_cannot_rename_a_child_evicted_after_its_live_name() {
             )
             .unwrap();
     }
-    for child in parent.children.values_mut() {
-        child.ready = true;
+    for (read, id) in resumes(&live) {
+        parent
+            .receive(
+                json!({"id":read,"result":{"thread":{"id":id,"status":{"type":"idle"}},
+            "initialTurnsPage":{"data":[],"nextCursor":null}}}),
+            )
+            .unwrap();
     }
-    parent.child_buffer.clear();
     // A crowded conversation evicts a finished child to admit another.
     parent
         .discover_child("newest", &json!({}), &mut live)
@@ -5778,13 +6014,40 @@ fn older_history_cannot_rename_a_child_evicted_after_its_live_name() {
     assert!(!parent.children.contains_key("child-00"));
     let mut paged = Step::default();
     parent.page(&json!({"data":[{"id":"older","status":"completed","items":[{"id":"spawn","type":"collabAgentToolCall","tool":"spawnAgent","status":"completed","senderThreadId":"thread-exact","receiverThreadIds":["child-00"],"agentsStates":{"child-00":{"agentNickname":"Stale"}}}]}],"nextCursor":null}), &mut paged, true).unwrap();
-    assert!(paged.events.iter().any(|event| matches!(event, Event::Subagent { id, kind, .. } if id == "child-00" && kind.is_empty())), "{:?}", paged.events);
     assert!(
         !paged
             .events
             .iter()
-            .any(|event| matches!(event, Event::Subagent { kind, .. } if kind == "Stale"))
+            .any(|event| matches!(event, Event::Subagent { id, .. } if id == "child-00"))
     );
+    assert!(resumes(&paged).is_empty());
+
+    let mut returned = Step::default();
+    parent
+        .discover_child("child-00", &json!({"status":"running"}), &mut returned)
+        .unwrap();
+    assert!(
+        returned
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Subagent { id, kind, .. }
+        if id == "child-00" && kind == "Live 0"))
+    );
+    assert!(
+        resumes(&returned).is_empty(),
+        "the old unsubscribe is still pending"
+    );
+    let unsubscribe = live
+        .writes
+        .iter()
+        .find(|frame| {
+            frame["method"] == "thread/unsubscribe" && frame["params"]["threadId"] == "child-00"
+        })
+        .unwrap();
+    let acknowledged = parent
+        .receive(json!({"id":unsubscribe["id"],"result":{}}))
+        .unwrap();
+    assert_eq!(resumes(&acknowledged)[0].1, "child-00");
 }
 
 #[test]
@@ -10601,4 +10864,31 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
     };
     assert_eq!(codex.plain_answer(&gone, "accept"), None);
     assert_eq!(codex.approval_line(&gone), None);
+}
+
+#[test]
+fn closing_an_idle_unread_child_does_not_mark_it_stopped() {
+    let mut parent = adapter();
+    let mut listed = Step::default();
+    parent
+        .discover_child_as(
+            "idle",
+            &json!({"status":{"type":"idle"},"parentThreadId":"thread-exact"}),
+            ChildName::Listed,
+            false,
+            false,
+            &mut listed,
+        )
+        .unwrap();
+    let closed = parent
+        .receive(json!({"method":"thread/closed","params":{"threadId":"idle"}}))
+        .unwrap();
+    assert!(!closed.events.iter().any(|event| matches!(
+        event,
+        Event::Subagent {
+            status: Some(ToolStatus::Stopped),
+            ..
+        }
+    )));
+    assert_ne!(parent.listed_unloaded["idle"].status, ToolStatus::Stopped);
 }
