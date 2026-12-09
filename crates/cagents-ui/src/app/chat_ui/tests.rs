@@ -15764,6 +15764,107 @@ fn saved_history_explicit_resume_keeps_the_pane_draft_and_image_unsent() {
 }
 
 #[test]
+fn detached_history_can_attach_the_writer_after_losing_the_resume_reply() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let root = tempfile::tempdir().unwrap();
+    let (writer, _) = crate::session::SessionRuntime::open(
+        root.path().join("state.sqlite3"),
+        crate::model::BootId::new("history-resume-receipt"),
+    )
+    .unwrap();
+    let store = writer.operation_store();
+    app.session = Some(writer);
+    let source = reading_saved_history(&mut app, card);
+    app.retain_local_pane(card);
+    Arc::make_mut(&mut app.durable)
+        .history_chat_readers
+        .insert(card, crate::model::SavedHistoryChat::Reading(source.id));
+    let target = chat_runtime(&app, card).target;
+    assert_eq!(
+        app.chat_retry_intent(card, &source),
+        chat::Intent::OpenHistory
+    );
+
+    let save = app.handle_chat_ui(Action::ResumeSaved(target));
+    assert!(
+        app.chat_ui.attempt(card).is_none(),
+        "storage must answer first"
+    );
+    let checkpoint = crate::app::tests::task_app_message(save);
+    let saved = store
+        .load_workspace(app.durable.id, source.proof.as_ref())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        saved.history_chat_readers.get(&card),
+        Some(&crate::model::SavedHistoryChat::Resuming {
+            source: Box::new(source.clone()),
+        })
+    );
+    drop(app.dispatch(checkpoint));
+    let attempt = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.intent, chat::Intent::Start);
+    assert_eq!(attempt.session, source);
+
+    // The writer starts, but the window exits before consuming the reply.
+    drop(app);
+    let mut restored = crate::app::tests::context_inspector_test_app(false);
+    restored.durable = Arc::new(saved);
+    // A person's Retry asks for History; its connection first attaches the
+    // writer a lost Resume may have started.
+    assert_eq!(
+        restored.chat_retry_intent(card, &source),
+        chat::Intent::OpenHistory
+    );
+    drop(restored.open_chat(card, source.clone(), chat::Intent::Restore));
+    let attempt = restored.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+    let attached = attempt.target;
+    let mut writable = source.clone();
+    writable.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    answer_start(&mut restored, attached, Ok(ready_provider(&writable)));
+    assert!(!restored.is_saved_history_reader(card, &writable));
+    assert_eq!(
+        restored.chat_retry_intent(card, &writable),
+        chat::Intent::Restore
+    );
+    assert!(
+        chat_runtime(&restored, card)
+            .session
+            .native_continuity
+            .retains_provider()
+    );
+    assert!(!restored.pane_is_shared(card));
+}
+
+#[test]
+fn a_history_resume_recovery_that_finds_a_reader_keeps_the_transition() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = reading_saved_history(&mut app, card);
+    app.retain_local_pane(card);
+    Arc::make_mut(&mut app.durable).history_chat_readers.insert(
+        card,
+        crate::model::SavedHistoryChat::Resuming {
+            source: Box::new(source.clone()),
+        },
+    );
+    drop(app.open_chat(card, source.clone(), chat::Intent::Restore));
+    let attempt = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+    let attached = attempt.target;
+    answer_start(
+        &mut app,
+        attached,
+        Ok(Arc::new(ClientHandle::fixture(
+            source.clone(),
+            saved_history_snapshot(&source),
+        ))),
+    );
+    assert!(app.is_saved_history_reader(card, &source));
+    assert!(app.saved_history_resume_matches(card, &source));
+}
+
+#[test]
 fn saved_history_explicit_resume_refuses_unsettled_or_executing_attachments() {
     for mutation in 0..6 {
         let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));

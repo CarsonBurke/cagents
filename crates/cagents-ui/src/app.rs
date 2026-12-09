@@ -6230,6 +6230,16 @@ impl Cagents {
                     }
                 }
                 CardKind::Chat(session) => {
+                    if self.is_saved_history_reader(card.id, &session) {
+                        // `saved_history_connection` decides whether this
+                        // restore may recreate the reader or only attach.
+                        repository_tasks.push(self.open_chat(
+                            card.id,
+                            session,
+                            crate::chat::Intent::Restore,
+                        ));
+                        continue;
+                    }
                     if (self.shared_views.attached.contains(&card.id)
                         && !self.durable.local_only_cards.contains(&card.id))
                         || self.durable.pending_chat_admissions.get(&card.id) == Some(&session)

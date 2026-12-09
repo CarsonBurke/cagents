@@ -367,8 +367,8 @@ impl Reservation {
     }
 
     /// Admits a read-only history reader, which holds no slot once
-    /// installed, so a full daemon can still show saved conversations. It
-    /// keeps every other fence of an ordinary admission.
+    /// installed. A distinct reader can show saved history while that
+    /// conversation's writer still owns its work.
     pub(super) fn for_history(
         host: &SharedHost,
         source: &Session,
@@ -479,13 +479,17 @@ impl Reservation {
                 "This chat already returned to terminal; complete its handoff",
             ));
         }
-        if state.chats.values().any(|record| {
-            let mut launch = record.session.launch.clone();
-            launch.session_id = record.handle.session_id();
-            record.handle.owns_work()
-                && same_conversation(&launch, &source.launch)
-                && !replacing.is_some_and(|owner| owner.replaces_completed(record))
-        }) {
+        // A saved History reader never writes to the conversation. Its
+        // allocation still has to be distinct from any active writer.
+        if needs_slot
+            && state.chats.values().any(|record| {
+                let mut launch = record.session.launch.clone();
+                launch.session_id = record.handle.session_id();
+                record.handle.owns_work()
+                    && same_conversation(&launch, &source.launch)
+                    && !replacing.is_some_and(|owner| owner.replaces_completed(record))
+            })
+        {
             return Err(retryable_unavailable(
                 "This exact conversation already owns work; attach to its existing chat",
             ));
@@ -879,8 +883,14 @@ pub(in crate::host) fn open_saved_history(
     }
     let attachment = {
         let mut state = host.lock().unwrap_or_else(|poison| poison.into_inner());
-        if let Some(proof) = &session.proof {
-            validate_proof(Some(proof), state.proof())?;
+        // The named request already authenticated this daemon. An exact
+        // saved transcript can outlive its former daemon; reissue its proof
+        // only for this read-only attachment, under the fences below.
+        if let Some(proof) = &session.proof
+            && let Err(mismatch) = validate_proof(Some(proof), state.proof())
+            && !session.is_saved_claude_history()
+        {
+            return Err(mismatch);
         }
         session.proof = Some(state.proof().clone());
         if state.shutting_down
@@ -2098,8 +2108,7 @@ mod tests {
         assert!(!adapter.initialize().unwrap().events.is_empty());
     }
 
-    #[test]
-    fn live_writers_are_protected_and_completed_writers_require_full_coverage() {
+    fn live_history_writer(host: &SharedHost) -> (tempfile::TempDir, Session, Handle) {
         struct Idle;
         impl chat::protocol::Adapter for Idle {
             fn initialize(&mut self) -> Result<chat::protocol::Step, String> {
@@ -2112,8 +2121,7 @@ mod tests {
                 Ok(Default::default())
             }
         }
-        let host = host();
-        let (_directory, source, _) = closed_history(&host);
+        let (directory, source, _) = closed_history(host);
         let mut recipe = source.launch.recipe.clone();
         recipe.program = "/bin/cat".into();
         recipe.working_directory = std::env::current_dir().unwrap();
@@ -2154,6 +2162,13 @@ mod tests {
             .get_mut(&source.id)
             .unwrap()
             .handle = handle.clone();
+        (directory, source, handle)
+    }
+
+    #[test]
+    fn live_writers_are_protected_and_completed_writers_require_full_coverage() {
+        let host = host();
+        let (_directory, source, handle) = live_history_writer(&host);
         assert!(Reservation::new(&host, &source).is_err());
         assert!(
             inspect(&host, source.id)
@@ -2955,6 +2970,124 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         drop(first);
         retry_server.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_history_reattaches_the_exact_saved_reader_after_daemon_restart() {
+        use std::os::unix::net::UnixStream;
+
+        let previous = host();
+        let (fixture, source, _) = history_reader(&previous, false);
+        let registry = previous.lock().unwrap().execution_registry.clone();
+        let connect = |host: &SharedHost, client_id, session: Session| {
+            let (client, server) = UnixStream::pair().unwrap();
+            let host = host.clone();
+            let server = thread::spawn(move || {
+                super::super::super::client::serve_fixture_user(server, client_id, host);
+            });
+            let result = chat::client::ClientHandle::fixture_connect(
+                client,
+                session,
+                chat::Intent::OpenHistory,
+                None,
+            );
+            (result, server)
+        };
+        let (first, server) = connect(&previous, 71, source.clone());
+        let first = first.unwrap();
+        wait_for_client_history(&first, true);
+        let saved = first.session();
+        assert_eq!(saved, source);
+        drop(first);
+        server.join().unwrap();
+        drop(previous);
+
+        std::fs::create_dir(&saved.launch.recipe.working_directory).unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("restarted-capacity-test"),
+            boot_id: BootId::new("new-boot"),
+            host_incarnation: HostIncarnation::new("new-incarnation"),
+        };
+        let mut state = HostState::new(proof.clone());
+        state.execution_registry = registry;
+        let current = Arc::new(HostLock::new(state));
+        let (restored, restored_server) = connect(&current, 72, saved.clone());
+        let restored = restored.unwrap();
+        wait_for_client_history(&restored, true);
+        let mut expected = saved.clone();
+        expected.proof = Some(proof);
+        assert_eq!(restored.session(), expected);
+        let execution = current.lock().unwrap().chats[&saved.id].execution_instance;
+
+        let mut other_account = saved.clone();
+        other_account.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            fixture
+                .path()
+                .join("another-account")
+                .to_str()
+                .unwrap()
+                .into(),
+        );
+        let (wrong, wrong_server) = connect(&current, 73, other_account);
+        assert!(
+            wrong.is_err(),
+            "the old proof must not bypass exact matching"
+        );
+        wrong_server.join().unwrap();
+
+        let (retry, retry_server) = connect(&current, 74, saved.clone());
+        let retry = retry.unwrap();
+        assert_eq!(retry.session(), expected);
+        let state = current.lock().unwrap();
+        assert_eq!(state.chats[&saved.id].execution_instance, execution);
+        assert!(!state.chats[&saved.id].handle.owns_work());
+        drop(state);
+        drop(retry);
+        drop(restored);
+        retry_server.join().unwrap();
+        restored_server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_history_with_a_distinct_id_reads_while_the_writer_stays_live() {
+        use std::os::unix::net::UnixStream;
+
+        let host = host();
+        let (_directory, source, writer) = live_history_writer(&host);
+        assert!(writer.owns_work());
+        assert!(!source.launch.recipe.working_directory.exists());
+
+        let mut reader = source.clone();
+        reader.id = TerminalId::new();
+        reader.proof = None;
+        assert!(
+            Reservation::new(&host, &reader).is_err(),
+            "a second writer is still refused"
+        );
+        let (client, server) = UnixStream::pair().unwrap();
+        let server_host = host.clone();
+        let server = thread::spawn(move || {
+            super::super::super::client::serve_fixture_user(server, 74, server_host);
+        });
+        let id = reader.id;
+        let reader = chat::client::ClientHandle::fixture_connect(
+            client,
+            reader,
+            chat::Intent::OpenHistory,
+            None,
+        )
+        .unwrap();
+        wait_for_client_history(&reader, true);
+        {
+            let state = host.lock().unwrap();
+            assert!(state.chats[&source.id].handle.owns_work());
+            assert!(!state.chats[&id].handle.owns_work());
+            assert_eq!(usage(&state), 1);
+        }
+        drop(reader);
+        server.join().unwrap();
+        writer.close().unwrap();
     }
 
     #[test]
