@@ -1,0 +1,153 @@
+#!/bin/bash
+# A Claude conversation that schedules work to run by itself, for native
+# evidence of how the composer footer shows a chat on a loop.
+#
+# Run from a checkout on the build host, with CAGENTS_EVIDENCE_TASK naming a
+# scripts/native-evidence task (see "Native evidence" in docs/development.md),
+# inside a ready session:
+#
+#   scripts/native-evidence start after --width 1200
+#   tests/fixtures/chat-loop-scene.sh
+#   scripts/native-evidence stop
+#
+# From a cagents session, give `scripts/native-evidence --remote fw16 pair` a
+# steps file that runs it as `CAGENTS_EVIDENCE_TASK=$task
+# "$tool/tests/fixtures/chat-loop-scene.sh"`.
+#
+# Each turn replays frames written for it here, as Claude Code 2.1.325 streams
+# them, with times taken from the clock when the turn is sent:
+#
+#   1  CronCreate: a job that checks CI every 10 minutes, then the reply.
+#      Shots: loop-footer (the footer's mark), loop-details (the mark opened).
+#   2  ScheduleWakeup: a self-paced loop's wakeup in 20 minutes, on top.
+#      Shots: loop-several, loop-several-details.
+#   3  The prompt Stop all sends: the turn holds, then cancels both with
+#      CronDelete and ScheduleWakeup's stop.
+#      Shots: loop-stopping (while it holds), loop-stopped (once both are gone).
+#
+# A state that does not appear is logged and the scene goes on, so a missing
+# state is visible in the log and the shot.
+set -u
+. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
+: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
+require_fixture_home HOME "$CAGENTS_EVIDENCE_TASK/fixture/home"
+require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
+
+here=$(cd "$(dirname "$0")" && pwd)
+ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
+fixture=$CAGENTS_EVIDENCE_TASK/fixture
+config=$fixture/home/.claude
+
+log() { printf '== %s %s\n' "$(date +%T)" "$*"; }
+# The centre of the last observed text run matching the extended regular
+# expression $1, as X,Y.
+locate() {
+    "$ne" drive observe 2>/dev/null | grep -E -- "$1" | tail -1 |
+        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
+        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
+}
+shot() {
+    "$ne" drive hover 1,1 >/dev/null 2>&1
+    sleep 1
+    "$ne" shot "$1" >/dev/null && log "shot $1" || log "shot failed: $1"
+}
+# Waits up to $2 seconds for text matching $1 to show.
+wait_for() {
+    for _ in $(seq "$2"); do
+        "$ne" drive observe 2>/dev/null | grep -qE -- "$1" && return 0
+        sleep 1
+    done
+    log "did not appear: $1"
+    return 1
+}
+# Clicks the text run matching $1.
+press() {
+    local at
+    at=$(locate "$1")
+    if [ -z "$at" ]; then
+        log "not found: $1"
+        return 1
+    fi
+    "$ne" drive click "$at" >/dev/null 2>&1
+    sleep 2
+}
+send() {
+    local at
+    at=$(locate 'Message')
+    [ -n "$at" ] || { log "no composer"; return 1; }
+    "$ne" drive click "$at" >/dev/null 2>&1
+    "$ne" drive type "$1" >/dev/null
+    "$ne" drive key Return >/dev/null
+}
+ms() { echo $(($(date +%s) * 1000)); }
+# The start of the next ten-minute mark after now, in milliseconds, with the
+# fixed lag Claude Code gives a recurring job.
+next_ten() { echo $((($(date +%s) / 600 + 1) * 600 * 1000 + 16600)); }
+
+frames() { cat >"$config/fixture-frames.jsonl"; }
+reply() { printf '%s\n' "$1" >"$config/fixture-reply.md"; }
+
+mkdir -p "$config"
+frames <<EOF
+{"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"CronCreate","input":{"cron":"*/10 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
+{"type":"user","uuid":"loop-cron-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cron_@TURN@","content":"Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days."}]},"tool_use_result":{"id":"4cdd16d5","humanSchedule":"Every 10 minutes","recurring":true,"durable":false,"nextFireAt":$(next_ten)}}
+EOF
+reply "I'll check the CI run every 10 minutes and fix what fails."
+
+"$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+sleep 2
+"$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+    --repository "$fixture/project" --prompt 'Check CI every 10 minutes and fix what fails.' \
+    >/dev/null || log "spawn failed"
+# The conversation opens from its channel's row in the sidebar once its turn
+# has answered.
+opened=
+for _ in $(seq 20); do
+    sleep 4
+    "$ne" drive hover 1,1 >/dev/null 2>&1
+    row=$("$ne" drive observe 2>/dev/null | grep -E 'New channel|Check CI' | head -1 |
+        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
+        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
+    [ -n "$row" ] || continue
+    "$ne" drive click "$row" >/dev/null 2>&1
+    sleep 3
+    "$ne" drive observe 2>/dev/null | grep -qE 'fix what fails|every 10 minutes' || continue
+    opened=1
+    break
+done
+if [ -z "$opened" ]; then
+    "$ne" shot loop-did-not-open >/dev/null 2>&1
+    log "the conversation did not open"
+    exit 1
+fi
+
+shot loop-footer
+press 'Every 10 min' && wait_for 'Scheduled' 10
+shot loop-details
+"$ne" drive key Escape >/dev/null 2>&1
+sleep 1
+
+frames <<EOF
+{"type":"assistant","uuid":"loop-wake-@TURN@","message":{"id":"loop-wake-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_wake_@TURN@","name":"ScheduleWakeup","input":{"delaySeconds":1200,"reason":"waiting for the release build","prompt":"<<autonomous-loop-dynamic>>"}}]}}
+{"type":"user","uuid":"loop-wake-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_wake_@TURN@","content":"Wakeup scheduled."}]},"tool_use_result":{"scheduledFor":$(($(ms) + 1200 * 1000)),"clampedDelaySeconds":1200,"wasClamped":false}}
+EOF
+reply "I'll look at the release build again in 20 minutes."
+send 'Also keep an eye on the release build.'
+wait_for 'release build again' 30
+shot loop-several
+press 'scheduled' && wait_for 'Stop all' 10
+shot loop-several-details
+
+frames <<'EOF'
+{"_sleep":8}
+{"type":"assistant","uuid":"loop-stop-@TURN@","message":{"id":"loop-stop-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_delete_@TURN@","name":"CronDelete","input":{"id":"4cdd16d5"}},{"type":"tool_use","id":"toolu_unwake_@TURN@","name":"ScheduleWakeup","input":{"stop":true}}]}}
+{"type":"user","uuid":"loop-delete-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_delete_@TURN@","content":"Cancelled job 4cdd16d5."}]},"tool_use_result":{"id":"4cdd16d5"}}
+{"type":"user","uuid":"loop-unwake-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_unwake_@TURN@","content":"Loop stopped."}]},"tool_use_result":{"stopped":true,"cancelledWakeups":1}}
+EOF
+reply "Both are cancelled; nothing else is scheduled."
+press 'Stop all' && sleep 2
+shot loop-stopping
+wait_for 'nothing else is scheduled' 30
+"$ne" drive key Escape >/dev/null 2>&1
+shot loop-stopped
+rm -f "$config/fixture-frames.jsonl"
