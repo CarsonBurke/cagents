@@ -3,8 +3,10 @@
 //! The text decides. An image whose reference leaves the draft, by any edit,
 //! leaves the attachments with it and waits here, so that the edit that
 //! brings the reference back (Undo, Redo, or pasting text cut from the
-//! draft) brings the same receipt back. Undo and Redo restore its tray place.
-//! A hand-edited reference returns beside the other references in the text.
+//! draft) brings the same receipt back. A reference typed or pasted back
+//! puts its image between the images whose references surround it in the
+//! text. Undo and Redo restore its tray place, unless that place no longer
+//! fits a tray that follows the text, as after such a paste reordered it.
 //! Nothing is renumbered: the label is the receipt's own.
 //!
 //! A reference is one piece of the draft, not nine characters: the caret
@@ -526,12 +528,24 @@ pub fn reconcile_by(
     }
 }
 
-/// Places the images that a hand edit just restored beside their references.
-/// Leave the order of the attachments that were already in the tray intact.
+/// Where an image returns to the tray when an edit brings its reference back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayPlace {
+    /// Undo and Redo: where it left, unless that breaks a tray otherwise in
+    /// text order, since a paste may have reordered the tray after it left.
+    Saved,
+    /// Any other edit: between the images whose references surround it.
+    BesideReferences,
+}
+
+/// Places the images an edit just restored, which [`reconcile_by`] put back
+/// at their saved places, as `place` says. The other attachments keep their
+/// order.
 pub fn place_restored(
     content: &Content,
     attachments: &mut Vec<Attachment>,
     restored: &[uuid::Uuid],
+    place: TrayPlace,
 ) {
     if restored.is_empty() {
         return;
@@ -556,12 +570,29 @@ pub fn place_restored(
             .get(&attachment.reference.as_ref()?.number)
             .copied()
     };
-    let mut moving = Vec::with_capacity(restored.len());
-    for (original, attachment) in std::mem::take(attachments).into_iter().enumerate() {
-        if attachment
+    let is_restored = |attachment: &Attachment| {
+        attachment
             .reference
             .as_ref()
             .is_some_and(|reference| restored.contains(&reference.id))
+    };
+    if place == TrayPlace::Saved {
+        // A saved place that fits the text, or a tray that never followed
+        // it, is kept: that is the tray as it was.
+        if ascending(attachments.iter().filter_map(position))
+            || !ascending(
+                attachments
+                    .iter()
+                    .filter(|attachment| !is_restored(attachment))
+                    .filter_map(position),
+            )
+        {
+            return;
+        }
+    }
+    let mut moving = Vec::with_capacity(restored.len());
+    for (original, attachment) in std::mem::take(attachments).into_iter().enumerate() {
+        if is_restored(&attachment)
             && let Some(order) = position(&attachment)
         {
             moving.push((order, original, attachment));
@@ -583,6 +614,11 @@ pub fn place_restored(
             .unwrap_or(original.min(attachments.len()));
         attachments.insert(index, attachment);
     }
+}
+
+fn ascending(mut order: impl Iterator<Item = usize>) -> bool {
+    let mut last = None;
+    order.all(|next| last.replace(next) < Some(next))
 }
 
 /// Keeps `refused` images, whose references the draft holds as text, as
@@ -906,6 +942,39 @@ mod tests {
             assert!(reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX).changed);
             assert_eq!(ids(&attachments), ids(&all), "same receipts, same labels");
             assert!(detached.is_empty());
+        });
+    }
+
+    #[test]
+    fn undo_keeps_a_saved_place_unless_it_breaks_a_tray_in_text_order() {
+        attachment_assets::with_test_image(|first| {
+            let second = attachment_assets::test_image("second.png");
+            let third = attachment_assets::test_image("third.png");
+            let token = |a: &Attachment| a.reference.as_ref().unwrap().token();
+            let id = |a: &Attachment| a.reference.as_ref().unwrap().id;
+            let text = format!("{} {} {}", token(&first), token(&second), token(&third));
+            let content = Content::with_text(&text);
+            let place = |tray: &[&Attachment], how| {
+                let mut tray: Vec<_> = tray.iter().map(|a| (*a).clone()).collect();
+                place_restored(&content, &mut tray, &[id(&second)], how);
+                ids(&tray)
+            };
+            let numbers =
+                |tray: &[&Attachment]| ids(&tray.iter().map(|a| (*a).clone()).collect::<Vec<_>>());
+            // A saved place that contradicts a tray otherwise in text order.
+            let stale = [&first, &third, &second];
+            assert_eq!(
+                place(&stale, TrayPlace::Saved),
+                numbers(&[&first, &second, &third])
+            );
+            // A tray that never followed the text keeps the saved place.
+            let own = [&third, &second, &first];
+            assert_eq!(place(&own, TrayPlace::Saved), numbers(&own));
+            // A hand edit places it before the first image the text names later.
+            assert_eq!(
+                place(&own, TrayPlace::BesideReferences),
+                numbers(&[&second, &third, &first])
+            );
         });
     }
 

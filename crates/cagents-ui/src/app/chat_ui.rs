@@ -105,6 +105,7 @@ use cagents_ui_transcript::chat_ui::{
     reader_source, reasoning, retained, revised, row_owners, syntax_fences, tool_title, unloaded,
     virtualized,
 };
+use draft_images::TrayPlace;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
@@ -406,16 +407,6 @@ const IMAGES_NOT_ACCEPTED: &str = "the current model cannot accept images.";
 /// What Enter and Send say while the file chooser this composer opened is
 /// still up: what it picks lands in the draft.
 const CHOOSING_REFUSAL: &str = "Finish or cancel the file chooser before sending.";
-
-/// Where an image returns to the tray when an edit brings its reference back.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TrayPlace {
-    /// Undo and Redo put it back where it left.
-    Saved,
-    /// Any other edit, typed or pasted, puts it beside the image references
-    /// around it in the text.
-    BesideReferences,
-}
 
 /// The composer note for images whose references stay as text because
 /// they could not be attached, or `None` when every one was.
@@ -5131,13 +5122,12 @@ impl Runtime {
             capacity,
             |reference| counts.contains(reference.number),
         );
-        if place == TrayPlace::BesideReferences {
-            draft_images::place_restored(
-                &self.composer,
-                &mut self.attachments,
-                &reconciled.restored,
-            );
-        }
+        draft_images::place_restored(
+            &self.composer,
+            &mut self.attachments,
+            &reconciled.restored,
+            place,
+        );
         if let Some(note) = not_attached(reconciled.refused, ATTACHMENT_LIMIT_REACHED) {
             self.note_attempt(note);
         }

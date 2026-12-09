@@ -596,8 +596,25 @@ fn pasting_image_references_back_out_of_removal_order_places_them_by_text() {
             let restored = [first.clone(), second, third.clone(), notes.clone()];
             assert_eq!(runtime.attachments, restored, "clipboard: {from_clipboard}");
             assert!(runtime.undo_composer(false));
-            assert_eq!(runtime.attachments, [first.clone(), third, notes]);
+            assert_eq!(
+                runtime.attachments,
+                [first.clone(), third.clone(), notes.clone()]
+            );
             assert!(runtime.undo_composer(true));
+            assert_eq!(runtime.attachments, restored);
+            // Walking back past both pastes and both deletions, and forward
+            // again, keeps the tray in the order the text names them.
+            for _ in 0..4 {
+                assert!(runtime.undo_composer(false));
+            }
+            assert_eq!(runtime.attachments, restored);
+            for _ in 0..2 {
+                assert!(runtime.undo_composer(true));
+            }
+            assert_eq!(runtime.attachments, [third, notes]);
+            for _ in 0..2 {
+                assert!(runtime.undo_composer(true));
+            }
             assert_eq!(runtime.attachments, restored);
         });
     }
