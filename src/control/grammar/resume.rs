@@ -22,4 +22,7 @@ pub struct ResumeArgs {
     /// containing this path.
     #[arg(long)]
     pub project: Option<PathBuf>,
+    /// Only a listing takes it: a resume resumes every session in scope.
+    #[arg(long, value_name = "N", help = super::LIMIT_HELP, conflicts_with = "sessions")]
+    pub limit: Option<usize>,
 }

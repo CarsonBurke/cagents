@@ -147,7 +147,7 @@ pub(super) fn execute_with_context(
         } => pin(item, Some(column), project, context),
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
-        WorkCommand::Snapshots { project } => snapshots(project, context),
+        WorkCommand::Snapshots { project, limit } => snapshots(project, limit, context),
     }
 }
 
@@ -250,21 +250,54 @@ fn remove(
 
 fn snapshots(
     project: Option<PathBuf>,
+    limit: Option<usize>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect(context, false)?;
+    let mut again = format!("{} work snapshots", super::format::program());
+    if let Some(project) = &project {
+        again.push_str(" --project ");
+        again.push_str(&super::format::shell_word(&project.display().to_string()));
+    }
     let request = Request::Snapshots {
         scope: daemon.scope(project)?,
     };
     let Response::Snapshots(snapshots) = daemon.send(request, BOARD_TIMEOUT)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
-    let human = snapshots_human(&snapshots, cagents::chat::now_ms().unwrap_or_default());
-    Ok(CommandOutput {
+    Ok(snapshots_output(
+        snapshots,
+        limit,
+        &again,
+        cagents::chat::now_ms().unwrap_or_default(),
+    ))
+}
+
+/// `snapshots`, newest first as the daemon gives them, as `--limit` cuts them: the human page ends
+/// by saying how to list the rest, and scripts get all of them unless they
+/// ask for fewer. `again` is the command that listed them.
+fn snapshots_output(
+    snapshots: Vec<SavedSnapshot>,
+    limit: Option<usize>,
+    again: &str,
+    now_ms: u64,
+) -> CommandOutput {
+    let shown = super::budget::rows(limit).min(snapshots.len());
+    let omitted = snapshots.len() - shown;
+    let mut human = snapshots_human(&snapshots[..shown], super::budget::line_width(), now_ms);
+    if let Some(ending) = super::budget::ending(omitted, ["snapshot", "snapshots"], again) {
+        human.push('\n');
+        human.push_str(&ending);
+    }
+    let data = match limit {
+        Some(_) => json!({ "snapshots": &snapshots[..shown], "omitted": omitted }),
+        None => json!({ "snapshots": snapshots }),
+    };
+    CommandOutput {
         command: "work.snapshots",
-        data: json!({ "snapshots": snapshots }),
+        data,
         human,
-    })
+    }
 }
 
 /// The plan's verdict, then what it counted and what removal deletes.
@@ -357,8 +390,10 @@ fn removed_human(removed: &Removed) -> String {
     lines.join("\n")
 }
 
-fn snapshots_human(snapshots: &[SavedSnapshot], now_ms: u64) -> String {
-    super::format::table(
+/// `snapshots` in a table whose lines fit in `width` columns, what each
+/// was taken of cut to fit.
+fn snapshots_human(snapshots: &[SavedSnapshot], width: usize, now_ms: u64) -> String {
+    super::budget::fitted_table(
         ["SNAPSHOT", "PROJECT", "TAKEN", "OF", "WORKTREE"],
         snapshots
             .iter()
@@ -382,6 +417,8 @@ fn snapshots_human(snapshots: &[SavedSnapshot], now_ms: u64) -> String {
                 ]
             })
             .collect(),
+        3,
+        width,
         "No snapshots",
     )
 }
@@ -1783,5 +1820,54 @@ mod tests {
         assert_ne!(raw["card"], text["card"]);
         assert_ne!(raw["branch"], text["branch"]);
         assert_eq!(row(&invalid, None, 0)[0], r"legacy-\xFF");
+    }
+
+    /// #7377: a project with many snapshots lists a page of them, newest
+    /// first, each on one line, and says how to list the rest; scripts still
+    /// get them all unless they ask for fewer.
+    #[test]
+    fn many_snapshots_list_in_a_bounded_page() {
+        let snapshots: Vec<SavedSnapshot> = (0..60u64)
+            .map(|index| SavedSnapshot {
+                project: "/home/person/notes/.git".into(),
+                project_name: "notes".into(),
+                refname: format!("stash@{{{index}}}"),
+                oid: "0123456789ab".into(),
+                created_at_unix_ms: Some(1_800_000_000_000 - index * 60_000),
+                subject: format!(
+                    "WIP on fix/{index}: 0123456789ab a commit message that goes on and on \
+                     about what it changed and why it had to"
+                ),
+                worktree: Some(format!("/home/person/notes/.worktrees/fix-{index}").into()),
+            })
+            .collect();
+        let output = snapshots_output(
+            snapshots.clone(),
+            None,
+            "cagents work snapshots --project notes",
+            1_800_000_000_000,
+        );
+        let lines: Vec<&str> = output.human.lines().collect();
+        assert_eq!(lines.len(), 1 + 20 + 2, "{}", output.human);
+        assert!(lines[1].starts_with("stash@{0} "), "{}", output.human);
+        assert!(
+            lines
+                .iter()
+                .all(|line| unicode_width::UnicodeWidthStr::width(*line) <= 120
+                    || line.starts_with("hint: "))
+        );
+        assert_eq!(lines[21], "+40 more snapshots");
+        assert_eq!(
+            lines[22],
+            "hint: `cagents work snapshots --project notes --limit 0` lists them all"
+        );
+        assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 60);
+        assert_eq!(output.data["snapshots"][59]["refname"], "stash@{59}");
+        assert!(output.data.get("omitted").is_none());
+
+        let output = snapshots_output(snapshots, Some(5), "cagents work snapshots", 0);
+        assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 5);
+        assert_eq!(output.data["snapshots"][0]["refname"], "stash@{0}");
+        assert_eq!(output.data["omitted"], 55);
     }
 }
