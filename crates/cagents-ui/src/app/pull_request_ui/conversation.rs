@@ -316,7 +316,6 @@ impl State {
         changed.then_some(self.conversation).flatten()
     }
 
-    /// The inspected conversation's latest list, with its revision.
     /// Holds the listed pull requests' states to what their last reads still
     /// vouch for at `now`, as the chat's links to them do, and returns when
     /// time alone next changes that.
@@ -336,6 +335,7 @@ impl State {
         })
     }
 
+    /// The inspected conversation's latest list, with its revision.
     pub(super) fn latest_list(&self) -> Option<(TerminalId, u64, &Arc<ConversationPullRequests>)> {
         Some((self.conversation?, self.revision, self.list.as_ref()?))
     }
@@ -907,10 +907,12 @@ fn uncommitted_count(worktree: &ConversationWorktree) -> Option<String> {
 }
 
 /// What a pull request's number says on hover: its size, and how old its
-/// state is while GitHub cannot be reached to refresh it.
+/// state is while GitHub cannot be reached to refresh it. Once the state has
+/// `lapsed`, the words for that say when it was confirmed instead.
 fn pull_request_detail(
     list: Option<&ConversationPullRequests>,
     row: &ConversationPullRequest,
+    lapsed: bool,
 ) -> Vec<String> {
     let mut detail = Vec::with_capacity(2);
     if let Some(diff) = row.diff {
@@ -920,7 +922,8 @@ fn pull_request_detail(
             detail.push(format!("{lines} lines in the pull request"));
         }
     }
-    if let Some(list) = list
+    if !lapsed
+        && let Some(list) = list
         && list.forge_error.is_some()
         && let Some(at) = row.observed_at_unix_ms
         && list.generated_at_unix_ms.saturating_sub(at) > STALE_AFTER_MS
@@ -1121,8 +1124,9 @@ fn row_parts<'a>(
                 Some(branch) => format!("Branch {branch}\n{}", folder(&worktree.path)),
                 None => folder(&worktree.path),
             });
-            let mut number_detail = pull_request_detail(list, row);
-            if state.is_none() && last_state.is_some() {
+            let lapsed = state.is_none() && last_state.is_some();
+            let mut number_detail = pull_request_detail(list, row, lapsed);
+            if lapsed {
                 number_detail.push(holds.lapsed_words(last_state));
             }
             number_detail.splice(
@@ -1688,7 +1692,7 @@ mod tests {
                 checks: None,
                 review: None,
                 updated_at: String::new(),
-                read: None,
+                read: Some(crate::work::Read::new("reader", 0)),
             }),
             observed_at_unix_ms: None,
             diff: None,

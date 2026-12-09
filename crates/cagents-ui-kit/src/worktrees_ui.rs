@@ -1991,10 +1991,7 @@ mod tests {
 
         project.hold_pull_requests(Holds::at(lapse, read));
         let name = announced(&project);
-        assert!(
-            name.contains("pull request #20, Open when GitHub was last read, "),
-            "{name}"
-        );
+        assert!(name.contains("pull request #20, Open as of "), "{name}");
         assert!(!name.contains("review requested"), "{name}");
         let pr = project.worktrees[0].pull_request().unwrap();
         assert_eq!(pr.shown_state(), None);

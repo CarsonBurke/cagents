@@ -4150,7 +4150,7 @@ mod tests {
         let holds = state.holds(&card);
         assert!(!holds.shows(WorktreePullRequestState::Open));
         let name = open_name(&card, holds);
-        assert!(name.contains("Open when GitHub was last read, "), "{name}");
+        assert!(name.contains("Open as of "), "{name}");
         let (_, marks) = card_words(&state, &card);
         assert!(
             !marks.iter().any(|said| said.contains("Checks")),

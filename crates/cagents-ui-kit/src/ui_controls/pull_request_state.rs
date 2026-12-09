@@ -268,19 +268,30 @@ impl Holds {
 
     /// What a pull request last read as `state` says on hover and to
     /// assistive technology once its state no longer shows: what it was and
-    /// when GitHub said so, as `Open when GitHub was last read, Today at
-    /// 14:05`.
+    /// when GitHub last confirmed it, as `Open as of Dec 9 at 14:05, not
+    /// confirmed since`. The date is absolute, so a tooltip built before
+    /// midnight still reads true after it.
     pub fn lapsed_words(self, state: Option<WorktreePullRequestState>) -> String {
         let at = self
             .lapsed_read_at
             .and_then(|at| jiff::Timestamp::from_millisecond(i64::try_from(at).ok()?).ok());
         match (state, at) {
-            (Some(state), Some(at)) => format!(
-                "{} when GitHub was last read, {}",
-                state.label(),
-                super::Calendar::now().moment(at)
-            ),
-            _ => "State unknown until GitHub is read".to_owned(),
+            (Some(state), Some(at)) => {
+                let zone = jiff::tz::TimeZone::system();
+                let at = at.to_zoned(zone.clone());
+                let format = if at.year() == jiff::Timestamp::now().to_zoned(zone).year() {
+                    "%b %-d at %H:%M"
+                } else {
+                    "%b %-d, %Y at %H:%M"
+                };
+                format!(
+                    "{} as of {}, not confirmed since",
+                    state.label(),
+                    at.strftime(format)
+                )
+            }
+            (Some(state), None) => format!("{}, not yet confirmed by GitHub", state.label()),
+            (None, _) => "Not yet confirmed by GitHub".to_owned(),
         }
     }
 }
@@ -767,5 +778,24 @@ mod tests {
             WorktreePullRequestState::from_work(&pull_request),
             WorktreePullRequestState::Merged
         );
+    }
+
+    /// A lapsed state is still named, with when GitHub last confirmed it,
+    /// rather than called unknown; a dateless read never confirmed it.
+    #[test]
+    fn a_lapsed_state_says_what_it_was_and_since_when() {
+        use WorktreePullRequestState::Open;
+        let read = 1_000;
+        let lapsed = Holds::at(read + OPEN_HOLDS_FOR_MS, Some(read));
+        assert!(!lapsed.shows(Open));
+        let words = lapsed.lapsed_words(Some(Open));
+        assert!(words.starts_with("Open as of "), "{words}");
+        assert!(words.ends_with(", not confirmed since"), "{words}");
+        let dateless = Holds::at(read, None);
+        assert_eq!(
+            dateless.lapsed_words(Some(Open)),
+            "Open, not yet confirmed by GitHub"
+        );
+        assert_eq!(dateless.lapsed_words(None), "Not yet confirmed by GitHub");
     }
 }

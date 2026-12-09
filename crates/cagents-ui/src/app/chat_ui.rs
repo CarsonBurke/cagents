@@ -10082,28 +10082,33 @@ impl Cagents {
     fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
         use crate::ui_controls::Holds;
         let refresh = &self.refresh_ui;
+        let mut lapse_at = None::<u64>;
         let stale: Vec<(usize, Holds)> = self
             .sidebar_model
             .projects
             .iter()
             .enumerate()
             .filter_map(|(index, project)| {
-                let holds = Holds::at(now, refresh.listed_at(project.id));
+                let listed_at = refresh.listed_at(project.id);
+                if let Some(at) = Holds::next_lapse(now, listed_at) {
+                    lapse_at = Some(lapse_at.map_or(at, |soonest| soonest.min(at)));
+                }
+                let holds = Holds::at(now, listed_at);
                 (!project.pull_requests_held_as(holds)).then_some((index, holds))
             })
             .collect();
+        // Only the projects whose holds changed are borrowed mutably, since
+        // that marks the whole list revised. The views that copy the
+        // projects' rows have already been projected for this update, so
+        // they take them again.
         if !stale.is_empty() {
             let projects = &mut *self.sidebar_model.projects;
             for (index, holds) in stale {
                 projects[index].hold_pull_requests(holds);
             }
+            self.refresh_worktrees_pane();
+            self.refresh_candidates_pane();
         }
-        let lapse_at = self
-            .sidebar_model
-            .projects
-            .iter()
-            .filter_map(|project| Holds::next_lapse(now, self.refresh_ui.listed_at(project.id)))
-            .min();
         let inspected_lapse_at = self.pull_request_inspector.hold_pull_requests(now);
         self.work_ui
             .hold_pull_requests(now)
