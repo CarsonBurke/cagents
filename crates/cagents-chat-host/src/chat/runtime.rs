@@ -5009,6 +5009,27 @@ impl Actor {
             let (command, reply) = match request {
                 CommandRequest::Actor(command, reply) => (command, reply),
                 CommandRequest::CloseIfIdle(request) => {
+                    if matches!(request.mode, IdleClose::Retirement { .. })
+                        && !closing
+                        && !self.stop.load(Ordering::Acquire)
+                        && self
+                            .native_holder
+                            .as_ref()
+                            .is_some_and(|holder| holder.is_durable())
+                        && {
+                            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                            state.generation == request.generation
+                                && self.update_readiness(&state) == UpdateReadiness::Idle
+                        }
+                    {
+                        match self.adapter.inspect_idle_retirement() {
+                            Ok(Some(step)) => self.step(step)?,
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::debug!(%error, "provider idle inspection failed")
+                            }
+                        }
+                    }
                     idle_close_granted |= self.grant_idle_close(request, closing);
                     continue;
                 }

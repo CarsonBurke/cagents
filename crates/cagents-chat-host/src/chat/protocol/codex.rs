@@ -661,6 +661,7 @@ fn create_inner(
             listing_generation: 0,
             parent_child: None,
             listed_unloaded: BTreeMap::new(),
+            idle_retirement: IdleRetirement::default(),
             retired_children: VecDeque::new(),
             spawn_calls: std::collections::BTreeSet::new(),
             turn_diffs: BTreeMap::new(),
@@ -789,6 +790,9 @@ enum Pending {
         revision: u64,
     },
     Initialize,
+    IdleGoal {
+        revision: u64,
+    },
     Attach {
         /// A verified connection may set or clear the name before resume answers.
         renamed: Option<Option<String>>,
@@ -959,7 +963,42 @@ struct TrackedCompaction {
 }
 
 #[derive(Default)]
+struct IdleRetirement {
+    goal_revision: u64,
+    goal_finished: bool,
+    goal_api_unavailable: bool,
+    // Keep session-only approvals and changed execution settings with this
+    // actor until a resume can restore them exactly.
+    changed_settings: bool,
+    launch_approval: Value,
+    launch_sandbox: Value,
+    launch_tier: Value,
+}
+
+impl IdleRetirement {
+    fn policy_confirmed(&self) -> bool {
+        !self.launch_approval.is_null() && self.launch_sandbox.is_object()
+    }
+
+    fn refresh_goal(&mut self) {
+        self.goal_finished = false;
+        self.goal_revision = self.goal_revision.wrapping_add(1);
+    }
+
+    fn observe_settings(&mut self, settings: &Value) {
+        for (key, expected) in [
+            ("approvalPolicy", &self.launch_approval),
+            ("sandboxPolicy", &self.launch_sandbox),
+            ("serviceTier", &self.launch_tier),
+        ] {
+            self.changed_settings |= settings.get(key).is_some_and(|current| current != expected);
+        }
+    }
+}
+
+#[derive(Default)]
 struct Codex {
+    idle_retirement: IdleRetirement,
     /// The total input of the latest usage reading, which tells a new
     /// request's reading from a repeated one.
     cache_reading_total: u64,
@@ -3510,6 +3549,12 @@ impl Codex {
                 }
             }
         };
+        self.idle_retirement.changed_settings |= result["scope"] == "session"
+            || result["decision"] == "acceptForSession"
+            || result["decision"].get("acceptSettings").is_some()
+            || result["decision"]
+                .get("acceptWithExecpolicyAmendment")
+                .is_some();
         step.writes
             .push(json!({"id":request.frame["id"],"result":result}));
         self.requests.remove(&id);
@@ -3519,6 +3564,41 @@ impl Codex {
 }
 
 impl Adapter for Codex {
+    fn can_reopen_after_idle_retirement(&self) -> bool {
+        self.idle_retirement.goal_finished
+            && !self.idle_retirement.changed_settings
+            && self.idle_retirement.policy_confirmed()
+            && !self.selection_dirty
+            && self.queue_available
+            && !self.queue_stale
+            && self.pending.is_empty()
+            && self.requests.is_empty()
+            && self.execution.is_none()
+    }
+
+    fn inspect_idle_retirement(&mut self) -> Result<Option<Step>, String> {
+        if self.idle_retirement.goal_api_unavailable
+            || self.idle_retirement.changed_settings
+            || !self.idle_retirement.policy_confirmed()
+            || self.idle_retirement.goal_finished
+            || self.selection_dirty
+            || !self.pending.is_empty()
+            || !self.direct_input
+        {
+            return Ok(None);
+        }
+        let mut step = Step::default();
+        self.call(
+            &mut step,
+            "thread/goal/get",
+            json!({"threadId":self.thread}),
+            Pending::IdleGoal {
+                revision: self.idle_retirement.goal_revision,
+            },
+        )?;
+        Ok(Some(step))
+    }
+
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {
         // Only interrupt a named turn. The ordinary stop can wait for a
         // provider turn ID, which could name the next queued prompt.
@@ -3899,6 +3979,7 @@ impl Adapter for Codex {
                     model: self.selection_dirty.then(|| self.selected.clone()).flatten(),
                     reasoning: self.reasoning.clone(),
                 })?;
+                self.idle_retirement.changed_settings = true;
             }
             Command::SetPermissionMode { mode } => {
                 if !self.direct_input || self.activity.is_busy() {
@@ -3915,6 +3996,7 @@ impl Adapter for Codex {
                     "approvalPolicy": approval,
                     "sandboxPolicy": {"type": sandbox},
                 }), Pending::Other)?;
+                self.idle_retirement.changed_settings = true;
             }
             Command::Compact => {
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
@@ -4074,6 +4156,15 @@ impl Codex {
                 .pending
                 .remove(&id)
                 .ok_or("Codex response has an unknown request ID")?;
+            if let Pending::IdleGoal { revision } = pending {
+                self.idle_retirement.goal_api_unavailable = frame["error"]["code"] == -32601;
+                if revision == self.idle_retirement.goal_revision {
+                    self.idle_retirement.goal_finished = frame["result"]
+                        .get("goal")
+                        .is_some_and(|goal| goal.is_null() || goal["status"] == "complete");
+                }
+                return Ok(step);
+            }
             if matches!(pending, Pending::RetiredChild) {
                 return Ok(step);
             }
@@ -4310,6 +4401,9 @@ impl Codex {
                 .get("result")
                 .ok_or("Codex RPC response is missing result/error")?;
             match pending {
+                Pending::IdleGoal { .. } => {
+                    unreachable!("idle evidence handled before provider outcomes")
+                }
                 Pending::LoginRecovery {
                     failure,
                     expected,
@@ -4407,6 +4501,9 @@ impl Codex {
                     self.thread = Some(id.into());
                     self.attached = true;
                     self.direct_input = thread["canAcceptDirectInput"].as_bool() == Some(true);
+                    self.idle_retirement.launch_approval = result["approvalPolicy"].clone();
+                    self.idle_retirement.launch_sandbox = result["sandbox"].clone();
+                    self.idle_retirement.launch_tier = result["serviceTier"].clone();
                     self.selected = result["model"].as_str().map(str::to_owned);
                     self.effective_model = self.selected.clone();
                     self.service_tier = result["serviceTier"].as_str().map(str::to_owned);
@@ -5354,8 +5451,19 @@ impl Codex {
                     }
                 }
             }
+            "thread/goal/updated" | "thread/goal/cleared"
+                if self.thread.is_some() && thread == self.thread.as_deref() =>
+            {
+                self.idle_retirement.goal_revision =
+                    self.idle_retirement.goal_revision.wrapping_add(1);
+                self.idle_retirement.goal_finished =
+                    method == "thread/goal/cleared" || params["goal"]["status"] == "complete";
+            }
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];
+                if self.idle_retirement.policy_confirmed() {
+                    self.idle_retirement.observe_settings(settings);
+                }
                 if settings.get("model").is_some() {
                     self.effective_model = settings["model"].as_str().map(str::to_owned);
                 }
@@ -5397,6 +5505,7 @@ impl Codex {
                 let turn = &params["turn"];
                 let turn_id = string(turn, "id")?;
                 if method == "turn/started" {
+                    self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
                     if (self.recent_model_turns.iter().any(|id| id == turn_id) && !same_model_turn)
                         || (same_model_turn

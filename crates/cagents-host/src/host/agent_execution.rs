@@ -744,8 +744,7 @@ fn reopen_parked(
     if source.id != id {
         // A prompt may have reopened the exact conversation first. Queued
         // work can follow that successor, but not a different conversation.
-        if source.launch.provider != crate::agent::Provider::Claude
-            || source.launch.session_id != expected.confirmed_session_id()
+        if source.launch.session_id != expected.confirmed_session_id()
             || !store.session_predecessors(source.id)?.contains(&id)
         {
             return Err("The parked conversation's agent now runs a different conversation".into());

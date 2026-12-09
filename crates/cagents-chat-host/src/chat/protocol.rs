@@ -772,6 +772,10 @@ pub trait Adapter: Send {
     fn can_reopen_after_idle_retirement(&self) -> bool {
         true
     }
+    /// Ask for provider-specific evidence needed before accepting an idle close.
+    fn inspect_idle_retirement(&mut self) -> Result<Option<Step>, String> {
+        Ok(None)
+    }
     /// A user operation outside the parent turn still awaits the provider.
     fn control_pending(&self) -> bool {
         false

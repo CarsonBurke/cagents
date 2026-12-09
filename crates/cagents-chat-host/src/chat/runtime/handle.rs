@@ -781,9 +781,22 @@ impl Handle {
     pub fn supports_provider_retirement(&self) -> bool {
         match &self.0 {
             Owner::Remote(remote) => remote.supports_provider_retirement(),
-            Owner::Local(_) => self
-                .antigravity_startup_policy()
-                .is_some_and(|policy| policy.preserves_tool_rules()),
+            Owner::Local(local) => {
+                let owned_codex = cfg!(target_os = "linux")
+                    && matches!(
+                        local
+                            .0
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .native_continuity,
+                        crate::chat::NativeContinuity::Durable { .. }
+                    );
+                owned_codex
+                    || self
+                        .antigravity_startup_policy()
+                        .is_some_and(|policy| policy.preserves_tool_rules())
+            }
         }
     }
 

@@ -10892,3 +10892,45 @@ fn closing_an_idle_unread_child_does_not_mark_it_stopped() {
     )));
     assert_ne!(parent.listed_unloaded["idle"].status, ToolStatus::Stopped);
 }
+
+#[test]
+fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_settings() {
+    let mut codex = Codex {
+        thread: Some("parent".into()),
+        direct_input: true,
+        queue_available: true,
+        idle_retirement: IdleRetirement {
+            launch_approval: json!("on-request"),
+            launch_sandbox: json!({"type":"readOnly"}),
+            ..IdleRetirement::default()
+        },
+        ..Codex::default()
+    };
+    assert!(!codex.can_reopen_after_idle_retirement());
+    let inspect = codex.inspect_idle_retirement().unwrap().unwrap();
+    let request = &inspect.writes[0];
+    assert_eq!(request["method"], "thread/goal/get");
+    assert_eq!(request["params"]["threadId"], "parent");
+    codex
+        .receive(json!({"method":"thread/goal/updated","params":{
+            "threadId":"parent","goal":{"status":"active"}
+        }}))
+        .unwrap();
+    codex
+        .receive(json!({"id":request["id"],"result":{"goal":null}}))
+        .unwrap();
+    assert!(!codex.can_reopen_after_idle_retirement());
+
+    let inspect = codex.inspect_idle_retirement().unwrap().unwrap();
+    codex
+        .receive(json!({"id":inspect.writes[0]["id"],"result":{"goal":{"status":"complete"}}}))
+        .unwrap();
+    assert!(codex.can_reopen_after_idle_retirement());
+
+    codex
+        .receive(json!({"method":"thread/settings/updated","params":{
+            "threadId":"parent","threadSettings":{"approvalPolicy":"never"}
+        }}))
+        .unwrap();
+    assert!(!codex.can_reopen_after_idle_retirement());
+}

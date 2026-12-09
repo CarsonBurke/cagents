@@ -56,10 +56,11 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
             .is_some_and(|(instance, work)| {
                 *instance == record.execution_instance && work.has_pending()
             })
-        || !matches!(
-            record.session.launch.provider,
-            Provider::Claude | Provider::Antigravity
-        )
+        || !match record.session.launch.provider {
+            Provider::Claude | Provider::Antigravity => true,
+            Provider::Codex => cfg!(target_os = "linux") && record.session.owns_codex_listener(),
+            _ => false,
+        }
         || !can_stop(state, id, record)
         || !handle.supports_provider_retirement()
         || handle.confirmed_session_id().is_none()
@@ -244,7 +245,11 @@ impl Retirement {
 
     fn close(&self, host: &SharedHost) -> bool {
         let id = self.candidate.id;
-        let detached = agent_execution::detached_work_on_close(host, id);
+        let detached = if self.candidate.provider == Provider::Codex {
+            crate::daemon::owned_children::DetachedWork::Spare
+        } else {
+            agent_execution::detached_work_on_close(host, id)
+        };
         match self
             .candidate
             .handle
