@@ -509,7 +509,7 @@ fn a_captured_enter_the_field_did_not_answer_chooses_nothing() {
 }
 
 #[test]
-fn tab_steps_the_selection_that_enter_answers_and_keeps_focus_in_the_field() {
+fn tab_steps_the_selection_that_enter_answers_instead_of_moving_focus() {
     let tidy = summary("Tidy up", Accepts::Nothing, None);
     let triage = summary("Triage", Accepts::Nothing, None);
     let mut app = app_with(vec![tidy.clone(), triage.clone()]);

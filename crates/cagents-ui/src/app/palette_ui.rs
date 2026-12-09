@@ -2220,6 +2220,25 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_a_palette_entry_opens_hands_tab_back_when_it_closes() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.core.set_keyboard_nav(true);
+        drop(app.update(Message::Palette(Action::Open)));
+        assert!(!app.core.keyboard_nav(), "the results own Tab");
+        // The entry runs as the palette closes, while its Tab is still
+        // suppressed: the dialog must not keep that as the reader's choice.
+        drop(app.update(Message::Palette(Action::Run(MessageBox(Box::new(
+            Message::ResumeConversation(resume_ui::Action::Open),
+        ))))));
+        assert!(!app.palette.is_open());
+        assert!(app.resume_ui.open);
+        assert!(!app.core.keyboard_nav(), "the picker owns Tab");
+        drop(app.update(Message::ResumeConversation(resume_ui::Action::Close)));
+        assert!(!app.resume_ui.open);
+        assert!(app.core.keyboard_nav(), "the reader's choice is restored");
+    }
+
+    #[test]
     fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
         let theme = cosmic::Theme::dark();
         for selected in [false, true] {
