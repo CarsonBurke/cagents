@@ -130,11 +130,18 @@ fn execute_with(
             before_run,
             limit,
         } => {
-            let page = Page::of(format!("history {}", format::shell_word(&command)), limit);
+            let id = command_id(&command, transport)?;
+            // A name clap would read as a flag is named by its UUID.
+            let named = if command.starts_with('-') {
+                id.to_string()
+            } else {
+                format::shell_word(&command)
+            };
+            let page = Page::of(format!("history {named}"), limit);
             (
                 "command.history",
                 Request::History {
-                    command: command_id(&command, transport)?,
+                    command: id,
                     before: before_ms
                         .zip(before_run)
                         .map(|(accepted_ms, run)| HistoryCursor { accepted_ms, run }),

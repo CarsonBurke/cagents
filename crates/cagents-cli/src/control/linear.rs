@@ -575,15 +575,23 @@ fn first(page: &Page) -> usize {
     super::budget::page_size(page.limit.map(usize::from))
 }
 
-/// The command that lists `command`'s next page, given its cursor, with the
-/// workspace, filters and `--limit` it was given.
-fn again(command: &Operation, workspace: Option<&str>) -> human::Again {
+/// How `command` is shown when it lists rows: as which list, and the
+/// command that lists its next page given the cursor, with the workspace,
+/// filters and `--limit` it was given. None for a command that lists
+/// nothing.
+fn listing(command: &Operation, workspace: Option<&str>) -> Option<(human::List, human::Again)> {
     use super::format::shell_word;
+    use human::List;
+    // A value clap would read as a flag is joined to its option with `=`,
+    // and a positional one follows `--`, after the rest.
+    let option = |flag: &str, value: &str| {
+        let separator = if value.starts_with('-') { '=' } else { ' ' };
+        format!("{flag}{separator}{}", shell_word(value))
+    };
     let mut words = vec![format!("{} linear", super::format::program())];
     if let Some(workspace) = workspace {
-        words.push(format!("--workspace {}", shell_word(workspace)));
+        words.push(option("--workspace", workspace));
     }
-    // A value clap would read as a flag must follow `--`, after the rest.
     let mut trailing = Vec::new();
     let mut positional = |words: &mut Vec<String>, value: &str| {
         if value.starts_with('-') {
@@ -593,22 +601,23 @@ fn again(command: &Operation, workspace: Option<&str>) -> human::Again {
         }
     };
     let target = |target: &Target| {
-        target.id.as_deref().map_or_else(
-            || "--current".to_owned(),
-            |id| format!("--id {}", shell_word(id)),
-        )
+        target
+            .id
+            .as_deref()
+            .map_or_else(|| "--current".to_owned(), |id| option("--id", id))
     };
-    let page = match command {
-        Operation::Comments { target: t, page }
-        | Operation::Attachments { target: t, page }
-        | Operation::Children { target: t, page } => {
-            let listing = match command {
-                Operation::Comments { .. } => "comments",
-                Operation::Attachments { .. } => "attachments",
-                _ => "children",
-            };
-            words.push(format!("{listing} {}", target(t)));
-            page
+    let (list, page) = match command {
+        Operation::Comments { target: t, page } => {
+            words.push(format!("comments {}", target(t)));
+            (List::Comments, page)
+        }
+        Operation::Attachments { target: t, page } => {
+            words.push(format!("attachments {}", target(t)));
+            (List::Attachments, page)
+        }
+        Operation::Children { target: t, page } => {
+            words.push(format!("children {}", target(t)));
+            (List::Issues, page)
         }
         Operation::Relations {
             target: t,
@@ -619,12 +628,12 @@ fn again(command: &Operation, workspace: Option<&str>) -> human::Again {
             if *inverse {
                 words.push("--inverse".into());
             }
-            page
+            (List::Relations, page)
         }
         Operation::Search { query, page } => {
             words.push("search".into());
             positional(&mut words, query);
-            page
+            (List::Issues, page)
         }
         Operation::List {
             page,
@@ -640,75 +649,52 @@ fn again(command: &Operation, workspace: Option<&str>) -> human::Again {
                 ("--assignee", assignee),
             ] {
                 if let Some(value) = value {
-                    words.push(format!("{flag} {}", shell_word(value)));
+                    words.push(option(flag, value));
                 }
             }
             if let Some(priority) = priority {
                 words.push(format!("--priority {priority}"));
             }
-            page
+            (List::Issues, page)
         }
-        Operation::Team { command } => match command {
-            TeamCommand::List { page } => {
-                words.push("team list".into());
-                page
-            }
-            TeamCommand::States { team, page }
-            | TeamCommand::Labels { team, page }
-            | TeamCommand::Members { team, page } => {
-                words.push(match command {
-                    TeamCommand::States { .. } => "team states".into(),
-                    TeamCommand::Labels { .. } => "team labels".into(),
-                    _ => "team members".into(),
-                });
+        Operation::Team { command } => {
+            let (list, name, team, page) = match command {
+                TeamCommand::List { page } => (List::Teams, "list", None, page),
+                TeamCommand::States { team, page } => (List::States, "states", Some(team), page),
+                TeamCommand::Labels { team, page } => (List::Labels, "labels", Some(team), page),
+                TeamCommand::Members { team, page } => (List::Members, "members", Some(team), page),
+            };
+            words.push(format!("team {name}"));
+            if let Some(team) = team {
                 positional(&mut words, team);
-                page
             }
-        },
+            (list, page)
+        }
         Operation::Project {
             command: ProjectCommand::List { page },
         } => {
             words.push("project list".into());
-            page
+            (List::Projects, page)
         }
-        _ => return human::Again::default(),
+        _ => return None,
     };
     if let Some(limit) = page.limit {
         words.push(format!("--limit {limit}"));
     }
-    human::Again {
+    let again = human::Again {
         before: words.join(" "),
         after: if trailing.is_empty() {
             String::new()
         } else {
             format!(" -- {}", trailing.join(" "))
         },
-    }
-}
-
-fn list_kind(command: &Operation) -> Option<human::List> {
-    match command {
-        Operation::List { .. } | Operation::Search { .. } | Operation::Children { .. } => {
-            Some(human::List::Issues)
-        }
-        Operation::Comments { .. } => Some(human::List::Comments),
-        Operation::Attachments { .. } => Some(human::List::Attachments),
-        Operation::Relations { .. } => Some(human::List::Relations),
-        Operation::Team { command } => Some(match command {
-            TeamCommand::List { .. } => human::List::Teams,
-            TeamCommand::States { .. } => human::List::States,
-            TeamCommand::Labels { .. } => human::List::Labels,
-            TeamCommand::Members { .. } => human::List::Members,
-        }),
-        Operation::Project { .. } => Some(human::List::Projects),
-        _ => None,
-    }
+    };
+    Some((list, again))
 }
 
 pub(super) fn execute(args: LinearCommand) -> Result<CommandOutput, AppError> {
     let workspace = args.workspace;
-    let list =
-        list_kind(&args.command).map(|list| (list, again(&args.command, workspace.as_deref())));
+    let list = listing(&args.command, workspace.as_deref());
     let (name, data) = match args.command {
         Operation::Unlink => {
             linear::context::unlink().map_err(convert)?;
@@ -1166,7 +1152,7 @@ mod tests {
             let super::super::TopCommand::Linear(command) = cli.command else {
                 panic!("expected Linear");
             };
-            let again = again(&command.command, command.workspace.as_deref());
+            let (_, again) = listing(&command.command, command.workspace.as_deref()).unwrap();
             let program = super::super::format::program();
             (
                 again.before.strip_prefix(&program).unwrap().to_owned(),
@@ -1215,6 +1201,10 @@ mod tests {
             (" linear search".into(), " -- -draft".into())
         );
         assert_eq!(
+            again_for(&["list", "--assignee=-ada"]),
+            (" linear list --assignee=-ada".into(), String::new())
+        );
+        assert_eq!(
             again_for(&["team", "states", "ENG"]),
             (" linear team states ENG".into(), String::new())
         );
@@ -1243,11 +1233,7 @@ mod tests {
             let super::super::TopCommand::Linear(command) = cli.command else {
                 panic!("expected Linear");
             };
-            let result = output(
-                "linear.test",
-                data.clone(),
-                list_kind(&command.command).map(|list| (list, human::Again::default())),
-            );
+            let result = output("linear.test", data.clone(), listing(&command.command, None));
             assert!(result.human.starts_with(header), "{}", result.human);
             assert_eq!(result.data, data);
         }
@@ -1264,11 +1250,7 @@ mod tests {
         let super::super::TopCommand::Linear(command) = cli.command else {
             panic!("expected Linear");
         };
-        let result = output(
-            "linear.set",
-            data.clone(),
-            list_kind(&command.command).map(|list| (list, human::Again::default())),
-        );
+        let result = output("linear.set", data.clone(), listing(&command.command, None));
         assert_eq!(result.human, serde_json::to_string_pretty(&data).unwrap());
         assert_eq!(result.data, data);
     }

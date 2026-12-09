@@ -49,6 +49,8 @@ const BUNDLED: &[&str] = &[
     "b0d5ea094fe477481259bfefa236d84ad634e72718bd2005229c128d9066e037",
     // #7377: listings show a page and say how to see the rest.
     "113f9f7ac43378d97d2567de4eff930877dc0f36d66c52319affeeb3f3c19b8e",
+    // #7395: a hint continues on indented lines when long.
+    "759f92c26bdbe0daab44c877ce540784ce1c276360f2fef45a25d587fdbb530c",
 ];
 
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.

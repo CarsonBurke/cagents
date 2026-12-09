@@ -979,7 +979,7 @@ pub(super) fn list_human<'a>(
             accounts.push(account);
         }
     }
-    let names = AccountNames::of(&accounts);
+    let mut names = AccountNames::of(&accounts);
     let mut cells: Vec<[String; 5]> = rows
         .iter()
         .map(|row| {
@@ -1012,38 +1012,37 @@ pub(super) fn list_human<'a>(
         cells[4] = joined(parts, TITLE_WIDTH);
     }
     let kept = super::format::columns_in_use(&cells);
-    let before: usize = (0..4)
-        .filter(|&index| kept[index])
-        .map(|index| {
-            cells
-                .iter()
-                .map(|row| unicode_width::UnicodeWidthStr::width(row[index].as_str()))
-                .chain(std::iter::once(HEADERS[index].len()))
-                .max()
-                .unwrap_or(0)
-                + 2
-        })
-        .sum();
-    // Where the columns before it leave the context too little room, long
-    // account labels are cut to make it, keeping their start.
-    let account = cells
-        .iter()
-        .map(|row| unicode_width::UnicodeWidthStr::width(row[3].as_str()))
-        .max()
-        .unwrap_or(0);
-    let short = (before + MIN_CONTEXT_WIDTH).saturating_sub(bounds.width);
-    let before = if kept[3] && short > 0 && account > MIN_ACCOUNT_WIDTH {
-        let cut = account
-            .saturating_sub(short)
-            .max(MIN_ACCOUNT_WIDTH)
-            .max(HEADERS[3].len());
-        for cells in &mut cells {
-            cells[3] = super::format::clip(&cells[3], cut);
-        }
-        before - (account - cut)
-    } else {
-        before
+    let width_before = |cells: &[[String; 5]]| -> usize {
+        (0..4)
+            .filter(|&index| kept[index])
+            .map(|index| {
+                cells
+                    .iter()
+                    .map(|row| unicode_width::UnicodeWidthStr::width(row[index].as_str()))
+                    .chain(std::iter::once(HEADERS[index].len()))
+                    .max()
+                    .unwrap_or(0)
+                    + 2
+            })
+            .sum()
     };
+    let mut before = width_before(&cells);
+    // Where the columns before it leave the context too little room, the
+    // accounts are named in fewer columns to make it, the same in the
+    // account table, still told apart.
+    let short = (before + MIN_CONTEXT_WIDTH).saturating_sub(bounds.width);
+    if kept[3] && short > 0 {
+        names = AccountNames::within(
+            &accounts,
+            LABEL_WIDTH.saturating_sub(short).max(MIN_ACCOUNT_WIDTH),
+        );
+        for (cells, row) in cells.iter_mut().zip(&rows) {
+            if let Some(account) = row.account {
+                cells[3] = names.name(&account.id);
+            }
+        }
+        before = width_before(&cells);
+    }
     let room = bounds.width.saturating_sub(before).max(MIN_CONTEXT_WIDTH);
     for (cells, parts) in cells.iter_mut().zip(parts) {
         cells[4] = fitted(parts, room);
@@ -1118,9 +1117,8 @@ fn pressing(account: &SessionAccount, rows: &[Row<'_>]) -> bool {
 /// before it, so that a narrow terminal still shows what a row is.
 const MIN_CONTEXT_WIDTH: usize = 40;
 
-/// The fewest columns an account's label is cut to so a row's context has
-/// [`MIN_CONTEXT_WIDTH`]; the account table under the rows names it as
-/// [`shown_label`] does.
+/// The fewest columns an account's name is cut to so a row's context has
+/// [`MIN_CONTEXT_WIDTH`].
 const MIN_ACCOUNT_WIDTH: usize = 12;
 
 /// The fewest columns a title is cut to before a row's optional facts give
@@ -1361,6 +1359,12 @@ struct AccountNames {
 
 impl AccountNames {
     fn of(accounts: &[&SessionAccount]) -> Self {
+        Self::within(accounts, LABEL_WIDTH)
+    }
+
+    /// [`Self::of`], with each label cut to `width` columns, and with the
+    /// key that tells it from another beside it.
+    fn within(accounts: &[&SessionAccount], width: usize) -> Self {
         let length = super::format::abbreviation(
             accounts
                 .iter()
@@ -1394,7 +1398,7 @@ impl AccountNames {
             .iter()
             .zip(&keys)
             .map(|(label, key)| match label {
-                Some(label) => super::format::clip(label, LABEL_WIDTH),
+                Some(label) => super::format::clip(label, width),
                 None => key.clone(),
             })
             .collect();
@@ -1422,7 +1426,7 @@ impl AccountNames {
                     };
                     // At least a few columns of the label, beside even a
                     // long key.
-                    let width = LABEL_WIDTH
+                    let width = width
                         .saturating_sub(unicode_width::UnicodeWidthStr::width(key.as_str()) + 3)
                         .max(4);
                     format!("{} ({key})", super::format::clip(label, width))
@@ -1843,16 +1847,49 @@ pub(super) mod tests {
                 "{line}\n{human}"
             );
         }
-        // The account table under the rows names the account as a label is
-        // shown elsewhere, which the rows' cut names begin.
-        assert!(
-            human.contains("\nperson0@example.com-on-…  0% of Weekly"),
-            "{human}"
-        );
+        // The rows and the account table name the account alike.
         assert!(
             human.contains("  person0@example.com-…  stopped, resets in 5 hr"),
             "{human}"
         );
+        assert!(
+            human.contains("\nperson0@example.com-…  0% of Weekly"),
+            "{human}"
+        );
+        // Accounts whose cut labels would read alike keep their keys, which
+        // differ early, as random ones do.
+        for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
+            if let Some(account) = &mut member.account {
+                let id = account.id.as_str().to_owned();
+                account.id = format!(
+                    "claude/{}0fba49-c93d-4130-af49-34e6fd23b500",
+                    &id[id.len() - 2..]
+                )
+                .parse()
+                .unwrap();
+                account.label = Some("someone-with-a-long-label@example.com".into());
+            }
+        }
+        let alike = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
+        // Past the caller, the first sixteen rows use all eight accounts.
+        let rows: Vec<&str> = alike.lines().skip(2).take(16).collect();
+        let accounts: std::collections::BTreeSet<&str> = rows
+            .iter()
+            .map(|row| {
+                row.split("  ")
+                    .map(str::trim)
+                    .filter(|cell| !cell.is_empty())
+                    .nth(3)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(accounts.len(), 8, "{alike}");
+        for line in alike.lines() {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
+                "{line}\n{alike}"
+            );
+        }
     }
 
     /// `whoami` outside cagents and a channel's members are cut to the same
