@@ -162,6 +162,29 @@ pub(in crate::host) fn resolve(
     client: ClientId,
     source: &Session,
 ) -> Result<Session, ProtocolError> {
+    resolve_with_policy(host, client, source, MissingProvider::Reconnect)
+}
+
+pub(in crate::host) fn resolve_existing(
+    host: &SharedHost,
+    client: ClientId,
+    source: &Session,
+) -> Result<Session, ProtocolError> {
+    resolve_with_policy(host, client, source, MissingProvider::LeaveStopped)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingProvider {
+    Reconnect,
+    LeaveStopped,
+}
+
+fn resolve_with_policy(
+    host: &SharedHost,
+    client: ClientId,
+    source: &Session,
+    missing_provider: MissingProvider,
+) -> Result<Session, ProtocolError> {
     let attempt = uuid::Uuid::new_v4();
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -205,9 +228,9 @@ pub(in crate::host) fn resolve(
         if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {
             if source.is_saved_claude_history() {
                 super::capacity::recover_saved_history(host, source)?;
-            } else if !native_error.retryable {
-                // A missing holder may permit reconnect. A permanent refusal,
-                // including an update fence, must survive Resolve unchanged.
+            } else if missing_provider == MissingProvider::LeaveStopped || !native_error.retryable {
+                // Only ordinary reconnect can start a new writer. Preserve
+                // the adoption error, including any permanent update fence.
                 return Err(native_error);
             } else {
                 match super::codex_reconnect::restore(host, source) {

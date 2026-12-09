@@ -6,7 +6,7 @@ use crate::terminal_ipc::named::{
     ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
-    ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
+    ReopenObservedProjectReply, ResolveExistingChat, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -197,6 +197,20 @@ fn dispatch(
                 ChatOpenHistoryReply { session, snapshot },
                 Vec::new(),
             )
+        }
+        Some(ResolveExistingChat::CAPABILITY) => {
+            let ResolveExistingChat { source } = payload::<ResolveExistingChat>(frame)?;
+            let admission = ClientRequest::ResolveUpgradeChat {
+                source: source.clone(),
+            };
+            ensure_request_open(host, &admission)?;
+            ensure_startup_recovery_request(host, &admission)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            admit_shared_request(host, client_id, &admission)?;
+            let session =
+                super::super::chat::upgrade_resolution::resolve_existing(host, client_id, &source)?;
+            reply::<ResolveExistingChat>(frame, proof, session, Vec::new())
         }
         Some(RecoverTerminal::CAPABILITY) => {
             let recovery = payload::<RecoverTerminal>(frame)?;

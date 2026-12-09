@@ -217,6 +217,35 @@ fn codex_start_restores_this_boot_holder_found_by_has_native_owner() {
 }
 
 #[test]
+fn existing_only_resolution_adopts_the_retained_codex_holder() {
+    let name = "existing_only_resolution_adopts_the_retained_codex_holder";
+    if isolated(name) {
+        return;
+    }
+    let fixture = Fixture::new();
+    assert_ne!(fixture.source.proof.as_ref(), Some(&fixture.proof));
+    assert!(fixture.host.lock().unwrap().chats.is_empty());
+    let _wire = super::super::retained_admission_tests::HostClientWire::start_native(
+        &fixture.host,
+        &fixture.proof,
+    );
+    let attached = crate::chat::client::ClientHandle::connect(
+        fixture.source.clone(),
+        crate::chat::Intent::RestoreExisting,
+        None,
+        false,
+        None,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(attached.session().proof.as_ref(), Some(&fixture.proof));
+    assert_eq!(attached.snapshot().session_id.as_deref(), Some(THREAD));
+    assert!(fixture.native.holder.is_current());
+    assert!(fixture.native.root.is_current());
+    fixture.assert_one_provider();
+}
+
+#[test]
 fn current_projection_rebinds_real_paired_native_owner_without_relaunch() {
     if isolated("current_projection_rebinds_real_paired_native_owner_without_relaunch") {
         return;

@@ -1568,8 +1568,7 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
     install_codex(root);
     let _lease = daemon_lease(&host);
     let (proof, listeners) = {
-        let mut state = host.lock().unwrap();
-        state.register_client(1);
+        let state = host.lock().unwrap();
         (state.proof().clone(), state.codex_listeners.clone())
     };
     let mut source = reopened(root);
@@ -1595,6 +1594,31 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
         store.bind_agent(accepted.agent.id, None, binding).unwrap();
         accepted.agent.id
     };
+    let refused = {
+        let _wire = super::retained_admission_tests::HostClientWire::start_native(&host, &proof);
+        crate::chat::client::ClientHandle::connect(
+            source.clone(),
+            crate::chat::Intent::RestoreExisting,
+            None,
+            false,
+            None,
+            |_| {},
+        )
+        .err()
+        .expect("existing-only restore should leave the missing provider stopped")
+    };
+    assert!(!root.join("codex-arguments").exists());
+    assert_eq!(refused.recovery, crate::chat::Recovery::Retry);
+    assert!(
+        refused.message.contains("holder is unavailable"),
+        "{refused:?}"
+    );
+    assert!(host.lock().unwrap().chats.is_empty());
+    assert_eq!(
+        registry.lock().unwrap().agent(agent).unwrap().session,
+        Some(HostedSession::Chat(source.clone()))
+    );
+    host.lock().unwrap().register_client(1);
     let resolve = |source: &Session| upgrade_resolution::resolve(&host, 1, source);
     let mut other = source.clone();
     other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
@@ -1658,7 +1682,10 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
         registry.lock().unwrap().agent(agent).unwrap().session,
         Some(HostedSession::Chat(recovered.clone()))
     );
-    assert_eq!(resolve(&source).unwrap(), recovered);
+    assert_eq!(
+        upgrade_resolution::resolve_existing(&host, 1, &source).unwrap(),
+        recovered
+    );
     let attached = process(
         &host,
         1,

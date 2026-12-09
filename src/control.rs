@@ -2279,14 +2279,11 @@ impl ControlClient {
         }
     }
 
-    pub fn resolve_upgrade_chat(
+    pub fn resolve_existing_chat(
         &mut self,
         source: crate::chat::Session,
-    ) -> Result<crate::chat::Session, ControlError> {
-        match self.request_strict(ClientRequest::ResolveUpgradeChat { source })? {
-            ServerResponse::UpgradeChatResolved { session } => Ok(session),
-            response => Err(unexpected_response("a restored native chat", &response)),
-        }
+    ) -> Result<Option<crate::chat::Session>, ControlError> {
+        self.request_named(terminal::ipc::named::ResolveExistingChat { source })
     }
 
     pub fn reserve_terminal_ids(&mut self) -> Result<Vec<TerminalId>, ControlError> {

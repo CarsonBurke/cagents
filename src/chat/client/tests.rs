@@ -1,6 +1,76 @@
 use super::fixture::{host_proof, restore_with_lineage};
 use super::*;
 
+fn read_existing_only_request(server: &mut UnixStream) -> ClientEnvelope {
+    use ipc::named::{Frame, ResolveExistingChat};
+
+    match FrameCodec::new(ipc::MAX_FRAME_BYTES)
+        .read_decoding(server, Frame::decode)
+        .unwrap()
+        .unwrap()
+    {
+        Frame::Baseline(request) => {
+            assert!(
+                !matches!(request.request, ClientRequest::ResolveUpgradeChat { .. }),
+                "existing-only restore must not request a restart-capable lookup"
+            );
+            request
+        }
+        Frame::Named(request) => {
+            assert_eq!(request.capability(), Some(ResolveExistingChat::CAPABILITY));
+            let ResolveExistingChat { source } = request.decode_payload().unwrap();
+            ClientEnvelope {
+                version: request.version,
+                request_id: request.request_id,
+                proof: Some(request.proof),
+                request: ClientRequest::ResolveUpgradeChat { source },
+            }
+        }
+    }
+}
+
+fn write_recovery_reply(
+    server: &mut UnixStream,
+    request: &ClientEnvelope,
+    proof: &HostSessionProof,
+    message: ServerMessage,
+    existing_only: bool,
+) {
+    use ipc::capabilities::Capabilities;
+    use ipc::named::{NamedEnvelope, ResolveExistingChat};
+
+    let capability = ResolveExistingChat::CAPABILITY;
+    let request_id = request.request_id;
+    let reply = ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: Some(request_id),
+        proof: proof.clone(),
+        message,
+    };
+    match &reply.message {
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. },
+        } if existing_only => {
+            ipc::write_frame(server, &Capabilities::only(capability).with_frame(reply)).unwrap();
+        }
+        ServerMessage::Response {
+            response: ServerResponse::UpgradeChatResolved { session },
+        } if existing_only => {
+            assert_eq!(request.proof.as_ref(), Some(proof));
+            let frame = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                request_id,
+                proof.clone(),
+                capability,
+                session,
+            )
+            .unwrap();
+            ipc::write_frame(server, &frame.wire()).unwrap();
+        }
+        _ => ipc::write_frame(server, &reply).unwrap(),
+    }
+}
+
 #[test]
 fn chat_read_timeout_reset_preserves_a_closed_peers_buffered_data() {
     use std::io::{Read as _, Write as _};
@@ -426,8 +496,8 @@ fn recovery_restore_reports_a_conversation_the_update_stopped() {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         for step in 0..2 {
-            let envelope: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
-            let message = match (step, envelope.request) {
+            let envelope = read_existing_only_request(&mut server);
+            let message = match (step, envelope.request.clone()) {
                 (0, ClientRequest::Connect { .. }) => ServerMessage::Response {
                     response: ServerResponse::Connected {
                         proof: live.clone(),
@@ -443,16 +513,7 @@ fn recovery_restore_reports_a_conversation_the_update_stopped() {
                 }
                 other => panic!("recovery must not prepare or start a provider: {other:?}"),
             };
-            ipc::write_frame(
-                &mut server,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(envelope.request_id),
-                    proof: live.clone(),
-                    message,
-                },
-            )
-            .unwrap();
+            write_recovery_reply(&mut server, &envelope, &live, message, true);
         }
         let extra: Option<ClientEnvelope> = ipc::read_frame(&mut server).unwrap();
         assert!(
@@ -1979,6 +2040,7 @@ fn a_lost_codex_resume_reply_attaches_its_allocated_listener() {
             &mut None,
             &mut None,
             Intent::RetryStart,
+            false,
             None,
             &|_| {},
         );
@@ -2204,6 +2266,7 @@ fn resume_stranded_exchange(
         &mut None,
         &mut resumed,
         Intent::Restore,
+        false,
         None,
         wake,
     );
@@ -3235,6 +3298,7 @@ fn explicit_retry_classifies_exact_history_reader_and_live_successor() {
             &mut None,
             &mut None,
             Intent::RetryStart,
+            false,
             origin.as_ref(),
             &|_| {},
         );
@@ -3333,19 +3397,19 @@ fn negotiate_with_restore_intent(
                 )
                 .unwrap();
         }
-        let envelope: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
-        codec
-            .write(
-                &mut server,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(envelope.request_id),
-                    proof,
-                    message: answer,
-                },
-            )
-            .unwrap();
-        envelope.request
+        let request = if intent == Intent::RestoreExisting {
+            read_existing_only_request(&mut server)
+        } else {
+            codec.read(&mut server).unwrap().unwrap()
+        };
+        write_recovery_reply(
+            &mut server,
+            &request,
+            &proof,
+            answer,
+            intent == Intent::RestoreExisting,
+        );
+        request.request
     });
     let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
     let mut request_id = 2;
@@ -3359,6 +3423,7 @@ fn negotiate_with_restore_intent(
         &mut recovery,
         &mut None,
         intent,
+        true,
         None,
         &|_| {},
     );
@@ -3573,9 +3638,8 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
                     for step in 0..2 {
-                        let envelope: ClientEnvelope =
-                            ipc::read_frame(&mut server).unwrap().unwrap();
-                        let message = match (step, envelope.request) {
+                        let envelope = read_existing_only_request(&mut server);
+                        let message = match (step, envelope.request.clone()) {
                             (0, ClientRequest::Connect { .. }) => ServerMessage::Response {
                                 response: ServerResponse::Connected {
                                     proof: live.clone(),
@@ -3598,16 +3662,7 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                                 panic!("recovery must not prepare or start a provider: {other:?}")
                             }
                         };
-                        ipc::write_frame(
-                            &mut server,
-                            &ServerEnvelope {
-                                version: PROTOCOL_VERSION,
-                                request_id: Some(envelope.request_id),
-                                proof: live.clone(),
-                                message,
-                            },
-                        )
-                        .unwrap();
+                        write_recovery_reply(&mut server, &envelope, &live, message, true);
                     }
                     let extra: Option<ClientEnvelope> = ipc::read_frame(&mut server).unwrap();
                     assert!(
@@ -3679,8 +3734,8 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             for step in 0..2 {
-                let envelope: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
-                let message = match (step, envelope.request) {
+                let envelope = read_existing_only_request(&mut server);
+                let message = match (step, envelope.request.clone()) {
                     (0, ClientRequest::Connect { .. }) => ServerMessage::Response {
                         response: ServerResponse::Connected {
                             proof: live.clone(),
@@ -3698,16 +3753,7 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
                         panic!("read-only restore must not prepare or start a provider: {other:?}")
                     }
                 };
-                ipc::write_frame(
-                    &mut server,
-                    &ServerEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id: Some(envelope.request_id),
-                        proof: live.clone(),
-                        message,
-                    },
-                )
-                .unwrap();
+                write_recovery_reply(&mut server, &envelope, &live, message, true);
             }
             let extra: Option<ClientEnvelope> = ipc::read_frame(&mut server).unwrap();
             assert!(
@@ -3771,8 +3817,8 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             for step in 0..3 {
-                let envelope: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
-                let reply = match (step, envelope.request) {
+                let envelope = read_existing_only_request(&mut server);
+                let reply = match (step, envelope.request.clone()) {
                     (0, ClientRequest::Connect { .. }) => ServerMessage::Response {
                         response: ServerResponse::Connected {
                             proof: live.clone(),
@@ -3791,16 +3837,7 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
                     }
                     other => panic!("read-only restore must only attach: {other:?}"),
                 };
-                ipc::write_frame(
-                    &mut server,
-                    &ServerEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id: Some(envelope.request_id),
-                        proof: live.clone(),
-                        message: reply,
-                    },
-                )
-                .unwrap();
+                write_recovery_reply(&mut server, &envelope, &live, reply, true);
             }
             let extra: Option<ClientEnvelope> = ipc::read_frame(&mut server).unwrap();
             assert!(extra.is_none(), "a refused attachment starts nothing");
@@ -3869,6 +3906,7 @@ fn recovery_restore_keeps_exact_live_and_issued_history_attachments() {
         &mut None,
         &mut None,
         Intent::RestoreExisting,
+        true,
         None,
         &|_| {},
     )
@@ -3880,6 +3918,55 @@ fn recovery_restore_keeps_exact_live_and_issued_history_attachments() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn existing_only_restore_does_not_use_restart_capable_lookup_on_an_older_daemon() {
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let live = host_proof("live");
+    let mut saved = omp_card(Some(CONVERSATION), Some(host_proof("previous")));
+    saved.launch.provider = crate::agent::Provider::Codex;
+    saved.launch.recipe.program = "codex".into();
+    let peer = thread::spawn(move || {
+        let request: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
+        assert!(matches!(request.request, ClientRequest::Connect { .. }));
+        write_recovery_reply(
+            &mut server,
+            &request,
+            &live,
+            ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: live.clone(),
+                    resumed: vec![],
+                },
+            },
+            false,
+        );
+        assert!(
+            ipc::read_frame::<ClientEnvelope>(&mut server)
+                .unwrap()
+                .is_none()
+        );
+    });
+    let failure = ClientHandle::connect_on(
+        client,
+        saved,
+        Intent::RestoreExisting,
+        None,
+        false,
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .err()
+    .unwrap();
+    assert_eq!(failure.recovery, crate::chat::Recovery::Retry);
+    assert!(failure.message.contains("Update this device's daemon"));
+    peer.join().unwrap();
 }
 
 #[test]
@@ -4132,6 +4219,7 @@ fn a_restarted_daemon_still_resumes_the_conversation_a_card_was_showing() {
         &mut None,
         &mut None,
         Intent::Restore,
+        false,
         None,
         &|_| {},
     )
