@@ -228,10 +228,24 @@ fn resolve_with_policy(
         if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {
             if source.is_saved_claude_history() {
                 super::capacity::recover_saved_history(host, source)?;
-            } else if missing_provider == MissingProvider::LeaveStopped || !native_error.retryable {
-                // Only ordinary reconnect can start a new writer. Preserve
-                // the adoption error, including any permanent update fence.
+            } else if !native_error.retryable {
                 return Err(native_error);
+            } else if missing_provider == MissingProvider::LeaveStopped {
+                // A holder's record can survive its process. Offer Reopen
+                // only once the saved binding and absence are both proven.
+                return Err(
+                    if native_error.code == ProtocolErrorCode::TerminalUnavailable
+                        && super::codex_reconnect::can_reopen_saved_chat(host, source)
+                    {
+                        ProtocolError::new(
+                            ProtocolErrorCode::TerminalNotFound,
+                            "This conversation stopped when the background service disconnected. Nothing was resent.",
+                            true,
+                        )
+                    } else {
+                        native_error
+                    },
+                );
             } else {
                 match super::codex_reconnect::restore(host, source) {
                     Ok(true) => {}

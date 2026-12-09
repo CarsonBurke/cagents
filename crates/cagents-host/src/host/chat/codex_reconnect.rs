@@ -68,19 +68,27 @@ fn matches_saved_chat(
 
 /// A missing holder for an exact managed chat leaves the saved thread
 /// available for an explicit reopen. Launch still needs ordinary admission.
-pub(super) fn can_reopen_saved_chat(
-    host: &SharedHost,
-    source: &Session,
-    proof: &HostSessionProof,
-) -> bool {
-    source.launch.provider == Provider::Codex
-        && source.launch.session_id.is_some()
-        && binding(host, source.id).is_ok_and(|bound| {
-            bound.is_some_and(|(_, agent)| {
-                matches!(&agent.session, Some(HostedSession::Chat(previous))
-                    if matches_saved_chat(&agent, previous, source, proof))
-            })
-        })
+pub(super) fn can_reopen_saved_chat(host: &SharedHost, source: &Session) -> bool {
+    if source.launch.provider != Provider::Codex || source.launch.session_id.is_none() {
+        return false;
+    }
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.chats.contains_key(&source.id)
+            || state.chat_spawning.contains_key(&source.id)
+            || state.chat_handoffs.contains_key(&source.id)
+            || state.native_closing.contains_key(&source.id)
+        {
+            return false;
+        }
+        state.proof().clone()
+    };
+    let Ok(Some((_, agent))) = binding(host, source.id) else {
+        return false;
+    };
+    matches!(&agent.session, Some(HostedSession::Chat(previous))
+        if matches_saved_chat(&agent, previous, source, &proof)
+            && matches!(has_native_owner(previous), Ok(false)))
 }
 
 /// Resolve may reopen the exact registered conversation after a daemon loss.
