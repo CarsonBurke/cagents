@@ -1130,7 +1130,25 @@ pub fn focus_scope<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::FocusScope,
+        kind: Kind::FocusScope { form: false },
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Keeps Tab and Shift+Tab moving keyboard focus among the controls inside
+/// `content`, wrapping at either end, for a form drawn over the window, such
+/// as a page of the command palette, whose last field would otherwise hand
+/// focus to the window behind it. Unlike [`focus_scope`], every other key
+/// reaches its fields as typed: the arrows move a caret, a held Space
+/// repeats and typing keeps a field's focus.
+pub fn form_focus_scope<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::FocusScope { form: true },
         tip: None,
         on_focused_key: None,
     }
@@ -1236,6 +1254,18 @@ fn scope_step(event: &Event) -> Option<bool> {
         Named::ArrowRight if !modifiers.shift() => Some(false),
         _ => None,
     }
+}
+
+/// A press of Tab, with or without Shift.
+fn is_tab(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{self, key::Named};
+    matches!(
+        event,
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Tab),
+            ..
+        })
+    )
 }
 
 /// A key held down long enough to repeat Enter or Space.
@@ -1355,6 +1385,27 @@ pub fn layer<'a, Message: 'a>(
         children: [base, front],
         front_exclusive: false,
         base_shows: true,
+        front_holds_focus: false,
+    })
+}
+
+/// `front` over `base` as [`layer`] does, but while `holds_focus`, as for
+/// the command palette, the keyboard stays with `front`: a press on `base`
+/// still does what it would, but no control there keeps keyboard focus from
+/// it, and a control in `front` that lost focus to the press has it back.
+/// Without this, a field in `base` that the press reached, such as a pane's
+/// find field above the palette, takes the caret though `front` holds back
+/// every key it would read.
+pub fn focus_holding_layer<'a, Message: 'a>(
+    base: Element<'a, Message>,
+    front: Element<'a, Message>,
+    holds_focus: bool,
+) -> Element<'a, Message> {
+    Element::new(Layers {
+        children: [base, front],
+        front_exclusive: false,
+        base_shows: true,
+        front_holds_focus: holds_focus,
     })
 }
 
@@ -1374,6 +1425,7 @@ pub fn exclusive_layer<'a, Message: 'a>(
         ],
         front_exclusive,
         base_shows: !front_exclusive,
+        front_holds_focus: false,
     })
 }
 
@@ -1389,6 +1441,7 @@ pub fn covering_layer<'a, Message: 'a>(
         children: [base, front],
         front_exclusive: true,
         base_shows: true,
+        front_holds_focus: false,
     })
 }
 
@@ -1398,6 +1451,9 @@ struct Layers<'a, Message> {
     /// Whether `draw` paints the base; an exclusive front without it
     /// hides the base entirely.
     base_shows: bool,
+    /// Whether no control in the base keeps focus from a press: see
+    /// [`focus_holding_layer`].
+    front_holds_focus: bool,
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
@@ -1538,7 +1594,30 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
         } else {
             viewport
         };
-        for ((child, tree), layout) in self
+        let holding = self.front_holds_focus
+            && matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(_))
+                    | Event::Touch(cosmic::iced::touch::Event::FingerPressed { .. })
+            );
+        let layouts = || {
+            let mut layouts = layout
+                .children()
+                .map(|child| child.with_virtual_offset(layout.virtual_offset()));
+            let base = layouts.next().expect("layer base");
+            (base, layouts.next().expect("layer front"))
+        };
+        let front_focus = holding.then(|| {
+            let mut place = ScopeFocus::default();
+            self.children[1].as_widget_mut().operate(
+                &mut tree.children[1],
+                layouts().1,
+                renderer,
+                &mut place,
+            );
+            place.focused
+        });
+        'dispatch: for ((child, tree), layout) in self
             .children
             .iter_mut()
             .rev()
@@ -1554,7 +1633,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
                 tree, event, layout, cursor, renderer, clipboard, shell, viewport,
             );
             if self.front_exclusive || shell.is_event_captured() {
-                return;
+                break 'dispatch;
             }
             if over
                 && !cursor.is_levitating()
@@ -1565,6 +1644,41 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
             {
                 cursor = cursor.levitate();
             }
+        }
+        let Some(front_focus) = front_focus else {
+            return;
+        };
+        let (base, front) = layouts();
+        let mut base_focus = ScopeFocus::default();
+        self.children[0].as_widget_mut().operate(
+            &mut tree.children[0],
+            base,
+            renderer,
+            &mut base_focus,
+        );
+        let mut now = ScopeFocus::default();
+        self.children[1]
+            .as_widget_mut()
+            .operate(&mut tree.children[1], front, renderer, &mut now);
+        if base_focus.focused.is_some() {
+            self.children[0].as_widget_mut().operate(
+                &mut tree.children[0],
+                base,
+                renderer,
+                &mut operation::focusable::unfocus::<()>(),
+            );
+            shell.request_redraw();
+        }
+        // A press that took focus from the front, wherever it landed but on
+        // another of the front's controls, gives it back.
+        if let (Some(target), None) = (front_focus, now.focused) {
+            self.children[1].as_widget_mut().operate(
+                &mut tree.children[1],
+                front,
+                renderer,
+                &mut FocusNth { target, index: 0 },
+            );
+            shell.request_redraw();
         }
     }
     fn mouse_interaction(
@@ -2866,7 +2980,11 @@ enum Kind {
     Pressed(bool),
     KeyboardModal,
     UnclaimedKey,
-    FocusScope,
+    /// Keeps focus among its controls; a `form` only for Tab: see
+    /// [`form_focus_scope`].
+    FocusScope {
+        form: bool,
+    },
     SpacePresses,
     NotesInput,
     WindowInput {
@@ -3304,7 +3422,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed(_) => tree::Tag::of::<PressedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
-            Kind::FocusScope => tree::Tag::of::<FocusScopeTag>(),
+            Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
             Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
             Kind::RevealWidth { .. } => tree::Tag::of::<RevealWidthTag>(),
@@ -3616,7 +3734,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             );
             return;
         }
-        if matches!(self.kind, Kind::FocusScope) && is_held_activation(event) {
+        if matches!(self.kind, Kind::FocusScope { form: false }) && is_held_activation(event) {
             // A held Enter or Space would answer every question it meets,
             // including the next one a queue of closes opens.
             shell.capture_event();
@@ -3686,9 +3804,9 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             }
             return;
         }
-        if matches!(self.kind, Kind::FocusScope) {
+        if let Kind::FocusScope { form } = self.kind {
             if !shell.is_event_captured()
-                && let Some(backwards) = scope_step(event)
+                && let Some(backwards) = scope_step(event).filter(|_| !form || is_tab(event))
             {
                 let mut focus = ScopeFocus::default();
                 self.content.as_widget_mut().operate(
@@ -3714,7 +3832,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 }
                 // Even with nothing to focus, the key stays in the dialog.
                 shell.capture_event();
-            } else if !shell.is_event_captured() && is_typed_text(event) {
+            } else if !form && !shell.is_event_captured() && is_typed_text(event) {
                 // Text no control took was meant for whatever had the
                 // keyboard before the question appeared. Whoever is still
                 // typing hasn't read it, so the Enter that ends their line
@@ -3731,7 +3849,8 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 );
                 shell.request_redraw();
                 shell.capture_event();
-            } else if !shell.is_event_captured()
+            } else if !form
+                && !shell.is_event_captured()
                 && let Some(enter) = space_as_enter(event)
             {
                 // Buttons here answer only Enter. Space, which every
@@ -6138,6 +6257,126 @@ mod tests {
                     &renderer,
                 ),
                 expected
+            );
+        }
+    }
+
+    /// The controls holding keyboard focus in a harness's view, by ID.
+    fn focused_controls(tips: &mut Tips<'_>) -> Vec<Id> {
+        struct Focused(Vec<Id>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                _bounds: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0.extend(id.cloned());
+                }
+            }
+        }
+        let mut focused = Focused(Vec::new());
+        tips.operate(&mut focused);
+        focused.0
+    }
+
+    /// Tab and Shift+Tab wrap within a form scope rather than reaching the
+    /// controls behind it, while the arrows stay with whatever is focused,
+    /// as they would in a text field (#7381).
+    #[test]
+    fn a_form_scope_keeps_tab_inside_and_leaves_the_arrows_alone() {
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key::Named};
+        let field = |name: &'static str| {
+            widget::text_input("", "")
+                .id(Id::new(name))
+                .on_input(|_| 0u8)
+        };
+        let button =
+            |name: &'static str| widget::button::text(name).id(Id::new(name)).on_press(1u8);
+        let mut tips = Tips::new(widget::column::with_children(vec![
+            button("form-scope.behind").into(),
+            form_focus_scope(widget::column::with_children(vec![
+                field("form-scope.field").into(),
+                button("form-scope.run").into(),
+            ])),
+        ]));
+        tips.focus("form-scope.run");
+        tips.key(Named::Tab);
+        assert_eq!(
+            focused_controls(&mut tips),
+            [Id::new("form-scope.field")],
+            "Tab past the last control wraps to the first"
+        );
+        let shift_tab = |modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(Named::Tab),
+                modified_key: Key::Named(Named::Tab),
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Tab),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        tips.send(shift_tab(Modifiers::SHIFT));
+        assert_eq!(
+            focused_controls(&mut tips),
+            [Id::new("form-scope.run")],
+            "Shift+Tab before the first control wraps to the last"
+        );
+        tips.key(Named::ArrowRight);
+        tips.key(Named::ArrowLeft);
+        assert_eq!(
+            focused_controls(&mut tips),
+            [Id::new("form-scope.run")],
+            "the arrows move no focus in a form"
+        );
+    }
+
+    /// While the front of a layer holds focus, as the open palette does, a
+    /// press on a field beneath it leaves the front's field focused; without
+    /// it, the press gives the field beneath the caret (#7381).
+    #[test]
+    fn a_press_beneath_a_focus_holding_layer_leaves_the_front_its_focus() {
+        for holds_focus in [true, false] {
+            let mut tips = Tips::new(focus_holding_layer(
+                widget::column::with_children(vec![
+                    widget::text_input("", "")
+                        .id(Id::new("holding.find"))
+                        .on_input(|_| 0u8)
+                        .into(),
+                ])
+                .into(),
+                // The front's field lies below the one beneath it.
+                widget::container(
+                    widget::text_input("", "")
+                        .id(Id::new("holding.query"))
+                        .on_input(|_| 0u8),
+                )
+                .padding([100, 0, 0, 0])
+                .into(),
+                holds_focus,
+            ));
+            tips.focus("holding.query");
+            tips.point(Point::new(300.0, 10.0));
+            tips.send(Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            )));
+            tips.send(Event::Mouse(mouse::Event::ButtonReleased(
+                mouse::Button::Left,
+            )));
+            assert_eq!(
+                focused_controls(&mut tips),
+                [Id::new(if holds_focus {
+                    "holding.query"
+                } else {
+                    "holding.find"
+                })],
+                "holds focus: {holds_focus}"
             );
         }
     }

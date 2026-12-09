@@ -659,3 +659,107 @@ fn shift_enter_on_a_focused_row_edits_its_command_instead_of_running_it() {
     );
     assert_eq!(flow(&app).command.id, triage.id);
 }
+
+/// Tab from the run page's last control wraps to its first, and Shift+Tab
+/// back, rather than reaching a control in the window behind the palette,
+/// which would answer Enter while the page stays open (#7381).
+#[test]
+fn tab_keeps_to_the_run_page() {
+    use iced::{
+        Size,
+        advanced::{
+            clipboard,
+            widget::{Operation, operation, operation::Outcome},
+        },
+        futures::{StreamExt, executor::block_on},
+        mouse,
+        runtime::user_interface::{Cache, UserInterface},
+    };
+
+    /// The run page's focusable controls in order, and the focused one.
+    #[derive(Default)]
+    struct Controls {
+        ids: Vec<widget::Id>,
+        focused: Option<widget::Id>,
+    }
+    impl Operation for Controls {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            let Some(id) = id else { return };
+            if state.is_focused() {
+                self.focused = Some(id.clone());
+            }
+            if state.is_focus_stop() || state.is_focused() {
+                self.ids.push(id.clone());
+            }
+        }
+    }
+
+    let triage = summary("Triage", Accepts::Nothing, Some("Focus"));
+    let mut app = app_with(vec![triage.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    let _ = app.update_palette(super::super::Action::Run(MessageBox(Box::new(
+        Message::Palette(super::super::Action::SavedCommand(Action::Choose(
+            triage.id,
+        ))),
+    ))));
+    assert!(matches!(flow(&app).stage, Stage::Asking(_)));
+
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        app.palette_surface().expect("the run page is open"),
+        Size::new(800.0, 600.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut controls = Controls::default();
+    ui.operate(&renderer, &mut controls);
+    let (first, last) = match controls.ids.as_slice() {
+        [first, .., last] => (first.clone(), last.clone()),
+        ids => panic!("the run page has a field and a button: {ids:?}"),
+    };
+    let mut stream =
+        iced::runtime::task::into_stream(iced::widget::operation::focus::<Message>(last.clone()))
+            .expect("a focus operation");
+    while let Some(action) = block_on(stream.next()) {
+        if let iced::runtime::Action::Widget(mut operation) = action {
+            loop {
+                ui.operate(&renderer, operation.as_mut());
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+    let mut press = |shift| {
+        let tab = crate::app::tests::KeyPress::named(keyboard::key::Named::Tab)
+            .code(keyboard::key::Code::Tab)
+            .shift(shift)
+            .event();
+        let (_, statuses) = ui.update(
+            &[iced::Event::Keyboard(tab)],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            statuses,
+            [iced::event::Status::Captured],
+            "the shell's traversal never sees the Tab"
+        );
+        let mut controls = Controls::default();
+        ui.operate(&renderer, &mut controls);
+        controls.focused
+    };
+    assert_eq!(press(false), Some(first), "Tab wraps to the first control");
+    assert_eq!(press(true), Some(last), "Shift+Tab wraps to the last");
+}

@@ -833,7 +833,7 @@ impl Cagents {
     /// search field. Traversal would otherwise put focus on a row apart
     /// from the selection, so Enter and the key hints would describe
     /// different rows. A saved command's run page is a form, whose fields
-    /// and buttons Tab moves between.
+    /// and buttons Tab moves between, within the page: it is a focus scope.
     pub(super) fn palette_owns_keyboard(&self) -> bool {
         self.palette_records_keys()
             || (self.palette.query.is_some() && self.palette.command_run.is_none())

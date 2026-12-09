@@ -16955,3 +16955,20 @@ pub(in crate::app) fn task_focuses_from(
     runtime.shutdown_background();
     (asked.0, holder.0)
 }
+
+/// A pane's widget taking focus from a press beneath the open palette
+/// focuses no pane: the palette keeps the keyboard, and the pane that was
+/// focused stays so (#7381).
+#[test]
+fn a_pane_pressed_beneath_the_palette_takes_no_focus() {
+    let (mut app, ids) = four_terminals();
+    drop(app.update(Message::FocusCard(ids[0])));
+    assert_eq!(app.workspace.focused(), Some(ids[0]));
+    drop(app.update(Message::Palette(palette_ui::Action::Open)));
+    drop(app.update(Message::PaneWidgetFocused(ids[2])));
+    assert_eq!(app.workspace.focused(), Some(ids[0]));
+    assert!(app.palette.is_open());
+    drop(app.update(Message::Palette(palette_ui::Action::Close)));
+    drop(app.update(Message::PaneWidgetFocused(ids[2])));
+    assert_eq!(app.workspace.focused(), Some(ids[2]));
+}
