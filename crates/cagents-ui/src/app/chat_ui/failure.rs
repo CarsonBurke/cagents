@@ -871,52 +871,62 @@ impl State {
             let reports_limit = detail_failure
                 .as_ref()
                 .is_some_and(|failure| failure.kind == FailureKind::AccountLimit);
-            if child.status == chat::ToolStatus::Failed
-                || (child.status == chat::ToolStatus::Running
-                    && child.waiting
-                    && detail_failure.is_some())
-                // Providers can report a live child limit without setting
-                // the flag for waiting on human input.
-                || (reports_limit && reported.is_some())
-            {
-                // A bare status line such as "Turn failed" names no cause of
-                // its own. While the latest proven error is still the child's
-                // last item, nothing after it can be that cause: one failure.
-                let explained = latest.as_ref().and_then(|(_, _, id)| {
-                    (detail_failure.is_none()
-                        && child.items.last().is_some_and(|last| last.id == *id))
-                    .then(|| Source::ChildItem(child.id.clone(), (*id).to_owned()))
-                });
-                if let Some(cause) = explained
-                    && let Some(incident) = state
-                        .incidents
-                        .iter_mut()
-                        .find(|incident| incident.sources.contains(&cause))
-                {
-                    incident.sources.push(Source::ChildDetail(child.id.clone()));
-                    continue;
-                }
-                let context = if let Some((context, _, _)) = reported {
-                    context.clone()
-                } else if reports_limit {
-                    child_context.clone()
-                } else {
-                    format!("{child_context}:child:{}:detail", child.id)
-                };
-                if let Some(detail) = state.push(
-                    provider,
-                    &child.detail,
-                    Source::ChildDetail(child.id.clone()),
-                    false,
-                    &context,
-                ) && child.is_live()
-                    && reports_limit
-                {
+            let mut mark_live = |key: String| {
+                if child.is_live() && reports_limit {
                     live_child_limits
-                        .entry(detail.key)
+                        .entry(key)
                         .or_default()
                         .insert(child.id.clone());
                 }
+            };
+            if !(child.status == chat::ToolStatus::Failed
+                || (child.status == chat::ToolStatus::Running
+                    && child.waiting
+                    && detail_failure.is_some()))
+            {
+                // Providers can report a live child limit without setting the
+                // flag for waiting on human input. Its proven item already
+                // holds the notice; the detail only says it is still live, so
+                // it joins no sources and leaves confirmed-reset evidence as is.
+                if reports_limit
+                    && let Some((context, _, _)) = reported
+                    && let Some(meta) = Self::metadata(provider, &child.detail, false, context)
+                {
+                    mark_live(meta.key);
+                }
+                continue;
+            }
+            // A bare status line such as "Turn failed" names no cause of
+            // its own. While the latest proven error is still the child's
+            // last item, nothing after it can be that cause: one failure.
+            let explained = latest.as_ref().and_then(|(_, _, id)| {
+                (detail_failure.is_none() && child.items.last().is_some_and(|last| last.id == *id))
+                    .then(|| Source::ChildItem(child.id.clone(), (*id).to_owned()))
+            });
+            if let Some(cause) = explained
+                && let Some(incident) = state
+                    .incidents
+                    .iter_mut()
+                    .find(|incident| incident.sources.contains(&cause))
+            {
+                incident.sources.push(Source::ChildDetail(child.id.clone()));
+                continue;
+            }
+            let context = if let Some((context, _, _)) = reported {
+                context.clone()
+            } else if reports_limit {
+                child_context.clone()
+            } else {
+                format!("{child_context}:child:{}:detail", child.id)
+            };
+            if let Some(detail) = state.push(
+                provider,
+                &child.detail,
+                Source::ChildDetail(child.id.clone()),
+                false,
+                &context,
+            ) {
+                mark_live(detail.key);
             }
         }
 
@@ -2210,6 +2220,13 @@ mod tests {
         assert!(!runtime.failure_ui.active_account_limit());
         assert_eq!(runtime.failure_ui.incidents.len(), 1);
         let key = runtime.failure_ui.incidents[0].key.clone();
+        // The live report adds no evidence of its own, so a later publication
+        // keeps a confirmed reset for this incident.
+        let evidence = runtime.failure_ui.incidents[0].reset_sources.clone();
+        publish_runtime(&mut runtime, &handle, |snapshot| {
+            snapshot.subagents = vec![child.clone()];
+        });
+        assert_eq!(runtime.failure_ui.incidents[0].reset_sources, evidence);
         let muted = HeadingMark::Muted(Icon::UsageLimit);
         assert_eq!(
             runtime.timeline_notice_mark(&runtime.failure_ui.incidents[0], false),
