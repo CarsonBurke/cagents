@@ -4544,7 +4544,10 @@ pub enum Message {
     #[cfg(feature = "integrated-browser")]
     BrowserImport(browser_import_ui::Action),
     #[cfg(feature = "integrated-browser")]
-    BrowserMenu(browser_menu::Action),
+    BrowserMenu {
+        popup: window::Id,
+        action: browser_menu::Action,
+    },
     #[cfg(feature = "integrated-browser")]
     ChromePopup(chrome_popup::Action),
     #[cfg(feature = "integrated-browser")]
@@ -21349,7 +21352,7 @@ impl Cagents {
             #[cfg(feature = "integrated-browser")]
             Message::BrowserImport(action) => self.update_browser_import(action),
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserMenu(action) => self.update_browser_menu(action),
+            Message::BrowserMenu { popup, action } => self.update_browser_menu(popup, action),
             #[cfg(feature = "integrated-browser")]
             Message::ChromePopup(action) => self.update_chrome_popup(action),
             #[cfg(feature = "integrated-browser")]
