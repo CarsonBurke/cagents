@@ -1,0 +1,13 @@
+{
+  "cagents": {
+    "SessionStart": [
+      { "type": "command", "command": "./deliver SessionStart", "timeout": 10 }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "./deliver PreInvocation", "timeout": 10 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "./deliver Stop", "timeout": 10 }
+    ]
+  }
+}

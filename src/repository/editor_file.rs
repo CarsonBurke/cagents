@@ -22,6 +22,9 @@ pub const MAX_FOLLOWED_LINKS: usize = 40;
 /// base64 in JSON it is under 5.4 MiB, well inside one device reply.
 pub const FILE_PART_BYTES: usize = 4 * 1024 * 1024;
 
+/// Files above this size are never loaded into an editable buffer.
+pub const MAX_EDITABLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Why a symbolic link was presented instead of followed.
 ///
 /// A link is followed only while everything it names stays inside the

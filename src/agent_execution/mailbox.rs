@@ -150,7 +150,7 @@ pub struct Message {
 }
 
 /// How a sent message will reach its recipient.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Reach {
     /// A live conversation receives it as a prompt once it is idle.
     Conversation,
@@ -158,6 +158,47 @@ pub enum Reach {
     Inbox,
     /// No session of the lineage runs; the next one to start receives it.
     Offline,
+    /// A session in a terminal whose provider has shown that it runs the hook
+    /// cagents installs for it: the hook gives the agent the message before
+    /// its next step, or with `cagents inbox` it reads it sooner.
+    Hooked,
+}
+
+/// As derived, except that a client from before `Hooked` was added is sent
+/// `Inbox`, which says the message waits in the session's inbox.
+impl Serialize for Reach {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let reach = match self {
+            Self::Hooked
+                if crate::terminal_ipc::encoding_before(crate::terminal_ipc::TERMINAL_HOOKS) =>
+            {
+                Self::Inbox
+            }
+            reach => *reach,
+        };
+        let name = match reach {
+            Self::Conversation => "Conversation",
+            Self::Inbox => "Inbox",
+            Self::Offline => "Offline",
+            Self::Hooked => "Hooked",
+        };
+        serializer.serialize_unit_variant("Reach", reach as u32, name)
+    }
+}
+
+/// A provider's hook in a terminal session, run before the agent's next step,
+/// asking for the messages waiting for that session. Its call is also the
+/// proof that the provider runs the hook. The daemon finds the provider's
+/// process among the hook's ancestors, and accepts it only as the terminal's
+/// own agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hook {
+    pub provider: crate::agent::Provider,
+    /// Until when, in milliseconds since the epoch, the hook can still give
+    /// the agent what it takes. The daemon hands nothing over after it, as
+    /// the hook has stopped waiting. `None` only proves the hook, as at a
+    /// session's start, when no turn could take a message yet.
+    pub take_until_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -13118,6 +13118,9 @@ impl Cagents {
             "Retry"
         };
         let waiting_for_chat_start = self.failed_card_retry_waits_for_workspace(id);
+        let fresh_waits_for_registry = matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)))
+            && self.fresh_conversation_waits_for_registry(id)
+            && self.chat_offers_fresh_conversation(id);
         let content: Element<'a, Message> = if let Some(view) = self.saved_terminal_view(id) {
             view
         } else {
@@ -13522,7 +13525,8 @@ impl Cagents {
                         },
                         self.account_recovery_controls(id)
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
-                        waiting_for_chat_start.then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
+                        (waiting_for_chat_start || fresh_waits_for_registry)
+                            .then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
                             .or_else(|| self.blocked_failure_guidance(id))
                             .filter(|guidance| !guidance.is_empty())
                             .or_else(|| self.chat_capacity_guidance(id).map(str::to_owned))
@@ -13640,10 +13644,11 @@ impl Cagents {
                                     button(&controls, "Start a new conversation")
                                         .id(card_control_id(id, "chat.fresh"))
                                         .name("Start a new conversation")
-                                        // Close owns the card until it settles.
-                                        .on_press_maybe((!closing).then_some(Message::ChatUi(
-                                            chat_ui::Action::StartFresh(id),
-                                        )))
+                                        .on_press_maybe(
+                                            (!closing && !fresh_waits_for_registry).then_some(
+                                                Message::ChatUi(chat_ui::Action::StartFresh(id)),
+                                            ),
+                                        )
                                         .into(),
                                 );
                             }

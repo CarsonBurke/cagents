@@ -862,15 +862,21 @@ is set, as for a lock used as a mutex). A build takes extra shares only when
 they complete what it needs. The incoming peak estimate plus the unspent
 reservations for other admitted builds must fit in `MemAvailable` less
 8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
-over 10 seconds) must be at most 1%. The slice credits each scope's
-`memory.current`. The host credits unreclaimable memory because
-`MemAvailable` already treats reclaimable cache as available. The estimate uses the maximum recent
-kernel `memory.peak` for the same command kind and share count with 25%
-headroom, at least 2 GiB per share. Idle builds, combined doctests and
-commands with fewer than six recent observations reserve 4 GiB per share.
-The extra
-shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,
-it throttles builds whose peaks coincide after all.
+over 10 seconds) must be at most 1%. Both limits leave out reclaimable
+cache: `MemAvailable` already counts it as available, and the slice's charge
+counts its inactive page cache only up to what the cache trimmer below
+keeps, 3 GiB, since the trimmer drops the rest as builds need it. So
+each admitted build is credited only with the memory reclaim cannot free,
+and the estimate measures the same: the maximum recent peak, for the same
+command kind and share count, of what reclaim could not free in a build's
+scope, swap included, sampled every quarter second, with 25% headroom and at
+least 2 GiB per share. The kernel's `memory.peak` would also count the page
+cache a build's outputs fill, gigabytes for a compile of the `cagents` crate,
+which overstated builds' needs until no extra share could be admitted. Idle
+builds, combined doctests and commands with fewer than six recent
+observations reserve 4 GiB per share. The extra shares overcommit the
+slice's `MemoryHigh`, below: where builds run in scopes, it throttles builds
+whose peaks coincide after all.
 
 The main sentinel tries background checks, bisection and tests at idle CPU
 priority with private Cargo jobs and opportunistic memory admission. On a
@@ -1136,7 +1142,12 @@ Environment=PATH=%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/
 The user manager's default `PATH` has no mise shims, and without them the
 host and daemon lanes fail in `ghostty-vt-sys`'s build script because it can't
 find Zig. Adjust the shim directory if mise keeps its data elsewhere, or set
-`Environment=ZIG=` to a Zig 0.17.1 executable instead.
+`Environment=ZIG=` to a Zig 0.17.1 executable instead. Nor does it have
+rustup's proxies, so the sentinel puts `$CARGO_HOME/bin` (by default
+`~/.cargo/bin`) first on its `PATH` itself whenever rustup is there. Without
+that it would check main with whatever Cargo the system installs, not the
+toolchain `rust-toolchain.toml` pins, and could not build the executables
+native evidence takes its Before side from, so every Before would compile.
 
 Put this in `~/.config/systemd/user/cagents-main-sentinel.timer`:
 

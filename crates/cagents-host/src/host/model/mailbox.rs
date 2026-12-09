@@ -938,6 +938,42 @@ impl Registry {
         })
     }
 
+    /// Settles the eligible `ids` as given to `session` at once, with no
+    /// claim left to answer for, and returns them in the order given. A
+    /// provider's hook hands what it is given to its agent with no answer to
+    /// wait for, so a message it took is never given again, even if the
+    /// daemon stops meanwhile.
+    pub(crate) fn hand_messages_to_hook(
+        &mut self,
+        ids: &[MessageId],
+        session: TerminalId,
+        now: u64,
+    ) -> Result<Vec<MessageId>, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut settled = Vec::with_capacity(ids.len());
+        {
+            let mut update = prepare_delivery_claim(&tx).map_err(|error| error.to_string())?;
+            let session = session.to_string();
+            for id in ids {
+                if update
+                    .execute(rusqlite::named_params! {
+                        ":id": id.to_string(), ":session": session, ":now": now as i64,
+                        ":claim": rusqlite::types::Null,
+                    })
+                    .map_err(|error| error.to_string())?
+                    == 1
+                {
+                    settled.push(*id);
+                }
+            }
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(settled)
+    }
+
     /// Settles this hand-over alone. An inbox receipt or a newer hand-over
     /// may have superseded it while the conversation was answering.
     pub(crate) fn settle_conversation_claim(
@@ -1315,6 +1351,36 @@ mod tests {
         let store = Registry::at(&path).unwrap();
         assert!(store.message(feedback.id).unwrap().is_none());
         assert!(store.message(ordinary.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_hook_takes_each_message_once_and_no_recovery_gives_it_again() {
+        let (mut store, _directory) = registry();
+        let session = TerminalId::new();
+        let lineage = Lineage(session);
+        let first = message(Party::user(), party(lineage), 1);
+        let second = message(Party::user(), party(lineage), 2);
+        store.post_message(&first).unwrap();
+        store.post_message(&second).unwrap();
+        let ids = [first.id, second.id];
+        assert_eq!(store.hand_messages_to_hook(&ids, session, 3).unwrap(), ids);
+        // A second hook, or the courier, finds nothing left to give.
+        assert!(
+            store
+                .hand_messages_to_hook(&ids, session, 4)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.deliverable_to(lineage, 4).unwrap().is_empty());
+        // Nothing claims them, so a daemon's restart leaves them given.
+        store
+            .recover_conversation_claims(uuid::Uuid::new_v4())
+            .unwrap();
+        for id in ids {
+            let delivered = store.message(id).unwrap().unwrap();
+            assert_eq!(delivered.state, State::Delivered);
+            assert_eq!(delivered.to.session, Some(session));
+        }
     }
 
     #[test]

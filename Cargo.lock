@@ -1467,6 +1467,7 @@ dependencies = [
  "aes-gcm",
  "ashpd 0.12.3",
  "base64 0.22.1",
+ "blake3",
  "cagents",
  "cagents-chat-host",
  "cagents-conversation-history",
