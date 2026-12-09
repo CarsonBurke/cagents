@@ -591,3 +591,42 @@ fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_no
     drop(app.handle_chat_ui(open));
     assert!(app.stored_image_opens.contains_key(&digest));
 }
+
+/// A preview whose stored copy couldn't be read says so and offers no other
+/// app, until the picture is read again.
+#[test]
+fn a_preview_whose_stored_copy_was_unreadable_offers_no_other_app_until_read_again() {
+    let item = image("unreadable-image", 37);
+    let ItemContent::Image {
+        reference: Some(reference),
+        ..
+    } = &item.content
+    else {
+        unreachable!()
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    runtime.visible.store(true, Ordering::Relaxed);
+    images::sync(&mut runtime);
+    let source = runtime.cache[&item.id]
+        .image_source
+        .clone()
+        .expect("a visible recent attachment is read");
+    let attempt = runtime.cache[&item.id].image_attempt;
+    images::complete(
+        &mut runtime,
+        &source,
+        attempt,
+        images::missing_for_test(reference),
+    );
+    let cached = &runtime.cache[&item.id];
+    assert!(cached.image_unavailable && cached.image_unreadable);
+    assert!(
+        cached
+            .image_error
+            .as_deref()
+            .is_some_and(|error| error.contains("stored copy is missing"))
+    );
+    assert!(!images::openable(&item, cached));
+    images::request(&mut runtime, &item.id);
+    assert!(!runtime.cache[&item.id].image_unreadable);
+}

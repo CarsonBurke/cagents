@@ -2445,10 +2445,12 @@ impl Cagents {
 
 /// Whether the picture `item` shows, whose preview couldn't be drawn, can
 /// be opened in another app: the app stores it, and its stored copy was
-/// read, so only drawing it here failed.
+/// read, so only drawing it here failed. A read that never finished says
+/// nothing of the copy and leaves no error.
 pub(super) fn openable(item: &chat::Item, cached: &CachedItem) -> bool {
     cached.image_unavailable
         && !cached.image_unreadable
+        && cached.image_error.is_some()
         && matches!(
             item.content,
             ItemContent::Image {
@@ -2558,6 +2560,16 @@ impl Runtime {
             ),
         )
     }
+}
+
+/// What reading the stored copy `reference` names finds when it is gone.
+#[cfg(test)]
+pub(super) fn missing_for_test(reference: &chat::ImageReference) -> Viewed {
+    Viewed::Unreadable(Unreadable {
+        label: reference.label(),
+        cause: Cause::Store(ReadErrorKind::Missing, None),
+        detail: String::new(),
+    })
 }
 
 #[cfg(test)]

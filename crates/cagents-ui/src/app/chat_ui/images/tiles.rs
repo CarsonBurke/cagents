@@ -179,15 +179,11 @@ impl Runtime {
                     label.clone(),
                 ),
                 // Its stored copy was read; only drawing it here failed, so
-                // the tile opens it in another app instead.
+                // the tile opens the viewer, which offers another app and
+                // keeps the gallery's arrows.
                 Some((cached, None)) if super::openable(item, cached) => (
-                    widget::column::with_children(vec![
-                        design::caption("Preview unavailable").into(),
-                        design::caption("Open in another app").into(),
-                    ])
-                    .align_x(iced::Alignment::Center)
-                    .into(),
-                    Some(Action::OpenImageExternally(self.target, owner.clone())),
+                    design::caption("Preview unavailable").into(),
+                    Some(Action::OpenImage(self.target, owner.clone())),
                     cached.image_error.clone().unwrap_or_else(|| label.clone()),
                 ),
                 Some((cached, None)) if cached.image_unavailable => (
@@ -223,10 +219,10 @@ impl Runtime {
             ));
         // A tile that loads rather than opens says so to assistive
         // technology as it does on screen.
-        let name = match press {
-            Some(Action::LoadImage(..)) => tip.clone(),
-            Some(Action::OpenImageExternally(..)) => format!("Open {label} in another app"),
-            _ => label,
+        let name = if matches!(press, Some(Action::LoadImage(..))) {
+            tip.clone()
+        } else {
+            label
         };
         let tile = crate::interaction::a11y_target(
             widget::button::custom(frame)
