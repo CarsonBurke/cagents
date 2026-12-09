@@ -12638,7 +12638,7 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
             .pending_clipboard()
             .unwrap(),
     );
-    drop(app.update(Message::ChatUi(Action::PastedImage(clipboard, None))));
+    drop(app.update(Message::ChatUi(Action::PastedImage(clipboard, Ok(None)))));
     let paste = attachment_inserts::Work::from_pending(
         chat_runtime(&app, card)
             .attachment_inserts
@@ -23413,10 +23413,9 @@ fn draft_account_selection_keeps_an_already_queued_first_message() {
         uuid::Uuid::new_v4(),
         runtime.session.launch.recipe.working_directory.clone(),
     );
-    let (reason, note) = app
-        .select_chat_draft_account(target, &account, true)
-        .err()
-        .expect("an already queued message prevents an account change");
+    let Err((reason, note)) = app.select_chat_draft_account(target, &account, true) else {
+        panic!("an already queued message prevents an account change");
+    };
     assert_eq!(reason, SendRefusal::FirstMessagePending);
     assert_eq!(note, FIRST_MESSAGE_PENDING);
     assert!(chat_runtime(&app, card).queued.is_some());
