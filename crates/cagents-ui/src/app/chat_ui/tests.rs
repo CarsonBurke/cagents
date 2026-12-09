@@ -4163,12 +4163,6 @@ fn a_reader_resting_at_a_held_windows_end_follows_the_conversation_again() {
         republish(&handle, |_| {});
         drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
         assert!(chat_runtime(&app, card).commands.is_idle());
-        // The layout brings the reader to the end, which the view shares
-        // without a model update.
-        chat_runtime(&app, card)
-            .observed_scroll
-            .borrow_mut()
-            .insert(None, scroll(20_600.0));
         republish(&handle, |snapshot| {
             if dropped {
                 snapshot.has_later = true;
@@ -4176,7 +4170,8 @@ fn a_reader_resting_at_a_held_windows_end_follows_the_conversation_again() {
             }
         });
         drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
-        // Its new layout is what places the reader at the end.
+        // The settled layout brings the reader to the end, without a model
+        // update or a gesture.
         let runtime = chat_runtime(&app, card);
         runtime.observed_scroll.borrow_mut().insert(
             None,
