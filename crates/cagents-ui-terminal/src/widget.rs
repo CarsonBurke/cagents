@@ -1144,6 +1144,10 @@ struct WidgetState {
     /// Keys still down whose press this widget sent the child, which are the
     /// ones whose repeats are the child's too.
     child_keys: Vec<keyboard::key::Physical>,
+    /// Ctrl+V presses held back for an image paste. Their owner sends one on
+    /// as a whole keystroke when there is no image, so the release is
+    /// swallowed here rather than reaching the child ahead of its press.
+    image_keys: Vec<keyboard::key::Physical>,
     /// The screen the selection was made against, so that switching to or from
     /// the alternate screen drops it.
     alternate_screen: bool,
@@ -1173,7 +1177,8 @@ pub enum ImagePaste {
     WithoutText,
     /// Ctrl+V, held back from a line-editing program that reads its own
     /// clipboard for an image there but can't reach this computer's. The owner
-    /// sends the key on unchanged when the clipboard holds no image.
+    /// sends it on, a whole keystroke whose release the terminal kept, when
+    /// the clipboard holds no image.
     Key(KeyInput),
 }
 
@@ -2737,7 +2742,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 {
                     tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.terminal_identity,
                         stage = "image_paste_key", outcome = "held");
-                    shell.publish(callback(ImagePaste::Key(input)));
+                    if !state.image_keys.contains(physical_key) {
+                        state.image_keys.push(*physical_key);
+                    }
+                    shell.publish(callback(ImagePaste::Key(KeyInput {
+                        action: KeyAction::Tap,
+                        ..input
+                    })));
                     shell.capture_event();
                     return;
                 }
@@ -2777,6 +2788,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     return;
                 }
                 if clipboard_chord(key, *physical_key, *modifiers).is_some() {
+                    shell.capture_event();
+                    return;
+                }
+                if let Some(index) = state.image_keys.iter().position(|key| key == physical_key) {
+                    state.image_keys.swap_remove(index);
                     shell.capture_event();
                     return;
                 }

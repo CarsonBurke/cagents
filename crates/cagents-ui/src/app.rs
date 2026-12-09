@@ -469,8 +469,9 @@ enum NoticeKey {
     TerminalStart(CardId),
     /// Restoring this card from the window's saved state at startup.
     CardRestore(CardId),
-    /// Sending a pasted image or dropped files to this terminal's device.
-    TerminalTransfer(CardId),
+    /// Sending a pasted image or dropped files to a terminal's device: one
+    /// key per transfer, so the first to finish withdraws only its own.
+    TerminalTransfer(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
     /// A locally closed worktree pane whose shared close can be retried.

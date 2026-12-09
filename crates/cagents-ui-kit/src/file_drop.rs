@@ -422,9 +422,10 @@ impl Dropped {
         self.insertion_reaching(spelling, None)
     }
 
-    /// The text to insert for this drop into a pane that runs on another
-    /// computer: as [`Self::insertion`], but a file on this computer is left
-    /// out, by name, rather than inserted as a path that computer can't open.
+    /// The text to insert for this drop into a conversation that runs on
+    /// another computer: as [`Self::insertion`], but a file on this computer is
+    /// left out, by name, rather than inserted as a path that computer can't
+    /// open. A device's terminal is sent the files instead.
     /// `reason` completes the note naming them, in the pane's own terms.
     pub fn insertion_elsewhere(&self, spelling: Spelling, reason: &'static str) -> Insertion {
         self.insertion_reaching(spelling, Some(reason))

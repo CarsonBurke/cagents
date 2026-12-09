@@ -24,6 +24,8 @@ pub struct Target {
     card: CardId,
     terminal: TerminalId,
     execution: Option<uuid::Uuid>,
+    /// This transfer among any others under way, for its notice.
+    transfer: uuid::Uuid,
 }
 
 #[derive(Clone, Debug)]
@@ -46,9 +48,12 @@ pub enum Action {
 }
 
 impl Action {
-    /// Only the gesture is the person's; a reply finishes work they began.
+    /// Only a paste gesture is the person's; a reply finishes work they
+    /// began. A held Ctrl+V is let through even so: it was pressed before
+    /// any dialog opened, and the key is owed to the terminal's program if
+    /// the clipboard holds no image.
     pub(super) fn is_user_action(&self) -> bool {
-        matches!(self, Self::Requested(..))
+        matches!(self, Self::Requested(_, ImagePaste::WithoutText))
     }
 }
 
@@ -62,6 +67,7 @@ impl Cagents {
                 card,
                 terminal: handle.terminal_id(),
                 execution: handle.execution_instance(),
+                transfer: uuid::Uuid::new_v4(),
             }
         })
     }
@@ -72,7 +78,8 @@ impl Cagents {
         let Some(CardRuntime::Terminal(handle)) = self.cards.get(&target.card) else {
             return None;
         };
-        (current == target).then_some(handle)
+        (current.terminal == target.terminal && current.execution == target.execution)
+            .then_some(handle)
     }
 
     pub(super) fn handle_terminal_transfer(&mut self, action: Action) -> Task<Message> {
@@ -115,7 +122,7 @@ impl Cagents {
                 if self.transfer_terminal(target).is_none() {
                     return Task::none();
                 }
-                self.announce_transfer(target.card, "the pasted image");
+                self.announce_transfer(target, "the pasted image");
                 transfer_task(target, move || {
                     let path = clipboard_image::stage_for_terminal(&image)?;
                     Ok((
@@ -129,7 +136,7 @@ impl Cagents {
                 result,
                 note,
             } => {
-                self.resolve_notice(NoticeKey::TerminalTransfer(target.card));
+                self.resolve_notice(NoticeKey::TerminalTransfer(target.transfer));
                 let text = match result {
                     Ok(text) => text,
                     Err(error) => {
@@ -170,7 +177,7 @@ impl Cagents {
             .filter(|item| matches!(item, Item::File(_)))
             .count();
         self.announce_transfer(
-            card,
+            target,
             if files == 1 {
                 "the dropped file"
             } else {
@@ -199,13 +206,16 @@ impl Cagents {
 
     /// A device copy can take a while on a slow connection, so the window
     /// says what it is waiting for until the paste lands.
-    fn announce_transfer(&mut self, card: CardId, what: &str) {
+    fn announce_transfer(&mut self, target: Target, what: &str) {
         let Some(device) = crate::device::selected() else {
             return;
         };
         self.status = Some(TransientNotice::progress(
-            NoticeKey::TerminalTransfer(card),
-            format!("Sending {what} to {}…", device.name),
+            NoticeKey::TerminalTransfer(target.transfer),
+            format!(
+                "Sending {what} to {}… Its path is pasted into the terminal when it arrives.",
+                device.name
+            ),
         ));
         self.report_status_notice();
     }

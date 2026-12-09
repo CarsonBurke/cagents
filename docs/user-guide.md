@@ -1639,9 +1639,10 @@ it, and provider session storage remains the source for resumed history.
   Terminal settings.
 - Pasting an image, such as a screenshot, keeps a copy of it and pastes the
   copy's path, which Claude Code and Codex attach as an image. In a device
-  window the copy is kept on the device, where the terminal runs, and
-  **Ctrl+V** in an agent CLI there pastes the image too, since the CLI can't
-  read this computer's clipboard itself. Files dropped on a device's terminal
+  window the copy is kept on the device, where the terminal runs. There
+  **Ctrl+V** at a command line, in an agent CLI or a shell, also pastes an
+  image on the clipboard, since the program can't read this computer's
+  clipboard itself; full-screen programs such as Vim keep their own Ctrl+V. Files dropped on a device's terminal
   are sent to the device the same way. Copies are kept for 30 days.
 - Drag over terminal output to select text, then press `Ctrl+Shift+C` to copy.
   Agent terminals keep ordinary clicks available to the CLI while drags select
