@@ -31,19 +31,50 @@ pub const MAX_STORED: usize = 4096;
 /// How long the device keeps a file it was sent.
 pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 
-/// The largest file `provider` takes from a device window.
-pub fn limit(provider: crate::agent::Provider) -> u64 {
-    crate::chat::AttachmentRules::for_provider(provider)
-        .max_file_bytes
-        .map_or(MAX_FILE_BYTES, |limit| limit.min(MAX_FILE_BYTES))
+/// A file sent to a terminal is limited by the device's upload store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    Chat(crate::agent::Provider),
+    #[cfg(any(feature = "ui", feature = "host"))]
+    Terminal,
 }
 
-/// Why a file is larger than `provider` takes from a device window.
-pub fn too_large(provider: crate::agent::Provider, name: &str) -> String {
-    format!(
-        "{name} is larger than the {} MiB this conversation can be sent.",
-        limit(provider) / (1024 * 1024)
-    )
+impl Rule {
+    fn limit(self) -> u64 {
+        match self {
+            Self::Chat(provider) => crate::chat::AttachmentRules::for_provider(provider)
+                .max_file_bytes
+                .map_or(MAX_FILE_BYTES, |limit| limit.min(MAX_FILE_BYTES)),
+            #[cfg(any(feature = "ui", feature = "host"))]
+            Self::Terminal => MAX_FILE_BYTES,
+        }
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    fn too_large(self, name: &str) -> String {
+        let mib = self.limit() / (1024 * 1024);
+        match self {
+            Self::Chat(_) => {
+                format!("{name} is larger than the {mib} MiB this conversation can be sent.")
+            }
+            Self::Terminal => {
+                format!("{name} exceeds the {mib} MiB limit for files sent to a terminal.")
+            }
+        }
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    fn retry(self) -> &'static str {
+        match self {
+            Self::Chat(_) => "Attach the file again.",
+            Self::Terminal => "Paste or drop the file again.",
+        }
+    }
+}
+
+/// The largest file `provider` takes from a device window.
+pub fn limit(provider: crate::agent::Provider) -> u64 {
+    Rule::Chat(provider).limit()
 }
 
 /// One part of a file on its way to the device.
@@ -61,6 +92,52 @@ pub struct FilePart {
     /// Where these bytes start in the file.
     pub offset: u64,
     pub bytes: Vec<u8>,
+}
+
+/// A terminal upload part on a connection that negotiated terminal file uploads.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalFilePart {
+    pub upload: uuid::Uuid,
+    pub name: String,
+    pub total: u64,
+    pub sha256: String,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl crate::terminal_ipc::named::Operation for TerminalFilePart {
+    const CAPABILITY: crate::terminal_ipc::capabilities::Capability =
+        crate::terminal_ipc::capabilities::Capability::DeviceTerminalFilePart;
+    type Reply = StagedFile;
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StagedFile {
+    pub received: u64,
+    pub path: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+impl TerminalFilePart {
+    pub fn legacy(self, provider: crate::agent::Provider) -> FilePart {
+        let Self {
+            upload,
+            name,
+            total,
+            sha256,
+            offset,
+            bytes,
+        } = self;
+        FilePart {
+            upload,
+            provider,
+            name,
+            total,
+            sha256,
+            offset,
+            bytes,
+        }
+    }
 }
 
 /// The name the device stores a file under: the last component of what it
@@ -81,11 +158,14 @@ fn stored_name(name: &str) -> String {
 }
 
 #[cfg(feature = "host")]
-pub use receive::{expire_idle, forget_connection, receive};
+pub use receive::{expire_idle, forget_connection, receive, receive_terminal};
 
 #[cfg(feature = "host")]
 mod receive {
-    use super::{FilePart, MAX_STORE_BYTES, MAX_STORED, PART_BYTES, RETENTION};
+    use super::{
+        FilePart, MAX_STORE_BYTES, MAX_STORED, PART_BYTES, RETENTION, Rule, StagedFile,
+        TerminalFilePart,
+    };
     use crate::fs_safety::{self, Root};
     use sha2::Digest;
     use std::{
@@ -108,12 +188,13 @@ mod receive {
     const STORE_DIRECTORY: &str = "chat-file-uploads";
     const PARTIAL: &str = ".partial";
 
-    const INTERRUPTED: &str = "The file transfer was interrupted. Attach the file again.";
-    fn full(store: &Path) -> String {
+    const INTERRUPTED: &str = "The file transfer was interrupted.";
+    fn full(store: &Path, rule: Rule) -> String {
         format!(
             "The device's store of files sent to it is full (2 GiB or 4096 files). Files are kept \
-             for 30 days; remove some from {} on the device, or wait, then attach this one again.",
-            store.display()
+             for 30 days. Remove some from {} on the device or wait. {}",
+            store.display(),
+            rule.retry()
         )
     }
 
@@ -227,7 +308,7 @@ mod receive {
     }
 
     struct Upload {
-        provider: crate::agent::Provider,
+        rule: Rule,
         name: String,
         total: u64,
         sha256: String,
@@ -295,7 +376,7 @@ mod receive {
         Ok(opened)
     }
 
-    fn malformed(part: &FilePart) -> bool {
+    fn malformed(part: &TerminalFilePart) -> bool {
         let end = part.offset.checked_add(part.bytes.len() as u64);
         part.bytes.is_empty()
             || part.bytes.len() > PART_BYTES
@@ -314,35 +395,68 @@ mod receive {
         connection: u64,
         part: FilePart,
     ) -> Result<crate::device_service::Reply, String> {
+        let FilePart {
+            upload,
+            provider,
+            name,
+            total,
+            sha256,
+            offset,
+            bytes,
+        } = part;
+        let StagedFile { received, path } = receive_with_rule(
+            connection,
+            Rule::Chat(provider),
+            TerminalFilePart {
+                upload,
+                name,
+                total,
+                sha256,
+                offset,
+                bytes,
+            },
+        )?;
+        Ok(crate::device_service::Reply::FileStaging {
+            received,
+            attachment: path.map(crate::chat::Attachment::file),
+        })
+    }
+
+    pub fn receive_terminal(connection: u64, part: TerminalFilePart) -> Result<StagedFile, String> {
+        receive_with_rule(connection, Rule::Terminal, part)
+    }
+
+    fn receive_with_rule(
+        connection: u64,
+        rule: Rule,
+        part: TerminalFilePart,
+    ) -> Result<StagedFile, String> {
         let key = (connection, part.upload);
-        let limit = super::limit(part.provider);
-        if part.total == 0 || part.total > limit {
+        let retry = rule.retry();
+        if part.total == 0 || part.total > rule.limit() {
             discard(key);
-            return Err(super::too_large(
-                part.provider,
-                &super::stored_name(&part.name),
-            ));
+            return Err(rule.too_large(&super::stored_name(&part.name)));
         }
         if malformed(&part) {
             discard(key);
-            return Err(
-                "The device couldn't read the file it was sent. Attach the file again.".into(),
-            );
+            return Err(format!(
+                "The device couldn't read the file it was sent. {retry}"
+            ));
         }
         let mut upload = if part.offset == 0 {
             discard(key);
-            begin(key, &part)?
+            begin(key, rule, &part)?
         } else {
-            take(key).ok_or(INTERRUPTED)?
+            take(key).ok_or_else(|| format!("{INTERRUPTED} {retry}"))?
         };
-        if upload.provider != part.provider
+        if upload.rule != rule
             || upload.name != part.name
             || upload.total != part.total
             || upload.sha256 != part.sha256
             || upload.written != part.offset
         {
             release(key);
-            return Err(INTERRUPTED.into());
+            return Err(format!("{INTERRUPTED} {retry}"));
         }
         // Written outside the lock, so other uploads go on meanwhile.
         let written = upload.file.write_all(&part.bytes).map_err(storage_error);
@@ -360,23 +474,23 @@ mod receive {
                 // Later parts only move an existing deadline forward.
                 crate::daemon::wake();
             }
-            return Ok(crate::device_service::Reply::FileStaging {
+            return Ok(StagedFile {
                 received,
-                attachment: None,
+                path: None,
             });
         }
         // The whole file stays reserved until it is in the store.
         let kept = finish(upload);
         release(key);
-        kept.map(|path| crate::device_service::Reply::FileStaging {
+        kept.map(|path| StagedFile {
             received: part.total,
-            attachment: Some(crate::chat::Attachment::file(path)),
+            path: Some(path),
         })
     }
 
     /// Starts an upload: checks the store has room for the whole file, and
     /// opens its partial file.
-    fn begin(key: Key, part: &FilePart) -> Result<Upload, String> {
+    fn begin(key: Key, rule: Rule, part: &TerminalFilePart) -> Result<Upload, String> {
         let store = store()?;
         // Walking the store happens before taking the lock, so other uploads'
         // parts don't wait on it. An upload keeps its reservation until its
@@ -385,7 +499,10 @@ mod receive {
         let mut uploads = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
         let uploads = uploads.get_or_insert_with(Uploads::default);
         if uploads.held.len() + uploads.busy.len() >= MAX_UPLOADS {
-            return Err("The device is already receiving other files. Wait for them to finish, then attach this one again.".into());
+            return Err(format!(
+                "The device is already receiving other files. Wait for them to finish. {}",
+                rule.retry()
+            ));
         }
         let reserved = uploads
             .held
@@ -396,13 +513,13 @@ mod receive {
         if files + uploads.held.len() + uploads.busy.len() >= MAX_STORED
             || bytes.saturating_add(reserved).saturating_add(part.total) > MAX_STORE_BYTES
         {
-            return Err(full(store.root.path()));
+            return Err(full(store.root.path(), rule));
         }
         let (file, temporary) =
             fs_safety::create_temporary_in(&store.partial, 0o600).map_err(storage_error)?;
         uploads.busy.insert(key, part.total);
         Ok(Upload {
-            provider: part.provider,
+            rule,
             name: part.name.clone(),
             total: part.total,
             sha256: part.sha256.clone(),
@@ -454,7 +571,10 @@ mod receive {
     fn finish(mut upload: Upload) -> Result<PathBuf, String> {
         let digest = format!("{:x}", std::mem::take(&mut upload.hasher).finalize());
         if digest != upload.sha256 {
-            return Err("The file changed on its way to the device. Attach the file again.".into());
+            return Err(format!(
+                "The file changed on its way to the device. {}",
+                upload.rule.retry()
+            ));
         }
         upload.file.sync_all().map_err(storage_error)?;
         let temporary = upload.temporary.clone().ok_or(INTERRUPTED)?;
@@ -505,11 +625,115 @@ pub use super::image_upload::SendError;
 pub fn send(
     path: &std::path::Path,
     provider: crate::agent::Provider,
-    sent: impl FnMut(u64) -> Result<(), String>,
+    mut sent: impl FnMut(u64) -> Result<(), String>,
     active: &dyn Fn() -> Result<(), String>,
 ) -> Result<crate::chat::Attachment, SendError> {
+    send_file(
+        path,
+        Rule::Chat(provider),
+        |received, _| sent(received),
+        active,
+        None,
+    )
+    .map(crate::chat::Attachment::file)
+}
+
+/// Cancellation shared by one terminal transfer and its UI owner. Each file
+/// uses its own connection so cancellation also releases the device's partial.
+#[cfg(feature = "ui")]
+#[derive(Debug, Default)]
+pub struct Cancellation(std::sync::Mutex<CancellationState>);
+
+#[cfg(feature = "ui")]
+#[derive(Debug, Default)]
+struct CancellationState {
+    cancelled: bool,
+    connection: Option<crate::control::Hangup>,
+}
+
+#[cfg(feature = "ui")]
+impl Cancellation {
+    fn state(&self) -> std::sync::MutexGuard<'_, CancellationState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn cancel(&self) {
+        let mut state = self.state();
+        state.cancelled = true;
+        if let Some(connection) = state.connection.take() {
+            connection.hang_up();
+        }
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.state().cancelled {
+            Err("The terminal closed or restarted.".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn register(
+        &self,
+        client: &crate::control::ControlClient,
+    ) -> Result<UploadConnection<'_>, SendError> {
+        let connection = client
+            .hangup()
+            .map_err(|error| SendError::Failed(error.to_string()))?;
+        let mut state = self.state();
+        if state.cancelled {
+            return Err(SendError::Refused(
+                "The terminal closed or restarted.".into(),
+            ));
+        }
+        state.connection = Some(connection);
+        Ok(UploadConnection(self))
+    }
+}
+
+#[cfg(feature = "ui")]
+struct UploadConnection<'a>(&'a Cancellation);
+
+#[cfg(feature = "ui")]
+impl Drop for UploadConnection<'_> {
+    fn drop(&mut self) {
+        self.0.state().connection = None;
+    }
+}
+
+/// Sends a file for a terminal, reporting accepted bytes and the full size.
+#[cfg(feature = "ui")]
+pub fn send_terminal(
+    path: &std::path::Path,
+    mut sent: impl FnMut(u64, u64),
+    cancellation: &Cancellation,
+) -> Result<std::path::PathBuf, SendError> {
+    send_file(
+        path,
+        Rule::Terminal,
+        |received, total| {
+            sent(received, total);
+            Ok(())
+        },
+        &|| cancellation.check(),
+        Some(cancellation),
+    )
+}
+
+#[cfg(feature = "ui")]
+fn send_file(
+    path: &std::path::Path,
+    rule: Rule,
+    mut sent: impl FnMut(u64, u64) -> Result<(), String>,
+    active: &dyn Fn() -> Result<(), String>,
+    cancellation: Option<&Cancellation>,
+) -> Result<std::path::PathBuf, SendError> {
+    use crate::terminal_ipc::named::Operation as _;
     let device = crate::device::selected().map_or("the device", |device| device.name.as_str());
-    let mut source = Source::open(path, provider, active)?;
+    let mut source = Source::open(path, rule, active)?;
+    active().map_err(SendError::Refused)?;
     let mut client = crate::device_service::connect_described(
         crate::agent_execution::Authority::from_environment(),
         crate::control::daemon_autostart_disabled(),
@@ -517,18 +741,79 @@ pub fn send(
         crate::device_service::ready_client,
         super::image_upload::failure,
     )
-    .map_err(|error| failure_message(error, device))?;
-    send_with(&mut source, provider, device, sent, active, |operation| {
-        client
-            .device_operation(operation)
-            .map_err(super::image_upload::failure)
-    })
+    .map_err(|error| failure_message(error, device, rule))?;
+    let _connection = cancellation
+        .map(|cancel| cancel.register(&client))
+        .transpose()?;
+    let legacy = match rule {
+        Rule::Chat(provider) => Some(provider),
+        Rule::Terminal if !client.supports(TerminalFilePart::CAPABILITY) => {
+            Some(crate::agent::Provider::Codex)
+        }
+        Rule::Terminal => None,
+    };
+    let total = source.total;
+    send_with(
+        &mut source,
+        rule,
+        device,
+        |received| sent(received, total),
+        active,
+        |part| match legacy {
+            Some(provider) => client
+                .device_operation(crate::device_service::Operation::StageFilePart(
+                    part.legacy(provider),
+                ))
+                .map_err(super::image_upload::failure)
+                .map_err(|failure| failure_message(failure, device, rule))
+                .and_then(|reply| legacy_reply(reply, device, rule)),
+            None => client
+                .request_named_until(
+                    part,
+                    std::time::Instant::now() + crate::control::DEVICE_OPERATION_DEADLINE,
+                )
+                .map_err(super::image_upload::failure)
+                .map_err(|failure| failure_message(failure, device, rule))?
+                .ok_or_else(|| unexpected_reply(device, rule)),
+        },
+    )
+}
+
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn legacy_reply(
+    reply: crate::device_service::Reply,
+    device: &str,
+    rule: Rule,
+) -> Result<StagedFile, SendError> {
+    match reply {
+        crate::device_service::Reply::FileStaging {
+            received,
+            attachment,
+        } if attachment
+            .as_ref()
+            .is_none_or(|file| file.reference.is_none()) =>
+        {
+            Ok(StagedFile {
+                received,
+                path: attachment.map(|file| file.path),
+            })
+        }
+        _ => Err(unexpected_reply(device, rule)),
+    }
+}
+
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+fn unexpected_reply(device: &str, rule: Rule) -> SendError {
+    SendError::Failed(format!(
+        "{device} gave an unexpected reply to the file transfer. {}",
+        rule.retry()
+    ))
 }
 
 /// A file on this computer, opened once and read twice: for its digest, then
 /// for its parts. A file changed in between fails the device's digest check.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
-pub(super) struct Source {
+struct Source {
     file: std::fs::File,
     name: String,
     total: u64,
@@ -537,9 +822,9 @@ pub(super) struct Source {
 
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 impl Source {
-    pub(super) fn open(
+    fn open(
         path: &std::path::Path,
-        provider: crate::agent::Provider,
+        rule: Rule,
         active: &dyn Fn() -> Result<(), String>,
     ) -> Result<Self, SendError> {
         use sha2::Digest;
@@ -567,8 +852,8 @@ impl Source {
         if total == 0 {
             return Err(SendError::Refused(format!("{name} is empty.")));
         }
-        if total > limit(provider) {
-            return Err(SendError::Refused(too_large(provider, &name)));
+        if total > rule.limit() {
+            return Err(SendError::Refused(rule.too_large(&name)));
         }
         let mut hasher = sha2::Sha256::new();
         let mut buffer = vec![0; PART_BYTES];
@@ -580,11 +865,15 @@ impl Source {
                 break;
             }
             read += count as u64;
+            if read > total {
+                break;
+            }
             hasher.update(&buffer[..count]);
         }
         if read != total {
             return Err(SendError::Refused(format!(
-                "{name} changed while it was read. Attach it again."
+                "{name} changed while it was read. {}",
+                rule.retry()
             )));
         }
         std::io::Seek::rewind(&mut file).map_err(cannot)?;
@@ -598,24 +887,18 @@ impl Source {
 }
 
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
-pub(super) fn send_with(
+fn send_with(
     source: &mut Source,
-    provider: crate::agent::Provider,
+    rule: Rule,
     device: &str,
     mut sent: impl FnMut(u64) -> Result<(), String>,
     active: &dyn Fn() -> Result<(), String>,
-    mut request: impl FnMut(
-        crate::device_service::Operation,
-    ) -> Result<crate::device_service::Reply, crate::device_service::Failure>,
-) -> Result<crate::chat::Attachment, SendError> {
+    mut request: impl FnMut(TerminalFilePart) -> Result<StagedFile, SendError>,
+) -> Result<std::path::PathBuf, SendError> {
     use std::io::Read;
     let name = super::image_upload::within(&source.name, MAX_NAME_BYTES).to_owned();
     let upload = uuid::Uuid::new_v4();
-    let lost = || {
-        SendError::Failed(format!(
-            "{device} didn't keep the file it was sent. Attach the file again."
-        ))
-    };
+    let retry = rule.retry();
     let mut offset = 0u64;
     let mut buffer = vec![0; PART_BYTES];
     while offset < source.total {
@@ -623,59 +906,66 @@ pub(super) fn send_with(
         let want = (source.total - offset).min(PART_BYTES as u64) as usize;
         source.file.read_exact(&mut buffer[..want]).map_err(|_| {
             SendError::Refused(format!(
-                "{} changed while it was sent. Attach it again.",
+                "{} changed while it was sent. {retry}",
                 source.name
             ))
         })?;
-        let part = FilePart {
+        active().map_err(SendError::Refused)?;
+        let reply = request(TerminalFilePart {
             upload,
-            provider,
             name: name.clone(),
             total: source.total,
             sha256: source.sha256.clone(),
             offset,
             bytes: buffer[..want].to_vec(),
-        };
+        })?;
         offset += want as u64;
-        let reply = request(crate::device_service::Operation::StageFilePart(part))
-            .map_err(|failure| failure_message(failure, device))?;
-        let crate::device_service::Reply::FileStaging {
-            received,
-            attachment,
-        } = reply
-        else {
-            return Err(SendError::Failed(format!(
-                "{device} answered the file transfer with something else. Attach the file again."
-            )));
-        };
-        if received != offset {
-            return Err(SendError::Failed(format!(
-                "{device} lost part of the file. Attach the file again."
-            )));
+        if reply.received != offset || reply.path.is_some() != (offset == source.total) {
+            return Err(unexpected_reply(device, rule));
         }
-        sent(received).map_err(SendError::Refused)?;
-        if let Some(attachment) = attachment {
-            if offset != source.total || attachment.reference.is_some() {
-                return Err(lost());
-            }
-            return Ok(attachment);
+        active().map_err(SendError::Refused)?;
+        sent(reply.received).map_err(SendError::Refused)?;
+        if let Some(path) = reply.path {
+            return Ok(path);
         }
     }
-    Err(lost())
+    Err(unexpected_reply(device, rule))
 }
 
-#[cfg(any(feature = "ui", all(test, feature = "host")))]
-fn failure_message(failure: crate::device_service::Failure, device: &str) -> SendError {
+#[cfg(feature = "ui")]
+fn failure_message(failure: crate::device_service::Failure, device: &str, rule: Rule) -> SendError {
     use crate::device_service::Failure;
+    let retry = rule.retry();
     match failure {
-        Failure::Refused(message) => SendError::Refused(message),
+        Failure::Refused(message) => {
+            // Old devices answer with the composer wording.
+            let message = if rule == Rule::Terminal {
+                message
+                    .strip_suffix("Attach the file again.")
+                    .or_else(|| message.strip_suffix("then attach this one again."))
+                    .map_or(message.clone(), |prefix| {
+                        format!(
+                            "{}{} {retry}",
+                            prefix.trim_end().trim_end_matches(','),
+                            if prefix.trim_end().ends_with('.') {
+                                ""
+                            } else {
+                                "."
+                            }
+                        )
+                    })
+            } else {
+                message
+            };
+            SendError::Refused(message)
+        }
         Failure::Incompatible(actual) if actual < crate::terminal::ipc::PROTOCOL_VERSION => {
             SendError::Refused(format!(
-                "{device} runs an older version of cagents that can't receive files from this window. Update it from the device banner, or run `cagents device update {device}`, then attach the file again."
+                "{device} runs an older version of cagents that can't receive files from this window. Update it from the device banner or run `cagents device update {device}`. {retry}"
             ))
         }
         Failure::Incompatible(_) => SendError::Refused(format!(
-            "{device} runs a newer version of cagents than this computer. Update cagents here, then attach the file again."
+            "{device} runs a newer version of cagents than this computer. Update cagents here. {retry}"
         )),
         Failure::Failed(error) => {
             SendError::Failed(format!("Couldn't send the file to {device}: {error}"))
@@ -866,6 +1156,86 @@ mod tests {
     }
 
     #[test]
+    fn terminal_uploads_have_their_own_limit_and_refusals() {
+        with_store(|store| {
+            let connection = 9_008;
+            let part = TerminalFilePart {
+                upload: uuid::Uuid::new_v4(),
+                name: "trace.log".into(),
+                total: MAX_FILE_BYTES,
+                sha256: digest(b"incomplete"),
+                offset: 0,
+                bytes: vec![b'x'],
+            };
+            assert!(
+                receive(connection, part.clone().legacy(Provider::Claude))
+                    .unwrap_err()
+                    .contains("this conversation")
+            );
+            assert_eq!(
+                receive_terminal(connection, part.clone()).unwrap(),
+                StagedFile {
+                    received: 1,
+                    path: None,
+                }
+            );
+            assert_eq!(partials(store), 1);
+            let oversized = TerminalFilePart {
+                total: MAX_FILE_BYTES + 1,
+                ..part
+            };
+            let error = receive_terminal(connection, oversized).unwrap_err();
+            assert!(
+                error.contains("the 256 MiB limit for files sent to a terminal"),
+                "{error}"
+            );
+            assert_eq!(partials(store), 0);
+        });
+    }
+
+    #[test]
+    fn cancelling_after_one_part_never_sends_the_next_part() {
+        use std::cell::Cell;
+
+        with_store(|store| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("trace.log");
+            std::fs::write(&path, vec![0; PART_BYTES + 1]).unwrap();
+            let cancelled = Cell::new(false);
+            let active = || {
+                if cancelled.get() {
+                    Err("terminal ended".into())
+                } else {
+                    Ok(())
+                }
+            };
+            let mut source = Source::open(&path, Rule::Terminal, &active).unwrap();
+            let connection = 9_009;
+            let result = send_with(
+                &mut source,
+                Rule::Terminal,
+                "build-server",
+                |received| {
+                    assert_eq!(received, PART_BYTES as u64);
+                    cancelled.set(true);
+                    Ok(())
+                },
+                &active,
+                |part| {
+                    assert_eq!(part.offset, 0);
+                    receive_terminal(connection, part).map_err(SendError::Refused)
+                },
+            );
+            assert!(
+                matches!(result, Err(SendError::Refused(message)) if message == "terminal ended")
+            );
+            assert_eq!(partials(store), 1);
+            forget_connection(connection);
+            assert_eq!(partials(store), 0);
+        });
+    }
+
+    #[test]
     fn stored_names_are_one_usable_component() {
         assert_eq!(stored_name("../../etc/passwd"), "passwd");
         assert_eq!(stored_name("notes.md"), "notes.md");
@@ -882,27 +1252,27 @@ mod tests {
             let bytes: Vec<u8> = (0..PART_BYTES + 99).map(|n| (n % 13) as u8).collect();
             std::fs::write(&path, &bytes).unwrap();
             let active = || Ok(());
-            let mut source = Source::open(&path, Provider::Omp, &active).unwrap();
+            let rule = Rule::Chat(Provider::Omp);
+            let mut source = Source::open(&path, rule, &active).unwrap();
             let mut progress = Vec::new();
             let attachment = send_with(
                 &mut source,
-                Provider::Omp,
+                rule,
                 "build-server",
                 |received| {
                     progress.push(received);
                     Ok(())
                 },
                 &active,
-                |operation| {
-                    let crate::device_service::Operation::StageFilePart(part) = operation else {
-                        panic!("file parts only");
-                    };
-                    receive(9_005, part).map_err(crate::device_service::Failure::Refused)
+                |part| {
+                    let reply =
+                        receive(9_007, part.legacy(Provider::Omp)).map_err(SendError::Refused)?;
+                    legacy_reply(reply, "build-server", rule)
                 },
             )
             .unwrap();
             assert_eq!(progress, [PART_BYTES as u64, bytes.len() as u64]);
-            assert_eq!(std::fs::read(&attachment.path).unwrap(), bytes);
+            assert_eq!(std::fs::read(attachment).unwrap(), bytes);
         });
     }
 }
