@@ -58,7 +58,10 @@ pub enum Action {
 
 impl Action {
     pub(super) fn is_user_action(&self) -> bool {
-        matches!(self, Self::Requested(_, ClipboardPaste { key: None, .. }))
+        matches!(
+            self,
+            Self::Requested(_, ClipboardPaste::Requested { key: None, .. })
+        )
     }
 }
 
@@ -150,7 +153,7 @@ impl Cagents {
         match handle.reserve_input() {
             Ok(input) => self.handle_terminal_transfer(Action::Requested(
                 card,
-                ClipboardPaste { input, key: None },
+                ClipboardPaste::Requested { input, key: None },
             )),
             Err(error) => {
                 self.status = Some(TransientNotice::error(error.to_string()));
@@ -203,7 +206,11 @@ impl Cagents {
 
     pub(super) fn handle_terminal_transfer(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Requested(card, ClipboardPaste { input, key }) => {
+            Action::Requested(_, ClipboardPaste::Interrupted) => {
+                self.cancel_stale_terminal_transfers();
+                Task::none()
+            }
+            Action::Requested(card, ClipboardPaste::Requested { input, key }) => {
                 if !self
                     .live_transfer_terminal(card)
                     .is_some_and(|handle| input.belongs_to(handle))
@@ -247,7 +254,26 @@ impl Cagents {
                     Ok(Some(Clipboard::Text(text))) => {
                         let transfer = self.terminal_transfers.remove(&id).expect("active paste");
                         let card = transfer.card;
-                        self.paste_terminal_text(card, text, Some(&transfer.finish()))
+                        let input = transfer.finish();
+                        // Apply the same input gates as an ordinary terminal paste at delivery.
+                        match self.hold(Message::TerminalFind(terminal_ui::Action::Paste(
+                            card, text,
+                        ))) {
+                            ControlFlow::Continue(Message::TerminalFind(
+                                terminal_ui::Action::Paste(card, text),
+                            )) => {
+                                self.terminal_context = None;
+                                self.paste_terminal_text(card, text, Some(&input))
+                            }
+                            ControlFlow::Break(task) => {
+                                input.discard_following();
+                                self.report_terminal_input(input.release());
+                                task
+                            }
+                            ControlFlow::Continue(_) => {
+                                unreachable!("admission preserves terminal text paste")
+                            }
+                        }
                     }
                     Ok(None) | Err(_) if key.is_some() => {
                         let transfer = self.terminal_transfers.remove(&id).expect("active paste");
@@ -258,10 +284,15 @@ impl Cagents {
                     }
                     result => {
                         let transfer = self.terminal_transfers.remove(&id).expect("active paste");
-                        self.report_terminal_input(transfer.finish().release());
+                        let input = transfer.finish();
                         if let Err(error) = result {
-                            self.status = Some(TransientNotice::error(error.to_string()));
+                            let discarded = input.discard_following();
+                            self.status = Some(TransientNotice::error(with_discard_notice(
+                                error.to_string(),
+                                discarded,
+                            )));
                         }
+                        self.report_terminal_input(input.release());
                         Task::none()
                     }
                 }
@@ -284,6 +315,7 @@ impl Cagents {
                 let input = transfer.finish();
                 match result {
                     Ok(text) => {
+                        let discarded = note.is_some() && input.discard_following();
                         let delivered = if text.is_empty() {
                             input.release()
                         } else {
@@ -292,13 +324,18 @@ impl Cagents {
                         if delivered.is_ok()
                             && let Some(note) = note
                         {
-                            self.status = Some(TransientNotice::warning(note));
+                            self.status = Some(TransientNotice::warning(with_discard_notice(
+                                note, discarded,
+                            )));
                         }
                         self.report_terminal_input(delivered);
                     }
                     Err(error) => {
+                        let discarded = input.discard_following();
                         let _ = input.release();
-                        self.status = Some(TransientNotice::error(error));
+                        self.status = Some(TransientNotice::error(with_discard_notice(
+                            error, discarded,
+                        )));
                     }
                 }
                 Task::none()
@@ -388,10 +425,22 @@ impl Cagents {
                 None => format!(" {amount} sent."),
             }
         });
-        self.report_notice(TransientNotice::progress(
-            NoticeKey::TerminalTransfer(id),
-            format!("Sending {label} to {}…{detail} The path will be pasted when the transfer finishes.", device.name),
-        ));
+        let key = NoticeKey::TerminalTransfer(id);
+        let message = format!(
+            "Sending {label} to {}…{detail} The path will be pasted when the transfer finishes.",
+            device.name
+        );
+        if progress.is_none() {
+            self.report_notice(TransientNotice::progress(key, message));
+        } else if let Some(entry) = self
+            .notices
+            .entries
+            .iter_mut()
+            .find(|entry| entry.notice.key.as_ref() == Some(&key))
+        {
+            // Keep the notice's identity so Dismiss still addresses it as the bytes change.
+            entry.notice.message = message;
+        }
     }
 
     pub(super) fn report_terminal_input(
@@ -402,6 +451,13 @@ impl Cagents {
             self.status = Some(TransientNotice::error(error.to_string()));
         }
     }
+}
+
+fn with_discard_notice(mut message: String, discarded: bool) -> String {
+    if discarded {
+        message.push_str(" Input typed during the paste was cleared.");
+    }
+    message
 }
 
 fn send_file(
@@ -499,6 +555,33 @@ mod tests {
             FileList::try_from((b"https://example.test/notes\n".to_vec(), URI_LIST.into()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_text_reply_cannot_open_a_paste_confirmation_over_another_dialog() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
+            panic!("terminal fixture");
+        };
+        let (handle, _receiver) =
+            cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(session.id);
+        let terminal = TerminalSurface::from(handle);
+        app.cards
+            .insert(card, CardRuntime::Terminal(terminal.clone()));
+        let input = terminal.reserve_input().unwrap();
+        let id = app.begin_transfer(card, input.clone(), "the pasted image");
+        app.settings.confirm_multiline_paste = true;
+        app.settings_reset_confirm = true;
+
+        drop(app.handle_terminal_transfer(Action::Read {
+            id,
+            key: None,
+            contents: Ok(Some(Clipboard::Text("first line\nsecond line".into()))),
+        }));
+        assert!(app.terminal_paste.is_none());
+        assert!(app.terminal_transfers.is_empty());
+        assert!(!input.belongs_to(&terminal));
     }
 
     #[test]

@@ -60,6 +60,35 @@ impl Queue {
         }
     }
 
+    fn reservation(&self, id: u64) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| matches!(entry, Entry::Pending { id: pending, .. } if *pending == id))
+    }
+
+    fn discard_after(&mut self, id: u64) -> bool {
+        let Some(position) = self.reservation(id) else {
+            return false;
+        };
+        if position + 1 == self.entries.len() {
+            return false;
+        }
+        self.entries.truncate(position + 1);
+        self.bytes = self
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::Input(input)
+                | Entry::Pending {
+                    ready: Some(Some(input)),
+                    ..
+                } => Some(input.size()),
+                Entry::Pending { .. } => None,
+            })
+            .sum();
+        true
+    }
+
     fn has_room(&self) -> bool {
         // A drain should fit in the terminal client's command channel.
         self.entries.len() < 128
@@ -137,6 +166,12 @@ impl PendingInput {
     pub fn belongs_to(&self, terminal: &TerminalSurface) -> bool {
         Arc::ptr_eq(&self.0.terminal.inputs, &terminal.inputs)
             && self.0.execution == terminal.execution_instance()
+            && terminal
+                .inputs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .reservation(self.0.id)
+                .is_some()
     }
 
     pub fn paste(&self, text: String, origin: PasteOrigin) -> Result<(), TerminalSendError> {
@@ -153,6 +188,17 @@ impl PendingInput {
 
     pub fn release(&self) -> Result<(), TerminalSendError> {
         self.0.finish(None)
+    }
+
+    /// Discards input that depended on a paste which could not fully land.
+    pub fn discard_following(&self) -> bool {
+        let mut queue = self
+            .0
+            .terminal
+            .inputs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        queue.execution == self.0.execution && queue.discard_after(self.0.id)
     }
 
     /// A closing or replaced terminal must receive neither the paste nor
@@ -216,6 +262,14 @@ impl TerminalSurface {
         })))
     }
 
+    /// Ctrl+C escapes a pending paste before it is sent to the program.
+    pub fn interrupt_pending_input(&self) -> bool {
+        let mut queue = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+        let interrupted = !queue.entries.is_empty();
+        queue.clear();
+        interrupted
+    }
+
     pub(super) fn ordered_input(&self, input: Input) -> Result<(), TerminalSendError> {
         let mut queue = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
         if let Input::Paste(text, _) = &input
@@ -245,6 +299,35 @@ impl TerminalSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_paste_can_discard_later_input_without_losing_earlier_input() {
+        let mut queue = Queue::default();
+        queue
+            .entries
+            .push_back(Entry::Pending { id: 0, ready: None });
+        queue.push(Input::Bytes(vec![1])).unwrap();
+        queue
+            .entries
+            .push_back(Entry::Pending { id: 1, ready: None });
+        queue.push(Input::Bytes(vec![2])).unwrap();
+        assert!(queue.discard_after(1));
+        queue.ready(1, None).unwrap();
+        queue.ready(0, Some(Input::Bytes(vec![0]))).unwrap();
+        let mut bytes = Vec::new();
+        queue
+            .drain(|input| {
+                let Input::Bytes(input) = input else {
+                    panic!("expected bytes");
+                };
+                bytes.extend(input);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(bytes, [0, 1]);
+        assert!(queue.entries.is_empty());
+        assert_eq!(queue.bytes, 0);
+    }
 
     #[test]
     fn paste_replies_are_delivered_in_input_order_even_when_they_finish_out_of_order() {

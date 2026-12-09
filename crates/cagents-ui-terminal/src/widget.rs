@@ -1179,9 +1179,12 @@ struct PendingPaste {
 
 /// A clipboard gesture and the place it holds in the terminal's input.
 #[derive(Clone, Debug)]
-pub struct ClipboardPaste {
-    pub input: cagents_terminal_client::PendingInput,
-    pub key: Option<KeyInput>,
+pub enum ClipboardPaste {
+    Requested {
+        input: cagents_terminal_client::PendingInput,
+        key: Option<KeyInput>,
+    },
+    Interrupted,
 }
 
 impl operation::Focusable for WidgetState {
@@ -2678,7 +2681,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                             {
                                 match self.handle.reserve_input() {
                                     Ok(input) => {
-                                        shell.publish(callback(ClipboardPaste { input, key: None }))
+                                        shell.publish(callback(ClipboardPaste::Requested {
+                                            input,
+                                            key: None,
+                                        }))
                                     }
                                     Err(error) => self.publish_error(error, shell),
                                 }
@@ -2758,7 +2764,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         state.image_keys.push(*physical_key);
                     }
                     match self.handle.reserve_input() {
-                        Ok(reservation) => shell.publish(callback(ClipboardPaste {
+                        Ok(reservation) => shell.publish(callback(ClipboardPaste::Requested {
                             input: reservation,
                             key: Some(KeyInput {
                                 action: KeyAction::Tap,
@@ -2769,6 +2775,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     }
                     shell.capture_event();
                     return;
+                }
+                if !*repeat
+                    && control_letter(key, *physical_key, *modifiers, 'c')
+                    && self.handle.interrupt_pending_input()
+                    && let Some(callback) = &self.on_clipboard_paste
+                {
+                    shell.publish(callback(ClipboardPaste::Interrupted));
                 }
                 match self.handle.key(input) {
                     Ok(()) => {
@@ -4201,13 +4214,22 @@ fn holds_for_an_image(
     !repeat
         && scroll.bracketed_paste
         && !scroll.alternate_screen
-        && modifiers.control()
+        && control_letter(key, physical_key, modifiers, 'v')
+}
+
+fn control_letter(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    letter: char,
+) -> bool {
+    modifiers.control()
         && !modifiers.shift()
         && !modifiers.alt()
         && !modifiers.logo()
         && key
             .to_latin(physical_key)
-            .is_some_and(|latin| latin.eq_ignore_ascii_case(&'v'))
+            .is_some_and(|latin| latin.eq_ignore_ascii_case(&letter))
 }
 
 /// Whether a click with these modifiers held opens the link under it:
