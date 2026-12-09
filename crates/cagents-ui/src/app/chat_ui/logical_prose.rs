@@ -731,6 +731,10 @@ impl State {
         self.last.as_ref().map(|(raw, ..)| raw.clone())
     }
 
+    pub(super) fn raw_items(&self) -> Option<&[Arc<chat::Item>]> {
+        self.last.as_ref().map(|(raw, ..)| raw.items.as_slice())
+    }
+
     pub(super) fn layout(&self) -> Arc<Layout> {
         self.layout.clone()
     }

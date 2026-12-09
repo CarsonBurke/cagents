@@ -1593,6 +1593,24 @@ pub enum Page {
     Latest,
 }
 
+/// The rows and unloaded space whose measurements a scroll report describes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HistoryLayout {
+    pub(super) presentation: u64,
+    pub(super) extent: chat::HistoryExtent,
+    pub(super) pages: scroll::Pages,
+    pub(super) boundaries: u64,
+}
+
+impl HistoryLayout {
+    /// A remount can change the presentation without changing the loaded page.
+    pub(super) fn same_window(self, other: Self) -> bool {
+        self.extent == other.extent
+            && self.pages == other.pages
+            && self.boundaries == other.boundaries
+    }
+}
+
 /// Where the transcript's viewport sits in the conversation it is scrolling.
 ///
 /// The transcript is anchored to its bottom, because a conversation grows at
@@ -1612,6 +1630,8 @@ pub struct Scroll {
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
     unloaded: Unloaded,
+    /// The settled main transcript layout, absent during provisional restoration.
+    history_layout: Option<HistoryLayout>,
 }
 
 /// Where the halves a page keeps end, in the transcript's laid-out
@@ -1678,7 +1698,17 @@ impl Scroll {
             window,
             kept: None,
             unloaded: Unloaded::default(),
+            history_layout: None,
         }
+    }
+    pub(super) fn with_history_layout(self, history_layout: Option<HistoryLayout>) -> Self {
+        Self {
+            history_layout,
+            ..self
+        }
+    }
+    pub(super) fn history_layout(self) -> Option<HistoryLayout> {
+        self.history_layout
     }
     pub(super) fn with_kept(self, kept: Option<Kept>) -> Self {
         Self { kept, ..self }
@@ -2752,6 +2782,32 @@ impl Runtime {
         Unloaded {
             before: super::unloaded::height(before, estimate.per_item()),
             after: super::unloaded::height(after, estimate.per_item()),
+        }
+    }
+
+    pub(super) fn history_layout(&self) -> HistoryLayout {
+        use std::hash::{Hash, Hasher};
+        // Projection joins byte ranges of one answer under a single row ID.
+        // The page still belongs to the actual parts the daemon loaded.
+        let items = self
+            .logical_prose
+            .raw_items()
+            .unwrap_or(&self.snapshot.items);
+        let mut boundary = crate::fingerprint::hasher();
+        (
+            items.first().map(|item| item.id.as_str()),
+            items.last().map(|item| item.id.as_str()),
+            items.len(),
+        )
+            .hash(&mut boundary);
+        HistoryLayout {
+            presentation: self.presentation_revision,
+            extent: self.snapshot.history,
+            pages: scroll::Pages {
+                earlier: self.snapshot.has_earlier,
+                later: self.snapshot.has_later,
+            },
+            boundaries: boundary.finish(),
         }
     }
 
@@ -4777,6 +4833,8 @@ impl Runtime {
                             unloaded,
                             landing: self.landing_item(),
                             earlier_failure: self.earlier_page_failed.then_some(snapshot.history),
+                            window_layout: Some(self.history_layout()),
+                            awaiting_navigation: self.awaits_history_viewport(),
                         }
                     } else {
                         scroll::History::default()

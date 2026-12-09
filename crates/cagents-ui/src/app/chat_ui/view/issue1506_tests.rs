@@ -1355,7 +1355,8 @@ fn child_chooser_actions_preserve_reader_and_cover_transcript_until_closed() {
     live.refresh();
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let target = mount_focused(&mut app, live);
-    let main_reader = Scroll::new(321.0, 4000.0, 600.0);
+    let main_reader = Scroll::new(321.0, 4000.0, 600.0)
+        .with_history_layout(Some(chat_runtime(&app, target.card).history_layout()));
     let child_reader = Scroll::new(173.0, 3000.0, 600.0);
     drop(app.handle_chat_ui(Action::Scrolled(
         target,

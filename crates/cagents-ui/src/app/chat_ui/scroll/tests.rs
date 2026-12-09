@@ -894,12 +894,39 @@ fn wheel_during_cold_reveal_moves_from_saved_reader_not_provisional_end() {
 
 #[test]
 fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Next {
+        Remount,
+        OtherParts,
+        ColdChild,
+        Find,
+    }
+
     let renderer = crate::app::tests::headless_renderer();
     let viewport = Rectangle::with_size(Size::new(720.0, 400.0));
     let limits = layout::Limits::new(Size::ZERO, viewport.size());
+    let answer = "answer segment\n".repeat(crate::chat::TRANSCRIPT_PART_BYTES / 3);
+    let source = crate::chat::TextCopySource {
+        cache: uuid::Uuid::new_v4(),
+        scope: crate::chat::TextCopyScope::Conversation,
+        token: 1,
+        revision: 1,
+        bytes: answer.len() as u64,
+    };
+    let answer_window = |snapshot: &mut crate::chat::Snapshot, range| {
+        snapshot.items = logical_prose::parts("answer", &answer, range);
+        snapshot.text_copy_sources.conversation = vec![Some(source.clone()); snapshot.items.len()];
+    };
     // The third case's conflicting axes require the modifier cached while
     // source-pending; using the old unshifted y would miss Earlier.
-    for (bottom, shifted) in [(false, false), (true, false), (false, true)] {
+    for (bottom, shifted, next) in [
+        (false, false, Next::Remount),
+        (true, false, Next::Remount),
+        (false, true, Next::Remount),
+        (false, false, Next::OtherParts),
+        (false, false, Next::ColdChild),
+        (false, false, Next::Find),
+    ] {
         if shifted && cfg!(target_os = "macos") {
             continue;
         }
@@ -912,18 +939,40 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         let mut snapshot = (*handle.snapshot()).clone();
         snapshot.has_earlier = true;
         snapshot.has_later = true;
+        if next == Next::OtherParts {
+            answer_window(&mut snapshot, 1..3);
+        }
+        if next == Next::ColdChild {
+            snapshot.subagents.push(crate::chat::Subagent {
+                id: "cold-child".into(),
+                kind: "review".into(),
+                description: "An unloaded child".into(),
+                model: None,
+                status: crate::chat::ToolStatus::Succeeded,
+                waiting: false,
+                detail: String::new(),
+                background: true,
+                items: Vec::new(),
+            });
+        }
         handle.replace_snapshot_for_test(snapshot);
         live.refresh();
+        let original_layout = live.history_layout();
         let memory = live.scroll_memory.clone();
         let observations = live.observed_scroll.clone();
         app.cards
             .insert(target.card, CardRuntime::Chat(Box::new(live)));
-        let make = |pending, height| {
+        let make = |pending, height, window_layout| {
             Observed {
                 items: vec![(item_id("body"), "body")],
                 observations: observations.clone(),
                 memory: memory.clone(),
                 pending,
+                history: History {
+                    pages: BOTH,
+                    window_layout: Some(window_layout),
+                    ..History::default()
+                },
                 ..Observed::new(target)
             }
             .view(item(
@@ -932,7 +981,7 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
             ))
         };
         {
-            let mut ready = make(false, 2_000.0);
+            let mut ready = make(false, 2_000.0, original_layout);
             let mut tree = Tree::new(&ready);
             let node = ready.as_widget_mut().layout(&mut tree, &renderer, &limits);
             operated(
@@ -945,7 +994,7 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         }
         // A fitting cold placeholder cannot be mistaken for authoritative
         // fitting history: outward paging uses retained 2000/400 geometry.
-        let mut pending = make(true, 20.0);
+        let mut pending = make(true, 20.0, original_layout);
         let mut tree = Tree::new(&pending);
         let node = pending
             .as_widget_mut()
@@ -1003,19 +1052,99 @@ fn cold_reader_wheel_reports_saved_geometry_and_dispatches_real_history_edges() 
         assert_eq!(observations.borrow()[&None], *scroll);
         drop(pending);
         drop(app.update(reports.into_iter().next().unwrap()));
+        assert!(app.chat_runtime_mut(target).unwrap().commands.is_idle());
+
+        match next {
+            Next::ColdChild => {
+                drop(app.update(Message::ChatUi(Action::SelectSubagent(
+                    target,
+                    Some("cold-child".into()),
+                ))));
+                let mut child = Observed {
+                    subagent: Some("cold-child"),
+                    pending: true,
+                    memory: memory.clone(),
+                    ..Observed::new(target)
+                }
+                .view(widget::Space::new());
+                let mut child_tree = Tree::new(&child);
+                let _ = child
+                    .as_widget_mut()
+                    .layout(&mut child_tree, &renderer, &limits);
+                {
+                    let anchor = memory.0.borrow();
+                    let active = anchor.active.expect("Main was the last settled source");
+                    assert!(anchor.contexts[active].subagent.is_none());
+                }
+                drop(app.update(Message::ChatUi(Action::SelectSubagent(target, None))));
+            }
+            Next::Find => {
+                app.chat_runtime_mut(target).unwrap().find = Some("needle".into());
+                let find = app.begin_find_navigation(target, None);
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                assert!(runtime.find_navigation.pending());
+                drop(find);
+            }
+            Next::Remount | Next::OtherParts => {}
+        }
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.release_transcript_caches();
+        if next == Next::OtherParts {
+            assert_eq!(runtime.snapshot.items.len(), 1);
+            assert_eq!(runtime.snapshot.items[0].id, "answer");
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.generation += 1;
+            answer_window(&mut snapshot, 2..4);
+            handle.replace_snapshot_for_test(snapshot);
+            runtime.refresh();
+            assert_eq!(runtime.snapshot.items.len(), 1);
+            assert_eq!(runtime.snapshot.items[0].id, "answer");
+        }
+        let current_layout = runtime.history_layout();
+        assert_ne!(original_layout, current_layout);
+        assert_eq!(original_layout.extent, current_layout.extent);
+        assert_eq!(
+            original_layout.same_window(current_layout),
+            next != Next::OtherParts
+        );
+
+        let mut settled = make(false, 2_000.0, current_layout);
+        tree.diff(settled.as_widget_mut());
+        let node = settled
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut messages = Vec::new();
+        settled.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+        for message in messages {
+            drop(app.update(message));
+        }
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert_eq!(
             runtime
                 .commands
                 .in_flight()
                 .and_then(|pending| pending.page),
-            Some(if bottom {
+            (next == Next::Remount).then_some(if bottom {
                 view::Page::Newer
             } else {
                 view::Page::Earlier
             }),
             "actual App consumes the emitted wheel intent and starts the matching provider page"
         );
+        if next == Next::Find {
+            assert!(runtime.find_navigation.pending());
+        }
     }
 }
 
@@ -1025,6 +1154,7 @@ fn history_reader(
     memory: Memory,
     entries: Vec<(u64, &'static str, f32)>,
     follow_end: bool,
+    window_layout: Option<view::HistoryLayout>,
 ) -> Element<'static, Message> {
     let ids = entries
         .iter()
@@ -1049,6 +1179,11 @@ fn history_reader(
         items: ids,
         observations,
         memory,
+        history: History {
+            pages: BOTH,
+            window_layout,
+            ..History::default()
+        },
         ..Observed::new(target)
     }
     .view(virtualized::column(rows, Default::default()))
@@ -1073,6 +1208,7 @@ fn native_paging_shrinks_to_loaded_content_and_wheels_choose_each_edge() {
         handle.publish_snapshot_for_test(snapshot);
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.refresh();
+        let window_layout = runtime.history_layout();
         let observations = runtime.observed_scroll.clone();
         let memory = runtime.scroll_memory.clone();
         let make = |height| {
@@ -1082,6 +1218,7 @@ fn native_paging_shrinks_to_loaded_content_and_wheels_choose_each_edge() {
                 memory.clone(),
                 vec![(1, "loaded", height)],
                 false,
+                Some(window_layout),
             )
         };
         let mut element = make(2000.0);
@@ -1201,6 +1338,7 @@ fn native_newer_page_keeps_the_surviving_exchange_at_its_screen_position() {
                 memory.clone(),
                 entries,
                 follow_end,
+                None,
             )
         };
         let mut element = make(entries, false);
@@ -1273,6 +1411,7 @@ fn fitting_native_wheel_defers_its_direction_and_can_reverse_before_command_ack(
                 runtime.scroll_memory.clone(),
                 vec![(1, "collapsed", 200.0)],
                 false,
+                Some(runtime.history_layout()),
             );
             let mut tree = Tree::new(&element);
             let node = element
@@ -3243,9 +3382,71 @@ fn wheeling_out_of_failed_unfetched_history_reports_the_retry_visibility_change(
     );
     assert!(matches!(
         messages.as_slice(),
-        [Message::ChatUi(Action::HistoryRetryViewportChanged(found))] if *found == target
+        [Message::ChatUi(Action::HistoryViewportChanged(found))] if *found == target
     ));
     assert_eq!(observations.borrow()[&None].unfetched_target(history), None);
+}
+
+#[test]
+fn a_replaced_history_window_wakes_deferred_navigation_once_without_a_scroll() {
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    let target = Target {
+        card: CardId::new(),
+        generation: 0,
+    };
+    let observations = Observations::default();
+    let memory = Memory::default();
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut cache = Cache::new();
+    for (presentation, awaiting_navigation, wakes) in
+        [(1, false, false), (2, true, true), (2, true, false)]
+    {
+        let window_layout = view::HistoryLayout {
+            presentation,
+            extent: crate::chat::HistoryExtent {
+                before: 200,
+                ..Default::default()
+            },
+            pages: Pages::default(),
+            boundaries: 0,
+        };
+        let view = Observed {
+            observations: observations.clone(),
+            memory: memory.clone(),
+            history: History {
+                window_layout: Some(window_layout),
+                awaiting_navigation,
+                ..History::default()
+            },
+            ..Observed::new(target)
+        }
+        .view(widget::Space::new().height(1_400.0).width(Length::Fill));
+        let mut ui = UserInterface::build(view, Size::new(400.0, 400.0), cache, &mut renderer);
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[Event::Window(iced::window::Event::RedrawRequested(
+                iced::time::Instant::now(),
+            ))],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        );
+        assert_eq!(
+            observations.borrow()[&None].history_layout(),
+            Some(window_layout)
+        );
+        if wakes {
+            assert!(matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::HistoryViewportChanged(found))] if *found == target
+            ));
+        } else {
+            assert!(messages.is_empty());
+        }
+        cache = ui.into_cache();
+    }
 }
 
 #[test]

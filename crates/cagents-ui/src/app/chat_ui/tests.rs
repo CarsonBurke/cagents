@@ -3435,7 +3435,10 @@ fn history_cached_response_before_ack_does_not_latch_loading_forever() {
 #[test]
 fn history_edge_and_short_page_click_wait_for_unrelated_command() {
     for explicit in [false, true] {
-        let (mut app, card, target, _) = history_app();
+        let (mut app, card, target, handle) = history_app();
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_later = true;
+        });
         let scroll = view::Scroll::new(0.0, if explicit { 200.0 } else { 1000.0 }, 400.0);
         app.chat_runtime_mut(target).unwrap().scroll = scroll;
         drop(app.chat_send(
@@ -3445,11 +3448,11 @@ fn history_edge_and_short_page_click_wait_for_unrelated_command() {
             },
             false,
         ));
-        drop(app.handle_chat_ui(if explicit {
-            Action::Command(target, Command::LoadEarlier)
+        if explicit {
+            drop(app.handle_chat_ui(Action::Command(target, Command::LoadEarlier)));
         } else {
-            Action::Scrolled(target, None, scroll, Some(view::Page::Earlier))
-        }));
+            scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
+        }
         assert_eq!(
             chat_runtime(&app, card).deferred_page,
             Some(if explicit {
@@ -3459,7 +3462,20 @@ fn history_edge_and_short_page_click_wait_for_unrelated_command() {
             })
         );
         assert!(chat_runtime(&app, card).earlier_asked.is_none());
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = vec![presentation_text("replacement", "New history rows")];
+        });
         settle(&mut app, card, Ok(()));
+        if !explicit {
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.commands.is_idle());
+            assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+            runtime.observed_scroll.borrow_mut().insert(
+                None,
+                scroll.with_history_layout(Some(runtime.history_layout())),
+            );
+            drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
+        }
         assert_eq!(
             chat_runtime(&app, card).commands.in_flight().unwrap().page,
             Some(view::Page::Earlier)
@@ -3669,14 +3685,19 @@ fn a_deferred_hold_uses_the_current_window_after_queued_commands() {
     // these commands, when the window already contains the live end.
     drop(app.handle_chat_ui(Action::Latest(target)));
     scroll_off_live_end(&mut app, target);
-    // Streaming replaces the whole live window before either command answers.
-    // There is no later gesture to update the request.
+    // Streaming moves its first item while the reader's view is still
+    // inside the live window. Only its layout reports the new start.
     publish(&mut app, target, &handle, |snapshot| {
-        snapshot.history.before += 129;
-        snapshot.items = (129..257)
+        snapshot.history.before += 1;
+        snapshot.items = (1..129)
             .map(|index| presentation_text(&format!("step-{index}"), "Streaming"))
             .collect();
     });
+    let runtime = chat_runtime(&app, card);
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        live_history_scroll(22_500.0).with_history_layout(Some(runtime.history_layout())),
+    );
 
     settle(&mut app, card, Ok(()));
     let runtime = chat_runtime(&app, card);
@@ -3686,12 +3707,121 @@ fn a_deferred_hold_uses_the_current_window_after_queued_commands() {
     assert!(!runtime.window_held);
     settle(&mut app, card, Ok(()));
     let runtime = chat_runtime(&app, card);
-    assert!(runtime.commands.repeats(&Command::Seek { index: 456 }));
+    assert!(runtime.commands.repeats(&Command::Seek { index: 328 }));
     assert!(runtime.window_held);
     assert_eq!(runtime.scroll_memory.landing(), None);
 
     settle(&mut app, card, Ok(()));
     assert!(chat_runtime(&app, card).commands.is_idle());
+}
+
+#[test]
+fn a_deferred_hold_seeks_the_readers_place_if_the_live_window_moved_past_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::RefreshPermissions, false));
+    scroll_off_live_end(&mut app, target);
+    assert!(chat_runtime(&app, card).deferred_hold);
+    let previous = chat_runtime(&app, card).history_layout();
+
+    // The acknowledgment refreshes the runtime from the client handle
+    // before the replacement window has drawn.
+    republish(&handle, |snapshot| {
+        snapshot.history.before += 129;
+        snapshot.items = (129..257)
+            .map(|index| presentation_text(&format!("step-{index}"), "Streaming"))
+            .collect();
+    });
+    assert_eq!(chat_runtime(&app, card).snapshot.history.before, 200);
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.snapshot.history.before, 329);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.deferred_hold);
+
+    // An observation from the old window still cannot complete the hold.
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        live_history_scroll(22_500.0).with_history_layout(Some(previous)),
+    );
+    drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    let scroll = view::Scroll::new(22_500.0, 35_000.0, 400.0)
+        .with_unloaded(view::Unloaded {
+            before: 31_000.0,
+            after: 0.0,
+        })
+        .with_history_layout(Some(runtime.history_layout()));
+    runtime.observed_scroll.borrow_mut().insert(None, scroll);
+    let Some(view::Sought::Cached { index, .. }) = runtime.history_index(scroll) else {
+        panic!("the reader must now be in the cached history outside the live window");
+    };
+    assert!(index < runtime.snapshot.history.before);
+
+    drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.sought, Some(index));
+    assert!(runtime.commands.repeats(&Command::Seek { index }));
+    assert_eq!(runtime.scroll_memory.landing(), Some(index));
+    assert!(!runtime.deferred_hold);
+}
+
+#[test]
+fn a_wheel_during_transcript_replacement_requires_its_current_layout() {
+    for (provisional, layout_arrived) in [(false, false), (true, false), (true, true)] {
+        let (mut app, card, target, handle) = history_app();
+        publish_live_history(&mut app, target, &handle);
+        drop(app.chat_send(target, Command::RefreshPermissions, false));
+        let previous = chat_runtime(&app, card).history_layout();
+        publish(&mut app, target, &handle, |snapshot| {
+            // Different parts of a large message can retain the same ordinal.
+            assert_eq!(snapshot.history.before, 200);
+            snapshot.items = (129..257)
+                .map(|index| presentation_text(&format!("step-{index}"), "Streaming"))
+                .collect();
+        });
+        settle(&mut app, card, Ok(()));
+        assert_ne!(chat_runtime(&app, card).history_layout(), previous);
+        let scroll = view::Scroll::new(0.0, 24_000.0, 400.0)
+            .with_unloaded(view::Unloaded {
+                before: 20_000.0,
+                after: 0.0,
+            })
+            .with_history_layout((!provisional).then_some(previous));
+        let runtime = chat_runtime(&app, card);
+        let current = view::Scroll::new(22_500.0, 35_000.0, 400.0)
+            .with_unloaded(view::Unloaded {
+                before: 31_000.0,
+                after: 0.0,
+            })
+            .with_history_layout(Some(runtime.history_layout()));
+        let Some(view::Sought::Cached { index, .. }) = runtime.history_index(current) else {
+            panic!("replacement layout must put the reader in earlier history");
+        };
+        runtime
+            .observed_scroll
+            .borrow_mut()
+            .insert(None, if layout_arrived { current } else { scroll });
+        drop(app.handle_chat_ui(Action::Scrolled(
+            target,
+            None,
+            scroll,
+            Some(view::Page::Earlier),
+        )));
+        if !layout_arrived {
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.deferred_hold);
+            assert!(runtime.commands.is_idle());
+            assert_eq!(runtime.scroll_memory.landing(), None);
+            runtime.observed_scroll.borrow_mut().insert(None, current);
+            drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
+        }
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.repeats(&Command::Seek { index }));
+        assert_eq!(runtime.scroll_memory.landing(), Some(index));
+        assert!(!runtime.deferred_hold);
+    }
 }
 
 #[test]
@@ -3742,10 +3872,10 @@ fn a_deferred_hold_is_dropped_when_the_reader_returns_or_changes_panes() {
             ),
             "latest" => drop(app.handle_chat_ui(Action::Latest(target))),
             "layout" => {
-                chat_runtime(&app, card)
-                    .observed_scroll
-                    .borrow_mut()
-                    .insert(None, live_history_scroll(23_600.0));
+                let runtime = chat_runtime(&app, card);
+                let layout = live_history_scroll(23_600.0)
+                    .with_history_layout(Some(runtime.history_layout()));
+                runtime.observed_scroll.borrow_mut().insert(None, layout);
             }
             "subagent" => {
                 publish(&mut app, target, &handle, |snapshot| {
@@ -3793,6 +3923,14 @@ fn a_deferred_hold_waits_for_the_pane_to_show_its_window_again() {
     publish_live_history(&mut app, target, &handle);
     drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
 
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.deferred_hold);
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        live_history_scroll(22_500.0).with_history_layout(Some(runtime.history_layout())),
+    );
+    drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
     assert!(!runtime.deferred_hold);
@@ -3869,6 +4007,98 @@ fn a_deferred_hold_runs_before_an_earlier_edge_fetch() {
 }
 
 #[test]
+fn a_provisional_wheel_toward_earlier_history_pages_once_its_layout_settles() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    let at_top = live_history_scroll(20_100.0).with_kept(Some(view::Kept {
+        older_end: 22_000.0,
+        newer_start: 22_000.0,
+    }));
+    // Restoration reports no layout, so its pixels cannot fetch a page.
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        at_top,
+        Some(view::Page::Earlier),
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.deferred_hold);
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        at_top.with_history_layout(Some(runtime.history_layout())),
+    );
+    drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::LoadEarlier));
+    assert_eq!(runtime.deferred_page, None);
+}
+
+#[test]
+fn a_settled_wheel_answers_the_page_a_provisional_one_deferred() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::Seek { index: 327 }, false));
+    settle(&mut app, card, Ok(()));
+    let at_top = live_history_scroll(20_100.0).with_kept(Some(view::Kept {
+        older_end: 22_000.0,
+        newer_start: 22_000.0,
+    }));
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        at_top,
+        Some(view::Page::Earlier),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).deferred_page,
+        Some(HistoryNavigation::EarlierEdge)
+    );
+    // The settled layout's first report is the next wheel, which fetches.
+    scrolled(&mut app, target, at_top, Some(view::Page::Earlier));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::LoadEarlier));
+    assert_eq!(runtime.deferred_page, None);
+}
+
+#[test]
+fn a_hidden_panes_deferred_hold_does_not_starve_its_requested_page() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::RefreshPermissions, false));
+    scrolled(
+        &mut app,
+        target,
+        live_history_scroll(20_100.0).with_kept(Some(view::Kept {
+            older_end: 22_000.0,
+            newer_start: 22_000.0,
+        })),
+        Some(view::Page::Earlier),
+    );
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(runtime.deferred_hold);
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+    runtime.show(false);
+    assert!(runtime.followups.is_empty());
+
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.is_visible());
+    assert!(runtime.commands.repeats(&Command::LoadEarlier));
+    assert_eq!(runtime.deferred_page, None);
+    assert!(
+        !runtime.deferred_hold,
+        "paging supersedes the deferred hold"
+    );
+}
+
+#[test]
 fn a_seek_supersedes_a_deferred_hold() {
     let (mut app, card, target, handle) = history_app();
     publish_live_history(&mut app, target, &handle);
@@ -3933,12 +4163,6 @@ fn a_reader_resting_at_a_held_windows_end_follows_the_conversation_again() {
         republish(&handle, |_| {});
         drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
         assert!(chat_runtime(&app, card).commands.is_idle());
-        // The layout brings the reader to the end, which the view shares
-        // without a model update.
-        chat_runtime(&app, card)
-            .observed_scroll
-            .borrow_mut()
-            .insert(None, scroll(20_600.0));
         republish(&handle, |snapshot| {
             if dropped {
                 snapshot.has_later = true;
@@ -3946,6 +4170,14 @@ fn a_reader_resting_at_a_held_windows_end_follows_the_conversation_again() {
             }
         });
         drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        // The settled layout brings the reader to the end, without a model
+        // update or a gesture.
+        let runtime = chat_runtime(&app, card);
+        runtime.observed_scroll.borrow_mut().insert(
+            None,
+            scroll(20_600.0).with_history_layout(Some(runtime.history_layout())),
+        );
+        drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
         let runtime = chat_runtime(&app, card);
         assert!(!runtime.window_held, "dropped: {dropped}");
         assert_eq!(
@@ -4322,7 +4554,15 @@ fn a_seek_uses_the_history_extent_after_an_in_flight_provider_page() {
     snapshot.history_loading = false;
     handle.publish_snapshot_for_test(snapshot);
     app.chat_runtime_mut(target).unwrap().refresh();
+    // The seek waits for the viewport laid out over the provider's extent.
     drop(app.resume_history_navigation(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        scroll.with_history_layout(Some(runtime.history_layout())),
+    );
+    drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.sought, Some(20));
     assert_eq!(runtime.scroll_memory.landing(), Some(20));
@@ -4438,14 +4678,28 @@ fn history_paging_to_a_reader_in_unfetched_history_seeks_the_start_after_every_p
         chat_runtime(&app, card).commands.in_flight().unwrap().page,
         Some(view::Page::Earlier)
     );
+    let report_layout = |app: &mut Cagents| {
+        let runtime = chat_runtime(app, card);
+        let scroll = view::Scroll::new(1000.0, 50_000.0, 400.0)
+            .with_unloaded(view::Unloaded {
+                before: 40_000.0,
+                after: 0.0,
+            })
+            .with_history_layout(Some(runtime.history_layout()));
+        runtime.observed_scroll.borrow_mut().insert(None, scroll);
+        drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
+    };
     for round in 0..2 {
         // The page lands, and the window slides off the cached start.
         window(&mut app, 15, 900 - round * 100);
         settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        report_layout(&mut app);
         assert_eq!(chat_runtime(&app, card).sought, Some(0), "round {round}");
         // The window is back at the start, and asks for the next page.
         window(&mut app, 0, 900 - round * 100);
         settle(&mut app, card, Ok(()));
+        report_layout(&mut app);
         assert_eq!(chat_runtime(&app, card).sought, None, "round {round}");
         assert_eq!(
             chat_runtime(&app, card).commands.in_flight().unwrap().page,
@@ -7071,8 +7325,10 @@ fn failed_app() -> (Cagents, CardId) {
     (app, card)
 }
 
-/// The reader's scroll at `target`, as the view reports it.
+/// The reader's scroll at `target` after the current window's layout settles.
 fn scrolled(app: &mut Cagents, target: Target, scroll: view::Scroll, page: Option<view::Page>) {
+    let history_layout = app.chat_runtime(target).map(Runtime::history_layout);
+    let scroll = scroll.with_history_layout(history_layout);
     drop(app.handle_chat_ui(Action::Scrolled(target, None, scroll, page)));
 }
 
@@ -7177,7 +7433,7 @@ pub(super) fn item(
     })
 }
 /// An untimed final assistant answer.
-fn presentation_text(id: &str, body: &str) -> Arc<chat::Item> {
+pub(super) fn presentation_text(id: &str, body: &str) -> Arc<chat::Item> {
     item(id, chat::Role::Assistant, text(body))
 }
 
