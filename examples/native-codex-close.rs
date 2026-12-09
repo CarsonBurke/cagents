@@ -584,6 +584,7 @@ mod tests {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         });
         // An existing target is never an overwrite capability.
         assert!(
@@ -622,6 +623,7 @@ mod tests {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         });
         model.views[0].scope = Scope::Channel(Default::default());
         model.views[0].panes[0].id = CardId::new();
@@ -660,6 +662,7 @@ mod tests {
             title_source: Default::default(),
             ordinal: 1,
             checkout: None,
+            internal: false,
         });
         assert_eq!(publish_revision(&model, &target, &repository).unwrap(), 0);
         assert!(publish_revision(&model, &target, &project).is_err());
