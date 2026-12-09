@@ -1,7 +1,7 @@
 //! Owned Markdown work. Renderer caches and reader interaction stay on the UI.
 use super::logical_prose::ProseStart;
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use std::{collections::BTreeMap, sync::atomic::AtomicUsize};
 
 pub(super) const SOURCE_BYTES: usize = 32 * 1024 * 1024;
 const QUEUED_BYTES: usize = 72 * 1024 * 1024;
@@ -74,14 +74,14 @@ struct Request {
     labels: Arc<pull_request_links::Labels>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct Parsed {
     pub(super) source: markdown_source::Source,
     pub(super) markdown: markdown::Content,
 }
 
-// A compiler-enforced ownership contract; no unsafe Send implementation and
-// no promise that a parser can be read concurrently (its Text contains cells).
+// A compiler-enforced ownership contract. A worker mutates only its own
+// parser continuation. Completed Markdown blocks are safe to share.
 const _: fn() = || {
     fn send<T: Send>() {}
     send::<Parsed>();
@@ -99,6 +99,9 @@ struct Canonical {
     parsed: Parsed,
     fence_rewrite: Option<super::logical_prose::FenceRewrite>,
     fences: syntax_fences::WorkerFences,
+    document: prose_document::Builder,
+    links: pull_request_links::NamedLinks,
+    readers: Option<MarkdownReaders>,
 }
 
 /// Bytes charged to the application's budget. The budget is captured on the
@@ -395,8 +398,62 @@ fn verify_reader(
         verified.insert(identity, pair);
     }
 }
-// Match Renderer::items/child exactly: sources are bound to the same logical
-// item/path used by mounted readers, rather than compared with every bookmark.
+// Match Renderer::items/child exactly, including the nested list and table
+// indices. The mutable path is shared throughout the recursive walk.
+fn walk_markdown_readers(
+    items: &[markdown::Item],
+    path: &mut Vec<u32>,
+    visit: &mut impl FnMut(&[u32], &Arc<str>, reader_source::Proof),
+) {
+    for (index, item) in items.iter().enumerate() {
+        path.push(index as u32);
+        walk_markdown_reader(item, path, visit);
+        path.pop();
+    }
+}
+
+fn walk_markdown_reader(
+    item: &markdown::Item,
+    path: &mut Vec<u32>,
+    visit: &mut impl FnMut(&[u32], &Arc<str>, reader_source::Proof),
+) {
+    match item {
+        markdown::Item::CodeBlock {
+            source,
+            reader_source,
+            ..
+        } => {
+            visit(path, source, reader_source.proof());
+        }
+        markdown::Item::Quote(items) => walk_markdown_readers(items, path, visit),
+        markdown::Item::List { bullets, .. } => {
+            for (index, bullet) in bullets.iter().enumerate() {
+                let (markdown::Bullet::Point { items } | markdown::Bullet::Task { items, .. }) =
+                    bullet;
+                path.push(index as u32);
+                walk_markdown_readers(items, path, visit);
+                path.pop();
+            }
+        }
+        markdown::Item::Table { columns, rows } => {
+            let depth = path.len();
+            for (column, header) in columns.iter().enumerate() {
+                path.extend([0, column as u32]);
+                walk_markdown_readers(&header.header, path, visit);
+                path.truncate(depth);
+            }
+            for (row, cells) in rows.iter().enumerate() {
+                for (column, cell) in cells.cells.iter().enumerate() {
+                    path.extend([row as u32 + 1, column as u32]);
+                    walk_markdown_readers(cell, path, visit);
+                    path.truncate(depth);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn verify_markdown_readers(
     item_id: &str,
     path: &[u32],
@@ -404,43 +461,60 @@ fn verify_markdown_readers(
     proofs: &HashMap<u64, reader_source::Proof>,
     verified: &mut HashMap<u64, (reader_source::Proof, reader_source::Proof)>,
 ) {
-    for (index, item) in items.iter().enumerate() {
-        let mut path = path.to_vec();
-        path.push(index as u32);
-        match item {
-            markdown::Item::CodeBlock { source, .. } => verify_reader(
-                selection::logical_identity(item_id, &path),
+    if !proofs.is_empty() {
+        walk_markdown_readers(items, &mut path.to_vec(), &mut |path, source, _| {
+            verify_reader(
+                selection::logical_identity(item_id, path),
                 source,
                 proofs,
                 verified,
-            ),
-            markdown::Item::Quote(items) => {
-                verify_markdown_readers(item_id, &path, items, proofs, verified)
+            );
+        });
+    }
+}
+
+/// Look up bookmarks by their logical identity instead of revisiting every
+/// block. The parser tells us which suffix can have changed on a publication.
+#[derive(Default)]
+struct MarkdownReaders {
+    identities: BTreeMap<usize, Vec<u64>>,
+    sources: HashMap<u64, (Arc<str>, reader_source::Proof)>,
+}
+impl MarkdownReaders {
+    fn verify(
+        &mut self,
+        item: &str,
+        content: &markdown::Content,
+        unchanged: usize,
+        proofs: &HashMap<u64, reader_source::Proof>,
+        verified: &mut HashMap<u64, (reader_source::Proof, reader_source::Proof)>,
+    ) {
+        for (_, identities) in self.identities.split_off(&unchanged) {
+            for identity in identities {
+                self.sources.remove(&identity);
             }
-            markdown::Item::List { bullets, .. } => {
-                for (index, bullet) in bullets.iter().enumerate() {
-                    let (markdown::Bullet::Point { items } | markdown::Bullet::Task { items, .. }) =
-                        bullet;
-                    let mut nested = path.clone();
-                    nested.push(index as u32);
-                    verify_markdown_readers(item_id, &nested, items, proofs, verified);
+        }
+        let mut path = super::prose::ROOT.to_vec();
+        path.push(0);
+        for (offset, block) in content.iter_from(unchanged).enumerate() {
+            let index = unchanged + offset;
+            *path.last_mut().expect("root block index") = index as u32;
+            walk_markdown_reader(block, &mut path, &mut |path, source, proof| {
+                let identity = selection::logical_identity(item, path);
+                self.identities.entry(index).or_default().push(identity);
+                self.sources.insert(identity, (source.clone(), proof));
+            });
+        }
+        for (identity, previous) in proofs {
+            if let Some((source, current)) = self.sources.get(identity)
+                && let Some(pair) = if current == previous {
+                    Some((*current, *previous))
+                } else {
+                    reader_source::verify_prefix(source, *previous)
                 }
+            {
+                verified.insert(*identity, pair);
             }
-            markdown::Item::Table { columns, rows } => {
-                for (column, header) in columns.iter().enumerate() {
-                    let mut nested = path.clone();
-                    nested.extend([0, column as u32]);
-                    verify_markdown_readers(item_id, &nested, &header.header, proofs, verified);
-                }
-                for (row, cells) in rows.iter().enumerate() {
-                    for (column, cell) in cells.cells.iter().enumerate() {
-                        let mut nested = path.clone();
-                        nested.extend([row as u32 + 1, column as u32]);
-                        verify_markdown_readers(item_id, &nested, cell, proofs, verified);
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -1270,7 +1344,7 @@ pub(super) struct Prepared {
     request: Request,
     pub(super) parsed: Parsed,
     /// The pull requests the prepared text links to or mentions by number.
-    links: Box<[pull_request_links::Named]>,
+    links: Arc<[pull_request_links::Named]>,
     document: prose_document::Data,
     reasoning: Option<super::reasoning::Preview>,
     prompt: Option<Box<prompt::Prepared>>,
@@ -1672,7 +1746,10 @@ pub(super) fn retirement_barrier() -> std::thread::ThreadId {
     reclamation_barrier().expect("retirement worker remains alive")
 }
 
-pub(super) fn prime_plain(items: &[markdown::Item], cancelled: &AtomicBool) -> Result<(), String> {
+pub(super) fn prime_plain<'a>(
+    items: impl IntoIterator<Item = &'a markdown::Item>,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     for item in items {
         if cancelled.load(Ordering::Relaxed) {
             return Err("Message loading was cancelled.".into());
@@ -2165,7 +2242,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             reasoning: None,
             prompt: Some(prompt),
             literal: None,
-            links: Box::default(),
+            links: Arc::default(),
             coordination: None,
             fences: syntax_fences::Fences::default(),
             reader_verifications: HashMap::new(),
@@ -2225,18 +2302,30 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
                 &shared.cancelled,
             )?;
         }
-        prime_plain(canonical.parsed.markdown.items(), &shared.cancelled)?;
-        if !request.reader_proofs.is_empty() {
-            verify_markdown_readers(
+    } else {
+        verify_tool_readers(item, &request.reader_proofs, &mut reader_verifications);
+    }
+    let content = &mut canonical.parsed.markdown;
+    let unchanged = content.take_unchanged_prefix();
+    prime_plain(content.iter_from(unchanged), &shared.cancelled)?;
+    if !request.reader_proofs.is_empty() {
+        let readers_unchanged = if canonical.readers.is_some() {
+            unchanged
+        } else {
+            0
+        };
+        canonical
+            .readers
+            .get_or_insert_with(MarkdownReaders::default)
+            .verify(
                 &item.id,
-                &[0],
-                canonical.parsed.markdown.items(),
+                content,
+                readers_unchanged,
                 &request.reader_proofs,
                 &mut reader_verifications,
             );
-        }
     } else {
-        verify_tool_readers(item, &request.reader_proofs, &mut reader_verifications);
+        canonical.readers = None;
     }
     let coordinated = chat::coordination::recognize(item, request.provider)
         .map(|reading| coordination::Prepared::prepare(reading, &request.labels, &shared.cancelled))
@@ -2255,33 +2344,42 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
             );
         }
     }
-    let _syntax_work = canonical.fences.prepare(
-        canonical.parsed.markdown.items().iter().chain(
-            coordinated
+    let _syntax_work = if let Some(coordinated) = &coordinated {
+        canonical.fences.prepare(
+            canonical
+                .parsed
+                .markdown
                 .iter()
-                .flat_map(|prepared| prepared.contents())
-                .flat_map(markdown::Content::items),
-        ),
-        request.theme,
-        &shared.cancelled,
-    );
+                .chain(coordinated.contents().flat_map(markdown::Content::iter)),
+            request.theme,
+            &shared.cancelled,
+        )
+    } else {
+        let content = &canonical.parsed.markdown;
+        canonical.fences.prepare_publication(
+            unchanged,
+            content.len(),
+            content.iter_from(unchanged),
+            request.theme,
+            &shared.cancelled,
+        )
+    };
     if shared.cancelled.load(Ordering::Relaxed) {
         return Err("Message loading was cancelled.".into());
     }
     let (mut parsed, fences) = if request.growing {
-        // Cloning happens deliberately on the worker. Unchanged syntax
-        // palettes, fenced bodies and inline spans share immutable Arc
-        // backing. Parser continuation/raw-normalizer copies remain an
-        // explicit O(source) residual.
-        let parsed = canonical.parsed.clone();
-        let fences = canonical.fences.snapshot();
-        if shared.cancelled.load(Ordering::Relaxed) {
-            return Err("Message loading was cancelled.".into());
-        }
-        *shared.canonical.lock().unwrap_or_else(|e| e.into_inner()) = Some(canonical);
-        (parsed, fences)
+        (
+            Parsed {
+                source: canonical.parsed.source.presentation(),
+                markdown: canonical.parsed.markdown.presentation(),
+            },
+            canonical.fences.snapshot(),
+        )
     } else {
-        (canonical.parsed, canonical.fences)
+        (
+            std::mem::take(&mut canonical.parsed),
+            std::mem::take(&mut canonical.fences),
+        )
     };
     if !request.growing {
         parsed.source.suspend();
@@ -2291,20 +2389,32 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
     let prepared_tools = CachedItem::prose(&item.content)
         .is_none()
         .then(|| Arc::new(tool_text::PreparedSources::new(&item.content)));
-    let document = prose_document::Data::snapshot(&parsed.markdown);
-    // As the item's renderer reads it, so the UI thread doesn't walk the
-    // whole document when it first shows it.
-    document.bind(&Arc::from(item.id.as_str()), &super::prose::ROOT);
-    // What the message links to, so a change of labels finds the messages it
-    // reads otherwise in without reading their text again.
-    let mut links = CachedItem::prose(&item.content)
-        .filter(|_| prompt.is_none() && literal.is_none())
-        .map(pull_request_links::named)
-        .unwrap_or_default();
-    if let Some(coordinated) = &coordinated {
-        links.extend(coordinated.links());
+    let document = canonical.document.snapshot(
+        &parsed.markdown,
+        unchanged,
+        &Arc::from(item.id.as_str()),
+        &super::prose::ROOT,
+    );
+    // Keep the relabeling index on the same authenticated raw source lineage
+    // as the parser. Coordinated tool messages have their own parsed fields.
+    let links = if let Some(coordinated) = &coordinated {
+        let mut links = coordinated.links();
+        pull_request_links::deduplicate(&mut links);
+        links.into()
+    } else if let Some(body) = CachedItem::prose(&item.content)
+        && prompt.is_none()
+        && literal.is_none()
+    {
+        canonical.links.update(body)
+    } else {
+        Arc::default()
+    };
+    if shared.cancelled.load(Ordering::Relaxed) {
+        return Err("Message loading was cancelled.".into());
     }
-    pull_request_links::deduplicate(&mut links);
+    if request.growing {
+        *shared.canonical.lock().unwrap_or_else(|e| e.into_inner()) = Some(canonical);
+    }
     let reasoning = super::reasoning::Preview::of(&item.content);
     let parsed_in = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     shared.parsed_in.store(parsed_in.max(1), Ordering::Relaxed);
@@ -2315,7 +2425,7 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         reasoning,
         prompt,
         literal,
-        links: links.into_boxed_slice(),
+        links,
         coordination: coordinated,
         fences,
         reader_verifications,
@@ -2485,7 +2595,7 @@ fn parse_publication(
     }
     let previous = parsed.markdown.labels();
     // A fresh parser has parsed nothing to relabel.
-    if parsed.markdown.items().is_empty() {
+    if parsed.markdown.is_empty() {
         parsed.markdown.set_labels(labels.clone());
     } else if !Arc::ptr_eq(previous, labels) {
         if pull_request_links::named(body)

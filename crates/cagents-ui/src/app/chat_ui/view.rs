@@ -4066,7 +4066,7 @@ impl Runtime {
             {
                 let _ = body; // Literal Notice is indexed only from its exact accepted DTO above.
             } else {
-                builder.markdown(&item.id, &[0], cached.markdown.items());
+                builder.markdown(&item.id, &[0], cached.markdown.iter());
             }
         }
         // What a coordinating step said and collected is drawn only in its

@@ -1,11 +1,13 @@
 //! Immutable publication roots shared by UI factories without cloning subtrees.
 //!
-//! Text has UI-local caches, so roots use Rc rather than claiming Sync. Only
-//! the raw Send graph leaves the UI thread: at its final release it goes to
-//! the root's [`Retire`] function, such as a reclaimer on another thread.
+//! Renderer roots use Rc and stay on the UI thread. At their final release
+//! the raw Send graph goes to the root's [`Retire`] function, such as a
+//! reclaimer on another thread.
 use super::{image_preview, markdown, syntax_fences, virtualized};
 use crate::design;
 use cosmic::iced;
+use imbl::Vector;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -121,7 +123,7 @@ struct Leaf {
     path: Box<[u32]>,
     bytes: usize,
 }
-#[derive(Hash, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 struct Binding {
     item: Arc<str>,
     prefix: Box<[u32]>,
@@ -359,70 +361,214 @@ impl Metadata {
     }
 }
 
-pub struct Data {
-    items: Vec<markdown::Item>,
+/// One top-level item and its place in the document's prepared outline.
+/// Its descendants use ranges local to this block, so publishing a changed
+/// suffix does not rebuild the preceding blocks' ranges or their bindings.
+struct Block {
     metadata: Metadata,
     outline: Vec<Leaf>,
-    bound: std::cell::RefCell<HashMap<Binding, Arc<[virtualized::LogicalRange]>>>,
-    #[cfg(any(test, feature = "test-support"))]
-    pub created_on: std::thread::ThreadId,
-    #[cfg(any(test, feature = "test-support"))]
-    disposed: Option<std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>>,
+    first_leaf: usize,
+    bound: Option<Arc<[virtualized::LogicalRange]>>,
+    /// Aggregates up to and including this block. The last retained block
+    /// gives the next publication its starting totals in constant space.
+    prefix_stats: Stats,
+    prefix_fingerprint: u64,
 }
-impl Data {
-    /// A copy of `content`'s items with their stats and outline. A caller
-    /// publishing large prose builds it on a worker thread; this does not
-    /// bound the supplied graph.
-    pub fn snapshot(content: &markdown::Content) -> Self {
-        Self::items(content.items().to_vec())
-    }
-    pub fn items(items: Vec<markdown::Item>) -> Self {
-        let mut outline = Vec::new();
-        let metadata = Metadata::items(&items, &mut Vec::new(), &mut outline);
+
+impl Binding {
+    fn new(item: &Arc<str>, prefix: &[u32]) -> Self {
         Self {
-            items,
-            metadata,
-            outline,
-            bound: Default::default(),
+            item: item.clone(),
+            prefix: prefix.into(),
+        }
+    }
+
+    fn matches(&self, item: &Arc<str>, prefix: &[u32]) -> bool {
+        (Arc::ptr_eq(&self.item, item) || self.item == *item) && self.prefix.as_ref() == prefix
+    }
+
+    fn ranges<'a>(
+        &'a self,
+        root: usize,
+        outline: &'a [Leaf],
+    ) -> impl Iterator<Item = virtualized::LogicalRange> + 'a {
+        let mut path = self.prefix.to_vec();
+        path.push(root as u32);
+        let root_len = path.len();
+        outline.iter().map(move |leaf| {
+            path.truncate(root_len);
+            path.extend_from_slice(&leaf.path);
+            virtualized::LogicalRange {
+                identity: virtualized::logical_identity(&self.item, &path),
+                bytes: 0..leaf.bytes,
+                chunk: false,
+            }
+        })
+    }
+}
+
+/// Prepares successive publications of one parser's document.
+#[derive(Default)]
+pub struct Builder {
+    blocks: Vector<Arc<Block>>,
+    binding: Option<Binding>,
+}
+
+impl Builder {
+    /// Publish with a pre-bound outline for the reader's namespace.
+    /// `unchanged` is the number of leading items the parser retained from
+    /// this builder's previous publication, or zero after a full restart.
+    pub fn snapshot(
+        &mut self,
+        content: &markdown::Content,
+        unchanged: usize,
+        item: &Arc<str>,
+        prefix: &[u32],
+    ) -> Data {
+        if !self
+            .binding
+            .as_ref()
+            .is_some_and(|binding| binding.matches(item, prefix))
+        {
+            self.blocks = Vector::new();
+            self.binding = Some(Binding::new(item, prefix));
+        }
+        self.publish(content.shared_items(), unchanged)
+    }
+
+    fn publish(&mut self, items: &Vector<Arc<markdown::Item>>, unchanged: usize) -> Data {
+        let unchanged = unchanged.min(items.len()).min(self.blocks.len());
+        self.blocks.truncate(unchanged);
+        let (mut prefix_stats, mut prefix_fingerprint) = self.blocks.back().map_or_else(
+            || (Stats::default(), sequence(0, &[])),
+            |block| (block.prefix_stats, block.prefix_fingerprint),
+        );
+        let mut changed_items = items.focus();
+        for index in unchanged..items.len() {
+            let mut outline = Vec::new();
+            let metadata =
+                Metadata::item(changed_items.index(index), &mut Vec::new(), &mut outline);
+            let bound = self
+                .binding
+                .as_ref()
+                .filter(|_| !outline.is_empty())
+                .map(|binding| binding.ranges(index, &outline).collect());
+            let first_leaf = prefix_stats.leaves;
+            prefix_stats.vertical(metadata.stats);
+            prefix_fingerprint = fingerprint((prefix_fingerprint, metadata.fingerprint));
+            self.blocks.push_back(Arc::new(Block {
+                metadata,
+                outline,
+                first_leaf,
+                bound,
+                prefix_stats,
+                prefix_fingerprint,
+            }));
+        }
+        prefix_stats.nodes = prefix_stats.nodes.saturating_add(1);
+        Data {
+            items: items.clone(),
+            blocks: self.blocks.clone(),
+            stats: prefix_stats,
+            fingerprint: prefix_fingerprint,
+            flat_items: OnceCell::new(),
+            binding: self.binding.clone(),
+            bound_root: OnceCell::new(),
+            bound: RefCell::default(),
             #[cfg(any(test, feature = "test-support"))]
             created_on: std::thread::current().id(),
             #[cfg(any(test, feature = "test-support"))]
             disposed: None,
         }
     }
-    /// Binds the logical ranges of the document's text to `item` and the
-    /// root path `prefix`, as [`Document::logical_ranges`] would on first
-    /// use. That walks every leaf of the document, so a worker that builds
-    /// the document binds it for the renderer that will show it, and a
-    /// streamed answer's first frame doesn't walk the whole answer (#7231).
-    pub fn bind(&self, item: &Arc<str>, prefix: &[u32]) {
-        self.bound(item, prefix);
+}
+
+pub struct Data {
+    items: Vector<Arc<markdown::Item>>,
+    blocks: Vector<Arc<Block>>,
+    stats: Stats,
+    fingerprint: u64,
+    flat_items: OnceCell<Vec<markdown::Item>>,
+    binding: Option<Binding>,
+    bound_root: OnceCell<Arc<[virtualized::LogicalRange]>>,
+    bound: RefCell<HashMap<Binding, Arc<[virtualized::LogicalRange]>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub created_on: std::thread::ThreadId,
+    #[cfg(any(test, feature = "test-support"))]
+    disposed: Option<std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>>,
+}
+impl Data {
+    /// Share `content`'s parsed items and prepare their stats and outline.
+    /// A caller publishing large prose builds this on a worker thread.
+    pub fn snapshot(content: &markdown::Content) -> Self {
+        Builder::default().publish(content.shared_items(), 0)
     }
+
+    pub fn items(items: Vec<markdown::Item>) -> Self {
+        Builder::default().publish(&items.into_iter().map(Arc::new).collect(), 0)
+    }
+
+    fn flat_items(&self) -> &[markdown::Item] {
+        self.flat_items
+            .get_or_init(|| self.items.iter().map(|item| (**item).clone()).collect())
+    }
+
+    /// Binds the logical ranges for a document prepared without a reader
+    /// namespace. Growing documents bind only the changed blocks in
+    /// [`Builder::snapshot`].
+    pub fn bind(&self, item: &Arc<str>, prefix: &[u32]) {
+        if !self.is_bound_to(item, prefix) {
+            self.bound(item, prefix);
+        }
+    }
+
+    fn is_bound_to(&self, item: &Arc<str>, prefix: &[u32]) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|binding| binding.matches(item, prefix))
+    }
+
     fn bound(&self, item: &Arc<str>, prefix: &[u32]) -> Arc<[virtualized::LogicalRange]> {
-        let key = Binding {
-            item: item.clone(),
-            prefix: prefix.into(),
-        };
-        self.bound
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| {
-                let mut path = prefix.to_vec();
-                self.outline
+        if let Some(ranges) = self
+            .bound
+            .borrow()
+            .iter()
+            .find_map(|(binding, ranges)| binding.matches(item, prefix).then(|| ranges.clone()))
+        {
+            return ranges;
+        }
+        let binding = Binding::new(item, prefix);
+        let ranges: Arc<[_]> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(index, block)| binding.ranges(index, &block.outline))
+            .collect();
+        self.bound.borrow_mut().insert(binding, ranges.clone());
+        ranges
+    }
+
+    fn bound_root(&self) -> Arc<[virtualized::LogicalRange]> {
+        self.bound_root
+            .get_or_init(|| {
+                self.blocks
                     .iter()
-                    .map(|leaf| {
-                        path.truncate(prefix.len());
-                        path.extend_from_slice(&leaf.path);
-                        virtualized::LogicalRange {
-                            identity: virtualized::logical_identity(item, &path),
-                            bytes: 0..leaf.bytes,
-                            chunk: false,
-                        }
-                    })
+                    .flat_map(|block| block.bound.as_deref().unwrap_or(&[]).iter().cloned())
                     .collect()
             })
             .clone()
     }
+
+    fn metadata(&self, path: &[u32]) -> Option<(&Block, &Metadata)> {
+        let (&index, path) = path.split_first()?;
+        let block = self.blocks.get(index as usize)?;
+        let mut metadata = &block.metadata;
+        for &index in path {
+            metadata = metadata.children.get(index as usize)?;
+        }
+        Some((block, metadata))
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn watch_disposal(
         &mut self,
@@ -436,12 +582,12 @@ impl Drop for Data {
         let items = std::mem::take(&mut self.items);
         #[cfg(any(test, feature = "test-support"))]
         let count = items.len();
-        // This is the actual graph, not an unrelated lease/token. Reclaimer
-        // batches drop raw Data inline; no nested retirement can bypass a FIFO
-        // generation barrier or release admission before these destructors.
+        // Reclaimer batches release real graph owners before releasing
+        // admission, including the optional legacy slice and bindings.
         drop(items);
-        drop(std::mem::take(&mut self.metadata));
-        drop(std::mem::take(&mut self.outline));
+        drop(self.flat_items.take());
+        drop(std::mem::take(&mut self.blocks));
+        drop(self.bound_root.take());
         self.bound.get_mut().clear();
         #[cfg(any(test, feature = "test-support"))]
         if let Some(disposed) = self.disposed.take() {
@@ -475,11 +621,10 @@ impl Document {
     /// How many item and root paths the document's text is bound under.
     #[cfg(any(test, feature = "test-support"))]
     pub fn bindings(&self) -> usize {
-        self.0
-            .data
-            .as_ref()
-            .map_or(0, |data| data.bound.borrow().len())
+        let data = self.data();
+        usize::from(data.binding.is_some()) + data.bound.borrow().len()
     }
+
     /// A root for `data`, which `retire` receives when the last clone of
     /// the root is dropped.
     pub fn new(data: Data, retire: Retire) -> Self {
@@ -488,42 +633,51 @@ impl Document {
             retire,
         }))
     }
-    /// A root for a copy of `content`, built on this thread. It clones the
-    /// supplied graph, so large prose is better built as [`Data`] on a worker
-    /// and given to [`Self::new`]. Clones of a root share it rather than
-    /// copying the graph.
+
+    /// Prepare a root on this thread. Large prose is better built as
+    /// [`Data`] on a worker and given to [`Self::new`].
     pub fn snapshot(content: &markdown::Content, retire: Retire) -> Self {
         Self::new(Data::snapshot(content), retire)
     }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn from_items(items: &[markdown::Item], retire: Retire) -> Self {
         Self::new(Data::items(items.to_vec()), retire)
     }
+
+    /// A contiguous slice for callers that require one. Routine row rendering
+    /// indexes the shared blocks via [`Self::node`].
     pub fn items(&self) -> &[markdown::Item] {
-        &self.0.data.as_ref().expect("live document root").items
+        self.data().flat_items()
     }
-    fn metadata(&self, path: &[u32]) -> Option<&Metadata> {
-        let mut metadata = &self.0.data.as_ref()?.metadata;
-        for &index in path {
-            metadata = metadata.children.get(index as usize)?;
-        }
-        Some(metadata)
+
+    fn data(&self) -> &Data {
+        self.0.data.as_ref().expect("live document root")
     }
+
     /// Text bytes, nodes and code rows under the root.
     pub fn census(&self) -> [usize; 3] {
         let stats = self.stats(&[]);
         [stats.bytes, stats.nodes, stats.code_rows]
     }
     pub fn stats(&self, path: &[u32]) -> Stats {
-        self.metadata(path)
-            .map_or_else(Stats::default, |metadata| metadata.stats)
+        let data = self.data();
+        if path.is_empty() {
+            return data.stats;
+        }
+        data.metadata(path)
+            .map_or_else(Stats::default, |(_, metadata)| metadata.stats)
     }
     /// A hash of everything the node at `path` draws, computed with the
     /// document off the UI thread. It is the same for the same content in
     /// any revision of the document, whatever changed elsewhere in it.
     pub fn fingerprint(&self, path: &[u32]) -> u64 {
-        self.metadata(path)
-            .map_or(0, |metadata| metadata.fingerprint)
+        let data = self.data();
+        if path.is_empty() {
+            return data.fingerprint;
+        }
+        data.metadata(path)
+            .map_or(0, |(_, metadata)| metadata.fingerprint)
     }
     /// The [`syntax_fences::fence_key`]s of the fenced blocks under `path`,
     /// in document order: what finds their highlighting, which the
@@ -540,19 +694,27 @@ impl Document {
                 }
             }
         }
-        if let Some(metadata) = self.metadata(path)
+        let data = self.data();
+        if path.is_empty() {
+            for block in data.blocks.iter() {
+                if block.metadata.stats.code_rows > 0 {
+                    walk(&block.metadata, &mut visit);
+                }
+            }
+        } else if let Some((_, metadata)) = data.metadata(path)
             && metadata.stats.code_rows > 0
         {
             walk(metadata, &mut visit);
         }
     }
+
     pub fn code_lines(&self, path: &[u32]) -> Option<virtualized::LineRanges> {
-        self.metadata(path)?.code_lines.clone()
+        self.data().metadata(path)?.1.code_lines.clone()
     }
-    /// Logical identities depend on the caller's item/root prefix. Bind the
-    /// worker's flat outline once per immutable document and namespace; future
-    /// rows share slices rather than walking or cloning the complete graph.
-    /// The first bind remains O(logical metadata) UI work, without body scans.
+
+    /// Logical identities depend on the caller's item and root prefix.
+    /// Rows in the worker's namespace reuse their block's bound outline.
+    /// A different namespace or the whole root gets a flat outline on demand.
     pub fn logical_ranges(
         &self,
         item: &Arc<str>,
@@ -560,19 +722,45 @@ impl Document {
         path: &[u32],
         chunk: bool,
     ) -> virtualized::LogicalRanges {
-        let Some(metadata) = self.metadata(path) else {
+        let data = self.data();
+        let prebound = data.is_bound_to(item, prefix);
+        if path.is_empty() {
+            let source = if prebound {
+                data.bound_root()
+            } else {
+                data.bound(item, prefix)
+            };
+            let end = source.len();
+            return virtualized::LogicalRanges::shared(source, 0..end, chunk);
+        }
+        let Some((block, metadata)) = data.metadata(path) else {
             return Default::default();
         };
-        let data = self.0.data.as_ref().expect("live document");
-        let source = data.bound(item, prefix);
-        virtualized::LogicalRanges::shared(source, metadata.outline.clone(), chunk)
+        let range = metadata.outline.clone();
+        if prebound {
+            return block
+                .bound
+                .as_ref()
+                .map_or_else(Default::default, |source| {
+                    virtualized::LogicalRanges::shared(source.clone(), range, chunk)
+                });
+        }
+        let first = block.first_leaf;
+        virtualized::LogicalRanges::shared(
+            data.bound(item, prefix),
+            first + range.start..first + range.end,
+            chunk,
+        )
     }
     pub fn node(&self, path: &[u32]) -> Option<Node<'_>> {
         fn descend<'a>(items: &'a [markdown::Item], path: &[u32]) -> Option<Node<'a>> {
             let Some((&index, rest)) = path.split_first() else {
                 return Some(Node::Items(items));
             };
-            let item = items.get(index as usize)?;
+            descend_item(items.get(index as usize)?, rest)
+        }
+
+        fn descend_item<'a>(item: &'a markdown::Item, rest: &[u32]) -> Option<Node<'a>> {
             if rest.is_empty() {
                 return Some(Node::Item(item));
             }
@@ -605,7 +793,10 @@ impl Document {
                 _ => None,
             }
         }
-        descend(self.items(), path)
+        let Some((&index, rest)) = path.split_first() else {
+            return Some(Node::Items(self.items()));
+        };
+        descend_item(self.data().items.get(index as usize)?, rest)
     }
 }
 
@@ -706,17 +897,23 @@ mod tests {
             }
         }
         let (mut small, mut four) = (0, 0);
-        inspect(&data.items, &mut small, &mut four);
+        inspect(data.flat_items(), &mut small, &mut four);
         assert!(small > 500 && four > 200);
-        assert_eq!(data.metadata.stats.leaves, small);
-        assert!(!data.metadata.stats.inline());
-        assert_eq!(data.outline.len(), small);
+        assert_eq!(data.stats.leaves, small);
+        assert!(!data.stats.inline());
+        assert_eq!(
+            data.blocks
+                .iter()
+                .map(|block| block.outline.len())
+                .sum::<usize>(),
+            small
+        );
         let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
         assert!(
-            data.metadata.stats.estimate(settings) > 800.0 * 10.0,
+            data.stats.estimate(settings) > 800.0 * 10.0,
             "large composite estimates prevent each nested initial window mounting its complete tree"
         );
-        assert!(data.metadata.stats.estimate(settings).is_finite());
+        assert!(data.stats.estimate(settings).is_finite());
     }
     /// A streaming answer grows its last block. Every block before it keeps
     /// its fingerprint, so it is not built, laid out or diffed again, while
@@ -785,6 +982,99 @@ mod tests {
         assert_eq!(fenced[..5], before[..5]);
         assert_eq!(fenced[6..], before[6..]);
     }
+    #[test]
+    fn a_streaming_publication_reuses_prepared_blocks_and_reader_ranges() {
+        let mut builder = Builder::default();
+        let id = Arc::from("opaque:item");
+        let prefix = [0];
+        let body = concat!(
+            "# Heading\n\n",
+            "> before **bold**\n\n",
+            "| First | Second |\n| --- | --- |\n| [docs][ref] | two |\n\n",
+            "a growing paragraph",
+        );
+        let mut content = markdown::Content::parse(body);
+        let unchanged = content.take_unchanged_prefix();
+        let before = builder.snapshot(&content, unchanged, &id, &prefix);
+        let count = before.items.len();
+        assert_eq!(count, 4);
+        content.push_str(" gains words");
+        let unchanged = content.take_unchanged_prefix();
+        assert_eq!(unchanged, count - 1);
+        let after = builder.snapshot(&content, unchanged, &id, &prefix);
+        for index in 0..count - 1 {
+            assert!(Arc::ptr_eq(&before.items[index], &after.items[index]));
+            assert!(Arc::ptr_eq(&before.blocks[index], &after.blocks[index]));
+        }
+        assert!(!Arc::ptr_eq(
+            &before.blocks[count - 1],
+            &after.blocks[count - 1]
+        ));
+        assert_eq!(before.stats.bytes + " gains words".len(), after.stats.bytes);
+        assert!(before.flat_items.get().is_none() && after.flat_items.get().is_none());
+
+        // Resolving a forward definition reopens the table even though the
+        // paragraph being written was the last block.
+        content.push_str("\n\n[ref]: https://example.test/docs\n");
+        let unchanged = content.take_unchanged_prefix();
+        assert_eq!(unchanged, 2);
+        let defined = builder.snapshot(&content, unchanged, &id, &prefix);
+        assert!(Arc::ptr_eq(&after.blocks[1], &defined.blocks[1]));
+        assert_ne!(
+            after.blocks[2].metadata.fingerprint,
+            defined.blocks[2].metadata.fingerprint
+        );
+        let incremental = Document::new(defined, drop);
+        let fresh = Document::snapshot(
+            &markdown::Content::parse(&format!(
+                "{body} gains words\n\n[ref]: https://example.test/docs\n",
+            )),
+            drop,
+        );
+        assert_eq!(incremental.stats(&[]), fresh.stats(&[]));
+        assert_eq!(incremental.fingerprint(&[]), fresh.fingerprint(&[]));
+        for path in [&[][..], &[0][..], &[1, 0][..], &[2, 1, 0][..], &[3][..]] {
+            let expected = fresh.logical_ranges(&id, &prefix, path, true);
+            assert!(
+                incremental
+                    .logical_ranges(&id, &prefix, path, true)
+                    .iter()
+                    .eq(expected.iter()),
+                "incremental outline differs at path {path:?}",
+            );
+        }
+        assert_eq!(incremental.bindings(), 1);
+        assert!(incremental.data().bound.borrow().is_empty());
+        assert!(incremental.data().flat_items.get().is_none());
+    }
+
+    #[test]
+    fn changing_the_namespace_rebinds_the_shared_items() {
+        let content = markdown::Content::parse("# Heading\n\n> quote");
+        let mut builder = Builder::default();
+        let first_id = Arc::from("item:1");
+        let second_id = Arc::from("item:2");
+        let before = builder.snapshot(&content, 0, &first_id, &[0]);
+        let after = builder.snapshot(&content, before.items.len(), &second_id, &[1]);
+        assert!(Arc::ptr_eq(&before.items[1], &after.items[1]));
+        assert_ne!(
+            before.blocks[1].bound.as_ref().unwrap()[0].identity,
+            after.blocks[1].bound.as_ref().unwrap()[0].identity,
+        );
+        let after = Document::new(after, drop);
+        let bound = after.logical_ranges(&second_id, &[1], &[1, 0], false);
+        assert_eq!(
+            bound.iter().next().unwrap().identity,
+            virtualized::logical_identity(&second_id, &[1, 1, 0]),
+        );
+        let alternative = after.logical_ranges(&first_id, &[0], &[1, 0], false);
+        assert_eq!(
+            alternative.iter().next().unwrap().identity,
+            virtualized::logical_identity(&first_id, &[0, 1, 0]),
+        );
+        assert_eq!(after.bindings(), 2);
+    }
+
     #[test]
     fn composite_rows_share_one_outline_binding_per_namespace() {
         let source = "# Heading\n\n> before **bold**\n>\n> - one\n> - two\n\n| First | Second |\n| --- | --- |\n| cell one | cell two |\n\n![alt text](https://example.test/image \"literal title\")\n\n```text\nfirst\nsecond\n```\n";

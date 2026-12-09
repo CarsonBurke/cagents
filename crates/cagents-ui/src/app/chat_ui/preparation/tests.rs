@@ -2947,17 +2947,24 @@ fn streaming_tail_reuses_finished_fence_highlights_without_new_syntax_work() {
         .unwrap()
         .highlight(true)
         .clone();
-    drop(
-        state
-            .accept(target, "message", run, ready(Ok(output)))
-            .unwrap(),
-    );
+    let first = state
+        .accept(target, "message", run, ready(Ok(output)))
+        .unwrap();
     for _ in 0..5 {
         body.push_str(" more words");
         let next = item(&body);
         state.stage(&next, true, theme, |_, _| true);
         let (run, shared) = job(&state);
+        let before = markdown::cloned_items();
         let output = execute(shared, permit()).unwrap();
+        assert!(
+            markdown::cloned_items() - before <= 1,
+            "publishing does not clone completed blocks"
+        );
+        assert!(std::ptr::eq(
+            first.parsed.markdown.iter().next().unwrap(),
+            output.parsed.markdown.iter().next().unwrap(),
+        ));
         assert_eq!(
             output.syntax_work,
             (0, 0),

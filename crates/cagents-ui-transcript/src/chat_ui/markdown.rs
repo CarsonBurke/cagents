@@ -29,16 +29,17 @@ use crate::ui_controls::ReferenceState;
 use cosmic::iced::widget::{span, text};
 use cosmic::iced::{Font, font};
 pub use cosmic::widget::markdown::{HeadingLevel, Settings, Style};
+use imbl::Vector;
 #[cfg(any(test, feature = "test-support"))]
 use std::cell::Cell;
 use std::{
     borrow::{BorrowMut, Cow},
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{HashMap, HashSet},
     mem,
     ops::Range,
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 use unicase::UniCase;
 pub type Uri = Arc<str>;
@@ -46,7 +47,11 @@ pub type Uri = Arc<str>;
 /// A bunch of Markdown that has been parsed.
 #[derive(Debug, Default, Clone)]
 pub struct Content {
-    items: Vec<Item>,
+    items: Vector<Arc<Item>>,
+    // Compatibility for consumers that need a contiguous slice. Streaming
+    // publication and rendering use the persistent sequence directly.
+    flat: OnceCell<Vec<Item>>,
+    unchanged: usize,
     incomplete: HashMap<usize, Section>,
     state: State,
     open_fence: Option<OpenFence>,
@@ -101,7 +106,7 @@ impl Content {
     /// Shows source whose surrounding Markdown context is unavailable.
     pub fn literal(source: String) -> Self {
         Self {
-            items: vec![Item::Paragraph(Text::literal(source))],
+            items: std::iter::once(Arc::new(Item::Paragraph(Text::literal(source)))).collect(),
             ..Self::default()
         }
     }
@@ -213,6 +218,9 @@ impl Content {
             return;
         }
 
+        self.flat.take();
+        let last = self.items.len().saturating_sub(1);
+
         // A syntax-free single-line paragraph cannot change interpretation
         // while more ordinary text arrives. Delimiters/newlines return to the
         // CommonMark path, including markers split across provider deltas.
@@ -221,12 +229,15 @@ impl Content {
         if self.open_plain
             && markdown.chars().all(plain_character)
             && !markdown.contains(':')
-            && let Some(Item::Paragraph(text)) = self.items.last_mut()
+            && matches!(self.items.back().map(Arc::as_ref), Some(Item::Paragraph(_)))
         {
             let suffix = visible_suffix(markdown, &mut self.pending_spaces);
             self.state.leftover.push_str(markdown);
             if !suffix.is_empty() {
-                text.append_plain(&suffix);
+                self.unchanged = self.unchanged.min(last);
+                if let Some(Item::Paragraph(text)) = self.items.back_mut().map(Arc::make_mut) {
+                    text.append_plain(&suffix);
+                }
             }
             return;
         }
@@ -242,8 +253,9 @@ impl Content {
                 reader_source,
                 source,
                 ..
-            }) = self.items.last_mut()
+            }) = self.items.back_mut().map(Arc::make_mut)
         {
+            self.unchanged = self.unchanged.min(last);
             self.state.leftover.push_str(markdown);
             reader_source.append(code, markdown);
             let mut appended = String::with_capacity(code.len() + markdown.len());
@@ -269,6 +281,7 @@ impl Content {
         else {
             return false;
         };
+        self.flat.take();
         self.state.leftover.truncate(keep);
         self.open_plain = false;
         self.open_fence = None;
@@ -298,7 +311,8 @@ impl Content {
         // prefix after reparsing. Raw-source append alone is insufficient.
         let reparse = self.reparse_items.min(self.items.len());
         let previous_index = self.items.len().saturating_sub(reparse);
-        let previous = (reparse == 1).then(|| self.items.pop()).flatten();
+        self.unchanged = self.unchanged.min(previous_index);
+        let previous = (reparse == 1).then(|| self.items.pop_back()).flatten();
         self.items.truncate(previous_index);
         self.incomplete.retain(|index, _| *index < previous_index);
         let mut table_tail = None;
@@ -333,7 +347,7 @@ impl Content {
                 );
             }
             last_unit_items = unit.len();
-            self.items.extend(unit);
+            self.items.extend(unit.into_iter().map(Arc::new));
         }
 
         self.reparse_items = last_unit_items;
@@ -354,7 +368,7 @@ impl Content {
         }
         self.state.leftover.push_str(&leftover[input.len()..]);
 
-        self.open_fence = self.items.last().and_then(|item| {
+        self.open_fence = self.items.back().map(Arc::as_ref).and_then(|item| {
             let Item::CodeBlock { code, .. } = item else {
                 return None;
             };
@@ -376,7 +390,7 @@ impl Content {
                 .rsplit(' ')
                 .next()
                 .is_some_and(|word| word.contains(':'))
-            && matches!(self.items.last(), Some(Item::Paragraph(text)) if text.is_plain_source(rendered_source));
+            && matches!(self.items.back().map(Arc::as_ref), Some(Item::Paragraph(text)) if text.is_plain_source(rendered_source));
 
         // A reference destination/title may grow, disappear, or be shadowed
         // while its definition is unfinished. Keep dependent sections even
@@ -392,7 +406,7 @@ impl Content {
         if !changed.is_empty() {
             let old_tail = previous_index;
             let mut sections = std::mem::take(&mut self.incomplete);
-            let mut rebuilt = Vec::with_capacity(self.items.len());
+            let mut rebuilt = Vector::new();
             let mut old_items = std::mem::take(&mut self.items).into_iter().enumerate();
             while let Some((index, item)) = old_items.next() {
                 let section = sections.remove(&index);
@@ -405,6 +419,7 @@ impl Content {
                     })
                 {
                     let section = section.unwrap();
+                    self.unchanged = self.unchanged.min(rebuilt.len());
                     for _ in 1..section.items {
                         old_items.next().expect("complete raw unit items");
                     }
@@ -434,22 +449,23 @@ impl Content {
                                 },
                             );
                         }
-                        rebuilt.extend(unit);
+                        rebuilt.extend(unit.into_iter().map(Arc::new));
                     }
                     previous_index = previous_index + rebuilt.len() - before - section.items;
                 } else {
                     if let Some(section) = section {
                         self.incomplete.insert(rebuilt.len(), section);
                     }
-                    rebuilt.push(item);
+                    rebuilt.push_back(item);
                 }
             }
             self.items = rebuilt;
-            self.state.images.clear();
-            collect_images(&self.items, &mut self.state.images);
+            let mut images = HashSet::new();
+            collect_images(self.iter(), &mut images);
+            self.state.images = Arc::new(images);
         }
-        if let (Some(previous), Some(current)) =
-            (previous.as_ref(), self.items.get_mut(previous_index))
+        if let Some(previous) = previous.as_deref()
+            && let Some(current) = self.items.get_mut(previous_index).map(Arc::make_mut)
         {
             match (previous, current) {
                 (Item::Paragraph(previous), Item::Paragraph(current)) => {
@@ -498,7 +514,8 @@ impl Content {
     /// producing a single rendered item. Cache disposal must account for all
     /// these owners, using constant-time container checks.
     pub fn has_retained_allocations(&self) -> bool {
-        self.items.capacity() != 0
+        !self.items.is_empty()
+            || self.flat.get().is_some_and(|items| items.capacity() != 0)
             || self.incomplete.capacity() != 0
             || self.state.leftover.capacity() != 0
             || self.state.references.capacity() != 0
@@ -516,7 +533,9 @@ impl Content {
         &mut self,
         disposed: std::sync::mpsc::Sender<(std::thread::ThreadId, usize)>,
     ) -> usize {
-        let Some(Item::Paragraph(text)) = self.items.first_mut() else {
+        self.flat.take();
+        self.unchanged = 0;
+        let Some(Item::Paragraph(text)) = self.items.front_mut().map(Arc::make_mut) else {
             panic!("a real paragraph owns the observed raw spans")
         };
         text.watch_raw_spans(disposed);
@@ -527,11 +546,56 @@ impl Content {
         self.state.references.len()
     }
 
+    /// The prefix whose items still belong to the last publication.
+    pub fn take_unchanged_prefix(&mut self) -> usize {
+        std::mem::replace(&mut self.unchanged, self.items.len())
+    }
+
+    /// A presentation owns the same blocks without cloning the live parser's
+    /// unfinished source or reference dependencies.
+    pub fn presentation(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            state: State {
+                references: self.state.references.clone(),
+                images: self.state.images.clone(),
+                labels: self.state.labels.clone(),
+                scope: self.state.scope.clone(),
+                ..State::default()
+            },
+            #[cfg(any(test, feature = "test-support"))]
+            parsed_bytes: self.parsed_bytes,
+            #[cfg(any(test, feature = "test-support"))]
+            disposal: self.disposal.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn shared_items(&self) -> &Vector<Arc<Item>> {
+        &self.items
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn iter_from(&self, start: usize) -> impl ExactSizeIterator<Item = &Item> {
+        (start..self.len()).map(|index| &*self.items[index])
+    }
+
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &Item> {
+        self.items.iter().map(Arc::as_ref)
+    }
+
     /// Returns the Markdown items, ready to be rendered.
     ///
     /// You can use [`view`] to turn them into an [`Element`].
     pub fn items(&self) -> &[Item] {
-        &self.items
+        self.flat.get_or_init(|| self.iter().cloned().collect())
     }
 
     /// Returns the URLs of the Markdown images present in the [`Content`].
@@ -758,16 +822,28 @@ pub fn materialized_bytes() -> usize {
 }
 
 /// A bunch of parsed Markdown text.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Text {
     spans: Arc<Spans>,
-    plain: std::cell::OnceCell<Arc<str>>,
-    plain_source: std::cell::OnceCell<Box<super::reader_source::Source>>,
+    plain: OnceLock<Arc<str>>,
+    plain_source: OnceLock<Box<super::reader_source::Source>>,
     // Most parsed nodes are never styled. Keep the large Style and empty
     // Arc allocation out of every cold Text (and therefore every Item).
-    styled_cache: RefCell<Option<Box<StyledCache>>>,
+    styled_cache: Mutex<Option<Box<StyledCache>>>,
     lineage: Arc<std::sync::Mutex<StyledLineage>>,
 }
+impl Clone for Text {
+    fn clone(&self) -> Self {
+        Self {
+            spans: self.spans.clone(),
+            plain: self.plain.clone(),
+            plain_source: self.plain_source.clone(),
+            styled_cache: Mutex::new(self.styled_cache().clone()),
+            lineage: self.lineage.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct StyledCache {
     style: Style,
@@ -1150,6 +1226,12 @@ fn append_proven(
 }
 
 impl Text {
+    fn styled_cache(&self) -> std::sync::MutexGuard<'_, Option<Box<StyledCache>>> {
+        self.styled_cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
     /// Plain literal source; this never interprets Markdown or creates links.
     pub fn literal(text: String) -> Self {
         Self::literal_linked(text, None)
@@ -1180,9 +1262,9 @@ impl Text {
     fn from_spans(spans: Spans) -> Self {
         Self {
             spans: Arc::new(spans),
-            plain: std::cell::OnceCell::new(),
-            plain_source: std::cell::OnceCell::new(),
-            styled_cache: RefCell::default(),
+            plain: OnceLock::new(),
+            plain_source: OnceLock::new(),
+            styled_cache: Mutex::default(),
             lineage: Default::default(),
         }
     }
@@ -1204,7 +1286,10 @@ impl Text {
         spans.text.push_str(suffix);
         run.end = spans.text.len();
         self.plain.take();
-        *self.styled_cache.get_mut() = None;
+        *self
+            .styled_cache
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner()) = None;
         self.record_edge(previous);
     }
 
@@ -1259,7 +1344,7 @@ impl Text {
             .plain_source
             .get()
             .map(|source| source.as_ref().clone());
-        let styled = self.styled_cache.borrow().as_deref().cloned();
+        let styled = self.styled_cache().as_deref().cloned();
         let captured = (source.is_some() || styled.is_some()).then(|| {
             Box::new(FlowCaches {
                 _plain_source: source,
@@ -1419,7 +1504,7 @@ impl Text {
     /// This method performs caching for you. It will only reallocate if the [`Style`]
     /// provided changes.
     pub fn spans(&self, style: Style) -> Arc<[text::Span<'static, Uri>]> {
-        let mut cached = self.styled_cache.borrow_mut();
+        let mut cached = self.styled_cache();
         if cached.as_ref().is_none_or(|cached| cached.style != style) {
             #[cfg(any(test, feature = "test-support"))]
             MATERIALIZED_BYTES.with(|bytes| bytes.set(bytes.get() + self.len()));
@@ -1592,7 +1677,7 @@ struct State {
     leftover_origin: usize,
     references: Arc<HashMap<ReferenceLabel, Reference>>,
     external_references: Option<Arc<ReferenceDefinitions>>,
-    images: HashSet<Uri>,
+    images: Arc<HashSet<Uri>>,
     /// How pull request links read; see [`super::pull_request_links`].
     labels: Arc<pull_request_links::Labels>,
     /// Which repository a reference by number is in.
@@ -1650,7 +1735,7 @@ pub fn shows_image(item: &Item) -> bool {
     }
 }
 
-fn collect_images(items: &[Item], images: &mut HashSet<Uri>) {
+fn collect_images<'a>(items: impl IntoIterator<Item = &'a Item>, images: &mut HashSet<Uri>) {
     for item in items {
         match item {
             Item::Image { url, .. } => {
@@ -2557,7 +2642,7 @@ fn parse_with<'a>(
                     let alt = spans.finish(false);
 
                     let state = state.borrow_mut();
-                    let _ = state.images.insert(url.clone());
+                    Arc::make_mut(&mut state.images).insert(url.clone());
 
                     let title_text = Text::new(vec![Span::Standard {
                         text: title.clone(),
@@ -3956,7 +4041,7 @@ mod tests {
                 "actual raw span ownership stays shared"
             );
             assert!(
-                copy.styled_cache.borrow().is_none(),
+                copy.styled_cache().is_none(),
                 "cold clone has no styled allocation"
             );
         }
@@ -4166,7 +4251,7 @@ mod tests {
             panic!("appended paragraph")
         };
         assert!(
-            text.styled_cache.borrow().is_none(),
+            text.styled_cache().is_none(),
             "append invalidates old presentation"
         );
         let appended = text.spans(style);
@@ -4624,16 +4709,14 @@ mod tests {
                 .any(|span| span.link.as_deref() == Some("https://example.com"))
         );
         assert!(
-            text.styled_cache
-                .borrow()
+            text.styled_cache()
                 .as_ref()
                 .map(|cache| cache.style)
                 .is_none(),
             "hidden text has no styled-span cache"
         );
         assert!(
-            text.styled_cache
-                .borrow()
+            text.styled_cache()
                 .as_ref()
                 .is_none_or(|cache| cache.spans.is_empty())
         );
@@ -4665,7 +4748,7 @@ pub mod census {
 
     /// How many items `content`'s storage has room for.
     pub fn item_capacity(content: &Content) -> usize {
-        content.items.capacity()
+        content.items.len()
     }
 
     /// How many spans `text` holds, and how many runs store them.
@@ -4679,7 +4762,7 @@ pub mod census {
     /// Whether `copy` shares `original`'s parsed spans rather than holding
     /// its own, and has not been styled.
     pub fn shares_cold_spans(original: &Text, copy: &Text) -> bool {
-        std::sync::Arc::ptr_eq(&original.spans, &copy.spans) && copy.styled_cache.borrow().is_none()
+        std::sync::Arc::ptr_eq(&original.spans, &copy.spans) && copy.styled_cache().is_none()
     }
 }
 
