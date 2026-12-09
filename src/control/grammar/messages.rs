@@ -69,6 +69,14 @@ pub struct InboxArgs {
     /// only new ones.
     #[arg(long)]
     pub all: bool,
+    /// With --all: show at most this many messages already received, or 0
+    /// for all of them [default: 20]. New messages are always shown.
+    #[arg(long, value_name = "N", requires = "all")]
+    pub limit: Option<usize>,
+    /// With --all: show messages already received whole, rather than their
+    /// first lines. New messages are always shown whole.
+    #[arg(long, requires = "all")]
+    pub full: bool,
     /// Wait for a message if none is new.
     #[arg(long, conflicts_with = "all")]
     pub wait: bool,

@@ -75,30 +75,153 @@ pub(super) fn reply(arguments: ReplyArgs) -> Result<CommandOutput, AppError> {
 pub(super) fn inbox(arguments: InboxArgs) -> Result<CommandOutput, AppError> {
     let mut client = Mailbox::connect()?;
     let query = Inbox {
-        all: arguments.all,
+        all: false,
         replies_to: None,
     };
-    let messages = if arguments.wait {
+    let fresh = if arguments.wait {
         client.wait(query, arguments.timeout)?.unwrap_or_default()
     } else {
         client.read(query)?
     };
-    let human = if messages.is_empty() {
-        if arguments.all {
-            "No messages".to_owned()
-        } else {
+    if !arguments.all {
+        let human = if fresh.is_empty() {
             "No new messages".to_owned()
+        } else {
+            let mut lines: Vec<_> = fresh.iter().map(message_lines).collect();
+            lines.push(reply_hint(&super::format::program(), &fresh));
+            lines.join("\n\n")
+        };
+        return Ok(CommandOutput {
+            command: "inbox",
+            human,
+            data: json!({ "messages": fresh }),
+        });
+    }
+    // The new messages were read first, so what the recent ones add was
+    // already received and can be shown in brief.
+    let recent = client.read(Inbox {
+        all: true,
+        replies_to: None,
+    })?;
+    Ok(recent_inbox(
+        fresh,
+        recent,
+        arguments.limit,
+        arguments.full,
+        &super::format::program(),
+        super::budget::line_width(),
+    ))
+}
+
+/// The lines of a received message's body `inbox --all` shows unless given
+/// `--full`.
+const RECEIVED_LINES: usize = 2;
+
+/// What `inbox --all` prints: `fresh` messages, new to this read, whole;
+/// then those of `recent` already received, newest first, at most `limit`
+/// of them and each in its first lines unless `full`; then how to see the
+/// rest. Scripts get every recent message unless they ask for fewer.
+fn recent_inbox(
+    fresh: Vec<Message>,
+    recent: Vec<Message>,
+    limit: Option<usize>,
+    full: bool,
+    program: &str,
+    width: usize,
+) -> CommandOutput {
+    let earlier: Vec<&Message> = recent
+        .iter()
+        .filter(|message| !fresh.iter().any(|new| new.id == message.id))
+        .collect();
+    let shown = super::budget::rows(limit).min(earlier.len());
+    let mut parts: Vec<String> = fresh.iter().map(message_lines).collect();
+    if !fresh.is_empty() && shown > 0 {
+        parts.push("Already received:".to_owned());
+    }
+    parts.extend(earlier[..shown].iter().map(|message| {
+        if full {
+            message_lines(message)
+        } else {
+            received_lines(message, width)
         }
+    }));
+    let omitted = earlier.len() - shown;
+    let human = if parts.is_empty() {
+        "No messages".to_owned()
     } else {
-        let mut lines: Vec<_> = messages.iter().map(message_lines).collect();
-        lines.push(reply_hint(&super::format::program(), &messages));
-        lines.join("\n\n")
+        let mut steps = Vec::new();
+        if let Some(more) = super::budget::more(omitted, ["message", "messages"], "") {
+            parts.push(more);
+            let full = if full { " --full" } else { "" };
+            steps.push((
+                format!("{program} inbox --all{full} --limit 0"),
+                "lists them all",
+            ));
+        }
+        let clipped = !full
+            && earlier[..shown].iter().any(|message| {
+                received_lines(message, width)
+                    != message_lines(&Message {
+                        state: State::Read,
+                        ..(*message).clone()
+                    })
+            });
+        if clipped {
+            steps.push((
+                format!("{program} inbox --all --full --limit {shown}"),
+                "shows these whole",
+            ));
+        }
+        let listed: Vec<Message> = fresh
+            .iter()
+            .chain(earlier[..shown].iter().copied())
+            .cloned()
+            .collect();
+        steps.push(reply_step(program, &listed));
+        parts.push(super::format::hint(&steps));
+        parts.join("\n\n")
     };
-    Ok(CommandOutput {
+    let messages: Vec<&Message> = fresh
+        .iter()
+        .filter(|message| !recent.iter().any(|known| known.id == message.id))
+        .chain(&recent)
+        .collect();
+    let data = match limit {
+        Some(_) => json!({
+            "messages": fresh.iter().chain(earlier[..shown].iter().copied()).collect::<Vec<_>>(),
+            "omitted": omitted,
+        }),
+        None => json!({ "messages": messages }),
+    };
+    CommandOutput {
         command: "inbox",
         human,
-        data: json!({ "messages": messages }),
-    })
+        data,
+    }
+}
+
+/// A message already received, as `inbox --all` shows it by default: its
+/// heading and the first [`RECEIVED_LINES`] lines of its body, each cut to
+/// `width` columns, and how many lines it left out.
+fn received_lines(message: &Message, width: usize) -> String {
+    let whole = message_lines(&Message {
+        state: State::Read,
+        ..message.clone()
+    });
+    let mut lines = whole.lines();
+    let mut shown: Vec<String> = lines
+        .by_ref()
+        .take(1 + RECEIVED_LINES)
+        .map(|line| super::format::clip(line, width))
+        .collect();
+    let rest = lines.count();
+    if rest > 0 {
+        shown.push(format!(
+            "  … {rest} more line{}",
+            if rest == 1 { "" } else { "s" }
+        ));
+    }
+    shown.join("\n")
 }
 
 /// Sends a message the sender waits on, then waits for its reply.
@@ -571,6 +694,81 @@ mod tests {
         assert_eq!(
             printable("\u{1b}]52;c;aGk=\u{7}tab\there"),
             "\\u{1b}]52;c;aGk=\\u{7}tab\there"
+        );
+    }
+
+    /// #7377: `inbox --all` shows new messages whole, then a page of those
+    /// already received, each in its first lines, and says how to see the
+    /// rest; scripts still get every recent message unless they ask for
+    /// fewer.
+    #[test]
+    fn a_full_inbox_shows_new_messages_whole_and_a_page_of_the_rest_in_brief() {
+        let message = |index: usize| Message {
+            id: cagents::model::MessageId::new(),
+            from: cagents::agent_execution::mailbox::Party::user(),
+            to: cagents::agent_execution::mailbox::Party::user(),
+            reply_to: None,
+            body: (0..40)
+                .map(|line| format!("message {index}, line {line}: {}", "word ".repeat(30)))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            wait_until_ms: None,
+            state: State::Read,
+            created_ms: 1_000 - index as u64,
+        };
+        let fresh = vec![message(0)];
+        let recent: Vec<Message> = std::iter::once(fresh[0].clone())
+            .chain((1..50).map(message))
+            .collect();
+        let before: usize = recent.iter().map(|m| message_lines(m).len()).sum();
+        let output = recent_inbox(fresh.clone(), recent.clone(), None, false, "cagents", 120);
+        let human = &output.human;
+        // The new message is whole.
+        assert!(human.contains("message 0, line 39: "), "{human}");
+        assert!(human.contains("\n\nAlready received:\n\n"), "{human}");
+        assert!(human.contains("message 20, line 1: "), "{human}");
+        assert!(!human.contains("message 20, line 2: "), "{human}");
+        assert!(human.contains("\n  … 38 more lines\n"), "{human}");
+        assert!(!human.contains("message 21,"), "{human}");
+        assert!(human.contains("\n\n+29 more messages\n\n"), "{human}");
+        assert!(
+            human.ends_with(
+                "hint: `cagents inbox --all --limit 0` lists them all; \
+                 `cagents inbox --all --full --limit 20` shows these whole; \
+                 `cagents reply ID MESSAGE` answers one"
+            ),
+            "{human}"
+        );
+        // Those already received keep to the line; the new one is whole.
+        let (_, received) = human.split_once("Already received:").unwrap();
+        assert!(
+            received
+                .lines()
+                .filter(|line| !line.starts_with("hint: "))
+                .all(|line| unicode_width::UnicodeWidthStr::width(line) <= 120),
+            "{human}"
+        );
+        assert!(
+            human.len() < before / 10,
+            "{} of {before} bytes",
+            human.len()
+        );
+        assert_eq!(output.data["messages"].as_array().unwrap().len(), 50);
+        assert!(output.data.get("omitted").is_none());
+
+        let limited = recent_inbox(fresh, recent, Some(3), true, "cagents", 120);
+        assert_eq!(limited.data["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(limited.data["omitted"], 46);
+        assert!(limited.human.contains("message 3, line 39: "));
+        assert!(!limited.human.contains("shows these whole"));
+        assert!(
+            limited
+                .human
+                .contains("`cagents inbox --all --full --limit 0` lists them all")
+        );
+        assert_eq!(
+            recent_inbox(Vec::new(), Vec::new(), None, false, "cagents", 120).human,
+            "No messages"
         );
     }
 
