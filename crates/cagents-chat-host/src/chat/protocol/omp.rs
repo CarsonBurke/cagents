@@ -1549,6 +1549,9 @@ impl Omp {
                 // metadata below, without retaining a copy of the history.
                 self.calls.clear();
                 self.call_order.clear();
+                // Live keys continue from the replacement snapshot, not the
+                // discarded one, so later replays reproduce them.
+                self.messages = MessageKeys::default();
                 self.clear_children();
                 step.events.push(Event::Reset {
                     reason: "Reloading OMP conversation history.".into(),
