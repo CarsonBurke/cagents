@@ -484,17 +484,12 @@ impl Cagents {
             keyboard::Key::Named(Named::Escape) => {
                 return Some(self.close_browser_menu(ContextMenuCommand::Dismiss));
             }
+            // A key held from before the menu opened chooses nothing in it.
             keyboard::Key::Named(Named::Enter) => {
-                return Some(match open.highlight {
-                    Some(index) => self.update_browser_menu(Action::Choose(index)),
-                    None => Task::none(),
-                });
+                return Some(self.choose_browser_menu_highlight(event));
             }
             keyboard::Key::Character(text) if text.as_str() == " " => {
-                return Some(match open.highlight {
-                    Some(index) => self.update_browser_menu(Action::Choose(index)),
-                    None => Task::none(),
-                });
+                return Some(self.choose_browser_menu_highlight(event));
             }
             _ => return Some(Task::none()),
         };
@@ -502,6 +497,21 @@ impl Cagents {
             open.highlight = moved;
         }
         Some(Task::none())
+    }
+
+    /// Chooses the open menu's highlighted entry with the key `event`,
+    /// pressed on this menu rather than held from before it opened.
+    fn choose_browser_menu_highlight(&mut self, event: &keyboard::Event) -> Task<Message> {
+        let Some(open) = &self.browser_menu.open else {
+            return Task::none();
+        };
+        let (highlight, surface) = (open.highlight, held_key::Surface::BrowserMenu(open.popup));
+        match highlight {
+            Some(index) if self.held_key.admits(event, surface) => {
+                self.update_browser_menu(Action::Choose(index))
+            }
+            _ => Task::none(),
+        }
     }
 
     pub(super) fn update_browser_menu(&mut self, action: Action) -> Task<Message> {
