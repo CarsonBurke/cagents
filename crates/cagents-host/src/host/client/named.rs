@@ -296,6 +296,33 @@ fn dispatch(
             })?;
             reply::<Request>(frame, proof, saved, Vec::new())
         }
+        Some(device_service::stored_image::Request::CAPABILITY) => {
+            use device_service::stored_image::Request;
+            let request = frame.decode_payload::<Request>().map_err(|_| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "invalid stored image request",
+                    false,
+                )
+            })?;
+            // Admitted as the baseline read it words differently.
+            let baseline = ClientRequest::DeviceOperation {
+                operation: device_service::Operation::ReadImageAsset {
+                    reference: request.reference.clone(),
+                },
+            };
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
+            super::super::account_lifecycle::admit(host, &baseline)?;
+            super::super::worktree_removal::admit(host, &baseline)?;
+            let read = device_service::stored_image::execute(&request);
+            reply::<Request>(frame, proof, read, Vec::new())
+        }
         Some(PrepareTerminalTranscript::CAPABILITY) => {
             let request = frame
                 .decode_payload::<PrepareTerminalTranscript>()

@@ -10,7 +10,9 @@
 
 use super::*;
 use crate::persistence::{PullRequestMemoryStore, RememberedList, StoreError};
-use crate::work::{ConversationPullRequest, ConversationPullRequests, Read, TranscriptCoverage};
+use crate::work::{
+    ConversationIssue, ConversationPullRequest, ConversationPullRequests, Read, TranscriptCoverage,
+};
 use cagents_ui_transcript::chat_ui::pull_request_links::{
     conversation_read_at, named_failing_check, same_conversation_link,
 };
@@ -193,7 +195,7 @@ pub(in crate::app) fn names_pull_requests(list: &ConversationPullRequests) -> bo
     matches!(
         list.transcript,
         TranscriptCoverage::Complete | TranscriptCoverage::Partial
-    ) && !list.pull_requests.is_empty()
+    ) && !(list.pull_requests.is_empty() && list.issues.is_empty())
 }
 
 impl Memory {
@@ -313,16 +315,27 @@ impl Memory {
             if held.listed_at > list.generated_at_unix_ms {
                 return false;
             }
+            let mut issues = kept_issues(list);
+            carry_issues(&mut issues, &list.pull_requests, &[Some(&held.list)]);
             if held.list.repository == list.repository
+                && issues_alike(&held.list.issues, &issues)
                 && let Some(refreshes) =
                     unchanged_rows(&held.list.pull_requests, &list.pull_requests)
             {
-                let refreshed = !refreshes.is_empty();
+                let reread =
+                    held.list.issues.iter().zip(&issues).any(|(held, listed)| {
+                        listed.observed_at_unix_ms > held.observed_at_unix_ms
+                    });
+                let refreshed = !refreshes.is_empty() || reread;
                 if refreshed {
                     let remembered = Arc::make_mut(&mut held.list);
                     remembered.generated_at_unix_ms = list.generated_at_unix_ms;
                     for refresh in refreshes {
                         refresh.apply(&mut remembered.pull_requests);
+                    }
+                    for (held, listed) in remembered.issues.iter_mut().zip(&issues) {
+                        held.observed_at_unix_ms =
+                            held.observed_at_unix_ms.max(listed.observed_at_unix_ms);
                     }
                     self.revision += 1;
                     held.revision = self.revision;
@@ -336,7 +349,7 @@ impl Memory {
             }
         }
         let mut list = kept(list);
-        if list.pull_requests.is_empty() {
+        if list.pull_requests.is_empty() && list.issues.is_empty() {
             return false;
         }
         if let Some(held) = self.lists.get(&conversation) {
@@ -592,7 +605,8 @@ fn encode(pending: &PendingList) -> Option<RememberedList> {
     })
 }
 
-/// Fills unread rows from the newest earlier read of each pull request.
+/// Fills unread rows from the newest earlier read of each pull request, and
+/// carries the issues earlier lists read.
 fn fill_unread(
     list: &mut ConversationPullRequests,
     earlier: &[Option<&ConversationPullRequests>],
@@ -623,7 +637,39 @@ fn fill_unread(
             filled = true;
         }
     }
-    filled
+    carry_issues(&mut list.issues, &list.pull_requests, earlier) || filled
+}
+
+/// Carries into `issues` each issue an earlier list read that `issues` lacks,
+/// as the first of `earlier` to read it said, unless a row now names its number as a
+/// pull request. The daemon lists an issue only once it has read it, so a
+/// list from a daemon that has just started would otherwise forget them.
+fn carry_issues(
+    issues: &mut Vec<ConversationIssue>,
+    rows: &[ConversationPullRequest],
+    earlier: &[Option<&ConversationPullRequests>],
+) -> bool {
+    let named = |issue: &ConversationIssue, other: &ConversationIssue| {
+        issue.number == other.number && issue.repository.same_repository(&other.repository)
+    };
+    let mut carried = false;
+    for list in earlier.iter().flatten() {
+        for earlier in list.issues.iter().filter(|issue| consistent_issue(issue)) {
+            if issues.len() >= KEPT_ROWS
+                || rows.iter().any(|row| {
+                    row.number == earlier.number
+                        && row.repository.same_repository(&earlier.repository)
+                })
+            {
+                continue;
+            }
+            if !issues.iter().any(|issue| named(issue, earlier)) {
+                issues.push(earlier.clone());
+                carried = true;
+            }
+        }
+    }
+    carried
 }
 
 /// What of `list` is kept: the rows chats label from, each checked against
@@ -631,6 +677,7 @@ fn fill_unread(
 /// inspector shows and reads afresh.
 fn kept(list: &ConversationPullRequests) -> ConversationPullRequests {
     ConversationPullRequests {
+        issues: kept_issues(list),
         generated_at_unix_ms: list.generated_at_unix_ms,
         repository: list.repository.clone(),
         pull_requests: list
@@ -668,10 +715,40 @@ fn consistent(row: &ConversationPullRequest) -> bool {
         })
 }
 
+/// The issues of `list` kept, as [`kept`] keeps its rows.
+fn kept_issues(list: &ConversationPullRequests) -> Vec<ConversationIssue> {
+    list.issues
+        .iter()
+        .filter(|issue| consistent_issue(issue))
+        .take(KEPT_ROWS)
+        .cloned()
+        .collect()
+}
+
+/// Whether `held` and `listed` say the same of the same issues, apart from
+/// when each was read, which saves nothing new.
+fn issues_alike(held: &[ConversationIssue], listed: &[ConversationIssue]) -> bool {
+    held.len() == listed.len()
+        && held.iter().zip(listed).all(|(held, listed)| {
+            ConversationIssue {
+                observed_at_unix_ms: listed.observed_at_unix_ms,
+                ..held.clone()
+            } == *listed
+        })
+}
+
+/// As [`consistent`], for an issue and its address.
+fn consistent_issue(issue: &ConversationIssue) -> bool {
+    issue.repository.validate().is_ok()
+        && crate::github::PullRequestKey::from_issue_url(&issue.url).is_ok_and(|key| {
+            key.number == issue.number && key.repository.same_repository(&issue.repository)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui_controls::WorktreePullRequestState;
+    use crate::ui_controls::{ReferenceState, WorktreePullRequestState};
     use crate::work::{
         Check, CheckOutcome, CheckState, DiffStat, PullRequest, PullRequestState, Relation, Review,
     };
@@ -726,6 +803,7 @@ mod tests {
 
     fn list(at: u64, rows: Vec<ConversationPullRequest>) -> ConversationPullRequests {
         ConversationPullRequests {
+            issues: Vec::new(),
             generated_at_unix_ms: at,
             repository: Some(repository()),
             pull_requests: rows,
@@ -837,7 +915,10 @@ mod tests {
         inspected.accept(conversation, &snapshot, now);
         assert_eq!(glyph(&inspected), None);
         inspected.accept(conversation, &held.list, now);
-        assert_eq!(glyph(&inspected), Some(WorktreePullRequestState::Draft));
+        assert_eq!(
+            glyph(&inspected),
+            Some(ReferenceState::PullRequest(WorktreePullRequestState::Draft))
+        );
         assert_eq!(inspected.lapses_at(), Some(refreshed_at + 20 * 60 * 1000));
         assert!(memory.unsaved.is_empty());
         drop(memory.save());
@@ -1105,6 +1186,87 @@ mod tests {
             list: "{\"not\": \"a list\"}".into(),
         }]);
         assert!(stored.is_empty());
+    }
+
+    fn issue(number: u64, url: &str, observed_at: u64) -> ConversationIssue {
+        ConversationIssue {
+            repository: repository(),
+            number,
+            title: format!("Report {number}"),
+            url: url.into(),
+            state: crate::work::IssueState::Open,
+            author: Some("reporter".into()),
+            updated_at: "2026-12-01T00:00:00Z".into(),
+            observed_at_unix_ms: Some(observed_at),
+        }
+    }
+
+    /// The daemon lists an issue only once it has read it, so one that has
+    /// just started lists none; what was remembered of them stays until it
+    /// reads them again or finds the number is a pull request.
+    #[test]
+    fn issues_are_remembered_until_reread_or_a_pull_request_takes_the_number() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let conversation = TerminalId::new();
+        let pr = || row(7, "https://github.com/owner/repo/pull/7");
+        let only_issues = ConversationPullRequests {
+            issues: vec![issue(31, "https://github.com/owner/repo/issues/31", 1)],
+            ..list(1, vec![])
+        };
+        assert!(names_pull_requests(&only_issues));
+        assert!(!names_pull_requests(&list(1, vec![])));
+
+        let mut memory = Memory::default();
+        let mut listed = list(1_000, vec![pr()]);
+        listed.issues = vec![
+            issue(31, "https://github.com/owner/repo/issues/31", 1_000),
+            // An address that is another number's is not kept.
+            issue(32, "https://github.com/owner/repo/issues/33", 1_000),
+        ];
+        assert!(memory.remember(conversation, &listed));
+        let store = PullRequestMemoryStore::at(&path);
+        store.save(&encoded(&memory.take_unsaved())).unwrap();
+        let mut restarted = Memory::default();
+        drop(restarted.loaded(decoded(&store.load().unwrap())));
+        let numbers = |memory: &Memory, at| {
+            memory
+                .list(conversation, at)
+                .unwrap()
+                .list
+                .issues
+                .iter()
+                .map(|issue| (issue.number, issue.observed_at_unix_ms))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(&restarted, 1_000), [(31, Some(1_000))]);
+
+        // A daemon that has just started has read the pull request again but
+        // not yet the issue: nothing changes worth saving.
+        let revision = restarted.revision(conversation);
+        assert!(!restarted.remember(conversation, &list(2_000, vec![pr()])));
+        assert_eq!(numbers(&restarted, 2_000), [(31, Some(1_000))]);
+        assert_eq!(restarted.revision(conversation), revision);
+
+        // Read again, it is as of then; a slower window's older read doesn't
+        // step it back.
+        let mut reread = list(3_000, vec![pr()]);
+        reread.issues = vec![issue(31, "https://github.com/owner/repo/issues/31", 3_000)];
+        assert!(!restarted.remember(conversation, &reread));
+        assert_eq!(numbers(&restarted, 3_000), [(31, Some(3_000))]);
+        assert!(restarted.revision(conversation) > revision);
+        let mut older = list(4_000, vec![pr()]);
+        older.issues = vec![issue(31, "https://github.com/owner/repo/issues/31", 2_000)];
+        assert!(!restarted.remember(conversation, &older));
+        assert_eq!(numbers(&restarted, 4_000), [(31, Some(3_000))]);
+
+        // Once a row names #31 as a pull request, the issue is not carried.
+        let transferred = list(
+            5_000,
+            vec![pr(), row(31, "https://github.com/owner/repo/pull/31")],
+        );
+        assert!(restarted.remember(conversation, &transferred));
+        assert_eq!(numbers(&restarted, 5_000), []);
     }
 
     /// A list read while GitHub failed names the pull requests without

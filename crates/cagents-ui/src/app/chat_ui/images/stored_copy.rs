@@ -24,7 +24,7 @@ const PART: &str = ".part";
 /// works on when `remote`, and keeps a copy for the system's opener. Blocks;
 /// answers the copy's path, or why there is none.
 pub(super) fn keep(reference: &chat::ImageReference, remote: bool) -> Result<PathBuf, Failure> {
-    let bytes = managed_bytes(reference, remote, crate::device_service::request)
+    let bytes = managed_bytes(reference, remote, crate::device_service::stored_image::read)
         .map_err(Failure::Unreadable)?;
     let directory = crate::instance::project_dirs()
         .ok_or_else(|| Failure::Cache("This computer has no cache folder.".into()))?

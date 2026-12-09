@@ -184,6 +184,8 @@ fn main() -> std::process::ExitCode {
     let _trace_writer =
         cagents::diagnostics::install_daemon_tracing("cagentsd=info,cagents=info,warn");
     tracing::info!(version = cagents::version(), "starting cagentsd");
+    // The work board polls every active worktree's status.
+    cagents::repository::PrivateIndexes::enable();
     match cagents_host::host::run(admission) {
         Ok(()) => {
             cagents::diagnostics::record(cagents::diagnostics::Event::Exit { success: true });

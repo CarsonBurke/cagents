@@ -15,11 +15,11 @@ use cosmic::widget;
 
 use super::Icon;
 use crate::design;
-use crate::work::{CheckState, Review};
+use crate::work::{CheckState, IssueState, Review};
 
 /// Where a pull request stands, as people read it: a draft is its own state
 /// rather than an open pull request with a flag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorktreePullRequestState {
     Open,
     Draft,
@@ -82,13 +82,114 @@ impl WorktreePullRequestState {
     }
 }
 
-/// A pull request's state as a tinted glyph of `size`; `None` when its state
-/// is not known yet, which draws the open glyph without a tone.
-pub fn pull_request_state_glyph<'a, Message: 'a>(
-    state: Option<WorktreePullRequestState>,
+/// What a reference by number names: GitHub numbers issues and pull
+/// requests together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReferenceKind {
+    PullRequest,
+    Issue,
+}
+
+impl ReferenceKind {
+    /// The glyph while the state is not known.
+    pub const fn icon(self) -> Icon {
+        match self {
+            Self::PullRequest => Icon::PullRequest,
+            Self::Issue => Icon::Issue,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PullRequest => "Pull request",
+            Self::Issue => "Issue",
+        }
+    }
+}
+
+/// Where what a reference names stands: a pull request's state, or an
+/// issue's, each with its own glyph as on GitHub.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReferenceState {
+    PullRequest(WorktreePullRequestState),
+    Issue(IssueState),
+}
+
+impl ReferenceState {
+    pub const fn kind(self) -> ReferenceKind {
+        match self {
+            Self::PullRequest(_) => ReferenceKind::PullRequest,
+            Self::Issue(_) => ReferenceKind::Issue,
+        }
+    }
+
+    pub const fn icon(self) -> Icon {
+        match self {
+            Self::PullRequest(state) => state.icon(),
+            Self::Issue(IssueState::Open) => Icon::Issue,
+            Self::Issue(IssueState::Completed) => Icon::CompletedIssue,
+            Self::Issue(IssueState::NotPlanned | IssueState::Duplicate) => Icon::NotPlannedIssue,
+        }
+    }
+
+    /// The state in a word or two, as a chip beside the glyph says it.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::PullRequest(state) => state.label(),
+            Self::Issue(IssueState::Open) => "Open",
+            Self::Issue(IssueState::Completed) => "Completed",
+            Self::Issue(IssueState::NotPlanned) => "Not planned",
+            Self::Issue(IssueState::Duplicate) => "Duplicate",
+        }
+    }
+
+    /// The state in words that also say what it is of, where nothing beside
+    /// them does, as a link's tip and assistive technology read it.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::PullRequest(state) => state.label(),
+            Self::Issue(IssueState::Open) => "Open issue",
+            Self::Issue(IssueState::Completed) => "Closed as completed",
+            Self::Issue(IssueState::NotPlanned) => "Closed as not planned",
+            Self::Issue(IssueState::Duplicate) => "Closed as duplicate",
+        }
+    }
+
+    /// As GitHub tints them: an open issue as an open pull request, a
+    /// completed one as a merged one, and one closed otherwise muted.
+    pub const fn tone(self) -> fn(&cosmic::Theme) -> Color {
+        match self {
+            Self::PullRequest(state) => state.tone(),
+            Self::Issue(IssueState::Open) => design::success_color,
+            Self::Issue(IssueState::Completed) => merged_color,
+            Self::Issue(IssueState::NotPlanned | IssueState::Duplicate) => design::muted_icon_color,
+        }
+    }
+
+    pub fn color(self, theme: &cosmic::Theme) -> Color {
+        self.tone()(theme)
+    }
+
+    /// Whether no later read can change it.
+    pub fn is_final(self) -> bool {
+        self == Self::PullRequest(WorktreePullRequestState::Merged)
+    }
+}
+
+impl From<WorktreePullRequestState> for ReferenceState {
+    fn from(state: WorktreePullRequestState) -> Self {
+        Self::PullRequest(state)
+    }
+}
+
+/// A reference's state as a tinted glyph of `size`; `None` when its state
+/// is not known, which draws `kind`'s open glyph without a tone.
+pub fn reference_state_glyph<'a, Message: 'a>(
+    kind: ReferenceKind,
+    state: Option<ReferenceState>,
     size: u16,
 ) -> Element<'a, Message> {
-    let icon = state.map_or(Icon::PullRequest, WorktreePullRequestState::icon);
+    let icon = state.map_or(kind.icon(), ReferenceState::icon);
     widget::icon(icon.handle())
         .size(size)
         .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
@@ -100,6 +201,15 @@ pub fn pull_request_state_glyph<'a, Message: 'a>(
             }
         })))
         .into()
+}
+
+/// A pull request's state as a tinted glyph of `size`; `None` when its state
+/// is not known yet, which draws the open glyph without a tone.
+pub fn pull_request_state_glyph<'a, Message: 'a>(
+    state: Option<WorktreePullRequestState>,
+    size: u16,
+) -> Element<'a, Message> {
+    reference_state_glyph(ReferenceKind::PullRequest, state.map(Into::into), size)
 }
 
 /// A tinted glyph that says `label` on hover and to assistive technology.

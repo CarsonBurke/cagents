@@ -23,6 +23,7 @@ mod agent_start_authority_tests;
 mod agents;
 mod boot;
 mod browsers;
+mod budget;
 
 #[cfg(test)]
 mod automation_work_authority_tests;
@@ -2388,9 +2389,15 @@ fn terminal_output(
     mut client: ControlClient,
 ) -> Result<CommandOutput, AppError> {
     match command {
-        TerminalCommand::List { all, exited } => {
+        TerminalCommand::List { all, exited, limit } => {
             let terminals = client.list().map_err(protocol_error)?;
-            Ok(terminal_list::list(&terminals, client.proof(), all, exited))
+            Ok(terminal_list::list(
+                &terminals,
+                client.proof(),
+                all,
+                exited,
+                limit,
+            ))
         }
         TerminalCommand::Show { terminal_id } => {
             let terminals = client.list().map_err(protocol_error)?;
@@ -2979,6 +2986,7 @@ fn execute_channel_with(
         )?),
         ChannelCommand::List {
             repository: Some(path),
+            ..
         } => Some(path.clone()),
         _ => None,
     };
@@ -3014,6 +3022,7 @@ enum ResolvedChannel {
     },
     List {
         repository: Option<PathBuf>,
+        limit: Option<usize>,
     },
     Close {
         channel_id: ChannelId,
@@ -3098,10 +3107,11 @@ impl ResolveChannel for ChannelCommand {
             // Only an explicit filter is resolved: no `--repository` means every
             // repository, so defaulting to the one containing the current
             // directory would silently hide channels the user asked to see.
-            Self::List { repository } => ResolvedChannel::List {
+            Self::List { repository, limit } => ResolvedChannel::List {
                 repository: repository
                     .map(|path| resolve_registered_repository(Some(path), model))
                     .transpose()?,
+                limit,
             },
             Self::Close { channel_id } => ResolvedChannel::Close { channel_id },
         })
@@ -3156,7 +3166,10 @@ fn channel_output(
                 human,
             })
         }
-        ResolvedChannel::List { repository: filter } => {
+        ResolvedChannel::List {
+            repository: filter,
+            limit,
+        } => {
             let model = client.read_workspace_model().map_err(protocol_error)?;
             // Newest first, which is the order the sidebar renders: a listing
             // that disagreed with the window about which channel is on top would
@@ -3178,10 +3191,30 @@ fn channel_output(
                 .copied()
                 .filter(|channel| !channel.internal)
                 .collect::<Vec<_>>();
-            let human = channel_list_human(&shown);
+            let (shown, omitted) = budget::page(shown, limit);
+            let mut human = channel_list_human(&shown, budget::line_width());
+            let mut again = format!("{} channel list", format::program());
+            if let Some(repository) = &filter {
+                again.push_str(" --repository ");
+                again.push_str(&format::shell_word(&repository.display().to_string()));
+            }
+            if let Some(ending) = budget::ending(omitted, ["channel", "channels"], &again) {
+                human.push('\n');
+                human.push_str(&ending);
+            }
+            // Scripts get every channel unless they ask for fewer.
+            let mut data = json!({ "channels": channels, "sequence": model.sequence });
+            if limit.is_some() {
+                let (channels, omitted) = budget::page(channels, limit);
+                data = json!({
+                    "channels": channels,
+                    "sequence": model.sequence,
+                    "omitted": omitted,
+                });
+            }
             Ok(CommandOutput {
                 command: "channel.list",
-                data: json!({ "channels": channels, "sequence": model.sequence }),
+                data,
                 human,
             })
         }
@@ -3198,10 +3231,12 @@ fn channel_output(
     }
 }
 
-fn channel_list_human(channels: &[&ModelChannel]) -> String {
+/// `channels` in a table whose lines fit in `width` columns, their titles
+/// cut to fit.
+fn channel_list_human(channels: &[&ModelChannel], width: usize) -> String {
     // Most channels work in the main checkout, so the column appears only when
     // one does not.
-    format::sparse_table(
+    budget::fitted_table(
         ["CHANNEL", "REPOSITORY", "TITLE", "CHECKOUT"],
         channels
             .iter()
@@ -3218,6 +3253,8 @@ fn channel_list_human(channels: &[&ModelChannel]) -> String {
                 ]
             })
             .collect(),
+        2,
+        width,
         "No channels",
     )
 }
@@ -3278,6 +3315,7 @@ fn registered_project_path(path: Option<PathBuf>) -> Result<PathBuf, AppError> {
 fn channel_list_path_error(command: &ChannelCommand) -> Result<Option<AppError>, AppError> {
     let ChannelCommand::List {
         repository: Some(path),
+        ..
     } = command
     else {
         return Ok(None);
@@ -4548,7 +4586,7 @@ mod tests {
 
     #[test]
     fn readable_channel_list_has_headers_and_a_plain_empty_state() {
-        assert_eq!(channel_list_human(&[]), "No channels");
+        assert_eq!(channel_list_human(&[], 120), "No channels");
         let channel = ModelChannel {
             id: ChannelId::new(),
             repository: "/repo/.git".into(),
@@ -4558,7 +4596,7 @@ mod tests {
             checkout: None,
             internal: false,
         };
-        let human = channel_list_human(&[&channel]);
+        let human = channel_list_human(&[&channel], 120);
         assert_eq!(human.lines().count(), 2);
         assert_eq!(
             human
@@ -4577,7 +4615,7 @@ mod tests {
             checkout: Some("/repo/worktrees/feature".into()),
             ..channel.clone()
         };
-        let human = channel_list_human(&[&channel, &linked]);
+        let human = channel_list_human(&[&channel, &linked], 120);
         assert_eq!(
             human
                 .lines()
@@ -5717,8 +5755,10 @@ mod tests {
             assert_eq!(repository.as_os_str(), expected.as_os_str());
             let ResolvedChannel::List {
                 repository: Some(repository),
+                ..
             } = (ChannelCommand::List {
                 repository: Some(named.clone()),
+                limit: None,
             })
             .resolved_with_model(Some(&model))
             .unwrap()
@@ -5809,8 +5849,9 @@ mod tests {
             panic!("expected a resolved close");
         };
         assert_eq!(repository, key);
-        let ResolvedChannel::List { repository } = (ChannelCommand::List {
+        let ResolvedChannel::List { repository, .. } = (ChannelCommand::List {
             repository: Some(named.clone()),
+            limit: None,
         })
         .resolved_with_model(Some(&model))
         .unwrap() else {
@@ -5835,6 +5876,7 @@ mod tests {
             let error = execute_channel_with(
                 ChannelCommand::List {
                     repository: Some(path),
+                    limit: None,
                 },
                 |mutation, existing_only| {
                     assert!(!mutation);
@@ -5880,6 +5922,7 @@ mod tests {
             let output = execute_channel_with(
                 ChannelCommand::List {
                     repository: Some(repository),
+                    limit: None,
                 },
                 |mutation, existing_only| {
                     assert!(!mutation);

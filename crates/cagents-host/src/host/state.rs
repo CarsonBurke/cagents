@@ -7954,7 +7954,7 @@ fn plan_redraw(
         };
         let direct = !capture.detached
             && capture.scroll.offset == capture.scroll.max_offset()
-            && view.anchor.is_none()
+            && view.scrolled().is_none()
             && view.size.is_none_or(|size| size.rows == capture.rows);
         if !direct {
             let _ = delivery.push(Outbound::broadcast(

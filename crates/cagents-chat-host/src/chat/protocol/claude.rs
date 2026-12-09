@@ -310,7 +310,12 @@ fn create_inner(
             tracing::warn!(%error, "Resuming a Claude conversation without its saved history");
             (None, Some(error.to_string()))
         }
-        Err(HistoryUnavailable::Missing(error) | HistoryUnavailable::Unreadable(error)) => {
+        Err(HistoryUnavailable::Missing(diagnostic)) => {
+            return Err(super::SetupError::Unavailable(
+                crate::chat::failure::missing_claude_transcript(&diagnostic),
+            ));
+        }
+        Err(HistoryUnavailable::Unconfirmed(error) | HistoryUnavailable::Unreadable(error)) => {
             return Err(error);
         }
     };
@@ -11031,7 +11036,10 @@ fn skipped_parent(
 #[derive(Debug)]
 enum HistoryUnavailable {
     /// There is no transcript, so Claude Code has nothing to resume either.
-    Missing(super::SetupError),
+    Missing(String),
+    /// The lookup could not confirm a source. Do not start a provider based on
+    /// an inaccessible or invalid location.
+    Unconfirmed(super::SetupError),
     /// The transcript is there, but cagents cannot read it, for example
     /// because it is too large to index. Claude Code may still resume from
     /// it.
@@ -11348,6 +11356,9 @@ impl History {
     ) -> Result<Self, HistoryUnavailable> {
         let path = crate::agent::claude_transcript_for_start(config, cwd, id).map_err(|error| {
             let error = match error {
+                crate::agent::ClaudeTranscriptError::Missing(diagnostic) => {
+                    return HistoryUnavailable::Missing(diagnostic);
+                }
                 crate::agent::ClaudeTranscriptError::Invalid(message) => {
                     super::SetupError::Invalid(message)
                 }
@@ -11358,7 +11369,7 @@ impl History {
             if crate::agent::claude_transcript_exists(config, cwd, id) {
                 HistoryUnavailable::Unreadable(error)
             } else {
-                HistoryUnavailable::Missing(error)
+                HistoryUnavailable::Unconfirmed(error)
             }
         })?;
         let mut options = std::fs::OpenOptions::new();
@@ -11367,13 +11378,14 @@ impl History {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = options.open(&path).map_err(|error| {
-            let failure = super::SetupError::Unavailable(format!(
-                "Cannot open exact Claude transcript: {error}"
-            ));
+            let diagnostic = format!(
+                "Cannot open exact Claude transcript at {}: {error}",
+                path.display()
+            );
             if error.kind() == std::io::ErrorKind::NotFound {
-                HistoryUnavailable::Missing(failure)
+                HistoryUnavailable::Missing(diagnostic)
             } else {
-                HistoryUnavailable::Unreadable(failure)
+                HistoryUnavailable::Unreadable(super::SetupError::Unavailable(diagnostic))
             }
         })?;
         let stops = saved_root

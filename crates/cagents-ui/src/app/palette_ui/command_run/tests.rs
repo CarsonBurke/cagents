@@ -1,3 +1,4 @@
+use super::super::tests::press_in_palette;
 use super::*;
 use crate::github_identity::GitHubRepoKey;
 
@@ -445,4 +446,111 @@ fn enter_held_on_one_palette_page_chooses_nothing_on_the_next() {
         matches!(flow(&app).stage, Stage::Running),
         "a press of its own runs it"
     );
+}
+
+fn enter_press(modifiers: keyboard::Modifiers) -> keyboard::Event {
+    crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+        .code(keyboard::key::Code::Enter)
+        .modifiers(modifiers)
+        .event()
+}
+
+#[test]
+fn enter_in_the_search_field_chooses_the_selection_once() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::Query("Tidy".into()))));
+    assert_eq!(
+        app.palette.selected,
+        Some(EntryIdentity::SavedCommand(tidy.id))
+    );
+    // The field captures the Enter, as every focused widget does, and the
+    // palette still chooses its selection.
+    press_in_palette(
+        &mut app,
+        widget::Id::new("palette.query"),
+        enter_press(keyboard::Modifiers::empty()),
+    );
+    assert!(
+        matches!(flow(&app).stage, Stage::Running),
+        "the selected command runs"
+    );
+}
+
+#[test]
+fn shift_enter_in_the_search_field_edits_the_selected_command() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    press_in_palette(
+        &mut app,
+        widget::Id::new("palette.query"),
+        enter_press(keyboard::Modifiers::SHIFT),
+    );
+    assert!(app.palette.command_run.is_none(), "nothing ran");
+    assert!(app.commands.shown(), "the Commands view opens on it");
+}
+
+#[test]
+fn a_captured_enter_the_field_did_not_answer_chooses_nothing() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    for modifiers in [keyboard::Modifiers::empty(), keyboard::Modifiers::SHIFT] {
+        drop(app.update(Message::KeyEvent {
+            event: enter_press(modifiers),
+            captured: true,
+        }));
+        assert!(app.palette.command_run.is_none(), "nothing ran");
+        assert!(!app.commands.shown(), "nothing was edited");
+        assert!(app.palette_shows_commands(), "the commands stay open");
+    }
+}
+
+#[test]
+fn tab_steps_the_selection_that_enter_answers_instead_of_moving_focus() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let triage = summary("Triage", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone(), triage.clone()]);
+    app.core.set_keyboard_nav(true);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    // The shell's traversal would move focus off the field onto a row
+    // apart from the selection; the results answer Tab themselves.
+    assert!(!app.core.keyboard_nav(), "the results own Tab");
+    let tab = |shift| {
+        crate::app::tests::KeyPress::named(keyboard::key::Named::Tab)
+            .code(keyboard::key::Code::Tab)
+            .shift(shift)
+            .event()
+    };
+    let field = || widget::Id::new("palette.query");
+    press_in_palette(&mut app, field(), tab(false));
+    assert_eq!(app.selected_saved_command(), Some(triage.id), "Tab is Down");
+    press_in_palette(&mut app, field(), tab(true));
+    assert_eq!(
+        app.selected_saved_command(),
+        Some(tidy.id),
+        "Shift+Tab is Up"
+    );
+    // Up from the first result wraps to the last, and back.
+    press_in_palette(&mut app, field(), tab(true));
+    assert_eq!(
+        app.selected_palette_index(),
+        Some(app.palette.matches.len() - 1),
+        "it wraps"
+    );
+    press_in_palette(&mut app, field(), tab(false));
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    press_in_palette(&mut app, field(), tab(false));
+    assert_eq!(app.selected_saved_command(), Some(triage.id));
+    press_in_palette(&mut app, field(), enter_press(keyboard::Modifiers::empty()));
+    assert_eq!(flow(&app).command.id, triage.id, "Enter runs the selection");
+    assert!(
+        app.core.keyboard_nav(),
+        "the run page is a form, whose controls Tab moves between"
+    );
+    drop(app.update(Message::Palette(super::super::Action::Close)));
+    assert!(app.core.keyboard_nav(), "the reader's choice is restored");
 }

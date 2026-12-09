@@ -47,6 +47,8 @@ pub enum WorkCommand {
         /// every project outside one.
         #[arg(long)]
         project: Option<PathBuf>,
+        #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
+        limit: Option<usize>,
     },
 }
 

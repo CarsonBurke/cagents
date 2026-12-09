@@ -24,7 +24,7 @@ pub const INTERNAL_CHANNELS: u16 = 287;
 /// The first protocol whose message receipts can say that a provider in a
 /// terminal takes the message through cagents' hook (`Reach::Hooked`). An
 /// older client is told it waits in that session's inbox, as it was before.
-pub const TERMINAL_HOOKS: u16 = 289;
+pub const TERMINAL_HOOKS: u16 = 290;
 
 /// Earlier clients receive retryable Internal errors for store contention.
 pub(super) const STORE_BUSY_ERROR: u16 = 179;
@@ -185,6 +185,16 @@ pub const WORKTREE_HEAD_COMPARISON: u16 = 288;
 /// Omit the trailing head comparison from older wire layouts.
 pub fn before_worktree_head_comparison<T>(_: &T) -> bool {
     encoding_before(WORKTREE_HEAD_COMPARISON)
+}
+
+/// The first protocol whose conversation lists carry the issues the
+/// conversation named, which chats link as they link pull requests. A client
+/// before it is sent the list without them, and links no issue.
+pub const CONVERSATION_ISSUES: u16 = 289;
+
+/// Omit the trailing issues from older wire layouts.
+pub fn before_conversation_issues<T>(_: &T) -> bool {
+    encoding_before(CONVERSATION_ISSUES)
 }
 
 /// Reads a struct whose last `omitted` fields a source from before the

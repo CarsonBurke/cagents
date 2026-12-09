@@ -601,6 +601,11 @@ pub(super) struct State {
     pub(super) probe: LostProbe,
 }
 
+/// The notice a project's read raises when it loses the connection.
+fn lost_read_notice(project: &str, reason: &str) -> String {
+    format!("Couldn’t read project {project}: {reason}")
+}
+
 /// The first wait before a project that lost the connection is read again;
 /// each later wait is twice as long.
 const LOST_PROBE_FIRST: Duration = Duration::from_secs(2);
@@ -636,6 +641,9 @@ pub(super) struct LostProbe {
     /// Projects that lost the connection while the device answered others:
     /// how often in a row, and until when they wait.
     benched: HashMap<ProjectId, (u32, Instant)>,
+    /// When the device last answered after the window could not reach it.
+    /// A read sent before then went out on the connection that was lost.
+    returned: Option<Instant>,
 }
 
 impl LostProbe {
@@ -647,6 +655,15 @@ impl LostProbe {
     /// A read of `project` lost the connection at `now`.
     pub(super) fn lost(&mut self, project: ProjectId, now: Instant) {
         let started = self.reading.remove(&project);
+        if started
+            .zip(self.returned)
+            .is_some_and(|(started, returned)| started < returned)
+        {
+            // Sent on the connection the outage took, before the device came
+            // back: it says nothing of the project, which is read again now.
+            self.at = Some(now);
+            return;
+        }
         if self
             .answered
             .is_some_and(|answered| started.is_none_or(|started| answered > started))
@@ -682,6 +699,24 @@ impl LostProbe {
         self.failures = 0;
         self.answered = Some(now);
         self.at = Some(now);
+    }
+
+    /// The device answers again at `now` after the window could not reach
+    /// it. Any project still lost is read now, and none waits on failures
+    /// counted against the connection that is gone.
+    pub(super) fn returned(&mut self, now: Instant) {
+        self.answered(now);
+        self.returned = Some(now);
+        self.benched.clear();
+    }
+
+    /// Whether the read of `project` out now was sent before the device last
+    /// came back, on the connection the outage took.
+    pub(super) fn predates_return(&self, project: ProjectId) -> bool {
+        self.reading
+            .get(&project)
+            .zip(self.returned)
+            .is_some_and(|(&started, returned)| started < returned)
     }
 
     /// A read of `project` succeeded at `now`.
@@ -1257,6 +1292,88 @@ impl Cagents {
         }
         self.refresh_ui.projects.remove(&project_id);
         self.device_project_reread(project_id);
+        let stale = self.device_ui.probe.predates_return(project_id);
+        let task = self.device_project_read_settled(project_id, result);
+        // Whatever this read found, its row says what it waits for, or
+        // stops saying so. A read sent before the device came back, on the
+        // connection the outage took, leaves it waiting for the probe's next
+        // read rather than flashing a failure.
+        let Some(index) = self
+            .sidebar_model
+            .projects
+            .iter()
+            .position(|project| project.id == project_id)
+        else {
+            return task;
+        };
+        let previous = &self.sidebar_model.projects[index].awaiting;
+        let awaiting = if self.device_ui.disconnected.contains(&project_id) {
+            self.awaited_device()
+                .or_else(|| previous.clone().filter(|_| stale))
+        } else {
+            None
+        };
+        if *previous != awaiting {
+            self.sidebar_model.projects[index].awaiting = awaiting;
+        }
+        task
+    }
+
+    /// The device a lost read waits for, by name, while the window's banner
+    /// says it cannot be reached.
+    fn awaited_device(&self) -> Option<String> {
+        self.sidebar_model
+            .device
+            .clone()
+            .filter(|_| self.daemon_out_of_reach())
+    }
+
+    /// Shows each project whose read lost its connection as waiting on the
+    /// device, once the window's banner says it cannot be reached.
+    ///
+    /// A loss while the device answers is the project's own failure, with its
+    /// reason and Try again, as one that loses the connection again and again
+    /// while others read is. During the outage the row keeps what it last
+    /// listed, or says it loads once the device is back, as the window's
+    /// chats and terminals wait. The probe reads it by itself the moment the
+    /// device answers (see [`LostProbe::answered`]), and only that read's
+    /// answer ends the wait, so a row the probe has not come to yet doesn't
+    /// flash a failure between the banner going and its listing returning.
+    pub(super) fn show_projects_awaiting_device(&mut self) {
+        let Some(device) = self.awaited_device() else {
+            return;
+        };
+        let disconnected = &self.device_ui.disconnected;
+        let newly = |project: &SidebarProject| {
+            disconnected.contains(&project.id) && project.awaiting.as_ref() != Some(&device)
+        };
+        // Only a row that changes is touched, so the sidebar's revision moves
+        // only for one.
+        if !self.sidebar_model.projects.iter().any(newly) {
+            return;
+        }
+        for project in self.sidebar_model.projects.iter_mut() {
+            if newly(project) {
+                // A notice the read raised before the banner came says what
+                // the banner and the row now say.
+                if let Some(reason) = &project.unreachable
+                    && self.status.as_ref().is_some_and(|notice| {
+                        notice.message == lost_read_notice(&project.name, reason)
+                    })
+                {
+                    self.status = None;
+                }
+                project.awaiting = Some(device.clone());
+            }
+        }
+    }
+
+    fn device_project_read_settled(
+        &mut self,
+        project_id: ProjectId,
+        result: Result<crate::device_service::Navigation, ReadFailure>,
+    ) -> Task<Message> {
+        let out_of_reach = self.daemon_out_of_reach();
         let Some(project) = self
             .sidebar_model
             .projects
@@ -1321,12 +1438,11 @@ impl Cagents {
                                 "a device project is still out of reach"
                             );
                         }
-                        (newly || project.reloading).then(|| {
-                            TransientNotice::warning(format!(
-                                "Couldn’t read project {}: {reason}",
-                                project.name
-                            ))
-                            .with_details(detail.clone())
+                        // The window's banner already names an outage,
+                        // which the row then waits on quietly.
+                        ((newly && !out_of_reach) || project.reloading).then(|| {
+                            TransientNotice::warning(lost_read_notice(&project.name, &reason))
+                                .with_details(detail.clone())
                         })
                     }
                     ReadFailure::Failed(_) => {
@@ -10488,6 +10604,113 @@ mod tests {
         )));
         assert!(app.device_ui.probe.due_at().unwrap() <= Instant::now());
         assert_eq!(probed(&mut app, Instant::now()), Some(ids[0]));
+    }
+
+    /// A project whose read lost its connection during the outage the
+    /// window's banner names waits on it quietly, rather than offering a Try
+    /// again that could only fail the same way (#7245). It keeps waiting
+    /// once the device answers until a read sent after that settles, so it
+    /// never flashes a failure on the way back, and recovers by itself.
+    /// Losing the connection while the device answers, or a read the device
+    /// refused, is the project's own failure, with its reason.
+    #[test]
+    fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
+        use sidebar::StandIn;
+        let (mut app, ids) = device_projects(&["website", "notes"]);
+        let [website, notes] = ids[..] else {
+            unreachable!()
+        };
+        let stand_in = |app: &Cagents, id| {
+            let project = app.sidebar_model.project(id).unwrap();
+            match project.stand_in() {
+                Some(StandIn::Unreadable(reason)) => Some(format!("failed: {reason}")),
+                Some(StandIn::Waiting(device)) => Some(format!("waiting: {device}")),
+                None => None,
+            }
+        };
+        let away = || {
+            Message::DaemonHealth(crate::daemon_health::State::Unreachable {
+                since: std::time::SystemTime::now(),
+            })
+        };
+        let back = || Message::DaemonHealth(crate::daemon_health::State::Responsive);
+        let lose = |app: &mut Cagents, id, generation| {
+            app.repository_generations.insert(id, generation);
+            app.device_ui.probe.reading(id, Instant::now());
+            drop(app.device_project_loaded(id, generation, Err(disconnected("reset"))));
+        };
+
+        // A local window has no device to wait for.
+        drop(app.update(away()));
+        lose(&mut app, website, 2);
+        assert_eq!(
+            stand_in(&app, website).as_deref(),
+            Some("failed: lost the connection to amd")
+        );
+        drop(app.update(back()));
+        finish(&mut app, website, Ok(()));
+        assert_eq!(stand_in(&app, website), None);
+
+        app.sidebar_model.device = Some("studio".into());
+        // Lost before the window notices the outage: as far as it knows, the
+        // device answers, so the failure is the project's.
+        app.status = None;
+        lose(&mut app, website, 3);
+        assert_eq!(
+            stand_in(&app, website).as_deref(),
+            Some("failed: lost the connection to amd")
+        );
+        assert!(app.status.is_some());
+        // The banner names the outage: the row waits on it instead, and the
+        // notice saying the same is withdrawn.
+        drop(app.update(away()));
+        assert_eq!(stand_in(&app, website).as_deref(), Some("waiting: studio"));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        // A read lost during the outage waits from the start, and raises no
+        // notice beside the banner; the probe losing it again changes nothing.
+        lose(&mut app, notes, 3);
+        assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        lose(&mut app, notes, 4);
+        assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
+        // One project had been failing on its own before the outage.
+        app.device_ui
+            .probe
+            .benched
+            .insert(website, (3, Instant::now() + LOST_PROJECT_CAP));
+        // A read is out on the connection the outage took.
+        app.repository_generations.insert(notes, 5);
+        app.device_ui
+            .probe
+            .reading(notes, Instant::now() - Duration::from_millis(1));
+
+        // The device answers: each row waits until a read sent since
+        // settles, rather than flashing a failure meanwhile.
+        drop(app.update(back()));
+        assert_eq!(stand_in(&app, website).as_deref(), Some("waiting: studio"));
+        drop(app.device_project_loaded(notes, 5, Err(disconnected("reset"))));
+        assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
+        assert!(app.device_ui.probe.due_at().unwrap() <= Instant::now());
+        // Both are read now, the one benched before the outage too, since
+        // what it failed on was the connection that is gone.
+        let first = probed(&mut app, Instant::now()).unwrap();
+        finish(&mut app, first, Ok(()));
+        assert_eq!(stand_in(&app, first), None);
+        let second = probed(&mut app, Instant::now()).unwrap();
+        assert_ne!(first, second);
+        // The device answers, but cannot read this one: that failure is the
+        // project's own, with its reason and Try again.
+        drop(app.device_project_loaded(
+            second,
+            app.repository_generations[&second],
+            Err(ReadFailure::Failed(
+                "Project directory is unavailable".into(),
+            )),
+        ));
+        assert_eq!(
+            stand_in(&app, second).as_deref(),
+            Some("failed: Project directory is unavailable")
+        );
     }
 
     /// Another project answering means the device is back, so a lost one is

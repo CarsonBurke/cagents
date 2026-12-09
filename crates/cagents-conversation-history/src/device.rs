@@ -134,6 +134,9 @@ pub fn execute<Admitted>(
                 None => Reply::DraftPermission(draft(&launch.recipe, launch.provider)),
             }
         }
+        Request::TranscriptMissing { path } => {
+            Reply::TranscriptMissing(crate::transcript_missing(&path))
+        }
     };
     serde_json::to_string(&reply).map_err(|error| {
         tracing::warn!(%error, "a conversation history reply could not be written");

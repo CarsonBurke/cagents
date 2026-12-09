@@ -50,6 +50,13 @@ pub fn standard_input(word: impl AsRef<std::ffi::OsStr>) -> bool {
 }
 const MAX_WAIT_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
+/// The rows a listing's text shows unless `--limit` says otherwise, as
+/// [`LIMIT_HELP`] says.
+pub const DEFAULT_ROWS: usize = 20;
+
+/// Help shared by listings whose text shows a page of rows.
+pub const LIMIT_HELP: &str = "Show at most this many, or 0 for all [default: 20]";
+
 /// Help shared by listings that support projecting fields.
 pub const FIELDS_HELP: &str =
     "Print only these comma-separated fields of each row as JSON; implies --json";
@@ -206,7 +213,7 @@ pub enum TopCommand {
     /// List live agent sessions in this project, or your channel's with --channel.
     #[command(
         visible_alias = "ls",
-        after_help = "Includes every session in scope, whoever started it. Use --fields id,context to see context tokens, the compaction budget and the fraction used."
+        after_help = "Includes every session in scope, whoever started it, but shows at most 20, one line each: those that need attention first, then the most recently active, and counts the rest. --limit 0 shows them all. Use --fields id,context to see context tokens, the compaction budget and the fraction used."
     )]
     Sessions(SessionsArgs),
     /// Read a session's conversation, newest last.
@@ -620,6 +627,8 @@ pub enum TerminalCommand {
         /// Show only terminals with a recorded process exit.
         #[arg(long)]
         exited: bool,
+        #[arg(long, value_name = "N", help = LIMIT_HELP)]
+        limit: Option<usize>,
     },
     /// Read one terminal's full descriptor, including launch and recovery details.
     Show {
@@ -734,6 +743,8 @@ pub enum ChannelCommand {
         /// a key `project list` prints.
         #[arg(long)]
         repository: Option<PathBuf>,
+        #[arg(long, value_name = "N", help = LIMIT_HELP)]
+        limit: Option<usize>,
     },
     /// Delete a channel everywhere.
     Close {

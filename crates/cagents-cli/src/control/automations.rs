@@ -25,6 +25,7 @@ pub(super) fn execute_with_context(
         } => Some(*wait_seconds),
         _ => None,
     };
+    let (again, page) = again(&command, &super::format::program());
     let (name, request) = request(command)?;
     if authority.token().is_some() && !request.allowed_from_hosted_conversation() {
         return Err(AppError::new(
@@ -92,7 +93,7 @@ pub(super) fn execute_with_context(
             "Automation approval requests".into(),
         ),
         Response::Listed(entries) => {
-            let human = list_human(&entries);
+            let human = list_human(&entries, &again, page);
             (json!({"automations": entries}), human)
         }
         Response::Automation(automation) => {
@@ -114,11 +115,11 @@ pub(super) fn execute_with_context(
             (json!({"firing": firing}), human)
         }
         Response::History(history) => {
-            let human = history_human(&history, now_ms());
+            let human = history_human(&history, &again, now_ms());
             (json!({"history": history}), human)
         }
         Response::Audit(page) => {
-            let human = audit_human(&page, now_ms());
+            let human = audit_human(&page, &again, now_ms());
             (json!({"audit": page}), human)
         }
         Response::Detail(detail) => {
@@ -148,6 +149,37 @@ pub(super) fn execute_with_context(
     })
 }
 
+/// The page a listing given `--limit` reads: that many, or a page as long
+/// as its output's reader wants by default.
+fn page(limit: Option<usize>) -> usize {
+    limit.unwrap_or(if super::human_output() {
+        super::budget::DEFAULT_ROWS
+    } else {
+        cagents::control::grammar::automations::JSON_PAGE
+    })
+}
+
+/// The command that lists a page like the one `command` asks for, with the
+/// `--limit` it was given, for a hint to add its cursor to, such as
+/// "cagents automation history 0f3c… --limit 50"; and that page's size.
+/// Empty for a command that lists nothing.
+fn again(command: &AutomationCommand, program: &str) -> (String, usize) {
+    let (listing, limit) = match command {
+        AutomationCommand::List { limit, .. } => ("list".to_owned(), *limit),
+        AutomationCommand::History { id, limit, .. } => (
+            id.map_or_else(|| "history".to_owned(), |id| format!("history {id}")),
+            *limit,
+        ),
+        AutomationCommand::Audit { id, limit, .. } => (format!("audit {id}"), *limit),
+        _ => return (String::new(), 0),
+    };
+    let mut again = format!("{program} automation {listing}");
+    if let Some(limit) = limit {
+        again.push_str(&format!(" --limit {limit}"));
+    }
+    (again, page(limit))
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -156,7 +188,9 @@ fn now_ms() -> u64 {
         .min(u64::MAX as u128) as u64
 }
 
-fn audit_human(page: &cagents::automations::LifecyclePage, now_ms: u64) -> String {
+/// `page`, then how to read the events before it. `again` is the command
+/// that listed it, as [`again`] gives it.
+fn audit_human(page: &cagents::automations::LifecyclePage, again: &str, now_ms: u64) -> String {
     let mut human = super::format::table(
         ["SEQUENCE", "REVISION", "WHEN", "EVENT", "ACTOR", "STATE"],
         page.events
@@ -187,13 +221,19 @@ fn audit_human(page: &cagents::automations::LifecyclePage, now_ms: u64) -> Strin
         );
     }
     if let Some(next) = page.next {
-        human.push_str(&format!("\nContinue with --before {next}"));
+        human.push('\n');
+        human.push_str(&super::format::hint(&[(
+            format!("{again} --before {next}"),
+            "lists earlier events",
+        )]));
     }
     human
 }
 
-fn list_human(entries: &[cagents::automations::Summary]) -> String {
-    super::format::table(
+/// `entries`, then, where they fill the `page` that `again` asked for, how
+/// to list those after them.
+fn list_human(entries: &[cagents::automations::Summary], again: &str, page: usize) -> String {
+    let mut human = super::format::table(
         ["AUTOMATION", "NAME", "PROVIDER", "STATUS", "DIRECTORY"],
         entries
             .iter()
@@ -214,11 +254,24 @@ fn list_human(entries: &[cagents::automations::Summary]) -> String {
             })
             .collect(),
         "No automations",
-    )
+    );
+    // The daemon says nothing of what follows a page, so a full one may
+    // have more after it.
+    if let Some(last) = entries.last().filter(|_| entries.len() >= page) {
+        human.push('\n');
+        human.push_str(&super::format::hint(&[(
+            format!("{again} --after {}", last.id),
+            "lists those after these",
+        )]));
+    }
+    human
 }
 
-fn history_human(history: &cagents::automations::HistoryPage, now_ms: u64) -> String {
+/// `history`, then how to read the runs before it. `again` is the command that listed it,
+/// as [`again`] gives it.
+fn history_human(history: &cagents::automations::HistoryPage, again: &str, now_ms: u64) -> String {
     use cagents::automations::SkipReason;
+    // Details are what a reader looks for, so none is cut to fit a line.
     let mut human = super::format::table(
         ["FIRING", "AUTOMATION", "NAME", "STATE", "CREATED", "DETAIL"],
         history
@@ -265,10 +318,15 @@ fn history_human(history: &cagents::automations::HistoryPage, now_ms: u64) -> St
             .collect(),
         "No automation history",
     );
-    if history.next.is_some() {
-        human.push_str(
-            "\n\nMore history is available; use the cursor in --json output for the next page.",
-        );
+    if let Some(next) = &history.next {
+        human.push('\n');
+        human.push_str(&super::format::hint(&[(
+            format!(
+                "{again} --before-ms {} --before-id {}",
+                next.created_ms, next.id
+            ),
+            "lists earlier runs",
+        )]));
     }
     human
 }
@@ -379,9 +437,13 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 definition: read_definition(&definition)?,
             },
         ),
-        AutomationCommand::List { after, limit } => {
-            ("automation.list", Request::List { after, limit })
-        }
+        AutomationCommand::List { after, limit } => (
+            "automation.list",
+            Request::List {
+                after,
+                limit: page(limit),
+            },
+        ),
         AutomationCommand::Show { id } => ("automation.show", Request::Show { id }),
         AutomationCommand::Edit {
             id,
@@ -437,9 +499,14 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
         AutomationCommand::Cancel { id, firing } => {
             ("automation.cancel", Request::Cancel { id, firing })
         }
-        AutomationCommand::Audit { id, before, limit } => {
-            ("automation.audit", Request::Audit { id, before, limit })
-        }
+        AutomationCommand::Audit { id, before, limit } => (
+            "automation.audit",
+            Request::Audit {
+                id,
+                before,
+                limit: page(limit),
+            },
+        ),
         AutomationCommand::History {
             id,
             before_ms,
@@ -452,7 +519,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 before: before_ms
                     .zip(before_id)
                     .map(|(created_ms, id)| HistoryCursor { created_ms, id }),
-                limit,
+                limit: page(limit),
             },
         ),
         AutomationCommand::Run { firing } => ("automation.run", Request::ShowFiring { id: firing }),
@@ -474,7 +541,10 @@ mod tests {
 
     #[test]
     fn readable_automation_lists_have_headers_empty_states_and_plain_values() {
-        assert_eq!(list_human(&[]), "No automations");
+        assert_eq!(
+            list_human(&[], "cagents automation list", 20),
+            "No automations"
+        );
         let entry = cagents::automations::Summary {
             id: Uuid::from_u128(1),
             revision: 2,
@@ -487,7 +557,7 @@ mod tests {
             last_state: None,
             blocked: Some("Missing account\nrepair required".into()),
         };
-        let human = list_human(&[entry]);
+        let human = list_human(std::slice::from_ref(&entry), "cagents automation list", 20);
         assert_eq!(human.lines().count(), 2);
         assert_eq!(
             human
@@ -501,6 +571,19 @@ mod tests {
         assert!(human.contains("Morning check"));
         assert!(human.contains("Blocked: Missing account repair required"));
         assert!(human.ends_with("/repo"));
+        // A full page may have more after it, and says how to list them.
+        let full = list_human(
+            std::slice::from_ref(&entry),
+            "cagents automation list --limit 1",
+            1,
+        );
+        assert!(
+            full.ends_with(&format!(
+                "\nhint: `cagents automation list --limit 1 --after {}` lists those after these",
+                entry.id
+            )),
+            "{full}"
+        );
     }
 
     /// `cagents automation run` at the agent limit says the run waits for a
@@ -612,6 +695,7 @@ mod tests {
                     firings: vec![],
                     next: None
                 },
+                "cagents automation history",
                 120_000
             ),
             "No automation history"
@@ -643,15 +727,23 @@ mod tests {
                 id: Uuid::from_u128(1),
             }),
         };
-        let human = history_human(&page, 120_000);
+        let human = history_human(&page, "cagents automation history", 120_000);
         assert!(human.starts_with("FIRING"));
         assert!(human.contains("Morning check"));
         assert!(human.contains("Skipped"));
         assert!(human.contains("1 min ago"));
         assert!(human.contains("At capacity: Try later; session release pending"));
-        assert!(human.ends_with("use the cursor in --json output for the next page."));
+        assert!(
+            human.ends_with(
+                "\nhint: `cagents automation history --before-ms 60000 \
+                 --before-id 00000000-0000-0000-0000-000000000001` lists earlier runs"
+            ),
+            "{human}"
+        );
+        // The table reads as text; only the hint's cursor is a raw value.
+        let (table, _) = human.rsplit_once("\nhint: ").unwrap();
         for raw in ["Some(", "None", "created_ms", "60000", "SkipReason", "{ "] {
-            assert!(!human.contains(raw), "raw value {raw}: {human}");
+            assert!(!table.contains(raw), "raw value {raw}: {human}");
         }
         assert_eq!(
             serde_json::to_value(&page).unwrap()["firings"][0]["created_ms"],
@@ -674,6 +766,7 @@ mod tests {
                     firings: vec![old],
                     next: page.next.clone(),
                 },
+                "cagents automation history",
                 120_000,
             ),
             human,
@@ -714,22 +807,20 @@ mod tests {
                 firings: vec![grouped],
                 next: page.next.clone(),
             };
-            let grouped_human = history_human(&grouped_page, now);
+            let grouped_human = history_human(&grouped_page, "cagents automation history", now);
             assert!(grouped_human.contains(expected), "{grouped_human}");
             assert!(grouped_human.contains("At capacity: Try later; session release pending"));
             assert!(grouped_human.contains(&page.firings[0].id.to_string()));
             assert!(grouped_human.contains("Morning check"));
-            assert!(grouped_human.ends_with("use the cursor in --json output for the next page."));
+            assert!(grouped_human.ends_with("lists earlier runs"));
             assert_eq!(
                 grouped_page.firings.len(),
                 1,
                 "occurrences are not extra history rows"
             );
+            let (table, _) = grouped_human.rsplit_once("\nhint: ").unwrap();
             for raw in ["Some(", "first_occurrence_ms", "60000", "SkipReason", "{ "] {
-                assert!(
-                    !grouped_human.contains(raw),
-                    "raw value {raw}: {grouped_human}"
-                );
+                assert!(!table.contains(raw), "raw value {raw}: {grouped_human}");
             }
             assert_eq!(
                 skipped_occurrences_human(&grouped_page.firings[0], now).as_deref(),
@@ -891,7 +982,7 @@ mod tests {
             next: Some(42),
             earlier_events_unavailable: true,
         };
-        let human = audit_human(&page, 100);
+        let human = audit_human(&page, "cagents automation audit ID", 100);
         assert_eq!(
             human
                 .lines()
@@ -906,7 +997,10 @@ mod tests {
                 && human.contains("System")
                 && human.contains("Blocked")
         );
-        assert!(human.contains("actor and cause are unknown") && human.contains("--before 42"));
+        assert!(
+            human.contains("actor and cause are unknown")
+                && human.contains("`cagents automation audit ID --before 42` lists earlier events")
+        );
         assert_eq!(
             audit_human(
                 &LifecyclePage {
@@ -914,6 +1008,7 @@ mod tests {
                     next: None,
                     earlier_events_unavailable: false
                 },
+                "cagents automation audit ID",
                 100
             ),
             "No recorded lifecycle events"

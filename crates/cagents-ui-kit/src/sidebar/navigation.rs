@@ -66,8 +66,15 @@ enum ProjectPrimary {
 
 impl ProjectPrimary {
     fn of(project: &SidebarProject) -> Option<Self> {
-        if project.unreachable.is_some() {
-            return (!project.reloading).then_some(Self::Retry);
+        match project.stand_in() {
+            Some(super::StandIn::Unreadable(_)) => {
+                return (!project.reloading).then_some(Self::Retry);
+            }
+            // Nothing to open or fold until the device answers, and a read
+            // now could only fail as the last one did.
+            Some(super::StandIn::Waiting(_)) => return None,
+            // What it last listed folds as any project's does.
+            None => {}
         }
         let empty =
             project.worktrees.is_empty() && project.channels.is_empty() && project.panes.is_empty();

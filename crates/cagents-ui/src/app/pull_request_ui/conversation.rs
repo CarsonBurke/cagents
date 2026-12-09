@@ -1669,6 +1669,7 @@ mod tests {
             conversation,
             revision,
             list: Arc::new(ConversationPullRequests {
+                issues: Vec::new(),
                 generated_at_unix_ms: 0,
                 repository: Some(repo("me")),
                 pull_requests: rows,
@@ -1779,6 +1780,7 @@ mod tests {
             unreachable!()
         };
         let unread = Arc::new(ConversationPullRequests {
+            issues: Vec::new(),
             transcript: TranscriptCoverage::Pending,
             ..(*list).clone()
         });
@@ -1821,6 +1823,7 @@ mod tests {
                 conversation,
                 revision,
                 list: Arc::new(ConversationPullRequests {
+                    issues: Vec::new(),
                     transcript: TranscriptCoverage::Pending,
                     ..(*list).clone()
                 }),
@@ -1878,6 +1881,7 @@ mod tests {
             conversation,
             revision,
             list: Arc::new(ConversationPullRequests {
+                issues: Vec::new(),
                 worktrees,
                 ..(*list).clone()
             }),
@@ -2734,6 +2738,7 @@ mod tests {
     #[test]
     fn a_rows_name_says_its_state_number_marks_and_changes() {
         let list = ConversationPullRequests {
+            issues: Vec::new(),
             generated_at_unix_ms: 0,
             repository: Some(repo("me")),
             pull_requests: Vec::new(),
@@ -2889,6 +2894,7 @@ mod tests {
         let mut delegated = row(2, Relation::Created);
         delegated.by_subagent = true;
         let list = ConversationPullRequests {
+            issues: Vec::new(),
             generated_at_unix_ms: 0,
             repository: Some(repo("me")),
             pull_requests: Vec::new(),

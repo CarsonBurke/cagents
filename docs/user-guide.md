@@ -154,7 +154,10 @@ determine which models and permission modes are available.
   highlighted pane, or press **Escape** to cancel.
 - Use the command palette to search actions, saved commands, panes, channels
   and workspaces. Start the search with `>` for actions only, `/` for saved
-  commands, `@` for panes, or `#` for workspaces.
+  commands, `@` for panes, or `#` for workspaces. **Up** and **Down**, or
+  **Tab** and **Shift+Tab**, move the highlight while you keep typing;
+  **Enter** runs the highlighted result, and **Shift+Enter** edits a
+  highlighted saved command.
   Keyboard settings let you record a chord, remove it, or reset a command;
   conflicts name the command that already uses the chord.
 - **Alt+W** cycles the focused pane through **1/3, 1/2, 2/3, and full**
@@ -815,9 +818,11 @@ follows the same rule: a hosted conversation sees only the runs that ran in its
 project.
 
 Read both revisions from `show`. Reuse the same request UUID when retrying a
-manual request whose response was lost; a new UUID means a new run. History
-returns `next` with the paired `--before-ms` and `--before-id` cursor for the next
-page. `--json` returns the same typed results for scripts. A definition file has
+manual request whose response was lost; a new UUID means a new run. `list`, `history`
+and `audit` read 20 rows, or 50 with `--json`, unless given `--limit`, and a page with more after it
+ends with the command that lists the next one: History's `next` is the paired
+`--before-ms` and `--before-id` cursor, and a full `list` page continues with
+`--after` its last ID. `--json` returns the same typed results for scripts. A definition file has
 this shape (the repository must already be open):
 
 ```json

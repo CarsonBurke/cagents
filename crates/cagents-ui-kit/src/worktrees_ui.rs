@@ -932,8 +932,13 @@ impl<'a> View<'a> {
             Entry::Empty { project, id } => self.project(project, id).map_or_else(skipped, |p| {
                 // On the name column, under the project's name.
                 widget::container(
-                    design::caption(match &p.unreachable {
-                        Some(reason) => format!("This project could not be read: {reason}"),
+                    design::caption(match p.stand_in() {
+                        Some(crate::sidebar::StandIn::Unreadable(reason)) => {
+                            format!("This project could not be read: {reason}")
+                        }
+                        Some(crate::sidebar::StandIn::Waiting(device)) => {
+                            format!("This project loads once {device} is back.")
+                        }
                         None if p.reloading => "Reading checkouts…".to_owned(),
                         None => "No checkouts listed yet.".to_owned(),
                     })

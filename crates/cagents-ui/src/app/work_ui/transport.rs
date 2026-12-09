@@ -535,6 +535,7 @@ mod tests {
     fn conversation_watch_rejects_a_push_from_a_different_daemon() {
         let conversation = TerminalId::new();
         let pull_requests = ConversationPullRequests {
+            issues: Vec::new(),
             generated_at_unix_ms: 100,
             repository: None,
             pull_requests: vec![],

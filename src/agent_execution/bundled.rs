@@ -47,6 +47,8 @@ const BUNDLED: &[&str] = &[
     "2f2055140f4c9fbfaddb949d38e92b3cc614b770489d58737943e6fa285c02a3",
     // #7062: --account takes an account's name, email or email local part.
     "b0d5ea094fe477481259bfefa236d84ad634e72718bd2005229c128d9066e037",
+    // #7377: listings show a page and say how to see the rest.
+    "113f9f7ac43378d97d2567de4eff930877dc0f36d66c52319affeeb3f3c19b8e",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

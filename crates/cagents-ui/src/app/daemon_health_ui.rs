@@ -609,7 +609,7 @@ mod tests {
     }
 
     /// The banner names the daemon as the conversation's notices do and
-    /// gives the reader's local time to the minute, as "Finished at" does.
+    /// gives the reader's local time to the minute.
     #[test]
     fn an_outage_reads_in_local_time_without_milliseconds() {
         let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));

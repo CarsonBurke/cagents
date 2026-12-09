@@ -300,6 +300,7 @@ pub struct WorkspaceManifest {
     pub repository_navigation: HashMap<CardId, crate::model::RepositoryNavigation>,
     pub workspace_model_identity: Option<uuid::Uuid>,
     pub local_only_cards: HashSet<CardId>,
+    pub history_chat_readers: HashMap<CardId, crate::model::SavedHistoryChat>,
     pub pending_chat_admissions: HashMap<CardId, crate::chat::Session>,
     pub pending_terminal_creations: HashSet<CardId>,
     pub cards: Vec<CardSummary>,
@@ -2624,6 +2625,7 @@ impl StateStore {
             repository_navigation: manifest.repository_navigation,
             workspace_model_identity: manifest.workspace_model_identity,
             local_only_cards: manifest.local_only_cards,
+            history_chat_readers: manifest.history_chat_readers,
             pending_chat_admissions: manifest.pending_chat_admissions,
             pending_terminal_creations: manifest.pending_terminal_creations,
         };
@@ -4908,6 +4910,21 @@ fn save_workspace_transaction(
         transaction,
         &format!("workspace:{workspace_id}:navigation:local_only_cards"),
         &ordered_set_json(&state.local_only_cards)?,
+    )?;
+    let history_chat_readers = state
+        .history_chat_readers
+        .iter()
+        .filter(|(card, reader)| {
+            state.local_only_cards.contains(card)
+                && open_chats
+                    .get(*card)
+                    .is_some_and(|source| source.id == reader.id())
+        })
+        .collect::<BTreeMap<_, _>>();
+    set_metadata(
+        transaction,
+        &format!("workspace:{workspace_id}:navigation:history_chat_readers"),
+        &to_json(&history_chat_readers)?,
     )?;
     set_metadata(
         transaction,
@@ -7265,6 +7282,13 @@ fn load_workspace_manifest_connection(
             &format!("workspace:{id}:navigation:local_only_cards"),
         )?
         .map(|value| from_json("local-only pane identities", &value))
+        .transpose()?
+        .unwrap_or_default(),
+        history_chat_readers: metadata(
+            connection,
+            &format!("workspace:{id}:navigation:history_chat_readers"),
+        )?
+        .map(|value| from_json("read-only chat readers", &value))
         .transpose()?
         .unwrap_or_default(),
         pending_chat_admissions: metadata(

@@ -57,15 +57,19 @@ pub struct FileRevision {
 #[cfg(any(feature = "ui", feature = "host"))]
 impl FileRevision {
     pub fn of(file: &File) -> io::Result<Self> {
+        file.metadata()
+            .map(|metadata| Self::from_metadata(&metadata))
+    }
+
+    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = file.metadata()?;
-        Ok(Self {
+        Self {
             device: metadata.dev(),
             inode: metadata.ino(),
             changed_seconds: metadata.ctime(),
             changed_nanoseconds: metadata.ctime_nsec(),
-        })
+        }
     }
 }
 

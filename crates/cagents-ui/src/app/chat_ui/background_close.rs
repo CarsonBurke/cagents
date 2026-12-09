@@ -149,7 +149,7 @@ pub(super) fn returned_pane_source_matches(
         return false;
     }
     match (&source.launch.session_id, &current.launch.session_id) {
-        (Some(source), Some(current)) => source == current,
+        (Some(_), Some(_)) => crate::app::resume_ui::same_conversation(source, current),
         (Some(_), None) => false,
         (None, _) => source.id == current.id,
     }
@@ -268,12 +268,13 @@ impl Cagents {
     /// whose stop was refused, or `card` is the closed pane a shared view put
     /// back after it stopped, which is still to go.
     pub(in crate::app) fn awaits_stop(&self, card: CardId, session: &chat::Session) -> bool {
-        self.pending_pane_removal(card, session)
-            || self.durable.stopping_chats.iter().any(|stopping| {
-                returned_pane_source_matches(&stopping.session, session)
-                    && !self.heard_stopped(stopping.session.id)
-                    && (!stopping.stopped || stopping.card == card)
-            })
+        !self.is_saved_history_reader(card, session)
+            && (self.pending_pane_removal(card, session)
+                || self.durable.stopping_chats.iter().any(|stopping| {
+                    returned_pane_source_matches(&stopping.session, session)
+                        && !self.heard_stopped(stopping.session.id)
+                        && (!stopping.stopped || stopping.card == card)
+                }))
     }
 
     /// Whether this window heard the conversation `id` stop. Its stop stays
@@ -314,7 +315,8 @@ impl Cagents {
                 .filter(|state| {
                     state.existence.is_open()
                         && matches!(&state.kind, CardKind::Chat(session)
-                            if returned_pane_source_matches(&stopping.session, session))
+                            if !self.is_saved_history_reader(state.id, session)
+                                && returned_pane_source_matches(&stopping.session, session))
                 })
                 .map(|state| state.id)
                 .filter(|card| self.awaits_attachment(*card))
@@ -792,6 +794,13 @@ impl Cagents {
         if close.fenced_gives_way && card == close.card {
             return show;
         }
+        if close.refused && self.reopen_awaits_stop_for_history(card) {
+            // Leave the refusal with the running actor. A History waiter
+            // must finish on its detached reader even if another pane holds
+            // the actor or the actor's checkout is still missing.
+            let history = self.reopen_once_stopped(card, Some(close.session.clone()));
+            return Task::batch([show, history]);
+        }
         // One its view fences is never admitted, so never attaches: the
         // reopen goes back to what still runs instead.
         if close.refused
@@ -884,7 +893,13 @@ impl Cagents {
             .chat_ui
             .background_closes
             .iter()
-            .find(|(_, closing)| shares_conversation(&closing.session, &entry.session))
+            .find(|(_, closing)| {
+                if read_history {
+                    super::super::resume_ui::same_conversation(&closing.session, &entry.session)
+                } else {
+                    shares_conversation(&closing.session, &entry.session)
+                }
+            })
             .map(|(target, _)| *target)?;
         let (card, placed) = self.reopen_after_stop(entry.clone(), read_history);
         if let Some(card) = card
@@ -1616,15 +1631,25 @@ impl Cagents {
                     && self.chat_awaiting_admission(state.id)
                     && !self.shared_views.quarantined.contains(&state.id)
                     && matches!(&state.kind, CardKind::Chat(session)
-                        if returned_pane_source_matches(&failure.session, session)
+                        if !self.is_saved_history_reader(state.id, session)
+                            && returned_pane_source_matches(&failure.session, session)
                             && !self.pending_pane_removal(state.id, session))
             })
             .map(|state| state.id)
     }
 
+    fn existing_refused_actor_pane(&self, session: &chat::Session) -> Option<CardId> {
+        self.existing_conversation_card_where(session, |pane| {
+            !self.shared_views.quarantined.contains(&pane.id)
+                // A transcript reader can show this thread under a different
+                // native ID, without owning the still-running conversation.
+                && !matches!(&pane.kind, CardKind::Chat(current) if current.id != session.id)
+        })
+    }
+
     fn refused_close_focus_while_held(&self, failure: &StoppingChat) -> Option<CardId> {
         self.waiting_refused_close_pane(failure)
-            .or_else(|| self.resume_existing_while_held(&failure.session))
+            .or_else(|| self.existing_refused_actor_pane(&failure.session))
     }
 
     /// Reopens a conversation whose stop was refused, attached to the provider
@@ -1642,13 +1667,7 @@ impl Cagents {
         let held = self.workspace_write_held();
         let session = failure.session.clone();
         let waiting = self.waiting_refused_close_pane(failure);
-        let existing = waiting.or_else(|| {
-            if held {
-                self.resume_existing_while_held(&session)
-            } else {
-                self.existing_conversation_card(&session, None)
-            }
-        });
+        let existing = waiting.or_else(|| self.existing_refused_actor_pane(&session));
         if let Some(card) = existing {
             let (revealed, task) = self.reveal_conversation_card(card, &session);
             if revealed {
@@ -1909,6 +1928,73 @@ mod tests {
                 attempt_target
             );
         }
+    }
+
+    #[test]
+    fn a_history_waiter_keeps_its_reader_when_stop_is_refused() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let runtime = root.join("runtime");
+        let checkout = root.join("checkout");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+        app.worktree_protections.use_fixture_runtime(runtime);
+        let original = super::super::tests::live_chat_in(
+            &mut app,
+            Provider::Claude,
+            &checkout,
+            Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+        );
+        let source = app.chat_return_session(original).unwrap();
+        drop(app.update(Message::CloseCard(original)));
+        let stop = app.background_close_for_test(original).unwrap();
+        std::fs::remove_dir(&checkout).unwrap();
+        let entry = SavedConversation {
+            card: original,
+            title: "Saved conversation".into(),
+            session: source.clone(),
+            open: false,
+            updated_at_unix_ms: 1,
+        };
+
+        // Claude can have the same UUID in two account homes.
+        let mut different_account = entry.clone();
+        different_account.session.launch.recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            root.join("other-account").to_string_lossy().into_owned(),
+        );
+        assert!(app.reopen_while_closing(&different_account, true).is_none());
+        drop(app.reopen_while_closing(&entry, true).unwrap());
+        let history = app
+            .workspace
+            .focused()
+            .expect("the History pane is in place");
+        let reader = app.chat_return_session(history).unwrap();
+        assert_ne!(reader.id, source.id);
+        assert!(app.reopen_awaits_stop_for_history(history));
+
+        drop(app.update(Message::ChatUi(Action::Retired(
+            stop,
+            Err("The conversation is still running.".into()),
+        ))));
+        assert!(!app.reopen_pending(history));
+        assert_eq!(app.refused_close_of(&source), Some(source.id));
+        assert_eq!(app.chat_return_session(history), Some(reader.clone()));
+        assert_eq!(
+            app.chat_ui.attempt(history).unwrap().intent,
+            chat::Intent::OpenHistory
+        );
+        assert!(app.durable.local_only_cards.contains(&history));
+
+        let alternate = root.join("alternate");
+        std::fs::create_dir(&alternate).unwrap();
+        assert!(app.select_worktree_checked(alternate, false).0);
+        let (revealed, task) = app.reveal_conversation_card(history, &source);
+        drop(task);
+        assert!(revealed);
+        assert_eq!(app.history_workspace(), Some(checkout.as_path()));
+        assert_eq!(app.chat_return_session(history), Some(reader));
     }
 
     #[test]

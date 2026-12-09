@@ -51,7 +51,9 @@ pub struct Scope {
     explicit: u64,
 }
 
-const MARKDOWN_DELIMITERS: &[char] = &['*', '_', '~', '\\'];
+/// Markdown's emphasis delimiters and escape, which a source sets beside a
+/// reference without joining it to the words around it.
+pub const MARKDOWN_DELIMITERS: &[char] = &['*', '_', '~', '\\'];
 
 impl Scope {
     /// The scope of `text`, a message's whole source. While it is `growing`,

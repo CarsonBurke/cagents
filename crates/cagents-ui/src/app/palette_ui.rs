@@ -36,6 +36,12 @@ pub(super) struct State {
     command_run: Option<command_run::Flow>,
     /// Counts the pages the palette has opened on, for [`Page`].
     pages: u64,
+    /// Whether the search field has just answered an Enter, which it
+    /// captures as every focused widget does. The press reaches the window
+    /// after the field's message, and is the palette's own to act on; any
+    /// other captured Enter was a focused row's, which already ran it.
+    /// Spent by that press in [`Cagents::key_event`].
+    query_entered: bool,
 }
 
 /// The palette's page as the keys held on it see it: a page the palette
@@ -52,6 +58,11 @@ impl State {
     fn open_page(&mut self, query: String) {
         self.query = Some(query);
         self.pages = self.pages.wrapping_add(1);
+    }
+
+    /// Spends the mark [`Self::query_entered`] left for the press it marks.
+    pub(super) fn take_query_entered(&mut self) -> bool {
+        std::mem::take(&mut self.query_entered)
     }
 
     pub(super) fn page(&self) -> Page {
@@ -160,6 +171,8 @@ pub enum Action {
     MovePaneElsewhere(CardId),
     Close,
     Query(String),
+    /// Enter pressed in the search field; see [`State::query_entered`].
+    QueryEntered,
     Run(MessageBox),
     Submit,
     FocusPane(CardId),
@@ -406,21 +419,34 @@ pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
     })
 }
 
+/// A result row: filled when it is the selection, more faintly under the
+/// pointer, and ringed if it ever holds keyboard focus, as an assistive
+/// technology can give it. Tab keeps to the search field (see
+/// `palette_owns_keyboard`), so the fill is the one current row.
 fn palette_row_style(selected: bool) -> cosmic::theme::Button {
-    fn appearance(selected: bool, hover: bool, theme: &cosmic::Theme) -> widget::button::Style {
+    fn appearance(
+        selected: bool,
+        hover: bool,
+        focused: bool,
+        theme: &cosmic::Theme,
+    ) -> widget::button::Style {
         let mut accent = design::accent_color(theme);
         accent.a = if selected { 0.18 } else { 0.08 };
-        widget::button::Style {
-            background: (selected || hover).then_some(iced::Background::Color(accent)),
-            border_radius: design::RADIUS_S.into(),
-            ..design::button_style()
-        }
+        crate::ui_controls::focus_ring(
+            widget::button::Style {
+                background: (selected || hover).then_some(iced::Background::Color(accent)),
+                border_radius: design::RADIUS_S.into(),
+                ..design::button_style()
+            },
+            focused,
+            theme,
+        )
     }
     cosmic::theme::Button::Custom {
-        active: Box::new(move |_, theme| appearance(selected, false, theme)),
-        disabled: Box::new(move |theme| appearance(selected, false, theme)),
-        hovered: Box::new(move |_, theme| appearance(selected, true, theme)),
-        pressed: Box::new(move |_, theme| appearance(true, true, theme)),
+        active: Box::new(move |focused, theme| appearance(selected, false, focused, theme)),
+        disabled: Box::new(move |theme| appearance(selected, false, false, theme)),
+        hovered: Box::new(move |focused, theme| appearance(selected, true, focused, theme)),
+        pressed: Box::new(move |focused, theme| appearance(true, true, focused, theme)),
     }
 }
 
@@ -601,6 +627,7 @@ impl Cagents {
                 self.palette.move_elsewhere = false;
                 self.palette.selected = None;
                 self.palette.command_run = None;
+                self.palette.query_entered = false;
                 self.refresh_palette();
                 self.workspace
                     .focused()
@@ -617,6 +644,10 @@ impl Cagents {
                 }
                 self.capture_first_palette_entry();
                 self.reveal_palette_selection()
+            }
+            Action::QueryEntered => {
+                self.palette.query_entered = true;
+                Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
             Action::FocusPane(id) => {
@@ -789,6 +820,18 @@ impl Cagents {
         self.palette.recording.is_some() || self.palette.filtering_key
     }
 
+    /// Whether the palette answers Tab itself rather than the shell's
+    /// focus traversal: while recording, and on the results, where Tab
+    /// steps the selection as Down does and keyboard focus stays in the
+    /// search field. Traversal would otherwise put focus on a row apart
+    /// from the selection, so Enter and the key hints would describe
+    /// different rows. A saved command's run page is a form, whose fields
+    /// and buttons Tab moves between.
+    pub(super) fn palette_owns_keyboard(&self) -> bool {
+        self.palette_records_keys()
+            || (self.palette.query.is_some() && self.palette.command_run.is_none())
+    }
+
     /// Answers a key the palette or its shortcut recorder owns, with the
     /// projection the answer needs: one that moves only the palette's own
     /// selection or focus, or changes nothing, projects nothing. `None`
@@ -801,8 +844,9 @@ impl Cagents {
         self.palette_key_event_captured(event, false)
     }
 
-    /// The palette's answer to a key, which a widget in the window may have
-    /// `captured` already, as a focused button captures Enter.
+    /// The palette's answer to a key, which a widget in the window other
+    /// than the palette's search field may have `captured` already, as a
+    /// focused row captures the Enter it answers.
     pub(super) fn palette_key_event_captured(
         &mut self,
         event: &keyboard::Event,
@@ -925,6 +969,33 @@ impl Cagents {
         if is_escape_press(event) {
             return Some((self.update_palette(Action::Close), Projection::Full));
         }
+        // Tab and Shift+Tab step the selection, as Down and Up do; focus
+        // stays in the search field.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        } = event
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+        {
+            return Some((
+                self.step_palette_selection(modifiers.shift()),
+                Projection::Unchanged,
+            ));
+        }
+        // A focused row answered this Enter by running its own entry, which
+        // may have left the palette open, as a refused one does: choosing
+        // the selection too would take a second action on one press.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Enter),
+            ..
+        } = event
+            && captured
+        {
+            return Some((Task::none(), Projection::Unchanged));
+        }
         // Enter answers the page it was pressed on: held from one that
         // opened this, such as the entry that opened the commands, its
         // repeats choose nothing here.
@@ -959,24 +1030,12 @@ impl Cagents {
         } = event
             && modifiers.is_empty()
         {
-            let count = self.palette.matches.len();
-            let selected = self.selected_palette_index();
-            let identity = |palette: &State, index: usize| {
-                palette
-                    .results()
-                    .nth(index)
-                    .and_then(|entry| entry.identity.clone())
-            };
             match key {
-                keyboard::key::Named::ArrowDown if count > 0 => {
-                    let next = selected.map_or(0, |index| (index + 1) % count);
-                    self.palette.selected = identity(&self.palette, next);
-                    return Some((self.reveal_palette_selection(), Projection::Unchanged));
+                keyboard::key::Named::ArrowDown => {
+                    return Some((self.step_palette_selection(false), Projection::Unchanged));
                 }
-                keyboard::key::Named::ArrowUp if count > 0 => {
-                    let next = selected.map_or(count - 1, |index| (index + count - 1) % count);
-                    self.palette.selected = identity(&self.palette, next);
-                    return Some((self.reveal_palette_selection(), Projection::Unchanged));
+                keyboard::key::Named::ArrowUp => {
+                    return Some((self.step_palette_selection(true), Projection::Unchanged));
                 }
                 keyboard::key::Named::Enter => {
                     return Some((self.update_palette(Action::Submit), Projection::Full));
@@ -985,6 +1044,28 @@ impl Cagents {
             }
         }
         Some((Task::none(), Projection::Unchanged))
+    }
+
+    /// Moves the selection to the next result, or the previous one,
+    /// wrapping around, and scrolls it into view.
+    fn step_palette_selection(&mut self, backwards: bool) -> Task<Message> {
+        let count = self.palette.matches.len();
+        if count == 0 {
+            return Task::none();
+        }
+        let next = match (self.selected_palette_index(), backwards) {
+            (None, false) => 0,
+            (None, true) => count - 1,
+            (Some(index), false) => (index + 1) % count,
+            (Some(index), true) => (index + count - 1) % count,
+        };
+        let selected = self
+            .palette
+            .results()
+            .nth(next)
+            .and_then(|entry| entry.identity.clone());
+        self.palette.selected = selected;
+        self.reveal_palette_selection()
     }
 
     fn record_shortcut(&mut self, field: SettingsField, chord: String) -> Task<Message> {
@@ -1588,7 +1669,8 @@ impl Cagents {
             query,
         )
         .id(widget::Id::new("palette.query"))
-        .on_input(|query| Message::Palette(Action::Query(query)));
+        .on_input(|query| Message::Palette(Action::Query(query)))
+        .on_submit(|_| Message::Palette(Action::QueryEntered));
         let selected = self.selected_palette_index();
         let moving = self.palette.move_pane.is_some();
         let (_, needle) = palette_mode_query(query, moving);
@@ -2082,6 +2164,151 @@ impl Cagents {
 mod tests {
     use super::*;
     use crate::sidebar::SidebarChannel;
+
+    /// Presses `event` in the open palette as the window does: the palette's
+    /// widgets answer it first, with keyboard focus on `focus`, and then the
+    /// window hears the key, captured or not, after their messages.
+    pub(super) fn press_in_palette(app: &mut Cagents, focus: widget::Id, event: keyboard::Event) {
+        use iced::{
+            Size,
+            advanced::{clipboard, widget::operation::Outcome},
+            futures::{StreamExt, executor::block_on},
+            mouse,
+            runtime::user_interface::{Cache, UserInterface},
+        };
+
+        let mut renderer = super::super::tests::headless_renderer();
+        let (messages, statuses) = {
+            let surface = app.palette_surface().expect("the palette is open");
+            let mut ui = UserInterface::build(
+                surface,
+                Size::new(800.0, 600.0),
+                Cache::default(),
+                &mut renderer,
+            );
+            let mut stream =
+                iced::runtime::task::into_stream(iced::widget::operation::focus::<Message>(focus))
+                    .expect("a focus operation");
+            while let Some(action) = block_on(stream.next()) {
+                if let iced::runtime::Action::Widget(mut operation) = action {
+                    loop {
+                        ui.operate(&renderer, operation.as_mut());
+                        match operation.finish() {
+                            Outcome::Chain(next) => operation = next,
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            let mut messages = Vec::new();
+            let (_, statuses) = ui.update(
+                &[iced::Event::Keyboard(event.clone())],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            (messages, statuses)
+        };
+        for message in messages {
+            drop(app.update(message));
+        }
+        drop(app.update(Message::KeyEvent {
+            event,
+            captured: statuses == [iced::event::Status::Captured],
+        }));
+    }
+
+    #[test]
+    fn a_dialog_a_palette_entry_opens_hands_tab_back_when_it_closes() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.core.set_keyboard_nav(true);
+        drop(app.update(Message::Palette(Action::Open)));
+        assert!(!app.core.keyboard_nav(), "the results own Tab");
+        // The entry runs as the palette closes, while its Tab is still
+        // suppressed: the dialog must not keep that as the reader's choice.
+        drop(app.update(Message::Palette(Action::Run(MessageBox(Box::new(
+            Message::ResumeConversation(resume_ui::Action::Open),
+        ))))));
+        assert!(!app.palette.is_open());
+        assert!(app.resume_ui.open);
+        assert!(!app.core.keyboard_nav(), "the picker owns Tab");
+        drop(app.update(Message::ResumeConversation(resume_ui::Action::Close)));
+        assert!(!app.resume_ui.open);
+        assert!(app.core.keyboard_nav(), "the reader's choice is restored");
+    }
+
+    #[test]
+    fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
+        let theme = cosmic::Theme::dark();
+        for selected in [false, true] {
+            let cosmic::theme::Button::Custom {
+                active, hovered, ..
+            } = palette_row_style(selected)
+            else {
+                unreachable!("palette rows are custom styled");
+            };
+            let resting = active(false, &theme);
+            let focused = active(true, &theme);
+            assert_eq!(resting.outline_width, 0.0, "selected: {selected}");
+            assert!(focused.outline_width > 0.0, "selected: {selected}");
+            assert!(hovered(true, &theme).outline_width > 0.0);
+            assert_eq!(
+                focused.background, resting.background,
+                "focus is a ring, not the selection's fill"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_on_a_focused_row_that_cannot_open_chooses_nothing_else() {
+        let (mut app, _, ids) = super::super::sidebar_selection_ui::tests::fixture();
+        drop(app.update(Message::Palette(Action::Query("#Channel".into()))));
+        let row = |app: &Cagents, channel| {
+            app.palette
+                .results()
+                .find_map(|entry| match &entry.message {
+                    Message::Sidebar(SidebarAction::ActivateRow(activation))
+                        if activation.row() == SelectionRow::Channel(channel) =>
+                    {
+                        entry.identity.clone()
+                    }
+                    _ => None,
+                })
+                .expect("the channel is a palette result")
+        };
+        let selected = app.palette.selected.clone().expect("a selection");
+        let (focused, other) = if selected == row(&app, ids[0]) {
+            (ids[1], ids[0])
+        } else {
+            (ids[0], ids[1])
+        };
+        assert_eq!(selected, row(&app, other));
+        let focus = row(&app, focused).widget_id();
+        // The focused row's channel moved to another checkout since the
+        // palette listed it, so its activation is refused and the palette
+        // stays open on the selection, another channel.
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == focused)
+            .unwrap()
+            .checkout = Some("/selection-project/new-checkout".into());
+        app.refresh_sidebar_channels();
+        press_in_palette(
+            &mut app,
+            focus,
+            crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+                .code(keyboard::key::Code::Enter)
+                .event(),
+        );
+        assert!(app.palette.is_open(), "the refused row keeps the palette");
+        assert_eq!(
+            app.durable.active_channel,
+            Some(ids[2]),
+            "the Enter the row answered did not also open the selection"
+        );
+    }
 
     #[test]
     fn a_held_reopen_leaves_the_palette_and_closed_pane_intact() {

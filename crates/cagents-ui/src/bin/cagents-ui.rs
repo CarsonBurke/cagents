@@ -124,6 +124,9 @@ pub(crate) fn main_with_before_start(
     cagents::instance::install_panic_hook(PRODUCT);
     cagents::instance::install_tracing(PRODUCT, DEFAULT_LOG_FILTER);
     tracing::info!(version = cagents::version(), "starting cagents-ui");
+    // The sidebar reads a worktree's status after each edit in it, and the
+    // Repository pane after each change it shows.
+    cagents::repository::PrivateIndexes::enable();
 
     let main_thread = std::thread::current().id();
     let previous_hook = std::panic::take_hook();

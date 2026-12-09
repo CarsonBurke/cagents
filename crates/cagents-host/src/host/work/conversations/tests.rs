@@ -761,8 +761,9 @@ fn a_new_rate_limit_ends_an_outage_but_a_near_reset_backs_off() {
     }
 }
 
-/// Answers the batched query with every asked number but 13, an issue, and
-/// 14, whose answer is another pull request's; a repository owned by
+/// Answers the batched query with every asked number as a pull request but
+/// 13, which names nothing, 14, whose answer is another pull request's, and
+/// those from 900, which are issues, open below 950; a repository owned by
 /// `ghost` GitHub can't resolve; and `gh pr view` with the one pull request
 /// asked.
 #[derive(Default)]
@@ -786,6 +787,7 @@ impl crate::repository::ProcessExecutor for BatchForge {
             .unwrap_or("me");
         let pull_request = |number: u64| {
             serde_json::json!({
+                "__typename": "PullRequest",
                 "number": number, "title": format!("PR {number}"), "state": "MERGED",
                 "isDraft": false, "headRefName": format!("b{number}"), "headRefOid": "abc",
                 "baseRefName": "main", "updatedAt": "2026-11-01T00:00:00Z",
@@ -818,6 +820,20 @@ impl crate::repository::ProcessExecutor for BatchForge {
                     repository.insert(name.into(), serde_json::Value::Null);
                 } else if number == 14 {
                     repository.insert(name.into(), pull_request(41));
+                } else if number >= 900 {
+                    let open = number < 950;
+                    repository.insert(
+                        name.into(),
+                        serde_json::json!({
+                            "__typename": "Issue",
+                            "number": number, "title": format!("Issue {number}"),
+                            "state": if open { "OPEN" } else { "CLOSED" },
+                            "stateReason": if open { None } else { Some("NOT_PLANNED") },
+                            "updatedAt": "2026-11-02T00:00:00Z",
+                            "url": format!("https://github.com/{owner}/repo/issues/{number}"),
+                            "author": {"login": "reporter"},
+                        }),
+                    );
                 } else {
                     repository.insert(name.into(), pull_request(number));
                 }
@@ -857,7 +873,7 @@ fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
     assert_eq!(commands.len(), 2, "{commands:#?}");
     // What the conversation worked on is read first, still with its checks.
     assert!(commands[0].starts_with("pr view 7 "));
-    assert!(commands[1].contains("query CagentsPullRequestsByNumber("));
+    assert!(commands[1].contains("query CagentsNumbered("));
     let state = work.conversations();
     assert_eq!(state.observed.len(), 21);
     assert!(state.observed[&key("me", 13)].missing);
@@ -876,6 +892,86 @@ fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
     }
     assert!(state.forge_error.is_none());
     assert!(state.failed.is_none());
+}
+
+/// A message that lists more pull requests than one batch asks about has
+/// every one of them read, most recent first, not just the newest batch's
+/// worth, so none stays plain text beside its linked neighbours.
+#[test]
+fn every_mention_kept_is_read_however_many_there_are() {
+    // As many as a conversation keeps, which takes more than one pass's reads;
+    // #1 and #2 are on the board already, and ask nothing.
+    let mentioned = (1..=REFERENCES as u64).collect::<Vec<u64>>();
+    let watched = watched(
+        &mentioned
+            .iter()
+            .map(|&number| {
+                (
+                    Reference::PullRequest(key("me", number)),
+                    Relation::Mentioned,
+                    false,
+                )
+            })
+            .collect::<Vec<_>>(),
+    );
+    let conversation = TerminalId::new();
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]);
+    let work = Handle::idle(Weak::new());
+    work.conversations().watched.insert(conversation, watched);
+    let due = || work.conversations().due_lookups(&[conversation], &facts).0;
+    let numbers = |lookups: &[(Relation, Lookup)]| {
+        lookups
+            .iter()
+            .map(|(_, lookup)| match lookup {
+                Lookup::PullRequest(key) => key.number,
+                Lookup::Branch { .. } => panic!("only pull requests are named"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let lookups = due();
+    let mut asked = numbers(&lookups);
+    // The most recently mentioned are asked about first.
+    assert_eq!(asked.first(), Some(&(REFERENCES as u64)));
+    asked.sort_unstable();
+    assert_eq!(asked, mentioned[2..]);
+
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let next = polling::with_scope("conversation-every-mention-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    // A pass reads as many batches as its budget allows, and comes back soon
+    // for the rest.
+    assert_eq!(forge.0.lock().unwrap().len(), LOOKUPS_PER_PASS);
+    assert!(
+        next.deadline
+            .is_some_and(|due| due <= Instant::now() + TICK)
+    );
+    let rest = due();
+    assert_eq!(rest.len(), asked.len() - LOOKUPS_PER_PASS * 50);
+    polling::with_scope("conversation-every-mention-test", || {
+        work.run_lookups(&gh, rest)
+    });
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(commands.len(), asked.len().div_ceil(50), "{commands:#?}");
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.contains("query CagentsNumbered("))
+    );
+    drop(commands);
+    let state = work.conversations();
+    for number in &asked {
+        let read = &state.observed[&key("me", *number)];
+        // The forge says #13 is no pull request and can't read #14.
+        assert!(
+            read.pull_request.is_some() || matches!(number, 13 | 14),
+            "#{number}"
+        );
+    }
+    drop(state);
+    // Each is now read, and none is due again yet.
+    assert!(due().is_empty());
 }
 
 /// A placeholder such as `ghost/repo#5` names a repository GitHub can't
@@ -926,7 +1022,7 @@ fn mentions_in_many_repositories_leave_reads_for_what_was_worked_on() {
     let commands = forge.0.lock().unwrap();
     assert_eq!(commands.len(), LOOKUPS_PER_PASS, "{commands:#?}");
     for (command, number) in commands.iter().zip(7..) {
-        if command.contains("query CagentsPullRequestsByNumber(") {
+        if command.contains("query CagentsNumbered(") {
             break;
         }
         assert!(
@@ -936,7 +1032,7 @@ fn mentions_in_many_repositories_leave_reads_for_what_was_worked_on() {
     }
     // More worked on than a pass reads still leaves the last read for the
     // mentions.
-    assert!(commands[LOOKUPS_PER_PASS - 1].contains("query CagentsPullRequestsByNumber("));
+    assert!(commands[LOOKUPS_PER_PASS - 1].contains("query CagentsNumbered("));
 }
 
 /// A worked-on read that failed before goes after the mentions, so one that
@@ -965,7 +1061,7 @@ fn a_worked_on_read_that_failed_before_waits_behind_the_mentions() {
     let commands = forge.0.lock().unwrap();
     assert_eq!(commands.len(), 3, "{commands:#?}");
     assert!(commands[0].starts_with("pr view 8 "));
-    assert!(commands[1].contains("query CagentsPullRequestsByNumber("));
+    assert!(commands[1].contains("query CagentsNumbered("));
     assert!(commands[2].starts_with("pr view 7 "));
 }
 
@@ -3665,4 +3761,94 @@ fn git_here_says_a_head_is_absent_and_reads_the_branch_its_remote_fetched() {
     // Only a remote naming the branch's repository says what it holds.
     assert_eq!(asking.fetched(path, &branch("octo")), Some(mine));
     assert_eq!(asking.fetched(path, &branch("someone")), None);
+}
+
+/// A bare `#N` may name an issue as well as a pull request: the same batched
+/// read answers both, and the list carries the issues, with their state, for
+/// the chat to link, most recently named first.
+#[test]
+fn issues_named_by_number_are_read_with_the_pull_requests_and_listed_apart() {
+    let bare = |number| Reference::Bare {
+        number,
+        message: Box::default(),
+        numbered: false,
+    };
+    let watched = watched(&[
+        (bare(10), Relation::Mentioned, false),
+        (bare(951), Relation::Mentioned, false),
+        (bare(901), Relation::Mentioned, false),
+        (bare(13), Relation::Mentioned, false),
+    ]);
+    let conversation = TerminalId::new();
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]);
+    let work = Handle::idle(Weak::new());
+    work.conversations().watched.insert(conversation, watched);
+    let lookups = work.conversations().due_lookups(&[conversation], &facts).0;
+    assert_eq!(lookups.len(), 4);
+
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    polling::with_scope("conversation-issues-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    // Issues and pull requests share one request, at one point.
+    let commands = forge.0.lock().unwrap().clone();
+    assert_eq!(commands.len(), 1, "{commands:#?}");
+    assert!(commands[0].contains("issueOrPullRequest(number:"));
+
+    let state = work.conversations();
+    let list = assemble(
+        &state.watched[&conversation],
+        facts[&conversation].as_deref(),
+        &state.observed,
+        &state.branches,
+        None,
+        &BTreeMap::new(),
+        &bases::Heads::default(),
+    );
+    assert_eq!(rows(&list), vec![(10, Relation::Mentioned, false, false)]);
+    let issues = list
+        .issues
+        .iter()
+        .map(|issue| {
+            (
+                issue.number,
+                issue.state,
+                issue.title.as_str(),
+                issue.url.as_str(),
+                issue.author.as_deref(),
+                issue.observed_at_unix_ms.is_some(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        issues,
+        [
+            (
+                901,
+                crate::work::IssueState::Open,
+                "Issue 901",
+                "https://github.com/me/repo/issues/901",
+                Some("reporter"),
+                true,
+            ),
+            (
+                951,
+                crate::work::IssueState::NotPlanned,
+                "Issue 951",
+                "https://github.com/me/repo/issues/951",
+                Some("reporter"),
+                true,
+            ),
+        ]
+    );
+    // An issue is read again as a mention is, not each pass.
+    assert!(state.observed[&key("me", 13)].missing);
+    drop(state);
+    assert!(
+        work.conversations()
+            .due_lookups(&[conversation], &facts)
+            .0
+            .is_empty()
+    );
 }

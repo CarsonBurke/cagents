@@ -145,7 +145,11 @@ fn initial_canonical_upgrade_keeps_existing_only_for_the_authoritative_successor
         .observe_initial_views([&view], &app.durable.cards);
     app.card_state_mut(card).unwrap().kind = CardKind::Chat(canonical.clone());
 
-    drop(app.start_shared_chat_upgrade(card, source, canonical.clone()));
+    drop(app.start_shared_chat_attachment(
+        card,
+        source,
+        SharedChatAttachment::Upgrade(canonical.clone()),
+    ));
     let (target, intent) = scheduled(&app, card);
     assert_eq!(intent, chat::Intent::RestoreExisting);
     drop(app.handle_chat_ui(Action::Ready(

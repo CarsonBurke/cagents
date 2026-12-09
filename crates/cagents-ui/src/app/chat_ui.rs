@@ -105,6 +105,7 @@ use cagents_ui_transcript::chat_ui::{
     reader_source, reasoning, retained, revised, row_owners, syntax_fences, tool_title, unloaded,
     virtualized,
 };
+use draft_images::TrayPlace;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
@@ -138,6 +139,7 @@ mod kept_draft;
 use kept_draft::ConfirmedLoss;
 use revised::Revised;
 mod held_first_send;
+mod history_resume;
 mod literal_content;
 mod logical_prose;
 mod opening_name;
@@ -562,6 +564,7 @@ pub enum Action {
     /// Explicitly continue a settled saved-history reader in this same pane.
     /// Restoring a pane never acquires this launch permission.
     ResumeSaved(Target),
+    HistoryResumeCheckpointed(Target, uuid::Uuid, Result<(), String>),
     CopyClosedDraft(Target, u64),
     DiscardClosedDraft(Target, u64),
     SignIn(Target, Account),
@@ -725,7 +728,10 @@ pub enum Action {
     ChangedFileResolved(Target, u64, PathBuf, Result<PathBuf, String>),
     OpenImage(Target, RowTarget),
     LoadImage(Target, RowTarget),
-    ImageLoaded(Target, Arc<chat::Item>, u64, images::Loaded),
+    ImageLoaded(Target, Arc<chat::Item>, u64, images::Viewed),
+    /// A picture whose preview couldn't be drawn, from the app's stored
+    /// copy, opened in another app.
+    OpenImageExternally(Target, RowTarget),
     /// A Markdown image came near the viewport and may need loading.
     LoadFigure(Target, u64),
     FigureLoaded(Target, u64, u64, images::figure::Outcome),
@@ -879,6 +885,8 @@ pub enum Action {
     ),
     CloseFind(Target),
     Tick,
+    /// Time has passed: reread "5 min ago" and the like where one is due.
+    RelabelTimes,
     ClearCopied(Target, Instant),
     DropHover(Target, bool),
     Attach(Target),
@@ -1193,6 +1201,7 @@ impl Action {
     fn name(&self) -> &'static str {
         match self {
             Self::PreparationAvailable => "PreparationAvailable",
+            Self::RelabelTimes => "RelabelTimes",
             Self::Dictate(..) => "Dictate",
             Self::DictationStop(..) => "DictationStop",
             Self::DictationDiscard(..) => "DictationDiscard",
@@ -1253,6 +1262,7 @@ impl Action {
             Self::DraftStartCheckpointed(..) => "DraftStartCheckpointed",
             Self::DeviceDraftStartPermissionChecked(..) => "DeviceDraftStartPermissionChecked",
             Self::ResumeSaved(..) => "ResumeSaved",
+            Self::HistoryResumeCheckpointed(..) => "HistoryResumeCheckpointed",
             Self::CopyClosedDraft(..) => "CopyClosedDraft",
             Self::DiscardClosedDraft(..) => "DiscardClosedDraft",
             Self::SignIn(..) => "SignIn",
@@ -1331,6 +1341,7 @@ impl Action {
             Self::OpenImage(..) => "OpenImage",
             Self::LoadImage(..) => "LoadImage",
             Self::ImageLoaded(..) => "ImageLoaded",
+            Self::OpenImageExternally(..) => "OpenImageExternally",
             Self::LoadFigure(..) => "LoadFigure",
             Self::FigureLoaded(..) => "FigureLoaded",
             Self::ProbeFigures(..) => "ProbeFigures",
@@ -1454,6 +1465,7 @@ impl Action {
                 | Self::ReopeningReady(..)
                 | Self::ReadyAfterExitedQueue(..)
                 | Self::DraftStartCheckpointed(..)
+                | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::DraftPermissionResolved(..)
                 | Self::RefreshDraftPermissions
@@ -1659,6 +1671,20 @@ struct AutomaticSend {
     cancelled: Option<Cancelled>,
 }
 
+#[derive(Clone)]
+enum SharedChatAttachment {
+    Upgrade(chat::Session),
+    Reissued(chat::Session),
+}
+
+impl SharedChatAttachment {
+    fn session(&self) -> &chat::Session {
+        match self {
+            Self::Upgrade(session) | Self::Reissued(session) => session,
+        }
+    }
+}
+
 struct Attempt {
     target: Target,
     /// Whether this begins the launch or puts a saved conversation back,
@@ -1672,8 +1698,8 @@ struct Attempt {
     /// Whether the daemon-prepared successor of a stranded retained card has
     /// been saved in that card's place.
     resume_committed: bool,
-    /// Exact authoritative target; only authenticated upgrade resolution may bind its draft.
-    upgrade_admission: Option<chat::Session>,
+    /// Exact target from the shared view, checked again when attachment completes.
+    shared_attachment: Option<SharedChatAttachment>,
     /// Scope and observer proof for an attach that does not admit the view.
     reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
 }
@@ -1696,6 +1722,7 @@ enum Phase {
     SavingDraft {
         target: Target,
     },
+    SavingHistoryResume(Box<history_resume::Checkpoint>),
     Starting(Box<Attempt>),
     Returning {
         target: Target,
@@ -1712,6 +1739,7 @@ impl Phase {
     fn target(&self) -> Target {
         match self {
             Self::SavingDraft { target } => *target,
+            Self::SavingHistoryResume(checkpoint) => checkpoint.target,
             Self::Starting(attempt) => attempt.target,
             Self::Returning { target, .. } | Self::Closing { target, .. } => *target,
         }
@@ -2828,6 +2856,10 @@ struct CachedItem {
     image_source: Option<Arc<chat::Item>>,
     image_item: Option<Arc<chat::Item>>,
     image_unavailable: bool,
+    /// The app's stored copy of the picture couldn't be read, so no other
+    /// app could be given it either; otherwise its bytes were read and only
+    /// drawing them here failed.
+    image_unreadable: bool,
     image_error: Option<String>,
     image_attempt: u64,
     image_wait: Option<images::Pressure>,
@@ -2925,28 +2957,27 @@ fn working_on_newest(snapshot: &Snapshot) -> bool {
     snapshot.busy && !snapshot.has_later
 }
 
-/// Format a recorded message time once when its metadata changes. The
-/// current day only chooses the short label; it never supplies a missing time.
+/// A recorded message time as its footer reads it now, with the full time
+/// for its tooltip, and when that reading next changes.
 fn recorded_message_stamp(
     at: u64,
-    today: Option<&chat::LocalTime>,
-) -> Option<(u64, String, String)> {
-    let time = chat::local_time(i64::try_from(at / 1000).ok()?)?;
-    let full = format!(
-        "{:04}-{:02}-{:02} {}",
-        time.year + 1900,
-        time.month + 1,
-        time.day,
-        time.clock()
-    );
-    let label = if today
-        .is_some_and(|today| today.year == time.year && today.day_of_year == time.day_of_year)
-    {
-        time.clock()
-    } else {
-        full.clone()
-    };
-    Some((at, label, full))
+    calendar: &crate::ui_controls::Calendar,
+) -> Option<((u64, String, String), Option<jiff::Timestamp>)> {
+    let time = crate::ui_controls::timestamp_ms(at)?;
+    let recent = calendar.recent(time);
+    Some(((at, recent.text, calendar.full(time)), recent.changes))
+}
+
+/// How often visible conversations check whether a relative time is due to
+/// read differently; a minute label lags by at most this.
+const RELABEL_INTERVAL: Duration = Duration::from_secs(20);
+
+/// The sooner of two times a label changes.
+fn sooner(a: Option<jiff::Timestamp>, b: Option<jiff::Timestamp>) -> Option<jiff::Timestamp> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 impl CachedItem {
@@ -3035,6 +3066,7 @@ impl CachedItem {
             cached.image = previous.image.clone();
             cached.image_source = previous.image_source.clone();
             cached.image_unavailable = previous.image_unavailable;
+            cached.image_unreadable = previous.image_unreadable;
             cached.image_error = previous.image_error.clone();
             cached.image_attempt = previous.image_attempt;
             cached.image_wait = previous.image_wait.clone();
@@ -3205,6 +3237,7 @@ impl CachedItem {
             image_source,
             image_item,
             image_unavailable,
+            image_unreadable,
             image_error,
             image_attempt,
             image_wait,
@@ -3221,6 +3254,7 @@ impl CachedItem {
                     cached.image_source.clone(),
                     cached.image_item.clone(),
                     cached.image_unavailable,
+                    cached.image_unreadable,
                     cached.image_error.clone(),
                     cached.image_attempt,
                     cached.image_wait.clone(),
@@ -3367,6 +3401,7 @@ impl CachedItem {
             image_source,
             image_item,
             image_unavailable,
+            image_unreadable,
             image_error,
             image_attempt,
             image_wait,
@@ -3734,11 +3769,30 @@ enum Carrying {
 /// When and how the last turn ended, as the transcript's closing stamp says.
 struct FinishedStamp {
     at: u64,
-    clock: String,
+    /// When the turn finished, as it reads inside "Finished 5 min ago".
+    when: String,
     full: String,
     /// Settled when the turn finishes, so a later notice or an unrelated
     /// local error does not rewrite how it ended.
     outcome: &'static str,
+}
+
+impl FinishedStamp {
+    /// How a turn that finished at `at` (Unix milliseconds) reads now: the
+    /// phrase after "Finished", the full time, and when the phrase changes.
+    fn read(
+        at: u64,
+        calendar: &crate::ui_controls::Calendar,
+    ) -> Option<(String, String, Option<jiff::Timestamp>)> {
+        let time = crate::ui_controls::timestamp_ms(at)?;
+        let recent = calendar.recent(time);
+        Some((recent.in_sentence(), calendar.full(time), recent.changes))
+    }
+
+    /// The caption closing a settled transcript, as "Finished 5 min ago".
+    fn caption(&self, outcome: &str) -> String {
+        format!("{outcome} {}", self.when)
+    }
 }
 
 /// [`Action::CommandsDue`] for `target`, once a turn has had time to begin.
@@ -4425,6 +4479,10 @@ pub(super) struct Runtime {
     source_clock: Option<chat::client::SourceClock>,
     status: std::cell::RefCell<status::Memo>,
     finished_stamp: Option<FinishedStamp>,
+    /// When the soonest relative time this conversation shows ("5 min ago",
+    /// "Yesterday at 23:42") next reads differently, so a clock tick relabels
+    /// them then and not before.
+    stamps_change_at: Option<jiff::Timestamp>,
     cache: HashMap<String, CachedItem>,
     /// Only the selected child has presentation. Parent grouping continues to
     /// use its own cache, even when a child uses the same opaque item IDs.
@@ -4549,16 +4607,9 @@ pub(super) struct Runtime {
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
-    /// The window is putting this disconnected conversation back by itself
-    /// (see `reattach`), so its pane says so rather than asking for a click.
-    reattaching: bool,
-    /// While it is on its way back, the window cannot reach the daemon or
-    /// the device that hosts it, and says so once for every pane; the pane
-    /// only says it waits.
-    out_of_reach: bool,
-    /// The window stopped reconnecting it because its device has no cagents
-    /// daemon running, which only the reader's Reconnect starts.
-    daemon_stopped: bool,
+    /// How the window is putting this disconnected conversation back by
+    /// itself (see `reattach`), as its pane says it.
+    rejoin: reattach::Rejoin,
     /// A fingerprint of the models this conversation last listed to the
     /// catalog, which takes each list once rather than on every change.
     listed_models: u64,
@@ -4893,7 +4944,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.named_in_draft();
     }
 
@@ -5142,18 +5193,18 @@ impl Runtime {
             })
             .map(|reference| reference.id)
             .collect();
-        self.reconcile_named_references(&before);
+        self.reconcile_named_references(&before, TrayPlace::BesideReferences);
     }
 
     /// Brings the attachments in line with the text after a bulk edit.
-    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>) {
+    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>, place: TrayPlace) {
         self.refresh_reference_counts();
         if let Some(inline) = inline {
-            self.reconcile_named_references(&inline);
+            self.reconcile_named_references(&inline, place);
         }
     }
 
-    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>) {
+    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>, place: TrayPlace) {
         let Some(counts) = self.reference_counts.as_ref() else {
             return;
         };
@@ -5169,6 +5220,12 @@ impl Runtime {
             &mut self.detached_attachments,
             capacity,
             |reference| counts.contains(reference.number),
+        );
+        draft_images::place_restored(
+            &self.composer,
+            &mut self.attachments,
+            &reconciled.restored,
+            place,
         );
         if let Some(note) = not_attached(reconciled.refused, ATTACHMENT_LIMIT_REACHED) {
             self.note_attempt(note);
@@ -5247,7 +5304,14 @@ impl Runtime {
         if changed {
             self.sync_thumbnails();
         }
-        self.reconcile_references(inline);
+        // Undo returns an image the undone edit took out, to the place it
+        // left; Redo replays an edit made by hand, which placed it by the text.
+        let place = if redo {
+            TrayPlace::BesideReferences
+        } else {
+            TrayPlace::Saved
+        };
+        self.reconcile_references(inline, place);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
         self.end_history_walk();
@@ -5322,7 +5386,7 @@ impl Runtime {
             self.composer.cursor(),
             std::time::Instant::now(),
         );
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.end_history_walk();
         true
     }
@@ -6116,6 +6180,7 @@ impl Runtime {
             source_clock: None,
             status: Default::default(),
             finished_stamp: None,
+            stamps_change_at: None,
             connection,
             reopening: None,
             reopening_queue_source: None,
@@ -6217,9 +6282,7 @@ impl Runtime {
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
-            reattaching: false,
-            out_of_reach: false,
-            daemon_stopped: false,
+            rejoin: reattach::Rejoin::Left,
             listed_models: 0,
             visible: AtomicBool::new(visible),
             warm: None,
@@ -6846,7 +6909,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.named_in_draft();
     }
 
@@ -7334,6 +7397,34 @@ impl Runtime {
                 Some(id) => self.subagent_scroll.get(id).copied().unwrap_or_default(),
                 None => self.scroll,
             })
+    }
+
+    /// Reads every shown time again once the soonest of them reads
+    /// differently, as "5 min ago" becoming "6 min ago". Until one is due
+    /// this is a comparison; the full times in tooltips never change.
+    fn relabel_times(&mut self, calendar: &crate::ui_controls::Calendar) {
+        if self.stamps_change_at.is_none_or(|due| calendar.at() < due) {
+            return;
+        }
+        let mut changes = None;
+        for cached in self.cache.values_mut().chain(self.child_cache.values_mut()) {
+            let Some((at, label, _)) = cached.stamp.as_mut() else {
+                continue;
+            };
+            if let Some(time) = crate::ui_controls::timestamp_ms(*at) {
+                let recent = calendar.recent(time);
+                *label = recent.text;
+                changes = sooner(changes, recent.changes);
+            }
+        }
+        if let Some(stamp) = self.finished_stamp.as_mut()
+            && let Some(time) = crate::ui_controls::timestamp_ms(stamp.at)
+        {
+            let recent = calendar.recent(time);
+            stamp.when = recent.in_sentence();
+            changes = sooner(changes, recent.changes);
+        }
+        self.stamps_change_at = changes;
     }
 
     fn prepare_transcript_cache(&mut self, snapshot: &Snapshot) -> preparation::MetadataRetirement {
@@ -7839,7 +7930,8 @@ impl Runtime {
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;
         }
-        let today = chat::now_ms().and_then(|now| chat::local_time((now / 1000) as i64));
+        let calendar = crate::ui_controls::Calendar::now();
+        let mut changes = self.stamps_change_at;
         for position in returning.iter().copied().chain(start..end) {
             let index = newest - position;
             let item = &items[index];
@@ -7847,11 +7939,12 @@ impl Runtime {
             if let Some(cached) = cache.get_mut(key)
                 && cached.stamp.as_ref().map(|stamp| stamp.0) != item.at
             {
-                cached.stamp = item
-                    .at
-                    .and_then(|at| recorded_message_stamp(at, today.as_ref()));
+                let stamp = item.at.and_then(|at| recorded_message_stamp(at, &calendar));
+                changes = sooner(changes, stamp.as_ref().and_then(|(_, changes)| *changes));
+                cached.stamp = stamp.map(|(stamp, _)| stamp);
             }
         }
+        self.stamps_change_at = changes;
         if resume.is_some() && !stopped && end < items.len() {
             self.preparation.defer(end);
             self.preparation.reschedule();
@@ -8107,18 +8200,13 @@ impl Runtime {
         }
         if self.finished_stamp.as_ref().map(|stamp| stamp.at) != snapshot.finished_at {
             let outcome = view::turn_outcome(&snapshot);
+            let calendar = crate::ui_controls::Calendar::now();
             self.finished_stamp = snapshot.finished_at.and_then(|at| {
-                let time = chat::local_time(i64::try_from(at / 1000).ok()?)?;
-                let full = format!(
-                    "{:04}-{:02}-{:02} {}",
-                    time.year + 1900,
-                    time.month + 1,
-                    time.day,
-                    time.clock()
-                );
+                let (when, full, changes) = FinishedStamp::read(at, &calendar)?;
+                self.stamps_change_at = sooner(self.stamps_change_at, changes);
                 Some(FinishedStamp {
                     at,
-                    clock: time.clock(),
+                    when,
                     full,
                     outcome,
                 })
@@ -8376,16 +8464,19 @@ impl Runtime {
             // Parent payload preparation stays lazy while a child is selected,
             // but accepted recorded-time metadata also belongs to retained
             // parent footers. Updating a stamp never examines the body.
-            let today = chat::now_ms().and_then(|now| chat::local_time((now / 1000) as i64));
+            let calendar = crate::ui_controls::Calendar::now();
             for item in &snapshot.items {
                 if let Some(cached) = self
                     .cache
                     .get_mut(row_cache_key(&self.parent_cache_keys, item))
                     && cached.stamp.as_ref().map(|stamp| stamp.0) != item.at
                 {
-                    cached.stamp = item
-                        .at
-                        .and_then(|at| recorded_message_stamp(at, today.as_ref()));
+                    let stamp = item.at.and_then(|at| recorded_message_stamp(at, &calendar));
+                    self.stamps_change_at = sooner(
+                        self.stamps_change_at,
+                        stamp.as_ref().and_then(|(_, changes)| *changes),
+                    );
+                    cached.stamp = stamp.map(|(stamp, _)| stamp);
                 }
             }
         }
@@ -8694,6 +8785,8 @@ impl Runtime {
         let result = self.present();
         if visible {
             if changed {
+                // Times read while it was hidden may have moved on.
+                self.relabel_times(&crate::ui_controls::Calendar::now());
                 self.refresh();
                 if self.presentation_evicted
                     && (self.snapshot.error.is_some() || self.error.is_some())
@@ -11172,7 +11265,7 @@ impl Cagents {
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: None,
+                shared_attachment: None,
                 reopening_admission: None,
                 recovery: Some(AccountRecovery {
                     source: source.clone(),
@@ -12748,7 +12841,7 @@ impl Cagents {
             .phases
             .iter()
             .filter_map(|(card, phase)| match phase {
-                Phase::Starting(attempt) if attempt.upgrade_admission.is_some() => {
+                Phase::Starting(attempt) if attempt.shared_attachment.is_some() => {
                     Some((*card, (&attempt.session, true)))
                 }
                 _ => None,
@@ -13120,10 +13213,15 @@ impl Cagents {
         if let Some(title) = user_title {
             self.chrome_ui.user_titles.insert(card_id, title);
         }
-        if self.history_workspace().is_some()
-            && (read_history
-                || (!session.native_continuity.retains_provider()
-                    && session.launch.needs_read_only_history()))
+        if read_history {
+            Arc::make_mut(&mut self.durable)
+                .history_chat_readers
+                .insert(card_id, crate::model::SavedHistoryChat::Reading(session.id));
+        }
+        if read_history
+            || (self.history_workspace().is_some()
+                && !session.native_continuity.retains_provider()
+                && session.launch.needs_read_only_history())
         {
             self.retain_local_pane(card_id);
         }
@@ -13201,6 +13299,11 @@ impl Cagents {
 
     /// Preserve only the exact explicit launch the failed pane was trying.
     pub(super) fn chat_retry_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
+        if self.is_saved_history_reader(card, session) {
+            // A person asks to see this pane's history again; see
+            // `saved_history_connection` for how it connects.
+            return chat::Intent::OpenHistory;
+        }
         if let Some((request, retry)) = self.chat_ui.explicit_starts.get(&card)
             && request == session
             && match self.cards.get(&card) {
@@ -13215,6 +13318,28 @@ impl Cagents {
         } else {
             chat::Intent::Restore
         }
+    }
+
+    pub(super) fn is_saved_history_reader(&self, card: CardId, session: &chat::Session) -> bool {
+        self.durable.local_only_cards.contains(&card)
+            && self
+                .durable
+                .history_chat_readers
+                .get(&card)
+                .is_some_and(|reader| reader.id() == session.id)
+    }
+
+    pub(super) fn chat_only_holds_history(&self, card: CardId, session: &chat::Session) -> bool {
+        self.is_saved_history_reader(card, session)
+            || self
+                .chat_ui
+                .explicit_starts
+                .get(&card)
+                .is_some_and(|(requested, intent)| {
+                    requested == session && *intent == chat::Intent::OpenHistory
+                })
+            || matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                if runtime.session.id == session.id && runtime.snapshot.read_only_reason.is_some())
     }
 
     /// Opens the conversation card `card` holds: its draft, when nothing has
@@ -13376,6 +13501,13 @@ impl Cagents {
             matches!(card, CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed) && runtime.preparation.waiting())
         }) {
             subscriptions.push(preparation::availability());
+        }
+        // Shown times read relative to now ("5 min ago"), so they are read
+        // again as they come due. The check between is a comparison.
+        if visible().any(|runtime| runtime.stamps_change_at.is_some()) {
+            subscriptions.push(
+                iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
+            );
         }
         // A turn's time counts while it runs, and an agent's while it works
         // or waits on its own work after the turn that started it ended.
@@ -14541,7 +14673,9 @@ impl Cagents {
         }
         if let Some(phase) = self.chat_ui.phases.get(&card) {
             return Some(Cow::Borrowed(match phase {
-                Phase::SavingDraft { .. } => "Saving this conversation before connecting.",
+                Phase::SavingDraft { .. } | Phase::SavingHistoryResume(_) => {
+                    "Saving this conversation before connecting."
+                }
                 Phase::Starting(_) => {
                     "Connecting to native chat. Wait for the connection to finish."
                 }
@@ -15230,6 +15364,11 @@ impl Cagents {
         if self.chat_awaiting_admission(card) || self.holds_reopen(card) {
             return Task::none();
         }
+        let (intent, recreate_history) = self
+            .saved_history_connection(card, &session, intent)
+            .map_or((intent, false), |connection| {
+                (connection.intent, connection.recreate_reader)
+            });
         let resume_origin = if source.is_none()
             && !terminate_source
             && matches!(
@@ -15256,7 +15395,7 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.start_chat_with_upgrade(
+        self.start_chat_with_admission(
             card,
             session,
             intent,
@@ -15265,37 +15404,44 @@ impl Cagents {
             None,
             None,
             resume_origin,
+            recreate_history,
         )
     }
 
-    pub(in crate::app) fn start_shared_chat_upgrade(
+    fn start_shared_chat_attachment(
         &mut self,
         card: CardId,
         source: chat::Session,
-        canonical: chat::Session,
+        attachment: SharedChatAttachment,
     ) -> Task<Message> {
-        self.start_chat_with_upgrade(
+        let intent = match &attachment {
+            SharedChatAttachment::Upgrade(_) => chat::Intent::Restore,
+            SharedChatAttachment::Reissued(_) => chat::Intent::RestoreExisting,
+        };
+        self.start_chat_with_admission(
             card,
             source,
-            chat::Intent::Restore,
+            intent,
             None,
             false,
-            Some(canonical),
+            Some(attachment),
             None,
             None,
+            false,
         )
     }
 
-    fn start_chat_with_upgrade(
+    fn start_chat_with_admission(
         &mut self,
         card: CardId,
         session: chat::Session,
         intent: chat::Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
-        upgrade_admission: Option<chat::Session>,
+        shared_attachment: Option<SharedChatAttachment>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
+        recreate_history: bool,
     ) -> Task<Message> {
         let Some(admission) = self.workspace_write_admission() else {
             return Task::none();
@@ -15309,13 +15455,16 @@ impl Cagents {
             );
             return Task::none();
         }
-        let initial_session = upgrade_admission
+        let initial_session = shared_attachment
             .as_ref()
-            .map_or(session.id, |canonical| canonical.id);
+            .map_or(session.id, |attachment| attachment.session().id);
         let intent = self
             .startup_gate
             .initial_panes
             .chat_intent(card, initial_session, intent);
+        let attach_history_resume = (intent == chat::Intent::RestoreExisting
+            && self.saved_history_resume_matches(card, &session))
+        .then_some(recreate_history);
         if intent == chat::Intent::OpenHistory {
             self.chat_ui
                 .explicit_starts
@@ -15323,7 +15472,7 @@ impl Cagents {
         } else if matches!(intent, chat::Intent::Start | chat::Intent::RetryStart)
             && source.is_none()
             && !terminate_source
-            && upgrade_admission.is_none()
+            && shared_attachment.is_none()
             && session.terminal.is_none()
             && session.launch.session_id.is_some()
             && !session.native_continuity.retains_provider()
@@ -15361,7 +15510,7 @@ impl Cagents {
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: upgrade_admission.clone(),
+                shared_attachment: shared_attachment.clone(),
                 reopening_admission: None,
             })),
         );
@@ -15390,9 +15539,10 @@ impl Cagents {
                             intent,
                             source,
                             terminate_source,
-                            upgrade_admission,
+                            shared_attachment,
                             pane_start,
                             resume_origin,
+                            attach_history_resume,
                             wake,
                         )
                         .map(|handle| {
@@ -15427,17 +15577,27 @@ impl Cagents {
         intent: chat::Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
-        upgrade_admission: Option<chat::Session>,
+        shared_attachment: Option<SharedChatAttachment>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
-        wake: impl Fn(Wake) + Send + Sync + 'static,
+        attach_history_resume: Option<bool>,
+        wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
-        if let Some(canonical) = upgrade_admission {
-            ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
+        if let Some(attachment) = shared_attachment {
+            match attachment {
+                SharedChatAttachment::Upgrade(canonical) => {
+                    ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
+                }
+                SharedChatAttachment::Reissued(canonical) => {
+                    ClientHandle::connect_exact_existing(canonical, wake)
+                }
+            }
         } else if let Some(pane) = pane_start {
             ClientHandle::connect_in_pane(pane, session, wake)
         } else if let Some(origin) = resume_origin {
             ClientHandle::resume_in_pane(origin, session, intent, wake)
+        } else if let Some(recreate_reader) = attach_history_resume {
+            history_resume::attach(session, recreate_reader, wake)
         } else {
             ClientHandle::connect(session, intent, source, terminate_source, None, wake)
         }
@@ -16611,7 +16771,7 @@ impl Cagents {
                 }
             }
         }
-        self.start_chat_with_upgrade(
+        self.start_chat_with_admission(
             target.card,
             pending.candidate,
             chat::Intent::Start,
@@ -16620,6 +16780,7 @@ impl Cagents {
             None,
             Some(pane_start),
             None,
+            false,
         )
     }
 
@@ -19079,6 +19240,9 @@ impl Cagents {
             Action::DraftStartCheckpointed(target, attempt, result) => {
                 return self.draft_start_checkpointed(target, attempt, result);
             }
+            Action::HistoryResumeCheckpointed(target, attempt, result) => {
+                return self.history_resume_checkpointed(target, attempt, result);
+            }
             Action::DeviceDraftStartPermissionChecked(checked, result) => {
                 return self.device_draft_start_permission_checked(*checked, result);
             }
@@ -19196,7 +19360,7 @@ impl Cagents {
                     card.existence.is_open()
                         && match &card.kind {
                             CardKind::Chat(session) => {
-                                attempt.upgrade_admission.as_ref().map_or_else(
+                                attempt.shared_attachment.as_ref().map_or_else(
                                     || {
                                         account_source
                                             .as_ref()
@@ -19206,7 +19370,7 @@ impl Cagents {
                                                 session == source
                                             })
                                     },
-                                    |canonical| session == canonical,
+                                    |attachment| session == attachment.session(),
                                 )
                             }
                             CardKind::Terminal(session) => {
@@ -19217,13 +19381,12 @@ impl Cagents {
                             _ => false,
                         }
                 }) {
-                    if attempt.upgrade_admission.is_some() {
-                        // A newer authoritative descriptor cannot inherit
-                        // this old source's Content, even if a receipt landed
-                        // before its UI acknowledgment. Preserve it under a
-                        // fresh inert identity; the late handle only detaches.
+                    if let Some(attachment) = &attempt.shared_attachment {
+                        // A late handle can only detach. The new projection
+                        // must qualify independently before using this draft.
                         drop(result);
-                        let retained = self.retain_shared_upgrade_source(target.card);
+                        let retained =
+                            self.retain_shared_upgrade_source(target.card, attachment.session());
                         self.persist();
                         return retained.0;
                     }
@@ -19267,11 +19430,25 @@ impl Cagents {
                 self.startup_gate.initial_panes.settled(
                     target.card,
                     attempt
-                        .upgrade_admission
+                        .shared_attachment
                         .as_ref()
-                        .map_or(attempt.session.id, |canonical| canonical.id),
+                        .map_or(attempt.session.id, |attachment| attachment.session().id),
                 );
-                if result.is_err() && attempt.upgrade_admission.is_some() {
+                let result = match &attempt.shared_attachment {
+                    Some(SharedChatAttachment::Reissued(canonical)) => result.and_then(|handle| {
+                        if handle.session() != *canonical
+                            || handle.proof() != canonical.proof
+                            || handle.snapshot().session_id != canonical.launch.session_id
+                        {
+                            return Err(
+                                "The daemon did not confirm the reissued conversation.".into()
+                            );
+                        }
+                        Ok(handle)
+                    }),
+                    _ => result,
+                };
+                if result.is_err() && attempt.shared_attachment.is_some() {
                     // Unproved lineage cannot bind the saved Content to the
                     // canonical actor. Keep it as an inert copy and leave
                     // reconnection explicit; no provider restart is authorized.
@@ -19286,7 +19463,7 @@ impl Cagents {
                         .find(|pane| {
                             pane.id == target.card
                                 && matches!(&pane.kind, CardKind::Chat(session)
-                                if Some(session) == attempt.upgrade_admission.as_ref())
+                                if Some(session) == attempt.shared_attachment.as_ref().map(SharedChatAttachment::session))
                         })
                         .cloned()
                     {
@@ -19317,11 +19494,12 @@ impl Cagents {
                     result.map_err(|failure| self.explain_missing_provider(target.card, failure));
                 match result {
                     Ok(handle) => {
-                        if attempt.upgrade_admission.as_ref().is_some_and(|canonical| {
-                            handle.upgrade_recovery().is_none_or(|(source, resolved)| {
+                        if let Some(SharedChatAttachment::Upgrade(canonical)) =
+                            &attempt.shared_attachment
+                            && handle.upgrade_recovery().is_none_or(|(source, resolved)| {
                                 source != &attempt.session || resolved != canonical
                             })
-                        }) {
+                        {
                             self.status = Some(TransientNotice::error(
                                 "The shared conversation did not confirm its saved upgrade lineage.",
                             ));
@@ -19457,7 +19635,7 @@ impl Cagents {
                                 });
                             }
                         }
-                        if attempt.upgrade_admission.is_some() {
+                        if attempt.shared_attachment.is_some() {
                             Arc::make_mut(&mut self.durable)
                                 .pending_chat_admissions
                                 .remove(&target.card);
@@ -19656,11 +19834,30 @@ impl Cagents {
                         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) {
                             session = runtime.session.clone();
                         }
+                        if matches!(
+                            attempt.intent,
+                            chat::Intent::Start | chat::Intent::RestoreExisting
+                        ) && self.saved_history_resume_matches(target.card, &attempt.session)
+                            && session.id == attempt.session.id
+                            && session.launch.session_id == attempt.session.launch.session_id
+                            && session.native_continuity.retains_provider()
+                            && session
+                                .proof
+                                .as_ref()
+                                .is_some_and(HostSessionProof::is_complete)
+                            && snapshot.read_only_reason.is_none()
+                        {
+                            // Only a confirmed provider replacement turns the
+                            // saved reader back into an ordinary conversation.
+                            Arc::make_mut(&mut self.durable)
+                                .history_chat_readers
+                                .remove(&target.card);
+                        }
                         self.chat_ui.explicit_starts.remove(&target.card);
                         self.resolve_notice(NoticeKey::ChatAttach(target.card));
                         if account_source.is_some()
                             || resumed_source.is_some()
-                            || attempt.upgrade_admission.is_some()
+                            || attempt.shared_attachment.is_some()
                         {
                             // Shared projection may already hold the canonical
                             // descriptor. Still save the confirmed draft and
@@ -20786,8 +20983,11 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                let saved_reader = self.is_saved_history_reader(target.card, &session);
                 let retry = self.chat_retry_intent(target.card, &session);
-                if matches!(retry, chat::Intent::RetryStart | chat::Intent::OpenHistory) {
+                if !saved_reader
+                    && matches!(retry, chat::Intent::RetryStart | chat::Intent::OpenHistory)
+                {
                     return self.start_chat(target.card, session, retry, None, false);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -20801,13 +21001,12 @@ impl Cagents {
                     // The reader can disconnect after its button was drawn.
                     // Recover its normal read-only attachment first; a stale
                     // Resume click must neither become a launch nor do nothing.
-                    return self.start_chat(
-                        target.card,
-                        session,
-                        chat::Intent::Restore,
-                        None,
-                        false,
-                    );
+                    let intent = if saved_reader {
+                        chat::Intent::OpenHistory
+                    } else {
+                        chat::Intent::Restore
+                    };
+                    return self.start_chat(target.card, session, intent, None, false);
                 }
                 if !runtime.is_saved_history_snapshot(&snapshot)
                     || snapshot.history_loading
@@ -20821,7 +21020,14 @@ impl Cagents {
                 // admission fences run before any provider starts. Keep the
                 // issued allocation/proof and the Runtime's unsent content;
                 // this action neither sends the draft nor creates a new chat.
-                let session = runtime.session.clone();
+                if saved_reader {
+                    // This local pane can leave history only through an
+                    // explicit Resume on its connected, settled reader.
+                    if self.chat_awaiting_admission(target.card) || self.holds_reopen(target.card) {
+                        return Task::none();
+                    }
+                    return self.checkpoint_history_resume(target, session);
+                }
                 return self.start_chat(target.card, session, chat::Intent::Start, None, false);
             }
             Action::StartFresh(card) => return self.begin_fresh_conversation(card),
@@ -22902,6 +23108,24 @@ impl Cagents {
                     }
                 }
             }
+            Action::OpenImageExternally(target, row) => {
+                let stored = self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.action_item(&row))
+                    .and_then(|item| match &item.content {
+                        ItemContent::Image {
+                            reference: Some(reference),
+                            ..
+                        } => Some(reference.clone()),
+                        _ => None,
+                    });
+                if let Some(reference) = stored {
+                    return self.open_image_externally(images::External::Stored {
+                        reference,
+                        remote: crate::device::is_remote(),
+                    });
+                }
+            }
             Action::OpenImage(..)
             | Action::FocusImage(_)
             | Action::CloseImage(_)
@@ -23009,6 +23233,16 @@ impl Cagents {
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::Tick => {}
+            Action::RelabelTimes => {
+                let calendar = crate::ui_controls::Calendar::now();
+                for card in self.cards.values_mut() {
+                    if let CardRuntime::Chat(runtime) = card
+                        && runtime.visible.load(Ordering::Relaxed)
+                    {
+                        runtime.relabel_times(&calendar);
+                    }
+                }
+            }
             Action::DropHover(target, hovering) => self.set_chat_drop_hover(target, hovering),
             Action::ClearCopied(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
@@ -23614,6 +23848,8 @@ impl Cagents {
                     && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card)
                 {
                     runtime.deferred_hold = false;
+                    // Nothing follows a parked conversation back.
+                    runtime.set_rejoin(reattach::Rejoin::Left);
                     runtime.show(false);
                     runtime.parked_queue = snapshot
                         .queued_messages

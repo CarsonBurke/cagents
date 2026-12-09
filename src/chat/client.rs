@@ -2166,7 +2166,7 @@ fn restore(
         // Read-only restoration must not start a provider, nor turn a typed
         // permanent refusal into permission to repeat the same request.
         return Err(refusal.unwrap_or_else(|| StartFailure::retry(
-            "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; continue it from this pane when you're ready.",
+            "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; Reconnect continues it.",
         )));
     }
     if matches!(
@@ -2467,6 +2467,11 @@ fn resume_retained_claude(
 enum PaneConnection {
     FirstSend(ipc::PaneChatStart),
     Resume(ipc::PaneResumeOrigin),
+}
+
+enum AttachmentTarget {
+    Upgrade(Box<Session>),
+    Exact,
 }
 
 impl ClientHandle {
@@ -2943,6 +2948,25 @@ impl ClientHandle {
         )
     }
 
+    /// Attaches the published descriptor through its exact daemon incarnation.
+    /// A different incarnation cannot resolve or restart this conversation.
+    pub fn connect_exact_existing(
+        session: Session,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        Self::connect_on(
+            chat_stream(Intent::RestoreExisting)?,
+            session,
+            Intent::RestoreExisting,
+            None,
+            false,
+            None,
+            None,
+            Some(AttachmentTarget::Exact),
+            wake,
+        )
+    }
+
     pub fn resume_in_pane(
         origin: ipc::PaneResumeOrigin,
         session: Session,
@@ -2993,7 +3017,7 @@ impl ClientHandle {
             false,
             None,
             None,
-            Some(expected),
+            Some(AttachmentTarget::Upgrade(Box::new(expected))),
             wake,
         )
     }
@@ -3111,7 +3135,7 @@ impl ClientHandle {
         terminate_source: bool,
         selection: Option<String>,
         account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
-        upgrade_expected: Option<Session>,
+        attachment: Option<AttachmentTarget>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
         Self::connect_on_with_pane(
@@ -3122,7 +3146,7 @@ impl ClientHandle {
             terminate_source,
             selection,
             account_recovery,
-            upgrade_expected,
+            attachment,
             None,
             wake,
         )
@@ -3136,7 +3160,7 @@ impl ClientHandle {
         terminate_source: bool,
         selection: Option<String>,
         account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
-        upgrade_expected: Option<Session>,
+        attachment: Option<AttachmentTarget>,
         pane: Option<PaneConnection>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
@@ -3176,7 +3200,7 @@ impl ClientHandle {
                 || terminate_source
                 || selection.is_some()
                 || account_recovery.is_some()
-                || upgrade_expected.is_some()
+                || attachment.is_some()
                 || pane.is_some()
                 || resume_origin.is_some()
                 || session.terminal.is_some()
@@ -3191,7 +3215,7 @@ impl ClientHandle {
                 || terminate_source
                 || selection.is_some()
                 || account_recovery.is_some()
-                || upgrade_expected.is_some()
+                || attachment.is_some()
                 || session.terminal.is_some()
                 || session.launch.session_id.is_none()
                 || session.native_continuity.retains_provider())
@@ -3208,7 +3232,7 @@ impl ClientHandle {
                 || terminate_source
                 || selection.is_some()
                 || account_recovery.is_some()
-                || upgrade_expected.is_some()
+                || attachment.is_some()
                 || (!retained_resume
                     && (!matches!(
                         session.launch.provider,
@@ -3225,7 +3249,7 @@ impl ClientHandle {
                 "Only an exact stopped conversation can be resumed in its card",
             ));
         }
-        if let Some(expected) = &upgrade_expected
+        if let Some(AttachmentTarget::Upgrade(expected)) = &attachment
             && (!matches!(intent, Intent::Restore | Intent::RestoreExisting)
                 || source.is_some()
                 || terminate_source
@@ -3237,10 +3261,18 @@ impl ClientHandle {
         }
         let wake: Arc<dyn Fn(Wake) + Send + Sync> = Arc::new(wake);
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        let expected = upgrade_expected
-            .as_ref()
-            .and_then(|session| session.proof.clone())
-            .or_else(|| source.clone());
+        let exact_attachment = matches!(&attachment, Some(AttachmentTarget::Exact));
+        let expected = match &attachment {
+            Some(AttachmentTarget::Upgrade(expected)) => expected.proof.clone(),
+            Some(AttachmentTarget::Exact) => Some(
+                session
+                    .proof
+                    .clone()
+                    .filter(HostSessionProof::is_complete)
+                    .ok_or("An exact chat attachment requires a complete daemon proof")?,
+            ),
+            None => source.clone(),
+        };
         let open_history = intent == Intent::OpenHistory;
         let (mut stream, proof) =
             chat_handshake(stream.into(), &mut codec, expected.as_ref(), open_history).map_err(
@@ -3269,6 +3301,7 @@ impl ClientHandle {
         let mut upgrade_recovery = None;
         let mut resumed_from = None;
         let direct_resume = (intent == Intent::Resume && !retained_resume).then(|| session.clone());
+        let exact_session = exact_attachment.then(|| session.clone());
         let expected_history = open_history.then(|| {
             let mut expected = session.clone();
             expected.proof = Some(proof.clone());
@@ -3294,7 +3327,9 @@ impl ClientHandle {
                 )
                 .map_err(|error| error.to_string())?,
             )
-        } else if let Some(expected) = upgrade_expected {
+        } else if exact_attachment {
+            AttachRequest::baseline(ClientRequest::ChatAttach { session })
+        } else if let Some(AttachmentTarget::Upgrade(expected)) = attachment {
             if expected.proof.as_ref() != Some(&proof) {
                 return Err("The canonical chat belongs to a different daemon".into());
             }
@@ -3315,11 +3350,12 @@ impl ClientHandle {
                 .map_err(|error| error.to_string())?;
             match receive_upgrade_chat(&mut stream, &mut codec, request_id, &proof)? {
                 ServerResponse::UpgradeChatResolved { session: resolved }
-                    if resolved == expected => {}
+                    if resolved == *expected => {}
                 _ => {
                     return Err("The daemon did not authenticate the exact canonical chat".into());
                 }
             }
+            let expected = *expected;
             upgrade_recovery = Some((session, expected.clone()));
             AttachRequest::baseline(ClientRequest::ChatAttach { session: expected })
         } else if let Some((source, automatic)) = account_recovery {
@@ -3692,6 +3728,9 @@ impl ClientHandle {
             }
         };
         drop(switch_asked);
+        if exact_session.is_some_and(|expected| expected != session) {
+            return Err("The daemon did not attach the exact published chat".into());
+        }
         if expected_history.is_some_and(|expected| expected != session) {
             return Err("The daemon did not open the exact saved-history reader".into());
         }

@@ -154,6 +154,7 @@ fn a_work_reply_after_the_older_protocol_is_refused() {
         !client.admits_message(&reply(crate::work::Response::WatchingConversation {
             revision: 0,
             pull_requests: Box::new(crate::work::ConversationPullRequests {
+                issues: Vec::new(),
                 generated_at_unix_ms: 0,
                 repository: None,
                 pull_requests: Vec::new(),

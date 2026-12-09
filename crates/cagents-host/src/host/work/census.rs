@@ -8,7 +8,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::private_index::PrivateIndexes;
 use crate::repository::{
     CancellationToken, GitParseError, Oid, ProcessExecutor, RepositoryError, RepositoryService,
     StatusSnapshot, nul_terminated_lines, parse_numstat, parse_status,
@@ -133,26 +132,11 @@ fn ref_batches(refs: &[OsString]) -> impl Iterator<Item = &[OsString]> {
 
 pub(super) struct Census<'a, E> {
     git: &'a RepositoryService<E>,
-    indexes: Option<&'a PrivateIndexes>,
 }
 
 impl<'a, E: ProcessExecutor> Census<'a, E> {
     pub(super) fn new(git: &'a RepositoryService<E>) -> Self {
-        // Tests never write into the user's cache directory.
-        let indexes = if cfg!(test) {
-            None
-        } else {
-            PrivateIndexes::shared()
-        };
-        Self { git, indexes }
-    }
-
-    #[cfg(test)]
-    fn with_indexes(git: &'a RepositoryService<E>, indexes: &'a PrivateIndexes) -> Self {
-        Self {
-            git,
-            indexes: Some(indexes),
-        }
+        Self { git }
     }
 
     /// Every ref matching `patterns` in one process, with its commit time,
@@ -312,25 +296,22 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<StatusSnapshot, RepositoryError> {
-        let copy = self.indexes.and_then(|indexes| indexes.copy(worktree));
-        let query = self.git.query(
-            worktree,
-            [
-                "status",
-                "--porcelain=v2",
-                "--branch",
-                "--no-ahead-behind",
-                "--untracked-files=normal",
-                "--no-renames",
-                "--ignore-submodules=dirty",
-                "-z",
-            ],
-        );
-        match &copy {
-            Some(copy) => query.private_index(copy.path(), true),
-            None => query,
-        }
-        .parse(cancellation, parse_status)
+        self.git
+            .query(
+                worktree,
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--no-ahead-behind",
+                    "--untracked-files=normal",
+                    "--no-renames",
+                    "--ignore-submodules=dirty",
+                    "-z",
+                ],
+            )
+            .private_index(worktree, true)
+            .parse(cancellation, parse_status)
     }
 
     /// Lines the worktree's uncommitted changes to tracked files add and
@@ -343,25 +324,23 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
     ) -> Result<(u64, u64), RepositoryError> {
         // The status poll keeps this copy refreshed, which spares the diff
         // from hashing every racily clean file too.
-        let copy = self.indexes.and_then(|indexes| indexes.copy(worktree));
-        let query = self.git.query(
-            worktree,
-            [
-                "diff",
-                "HEAD",
-                "--numstat",
-                "-z",
-                "--no-renames",
-                "--no-color",
-                "--no-ext-diff",
-                "--ignore-submodules=dirty",
-            ],
-        );
-        let records = match &copy {
-            Some(copy) => query.private_index(copy.path(), false),
-            None => query,
-        }
-        .parse(cancellation, parse_numstat)?;
+        let records = self
+            .git
+            .query(
+                worktree,
+                [
+                    "diff",
+                    "HEAD",
+                    "--numstat",
+                    "-z",
+                    "--no-renames",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--ignore-submodules=dirty",
+                ],
+            )
+            .private_index(worktree, false)
+            .parse(cancellation, parse_numstat)?;
         Ok(records.iter().fold((0, 0), |(added, removed), record| {
             (
                 added + record.added.unwrap_or(0),
@@ -416,7 +395,8 @@ fn malformed(format: &'static str, record: usize, reason: impl Into<String>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::BTreeSet, fs};
+    use crate::repository::PrivateIndexes;
+    use std::{collections::BTreeSet, fs, sync::Arc};
 
     const A: &str = "0123456789012345678901234567890123456789";
     const B: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -891,13 +871,16 @@ mod tests {
         };
         let before = (fs::read(&real).unwrap(), git_directory());
 
-        let service = RepositoryService::system("git");
         let cache = tempfile::tempdir().unwrap();
-        let indexes = PrivateIndexes::at(cache.path()).unwrap();
-        let census = Census::with_indexes(&service, &indexes);
+        let indexes = Arc::new(PrivateIndexes::at(cache.path()).unwrap());
+        let service = RepositoryService::system("git").with_private_indexes(indexes.clone());
+        let census = Census::new(&service);
         let cancellation = CancellationToken::new();
-        let status = census.activity_status(root, &cancellation).unwrap();
-        assert!(status.entries.is_empty(), "{:?}", status.entries);
+        // The first read uses the real index; the second earns a copy.
+        for _ in 0..2 {
+            let status = census.activity_status(root, &cancellation).unwrap();
+            assert!(status.entries.is_empty(), "{:?}", status.entries);
+        }
         let copy = indexes.copy(root).unwrap();
         assert!(
             fs::metadata(copy.path()).unwrap().modified().unwrap() > checkout,

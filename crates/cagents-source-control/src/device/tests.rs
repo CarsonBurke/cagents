@@ -724,3 +724,149 @@ fn a_reviews_commands_are_confined() {
     };
     assert!(DeadlineExecutor::for_request(&review).unwrap().review);
 }
+
+#[test]
+fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_editor() {
+    use cagents::device_service::editor::{Reply as EditorReply, Request as EditorRequest};
+    use cagents::repository::editor_file::{
+        FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest, SaveExpectation,
+    };
+
+    fn ask(request: RepositoryRequest) -> RepositoryReply {
+        let Reply::Repository(encoded) = execute(serde_json::to_string(&request).unwrap()).unwrap()
+        else {
+            panic!("expected a repository reply");
+        };
+        serde_json::from_str(&encoded).unwrap()
+    }
+
+    for write_from_device_files in [false, true] {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let path = PathBuf::from("notes.txt");
+        std::fs::write(root.join(&path), "original").unwrap();
+
+        let RepositoryReply::File(FileReadReply::Part {
+            revision: Some(base),
+            bytes,
+            ..
+        }) = ask(RepositoryRequest::ReadFile(FileReadRequest {
+            worktree: root.clone(),
+            path: path.clone(),
+            offset: 0,
+            expected: None,
+        }))
+        else {
+            panic!("expected the repository editor's exact read");
+        };
+        let request = |content: &str| {
+            RepositoryRequest::WriteFile(FileWriteRequest {
+                worktree: root.clone(),
+                path: path.clone(),
+                expected: SaveExpectation::Observed {
+                    revision: base,
+                    content_hash: Some(*blake3::hash(&bytes).as_bytes()),
+                },
+                content: content.into(),
+            })
+        };
+        let delayed = request("late edit");
+        let committed = std::thread::scope(|scope| {
+            let (release, held) = std::sync::mpsc::channel();
+            let older = scope.spawn(move || {
+                held.recv().unwrap();
+                ask(delayed)
+            });
+            let committed = if write_from_device_files {
+                let EditorReply::Saved(saved) =
+                    cagents::device_service::editor::execute(EditorRequest::Write {
+                        root: root.clone(),
+                        path: path.clone(),
+                        expected: "original".into(),
+                        revision: base,
+                        content: "original".into(),
+                    })
+                    .unwrap()
+                else {
+                    panic!("expected the Device Files save acknowledgment");
+                };
+                saved.revision.unwrap()
+            } else {
+                let RepositoryReply::FileWritten(FileWriteOutcome::SavedObserved {
+                    revision: Some(revision),
+                    ..
+                }) = ask(request("original"))
+                else {
+                    panic!("expected the repository editor's save acknowledgment");
+                };
+                revision
+            };
+            release.send(()).unwrap();
+            assert!(matches!(
+                older.join().unwrap(),
+                RepositoryReply::FileWritten(FileWriteOutcome::Conflict { .. })
+            ));
+            committed
+        });
+        assert_ne!(committed, base);
+        let older_viewer = cagents::device_service::editor::execute(EditorRequest::Write {
+            root: root.clone(),
+            path: path.clone(),
+            expected: "original".into(),
+            revision: base,
+            content: "late Device Files edit".into(),
+        })
+        .unwrap_err();
+        assert!(older_viewer.contains("file changed on the device"));
+        for expected in [
+            SaveExpectation::Any,
+            SaveExpectation::OneOf(vec![*blake3::hash(&bytes).as_bytes()]),
+        ] {
+            let legacy = RepositoryRequest::WriteFile(FileWriteRequest {
+                worktree: root.clone(),
+                path: path.clone(),
+                expected,
+                content: "a save from before revision checks".into(),
+            });
+            let error = execute(serde_json::to_string(&legacy).unwrap()).unwrap_err();
+            assert!(error.contains("Update the window"));
+        }
+        assert_eq!(
+            std::fs::read_to_string(root.join(&path)).unwrap(),
+            "original"
+        );
+
+        // Either editor's acknowledged revision is the one the next read
+        // names, so the next ordinary save from it is accepted.
+        let RepositoryReply::File(FileReadReply::Part {
+            revision: Some(reread),
+            ..
+        }) = ask(RepositoryRequest::ReadFile(FileReadRequest {
+            worktree: root.clone(),
+            path: path.clone(),
+            offset: 0,
+            expected: None,
+        }))
+        else {
+            panic!("expected the repository editor's exact read");
+        };
+        assert_eq!(reread, committed);
+        let RepositoryReply::FileWritten(FileWriteOutcome::SavedObserved {
+            revision: Some(next),
+            ..
+        }) = ask(RepositoryRequest::WriteFile(FileWriteRequest {
+            worktree: root.clone(),
+            path: path.clone(),
+            expected: SaveExpectation::Observed {
+                revision: committed,
+                content_hash: Some(*blake3::hash(b"original").as_bytes()),
+            },
+            content: "next".into(),
+        }))
+        else {
+            panic!("expected the next save over the acknowledged revision");
+        };
+        assert_ne!(next, committed);
+        assert_eq!(std::fs::read_to_string(root.join(&path)).unwrap(), "next");
+    }
+}

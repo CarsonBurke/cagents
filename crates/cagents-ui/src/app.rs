@@ -3843,7 +3843,7 @@ fn changes_attention_scope(message: &Message) -> bool {
 /// Their handlers change nothing a workspace projection reads.
 fn repaint_tick(message: &Message) -> bool {
     match message {
-        Message::ChatUi(chat_ui::Action::Tick) => true,
+        Message::ChatUi(chat_ui::Action::Tick | chat_ui::Action::RelabelTimes) => true,
         #[cfg(feature = "integrated-browser")]
         Message::BrowserProgressTick => true,
         _ => false,
@@ -4194,6 +4194,8 @@ pub enum Message {
     /// The timer armed for this instant to look again for terminals that
     /// could not reach their daemon fired (see `terminal_rejoin`).
     TerminalRejoinDue(Instant),
+    /// The reader asked a lost terminal's pane to look again now.
+    TerminalRejoinNow(CardId),
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
     },
@@ -6230,6 +6232,16 @@ impl Cagents {
                     }
                 }
                 CardKind::Chat(session) => {
+                    if self.is_saved_history_reader(card.id, &session) {
+                        // `saved_history_connection` decides whether this
+                        // restore may recreate the reader or only attach.
+                        repository_tasks.push(self.open_chat(
+                            card.id,
+                            session,
+                            crate::chat::Intent::Restore,
+                        ));
+                        continue;
+                    }
                     if (self.shared_views.attached.contains(&card.id)
                         && !self.durable.local_only_cards.contains(&card.id))
                         || self.durable.pending_chat_admissions.get(&card.id) == Some(&session)
@@ -11006,6 +11018,16 @@ impl Cagents {
     /// reaches those at input rate.
     fn key_event(&mut self, event: keyboard::Event, captured: bool) -> (Task<Message>, Projection) {
         self.held_key.note(&event);
+        // The palette's search field marks the Enter it answers just before
+        // that press arrives here; whatever answers the press spends the
+        // mark, so no later Enter, such as a focused row's, inherits it.
+        let palette_field_entered = matches!(
+            event,
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                ..
+            }
+        ) && self.palette.take_query_entered();
         // A surface answered this Escape before the window saw it: running
         // the chain too would answer it twice, such as by closing the menu
         // whose question an account popover withdrew, or the Files dialog
@@ -11065,17 +11087,20 @@ impl Cagents {
         }
         if self.note_typing(&event) {
             let read = self.acknowledge_active_pane();
-            let (task, _) = self.answer_key(event, captured);
+            let (task, _) = self.answer_key(event, captured, palette_field_entered);
             return (Task::batch([read, task]), Projection::Full);
         }
-        self.answer_key(event, captured)
+        self.answer_key(event, captured, palette_field_entered)
     }
 
     /// Answers a key that no dialog took first; see [`Self::key_event`].
+    /// `palette_field_entered` when the widget that captured it was the
+    /// palette's search field, which leaves Enter to the palette.
     fn answer_key(
         &mut self,
         event: keyboard::Event,
         captured: bool,
+        palette_field_entered: bool,
     ) -> (Task<Message>, Projection) {
         // Letting go of a dictation shortcut held down ends push-to-talk,
         // whatever has the keyboard now.
@@ -11140,7 +11165,9 @@ impl Cagents {
         }
         // Modal key capture must not swallow the modifier release
         // that commits an already active navigation cycle.
-        if let Some(answer) = self.palette_key_event_captured(&event, captured) {
+        if let Some(answer) =
+            self.palette_key_event_captured(&event, captured && !palette_field_entered)
+        {
             return answer;
         }
         if self.chrome_ui.workspace_preview.is_some() {
@@ -13413,8 +13440,9 @@ impl Cagents {
                 .expect("an unreachable agent's card has its own state"),
             // Retry could only fail the same way while nothing answers; the
             // window's banner says once what can't be reached.
-            Some(CardRuntime::Failed(_)) if self.terminal_waits_to_rejoin(id) => {
-                self.terminal_rejoin_view()
+            Some(CardRuntime::Failed(_)) if self.terminal_rejoin_state(id).is_some() => {
+                let state = self.terminal_rejoin_state(id).expect("checked above");
+                self.terminal_rejoin_view(id, state)
             }
             Some(CardRuntime::Failed(message)) => widget::container(
                 widget::container(
@@ -13435,7 +13463,9 @@ impl Cagents {
                             },
                             design::title(if let Some((title, _)) = self.update_restore_wait(id) {
                                 std::borrow::Cow::Borrowed(title)
-                            } else if self.reopen_failed(id) {
+                            } else if self.reopen_failed(id)
+                                || self.missing_transcript_diagnostic(id).is_some()
+                            {
                                 std::borrow::Cow::Borrowed("Couldn't reopen this conversation")
                             } else if self.terminal_creation_failed(id) {
                                 terminal_failure::creation_title(None)
@@ -13465,15 +13495,16 @@ impl Cagents {
                             std::borrow::Cow::Owned(sentence)
                         } else if let Some(blocked) = self.blocked_failure(id) {
                             std::borrow::Cow::Borrowed(blocked.reopen.headline())
-                        } else if self.chat_capacity_guidance(id).is_some() {
-                            // Its guidance below says what to do next.
+                        } else if self.chat_capacity_guidance(id).is_some()
+                            || crate::chat::failure::missing_claude_transcript_details(message.message()).is_some()
+                        {
                             std::borrow::Cow::Borrowed(crate::chat::failure::headline(message.message()))
                         } else { std::borrow::Cow::Borrowed(message.message()) })
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .width(Length::Fill)
                             .into(),
-                        if self.blocked_failure_source(id).is_some() {
-                            self.blocked_failure_diagnostics(id)
+                        if self.blocked_details_source(id).is_some() {
+                            self.chat_start_diagnostics(id)
                         } else if matches!(message, terminal_failure::Failure::Terminal(_)) {
                             widget::column::with_children(vec![
                                 self.terminal_diagnostic_summary(id),
@@ -19499,8 +19530,11 @@ impl Cagents {
             Message::Phone(action) => self.update_phone(action),
             Message::Palette(action) => {
                 // Typing a query narrows the palette's own list, which only
-                // its view reads.
-                if matches!(action, palette_ui::Action::Query(_))
+                // its view reads; Enter in its field only marks the press.
+                if matches!(
+                    action,
+                    palette_ui::Action::Query(_) | palette_ui::Action::QueryEntered
+                )
                     && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -19594,6 +19628,7 @@ impl Cagents {
                 result,
             } => self.terminal_rejoined(card, terminal, result),
             Message::TerminalRejoinDue(due) => self.terminal_rejoin_due(due),
+            Message::TerminalRejoinNow(card) => self.rejoin_terminal_now(card),
             Message::RestoredAgentAttached {
                 card,
                 terminal,
@@ -21980,8 +22015,11 @@ impl Cagents {
                 // A device that answers again has its lost projects read now,
                 // rather than at the probe's next turn.
                 if answered_again {
-                    self.device_ui.probe.answered(Instant::now());
+                    self.device_ui.probe.returned(Instant::now());
                 }
+                // A project that lost its connection waits on the outage the
+                // banner now names, rather than offering Try again.
+                self.show_projects_awaiting_device();
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
                 let reattach = self.chat_daemon_health_changed(Instant::now());

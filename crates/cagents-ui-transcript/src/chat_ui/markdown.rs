@@ -25,7 +25,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 use super::{math, pull_request_links};
-use crate::ui_controls::WorktreePullRequestState;
+use crate::ui_controls::ReferenceState;
 use cosmic::iced::widget::{span, text};
 use cosmic::iced::{Font, font};
 pub use cosmic::widget::markdown::{HeadingLevel, Settings, Style};
@@ -802,7 +802,7 @@ struct Run {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Inline {
     /// The room the link's state glyph is drawn in, when its state is known.
-    Glyph(WorktreePullRequestState),
+    Glyph(ReferenceState),
     /// The reference and title that stand for the address.
     Label,
     /// A formula, drawn typeset in a box as wide as it is. The run's text is
@@ -878,7 +878,7 @@ impl Delimiters {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Inlines {
     /// The span each glyph is drawn over, in span order.
-    pub glyphs: Box<[(usize, WorktreePullRequestState)]>,
+    pub glyphs: Box<[(usize, ReferenceState)]>,
     /// Shown text that copies as something else, in text order: a label
     /// copies as what the source wrote, its address or its reference, and a
     /// glyph's room as nothing.
@@ -1328,7 +1328,7 @@ impl Text {
             (run.end, &run.link, strikethrough, strong, emphasis, code).hash(state);
             match run.inline {
                 None => 0u8.hash(state),
-                Some(Inline::Glyph(glyph)) => (1u8, std::mem::discriminant(&glyph)).hash(state),
+                Some(Inline::Glyph(glyph)) => (1u8, glyph).hash(state),
                 Some(Inline::Label) => 2u8.hash(state),
                 Some(Inline::Math { delimiters }) => {
                     (3u8, std::mem::discriminant(&delimiters)).hash(state)
@@ -2096,7 +2096,7 @@ fn with_formulas(
 struct Relabelled {
     text: String,
     runs: Vec<Run>,
-    glyphs: Vec<(usize, WorktreePullRequestState)>,
+    glyphs: Vec<(usize, ReferenceState)>,
     copies: Vec<(Range<usize>, Uri)>,
     tips: Vec<(Range<usize>, Arc<pull_request_links::LinkTip>)>,
 }

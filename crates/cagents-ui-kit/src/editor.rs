@@ -261,7 +261,9 @@ pub enum ReadOrigin {
     Local(std::sync::Arc<Root>),
     /// A device window's worktree, which its device read and holds a save
     /// to; nothing on this computer stands for it.
-    Device,
+    Device {
+        revision: Option<crate::fs_safety::FileRevision>,
+    },
 }
 
 /// A completed read from one original physical scope. Only the worker can
@@ -299,11 +301,18 @@ impl FileRead {
     }
 
     /// A read a device answered for `worktree`, on that device.
-    pub(crate) fn from_device(worktree: &Path, result: Result<LoadedFile, FileIoError>) -> Self {
+    pub(crate) fn from_device(
+        worktree: &Path,
+        result: Result<(LoadedFile, Option<crate::fs_safety::FileRevision>), FileIoError>,
+    ) -> Self {
+        let (result, revision) = match result {
+            Ok((file, revision)) => (Ok(file), revision),
+            Err(error) => (Err(error), None),
+        };
         Self {
             watch_revision: None,
             worktree: worktree.to_owned(),
-            origin: ReadOrigin::Device,
+            origin: ReadOrigin::Device { revision },
             result,
         }
     }
