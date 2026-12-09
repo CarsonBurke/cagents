@@ -573,16 +573,29 @@ impl Registry {
     pub(crate) fn pending_message_lineages(
         &self,
     ) -> Result<std::collections::BTreeSet<Lineage>, String> {
+        self.pending_message_lineages_with_exact(false)
+    }
+
+    pub(crate) fn pending_message_lineages_including_exact(
+        &self,
+    ) -> Result<std::collections::BTreeSet<Lineage>, String> {
+        self.pending_message_lineages_with_exact(true)
+    }
+
+    fn pending_message_lineages_with_exact(
+        &self,
+        include_exact: bool,
+    ) -> Result<std::collections::BTreeSet<Lineage>, String> {
         let mut query = self
             .db
             .prepare_cached(
                 "SELECT DISTINCT recipient_lineage FROM messages INDEXED BY messages_pending
                  WHERE state = 'pending' AND recipient_lineage IS NOT NULL
-                   AND exact_recipient IS NULL",
+                   AND (?1 OR exact_recipient IS NULL)",
             )
             .map_err(|e| e.to_string())?;
         query
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([include_exact], |row| row.get::<_, String>(0))
             .map_err(|e| e.to_string())?
             .map(|row| {
                 Ok(Lineage(
@@ -1284,6 +1297,13 @@ mod tests {
         let feedback = message(Party::user(), party(lineage), 1);
         let ordinary = message(Party::user(), party(lineage), 2);
         store.post_exact_user_message(&feedback, exact).unwrap();
+        assert!(!store.pending_message_lineages().unwrap().contains(&lineage));
+        assert!(
+            store
+                .pending_message_lineages_including_exact()
+                .unwrap()
+                .contains(&lineage)
+        );
         store.post_exact_user_message(&feedback, exact).unwrap();
         store.post_message(&ordinary).unwrap();
         let query = Inbox {

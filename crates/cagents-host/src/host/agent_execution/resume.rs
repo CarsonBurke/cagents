@@ -979,6 +979,7 @@ pub(super) fn reopen(
     };
     if stopped_without_pane
         && saved.owns_codex_listener()
+        && !saved.native_continuity.retains_provider()
         && saved.proof.as_ref() != Some(&proof)
         && let Some(agent) = bound
     {

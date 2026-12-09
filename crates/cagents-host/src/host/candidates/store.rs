@@ -94,6 +94,19 @@ impl Store {
         Ok(Self(db))
     }
 
+    pub(super) fn author_lineages(&self) -> Result<std::collections::BTreeSet<String>> {
+        self.0
+            .prepare(
+                "SELECT DISTINCT json_extract(record, '$.author.lineage') FROM candidates
+             WHERE json_extract(record, '$.author.lineage') IS NOT NULL",
+            )
+            .map_err(database)?
+            .query_map([], |row| row.get(0))
+            .map_err(database)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(database)
+    }
+
     pub(super) fn candidate(&self, id: CandidateId) -> Result<Candidate> {
         candidate(&self.0, id)
     }
