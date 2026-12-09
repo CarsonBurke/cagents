@@ -6066,6 +6066,74 @@ fn named_device_terminal_recovery_replays_once_and_binds_both_reads_to_its_worke
 }
 
 #[test]
+fn a_device_reads_its_stored_image_in_parts_and_says_which_refusal_kept_one() {
+    use crate::{
+        chat::attachment_assets::ReadErrorKind,
+        control::ControlClient,
+        device_service::stored_image::{Part, Request},
+    };
+
+    let (_proof, host) = panic_test_host("device-stored-image");
+    // The store is this thread's, so the daemon serves here and the window
+    // asks from another thread.
+    crate::chat::attachment_assets::with_test_image(|image| {
+        let reference = image.reference.unwrap();
+        let stored = std::fs::read(&image.path).unwrap();
+        let (client, peer) = UnixStream::pair().unwrap();
+        let window = thread::spawn(move || {
+            let mut client = ControlClient::from_stream(client).unwrap();
+            let mut read = |reference: &crate::chat::ImageReference, offset| {
+                client
+                    .read_image_asset(Request {
+                        reference: reference.clone(),
+                        offset,
+                    })
+                    .unwrap()
+                    .expect("the daemon reads stored images in parts")
+            };
+            let total = stored.len() as u64;
+            assert_eq!(
+                read(&reference, 0),
+                Ok(Part {
+                    total,
+                    bytes: stored.clone(),
+                })
+            );
+            assert_eq!(
+                read(&reference, 5),
+                Ok(Part {
+                    total,
+                    bytes: stored[5..].to_vec(),
+                })
+            );
+            let mut gone = reference.clone();
+            gone.id = uuid::Uuid::new_v4();
+            let missing = read(&gone, 0).unwrap_err();
+            assert_eq!(missing.kind, ReadErrorKind::Missing);
+            let mut foreign = reference.clone();
+            foreign.device = uuid::Uuid::new_v4();
+            assert_eq!(read(&foreign, 0).unwrap_err().kind, ReadErrorKind::Foreign);
+            // The baseline read words the same refusal for an older window.
+            let error = client
+                .device_operation(crate::device_service::Operation::ReadImageAsset {
+                    reference: gone,
+                })
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                crate::control::ControlError::Remote {
+                    code: ProtocolErrorCode::InvalidRequest,
+                    message,
+                    ..
+                } if message == missing.to_string()
+            ));
+        });
+        serve(peer, 1, Arc::clone(&host));
+        window.join().unwrap();
+    });
+}
+
+#[test]
 fn a_newer_device_save_of_the_original_bytes_fences_an_unadmitted_write() {
     use crate::{control::ControlClient, device_service::editor};
 

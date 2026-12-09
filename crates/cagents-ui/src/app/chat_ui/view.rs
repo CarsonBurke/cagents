@@ -4064,6 +4064,7 @@ impl Runtime {
                 cached.image_source.is_some(),
                 cached.image_wait.is_some(),
                 cached.image_unavailable,
+                cached.image_unreadable,
                 self.preview_requested(item),
             )
                 .hash(&mut revision);
@@ -8033,6 +8034,7 @@ impl Runtime {
                     self.preview_requested(item),
                     cached.image_wait.is_some(),
                     cached.image_unavailable,
+                    cached.image_unreadable,
                 )
             })
             .hash(hasher);

@@ -178,6 +178,14 @@ impl Runtime {
                     Some(Action::OpenImage(self.target, owner.clone())),
                     label.clone(),
                 ),
+                // Its stored copy was read; only drawing it here failed, so
+                // the tile opens the viewer, which offers another app and
+                // keeps the gallery's arrows.
+                Some((cached, None)) if super::openable(item, cached) => (
+                    design::caption("Preview unavailable").into(),
+                    Some(Action::OpenImage(self.target, owner.clone())),
+                    cached.image_error.clone().unwrap_or_else(|| label.clone()),
+                ),
                 Some((cached, None)) if cached.image_unavailable => (
                     design::caption("Preview unavailable").into(),
                     None,
