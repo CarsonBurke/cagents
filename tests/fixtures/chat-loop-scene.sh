@@ -93,6 +93,8 @@ frames <<EOF
 {"type":"user","uuid":"loop-cron-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cron_@TURN@","content":"Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days."}]},"tool_use_result":{"id":"4cdd16d5","humanSchedule":"Every 10 minutes","recurring":true,"durable":false,"nextFireAt":$(next_ten)}}
 EOF
 reply "I'll check the CI run every 10 minutes and fix what fails."
+# The fixture holds a conversation's first turn until this many seconds pass.
+printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
 
 "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
 sleep 2
@@ -111,7 +113,8 @@ for _ in $(seq 20); do
     [ -n "$row" ] || continue
     "$ne" drive click "$row" >/dev/null 2>&1
     sleep 3
-    "$ne" drive observe 2>/dev/null | grep -qE 'fix what fails|every 10 minutes' || continue
+    # The reply, which the sidebar row's title does not share.
+    "$ne" drive observe 2>/dev/null | grep -qE 'check the CI run|the CI run every' || continue
     opened=1
     break
 done
