@@ -39,11 +39,13 @@ fixture=$CAGENTS_EVIDENCE_TASK/fixture
 config=$fixture/home/.claude
 
 log() { printf '== %s %s\n' "$(date +%T)" "$*"; }
-# The centre of the last observed text run matching the extended regular
-# expression $1, as X,Y.
+# The centre of the last observed target matching the extended regular
+# expression $1, as X,Y: an accessible name ([aN]) or a run of text read from
+# the screen ([tN]).
 locate() {
-    "$ne" drive observe 2>/dev/null | grep -E -- "$1" | tail -1 |
-        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
+    "$ne" drive observe 2>/dev/null |
+        sed -nE 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+) +(.*)$/\1 \2 \3 \4 \5/p' |
+        grep -E -- "$1" | tail -1 |
         awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
 }
 shot() {
@@ -73,7 +75,7 @@ press() {
 }
 send() {
     local at
-    at=$(locate 'Message')
+    at=$(locate 'Message \[entry\]')
     [ -n "$at" ] || { log "no composer"; return 1; }
     "$ne" drive click "$at" >/dev/null 2>&1
     "$ne" drive type "$1" >/dev/null
@@ -107,9 +109,7 @@ opened=
 for _ in $(seq 20); do
     sleep 4
     "$ne" drive hover 1,1 >/dev/null 2>&1
-    row=$("$ne" drive observe 2>/dev/null | grep -E 'New channel|Check CI' | head -1 |
-        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
-        awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
+    row=$(locate 'Open channel Check CI')
     [ -n "$row" ] || continue
     "$ne" drive click "$row" >/dev/null 2>&1
     sleep 3
@@ -124,8 +124,14 @@ if [ -z "$opened" ]; then
     exit 1
 fi
 
+# The inspector leaves the chat a narrow pane; without it the footer has
+# room to say what is scheduled.
+if "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
+    "$ne" drive key alt+i >/dev/null 2>&1
+    sleep 2
+fi
 shot loop-footer
-press 'Every 10 min' && wait_for 'Scheduled' 10
+press 'Scheduled: ' && wait_for 'turns by itself' 10
 shot loop-details
 "$ne" drive key Escape >/dev/null 2>&1
 sleep 1
@@ -138,7 +144,7 @@ reply "I'll look at the release build again in 20 minutes."
 send 'Also keep an eye on the release build.'
 wait_for 'release build again' 30
 shot loop-several
-press 'scheduled' && wait_for 'Stop all' 10
+press 'Scheduled: ' && wait_for 'Stop all' 10
 shot loop-several-details
 
 frames <<'EOF'
