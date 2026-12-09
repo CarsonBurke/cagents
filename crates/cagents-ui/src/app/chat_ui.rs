@@ -23242,6 +23242,15 @@ impl Cagents {
             Action::FailureCopied(target, key, request, result) => {
                 return self.finish_failure_copy(target, key, request, result);
             }
+            // PROTOTYPE: the inspector's Subagents section stands in for the
+            // chooser.
+            Action::SubagentChooser(target, _) | Action::SubagentPicker(target, true) => {
+                return self.reveal_context_section(
+                    target.card,
+                    super::context_sections::Section::Subagents,
+                );
+            }
+            #[allow(unreachable_patterns)]
             Action::SubagentChooser(target, section) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     // Pressed again on the section it opened on, the chooser

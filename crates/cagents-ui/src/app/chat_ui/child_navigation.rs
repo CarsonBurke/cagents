@@ -1,6 +1,7 @@
 //! Named child tabs, working first, with a searchable chooser for the rest.
 use super::*;
 
+mod inspector_section;
 mod reveal;
 
 /// Where the chooser lists a child: what asks something of the reader first,
@@ -210,37 +211,14 @@ fn live_tabs<'a>(
     selected: Option<&str>,
     focused: Option<&str>,
 ) -> Vec<&'a chat::Subagent> {
-    // Each rank needs at most one strip's prefix. Never allocate or sort a
-    // reference for every child just to mount a bounded row of native tabs.
-    let mut groups: [Vec<_>; FINISHED as usize] = std::array::from_fn(|_| Vec::new());
-    let mut pins = [None, None];
+    // PROTOTYPE: the inspector's Subagents section lists every child, so the
+    // strip keeps only the shown or focused one beside Main.
+    let mut rows: Vec<(usize, &chat::Subagent)> = Vec::with_capacity(2);
     for (index, child) in children.iter().enumerate() {
-        let row = (index, child);
-        if let Some(group) = groups.get_mut(usize::from(rank(child)))
-            && group.len() < MAX_DIRECT_TABS
-        {
-            group.push(row);
-        }
-        for (pin, identity) in pins.iter_mut().zip([selected, focused]) {
-            if pin.is_none() && identity == Some(child.id.as_str()) {
-                *pin = Some(row);
-            }
+        if [selected, focused].contains(&Some(child.id.as_str())) {
+            rows.push((index, child));
         }
     }
-    let mut rows = Vec::with_capacity(MAX_DIRECT_TABS + 2);
-    let mut remaining = MAX_DIRECT_TABS;
-    for group in groups {
-        let count = remaining.min(group.len());
-        rows.extend(group.into_iter().take(count));
-        remaining -= count;
-    }
-    for pin in pins.into_iter().flatten() {
-        if !rows.iter().any(|(index, _)| *index == pin.0) {
-            rows.push(pin);
-        }
-    }
-    // Only the bounded strip is sorted. Source indices retain the provider's
-    // order within each status group, including selected/focused pins.
     rows.sort_unstable_by_key(|(index, child)| (rank(child), *index));
     rows.into_iter().map(|(_, child)| child).collect()
 }
@@ -903,6 +881,7 @@ impl Runtime {
         // A finished child the pointer holds in the strip is counted there,
         // by its tab, rather than again in the finished control.
         let finished_tabs = shown.iter().filter(|child| finished(child)).count();
+        let tabbed: Vec<String> = shown.iter().map(|child| child.id.clone()).collect();
         let identities: HashMap<_, _> = shown
             .iter()
             .map(|child| (child_key(&child.id), child.id.clone()))
@@ -1000,59 +979,51 @@ impl Runtime {
             card_control_id(target.card, STOP_CONTROL),
         );
 
+        // PROTOTYPE: one control in place of the chooser and the finished
+        // fold. It says how many subagents there are, marked by the most
+        // pressing state among them, and opens the inspector's Subagents
+        // section.
         let working = self.snapshot.subagent_activity().working;
         let attention = children
             .iter()
             .filter(|child| needs_attention(child))
             .count();
-        // The strip's marks say each child's state; the chooser's name keeps
-        // the totals for children scrolled past the strip's edge.
-        let trigger = widget::button::custom(crate::ui_controls::passive_icon(
-            Icon::ChevronDown,
-            design::COMPACT_ICON_SIZE,
-        ))
-        .name(format!(
-            "All subagents: {} total, {working} working, {attention} need attention",
-            children.len()
-        ))
-        .id(card_control_id(target.card, PICKER_TOGGLE))
-        .padding([space::XS, space::S])
-        .class(crate::ui_controls::control_style(
-            self.child_picker.is_some(),
-            None,
-        ))
-        .on_press(action(Action::SubagentPicker(
-            target,
-            self.child_picker.is_none(),
-        )));
-
-        // Finished children share one control that opens the chooser on
-        // them, so finished work stays reachable without crowding the strip.
-        let done = children.iter().filter(|child| finished(child)).count() - finished_tabs;
-        let done = (done > 0).then(|| {
-            crate::ui_controls::quiet_tab(
-                crate::ui_controls::QuietTab {
-                    label: format!("{done} finished").into(),
-                    limit: None,
-                    suffix: None,
-                    description: format!(
-                        "Choose from {done} finished {}",
-                        if done == 1 { "subagent" } else { "subagents" }
-                    )
-                    .into(),
-                    // A toggle like the chooser's own, so never the selected
-                    // tab, which would take its press away; the chooser's
-                    // filter row says what it shows.
-                    selected: false,
-                    id: Some(card_control_id(target.card, FINISHED_CONTROL)),
-                    on_press: Some(action(Action::SubagentChooser(target, Section::Finished))),
-                },
-                Some(crate::ui_controls::passive_icon(
-                    Icon::Check,
-                    design::COMPACT_ICON_SIZE,
-                )),
-            )
-        });
+        let urgent = children
+            .iter()
+            .filter(|child| !tabbed.contains(&child.id))
+            .min_by_key(|child| match rank(child) {
+                1 | 2 => 0,
+                0 => 1,
+                other => other,
+            });
+        let mut summary = format!(
+            "{} subagent{}",
+            children.len(),
+            if children.len() == 1 { "" } else { "s" }
+        );
+        if attention > 0 {
+            summary = format!("{summary} · {attention} need you");
+        } else if working > 0 {
+            summary = format!("{summary} · {working} working");
+        }
+        let trigger = crate::ui_controls::quiet_tab(
+            crate::ui_controls::QuietTab {
+                label: summary.into(),
+                limit: None,
+                suffix: None,
+                description: format!(
+                    "Show all subagents in the inspector: {} total, {working} working, {attention} need attention",
+                    children.len()
+                )
+                .into(),
+                selected: false,
+                id: Some(card_control_id(target.card, PICKER_TOGGLE)),
+                on_press: Some(action(Action::SubagentPicker(target, true))),
+            },
+            urgent.map(|child| status_mark(child, self.session.launch.provider)),
+        );
+        let _ = finished_tabs;
+        let done: Option<Element<'_, Message>> = None;
 
         let (glyph, description) = match self.main_tab_state() {
             Some((glyph, label)) => (Some(glyph), format!("Main conversation: {label}").into()),
@@ -1091,7 +1062,7 @@ impl Runtime {
                 )),
             ])
             .push_maybe(done)
-            .push(crate::interaction::tooltip(trigger, "All subagents"))
+            .push(trigger)
             .spacing(space::XS)
             .align_y(Alignment::Center),
         )

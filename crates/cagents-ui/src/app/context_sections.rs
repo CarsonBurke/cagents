@@ -26,6 +26,8 @@ use crate::ui_controls::CountTone;
 /// One of the context inspector's sections, in the order they stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Section {
+    /// PROTOTYPE: the inspected conversation's subagents.
+    Subagents,
     /// The pull requests and worktrees the inspected conversation worked on.
     Work,
     /// The pull requests the inspected conversation only mentioned.
@@ -70,6 +72,9 @@ impl WorkspaceView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Sections {
+    subagents: bool,
+    /// PROTOTYPE: whether the Subagents section lists finished children.
+    pub subagents_finished: bool,
     #[serde(alias = "pull_requests")]
     work: bool,
     mentioned: bool,
@@ -84,6 +89,8 @@ impl Default for Sections {
     /// and files are a click away rather than a tall tree beneath it.
     fn default() -> Self {
         Self {
+            subagents: true,
+            subagents_finished: false,
             work: true,
             mentioned: false,
             workspace: false,
@@ -97,6 +104,7 @@ impl Default for Sections {
 impl Sections {
     pub fn is_open(self, section: Section) -> bool {
         match section {
+            Section::Subagents => self.subagents,
             Section::Work => self.work,
             Section::Mentioned => self.mentioned,
             Section::Workspace => self.workspace,
@@ -107,6 +115,7 @@ impl Sections {
 
     pub fn set_open(&mut self, section: Section, open: bool) {
         *match section {
+            Section::Subagents => &mut self.subagents,
             Section::Work => &mut self.work,
             Section::Mentioned => &mut self.mentioned,
             Section::Workspace => &mut self.workspace,
@@ -121,6 +130,8 @@ pub enum Action {
     Toggle(Section),
     /// Choose the workspace section's view, expanding it.
     Show(WorkspaceView),
+    /// PROTOTYPE: show or hide the Subagents section's finished children.
+    ToggleFinishedSubagents,
 }
 
 /// The space between an expanded section and the header after it, in place
@@ -145,6 +156,9 @@ struct Pane<'a> {
     /// What the section is about, after its title: the work whose changes
     /// or files it shows, and its glyph.
     scope: Option<(widget::icon::Handle, String)>,
+    /// PROTOTYPE: a muted note after the count, such as what the Subagents
+    /// section's children are doing.
+    note: Option<String>,
     /// Spoken after the title, for what the count and its tone mean.
     description: Option<String>,
     controls: Vec<Element<'a, Message>>,
@@ -203,6 +217,11 @@ impl Cagents {
                 let open = !self.context_sections.is_open(section);
                 self.context_sections.set_open(section, open);
             }
+            Action::ToggleFinishedSubagents => {
+                self.context_sections.subagents_finished =
+                    !self.context_sections.subagents_finished;
+                return self.save_settings_task(false);
+            }
             Action::Show(view) => {
                 if view == WorkspaceView::SourceControl && self.active_folder_scope() {
                     return Task::none();
@@ -241,7 +260,8 @@ impl Cagents {
     /// Mentioned are present only while they have something to list, so
     /// their coming and going moves nothing else in the order.
     fn context_panes(&self, card: CardId) -> Vec<Pane<'_>> {
-        let mut panes = Vec::with_capacity(6);
+        let mut panes = Vec::with_capacity(7);
+        panes.extend(self.subagents_pane(card));
         let work = self.work_summary(card);
         if self.work_shown(card, &work) {
             panes.push(self.work_pane(card, &work));
@@ -285,6 +305,7 @@ impl Cagents {
                 spoken,
                 count,
                 scope,
+                note,
                 description,
                 controls,
                 body,
@@ -299,6 +320,7 @@ impl Cagents {
                 spoken,
                 count,
                 scope,
+                note,
                 description,
                 controls,
                 open,
@@ -361,6 +383,7 @@ impl Cagents {
         spoken: Option<String>,
         count: Option<Count>,
         scope: Option<(widget::icon::Handle, String)>,
+        note: Option<String>,
         description: Option<String>,
         controls: Vec<Element<'a, Message>>,
         open: bool,
@@ -400,6 +423,14 @@ impl Cagents {
                 .align_y(Alignment::Center)
                 .width(Length::Fill)
                 .into(),
+            );
+        }
+        if let Some(note) = note {
+            label.push(
+                crate::ui_controls::FadeText::caption(note)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill)
+                    .into(),
             );
         }
         // Mentioned is secondary to the work above it, so it folds to one
@@ -483,6 +514,43 @@ impl Cagents {
         .into()
     }
 
+    /// PROTOTYPE: `card`'s Subagents section, while its conversation has
+    /// any. Its header counts them, toned by the most pressing, and says how
+    /// many need the reader and how many work, so it reads folded.
+    fn subagents_pane(&self, card: CardId) -> Option<Pane<'_>> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let summary = runtime.inspector_subagent_summary()?;
+        let open = self.context_sections.is_open(Section::Subagents);
+        let tone = if summary.failed {
+            CountTone::Danger
+        } else if summary.attention > 0 {
+            CountTone::Warning
+        } else {
+            CountTone::Neutral
+        };
+        Some(Pane {
+            section: Section::Subagents,
+            title: "Subagents".into(),
+            tip: None,
+            spoken: None,
+            count: Some((summary.total.to_string(), tone)),
+            scope: None,
+            note: summary.note(),
+            description: Some(summary.spoken()),
+            controls: Vec::new(),
+            body: open.then(|| {
+                runtime.inspector_subagents(
+                    !self.modal_is_open(),
+                    self.context_sections.subagents_finished,
+                    Message::ContextSection(Action::ToggleFinishedSubagents),
+                )
+            }),
+            footer: None,
+        })
+    }
+
     /// `card`'s Work section, which [`Self::work_shown`] includes only once
     /// its conversation's list holds work.
     fn work_pane(&self, card: CardId, work: &pull_request_ui::WorkSummary) -> Pane<'_> {
@@ -495,6 +563,7 @@ impl Cagents {
             spoken: None,
             count: (count > 0).then(|| (count.to_string(), CountTone::Neutral)),
             scope: None,
+            note: None,
             description: None,
             controls: Vec::new(),
             body: open.then(|| self.work_section(card, work)),
@@ -513,6 +582,7 @@ impl Cagents {
             spoken: None,
             count: Some((count.to_string(), CountTone::Neutral)),
             scope: None,
+            note: None,
             description: Some(format!(
                 "{count} mentioned pull request{}",
                 if count == 1 { "" } else { "s" }
@@ -655,6 +725,7 @@ impl Cagents {
             spoken,
             count,
             scope: header,
+            note: None,
             description,
             controls,
             body,
@@ -883,6 +954,7 @@ impl Cagents {
                 spoken: None,
                 count: (count > 0).then(|| (count.to_string(), tone)),
                 scope: None,
+                note: None,
                 description: None,
                 // A request's failure notice lingers until it is dismissed.
                 controls: lsp
@@ -906,6 +978,7 @@ impl Cagents {
                 // Folded, "0" is how the header says the request found none.
                 count: Some((locations.len().to_string(), CountTone::Neutral)),
                 scope: None,
+                note: None,
                 description: None,
                 controls: vec![dismiss()],
                 body: open.then(|| {
