@@ -208,6 +208,9 @@ pub(super) enum EditError {
         "The project was closed again or its registry changed. Open the project again to confirm."
     )]
     ProjectCloseChanged,
+    /// The requester hung up before the registry applied its project open.
+    #[error("The project open was withdrawn before the registry applied it.")]
+    ProjectOpenWithdrawn,
     #[error("{0}")]
     ChangeRefused(String),
     #[error("{0}")]
@@ -223,6 +226,18 @@ impl From<String> for EditError {
 impl From<EditError> for String {
     fn from(error: EditError) -> Self {
         error.to_string()
+    }
+}
+
+/// Checked inside the write transaction, so a withdrawal it sees leaves no
+/// trace, and one after it finds the project already applied.
+fn unless_withdrawn(
+    withdrawn: impl FnOnce() -> bool,
+) -> Result<((), bool, Option<ChatSourceEdit<'static>>), EditError> {
+    if withdrawn() {
+        Err(EditError::ProjectOpenWithdrawn)
+    } else {
+        Ok(((), false, None))
     }
 }
 
@@ -784,17 +799,20 @@ impl Registry {
         )
     }
 
+    /// Reopens a project through the close its requester observed, unless
+    /// the requester withdrew the open first.
     pub(super) fn apply_observed_project_reopen(
         &mut self,
         edit: &ModelEdit,
         observed: crate::workspace_model::ProjectCloseObservation,
+        withdrawn: impl FnOnce() -> bool,
     ) -> Result<DeltaApplied, EditError> {
         debug_assert!(matches!(edit, ModelEdit::ReopenProject { .. }));
         self.commit_delta(
             edit,
             None,
             Some(observed),
-            |_, _| Ok(((), false, None)),
+            |_, _| unless_withdrawn(withdrawn),
             true,
         )
     }
@@ -2613,7 +2631,7 @@ mod tests {
             through: first.sequence,
         };
         let checked = |registry: &mut Registry, observation| {
-            registry.apply_observed_project_reopen(&reopen, observation)
+            registry.apply_observed_project_reopen(&reopen, observation, || false)
         };
         registry.apply(&open("/unrelated")).unwrap();
         assert!(!registry.apply(&close).unwrap().changed);

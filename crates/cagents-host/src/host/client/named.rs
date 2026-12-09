@@ -422,7 +422,13 @@ fn reopen_observed_project(
         return Err(WireFailure::Abandoned.reply());
     }
     let receipt = super::super::workspace::reopen_observed_project(
-        host, client, repository, name, kind, observed,
+        host,
+        client,
+        repository,
+        name,
+        kind,
+        observed,
+        || request_abandoned(stream, false),
     )?;
     crate::daemon::wake();
     Ok(receipt)

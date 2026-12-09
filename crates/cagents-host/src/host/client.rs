@@ -3101,7 +3101,15 @@ fn process_admitted_request(
             ) {
                 super::fixture_hold::hold_project_open();
             }
-            let receipt = super::workspace::edit_delta(host, client_id, edit)?;
+            let receipt = match edit {
+                edit @ (crate::workspace_model::ModelEdit::OpenProject { .. }
+                | crate::workspace_model::ModelEdit::ReopenProject { .. }) => {
+                    super::workspace::open_project(host, client_id, edit, || {
+                        stream.is_some_and(|stream| request_abandoned(stream, false))
+                    })?
+                }
+                edit => super::workspace::edit_delta(host, client_id, edit)?,
+            };
             crate::daemon::wake();
             Ok((ServerResponse::WorkspaceEdit(receipt), Vec::new(), false))
         }

@@ -2450,7 +2450,7 @@ impl Cagents {
                 }
                 if abandon {
                     if let Some(pick) = self.device_ui.pending_project_pick.take() {
-                        pick.request.cancelled.cancel();
+                        pick.request.withdraw();
                     }
                     // A late answer to an abandoned read changes nothing.
                     self.device_ui.generation = self.device_ui.generation.wrapping_add(1);
@@ -2956,11 +2956,10 @@ impl Cagents {
                     }
                     Ok(Reply::Project { path, key, kind }) => {
                         let name = project_name(&key, &path, kind);
-                        let request = Arc::new(workspace_model_sync::DeviceProjectPick {
-                            registry: self.workspace_model.identity,
-                            cancelled: CancellationToken::new(),
-                            repository: key.clone(),
-                        });
+                        let request = Arc::new(workspace_model_sync::DeviceProjectPick::new(
+                            self.workspace_model.identity,
+                            key.clone(),
+                        ));
                         read.queued_browse = queued_browse;
                         if !self.publish_picked_project(
                             key.clone(),
@@ -3058,7 +3057,7 @@ impl Cagents {
         else {
             return Task::none();
         };
-        pick.cancelled.cancel();
+        pick.withdraw();
         self.device_ui.busy = false;
         self.device_ui.pending = None;
         let mut read = self.device_ui.directory_read.take().unwrap_or_default();
