@@ -1558,18 +1558,17 @@ fn receive_start_with_timeout(
 
 /// Resolve against the daemon that authenticated this connection. An
 /// existing-only lookup has no fallback to the request that can restart Codex.
-fn resolve_upgrade_chat(
+fn send_upgrade_chat(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     request_id: u64,
     proof: &HostSessionProof,
     source: Session,
-    intent: Intent,
+    existing_only: bool,
     can_resolve_existing: bool,
-) -> Result<ServerResponse, StartFailure> {
+) -> Result<(), StartFailure> {
     use ipc::named::{NamedEnvelope, ResolveExistingChat};
 
-    let existing_only = intent == Intent::RestoreExisting;
     if existing_only {
         if !can_resolve_existing {
             return Err(StartFailure::retry(
@@ -1596,23 +1595,34 @@ fn resolve_upgrade_chat(
             },
         )
     }
-    .map_err(|error| error.to_string())?;
-    let response = receive_handshake_decoding(
-        stream,
-        codec,
-        request_id,
-        Some(proof),
-        CHAT_ATTACH_TIMEOUT,
-        |bytes| {
-            if existing_only {
-                read_named_chat_reply::<ResolveExistingChat>(bytes, request_id, |session| {
-                    ServerResponse::UpgradeChatResolved { session }
-                })
-            } else {
-                Ok(postcard::from_bytes(bytes)?)
-            }
-        },
-    );
+    .map_err(|error| error.to_string().into())
+}
+
+fn receive_upgrade_chat(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    request_id: u64,
+    proof: &HostSessionProof,
+    existing_only: bool,
+) -> Result<ServerResponse, StartFailure> {
+    let response = if existing_only {
+        receive_handshake_decoding(
+            stream,
+            codec,
+            request_id,
+            Some(proof),
+            CHAT_ATTACH_TIMEOUT,
+            |bytes| {
+                read_named_chat_reply::<ipc::named::ResolveExistingChat>(
+                    bytes,
+                    request_id,
+                    |session| ServerResponse::UpgradeChatResolved { session },
+                )
+            },
+        )
+    } else {
+        receive_handshake(stream, codec, request_id, Some(proof), CHAT_ATTACH_TIMEOUT)
+    };
     // A missing owner means the daemon verified a saved chat that needs an
     // explicit reopen.
     response.map_err(|error| match error {
@@ -2202,15 +2212,16 @@ fn restore(
     {
         let request_id = *attach_request;
         *attach_request += 1;
-        match resolve_upgrade_chat(
+        send_upgrade_chat(
             stream,
             codec,
             request_id,
             proof,
             session.clone(),
-            intent,
+            existing_only,
             can_resolve_existing,
-        ) {
+        )?;
+        match receive_upgrade_chat(stream, codec, request_id, proof, existing_only) {
             Ok(ServerResponse::UpgradeChatResolved { session: restored })
                 if restored.id == session.id
                     && restored.proof.as_ref() == Some(proof)
@@ -3433,15 +3444,18 @@ impl ClientHandle {
             }
             let request_id = attach_request;
             attach_request += 1;
-            match resolve_upgrade_chat(
+            let existing_only = intent == Intent::RestoreExisting;
+            send_upgrade_chat(
                 &mut stream,
                 &mut codec,
                 request_id,
                 &proof,
                 session.clone(),
-                intent,
+                existing_only,
                 can_resolve_existing,
-            )? {
+            )?;
+            match receive_upgrade_chat(&mut stream, &mut codec, request_id, &proof, existing_only)?
+            {
                 ServerResponse::UpgradeChatResolved { session: resolved }
                     if resolved == *expected => {}
                 _ => {

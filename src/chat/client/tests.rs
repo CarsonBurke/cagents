@@ -3970,6 +3970,30 @@ fn existing_only_restore_does_not_use_restart_capable_lookup_on_an_older_daemon(
 }
 
 #[test]
+fn ordinary_restore_stops_if_sending_the_upgrade_lookup_fails() {
+    let (mut client, _server) = UnixStream::pair().unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let saved = omp_card(Some(CONVERSATION), Some(host_proof("previous")));
+    let result = restore(
+        &mut client,
+        &mut FrameCodec::new(ipc::MAX_FRAME_BYTES),
+        &mut 2,
+        &host_proof("current"),
+        saved,
+        &mut None,
+        &mut None,
+        Intent::Restore,
+        false,
+        None,
+        &|_| {},
+    );
+    assert!(
+        result.is_err(),
+        "a failed lookup write cannot lead to a provider start"
+    );
+}
+
+#[test]
 fn a_changed_midstream_proof_retries_a_new_handshake_instead_of_binding() {
     let expected = host_proof("expected");
     let foreign = host_proof("foreign");
