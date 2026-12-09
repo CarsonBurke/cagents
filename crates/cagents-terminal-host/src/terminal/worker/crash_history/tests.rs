@@ -329,3 +329,21 @@ fn an_interrupted_read_or_exhausted_budget_refuses_a_partial_history() {
     history.reset(terminal_size(), &vec![b'x'; BASELINE + 1]);
     assert!(history.available().is_none());
 }
+
+#[test]
+fn a_checkpoint_waits_for_a_wrap_pending_at_the_last_column() {
+    let (holder, daemon) = shared();
+    let pipe = pipe();
+    let mut recorder = Recorder::new(daemon, 0);
+    let mut parser = terminal();
+    recorder.invalidate();
+    emit(&mut recorder, &mut parser, &pipe, &[b'a'; COLUMNS as usize]);
+    assert_eq!(holder.available(), None);
+    emit(&mut recorder, &mut parser, &pipe, b"b");
+    let mut recovered = terminal();
+    holder
+        .replay(&mut recovered, &mut Boundary::default())
+        .unwrap();
+    assert_eq!(rows(&recovered)[..2], rows(&parser)[..2]);
+    assert_eq!(rows(&recovered)[1], "b");
+}

@@ -545,6 +545,7 @@ pub(super) struct Recorder {
 
 impl Recorder {
     pub(super) fn new(history: Arc<History>, offset: usize) -> Self {
+        history.header().parsed.store(offset, Ordering::Release);
         Self {
             history,
             offset,
@@ -609,15 +610,20 @@ impl Recorder {
     /// Publish a new baseline once enough output has passed since the last
     /// one, or once something invalidated it. Waits for the parser to be
     /// idle on the primary screen: formatting the alternate screen would
-    /// leave it, and no format can resume a sequence midway.
+    /// leave it, and no format can resume a sequence midway. The format
+    /// places the cursor, which would drop a wrap pending at the last column.
     pub(super) fn checkpoint(&mut self, terminal: &mut Terminal<'_>, size: TerminalSize) {
         let history = &*self.history;
         let invalid = history.header().invalid.load(Ordering::Acquire);
         if self.offset < self.retry_at
-            || (!invalid && self.offset - history.origin() < CHECKPOINT_INTERVAL)
+            || (!invalid && self.offset.saturating_sub(history.origin()) < CHECKPOINT_INTERVAL)
             || history.written().saturating_sub(self.offset) > CHECKPOINT_MAX_LAG
             || !self.boundary.idle()
             || !matches!(terminal.active_screen(), Ok(Screen::Primary))
+            || terminal.has_failed_resize()
+            || terminal.cols().ok() != Some(size.columns)
+            || terminal.rows().ok() != Some(size.rows)
+            || terminal.cursor_x().is_ok_and(|x| x + 1 >= size.columns)
         {
             return;
         }

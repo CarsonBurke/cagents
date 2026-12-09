@@ -502,7 +502,7 @@ but before writing its reply, recovery does not resend that reply, since the
 child may already have received it.
 
 A baseline keeps what a planned handover carries; images drawn with an
-image protocol are not kept. While a
+image protocol and palette colours a program set are not kept. While a
 program holds the alternate screen, or a long escape sequence such as an
 image is arriving, no baseline is taken; once 1 MiB of output has gone by
 since the last one, the history cannot be replayed until the next. The pane
