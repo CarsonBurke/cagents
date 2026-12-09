@@ -1067,13 +1067,15 @@ impl Cagents {
             }
         };
         column.push(hints);
-        Some(
+        // Tab keeps to the run page's controls: past its last one is the
+        // window behind, whose focused button would answer Enter while the
+        // palette stays open.
+        Some(crate::interaction::form_focus_scope(
             widget::container(widget::column::with_children(column).spacing(space::M))
                 .padding(space::L)
                 .width(PALETTE_WIDTH)
-                .class(super::overlay_card())
-                .into(),
-        )
+                .class(super::overlay_card()),
+        ))
     }
 }
 

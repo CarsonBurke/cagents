@@ -259,11 +259,6 @@ impl Cagents {
         }
     }
 
-    /// Whether the palette or a rename is open over the window.
-    fn window_overlay_open(&self) -> bool {
-        self.palette.is_open() || self.chrome_ui.is_renaming()
-    }
-
     /// Whether a chrome popup, the palette, a rename, a dialog or the
     /// switcher is shown on a surface of its own.
     pub(super) fn chrome_popup_surface_shown(&self) -> bool {
