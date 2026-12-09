@@ -995,7 +995,6 @@ impl Cagents {
             }
             return Task::none();
         };
-        let held = self.window_overlay_open();
         let opening = matches!(&action, Action::Open(_));
         let restore_query_focus = opening || matches!(&action, Action::Case(_));
         let find = self.terminal_find.entry(card).or_default();
@@ -1115,12 +1114,8 @@ impl Cagents {
                 return iced::widget::operation::focus(workspace_widget::card_focus_id(card))
                     .map(cosmic::Action::App);
             }
-            // A press on the field under the palette doesn't keep focus
-            // there (see `focus_holding_layer`), so it isn't remembered.
             Action::Focus(_, focused) => {
-                if !(focused && held) {
-                    find.focused = focused;
-                }
+                find.focused = focused;
                 return Task::none();
             }
             Action::Next(_, backwards) => {
