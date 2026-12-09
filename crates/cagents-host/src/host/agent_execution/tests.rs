@@ -3361,7 +3361,7 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
         let accepted = submit(&host, &Authority::default(), request).unwrap();
         let run = settled(&host, accepted.run.id);
         assert_eq!(run.state, State::Succeeded, "{run:?}");
-        resume::confirmed_conversation(&host, &path, &accepted);
+        resume::show_in_a_channel(&host, &path, &accepted);
         let control_gate = host.lock().unwrap().control_gate.clone();
         let control = control_gate.exclusive();
         let capability = host

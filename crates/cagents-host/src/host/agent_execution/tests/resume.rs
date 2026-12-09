@@ -60,7 +60,7 @@ fn daemon_on(boot: BootId) -> SharedHost {
 
 /// Shows the agent's conversation in a channel's pane, saved with the
 /// conversation its provider confirmed, as the window showing it saves it.
-fn show_in_a_channel(host: &SharedHost, path: &Path, accepted: &Accepted) -> String {
+pub(super) fn show_in_a_channel(host: &SharedHost, path: &Path, accepted: &Accepted) -> String {
     let (chat, confirmed) = confirmed_conversation(host, path, accepted);
     let project = path.parent().unwrap().join("project");
     pane_in_a_new_channel(
