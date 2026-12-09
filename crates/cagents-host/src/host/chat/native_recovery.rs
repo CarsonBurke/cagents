@@ -406,7 +406,10 @@ fn restore_reserved(
                 chat::update_restart_stopped(&reason),
                 true,
             ))
-        } else if source.proof.as_ref() != Some(proof) && lost_daemon_chat(host, source, proof) {
+        } else if source.proof.as_ref() != Some(proof)
+            && (lost_daemon_chat(host, source, proof)
+                || super::codex_reconnect::can_reopen_saved_chat(host, source, proof))
+        {
             // Older attach-only windows retry this refusal. Updated ones
             // can offer an explicit reopen of this verified saved chat.
             SetupError::Refused(ProtocolError::new(

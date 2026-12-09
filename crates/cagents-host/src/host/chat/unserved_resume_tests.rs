@@ -1608,9 +1608,11 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
         .expect("existing-only restore should leave the missing provider stopped")
     };
     assert!(!root.join("codex-arguments").exists());
-    assert_eq!(refused.recovery, crate::chat::Recovery::Retry);
+    assert_eq!(refused.recovery, crate::chat::Recovery::DaemonLost);
     assert!(
-        refused.message.contains("holder is unavailable"),
+        refused
+            .message
+            .contains("stopped when the background service disconnected"),
         "{refused:?}"
     );
     assert!(host.lock().unwrap().chats.is_empty());
