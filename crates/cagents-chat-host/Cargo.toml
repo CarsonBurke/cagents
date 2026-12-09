@@ -30,6 +30,7 @@ bench = false
 cagents = { path = "../..", default-features = false, features = ["host"] }
 base64 = "0.22"
 crossbeam-channel = "0.5"
+croner = { version = "4.0", default-features = false, features = ["jiff"] }
 jiff = "0.2.35"
 libc = "0.2.189"
 percent-encoding = "2.3"

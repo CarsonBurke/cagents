@@ -1,0 +1,403 @@
+//! What Claude Code will run in the conversation by itself, read from the
+//! calls that schedule it and the turns it starts.
+//!
+//! Claude Code 2.1.325 schedules with four tools, whose structured results
+//! (`tool_use_result`) say what it did:
+//!
+//! - `CronCreate { cron, prompt, recurring, durable? }` answers `{ id,
+//!   humanSchedule, recurring, durable, nextFireAt }`. A recurring job expires
+//!   seven days after it was made; a one-time job is gone once it has run.
+//!   `nextFireAt` carries a fixed per-job jitter on top of the cron time.
+//! - `CronDelete { id }` answers `{ id }`.
+//! - `CronList {}` answers `{ jobs: [{ id, cron, humanSchedule, prompt,
+//!   recurring, durable, nextFireAt }] }`, which is the whole set.
+//! - `ScheduleWakeup { delaySeconds, reason, prompt }` answers `{
+//!   scheduledFor, .. }`; with `stop: true` it cancels the pending wakeup.
+//!
+//! A due job or wakeup starts a turn with no user message on the wire: a
+//! `command_lifecycle` frame in state `started` names its `wakeup_source`,
+//! `schedule_wakeup` for a job and `loop_wakeup` (with `scheduled_for`) for a
+//! wakeup. The transcript saves its prompt as a meta user record with
+//! `turnOrigin: "scheduled"` and the same UUID as the lifecycle's command.
+//!
+//! The jobs live in the provider process (unless saved as durable), so the
+//! schedule is only ever learned live, never from history.
+
+use crate::chat::{self, DeliveryKind, Item, ItemContent, Role, Schedule, ScheduledJob, Wakeup};
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+
+pub(super) const CREATE: &str = "CronCreate";
+pub(super) const DELETE: &str = "CronDelete";
+pub(super) const LIST: &str = "CronList";
+pub(super) const WAKEUP: &str = "ScheduleWakeup";
+
+/// How long Claude Code keeps a recurring job before it expires by itself.
+const RECURRING_LIFETIME_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// How far past a job's time its fire may start and still be taken for it.
+const FIRE_SLACK_MS: u64 = 90 * 1000;
+/// The most calls remembered until their results arrive.
+const MAX_CALLS: usize = 32;
+
+/// The summary of the notice that stands for a scheduled job's prompt.
+pub(super) const JOB_RAN: &str = "Scheduled run";
+/// The summary of the notice that stands for a loop wakeup's prompt.
+pub(super) const WAKEUP_RAN: &str = "Scheduled wakeup";
+
+/// Whether `name` is one of the tools that change the schedule.
+pub(super) fn schedules(name: &str) -> bool {
+    matches!(name, CREATE | DELETE | LIST | WAKEUP)
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Tracker {
+    /// Schedule calls awaiting their result: the call ID, the tool and its
+    /// input. Oldest first.
+    calls: VecDeque<(String, &'static str, Value)>,
+    schedule: Schedule,
+    /// How far each job's times sit past its cron times, by job ID.
+    jitter: HashMap<String, i64>,
+    /// Whether `schedule` changed since it was last taken.
+    changed: bool,
+}
+
+impl Tracker {
+    /// Remembers a schedule call until its result arrives.
+    pub(super) fn call(&mut self, id: &str, name: &str, input: &Value) {
+        let tool = match name {
+            CREATE => CREATE,
+            DELETE => DELETE,
+            LIST => LIST,
+            WAKEUP => WAKEUP,
+            _ => return,
+        };
+        if self.calls.iter().any(|(known, ..)| known == id) {
+            return;
+        }
+        self.calls.push_back((id.to_owned(), tool, input.clone()));
+        while self.calls.len() > MAX_CALLS {
+            self.calls.pop_front();
+        }
+    }
+
+    /// Applies the result of the call `id`, if it is a schedule call.
+    pub(super) fn result(&mut self, id: &str, failed: bool, structured: &Value, now: u64) {
+        let Some(index) = self.calls.iter().position(|(known, ..)| known == id) else {
+            return;
+        };
+        let (_, tool, input) = self.calls.remove(index).expect("position is in range");
+        if failed {
+            return;
+        }
+        match tool {
+            CREATE => self.created(&input, structured, now),
+            DELETE => {
+                let job = structured["id"].as_str().or_else(|| input["id"].as_str());
+                if let Some(job) = job {
+                    self.remove(job);
+                }
+            }
+            LIST => self.listed(structured),
+            WAKEUP => {
+                if input["stop"].as_bool() == Some(true)
+                    || structured["stopped"].as_bool() == Some(true)
+                {
+                    self.set_wakeup(None);
+                } else {
+                    let at = structured["scheduledFor"]
+                        .as_f64()
+                        .map(|at| at as u64)
+                        .or_else(|| {
+                            let delay = input["delaySeconds"].as_f64()?;
+                            Some(now.saturating_add((delay.max(0.0) * 1000.0) as u64))
+                        });
+                    if let Some(at) = at {
+                        self.set_wakeup(Some(Wakeup {
+                            at,
+                            reason: text(&input["reason"]),
+                            prompt: text(&input["prompt"]),
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.prune(now);
+    }
+
+    fn created(&mut self, input: &Value, structured: &Value, now: u64) {
+        let Some(id) = structured["id"].as_str().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let recurring = structured["recurring"]
+            .as_bool()
+            .or_else(|| input["recurring"].as_bool())
+            .unwrap_or(true);
+        let cron = text(&input["cron"]);
+        let next_at = millis(&structured["nextFireAt"]);
+        if let Some(next) = next_at
+            && let Some(base) = next_after(&cron, now)
+        {
+            self.jitter.insert(id.to_owned(), next as i64 - base as i64);
+        }
+        let job = ScheduledJob {
+            id: id.to_owned(),
+            cron,
+            description: text(&structured["humanSchedule"]),
+            prompt: text(&input["prompt"]),
+            recurring,
+            durable: structured["durable"]
+                .as_bool()
+                .or_else(|| input["durable"].as_bool())
+                .unwrap_or(false),
+            next_at,
+            expires_at: recurring.then(|| now.saturating_add(RECURRING_LIFETIME_MS)),
+        };
+        self.schedule.jobs.retain(|known| known.id != job.id);
+        self.schedule.jobs.push(job);
+        self.changed = true;
+    }
+
+    /// Takes a full listing as the set of jobs, keeping what only their
+    /// creation said: when a recurring job expires.
+    fn listed(&mut self, structured: &Value) {
+        let Some(listed) = structured["jobs"].as_array() else {
+            return;
+        };
+        let jobs = listed
+            .iter()
+            .filter_map(|job| {
+                let id = job["id"].as_str().filter(|id| !id.is_empty())?;
+                let known = self.schedule.jobs.iter().find(|known| known.id == id);
+                let recurring = job["recurring"].as_bool().unwrap_or(true);
+                let cron = text(&job["cron"]);
+                let next_at = millis(&job["nextFireAt"]);
+                // The listed time is a cron time plus the job's jitter, so
+                // the cron time at or before it is the base.
+                if let Some(next) = next_at
+                    && !self.jitter.contains_key(id)
+                    && let Some(base) = previous_cron_time(&cron, next)
+                {
+                    self.jitter.insert(id.to_owned(), next as i64 - base as i64);
+                }
+                Some(ScheduledJob {
+                    id: id.to_owned(),
+                    cron,
+                    description: text(&job["humanSchedule"]),
+                    prompt: text(&job["prompt"]),
+                    recurring,
+                    durable: job["durable"].as_bool().unwrap_or(false),
+                    next_at,
+                    expires_at: known.and_then(|known| known.expires_at),
+                })
+            })
+            .collect::<Vec<_>>();
+        self.jitter
+            .retain(|id, _| jobs.iter().any(|job| &job.id == id));
+        if jobs != self.schedule.jobs {
+            self.schedule.jobs = jobs;
+            self.changed = true;
+        }
+    }
+
+    /// Notes that Claude Code started a turn of its own as `frame`, a
+    /// `command_lifecycle` frame, says, and returns the notice that marks it
+    /// in the transcript: a scheduled prompt is not the person's message.
+    pub(super) fn fired(&mut self, frame: &Value, now: u64) -> Option<Item> {
+        if frame["state"].as_str() != Some("started") {
+            return None;
+        }
+        let command = frame["command_uuid"].as_str()?;
+        let (summary, body) = match frame["wakeup_source"].as_str()? {
+            "loop_wakeup" => {
+                let scheduled_for = millis(&frame["scheduled_for"]);
+                // A turn may have armed a newer wakeup while this fire
+                // waited; that one is still pending.
+                let fired = self
+                    .schedule
+                    .wakeup
+                    .as_ref()
+                    .is_some_and(|wakeup| scheduled_for.is_none_or(|at| at == wakeup.at));
+                let body = if fired {
+                    let wakeup = self.schedule.wakeup.take().expect("checked above");
+                    self.changed = true;
+                    wakeup.prompt
+                } else {
+                    String::new()
+                };
+                (WAKEUP_RAN, body)
+            }
+            _ => (JOB_RAN, self.job_fired(now).unwrap_or_default()),
+        };
+        self.prune(now);
+        Some(notice(command, summary, body))
+    }
+
+    /// Takes the job due soonest at `now` as the one that fired: a one-time
+    /// job is gone, and a recurring one moves to its next time. Returns its
+    /// prompt.
+    fn job_fired(&mut self, now: u64) -> Option<String> {
+        let index = self
+            .schedule
+            .jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, job)| {
+                job.next_at
+                    .is_some_and(|next| next <= now.saturating_add(FIRE_SLACK_MS))
+            })
+            .min_by_key(|(_, job)| job.next_at)
+            .map(|(index, _)| index)?;
+        self.changed = true;
+        let job = &mut self.schedule.jobs[index];
+        let prompt = job.prompt.clone();
+        if !job.recurring {
+            let id = self.schedule.jobs.remove(index).id;
+            self.jitter.remove(&id);
+            return Some(prompt);
+        }
+        let jitter = self.jitter.get(&job.id).copied().unwrap_or(0);
+        let mut next = job.next_at;
+        // Later fires of the same job come at its later cron times, with the
+        // same jitter; skip any a busy provider let pass.
+        for _ in 0..1024 {
+            let Some(current) = next else { break };
+            let base = (current as i64 - jitter).max(0) as u64;
+            next = next_after(&job.cron, base).map(|base| (base as i64 + jitter).max(0) as u64);
+            if next.is_none_or(|next| next > now) {
+                break;
+            }
+        }
+        job.next_at = next;
+        Some(prompt)
+    }
+
+    /// The schedule, if it changed since it was last taken.
+    pub(super) fn take_change(&mut self) -> Option<Schedule> {
+        std::mem::take(&mut self.changed).then(|| self.schedule.clone())
+    }
+
+    fn remove(&mut self, id: &str) {
+        let before = self.schedule.jobs.len();
+        self.schedule.jobs.retain(|job| job.id != id);
+        self.jitter.remove(id);
+        self.changed |= self.schedule.jobs.len() != before;
+    }
+
+    fn set_wakeup(&mut self, wakeup: Option<Wakeup>) {
+        if self.schedule.wakeup != wakeup {
+            self.schedule.wakeup = wakeup;
+            self.changed = true;
+        }
+    }
+
+    /// Drops what can no longer start a turn.
+    fn prune(&mut self, now: u64) {
+        let before = self.schedule.clone();
+        self.schedule.jobs.retain(|job| job.pending(now));
+        if self
+            .schedule
+            .wakeup
+            .as_ref()
+            .is_some_and(|wakeup| !wakeup.pending(now))
+        {
+            self.schedule.wakeup = None;
+        }
+        if self.schedule != before {
+            let jobs = &self.schedule.jobs;
+            self.jitter
+                .retain(|id, _| jobs.iter().any(|job| &job.id == id));
+            self.changed = true;
+        }
+    }
+}
+
+/// The notice that stands in the transcript for a prompt Claude Code ran on
+/// schedule, under the ID of its record: `{uuid}:0`, as a delivery read from
+/// the transcript is.
+pub(super) fn notice(record: &str, summary: &str, prompt: String) -> Item {
+    Item {
+        id: format!("{record}:0"),
+        role: Role::System,
+        content: ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: summary.into(),
+            body: chat::schedule::prompt_summary(&prompt).to_owned(),
+        },
+        started_at: None,
+        at: None,
+    }
+}
+
+/// The notice for a prompt the transcript saved as run on schedule, if
+/// `frame` is one.
+pub(super) fn recorded_notice(frame: &Value, prompt: Option<String>) -> Option<ItemContent> {
+    if frame["turnOrigin"].as_str() != Some("scheduled") {
+        return None;
+    }
+    let summary = if frame["wakeupSource"].as_str() == Some("loop_wakeup") {
+        WAKEUP_RAN
+    } else {
+        JOB_RAN
+    };
+    let prompt = prompt.unwrap_or_default();
+    Some(ItemContent::Delivery {
+        kind: DeliveryKind::Notice,
+        from: String::new(),
+        sender: String::new(),
+        summary: summary.into(),
+        body: chat::schedule::prompt_summary(&prompt).to_owned(),
+    })
+}
+
+fn text(value: &Value) -> String {
+    value.as_str().unwrap_or_default().trim().to_owned()
+}
+
+/// Unix milliseconds Claude Code may write with a fraction.
+fn millis(value: &Value) -> Option<u64> {
+    value
+        .as_f64()
+        .filter(|at| at.is_finite() && *at >= 0.0)
+        .map(|at| at as u64)
+}
+
+fn parse(cron: &str) -> Option<croner::Cron> {
+    croner::parser::CronParser::builder()
+        .seconds(croner::parser::Seconds::Disallowed)
+        .build()
+        .parse(cron)
+        .ok()
+}
+
+/// The first time strictly after `after_ms` that `cron` names, read in local
+/// time as Claude Code reads it.
+fn next_after(cron: &str, after_ms: u64) -> Option<u64> {
+    occurrence(cron, after_ms, |cron, at| {
+        cron.find_next_occurrence(at, false)
+    })
+}
+
+/// The last time at or before `at_ms` that `cron` names.
+fn previous_cron_time(cron: &str, at_ms: u64) -> Option<u64> {
+    occurrence(cron, at_ms, |cron, at| {
+        cron.find_previous_occurrence(at, true)
+    })
+}
+
+fn occurrence(
+    cron: &str,
+    from_ms: u64,
+    find: impl FnOnce(&croner::Cron, &jiff::Zoned) -> Result<jiff::Zoned, croner::errors::CronError>,
+) -> Option<u64> {
+    let cron = parse(cron)?;
+    let from = jiff::Timestamp::from_millisecond(i64::try_from(from_ms).ok()?)
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::system());
+    u64::try_from(find(&cron, &from).ok()?.timestamp().as_millisecond()).ok()
+}
+
+#[cfg(test)]
+mod tests;

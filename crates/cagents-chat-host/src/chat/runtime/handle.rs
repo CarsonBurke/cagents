@@ -1209,6 +1209,14 @@ impl Handle {
             Owner::Remote(remote) => remote.state().background_tasks,
         }
     }
+    /// Until when what the provider scheduled may still start a turn, if it
+    /// scheduled anything; see [`chat::Schedule::pending_until`].
+    pub fn schedule_pending_until(&self) -> Option<u64> {
+        match &self.0 {
+            Owner::Local(local) => local.schedule_pending_until(),
+            Owner::Remote(remote) => remote.state().schedule_pending_until,
+        }
+    }
     /// See [`chat::BackgroundStops`]. A retained helper runs Claude, which
     /// stops a subagent on its own and with its turn.
     pub fn background_stops(&self) -> chat::BackgroundStops {

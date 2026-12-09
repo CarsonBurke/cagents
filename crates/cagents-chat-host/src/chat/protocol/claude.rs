@@ -996,6 +996,16 @@ impl<'a> PreparedMessage<'a> {
             }
         }
         let meta = frame["isMeta"].as_bool() == Some(true);
+        if meta
+            && role == Role::User
+            && let Some(notice) =
+                schedule::recorded_notice(frame, message_text(&frame["message"]["content"]))
+        {
+            return Ok(MessageContent::Visible {
+                content: VisibleContent::Deliveries(vec![notice]),
+                context: false,
+            });
+        }
         if meta && (role != Role::User || !saved_context_shown(frame)) {
             return Ok(MessageContent::Hidden);
         }
@@ -1373,6 +1383,8 @@ struct Claude {
     /// The live background task count last published; see
     /// [`Self::background_tasks`].
     published_background_tasks: usize,
+    /// What Claude Code will run in this conversation by itself.
+    schedule: schedule::Tracker,
     /// The call each background shell task Claude Code reported belongs to,
     /// oldest first, so the level can settle that call's row.
     command_task_calls: VecDeque<(String, String)>,
@@ -3413,6 +3425,9 @@ impl Claude {
         // Indexed main history carries its own stop evidence, even when it is
         // replayed while a new turn is accumulating live refusals.
         let track_refusals = !history || child.is_some();
+        if !history {
+            self.observe_schedule(frame);
+        }
         let event_start = step.events.len();
         let mut global_task_removals = Vec::new();
         if matches!(content, MessageContent::Stop) {
@@ -6329,7 +6344,45 @@ impl Adapter for Claude {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
         }
+        if let Some(schedule) = self.schedule.take_change() {
+            step.events.push(Event::Schedule(schedule));
+        }
         Ok(step)
+    }
+}
+
+impl Claude {
+    /// Reads what a live message's schedule calls and their results change;
+    /// see [`schedule`]. A schedule lives in the provider process, so a
+    /// message read from history changes nothing.
+    fn observe_schedule(&mut self, frame: &Value) {
+        let Some(blocks) = frame["message"]["content"].as_array() else {
+            return;
+        };
+        for block in blocks {
+            match string(block, "type") {
+                "tool_use" if schedule::schedules(string(block, "name")) => {
+                    self.schedule
+                        .call(string(block, "id"), string(block, "name"), &block["input"]);
+                }
+                "tool_result" => {
+                    // The structured result is the frame's, so it is this
+                    // block's only when the frame has no other.
+                    let structured = if blocks.len() == 1 {
+                        structured_result(frame)
+                    } else {
+                        &Value::Null
+                    };
+                    self.schedule.result(
+                        string(block, "tool_use_id"),
+                        block["is_error"].as_bool() == Some(true),
+                        structured,
+                        chat::now_ms().unwrap_or_default(),
+                    );
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -7314,6 +7367,15 @@ impl Claude {
                 // UUID-tagged user messages receive these transport lifecycle
                 // notifications. A submitted command can be refused here.
                 let state = required(&frame, "state")?;
+                // A turn Claude Code starts on schedule has no message of its
+                // own on the wire; a notice stands for its prompt.
+                if !child
+                    && let Some(notice) = self
+                        .schedule
+                        .fired(&frame, chat::now_ms().unwrap_or_default())
+                {
+                    step.events.push(Event::Item(notice));
+                }
                 if let Some(id) = frame["command_uuid"].as_str() {
                     // Claude Code 2.1.325 also refuses a command outright.
                     let dropped = matches!(state, "cancelled" | "discarded" | "refused");
@@ -12949,6 +13011,7 @@ mod narration;
 mod oversized_result;
 mod plan;
 use super::saved;
+mod schedule;
 mod stop_markers;
 mod streamed_input;
 mod streaming;
