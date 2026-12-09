@@ -73,7 +73,7 @@ for _ in $(seq 20); do
     sleep 4
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
-    row=$("$ne" drive observe 2>/dev/null | grep -E 'New channel|splitting|How much' | head -1 |
+    row=$("$ne" drive observe 2>/dev/null | grep -E 'Open channel How much' | head -1 |
         sed -E 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
         awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
     [ -n "$row" ] || continue
