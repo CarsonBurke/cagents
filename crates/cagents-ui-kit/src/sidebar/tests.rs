@@ -12109,6 +12109,74 @@ fn a_read_already_in_flight_withholds_the_retry_and_says_so() {
     }
 }
 
+/// A project whose read ran into the window's outage is not shown as its own
+/// failure (#7245). With what it last listed, it shows that, as any project
+/// does; with nothing listed, it says quietly that it loads once the device
+/// is back. Neither offers a Try again that could only fail the same way.
+#[test]
+fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
+    let renderer = headless_renderer();
+    let mut entry = project();
+    entry.unreachable = Some("lost the connection to studio".into());
+    entry.awaiting = Some("studio".into());
+    // What Try again presses for the same row once the device answers.
+    let retry = project_heading_action(&SidebarProject {
+        awaiting: None,
+        ..entry.clone()
+    })
+    .unwrap();
+    let fold = project_heading_action(&entry).unwrap();
+    assert_ne!(fold, retry);
+    let failure = |name: &String| name.starts_with("Couldn’t read");
+
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+    let state = expanded_worktree_state();
+    for compact in [false, true] {
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(
+            !names.iter().any(failure),
+            "compact {compact}: the outage was shown as the project's failure: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.contains("fix-sidebar")),
+            "compact {compact}: the last listing's worktrees are not drawn: {names:?}"
+        );
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(
+            actions.contains(&fold),
+            "compact {compact}: the last listing does not fold as a project's: {actions:?}"
+        );
+        assert!(
+            !actions.contains(&retry),
+            "compact {compact}: a read was offered during the outage: {actions:?}"
+        );
+    }
+    let names = accessible_names(&renderer, body(&model, &state, false, false));
+    assert!(
+        names.iter().any(|name| name == "Open project Cagents"),
+        "the project's own header is not drawn: {names:?}"
+    );
+
+    entry.worktrees.clear();
+    entry.channels.clear();
+    assert_eq!(entry.stand_in(), Some(StandIn::Waiting("studio")));
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    for compact in [false, true] {
+        assert!(
+            frame_enter_presses(&renderer, body(&model, &state, compact, false)).is_empty(),
+            "compact {compact}: a project with nothing to show offered a control"
+        );
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(
+            names
+                .iter()
+                .any(|name| name == "Project Cagents loads once studio is back"),
+            "compact {compact}: nothing says what the project waits for: {names:?}"
+        );
+        assert!(!names.iter().any(failure), "compact {compact}: {names:?}");
+    }
+}
+
 #[test]
 fn a_filter_cannot_hide_a_project_that_cannot_be_read() {
     let mut entry = project();

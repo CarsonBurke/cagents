@@ -167,7 +167,8 @@ impl Cagents {
             iced::Size::new(self.window_width, self.window_height),
             state.visible.len(),
             header_height(state.scope.is_some())
-                + self.resume_unlisted().len() as f32 * NOTICE_HEIGHT,
+                + (self.resume_unlisted().len() + usize::from(state.withdrawn.is_some())) as f32
+                    * NOTICE_HEIGHT,
         )
     }
 
@@ -252,6 +253,22 @@ impl Cagents {
                 widget::container(
                     design::caption(unlisted)
                         .class(cosmic::theme::Text::Custom(design::warning_text)),
+                )
+                .padding([0.0, design::list::INSET]),
+            );
+        }
+        if let Some(transcript) = &state.withdrawn {
+            // Selectable, so the path can be copied to put the file back.
+            header = header.push(
+                widget::container(
+                    widget::selectable_text(format!(
+                        "Restore {}, then open Resume again to continue it.",
+                        transcript.display()
+                    ))
+                    .size(design::TEXT_CAPTION)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
+                    .class(cosmic::theme::Text::Custom(design::warning_text)),
                 )
                 .padding([0.0, design::list::INSET]),
             );
@@ -516,6 +533,8 @@ impl Cagents {
             && (state.indexing.is_some() || !state.asking.is_empty())
         {
             "Looking for conversations…".to_owned()
+        } else if state.rows.is_empty() && state.withdrawn.is_some() {
+            "No other conversations to resume.".to_owned()
         } else if state.rows.is_empty() && state.error.is_some() {
             // The footer says why; "none yet" would deny what it reports.
             "No conversations could be listed.".to_owned()

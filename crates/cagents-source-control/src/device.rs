@@ -10,7 +10,9 @@ use super::{
 use cagents::device_service::{MAX_DEVICE_IMAGE_BYTES, Reply, mutation_lock};
 use cagents::fs_safety;
 use cagents::process::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
-use cagents::repository::{MentionFilesRead, MentionFilesUnavailable};
+use cagents::repository::{
+    MentionFilesRead, MentionFilesUnavailable, editor_file::SaveExpectation,
+};
 use std::{os::fd::BorrowedFd, path::PathBuf};
 
 pub fn execute(request: String) -> Result<Reply, String> {
@@ -57,6 +59,13 @@ fn repository(
     reply_limit: usize,
     output_peer: Option<BorrowedFd<'_>>,
 ) -> Result<String, String> {
+    if matches!(&request, RepositoryRequest::WriteFile(write)
+        if !matches!(write.expected, SaveExpectation::Observed { .. }))
+    {
+        return Err(
+            "Update the window's cagents installation before saving files on this device.".into(),
+        );
+    }
     // A mention's listing names why it can't be had as a value, so the
     // window can tell a missing folder or an outsized listing from a failure.
     let mention = matches!(request, RepositoryRequest::MentionFiles { .. });

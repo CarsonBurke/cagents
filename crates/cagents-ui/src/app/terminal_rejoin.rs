@@ -758,6 +758,93 @@ mod tests {
         assert_eq!(app.rejoining_terminals.due, None, "then it stops");
     }
 
+    /// Only the daemon coming back asks again for what it answered without:
+    /// one that was slow or away and answers again does, while the same
+    /// answer every health check gives, or one outage turning into
+    /// another, asks for nothing, as each would otherwise open a connection
+    /// per lost terminal at every check.
+    #[test]
+    fn only_a_daemon_that_comes_back_asks_again() {
+        let (mut app, card, peer) = fixture();
+        let (session, _) = lose(&mut app, card, &peer);
+        drop(app.rejoin_lost_terminals());
+        refuse(
+            &mut app,
+            card,
+            &session,
+            Refused::Answered("fixture: not hosted".into()),
+        );
+        for _ in 0..3 {
+            drop(app.update(Message::DaemonHealth(
+                crate::daemon_health::State::Responsive,
+            )));
+            assert!(
+                app.rejoining_terminals.in_flight.is_empty(),
+                "a daemon that kept answering is not asked again"
+            );
+        }
+        let slow = || {
+            Message::DaemonHealth(crate::daemon_health::State::Unresponsive {
+                since: std::time::SystemTime::now(),
+                timeout: Duration::from_secs(5),
+            })
+        };
+        drop(app.update(slow()));
+        unreachable(&mut app);
+        drop(app.update(slow()));
+        assert!(
+            app.rejoining_terminals.in_flight.is_empty(),
+            "nothing answered meanwhile"
+        );
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert!(
+            app.rejoining_terminals.in_flight.contains(&card),
+            "a daemon that came back may host it again"
+        );
+    }
+
+    /// The window watches for this computer waking only while a wake could
+    /// bring something back: a terminal that lost its connection, or a
+    /// daemon out of reach. Otherwise nothing ticks.
+    #[test]
+    fn the_wake_is_watched_for_only_while_something_could_be_waiting() {
+        let watched = |app: &Cagents| {
+            !cosmic::iced::advanced::subscription::into_recipes(app.computer_wake_subscription())
+                .is_empty()
+        };
+        let (mut app, card, peer) = fixture();
+        assert!(!watched(&app), "nothing is lost");
+
+        unreachable(&mut app);
+        assert!(watched(&app), "the daemon is away");
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert!(!watched(&app), "the daemon is back and nothing was lost");
+
+        let (session, proof) = lose(&mut app, card, &peer);
+        assert!(watched(&app), "a terminal waits to rejoin");
+        drop(app.rejoin_lost_terminals());
+        let hosted = Peer::new(session.clone(), proof);
+        drop(app.update(Message::TerminalRejoined {
+            card,
+            terminal: session.id,
+            result: Ok(Box::new(StartedTerminal {
+                handle: hosted.handle.clone().into(),
+                session: session.clone(),
+                spawned: false,
+                save_failure: None,
+            })),
+        }));
+        assert!(matches!(
+            app.cards.get(&card),
+            Some(CardRuntime::Terminal(_))
+        ));
+        assert!(!watched(&app), "it rejoined");
+    }
+
     /// The device answered without the terminal, or without its daemon:
     /// the pane gets its Retry back at once, and later looks pass it over
     /// until the daemon answers again or the computer wakes.

@@ -245,6 +245,39 @@ fn a_streamed_chunk_catalogs_the_transcript_only_when_read() {
     );
 }
 
+/// The worker that prepares a streamed answer binds its text's logical
+/// ranges as the answer's renderer reads them. Binding walks every block of
+/// the answer, which the first frame of each publication otherwise did on
+/// the interface thread (#7231).
+#[test]
+fn a_prepared_answer_is_bound_before_the_frame_that_shows_it() {
+    let mut pane = Pane::new(transcript(1));
+    pane.metadata.busy = true;
+    for chunk in 0..3 {
+        pane.tail()
+            .push_str(&format!("\n\n- streamed point {chunk}\n- and another\n"));
+        pane.publish();
+        pane.runtime.refresh();
+        preparation::drain_fixture(&mut pane.runtime);
+        let id = pane.items.last().unwrap().id.clone();
+        let bindings = |pane: &Pane| {
+            let cached = pane.runtime.presentation_cache().get(&id).unwrap();
+            assert!(
+                matches!(cached.item.as_deref(), Some(item) if item.content == pane.items.last().unwrap().content),
+                "chunk {chunk} is installed"
+            );
+            cached.document.as_ref().unwrap().bindings()
+        };
+        assert_eq!(bindings(&pane), 1, "the worker bound chunk {chunk}");
+        pane.frame();
+        assert_eq!(
+            bindings(&pane),
+            1,
+            "showing chunk {chunk} bound nothing more"
+        );
+    }
+}
+
 #[test]
 fn conversation_status_is_reused_across_frames_and_text_only_publications() {
     let mut pane = Pane::new(transcript(16));

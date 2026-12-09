@@ -482,7 +482,7 @@ fn an_image_decoded_after_its_snapshot_joins_the_viewer() {
         target,
         item,
         attempt,
-        images::Loaded::Ready(handle),
+        images::Loaded::Ready(handle).into(),
     )));
     assert_eq!(
         shown(&app, target),

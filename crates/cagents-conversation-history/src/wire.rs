@@ -75,6 +75,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remembered: Option<String>,
     },
+    /// The exact path listed by this device's history catalog.
+    TranscriptMissing { path: PathBuf },
 }
 
 /// A remembered mode can enter the launch only if the device checked it.
@@ -110,6 +112,7 @@ pub enum Reply {
     Advanced(Vec<bool>),
     DraftPermission(Option<String>),
     DraftPermissionResolved(DraftPermissionResolution),
+    TranscriptMissing(bool),
 }
 
 fn yes() -> bool {

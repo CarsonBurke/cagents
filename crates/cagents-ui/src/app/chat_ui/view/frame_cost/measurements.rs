@@ -268,6 +268,120 @@ fn a_frame_of_a_turn_gaining_messages() {
     }
 }
 
+/// Markdown like a long report an agent writes: sections of headings,
+/// paragraphs, lists, fences and an occasional table, each section about a
+/// kilobyte, with no two blocks alike.
+fn long_report(bytes: usize) -> String {
+    use std::fmt::Write as _;
+    const WORDS: [&str; 12] = [
+        "layout", "reader", "worker", "cache", "frame", "block", "parser", "anchor", "token",
+        "bounds", "viewport", "section",
+    ];
+    let mut seed = 7231u64;
+    let mut word = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        WORDS[(seed >> 33) as usize % WORDS.len()]
+    };
+    let mut text = String::new();
+    let mut section = 0;
+    while text.len() < bytes {
+        section += 1;
+        let _ = write!(text, "## Section {section}: {} {}\n\n", word(), word());
+        for _ in 0..2 {
+            for sentence in 0..4 {
+                let _ = write!(
+                    text,
+                    "{} {} {} {} {} {} {section}.{sentence}. ",
+                    word(),
+                    word(),
+                    word(),
+                    word(),
+                    word(),
+                    word()
+                );
+            }
+            let _ = write!(
+                text,
+                "`inline_{section}()` and **bold** [link](https://example.com/{section}).\n\n"
+            );
+        }
+        for bullet in 0..3 {
+            let _ = writeln!(
+                text,
+                "- {} {} {} {section}.{bullet}",
+                word(),
+                word(),
+                word()
+            );
+        }
+        text.push('\n');
+        if section % 2 == 1 {
+            let _ = write!(
+                text,
+                "```rust\nfn example_{section}(x: u32) -> u32 {{\n    x * {section}\n}}\n```\n\n"
+            );
+        }
+        if section % 5 == 0 {
+            let _ = write!(
+                text,
+                "| Part | Before | After |\n| --- | --- | --- |\n| {} | {section} ms | 1 ms |\n\n",
+                word()
+            );
+        }
+    }
+    text
+}
+
+/// A reply streaming into the end of an answer that is already long, as a
+/// long report does, at each of several lengths. What a frame costs should
+/// not grow with the part of the answer already written (#7231).
+#[test]
+#[ignore = "a measurement, not a check; see the module documentation"]
+fn a_streaming_frame_of_a_long_answer() {
+    let mut items = transcript(1);
+    if let Some(answer) = items.last_mut() {
+        answer.content = prose(String::new(), false, chat::Phase::Final);
+    }
+    let mut pane = Pane::new(items);
+    pane.metadata.busy = true;
+    for bytes in [25_000, 100_000, 200_000, 400_000] {
+        *pane.tail() = long_report(bytes);
+        pane.publish();
+        pane.prepare_publication();
+        // The first frame after a publication's parse is installed, which is
+        // the one that rebuilds the answer, and the preparation with its
+        // install (the worker's parse plus the interface thread's install).
+        let mut installing = Stages::default();
+        let mut parse = Stage::default();
+        for frame in 0..WARMUP + SAMPLES {
+            let text = pane.tail();
+            text.push_str(CHUNK);
+            if frame % 8 == 7 {
+                text.push_str("\n\n");
+            }
+            pane.publish();
+            pane.runtime.refresh();
+            let clock = Instant::now();
+            preparation::drain_fixture(&mut pane.runtime);
+            let parsed = clock.elapsed();
+            let stage = pane.frame();
+            pane.prepare_publication();
+            if frame >= WARMUP {
+                parse.0.push(parsed);
+                installing.record(stage);
+            }
+        }
+        println!(
+            "{:>28}: preparation + install median {:>8.3} ms",
+            format!("{} KB answer", bytes / 1000),
+            parse.median().as_secs_f64() * 1e3
+        );
+        installing.row(&format!("{} KB answer", bytes / 1000));
+    }
+}
+
 /// The reply the native frame pass streams: the repository's own
 /// documentation, with its headings, tables, lists and code fences, 24 bytes
 /// a publication. Preparing a publication lays out the new text once, so it

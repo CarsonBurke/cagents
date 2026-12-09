@@ -23,6 +23,7 @@ use crate::{
         FileContent, FileIoError, LoadedFile, MAX_DOCUMENT_BYTES, MAX_EDITABLE_FILE_BYTES,
         OversizeKind, PdfTone, PdfZoom, ReadOnlyReason, SaveDurability, SaveOutcome,
     },
+    fs_safety::FileRevision,
     repository::{
         CancellationToken, DiffBasis, FileInventoryDigest, HeadState, HistoryRequest,
         HistoryRevision, RepositoryReply, RepositoryRequest, SnapshotOptions, SnapshotRead,
@@ -122,6 +123,23 @@ fn ask(
     session.repository(request).map_err(device_error)
 }
 
+fn first_part(
+    session: &mut dyn DeviceSession,
+    worktree: &Path,
+    path: &Path,
+) -> Result<FileReadReply, String> {
+    ask(
+        session,
+        RepositoryRequest::ReadFile(FileReadRequest {
+            worktree: worktree.to_owned(),
+            path: path.to_owned(),
+            offset: 0,
+            expected: None,
+        }),
+    )
+    .and_then(RepositoryReply::into_file_part)
+}
+
 /// How many times a read starts over because the file changed between two
 /// of its parts before it gives up.
 const READ_ATTEMPTS: usize = 4;
@@ -143,40 +161,37 @@ pub(super) fn read(
     worktree: &Path,
     path: &Path,
     tone: PdfTone,
-) -> Result<LoadedFile, FileIoError> {
+) -> Result<(LoadedFile, Option<FileRevision>), FileIoError> {
     crate::editor::validate_repo_path(path)?;
     for _ in 0..READ_ATTEMPTS {
-        let first = ask(
-            session,
-            RepositoryRequest::ReadFile(FileReadRequest {
-                worktree: worktree.to_owned(),
-                path: path.to_owned(),
-                offset: 0,
-                expected: None,
-            }),
-        )
-        .and_then(RepositoryReply::into_file_part)
-        .map_err(FileIoError::Device)?;
-        let (source, fingerprint, total, bytes) = match first {
+        let first = first_part(session, worktree, path).map_err(FileIoError::Device)?;
+        let (source, fingerprint, revision, total, bytes) = match first {
             FileReadReply::Refused {
                 link,
                 target,
                 refusal,
-            } => return Ok(crate::editor::refused_link(link, target, refusal)),
+            } => return Ok((crate::editor::refused_link(link, target, refusal), None)),
             FileReadReply::NotRegular { source } => {
-                return Ok(LoadedFile {
-                    source,
-                    content: FileContent::ReadOnly(ReadOnlyReason::NotRegularFile),
-                });
+                return Ok((
+                    LoadedFile {
+                        source,
+                        content: FileContent::ReadOnly(ReadOnlyReason::NotRegularFile),
+                    },
+                    None,
+                ));
             }
             FileReadReply::Changed => continue,
             FileReadReply::Part {
                 source,
                 fingerprint,
+                revision,
                 total,
                 bytes,
-            } => (source, fingerprint, total, bytes),
+            } => (source, fingerprint, revision, total, bytes),
         };
+        if bytes.len() as u64 > total {
+            continue;
+        }
         let document = bytes.starts_with(b"%PDF-");
         let (limit, kind) = if document {
             (MAX_DOCUMENT_BYTES, OversizeKind::Document)
@@ -184,20 +199,24 @@ pub(super) fn read(
             (MAX_EDITABLE_FILE_BYTES, OversizeKind::Editable)
         };
         if total > limit {
-            return Ok(LoadedFile {
-                source,
-                content: FileContent::ReadOnly(ReadOnlyReason::Oversize {
-                    bytes: total,
-                    limit,
-                    kind,
-                }),
-            });
+            return Ok((
+                LoadedFile {
+                    source,
+                    content: FileContent::ReadOnly(ReadOnlyReason::Oversize {
+                        bytes: total,
+                        limit,
+                        kind,
+                    }),
+                },
+                None,
+            ));
         }
         let mut rest = Parts {
             session: &mut *session,
             worktree,
             source: &source,
             fingerprint,
+            revision,
             total,
             offset: bytes.len() as u64,
         };
@@ -218,7 +237,7 @@ pub(super) fn read(
             }
         };
         match whole {
-            Whole::Read(loaded) => return Ok(loaded),
+            Whole::Read(loaded) => return Ok((loaded, revision)),
             Whole::Changed => continue,
         }
     }
@@ -242,6 +261,7 @@ struct Parts<'a> {
     worktree: &'a Path,
     source: &'a Path,
     fingerprint: crate::repository::editor_file::FileFingerprint,
+    revision: Option<FileRevision>,
     total: u64,
     offset: u64,
 }
@@ -266,12 +286,21 @@ impl Parts<'_> {
             .and_then(RepositoryReply::into_file_part)
             .map_err(FileIoError::Device)?;
             let FileReadReply::Part {
-                fingerprint, bytes, ..
+                source,
+                fingerprint,
+                revision,
+                total,
+                bytes,
             } = reply
             else {
                 return Ok(false);
             };
-            if fingerprint != self.fingerprint || bytes.is_empty() {
+            if source != self.source
+                || fingerprint != self.fingerprint
+                || revision != self.revision
+                || total != self.total
+                || bytes.is_empty()
+            {
                 return Ok(false);
             }
             self.offset += bytes.len() as u64;
@@ -465,145 +494,268 @@ pub(super) struct DeviceSave {
     /// The file the buffer was read from.
     pub destination: PathBuf,
     pub text: String,
-    /// What the file held when the buffer last matched it.
+    /// The exact last version the buffer read or saved.
+    pub disk_revision: Option<FileRevision>,
     pub disk_hash: blake3::Hash,
-    /// Saves whose outcome the device never confirmed, any of which the
-    /// file may hold now.
-    pub unconfirmed: Vec<blake3::Hash>,
-    /// Save whatever the file holds now.
+    /// This buffer's earlier saves whose answers were lost: the version
+    /// each was held to, and its text. The file holding one of those texts
+    /// at a newer version is that save landing, not someone else's change.
+    pub unconfirmed: Vec<(FileRevision, blake3::Hash)>,
+    /// Explicitly replace the version currently on disk.
     pub overwrite: bool,
 }
 
-/// What became of a device save, and whether the file may now hold the
-/// save without the device having said so.
-pub(super) struct DeviceSaved {
-    pub result: Result<SaveOutcome, FileIoError>,
-    pub unconfirmed: bool,
+/// What a finished save means for the buffer's earlier saves whose answers
+/// were lost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlierSaves {
+    /// The file's version is unknown, so any of them may still land.
+    Pending,
+    /// The file is at `current`, or at a version newer than any of them was
+    /// held to when `None`. A revision never recurs, so only those held to
+    /// `current` may still land.
+    Settled { current: Option<FileRevision> },
+    /// This save's answer was lost too, while the file was at `held_to`.
+    Joined { held_to: FileRevision },
 }
 
-/// Saves a device pane's buffer over the file it was read from, if that
-/// still holds what the buffer last matched. A save whose answer was lost is
-/// checked by reading the file back: it either holds the save, still holds
-/// what it did, or holds something else, which is a conflict.
+/// A sent save the device didn't make, or may not have.
+enum Unanswered {
+    /// The file wasn't the version the save was held to; it held this.
+    Refused(blake3::Hash),
+    /// Its answer was lost.
+    Lost(FileSaveFailure),
+}
+
+/// What became of a device save.
+pub(super) struct DeviceSaved {
+    pub result: Result<SaveOutcome, FileIoError>,
+    pub revision: Option<FileRevision>,
+    pub earlier: EarlierSaves,
+}
+
+/// Saves the exact observed version. If the reply is lost, an unchanged
+/// revision proves the request can still run, even when its text matches.
+///
+/// A version holding the text of one of the buffer's unconfirmed saves is
+/// the buffer's own, so the save is held to it and sent again rather than
+/// reported as a conflict. So is a version holding this save's text while
+/// an earlier save held to it may still land: saving again moves the file
+/// past it, so that save can't replace this one.
 pub(super) fn save(device: &dyn DeviceFiles, save: DeviceSave) -> DeviceSaved {
-    let saved_hash = blake3::hash(save.text.as_bytes());
-    let expected = if save.overwrite {
-        SaveExpectation::Any
-    } else {
-        SaveExpectation::OneOf(
-            std::iter::once(save.disk_hash)
-                .chain(save.unconfirmed.iter().copied())
-                .map(|hash| *hash.as_bytes())
-                .collect(),
-        )
+    let rejected = |message| DeviceSaved {
+        result: Err(FileIoError::Device(message)),
+        revision: None,
+        earlier: EarlierSaves::Pending,
     };
     let name = file_name(&save.destination);
-    // Each path is a JSON string; each expected hash a JSON array of 32
-    // numbers.
     let paths = [&save.worktree, &save.destination]
         .into_iter()
         .map(|path| json_string_len(&path.to_string_lossy()))
         .sum::<usize>();
-    if json_string_len(&save.text) + paths + 160 * (save.unconfirmed.len() + 1) + 1024
-        > MAX_SAVE_REQUEST_BYTES
-    {
-        return DeviceSaved {
-            result: Err(FileIoError::Device(format!(
-                "{name} is too large to save to the device from here. Edit it in a terminal on the device."
-            ))),
-            unconfirmed: false,
-        };
+    if json_string_len(&save.text) + paths + 1024 > MAX_SAVE_REQUEST_BYTES {
+        return rejected(format!(
+            "{name} is too large to save to the device from here. Edit it in a terminal on the device."
+        ));
     }
-    let outcome = device.save(FileWriteRequest {
-        worktree: save.worktree.clone(),
-        path: save.destination.clone(),
-        expected,
-        content: save.text,
-    });
+
+    let own = |hash: &blake3::Hash| save.unconfirmed.iter().any(|(_, text)| text == hash);
+    let may_land_at = |revision: FileRevision| {
+        save.unconfirmed
+            .iter()
+            .any(|(held_to, _)| *held_to == revision)
+    };
+    let conflict = |disk_hash, current| DeviceSaved {
+        result: Ok(SaveOutcome::Conflict { disk_hash }),
+        revision: None,
+        earlier: EarlierSaves::Settled { current },
+    };
+    let unknown = |message, held_to| DeviceSaved {
+        result: Err(FileIoError::Device(message)),
+        revision: None,
+        earlier: EarlierSaves::Joined { held_to },
+    };
+    let (mut observed, mut expected_hash) = if save.overwrite {
+        match overwrite_revision(device, &save.worktree, &save.destination) {
+            Ok(revision) => (revision, None),
+            Err(error) => return rejected(error),
+        }
+    } else if let Some(revision) = save.disk_revision {
+        (revision, Some(save.disk_hash))
+    } else {
+        // The last save's answer named no revision. The file still holding
+        // what the buffer last had is that version, whoever wrote it.
+        match current_version(device, &save.worktree, &save.destination) {
+            Ok((revision, hash)) if hash == save.disk_hash || own(&hash) => (revision, Some(hash)),
+            Ok((revision, hash)) => return conflict(hash, Some(revision)),
+            Err(error) => return rejected(error),
+        }
+    };
+    let saved_hash = blake3::hash(save.text.as_bytes());
     let saved = |durability| SaveOutcome::Saved {
         content_hash: saved_hash,
         durability,
     };
-    let known = |result| DeviceSaved {
-        result,
-        unconfirmed: false,
-    };
-    let failure = match outcome {
-        Ok(FileWriteOutcome::Saved) => return known(Ok(saved(SaveDurability::Durable))),
-        Ok(FileWriteOutcome::SavedUnconfirmed { error }) => {
-            return known(Ok(saved(SaveDurability::Unconfirmed { error })));
-        }
-        Ok(FileWriteOutcome::Conflict { disk_hash }) => {
-            return known(Ok(SaveOutcome::Conflict {
-                disk_hash: blake3::Hash::from_bytes(disk_hash),
-            }));
-        }
-        Err(failure) if !failure.outcome_unknown => {
-            return known(Err(FileIoError::Device(device_error(failure.message))));
-        }
-        Err(failure) => failure,
-    };
     let device_name = device_name();
-    match current_hash(device, &save.worktree, &save.destination) {
-        Ok(hash) if hash == saved_hash => known(Ok(saved(SaveDurability::Unconfirmed {
-            error: format!("{device_name} saved it, but its answer was lost"),
-        }))),
-        // The save may still be waiting on the device, behind another
-        // change to the checkout, and land later: the next save accepts it.
-        Ok(hash) if hash == save.disk_hash || save.unconfirmed.contains(&hash) => DeviceSaved {
-            result: Err(FileIoError::Device(format!(
-                "{device_name} hasn't saved {name} yet: {}. Save again.",
-                failure.message
-            ))),
-            unconfirmed: true,
-        },
-        Ok(disk_hash) => known(Ok(SaveOutcome::Conflict { disk_hash })),
-        Err(_) => DeviceSaved {
-            result: Err(FileIoError::Device(format!(
-                "{} {device_name} may or may not have saved {name}; save again once it's back.",
-                failure.message
-            ))),
-            unconfirmed: true,
+    // Each retry is held to a newer version than the last, which holds the
+    // text of one of the buffer's saves, so they are bounded by those saves.
+    for _ in 0..save.unconfirmed.len() + 2 {
+        let unanswered = match device.save(FileWriteRequest {
+            worktree: save.worktree.clone(),
+            path: save.destination.clone(),
+            expected: SaveExpectation::Observed {
+                revision: observed,
+                content_hash: expected_hash.map(|hash| *hash.as_bytes()),
+            },
+            content: save.text.clone(),
+        }) {
+            Ok(FileWriteOutcome::SavedObserved {
+                revision,
+                durability_error,
+            }) => {
+                let durability = durability_error.map_or(SaveDurability::Durable, |error| {
+                    SaveDurability::Unconfirmed { error }
+                });
+                // The save made a version none of the earlier ones was held to.
+                return DeviceSaved {
+                    result: Ok(saved(durability)),
+                    revision,
+                    earlier: EarlierSaves::Settled { current: None },
+                };
+            }
+            Ok(FileWriteOutcome::Conflict { disk_hash }) => {
+                Unanswered::Refused(blake3::Hash::from_bytes(disk_hash))
+            }
+            Ok(FileWriteOutcome::Saved | FileWriteOutcome::SavedUnconfirmed { .. }) => {
+                return unknown(
+                    "The device did not confirm the revision of its save. Reload the file before saving again.".into(),
+                    observed,
+                );
+            }
+            Err(failure) if !failure.outcome_unknown => {
+                return rejected(device_error(failure.message));
+            }
+            Err(failure) => Unanswered::Lost(failure),
+        };
+        let current = current_version(device, &save.worktree, &save.destination);
+        // Past the first arm the file has left `observed`, so this request
+        // can no longer land.
+        match (current, &unanswered) {
+            (Ok((revision, _)), Unanswered::Lost(failure)) if revision == observed => {
+                return unknown(
+                    format!(
+                        "{device_name} hasn't saved {name} yet: {}. Save again.",
+                        failure.message
+                    ),
+                    observed,
+                );
+            }
+            (Ok((revision, hash)), _) if hash == saved_hash && !may_land_at(revision) => {
+                let durability = match &unanswered {
+                    Unanswered::Lost(_) => SaveDurability::Unconfirmed {
+                        error: format!("{device_name} saved it, but its answer was lost"),
+                    },
+                    Unanswered::Refused(_) => SaveDurability::Durable,
+                };
+                return DeviceSaved {
+                    result: Ok(saved(durability)),
+                    revision: Some(revision),
+                    earlier: EarlierSaves::Settled {
+                        current: Some(revision),
+                    },
+                };
+            }
+            (Ok((revision, hash)), _) if hash == saved_hash || own(&hash) => {
+                (observed, expected_hash) = (revision, Some(hash));
+            }
+            (Ok((revision, hash)), _) => return conflict(hash, Some(revision)),
+            (Err(_), Unanswered::Lost(failure)) => {
+                return unknown(
+                    format!(
+                        "{} {device_name} may or may not have saved {name}; save again once it's back.",
+                        failure.message
+                    ),
+                    observed,
+                );
+            }
+            // A refused save whose file can't be read back: the file may
+            // still be at a version an earlier save was held to.
+            (Err(_), Unanswered::Refused(disk_hash)) => {
+                return DeviceSaved {
+                    earlier: EarlierSaves::Pending,
+                    ..conflict(*disk_hash, None)
+                };
+            }
+        }
+    }
+    // Every request so far was held to a version the file has since left.
+    DeviceSaved {
+        result: Err(FileIoError::Device(format!(
+            "{name} kept changing on {device_name} while it was saved. Save again."
+        ))),
+        revision: None,
+        earlier: EarlierSaves::Settled {
+            current: Some(observed),
         },
     }
 }
 
-/// The BLAKE3 hash of what the device file `path` holds now.
-fn current_hash(
+/// What to do about a device whose reads name no revision to save over.
+fn outdated_for_saves() -> String {
+    let device = device_name();
+    format!(
+        "{device} has an older cagents that can't save files from this window. Update {device} from the device banner, then save again."
+    )
+}
+
+/// Explicit overwrite needs only the current regular file's revision.
+fn overwrite_revision(
     device: &dyn DeviceFiles,
     worktree: &Path,
     path: &Path,
-) -> Result<blake3::Hash, String> {
+) -> Result<FileRevision, String> {
+    let mut session = device.connect()?;
+    match first_part(session.as_mut(), worktree, path)? {
+        FileReadReply::Part {
+            source,
+            revision: Some(revision),
+            ..
+        } if source == path => Ok(revision),
+        FileReadReply::Part { revision: None, .. } => Err(outdated_for_saves()),
+        _ => Err("The file is no longer the one the tab opened.".into()),
+    }
+}
+
+/// The hash and revision of one complete, verified read from the device.
+fn current_version(
+    device: &dyn DeviceFiles,
+    worktree: &Path,
+    path: &Path,
+) -> Result<(FileRevision, blake3::Hash), String> {
     let mut session = device.connect()?;
     let mut hasher = blake3::Hasher::new();
-    let first = ask(
-        session.as_mut(),
-        RepositoryRequest::ReadFile(FileReadRequest {
-            worktree: worktree.to_owned(),
-            path: path.to_owned(),
-            offset: 0,
-            expected: None,
-        }),
-    )
-    .and_then(RepositoryReply::into_file_part)?;
+    let first = first_part(session.as_mut(), worktree, path)?;
     let FileReadReply::Part {
         source,
         fingerprint,
+        revision,
         total,
         bytes,
     } = first
     else {
         return Err("The file is no longer one the tab can save.".into());
     };
-    if source != path || total > MAX_EDITABLE_FILE_BYTES {
+    if source != path || total > MAX_EDITABLE_FILE_BYTES || bytes.len() as u64 > total {
         return Err("The file is no longer the one the tab opened.".into());
     }
+    let revision = revision.ok_or_else(outdated_for_saves)?;
     hasher.update(&bytes);
     let whole = Parts {
         session: session.as_mut(),
         worktree,
         source: path,
         fingerprint,
+        revision: Some(revision),
         total,
         offset: bytes.len() as u64,
     }
@@ -615,7 +767,7 @@ fn current_hash(
     if !whole {
         return Err("The file changed while it was read back.".into());
     }
-    Ok(hasher.finalize())
+    Ok((revision, hasher.finalize()))
 }
 
 #[cfg(test)]

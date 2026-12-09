@@ -2746,7 +2746,10 @@ fn locate(
             let transcript = match crate::agent::claude_transcript_for_start(&root, &directory, &id)
             {
                 Ok(transcript) => transcript,
-                Err(crate::agent::ClaudeTranscriptError::Unavailable(_)) => {
+                Err(
+                    crate::agent::ClaudeTranscriptError::Missing(_)
+                    | crate::agent::ClaudeTranscriptError::Unavailable(_),
+                ) => {
                     return Location::Missed;
                 }
                 Err(crate::agent::ClaudeTranscriptError::Invalid(_)) => return Location::Unchanged,

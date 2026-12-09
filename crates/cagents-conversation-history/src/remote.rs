@@ -312,6 +312,17 @@ fn checked_draft_permission(
     }
 }
 
+/// Only a positive answer proves a listed transcript is missing. An older
+/// daemon or interrupted read leaves the ordinary resume decision in place.
+pub fn transcript_missing(path: PathBuf) -> bool {
+    connect_for_history_check().is_ok_and(|mut connection| {
+        matches!(
+            ask(&mut connection, &Request::TranscriptMissing { path }),
+            Ok(Reply::TranscriptMissing(true))
+        )
+    })
+}
+
 /// What a device's agent listed of its conversations, if it was asked to,
 /// which of them something holds, and the directories they ran in that are
 /// gone.

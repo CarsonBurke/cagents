@@ -2292,6 +2292,9 @@ fn execute(shared: Arc<Shared>, permit: impl Into<Permit>) -> Result<Prepared, S
         .is_none()
         .then(|| Arc::new(tool_text::PreparedSources::new(&item.content)));
     let document = prose_document::Data::snapshot(&parsed.markdown);
+    // As the item's renderer reads it, so the UI thread doesn't walk the
+    // whole document when it first shows it.
+    document.bind(&Arc::from(item.id.as_str()), &super::prose::ROOT);
     // What the message links to, so a change of labels finds the messages it
     // reads otherwise in without reading their text again.
     let mut links = CachedItem::prose(&item.content)

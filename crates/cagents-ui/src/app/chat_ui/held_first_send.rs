@@ -232,7 +232,7 @@ impl Cagents {
             // A pane whose publication the registry refused while it waited
             // is this window's alone now, and starts here.
             start.allow_local |= self.durable.local_only_cards.contains(&card);
-            tasks.push(self.start_chat_with_upgrade(
+            tasks.push(self.start_chat_with_admission(
                 card,
                 session,
                 chat::Intent::Start,

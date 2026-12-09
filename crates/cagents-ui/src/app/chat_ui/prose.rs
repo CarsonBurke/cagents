@@ -59,11 +59,15 @@ pub(super) fn view(
     renderer(cached, target, find).items(cached.markdown.items(), settings)
 }
 
+/// The path an item's own Markdown is drawn from, which its logical
+/// identities are bound under (see [`prose_document::Data::bind`]).
+pub(super) const ROOT: [u32; 1] = [0];
+
 /// What draws `cached`'s own Markdown, from its root.
 fn renderer(cached: &CachedItem, target: Target, find: Option<&str>) -> Renderer {
     Renderer {
         document: cached.document.clone().expect("prepared prose document"),
-        root_path: 1,
+        root_path: ROOT.len(),
         target,
         palette: cached.fences.palette(cosmic::theme::is_dark()),
         presentation: cached.presentation,
@@ -80,7 +84,7 @@ fn renderer(cached: &CachedItem, target: Target, find: Option<&str>) -> Renderer
                 |item| item.id.clone(),
             )
             .into(),
-        path: vec![0],
+        path: ROOT.to_vec(),
         dark: cosmic::theme::is_dark(),
         find: find.map(|_| find_navigation::render_revision(target)),
     }
@@ -202,10 +206,15 @@ impl Renderer {
         self.descendants(false)
     }
     fn descendants(&self, chunk: bool) -> virtualized::LogicalRanges {
+        self.descendants_at(&self.path, chunk)
+    }
+    /// [`Self::descendants`] of the node at `path`, a path from the same
+    /// root as this renderer's.
+    fn descendants_at(&self, path: &[u32], chunk: bool) -> virtualized::LogicalRanges {
         self.document.logical_ranges(
             &self.item,
-            &self.path[..self.root_path],
-            &self.path[self.root_path..],
+            &path[..self.root_path],
+            &path[self.root_path..],
             chunk,
         )
     }
@@ -256,8 +265,17 @@ impl Renderer {
     /// [`Self::block_revision`] from `style`, the [`Self::style_revision`]
     /// its siblings share, so a long list or table hashes that once.
     fn node_revision(&self, style: &crate::fingerprint::Hasher) -> crate::fingerprint::Hasher {
+        self.node_revision_at(&self.path, style)
+    }
+    /// [`Self::node_revision`] of the node at `path`, a path from the same
+    /// root as this renderer's.
+    fn node_revision_at(
+        &self,
+        path: &[u32],
+        style: &crate::fingerprint::Hasher,
+    ) -> crate::fingerprint::Hasher {
         use std::hash::Hash;
-        let path = &self.path[self.root_path..];
+        let path = &path[self.root_path..];
         let mut revision = style.clone();
         self.document.fingerprint(path).hash(&mut revision);
         self.document.fences(path, |fence| {
@@ -319,21 +337,45 @@ impl Renderer {
             .into();
         }
         let style = self.style_revision(&settings);
+        // One builder for every row, which makes a block's renderer only when
+        // the column mounts it. A long answer has thousands of blocks and
+        // is described again for each streamed chunk, so describing one must
+        // not copy a renderer or allocate (#7231).
+        let build: virtualized::Shared<'static, Message> = {
+            let parent = self.clone();
+            std::rc::Rc::new(move |index, revision| {
+                let renderer = parent.child(index as u32);
+                retained::kept(revision, move || {
+                    widget::container(renderer.item_at(index, settings))
+                        .padding(iced::Padding::ZERO.top(if index == 0 {
+                            0.0
+                        } else {
+                            settings.spacing.0
+                        }))
+                        .into()
+                })
+            })
+        };
+        let mut path = self.path.clone();
+        path.push(0);
         let rows = items
             .iter()
             .enumerate()
             .map(|(index, item)| {
                 use std::hash::{Hash, Hasher};
-                let renderer = self.child(index as u32);
-                let key = selection::logical_identity(&renderer.item, &renderer.path);
-                let mut revision = renderer.node_revision(&style);
+                *path.last_mut().expect("the block's index") = index as u32;
+                let key = selection::logical_identity(&self.item, &path);
+                let mut revision = self.node_revision_at(&path, &style);
                 // A block showing an image draws again once its preview is
                 // decoded, released or found missing.
                 if markdown::shows_image(item) {
                     self.figures.version().hash(&mut revision);
                 }
                 let revision = revision.finish();
-                let estimate = renderer.stats().estimate(settings)
+                let estimate = self
+                    .document
+                    .stats(&path[self.root_path..])
+                    .estimate(settings)
                     + if index == 0 { 0.0 } else { settings.spacing.0 };
                 let logical_len = match item {
                     markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
@@ -342,25 +384,11 @@ impl Renderer {
                     markdown::Item::CodeBlock { code, .. } => Some(code.len()),
                     _ => None,
                 };
-                let descendants = if logical_len.is_none() {
-                    renderer.descendants(false)
-                } else {
-                    Default::default()
-                };
-                let mut row = virtualized::Row::new(key, revision, estimate, None, move || {
-                    let renderer = renderer.clone();
-                    retained::kept(revision, move || {
-                        widget::container(renderer.item_at(index, settings))
-                            .padding(iced::Padding::ZERO.top(if index == 0 {
-                                0.0
-                            } else {
-                                settings.spacing.0
-                            }))
-                            .into()
-                    })
-                });
+                let mut row = virtualized::Row::shared(key, revision, estimate, &build, index);
                 row.anchor = true;
-                row.descendants = descendants;
+                if logical_len.is_none() {
+                    row.descendants = self.descendants_at(&path, false);
+                }
                 row.logical = logical_len.map(|len| virtualized::LogicalRange {
                     identity: key,
                     bytes: 0..len,

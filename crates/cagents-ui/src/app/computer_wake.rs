@@ -71,7 +71,7 @@ impl Cagents {
         // asked for again with their attempts restored, and the terminals
         // that did rejoin what their daemon still hosts.
         if crate::device::is_remote() {
-            self.device_ui.probe.answered(now);
+            self.device_ui.probe.returned(now);
         }
         let chats = self.chat_computer_woke(now);
         Task::batch([chats, self.rejoin_lost_terminals_after_wake()])

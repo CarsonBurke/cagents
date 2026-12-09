@@ -25,6 +25,12 @@ pub(super) struct Viewport {
     pub fresh: bool,
 }
 impl Viewport {
+    /// The anchor of a view scrolled above the bottom. A view that scrolled
+    /// back down to the bottom follows output, as if it had never scrolled.
+    pub(super) fn scrolled(&self) -> Option<&Arc<ViewportAnchor>> {
+        self.anchor.as_ref().filter(|anchor| !anchor.follows())
+    }
+
     /// Numbers a new presentation of `source`, always above the last one.
     pub(super) fn advance(&mut self, source: u64) {
         self.source_generation = source;
@@ -141,14 +147,12 @@ impl HostState {
         let maximum = snapshot.scroll.total.saturating_sub(u64::from(rows));
         view.anchor = match scroll {
             crate::terminal::ipc::TerminalScroll::Bottom => None,
-            crate::terminal::ipc::TerminalScroll::Top => Some(ViewportAnchor::new(0)),
-            crate::terminal::ipc::TerminalScroll::Row(row) => {
-                Some(ViewportAnchor::new(row.min(maximum)))
-            }
-            crate::terminal::ipc::TerminalScroll::Lines(delta) => Some(match &view.anchor {
+            crate::terminal::ipc::TerminalScroll::Top => ViewportAnchor::at(0, maximum),
+            crate::terminal::ipc::TerminalScroll::Row(row) => ViewportAnchor::at(row, maximum),
+            crate::terminal::ipc::TerminalScroll::Lines(delta) => match view.scrolled() {
                 Some(anchor) => anchor.scroll_by(delta, maximum),
-                None => ViewportAnchor::new(maximum.saturating_add_signed(delta).min(maximum)),
-            }),
+                None => ViewportAnchor::at(maximum.saturating_add_signed(delta), maximum),
+            },
         }
         .map(Arc::new);
         self.viewport_changed(client, id, snapshot.generation);
@@ -467,7 +471,7 @@ pub(in crate::host) fn snapshot(
             let share_rows = visible.next().is_some();
             (
                 handle.clone(),
-                view.anchor.clone(),
+                view.scrolled().cloned(),
                 view.size.map(|size| size.rows),
                 view.epoch,
                 shown,
@@ -797,6 +801,76 @@ mod tests {
         assert_eq!(handle.snapshot().scroll.offset, parser.scroll.offset);
         assert_ne!(top, bottom);
         assert_eq!(unchanged, bottom);
+        handle.shutdown().unwrap();
+    }
+    #[test]
+    fn scrolling_back_down_to_the_bottom_resumes_following_output() {
+        use crate::terminal::ipc::TerminalScroll;
+        use cagents_terminal_client::apply_snapshot;
+
+        let (host, handle, id, _dir) = fixture_with(
+            r#"stty -echo; i=1; while [ $i -le 100 ]; do printf 'ROW-%03d\n' "$i"; i=$((i+1)); done; read line; i=101; while [ $i -le 105 ]; do printf 'ROW-%03d\n' "$i"; i=$((i+1)); done; exec sleep 600"#,
+        );
+        let scroll = |lines| {
+            host.lock()
+                .unwrap()
+                .scroll_client(1, id, TerminalScroll::Lines(lines))
+                .unwrap();
+        };
+        let read = || snapshot(&host, 1, id, 0).unwrap().unwrap();
+        let scrolled = || {
+            host.lock().unwrap().subscriptions.viewports[&(1, id)]
+                .scrolled()
+                .is_some()
+        };
+        let bottom = read();
+        let maximum = bottom.scroll.max_offset();
+
+        // A wheel gesture that returns to the bottom before the worker has
+        // resolved the target never leaves the bottom.
+        scroll(-3);
+        scroll(3);
+        assert!(
+            host.lock().unwrap().subscriptions.viewports[&(1, id)]
+                .anchor
+                .is_none()
+        );
+
+        // Once the view is pinned, the worker resolves the way back down. Two
+        // wheel events share the pinned row and overshoot the bottom.
+        scroll(-10);
+        assert_eq!(read().scroll.offset, maximum - 10);
+        scroll(6);
+        scroll(6);
+        assert!(scrolled(), "the host cannot place a pinned row itself");
+        assert_eq!(read().scroll.offset, maximum);
+        assert!(!scrolled(), "the view at the bottom must follow output");
+
+        handle.input(b"more\n".to_vec()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let followed = loop {
+            let next = apply_snapshot(read(), None).unwrap();
+            let last = next.lines.iter().rev().find_map(|row| {
+                let text = row
+                    .cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>();
+                (!text.trim().is_empty()).then(|| text.trim_end().to_owned())
+            });
+            if last.as_deref() == Some("ROW-105") {
+                break next;
+            }
+            assert!(Instant::now() < deadline, "the view did not follow output");
+            handle.acknowledge_redraw(handle.generation());
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(followed.scroll.max_offset() > maximum);
+        assert_eq!(followed.scroll.offset, followed.scroll.max_offset());
+
+        // Scrolling up again starts from the live bottom.
+        scroll(-2);
+        assert_eq!(read().scroll.offset, followed.scroll.max_offset() - 2);
         handle.shutdown().unwrap();
     }
     #[test]
