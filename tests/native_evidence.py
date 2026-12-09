@@ -4755,6 +4755,79 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(self.tool_calls()[-1], "stop")
         self.assertNotIn("shot never", self.tool_calls())
 
+    def held_pair(self, steps_text: str = "") -> tuple[subprocess.Popen, Path, list[str]]:
+        """A pair whose before side's steps wait for a release file."""
+        before = self.checkout("before", {"src.rs": "old\n"})
+        release = self.root / "release"
+        steps = self.root / "steps.sh"
+        steps.write_text(f"evidence shot first\nwhile [ ! -e {release} ]; do sleep 0.05; done\n{steps_text}")
+        arguments = ["pair", "--before", str(before), "--after", str(before), "--steps", str(steps)]
+        follower = subprocess.Popen(
+            [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        self.addCleanup(follower.communicate)
+        self.addCleanup(lambda: follower.poll() is not None or follower.kill())
+        self.addCleanup(release.touch)
+        self.wait_for_call("shot first")
+        return follower, release, arguments
+
+    def wait_for_call(self, call: str) -> None:
+        deadline = time.monotonic() + HANG_GUARD
+        while not ((self.logs / "remote-tool").exists() and call in self.tool_calls()):
+            self.assertLess(time.monotonic(), deadline, f"no {call}")
+            time.sleep(0.05)
+
+    def test_a_pair_outlives_the_command_that_started_it(self) -> None:
+        follower, release, _ = self.held_pair()
+        # As a tool's timeout ends a command and everything it started.
+        os.killpg(follower.pid, signal.SIGKILL)
+        follower.wait(timeout=HANG_GUARD)
+        waiting = self.run_tool("wait", "--timeout", "1", check=False)
+        self.assertEqual(waiting.returncode, 75, waiting.stderr)
+        self.assertIn("still running", waiting.stderr)
+        release.touch()
+        result = self.run_tool("wait")
+        self.assertIn("shots in", result.stdout)
+        self.assertTrue((self.task / "shots" / "after-first.webp").exists())
+        self.assertEqual(self.tool_calls()[-1], "stop")
+        # Its output and status stay for a later wait.
+        self.assertIn("shots in", self.run_tool("wait").stdout)
+
+    def test_the_same_pair_asked_again_follows_the_running_one(self) -> None:
+        follower, release, arguments = self.held_pair()
+        other = self.root / "other-steps.sh"
+        other.write_text("evidence shot other\n")
+        refused = self.run_tool(*arguments[:-1], str(other), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("another pair is running", refused.stderr)
+        again = subprocess.Popen(
+            [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: again.poll() is not None or again.kill())
+        self.addCleanup(again.communicate)
+        release.touch()
+        stdout, stderr = again.communicate(timeout=HANG_GUARD)
+        self.assertEqual(again.returncode, 0, stderr)
+        self.assertIn("following the pair already running", stderr)
+        self.assertIn("shots in", stdout)
+        follower.communicate(timeout=HANG_GUARD)
+        self.assertEqual(follower.returncode, 0)
+        # One pair ran: each side started once.
+        self.assertEqual(self.tool_calls().count("start before"), 1)
+
+    def test_cancel_ends_a_running_pair(self) -> None:
+        # Its connections end as a cancelled command's do; how the host then
+        # stops the session is test_a_lost_connection_ends_what_it_started_on_the_host's.
+        follower, release, _ = self.held_pair("evidence shot never\n")
+        self.assertIn("cancelled the pair", self.run_tool("cancel").stdout)
+        follower.communicate(timeout=HANG_GUARD)
+        self.assertNotEqual(follower.returncode, 0)
+        release.touch()
+        time.sleep(1)
+        self.assertNotIn("shot never", self.tool_calls())
+        self.assertIn("no pair is running", self.run_tool("cancel").stdout)
+
     def test_an_unknown_host_fails_plainly(self) -> None:
         result = self.run_tool("status", check=False, extra={"CAGENTS_EVIDENCE_REMOTE": "elsewhere"},
                                remote=False)

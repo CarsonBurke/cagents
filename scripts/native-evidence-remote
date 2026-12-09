@@ -25,7 +25,28 @@ tool_root=${self%/scripts/*}
 # shell left, and reaps them before it dies by that signal; the host sees each
 # connection go and ends its work. A signal the caller ignores, as nohup
 # ignores HUP, stays ignored. Otherwise it passes the exit status on.
-if [ "${CAGENTS_EVIDENCE_REMOTE_SUPERVISOR:-}" = "$PPID" ]; then
+#
+# pair is the exception. It takes long enough to outlive a tool's timeout,
+# which would end it and everything it built for nothing, so it runs as a job
+# of its own, below, and the command only follows it: `wait` follows it again
+# and `cancel` ends it. The job itself runs under the supervisor as above.
+following=false
+if [ -z "${CAGENTS_EVIDENCE_PAIR_JOB:-}" ] && [ "${CAGENTS_EVIDENCE_REMOTE_SUPERVISOR:-}" != "$PPID" ]; then
+    leading=("$@")
+    index=0
+    while [ "$index" -lt "${#leading[@]}" ]; do
+        case ${leading[$index]} in
+            --remote | --task) index=$((index + 2)) ;;
+            -*) index=$((index + 1)) ;;
+            pair | wait | cancel) following=true; break ;;
+            *) break ;;
+        esac
+    done
+    unset leading index
+fi
+if [ "$following" = true ]; then
+    unset CAGENTS_EVIDENCE_REMOTE_SUPERVISOR
+elif [ "${CAGENTS_EVIDENCE_REMOTE_SUPERVISOR:-}" = "$PPID" ]; then
     unset CAGENTS_EVIDENCE_REMOTE_SUPERVISOR
 else
     export CAGENTS_EVIDENCE_REMOTE_SUPERVISOR=$$
@@ -56,6 +77,14 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   and stays pinned for retries. START OPTIONS, such as --width PX, --portal gtk or
                   --codex tool-rows, --ui-scoped-fixture or --codex-executable /host/path/codex,
                   go to each side's start. Executable paths name files on HOST.
+                  The pair runs as a job of its own, which this command only
+                  follows: a tool that ends the command leaves the pair
+                  running. Asked again with the same arguments and steps
+                  while it runs, it follows that pair.
+  wait [--timeout SECONDS]
+                  Follow the task's pair again, from its last lines, and exit
+                  with its status; 75 if SECONDS pass while it still runs.
+  cancel          End the task's running pair, its builds and its session.
   build SIDE SOURCE [--integrated | --cef]
                   Copy SOURCE to HOST and give HOST its executables. SOURCE is
                   a checkout directory, whose uncommitted and untracked files
@@ -898,12 +927,138 @@ cmd_pair() {
     printf 'shots in %s\n' "$task/shots"
 }
 
+# A pair's job, which a pair, wait or cancel here follows or ends. Its
+# output and exit status stay in the task, so a command that stops following
+# leaves nothing lost.
+job=$task/pair-job
+
+# The job's process: a shell of its own session that outlives whoever
+# started it, records the pair's status and then exits.
+job_process() {
+    local pid
+    pid=$(cat -- "$job/pid" 2>/dev/null) || return 1
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -qxF native-evidence-pair-job || return 1
+    tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -qxF -- "$task" || return 1
+    printf '%s\n' "$pid"
+}
+
+# Prints the job's output as it comes, its last LINES lines first, until the
+# job ends or SECONDS pass; exits with the pair's status, or 75 if it is
+# still running.
+follow_job() {
+    local lines=$1 seconds=${2:-} pid out err timer=
+    if pid=$(job_process); then
+        tail -s 0.5 -n "$lines" --pid="$pid" -f -- "$job/out" &
+        out=$!
+        tail -s 0.5 -n "$lines" --pid="$pid" -f -- "$job/err" >&2 &
+        err=$!
+        trap 'kill "$out" "$err" ${timer:+"$timer"} 2>/dev/null || :' EXIT
+        if [ -n "$seconds" ]; then
+            (sleep "$seconds"; kill "$out" "$err" 2>/dev/null) &
+            timer=$!
+        fi
+        wait "$out" "$err" || :
+        if ! [ -f "$job/status" ] && job_process >/dev/null; then
+            printf 'native-evidence-remote: the pair is still running; follow it with: scripts/native-evidence --remote %s --task %s wait\n' \
+                "$host" "$task" >&2
+            exit 75
+        fi
+    else
+        tail -n "$lines" -- "$job/out" 2>/dev/null || :
+        tail -n "$lines" -- "$job/err" >&2 2>/dev/null || :
+    fi
+    local status
+    status=$(cat -- "$job/status" 2>/dev/null) ||
+        die "the pair stopped without a status; its output is in $job"
+    exit "$status"
+}
+
+cmd_pair_job() {
+    mkdir -p -- "$job"
+    exec {launch}>>"$job/.launch.lock"
+    flock "$launch"
+    # What the pair is: its arguments and steps. Asked again for the same
+    # while it runs, this follows it rather than refusing.
+    local key steps='' argument previous=''
+    for argument in "$@"; do
+        [ "$previous" != --steps ] || steps=$argument
+        previous=$argument
+    done
+    key=$({ printf '%s\0' "$PWD" "$@"; [ ! -f "$steps" ] || cat -- "$steps"; } | sha256sum | cut -d' ' -f1)
+    if job_process >/dev/null; then
+        [ "$(cat -- "$job/key" 2>/dev/null)" = "$key" ] ||
+            die "another pair is running for this task; follow it with: scripts/native-evidence --remote $host --task $task wait, or end it with: cancel"
+        printf 'following the pair already running for this task\n' >&2
+        exec {launch}>&-
+        follow_job 20
+    fi
+    rm -f -- "$job/status" "$job/pid"
+    : >"$job/out"
+    : >"$job/err"
+    printf '%s\n' "$key" >"$job/key"
+    # Started from a shell that exits at once, so the job belongs to no
+    # process of this command: a tool that ends this command, and everything
+    # it started, leaves the job running. It records the status itself.
+    (
+        CAGENTS_EVIDENCE_PAIR_JOB=1 JOB=$job setsid bash -c '
+            "$@" >>"$JOB/out" 2>>"$JOB/err" </dev/null
+            status=$?
+            printf "%s\n" "$status" >"$JOB/status.new" && mv -f -- "$JOB/status.new" "$JOB/status"
+        ' native-evidence-pair-job "$self" --remote "$host" --task "$task" pair "$@" \
+            </dev/null >/dev/null 2>&1 {launch}>&- &
+        printf '%s\n' "$!" >"$job/pid"
+    )
+    exec {launch}>&-
+    printf 'native-evidence-remote: the pair runs on its own; if this command stops, follow it again with: scripts/native-evidence --remote %s --task %s wait, or end it with: cancel\n' \
+        "$host" "$task" >&2
+    follow_job +1
+}
+
+cmd_wait() {
+    local seconds=
+    while [ "$#" -gt 0 ]; do
+        case $1 in
+            --timeout)
+                [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die '--timeout needs a whole number of seconds' 2
+                seconds=$2
+                shift 2
+                ;;
+            *) die "unknown wait option: $1" 2 ;;
+        esac
+    done
+    [ -f "$job/key" ] || die 'no pair has run for this task'
+    follow_job 20 "$seconds"
+}
+
+cmd_cancel() {
+    local pid deadline
+    pid=$(job_process) || { printf 'no pair is running for this task\n'; return; }
+    # The pair under its supervisor, which ends its connections, and with
+    # them its work and session on the host, as a cancelled command's do.
+    pkill -TERM -P "$pid" || :
+    deadline=$((SECONDS + 60))
+    while job_process >/dev/null && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.2; done
+    ! job_process >/dev/null || die 'the pair did not stop within 60 seconds'
+    printf 'cancelled the pair; its output is in %s\n' "$job"
+}
+
 case $command in
-    pair | clean | build | start) lock_task ;;
+    clean | build | start) lock_task ;;
+    pair) [ -z "${CAGENTS_EVIDENCE_PAIR_JOB:-}" ] || lock_task ;;
 esac
 
 case $command in
-    pair) cmd_pair "$@" ;;
+    pair)
+        if [ -n "${CAGENTS_EVIDENCE_PAIR_JOB:-}" ]; then
+            unset CAGENTS_EVIDENCE_PAIR_JOB JOB
+            cmd_pair "$@"
+        else
+            cmd_pair_job "$@"
+        fi
+        ;;
+    wait) cmd_wait "$@" ;;
+    cancel) cmd_cancel ;;
     clean) cmd_clean ;;
     build) cmd_build "$@" ;;
     start) cmd_start "$@" ;;
