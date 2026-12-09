@@ -894,7 +894,7 @@ fn arrival(arrival: Arrival) -> &'static str {
         Arrival::Prompted => "Started their next turn",
         Arrival::NextStep => "Handed to them; arrives at their next step",
         Arrival::Handed => "Handed to them; not yet confirmed",
-        Arrival::Inbox => "Waiting in their inbox until they check it",
+        Arrival::Inbox => "Left in their inbox; they see it only once they check it",
         Arrival::NextSession => "Held for their next session",
         Arrival::User => "Left in your inbox",
         Arrival::Started => "Started a run for them",
