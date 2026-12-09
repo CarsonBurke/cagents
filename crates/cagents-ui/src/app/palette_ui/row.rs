@@ -4,16 +4,45 @@ use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
 use iced::{Event, Length, Rectangle, Size, Vector};
 
+/// A result row, its native state kept with the entry it acts on. `edit`
+/// is what Shift+Enter on the row sends while the row holds keyboard focus,
+/// as an assistive technology can give it: a saved command opens for
+/// editing, as Shift+Enter in the search field does, instead of running on
+/// the Enter its button would otherwise answer.
 pub(super) fn owned<'a>(
     identity: EntryIdentity,
     content: Element<'a, Message>,
+    edit: Option<Message>,
 ) -> Element<'a, Message> {
-    Element::new(Row { identity, content })
+    Element::new(Row {
+        identity,
+        content,
+        edit,
+    })
 }
 
 struct Row<'a> {
     identity: EntryIdentity,
     content: Element<'a, Message>,
+    edit: Option<Message>,
+}
+
+/// Whether a control in the row holds keyboard focus.
+#[derive(Default)]
+struct Focused(bool);
+
+impl Operation for Focused {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        _id: Option<&iced::advanced::widget::Id>,
+        _bounds: Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        self.0 |= state.is_focused();
+    }
 }
 
 impl Widget<Message, Theme, Renderer> for Row<'_> {
@@ -82,6 +111,32 @@ impl Widget<Message, Theme, Renderer> for Row<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if let Some(edit) = &self.edit
+            && let Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
+                modifiers,
+                repeat,
+                ..
+            }) = event
+            && *modifiers == iced::keyboard::Modifiers::SHIFT
+            && !shell.is_event_captured()
+        {
+            let mut focused = Focused::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut focused,
+            );
+            if focused.0 {
+                // A held Shift+Enter edits once.
+                if !repeat {
+                    shell.publish(edit.clone());
+                }
+                shell.capture_event();
+                return;
+            }
+        }
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,

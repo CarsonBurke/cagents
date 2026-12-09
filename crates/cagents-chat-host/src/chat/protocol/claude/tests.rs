@@ -6405,9 +6405,11 @@ fn injected_context_is_classified_by_what_it_says() {
 /// A reopened chat shows only the steps the live one did. These are records
 /// Claude Code 2.1.325 saves as meta, shaped as saved, which it never streams
 /// to `--output-format stream-json`: a goal's setup note and a scheduled
-/// wakeup's prompt were observed absent from the wire, and the goal check-in
-/// about background work and the prompts resuming a stopped or cut-off
-/// response were never seen there.
+/// prompt were observed absent from the wire, and the goal check-in about
+/// background work and the prompts resuming a stopped or cut-off response
+/// were never seen there. A scheduled prompt that names what woke it shows as
+/// the notice a live run's `command_lifecycle` brings; this one names
+/// nothing, so no live run would have shown it.
 #[test]
 fn saved_meta_claude_code_never_streams_stays_hidden() {
     let prompt = json!({"type":"user","uuid":"prompt","message":{"role":"user","content":"Go"}});
@@ -6427,6 +6429,59 @@ fn saved_meta_claude_code_never_streams_stays_hidden() {
                 .collect::<Vec<_>>(),
             ["prompt:0", "msg-answer:0"],
             "{record}: {history:?}"
+        );
+    }
+}
+
+/// A run Claude Code started on schedule opens its turn with the same notice
+/// live and reopened: what Claude Code 2.1.325 streamed and saved for a
+/// one-time job and a wakeup that each ran once.
+#[test]
+fn a_scheduled_run_reads_the_same_live_and_reopened() {
+    let mut adapter = Claude::default();
+    let mut steps = Vec::new();
+    for line in include_str!("schedule/wakeup-2.1.325.jsonl").lines() {
+        let frame: Value = serde_json::from_str(line).unwrap();
+        if let Some(at) = frame["timestamp"].as_str() {
+            let at = at.parse::<jiff::Timestamp>().unwrap();
+            adapter.schedule.clock = Some(at.as_millisecond() as u64);
+        }
+        steps.push(adapter.receive(frame).unwrap());
+    }
+    let live = shown_items(&steps);
+    let history = settled_history(
+        include_str!("schedule/wakeup-2.1.325.saved.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect(),
+    );
+    let runs = |items: &[Item]| {
+        items
+            .iter()
+            .filter(|item| matches!(item.content, ItemContent::Delivery { .. }))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let live_runs = runs(&live);
+    assert_eq!(live_runs.len(), 2, "{live:?}");
+    assert!(live_runs.iter().all(|item| item.role == Role::User));
+    assert_eq!(live_runs, runs(&history), "{history:?}");
+    // Each run's answer follows its notice in both.
+    for items in [&live, &history] {
+        let order = items
+            .iter()
+            .filter_map(|item| match &item.content {
+                ItemContent::Delivery { summary, .. } => Some(summary.clone()),
+                ItemContent::Text { text, .. } if matches!(text.as_str(), "ONESHOT" | "WOKE") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            order,
+            ["Scheduled run", "ONESHOT", "Scheduled wakeup", "WOKE"],
+            "{items:?}"
         );
     }
 }

@@ -370,7 +370,7 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
                         ..
                     } if handle == SESSION => ServerMessage::Error(ProtocolError::new(
                         ProtocolErrorCode::InvalidRequest,
-                        "No room for another chat: 16 chats are open, and the limit is 16.\n\nClose a chat you have finished with, then try again; `cagents chat capacity` lists the open ones. None of them could be stopped to make room: only a finished Claude chat that no window shows and that has nothing left running can be. Chats that only show saved history don't count. To allow more at once, run `cagents chat capacity set 48`.",
+                        "No room for another chat: 16 chats are open, and the limit is 16.\n\nClose a chat you have finished with, then try again; `cagents chat capacity` lists the open ones. None of them could be stopped to make room: only a finished Claude chat that no window shows and that has nothing left running or scheduled can be. Chats that only show saved history don't count. To allow more at once, run `cagents chat capacity set 48`.",
                         false,
                     )),
                     ClientRequest::Agent {

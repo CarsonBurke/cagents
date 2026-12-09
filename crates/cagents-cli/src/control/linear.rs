@@ -23,7 +23,7 @@ fn convert(error: linear::Error) -> AppError {
 }
 fn output(command: &'static str, data: Value, list: Option<human::List>) -> CommandOutput {
     let human = match list {
-        Some(list) => human::render(list, &data),
+        Some(list) => human::render(list, &data, super::budget::line_width()),
         None => serde_json::to_string_pretty(&data).unwrap_or_default(),
     };
     CommandOutput {

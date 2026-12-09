@@ -259,6 +259,11 @@ pub struct Resident {
     /// reports none.
     #[serde(default)]
     pub background_tasks: Option<usize>,
+    /// Until when what the provider scheduled may still start a turn; see
+    /// [`chat::Schedule::pending_until`]. A helper that predates it reports
+    /// none, as does one with nothing scheduled.
+    #[serde(default)]
+    pub schedule_pending_until: Option<u64>,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -774,6 +779,7 @@ impl RemoteActor {
             background_subagents: Vec::new(),
             interrupt_subagents: Vec::new(),
             background_tasks: Some(0),
+            schedule_pending_until: None,
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),
@@ -4110,6 +4116,7 @@ impl Server {
         let sampled_activity = state.activity();
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
+        let schedule_pending_until = state.schedule.pending_until();
         let queued_input = !state.queued_messages.is_empty();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
         let compact = state.capabilities.compact;
@@ -4211,6 +4218,7 @@ impl Server {
             background_subagents,
             interrupt_subagents,
             background_tasks: Some(background_tasks),
+            schedule_pending_until,
             work_hold: Some(work_hold),
             account_reports,
             side_answers,

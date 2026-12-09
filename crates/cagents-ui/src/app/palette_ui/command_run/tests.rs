@@ -554,3 +554,212 @@ fn tab_steps_the_selection_that_enter_answers_instead_of_moving_focus() {
     drop(app.update(Message::Palette(super::super::Action::Close)));
     assert!(app.core.keyboard_nav(), "the reader's choice is restored");
 }
+
+/// The palette's accessibility tree as the window publishes it.
+fn palette_accessibility(app: &Cagents) -> iced_accessibility::A11yTree {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = app.palette_surface().expect("the palette is open");
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, 1600.0)),
+    );
+    element
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable)
+}
+
+/// The search field keeps keyboard focus while the keys move the highlight,
+/// so it names the highlighted result to a screen reader: an editable combo
+/// box over the results' list box, whose active descendant is that result,
+/// the one option marked selected.
+#[test]
+fn the_field_names_the_highlighted_result_to_assistive_technologies() {
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let triage = summary("Triage", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone(), triage.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    let row = |id| NodeId::from(A11yId::from(EntryIdentity::SavedCommand(id).widget_id()));
+    let check = |app: &Cagents, highlighted: Uuid, other: Uuid| {
+        let tree = palette_accessibility(app);
+        let nodes: Vec<_> = tree.root().iter().chain(tree.children()).collect();
+        let by_id = |id: NodeId| {
+            let id = A11yId::from(id);
+            nodes
+                .iter()
+                .find(|node| IdEq::eq(node.id(), &id))
+                .map(|node| node.node())
+                .expect("the node is in the tree")
+        };
+        let field = nodes
+            .iter()
+            .map(|node| node.node())
+            .find(|node| node.role() == Role::EditableComboBox)
+            .expect("the search field reads as a combo box");
+        assert_eq!(field.active_descendant(), Some(row(highlighted)));
+        assert_eq!(field.is_expanded(), Some(true));
+        let [list] = field.controls() else {
+            panic!("the field controls one list: {:?}", field.controls());
+        };
+        let list = by_id(*list);
+        assert_eq!(list.role(), Role::ListBox);
+        assert!(list.children().contains(&row(highlighted)));
+        let highlighted = by_id(row(highlighted));
+        assert_eq!(highlighted.role(), Role::ListBoxOption);
+        assert_eq!(highlighted.is_selected(), Some(true));
+        assert_eq!(by_id(row(other)).is_selected(), Some(false));
+    };
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    // The row's ID, asked for apart from the view, names the node the view
+    // built: every snapshot names the same one, so a rebuild announces
+    // nothing new.
+    check(&app, tidy.id, triage.id);
+    let tab = crate::app::tests::KeyPress::named(keyboard::key::Named::Tab)
+        .code(keyboard::key::Code::Tab)
+        .event();
+    press_in_palette(&mut app, widget::Id::new("palette.query"), tab);
+    assert_eq!(app.selected_saved_command(), Some(triage.id));
+    check(&app, triage.id, tidy.id);
+}
+
+/// A row an assistive technology focused answers Shift+Enter as the field
+/// does: its saved command opens for editing instead of running.
+#[test]
+fn shift_enter_on_a_focused_row_edits_its_command_instead_of_running_it() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let triage = summary("Triage", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone(), triage.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    press_in_palette(
+        &mut app,
+        EntryIdentity::SavedCommand(triage.id).widget_id(),
+        enter_press(keyboard::Modifiers::SHIFT),
+    );
+    assert!(app.palette.command_run.is_none(), "nothing ran");
+    assert!(app.commands.shown(), "the Commands view opens");
+    assert_eq!(
+        app.commands.pane.open_command(),
+        Some(triage.id),
+        "on the focused row's command, not the highlighted one"
+    );
+
+    // Enter alone on the row still runs that row's command.
+    let mut app = app_with(vec![tidy.clone(), triage.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    press_in_palette(
+        &mut app,
+        EntryIdentity::SavedCommand(triage.id).widget_id(),
+        enter_press(keyboard::Modifiers::empty()),
+    );
+    assert_eq!(flow(&app).command.id, triage.id);
+}
+
+/// Tab from the run page's last control wraps to its first, and Shift+Tab
+/// back, rather than reaching a control in the window behind the palette,
+/// which would answer Enter while the page stays open (#7381).
+#[test]
+fn tab_keeps_to_the_run_page() {
+    use iced::{
+        Size,
+        advanced::{
+            clipboard,
+            widget::{Operation, operation, operation::Outcome},
+        },
+        futures::{StreamExt, executor::block_on},
+        mouse,
+        runtime::user_interface::{Cache, UserInterface},
+    };
+
+    /// The run page's focusable controls in order, and the focused one.
+    #[derive(Default)]
+    struct Controls {
+        ids: Vec<widget::Id>,
+        focused: Option<widget::Id>,
+    }
+    impl Operation for Controls {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            let Some(id) = id else { return };
+            if state.is_focused() {
+                self.focused = Some(id.clone());
+            }
+            if state.is_focus_stop() || state.is_focused() {
+                self.ids.push(id.clone());
+            }
+        }
+    }
+
+    let triage = summary("Triage", Accepts::Nothing, Some("Focus"));
+    let mut app = app_with(vec![triage.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    let _ = app.update_palette(super::super::Action::Run(MessageBox(Box::new(
+        Message::Palette(super::super::Action::SavedCommand(Action::Choose(
+            triage.id,
+        ))),
+    ))));
+    assert!(matches!(flow(&app).stage, Stage::Asking(_)));
+
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        app.palette_surface().expect("the run page is open"),
+        Size::new(800.0, 600.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut controls = Controls::default();
+    ui.operate(&renderer, &mut controls);
+    let (first, last) = match controls.ids.as_slice() {
+        [first, .., last] => (first.clone(), last.clone()),
+        ids => panic!("the run page has a field and a button: {ids:?}"),
+    };
+    let mut stream =
+        iced::runtime::task::into_stream(iced::widget::operation::focus::<Message>(last.clone()))
+            .expect("a focus operation");
+    while let Some(action) = block_on(stream.next()) {
+        if let iced::runtime::Action::Widget(mut operation) = action {
+            loop {
+                ui.operate(&renderer, operation.as_mut());
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        }
+    }
+    let mut press = |shift| {
+        let tab = crate::app::tests::KeyPress::named(keyboard::key::Named::Tab)
+            .code(keyboard::key::Code::Tab)
+            .shift(shift)
+            .event();
+        let (_, statuses) = ui.update(
+            &[iced::Event::Keyboard(tab)],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            statuses,
+            [iced::event::Status::Captured],
+            "the shell's traversal never sees the Tab"
+        );
+        let mut controls = Controls::default();
+        ui.operate(&renderer, &mut controls);
+        controls.focused
+    };
+    assert_eq!(press(false), Some(first), "Tab wraps to the first control");
+    assert_eq!(press(true), Some(last), "Shift+Tab wraps to the last");
+}

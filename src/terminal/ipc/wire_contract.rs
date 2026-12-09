@@ -7,7 +7,7 @@ use super::{
     CHOICES_ONLY, CONVERSATION_ISSUES, CONVERSATION_TAKING, ClientEnvelope, DRAFT_MODEL_IN_LAUNCH,
     ENDED_TOOL_STATUS, HISTORY_EXTENTS, INTERNAL_CHANNELS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
     PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS,
-    QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
+    QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
     ServerEnvelope, TERMINAL_HOOKS, TERMINAL_LINEAGE_PROTOCOL, USAGE_COMPACT_LIMIT, WAIT_KINDS,
     WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
     failure::{
@@ -71,6 +71,7 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         ACP_REASONING_OBSERVATIONS,
     ),
     ("cagents::chat::Snapshot", &["history"], HISTORY_EXTENTS),
+    ("cagents::chat::Snapshot", &["schedule"], SCHEDULES),
     (
         "cagents::chat::Capabilities",
         &["send_queued_now"],
@@ -188,6 +189,7 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         ACP_REASONING_OBSERVATIONS,
     ),
     ("cagents::chat::Snapshot", &["history"], HISTORY_EXTENTS),
+    ("cagents::chat::Snapshot", &["schedule"], SCHEDULES),
     (
         "cagents::chat::Capabilities",
         &["send_queued_now"],

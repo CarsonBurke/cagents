@@ -101,8 +101,8 @@ fn refusal(used: usize, starting: usize, limit: usize) -> String {
         "No room for another chat: {running}{starting}, and the limit is {limit}.\n\n\
          Close a chat you have finished with, then try again; `cagents chat capacity` lists \
          the open ones. None of them could be stopped to make room: only a finished Claude \
-         chat that no window shows and that has nothing left running can be. Chats that only \
-         show saved history don't count.{more}"
+         chat that no window shows and that has nothing left running or scheduled can be. \
+         Chats that only show saved history don't count.{more}"
     )
 }
 
@@ -133,7 +133,11 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
         && handle.takes_courier()
         && handle.update_activity() == (false, true)
         && handle.background_subagents().is_empty()
-        && handle.background_tasks() == Some(0);
+        && handle.background_tasks() == Some(0)
+        // A job or wakeup the provider scheduled runs only while it does.
+        && handle
+            .schedule_pending_until()
+            .is_none_or(|until| until <= crate::chat::now_ms().unwrap_or_default());
     let unseen = !record.subscribers.values().any(|&visible| visible);
     let untouched = !record.returning_terminal
         && record.paired_terminal.is_none()

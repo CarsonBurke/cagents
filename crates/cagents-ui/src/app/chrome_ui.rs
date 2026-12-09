@@ -2014,7 +2014,13 @@ mod tests {
                         .into()
                 },
             );
-            let content = crate::interaction::layer(content.into(), palette);
+            // As the window composes them: the keyboard stays with the
+            // palette while it is open.
+            let content = crate::interaction::focus_holding_layer(
+                content.into(),
+                palette,
+                app.palette.is_open(),
+            );
             let mut ui = UserInterface::build(
                 content,
                 WINDOW,
@@ -2179,7 +2185,8 @@ mod tests {
                 assert!(app.workspace_inputs_blocked());
                 assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
                 // The real palette floats below the exposed find field;
-                // clicking that field changes focus without dismissing it.
+                // clicking that field leaves the keyboard in the palette,
+                // which holds back every key the field would read.
                 frames.cursor = frames.find_bounds.expect("native find field").center();
                 for event in [
                     Event::Mouse(mouse::Event::CursorMoved {
@@ -2201,11 +2208,11 @@ mod tests {
                     }
                 }
                 assert!(app.palette.is_open());
-                assert_eq!(
-                    frames.focused,
-                    Some(widget::Id::from(format!("terminal-find-{card}")))
+                assert_eq!(frames.focused, Some(widget::Id::new("palette.query")));
+                assert!(
+                    !app.terminal_find[&card].focused,
+                    "the blocked find field keeps no focus"
                 );
-                assert!(app.terminal_find[&card].focused);
             }
             if find_menu {
                 // Exercise the real text field's in-window context-menu
@@ -2340,11 +2347,16 @@ mod tests {
                 assert!(app.terminal_find[&card].focused);
             } else if palette {
                 assert_eq!(statuses, [Status::Captured]);
-                assert!(messages.is_empty(), "blocked find cannot emit Next");
-                // The find field holds focus and captured the Enter, so it
-                // was not the palette's: the command it lists stays unrun.
-                assert!(app.palette.is_open(), "Enter is not the palette's");
-                assert_ne!(
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|message| matches!(message, Message::TerminalFind(_))),
+                    "the find field the press reached has no Enter to answer: {messages:?}"
+                );
+                // The palette's field kept the keyboard, so Enter is the
+                // palette's: it runs the command it highlights.
+                assert!(!app.palette.is_open(), "Enter is the palette's");
+                assert_eq!(
                     app.settings.palette_recents.first().map(String::as_str),
                     Some("command:move_pane_left")
                 );
@@ -2581,7 +2593,6 @@ impl State {
     }
 
     /// Whether a pane or channel is being renamed.
-    #[cfg(feature = "integrated-browser")]
     pub(super) fn is_renaming(&self) -> bool {
         self.rename.is_some()
     }

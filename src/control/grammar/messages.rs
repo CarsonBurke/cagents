@@ -66,9 +66,16 @@ pub struct ReplyArgs {
 #[derive(Debug, clap::Args)]
 pub struct InboxArgs {
     /// List recent messages, including those already received, rather than
-    /// only new ones.
+    /// only new ones. New ones are shown whole; of the others, a page of the
+    /// newest, each in its first lines.
     #[arg(long)]
     pub all: bool,
+    #[arg(long, value_name = "N", requires = "all", help = super::LIMIT_HELP)]
+    pub limit: Option<usize>,
+    /// With --all: show messages already received whole, rather than their
+    /// first lines. New messages are always shown whole.
+    #[arg(long, requires = "all")]
+    pub full: bool,
     /// Wait for a message if none is new.
     #[arg(long, conflicts_with = "all")]
     pub wait: bool,

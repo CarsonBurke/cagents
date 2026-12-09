@@ -1,6 +1,9 @@
 use super::coordination::Coordinated;
 use super::*;
 
+mod schedule;
+pub(super) use schedule::{ScheduleStop, stop_prompt};
+
 #[derive(Clone, Copy)]
 enum ViewTransition<'a> {
     Idle,
@@ -3657,7 +3660,8 @@ impl Runtime {
     }
 
     /// The caption that closes a settled transcript, as "Finished 5 min
-    /// ago", and the full time for its tooltip.
+    /// ago" (and "· runs again at 01:30" while work is scheduled), and the
+    /// full time for its tooltip.
     pub(super) fn closing_caption(&self) -> Option<(String, String)> {
         let snapshot = &self.snapshot;
         if snapshot.has_later
@@ -3670,7 +3674,13 @@ impl Runtime {
             return None;
         }
         let stamp = self.finished_stamp.as_ref()?;
-        Some((stamp.caption(self.finished_label()), stamp.full.clone()))
+        let mut caption = stamp.caption(self.finished_label());
+        // A chat the provider will run again by itself is not done.
+        if let Some(again) = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default())
+        {
+            caption = format!("{caption} · {again}");
+        }
+        Some((caption, stamp.full.clone()))
     }
 
     /// The answer the transcript ends on, when it is the agent's own text
@@ -5890,6 +5900,7 @@ impl Runtime {
         }
         let mut leading = status;
         leading.extend(notice);
+        leading.extend(self.schedule_control(fit));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
         let trailing: Element<'_, Message> = widget::row::with_children(engine)

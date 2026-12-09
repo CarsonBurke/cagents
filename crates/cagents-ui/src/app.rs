@@ -15870,6 +15870,13 @@ impl Cagents {
         }
     }
 
+    /// Whether the palette or a rename is open over the window. It keeps
+    /// the keyboard while it is: no control beneath it takes focus from a
+    /// press.
+    pub(super) fn window_overlay_open(&self) -> bool {
+        self.palette.is_open() || self.chrome_ui.is_renaming()
+    }
+
     fn workspace_inputs_blocked(&self) -> bool {
         self.modal_is_open() || self.chrome_ui.is_open() || self.palette.is_open()
     }
@@ -19082,7 +19089,10 @@ impl Application for Cagents {
                 self.workspace_switcher()
             })
             .unwrap_or_else(|| iced::widget::Space::new().into());
-        let surface = crate::interaction::layer(surface, switcher);
+        // The keyboard stays with the palette or a rename, wherever it is
+        // drawn: a press beneath it gives no control there the focus.
+        let surface =
+            crate::interaction::focus_holding_layer(surface, switcher, self.window_overlay_open());
         drop(bars_part);
         let surface = crate::interaction::drive_animation(
             surface,
@@ -19383,6 +19393,11 @@ impl Cagents {
                 None if sending.is_some() => self.chrome_ui.close(),
                 None => return ControlFlow::Break(Task::none()),
             }
+        }
+        // A press on a pane beneath the palette focuses neither the pane
+        // nor a control in it: the palette keeps the keyboard.
+        if matches!(message, Message::PaneWidgetFocused(_)) && self.window_overlay_open() {
+            return ControlFlow::Break(Task::none());
         }
         if self.modal_is_open() && user_workspace_message_blocked_while_modal(&message) {
             if let Some(target) = sending {

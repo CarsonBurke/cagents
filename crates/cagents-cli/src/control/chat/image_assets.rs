@@ -31,13 +31,15 @@ pub(in crate::control) fn execute(
     hosted: bool,
 ) -> Result<CommandOutput, AppError> {
     with_local(device, remote_selected, hosted, || match command {
-        ImageAssetCommand::List => {
-            let inventory = cagents::chat::attachment_assets::list()
+        ImageAssetCommand::List { limit } => {
+            let mut inventory = cagents::chat::attachment_assets::list()
                 .map_err(|error| AppError::new("image_assets", error))?;
             let mut images = inventory.images.iter().collect::<Vec<_>>();
-            images.sort_by_key(|image| image.number);
-            let rows = images
-                .into_iter()
+            images.sort_by_key(|image| std::cmp::Reverse(image.number));
+            let shown = super::super::budget::rows(*limit).min(images.len());
+            let omitted = images.len() - shown;
+            let rows = images[..shown]
+                .iter()
                 .map(|image| {
                     [
                         format!("Image {}", image.number),
@@ -48,21 +50,44 @@ pub(in crate::control) fn execute(
                     ]
                 })
                 .collect();
-            let table = format::table(
+            let mut table = format::table(
                 ["IMAGE", "UUID", "BYTES", "RETAINED", "SHA256"],
                 rows,
                 "No image assets on this physical device",
             );
+            let ending = super::super::budget::ending(
+                omitted,
+                ["image", "images"],
+                &format!("{} chat image-assets list", format::program()),
+            );
+            let human = format!(
+                "{} / {} images; {} / {} bytes. Removal is explicit and may make draft/history images unavailable.",
+                inventory.images.len(),
+                inventory.max_images,
+                inventory.bytes,
+                inventory.max_bytes
+            );
+            // The totals before the hint, which ends the output.
+            table.push('\n');
+            table.push_str(&human);
+            if let Some(ending) = ending {
+                table.push('\n');
+                table.push_str(&ending);
+            }
+            // Scripts get every image unless they ask for fewer.
+            let data = if limit.is_some() {
+                let kept: Vec<_> = images[..shown].iter().map(|image| image.id).collect();
+                inventory.images.retain(|image| kept.contains(&image.id));
+                let mut data = json!(inventory);
+                data["omitted"] = json!(omitted);
+                data
+            } else {
+                json!(inventory)
+            };
             Ok(CommandOutput {
                 command: "chat.image-assets.list",
-                human: format!(
-                    "{table}\n{} / {} images; {} / {} bytes. Removal is explicit and may make draft/history images unavailable.",
-                    inventory.images.len(),
-                    inventory.max_images,
-                    inventory.bytes,
-                    inventory.max_bytes
-                ),
-                data: json!(inventory),
+                human: table,
+                data,
             })
         }
         ImageAssetCommand::Remove {
@@ -157,7 +182,8 @@ mod tests {
     fn local_cli_reports_only_safe_metadata_and_removes_exact_acknowledged_receipt() {
         cagents::chat::attachment_assets::with_test_image(|image| {
             let reference = image.reference.as_ref().unwrap();
-            let listed = execute(&ImageAssetCommand::List, None, false, false).unwrap();
+            let listed =
+                execute(&ImageAssetCommand::List { limit: None }, None, false, false).unwrap();
             let serialized = serde_json::to_string(&listed.data).unwrap();
             assert!(!serialized.contains(image.path.to_str().unwrap()));
             assert!(!serialized.contains(&reference.name));

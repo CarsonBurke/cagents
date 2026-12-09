@@ -9788,6 +9788,37 @@ fn idle_close_accepted_request_tears_down_without_another_wake() {
     handle.close().unwrap();
 }
 
+#[test]
+fn idle_close_keeps_a_provider_that_has_work_scheduled() {
+    let (handle, release) = pause_idle_stdio_actor();
+    let at = crate::chat::now_ms().unwrap() + 60_000;
+    handle.0.state.lock().unwrap().schedule = crate::chat::Schedule {
+        jobs: Vec::new(),
+        wakeup: Some(crate::chat::Wakeup {
+            at,
+            ..Default::default()
+        }),
+    };
+    let response = queue_idle_close(
+        &handle,
+        IdleClose::Capacity(DetachedWork::Spare),
+        Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
+    );
+    release.send(()).unwrap();
+    // Closing would cancel the wakeup, which runs only in the provider's
+    // process.
+    assert!(matches!(
+        response.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Err(Rejection::Refused(reason)) if reason.contains("scheduled")
+    ));
+    assert_eq!(
+        handle.schedule_pending_until(),
+        Some(at + crate::chat::schedule::LAPSE_MS)
+    );
+    assert!(!handle.0.stop.load(Ordering::Acquire));
+    handle.close().unwrap();
+}
+
 fn queue_idle_close(
     handle: &LocalHandle,
     mode: IdleClose,

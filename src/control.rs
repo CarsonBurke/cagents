@@ -34,6 +34,7 @@ use crate::{
 };
 
 mod agent_client;
+pub use agent_client::Received;
 mod automation_client;
 mod command_client;
 #[cfg(test)]
