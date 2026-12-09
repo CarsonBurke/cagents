@@ -614,6 +614,9 @@ pub struct SidebarProject {
     /// from them can tell it is current without comparing them. See
     /// [`Self::pull_requests_revision`].
     pull_requests_revision: Revision,
+    /// What the project's last read of GitHub still vouches for, stamped on
+    /// every pull request it shows. See [`Self::hold_pull_requests`].
+    pull_request_holds: crate::ui_controls::Holds,
     chrome: ProjectChrome,
 }
 
@@ -992,6 +995,7 @@ impl SidebarProject {
             awaiting: None,
             reloading: false,
             pull_requests_revision: Revision::next(),
+            pull_request_holds: crate::ui_controls::Holds::default(),
             chrome,
         }
     }
@@ -1120,7 +1124,10 @@ impl SidebarProject {
     }
 
     /// Replace the listing. Worktree associations are reconciled with local Git separately.
-    pub fn replace_pull_requests(&mut self, pull_requests: Vec<SidebarPullRequest>) {
+    pub fn replace_pull_requests(&mut self, mut pull_requests: Vec<SidebarPullRequest>) {
+        for row in &mut pull_requests {
+            row.holds = self.pull_request_holds;
+        }
         if self.display_pull_requests() != pull_requests.as_slice() {
             self.pull_requests_revision = Revision::next();
         }
@@ -1155,6 +1162,46 @@ impl SidebarProject {
             if let Some(mut row) = worktree.pull_request().cloned()
                 && seen.show_sidebar(&mut row)
             {
+                worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
+            }
+        }
+    }
+
+    /// Whether every pull request the project shows, in its list and on its
+    /// worktrees, is stamped with `holds`.
+    pub fn pull_requests_held_as(&self, holds: crate::ui_controls::Holds) -> bool {
+        self.pull_request_holds == holds
+            && self
+                .display_pull_requests()
+                .iter()
+                .all(|row| row.holds == holds)
+            && self
+                .worktrees
+                .iter()
+                .filter_map(SidebarWorktree::pull_request)
+                .all(|row| row.holds == holds)
+    }
+
+    /// Stamps every pull request the project shows, in its list and on its
+    /// worktrees, with what its last read of GitHub still vouches for, so a
+    /// state shows only while the chat's links to the same pull request show
+    /// it. A worktree's row is replaced only where its stamp differs.
+    pub fn hold_pull_requests(&mut self, holds: crate::ui_controls::Holds) {
+        self.pull_request_holds = holds;
+        let cached = self.cached_display.as_mut().map(|cached| &mut cached.rows);
+        let rows = cached.unwrap_or(&mut self.pull_requests);
+        let mut changed = false;
+        for row in rows.iter_mut().filter(|row| row.holds != holds) {
+            row.holds = holds;
+            changed = true;
+        }
+        if changed {
+            self.pull_requests_revision = Revision::next();
+        }
+        for worktree in &mut self.worktrees {
+            if let Some(row) = worktree.pull_request().filter(|row| row.holds != holds) {
+                let mut row = row.clone();
+                row.holds = holds;
                 worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
             }
         }
@@ -1542,14 +1589,21 @@ impl SidebarWorktree {
         );
         if let Some(pr) = &self.chrome.pull_request {
             use std::fmt::Write as _;
-            let state = match pr.state {
-                Some(WorktreePullRequestState::Draft) => "draft",
-                Some(WorktreePullRequestState::Open) => "open",
-                Some(WorktreePullRequestState::Closed) => "closed",
-                Some(WorktreePullRequestState::Merged) => "merged",
-                None => "unknown state",
+            let _ = match pr.shown_state() {
+                Some(state) => write!(
+                    status,
+                    ", pull request #{} {}",
+                    pr.number,
+                    state.label().to_lowercase()
+                ),
+                None if pr.state_lapsed() => write!(
+                    status,
+                    ", pull request #{}, {}",
+                    pr.number,
+                    pr.state_words()
+                ),
+                None => write!(status, ", pull request #{} unknown state", pr.number),
             };
-            let _ = write!(status, ", pull request #{} {state}", pr.number,);
             if let Some(checks) = pr.active_checks() {
                 let _ = write!(status, ", checks {}", check_description(checks));
             }
@@ -1721,6 +1775,10 @@ pub struct SidebarPullRequest {
     pub merges_cleanly: Option<bool>,
     /// The lines it adds and removes, and the files it changes.
     pub size: Option<PullRequestSize>,
+    /// What its project's last read of GitHub still vouches for, so the
+    /// sidebar shows its state only while the chat's links to it do. See
+    /// [`SidebarProject::hold_pull_requests`].
+    pub holds: crate::ui_controls::Holds,
 }
 
 /// How much a pull request changes.
@@ -1770,6 +1828,7 @@ impl SidebarPullRequest {
             review: None,
             merges_cleanly: None,
             size: None,
+            holds: crate::ui_controls::Holds::default(),
         }
     }
 
@@ -1834,14 +1893,35 @@ impl SidebarPullRequest {
         )
     }
 
+    /// Its state while a recent read of GitHub still confirms it.
+    pub fn shown_state(&self) -> Option<WorktreePullRequestState> {
+        self.holds.shown(self.state)
+    }
+
+    /// Whether it has a state that no recent read confirms.
+    pub fn state_lapsed(&self) -> bool {
+        self.state.is_some() && self.shown_state().is_none()
+    }
+
+    /// What its glyph says on hover: its state, or once that has lapsed,
+    /// what it was and when GitHub last said so.
+    pub fn state_words(&self) -> String {
+        match self.shown_state() {
+            Some(state) => format!("{} pull request", state.label()),
+            None if self.state_lapsed() => self.holds.lapsed_words(self.state),
+            None => "Pull request status".to_owned(),
+        }
+    }
+
     // Keep the last remote facts for a later refresh or reopening, but do not
-    // present them as outstanding work after the pull request has finished.
+    // present them as outstanding work after the pull request has finished,
+    // or as current once no recent read confirms them.
     pub(crate) fn review_requested(&self) -> bool {
-        self.needs_review && !self.is_terminal()
+        self.needs_review && !self.is_terminal() && !self.state_lapsed()
     }
 
     pub(crate) fn active_checks(&self) -> Option<CheckStatus> {
-        (!self.is_terminal()).then_some(self.checks)
+        (!self.is_terminal() && !self.state_lapsed()).then_some(self.checks)
     }
 
     fn has_pending_checks(&self) -> bool {
@@ -1862,7 +1942,7 @@ pub fn pull_request_visual(pr: &SidebarPullRequest) -> (widget::icon::Handle, co
 
 /// The glyph a pull request draws. No theme decides it.
 fn pull_request_icon(pr: &SidebarPullRequest) -> widget::icon::Handle {
-    pr.state
+    pr.shown_state()
         .map_or(Icon::PullRequest, WorktreePullRequestState::icon)
         .handle()
 }
@@ -1881,11 +1961,11 @@ enum PullRequestTone {
 }
 
 fn pull_request_tone(pr: &SidebarPullRequest) -> PullRequestTone {
-    match pr.state {
+    match pr.shown_state() {
         Some(WorktreePullRequestState::Merged) => PullRequestTone::Merged,
         Some(WorktreePullRequestState::Closed) => PullRequestTone::Danger,
         _ if pr.review_requested() => PullRequestTone::Review,
-        _ if pr.draft => PullRequestTone::Draft,
+        _ if pr.draft && !pr.state_lapsed() => PullRequestTone::Draft,
         _ => PullRequestTone::Neutral,
     }
 }
@@ -11354,17 +11434,11 @@ fn worktree_status_icon(
     crate::interaction::tooltip(
         worktree_status_glyph(worktree, update, ink),
         if update {
-            "Unread agent update"
+            "Unread agent update".to_owned()
         } else if let Some(pr) = &worktree.chrome.pull_request {
-            match pr.state {
-                Some(WorktreePullRequestState::Merged) => "Merged pull request",
-                Some(WorktreePullRequestState::Closed) => "Closed pull request",
-                Some(WorktreePullRequestState::Draft) => "Draft pull request",
-                Some(WorktreePullRequestState::Open) => "Open pull request",
-                None => "Pull request status",
-            }
+            pr.state_words()
         } else {
-            "Worktree status"
+            "Worktree status".to_owned()
         },
     )
 }

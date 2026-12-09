@@ -81,10 +81,11 @@ pub use popover::{
     scrolling_popover_surface, scrolling_width, surface_overlay_anchor, surface_popover,
 };
 pub use pull_request_state::{
-    ChecksSummary, HeadMark, ReferenceKind, ReferenceState, UNPULLED_LABEL, UNPUSHED_LABEL,
-    WorktreePullRequestState, check_state_glyph, check_state_label, check_state_look, checks_glyph,
-    pull_request_review_glyph, pull_request_state_glyph, reference_state_glyph, review_label,
-    review_look, uncommitted_glyph, uncommitted_label, unpulled_glyph, unpushed_glyph,
+    CLOSED_HOLDS_FOR_MS, ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind,
+    ReferenceState, UNPULLED_LABEL, UNPUSHED_LABEL, WorktreePullRequestState, check_state_glyph,
+    check_state_label, check_state_look, checks_glyph, pull_request_review_glyph,
+    pull_request_state_glyph, reference_state_glyph, review_label, review_look, uncommitted_glyph,
+    uncommitted_label, unpulled_glyph, unpushed_glyph,
 };
 pub use reserved::reserved;
 pub use responsive::responsive;

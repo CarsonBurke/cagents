@@ -176,6 +176,115 @@ impl ReferenceState {
     }
 }
 
+/// How long after it was last read an open pull request's or issue's state
+/// still shows. Longer than the slowest healthy reader waits: fifteen minutes
+/// before the daemon looks again at another author's pull request on a
+/// checked-out branch, ten for an idle project or a pull request only
+/// mentioned.
+pub const OPEN_HOLDS_FOR_MS: u64 = 20 * 60 * 1000;
+/// As above for a closed one, which rarely reopens and which the daemon asks
+/// about every half hour.
+pub const CLOSED_HOLDS_FOR_MS: u64 = 60 * 60 * 1000;
+
+impl ReferenceState {
+    /// Until when this state, last read at `read_at`, still shows. A read no
+    /// one dated confirms nothing, and a merge is final.
+    pub fn holds_until(self, read_at: Option<u64>) -> u64 {
+        if self.is_final() {
+            return u64::MAX;
+        }
+        let holds_for = match self {
+            Self::PullRequest(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
+            | Self::Issue(IssueState::Open) => OPEN_HOLDS_FOR_MS,
+            _ => CLOSED_HOLDS_FOR_MS,
+        };
+        read_at.map_or(0, |at| at.saturating_add(holds_for))
+    }
+}
+
+impl WorktreePullRequestState {
+    /// [`ReferenceState::holds_until`] for a pull request.
+    pub fn holds_until(self, read_at: Option<u64>) -> u64 {
+        ReferenceState::PullRequest(self).holds_until(read_at)
+    }
+}
+
+/// Which pull request states one read still vouches for at a moment, so every
+/// list of a project's pull requests shows a state only while the chat's links
+/// to it do (see [`ReferenceState::holds_until`]). A state that has lapsed is
+/// not shown as current: its glyph loses its tone and its checks and review
+/// are not presented as current either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Holds {
+    open_lapsed: bool,
+    closed_lapsed: bool,
+    /// When the read was, kept only while something has lapsed so the time
+    /// of each new read changes nothing that is drawn.
+    lapsed_read_at: Option<u64>,
+}
+
+impl Holds {
+    /// What a read at `read_at` still vouches for at `now`.
+    pub fn at(now: u64, read_at: Option<u64>) -> Self {
+        let lapsed = |state: WorktreePullRequestState| state.holds_until(read_at) <= now;
+        let open_lapsed = lapsed(WorktreePullRequestState::Open);
+        let closed_lapsed = lapsed(WorktreePullRequestState::Closed);
+        Self {
+            open_lapsed,
+            closed_lapsed,
+            lapsed_read_at: read_at.filter(|_| open_lapsed || closed_lapsed),
+        }
+    }
+
+    /// When time alone next changes what a read at `read_at` vouches for,
+    /// after `now`.
+    pub fn next_lapse(now: u64, read_at: Option<u64>) -> Option<u64> {
+        [
+            WorktreePullRequestState::Open,
+            WorktreePullRequestState::Closed,
+        ]
+        .map(|state| state.holds_until(read_at))
+        .into_iter()
+        .filter(|&until| until > now)
+        .min()
+    }
+
+    /// Whether `state` still shows.
+    pub fn shows(self, state: WorktreePullRequestState) -> bool {
+        match state {
+            WorktreePullRequestState::Merged => true,
+            WorktreePullRequestState::Closed => !self.closed_lapsed,
+            WorktreePullRequestState::Open | WorktreePullRequestState::Draft => !self.open_lapsed,
+        }
+    }
+
+    /// `state` while it still shows.
+    pub fn shown(
+        self,
+        state: Option<WorktreePullRequestState>,
+    ) -> Option<WorktreePullRequestState> {
+        state.filter(|state| self.shows(*state))
+    }
+
+    /// What a pull request last read as `state` says on hover and to
+    /// assistive technology once its state no longer shows: what it was and
+    /// when GitHub said so, as `Open when GitHub was last read, Today at
+    /// 14:05`.
+    pub fn lapsed_words(self, state: Option<WorktreePullRequestState>) -> String {
+        let at = self
+            .lapsed_read_at
+            .and_then(|at| jiff::Timestamp::from_millisecond(i64::try_from(at).ok()?).ok());
+        match (state, at) {
+            (Some(state), Some(at)) => format!(
+                "{} when GitHub was last read, {}",
+                state.label(),
+                super::Calendar::now().moment(at)
+            ),
+            _ => "State unknown until GitHub is read".to_owned(),
+        }
+    }
+}
+
 impl From<WorktreePullRequestState> for ReferenceState {
     fn from(state: WorktreePullRequestState) -> Self {
         Self::PullRequest(state)
