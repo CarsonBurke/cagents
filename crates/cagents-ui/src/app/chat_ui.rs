@@ -8151,9 +8151,15 @@ impl Runtime {
         if !self.snapshot.schedule.pending(now) || !snapshot.schedule.pending(now) {
             self.schedule_details = false;
         }
-        if self.snapshot.busy && !snapshot.busy {
-            // The turn that was to stop them has ended; what it left
-            // scheduled can be stopped again.
+        if self.snapshot.busy
+            && !snapshot.busy
+            && snapshot.queued_messages.is_empty()
+            && self.commands.outgoing().next().is_none()
+            && !self.commands.carrying_followups()
+        {
+            // The turn that was to stop them has ended, with no request
+            // waiting to start another; what it left scheduled can be
+            // stopped again.
             self.schedule_stops.clear();
         } else {
             self.schedule_stops
