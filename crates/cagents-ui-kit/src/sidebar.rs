@@ -15303,14 +15303,15 @@ fn filtered_projects<'a>(
         .iter()
         .filter_map(|project| {
             let project_matches = query.is_empty() || project.matches(query.as_ref());
-            // An unreachable project draws none of its children, so it must
+            // A project that stands in for its contents (see
+            // `SidebarProject::stand_in`) draws none of its children, so it must
             // not be matched or counted through them either: the attention
             // filter asks which worktrees need looking at, and
             // rows from a read that has since failed cannot answer that. The
             // project itself survives every filter, because a project that
             // cannot be read is exactly something needing attention, and
             // hiding it is the complaint this row exists to answer.
-            if project.unreachable.is_some() {
+            if project.stand_in().is_some() {
                 return (project_matches || !project.operations.is_empty()).then_some(
                     FilteredProject {
                         project,
@@ -15595,7 +15596,7 @@ impl ListHold {
         model
             .projects
             .iter()
-            .filter(|project| project.unreachable.is_none())
+            .filter(|project| project.stand_in().is_none())
             .flat_map(move |project| {
                 let channels = project
                     .channels
@@ -15712,7 +15713,7 @@ fn in_progress_rows<'a>(
     let reachable = model
         .projects
         .iter()
-        .filter(|project| project.unreachable.is_none());
+        .filter(|project| project.stand_in().is_none());
     for project in reachable.clone() {
         let project_matches = query.is_empty() || project.matches(query.as_ref());
         let matches =

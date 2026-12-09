@@ -12130,12 +12130,16 @@ fn a_project_waiting_on_its_device_keeps_its_listing_or_waits_quietly() {
     let failure = |name: &String| name.starts_with("Couldn’t read");
 
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
-    let state = SidebarState::default();
+    let state = expanded_worktree_state();
     for compact in [false, true] {
         let names = accessible_names(&renderer, body(&model, &state, compact, false));
         assert!(
             !names.iter().any(failure),
             "compact {compact}: the outage was shown as the project's failure: {names:?}"
+        );
+        assert!(
+            names.iter().any(|name| name.contains("fix-sidebar")),
+            "compact {compact}: the last listing's worktrees are not drawn: {names:?}"
         );
         let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
         assert!(

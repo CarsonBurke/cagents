@@ -21972,7 +21972,7 @@ impl Cagents {
                 // A device that answers again has its lost projects read now,
                 // rather than at the probe's next turn.
                 if answered_again {
-                    self.device_ui.probe.answered(Instant::now());
+                    self.device_ui.probe.returned(Instant::now());
                 }
                 // A project that lost its connection waits on the outage the
                 // banner now names, rather than offering Try again.
