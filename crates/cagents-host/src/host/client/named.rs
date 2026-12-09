@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    AttachCheckedTerminal, AttachCheckedTerminalReply, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply,
-    WorkspaceSequence, WorkspaceSequenceReply,
+    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, ChatAnswerPending,
+    ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
+    ChatPendingRequestsReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
+    ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -402,6 +402,11 @@ fn dispatch(
                 Vec::new(),
             )
         }
+        Some(ArtifactShow::CAPABILITY) => {
+            let request = payload::<ArtifactShow>(frame)?;
+            let shown = show_artifact(host, request)?;
+            reply::<ArtifactShow>(frame, proof, shown, Vec::new())
+        }
         Some(PhoneWatching::CAPABILITY) => {
             let report = payload::<PhoneWatching>(frame)?;
             report_phone_watching(host, client_id, report)?;
@@ -490,6 +495,46 @@ fn reply<R: Operation>(
 
 /// Admitted as registering a mobile bridge is: the person's alone, since a
 /// report that a phone is watching keeps it from being woken.
+/// Keeps a page for the agent session the request's authority belongs to.
+/// A person's connection, a linked computer's session and an authority no
+/// live session holds are refused: a page belongs to a conversation.
+fn show_artifact(
+    host: &SharedHost,
+    request: ArtifactShow,
+) -> Result<crate::artifact::Shown, ProtocolError> {
+    ensure_open(host, None)?;
+    let refused =
+        |message: String| ProtocolError::new(ProtocolErrorCode::PermissionDenied, message, false);
+    if request.authority.token().is_none() {
+        return Err(refused(
+            "A page is shown in the conversation of the agent session that runs this command; run it from one."
+                .into(),
+        ));
+    }
+    let (_, session) =
+        super::super::agent_execution::caller(host, &request.authority).map_err(refused)?;
+    let session = session.ok_or_else(|| {
+        refused("Only a session on this computer can show a page in its conversation.".into())
+    })?;
+    let directory = crate::artifact::store_directory().ok_or_else(|| {
+        ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            "Artifact storage is unavailable: this account has no data directory.",
+            false,
+        )
+    })?;
+    crate::artifact::store::save(
+        &directory,
+        crate::artifact::store::Page {
+            title: &request.title,
+            source: &request.source,
+            session: session.as_uuid(),
+            bytes: &request.page,
+        },
+    )
+    .map_err(|message| ProtocolError::new(ProtocolErrorCode::NotAdmitted, message, false))
+}
+
 fn report_phone_watching(
     host: &SharedHost,
     client_id: ClientId,

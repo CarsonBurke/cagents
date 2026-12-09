@@ -257,34 +257,24 @@ impl Cagents {
         if open_cards {
             self.project_ui.resolved_picks.remove(&project_id);
         }
+        let Ok(shared_repository) = self.finish_shared_checkout(project_id, &result) else {
+            return ControlFlow::Break(Task::none());
+        };
         self.refresh_ui.projects.remove(&project_id);
-        if let Some(repository) = self.shared_repository_loads.remove(&project_id) {
-            self.shared_repositories_in_flight.remove(&repository);
-            let closed = self.project_ui.closed.contains(&repository)
-                || result.as_ref().is_ok_and(|loaded| {
-                    self.project_ui.closed.contains(&loaded.project.repository)
-                });
-            if closed || result.is_err() {
-                if !closed {
-                    self.shared_repository_retries.insert(repository);
-                }
-                self.repository_generations.remove(&project_id);
-                if let Some(cancel) = self.repository_pr_cancellations.remove(&project_id) {
-                    cancel.cancel();
-                }
-                self.github_availability.remove(&project_id);
-                self.refresh_ui.forget_project(project_id);
-                // A background adoption has no sidebar row or user intent
-                // to report a failure against. The shared entry can be retried.
-                return ControlFlow::Break(Task::none());
-            }
-        }
-        self.refresh_ui.finished(
-            project_id,
-            result
+        if shared_repository.is_some()
+            && result
                 .as_ref()
-                .is_ok_and(|loaded| loaded.github.refresh_succeeded()),
-        );
+                .is_ok_and(|loaded| loaded.repository.is_some())
+        {
+            self.refresh_ui.forget_project(project_id);
+        } else {
+            self.refresh_ui.finished(
+                project_id,
+                result
+                    .as_ref()
+                    .is_ok_and(|loaded| loaded.github.refresh_succeeded()),
+            );
+        }
         let mut task = Task::none();
         match result {
             Ok(loaded) => 'loaded: {
@@ -303,6 +293,7 @@ impl Cagents {
                     self.repository_generations.remove(&project_id);
                     return ControlFlow::Break(Task::none());
                 }
+                self.forget_shared_checkout(&loaded.project.repository);
                 let pr_request = if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,
@@ -400,6 +391,14 @@ impl Cagents {
                             .push(SidebarWorktree::from_repository(record, status.as_ref()));
                     }
                     let existing_id = existing.id;
+                    if let Some(repository) = shared_repository {
+                        self.shared_project_recovery.remember_alias(
+                            repository.clone(),
+                            existing_id,
+                            &existing.repository,
+                        );
+                        task = self.defer_repository_reconciliation(repository);
+                    }
                     self.repository_generations.remove(&project_id);
                     if let Some(previous) = self.repository_pr_cancellations.remove(&project_id) {
                         previous.cancel();
@@ -438,6 +437,13 @@ impl Cagents {
                     session.save_worktrees(loaded.worktrees.iter().map(|(record, _)| {
                         worktree_ui::worktree_state(loaded.project.id, record, Existence::Open)
                     }));
+                }
+                if let Some(repository) = shared_repository {
+                    self.shared_project_recovery.remember_alias(
+                        repository,
+                        project_id,
+                        &loaded.project.repository,
+                    );
                 }
                 let worktrees = loaded
                     .worktrees
@@ -647,9 +653,14 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().canonicalize().unwrap();
             let project = ProjectId::new();
-            let loaded = load_project(&path, Some(project), CancellationToken::default(), |_| {
-                Some(ProjectKind::Folder)
-            })
+            let loaded = load_project(
+                &path,
+                Some(project),
+                CancellationToken::default(),
+                true,
+                Some(ProjectKind::Folder),
+                |_| None,
+            )
             .unwrap();
             let repository = loaded.project.repository.clone();
             let registry = uuid::Uuid::new_v4();

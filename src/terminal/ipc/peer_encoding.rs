@@ -24,7 +24,7 @@ pub const INTERNAL_CHANNELS: u16 = 287;
 /// The first protocol whose message receipts can say that a provider in a
 /// terminal takes the message through cagents' hook (`Reach::Hooked`). An
 /// older client is told it waits in that session's inbox, as it was before.
-pub const TERMINAL_HOOKS: u16 = 291;
+pub const TERMINAL_HOOKS: u16 = 292;
 
 /// Earlier clients receive retryable Internal errors for store contention.
 pub(super) const STORE_BUSY_ERROR: u16 = 179;

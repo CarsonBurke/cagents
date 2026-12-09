@@ -333,6 +333,7 @@ mod tests {
         rows.remove("project_close_sequences").unwrap();
         for table in [
             "local_pane_chat_drafts",
+            "local_pane_chat_replacements",
             "automation_attention_resolution",
             "session_lineage_predecessors",
             "project_order",

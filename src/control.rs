@@ -2164,6 +2164,24 @@ impl ControlClient {
         }
     }
 
+    /// Record Start a new conversation in an unpublished pane that shows the
+    /// stopped `source`, and return the ID of the draft that replaces it.
+    pub fn replace_local_chat_draft(
+        &mut self,
+        registry: uuid::Uuid,
+        card: crate::model::CardId,
+        source: crate::chat::Session,
+    ) -> Result<TerminalId, ControlError> {
+        match self.request_strict(ClientRequest::ChatReplaceLocalDraft {
+            registry,
+            card,
+            source,
+        })? {
+            ServerResponse::ChatLocalDraftReplaced(draft) => Ok(draft),
+            response => Err(unexpected_response("the replacement chat draft", &response)),
+        }
+    }
+
     /// A completed native actor's exact held input, without preparing or
     /// launching a successor. An unavailable receipt is distinct from empty.
     pub fn read_exited_chat_queue(
@@ -3389,6 +3407,15 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
+    /// Shows a page in the conversation `request`'s authority belongs to;
+    /// `None` from a daemon that predates artifacts.
+    pub fn show_artifact(
+        &mut self,
+        request: crate::terminal_ipc::named::ArtifactShow,
+    ) -> Result<Option<crate::artifact::Shown>, ControlError> {
+        self.request_named(request)
+    }
+
     /// A part of the device's stored image, or why its store has none;
     /// `None` from a daemon that predates the question.
     pub fn read_image_asset(
@@ -4168,6 +4195,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::StartupState(_) => "startup_state",
         ServerResponse::DaemonStatus(_) => "daemon_status",
         ServerResponse::Candidates(_) => "candidates",
+        ServerResponse::ChatLocalDraftReplaced(_) => "chat_local_draft_replaced",
         ServerResponse::DeviceOperation { .. } => "device_operation",
         ServerResponse::DeviceTrust(_) => "device_trust",
         ServerResponse::PeerChallenge { .. } => "peer_challenge",

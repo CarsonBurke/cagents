@@ -57,6 +57,14 @@ pub const DEFAULT_ROWS: usize = 20;
 /// Help shared by listings whose text shows a page of rows.
 pub const LIMIT_HELP: &str = "Show at most this many, or 0 for all [default: 20]";
 
+/// The page a paged listing reads under `--json` unless given `--limit`:
+/// more than [`DEFAULT_ROWS`], since a script rather than a reader takes it.
+pub const JSON_PAGE: usize = 50;
+
+/// Help shared by listings the daemon or a service reads a page at a time,
+/// as [`DEFAULT_ROWS`] and [`JSON_PAGE`] say.
+pub const PAGE_HELP: &str = "Maximum page size, 1 through 100 [default: 20, or 50 with --json]";
+
 /// Help shared by listings that support projecting fields.
 pub const FIELDS_HELP: &str =
     "Print only these comma-separated fields of each row as JSON; implies --json";
@@ -325,6 +333,14 @@ pub enum TopCommand {
     Browser {
         #[command(subcommand)]
         command: BrowserCommand,
+    },
+    /// Show pages you made, such as a report, in this session's conversation.
+    #[command(
+        after_help = "The person sees each page as a card in the conversation, and opens it in a browser. A page suits numbers, comparisons, charts and before/after results; Markdown suits prose, lists and small tables."
+    )]
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
     },
     /// Run the detached updater started by an explicit application Update action.
     #[command(hide = true)]
@@ -778,6 +794,22 @@ pub enum BrowserCommand {
     /// The URL admits one connection within a minute; mint a new one for
     /// each run rather than saving it. Needs full permissions.
     Endpoint,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ArtifactCommand {
+    /// Show an HTML page in this session's conversation. The daemon keeps a
+    /// copy, so later edits to the file don't change what was shown; show it
+    /// again to share a new version.
+    Show {
+        /// A self-contained .html file, at most 1 MiB: keep its styles,
+        /// scripts and data inline, since it may be opened without a network.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The card's title [default: the page's <title>, else its file name]
+        #[arg(long)]
+        title: Option<String>,
+    },
 }
 
 /// A `--project` value: a path, made absolute, or the name of an open

@@ -73,7 +73,7 @@ fn state_label(row: &Entry<'_>) -> String {
 }
 
 /// `rows` in a table whose lines fit in `width` columns, their titles cut
-/// to fit.
+/// to fit, then their directories.
 fn human(rows: &[Entry<'_>], width: usize, empty: &str) -> String {
     super::budget::fitted_table(
         ["TERMINAL", "STATE", "TITLE", "DIRECTORY"],
@@ -83,11 +83,14 @@ fn human(rows: &[Entry<'_>], width: usize, empty: &str) -> String {
                     row.id.to_string(),
                     state_label(row),
                     row.title.unwrap_or("unknown").into(),
-                    row.working_directory.display().to_string(),
+                    super::format::location(row.working_directory, None),
                 ]
             })
             .collect(),
-        2,
+        super::budget::Fit {
+            flex: 2,
+            paths: &[3],
+        },
         width,
         empty,
     )

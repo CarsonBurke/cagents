@@ -390,9 +390,11 @@ cagents linear project list --json
 
 Issue reads accept an identifier, UUID, or official `https://linear.app` issue
 URL. Lists return `nodes` and `pageInfo`; check `hasNextPage` and pass its
-`endCursor` as `--cursor` to continue. Page sizes default to 50 and are limited
-to 100. `issue --full` includes the first 100 comments, attachments, children,
-and relations, each with pagination information. Use `comments`, `attachments`,
+`endCursor` as `--cursor` to continue; the text output ends with the whole
+command that does. Pages hold 20 rows, or 50 with `--json`, unless given
+`--limit`, which goes up to 100. `issue --full` includes the first 100
+comments, attachments, children, and relations, each with pagination
+information. Use `comments`, `attachments`,
 `children`, or `relations` with `--id ENG-123` and `--cursor` to read more.
 Descriptions and comment bodies retain Markdown, including media URLs. Linear
 file-storage URLs in responses are signed for five minutes; fetch them promptly.

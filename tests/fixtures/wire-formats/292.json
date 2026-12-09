@@ -14419,6 +14419,27 @@
               ]
             ]
           }
+        ],
+        [
+          "ChatReplaceLocalDraft",
+          {
+            "Struct": [
+              [
+                "registry",
+                "Bytes"
+              ],
+              [
+                "card",
+                "Bytes"
+              ],
+              [
+                "source",
+                {
+                  "Container": "cagents::chat::Session"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -16245,6 +16266,12 @@
             "Newtype": {
               "Container": "cagents::permission_review::Response"
             }
+          }
+        ],
+        [
+          "chat_local_draft_replaced",
+          {
+            "Newtype": "Bytes"
           }
         ]
       ]

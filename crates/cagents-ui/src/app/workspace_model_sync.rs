@@ -3361,7 +3361,6 @@ impl Cagents {
         // Let the verified snapshot admit matching scopes before saving and
         // offering seeds. Publishing first would seed even an authoritative
         // empty view and strand its selected default behind that receipt.
-        self.shared_repository_retries.clear();
         let reconciled = self.reconcile_workspace_model_in(None, None, opened);
         if let Some(old_seed_refusals) = old_seed_refusals {
             // Reconciliation offered unsettled seeds once against the new
@@ -4104,7 +4103,6 @@ impl Cagents {
     /// emptiness is not a registry's emptiness. Publishing against it would be
     /// premature and retiring against it would be destruction.
     pub(super) fn reconcile_workspace_model(&mut self) -> Task<Message> {
-        self.shared_repository_retries.clear();
         self.reconcile_workspace_model_in(None, None, HashSet::new())
     }
 
@@ -4200,6 +4198,7 @@ impl Cagents {
         // Taken rather than cloned: reconciling needs `&mut self` for the
         // window's own store, and the model is put back untouched.
         let model = std::mem::take(&mut self.workspace_model);
+        self.reconcile_shared_checkout_state(&model);
         let mut tasks = Vec::new();
         let mut changed = false;
         // Projects first, so a channel's owner exists by the time the channel is
@@ -4256,16 +4255,13 @@ impl Cagents {
                         changed = true;
                     }
                 }
-                None => match self.adopt_shared_channel(
-                    shared,
-                    model
-                        .project(&shared.repository)
-                        .map(|project| project.kind),
-                ) {
-                    Adoption::Applied => changed = true,
-                    Adoption::Opening(task) => tasks.push(task),
-                    Adoption::Retained => {}
-                },
+                None => {
+                    match self.adopt_shared_channel(shared, model.project(&shared.repository)) {
+                        Adoption::Applied => changed = true,
+                        Adoption::Opening(task) => tasks.push(task),
+                        Adoption::Retained => {}
+                    }
+                }
             }
         }
         phase.mark("reconcile_channels");
@@ -4891,10 +4887,12 @@ impl Cagents {
     fn adopt_shared_channel(
         &mut self,
         shared: &ModelChannel,
-        kind: Option<ProjectKind>,
+        project: Option<&ModelProject>,
     ) -> Adoption {
         let Some(project_id) = self.project_for_repository(&shared.repository) else {
-            return self.open_shared_repository(&shared.repository, kind);
+            return self
+                .start_shared_checkout(&shared.repository, project, None)
+                .map_or(Adoption::Retained, Adoption::Opening);
         };
         Arc::make_mut(&mut self.durable)
             .channels
@@ -4943,7 +4941,8 @@ impl Cagents {
         if crate::device::is_remote() {
             return self.adopt_device_project(shared);
         }
-        self.open_shared_repository(&shared.repository, Some(shared.kind))
+        self.start_shared_checkout(&shared.repository, Some(shared), None)
+            .map_or(Adoption::Retained, Adoption::Opening)
     }
 
     /// A device's model is already authoritative about its repository. Loading
@@ -5140,68 +5139,21 @@ impl Cagents {
         Task::none()
     }
 
-    /// Reads a repository the shared model names and this window has not opened.
-    fn open_shared_repository(&mut self, repository: &Path, kind: Option<ProjectKind>) -> Adoption {
-        if crate::device::is_remote() {
-            // Projects are adopted from their model metadata before channels.
-            // Wait for that metadata instead of probing a device path locally.
-            return Adoption::Retained;
-        }
-        if self.project_ui.closed.contains(repository)
-            || self.shared_repository_retries.contains(repository)
-            || !self
-                .shared_repositories_in_flight
-                .insert(repository.to_path_buf())
-        {
-            return Adoption::Retained;
-        }
-        // The loader resolves and checks the path off the UI thread. Keep the
-        // model key so completion can release it even when discovery fails.
-        let project = ProjectId::new();
-        self.shared_repository_loads
-            .insert(project, repository.to_path_buf());
-        // Without cards. `open_cards` asks the load to select the repository's
-        // worktree and start a terminal in it, which is what a user opening a
-        // project in this window asked for and is exactly what an adoption did
-        // not: the project was opened in another window or from a shell, and
-        // the user of this window is in the middle of something else. Opening
-        // cards here moved their active worktree out from under them and left a
-        // terminal they never started - in every window at once. The project
-        // still reaches the sidebar, because that is the load's own result
-        // rather than a card's.
-        Adoption::Opening(self.project_load_task(
-            repository.to_path_buf(),
-            Some(project),
-            false,
-            kind,
-        ))
-    }
-
-    /// The local project that is the face of `repository`.
-    ///
-    /// Compared canonically, because the shared key is canonical and a window
-    /// may have opened the same checkout through a symlink.
-    ///
-    /// The paths are compared as they are first, and resolved only when none
-    /// is equal: every complete reconciliation asks this for each shared
-    /// project, and resolving every other project's path costs file system
-    /// calls for each one.
+    /// Repository reads and startup restoration resolve local project keys.
+    /// Reconciliation only compares those keys and aliases proved by a read.
     pub(super) fn project_for_repository(&self, repository: &Path) -> Option<ProjectId> {
-        let projects = &self.sidebar_model.projects;
-        projects
+        self.sidebar_model
+            .projects
             .iter()
             .find(|project| project.repository == repository)
-            .or_else(|| {
-                (!crate::device::is_remote())
-                    .then(|| {
-                        projects.iter().find(|project| {
-                            canonical_repository(&project.repository)
-                                .is_ok_and(|canonical| canonical == repository)
-                        })
-                    })
-                    .flatten()
-            })
             .map(|project| project.id)
+            .or_else(|| {
+                let (id, resolved) = self.shared_project_recovery.alias(repository)?;
+                self.sidebar_model
+                    .project(id)
+                    .is_some_and(|project| project.repository == resolved)
+                    .then_some(id)
+            })
     }
 
     /// Keeps the durable channels in the registry's ascending rank order.

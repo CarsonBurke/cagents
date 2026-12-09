@@ -5911,9 +5911,7 @@ fn chat_command(
         }
         let record = attached(&state, client, chat_id)?;
         if reads_cache && !record.subscribers.get(&client).copied().unwrap_or(false) {
-            return Err(error(
-                "Make the chat visible before reading its cached content",
-            ));
+            return Err(error(chat::failure::cache_read::HIDDEN));
         }
         let handle = record.handle.clone();
         let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
@@ -5933,6 +5931,14 @@ fn chat_command(
     if reads_cache {
         // These reads leave daemon custody unchanged, like a transcript read.
         drop(shared);
+        // Text copies also read in the background to lay out long messages,
+        // so only the Files changed reads a person starts take the marker.
+        #[cfg(feature = "development")]
+        if !matches!(command, chat::Command::ReadTextCopy { .. })
+            && let Some(reason) = super::client::refuse_chat_cache_read()
+        {
+            return Err(error(reason));
+        }
         let response = match &command {
             chat::Command::ReadTextCopy { source, offset } => {
                 let page = handle.text_copy(source, *offset).map_err(unavailable)?;
@@ -5952,7 +5958,7 @@ fn chat_command(
             client,
             chat_id,
             &handle,
-            "Chat attachment changed while reading its cached content",
+            chat::failure::cache_read::ATTACHMENT_CHANGED,
         )?;
         return Ok(response);
     }
@@ -6724,6 +6730,12 @@ fn process_inner(
             let session = prepare_resume(host, source, Some(&origin), None)?;
             Ok(ServerResponse::ChatResumePrepared { session })
         }
+        ClientRequest::ChatReplaceLocalDraft {
+            registry,
+            card,
+            source,
+        } => pane_start::replace_local_draft(host, registry, card, &source)
+            .map(ServerResponse::ChatLocalDraftReplaced),
         ClientRequest::ChatCommitExitedQueue { source, queue_ids } => {
             commit_completed_queue(host, &source, queue_ids)?;
             Ok(ServerResponse::Accepted)

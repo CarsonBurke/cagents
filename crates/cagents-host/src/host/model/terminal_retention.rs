@@ -805,6 +805,7 @@ mod tests {
                 "pane_chat_allocations",
                 "local_pane_chat_drafts",
                 "pane_chat_prepared_resumes",
+                "local_pane_chat_replacements",
                 "deleted_channels",
                 "automation_attention_resolution",
                 "session_lineage_predecessors",

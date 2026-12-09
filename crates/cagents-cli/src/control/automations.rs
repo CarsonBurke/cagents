@@ -149,16 +149,6 @@ pub(super) fn execute_with_context(
     })
 }
 
-/// The page a listing given `--limit` reads: that many, or a page as long
-/// as its output's reader wants by default.
-fn page(limit: Option<usize>) -> usize {
-    limit.unwrap_or(if super::human_output() {
-        super::budget::DEFAULT_ROWS
-    } else {
-        cagents::control::grammar::automations::JSON_PAGE
-    })
-}
-
 /// The command that lists a page like the one `command` asks for, with the
 /// `--limit` it was given, for a hint to add its cursor to, such as
 /// "cagents automation history 0f3c… --limit 50"; and that page's size.
@@ -177,7 +167,7 @@ fn again(command: &AutomationCommand, program: &str) -> (String, usize) {
     if let Some(limit) = limit {
         again.push_str(&format!(" --limit {limit}"));
     }
-    (again, page(limit))
+    (again, super::budget::page_size(limit))
 }
 
 fn now_ms() -> u64 {
@@ -441,7 +431,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             "automation.list",
             Request::List {
                 after,
-                limit: page(limit),
+                limit: super::budget::page_size(limit),
             },
         ),
         AutomationCommand::Show { id } => ("automation.show", Request::Show { id }),
@@ -504,7 +494,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             Request::Audit {
                 id,
                 before,
-                limit: page(limit),
+                limit: super::budget::page_size(limit),
             },
         ),
         AutomationCommand::History {
@@ -519,7 +509,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 before: before_ms
                     .zip(before_id)
                     .map(|(created_ms, id)| HistoryCursor { created_ms, id }),
-                limit: page(limit),
+                limit: super::budget::page_size(limit),
             },
         ),
         AutomationCommand::Run { firing } => ("automation.run", Request::ShowFiring { id: firing }),

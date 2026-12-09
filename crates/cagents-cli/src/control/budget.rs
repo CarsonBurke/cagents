@@ -4,6 +4,7 @@
 //! out and which command shows the rest.
 
 pub(super) use cagents::control::grammar::DEFAULT_ROWS;
+use cagents::control::grammar::JSON_PAGE;
 
 /// The columns a line takes when standard output is not a terminal, as when
 /// an agent reads it.
@@ -59,37 +60,132 @@ pub(super) fn page<T>(mut rows: Vec<T>, limit: Option<usize>) -> (Vec<T>, usize)
     (rows, omitted)
 }
 
+/// The page a listing the daemon or a service reads a page at a time asks
+/// for when given `--limit`: that many, or [`DEFAULT_ROWS`] for text and
+/// [`JSON_PAGE`] for a script reading `--json`.
+pub(super) fn page_size(limit: Option<usize>) -> usize {
+    limit.unwrap_or(if super::human_output() {
+        DEFAULT_ROWS
+    } else {
+        JSON_PAGE
+    })
+}
+
 /// The fewest columns a table's flexible column is cut to, however wide the
 /// others.
 const MIN_FLEX_WIDTH: usize = 24;
 
-/// A [`super::format::sparse_table`] whose `flex` column, such as a title,
-/// is cut so each line fits in `width` columns where the others leave room.
+/// The fewest columns a path column is cut to, enough for a directory's
+/// name and its parent's.
+const MIN_PATH_WIDTH: usize = 20;
+
+/// Which columns of a [`fitted_table`] give way when its rows are too wide
+/// for the line: `flex`, such as a title, is cut from the end first; then
+/// `paths` are cut from the start, so each keeps its last directories.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Fit<'a> {
+    pub flex: usize,
+    pub paths: &'a [usize],
+}
+
+impl Fit<'_> {
+    /// A table where only the `flex` column gives way.
+    pub(super) const fn flex(flex: usize) -> Fit<'static> {
+        Fit { flex, paths: &[] }
+    }
+}
+
+/// A [`super::format::sparse_table`] whose lines fit in `width` columns as
+/// far as `fit` lets them: the flexible column is cut down to
+/// [`MIN_FLEX_WIDTH`], then path columns from the left down to
+/// [`MIN_PATH_WIDTH`], and only then does the flexible column take what
+/// remains.
 pub(super) fn fitted_table<const N: usize>(
     headers: [&str; N],
-    mut rows: Vec<[String; N]>,
-    flex: usize,
+    rows: Vec<[String; N]>,
+    fit: Fit<'_>,
     width: usize,
     empty: &str,
 ) -> String {
     use unicode_width::UnicodeWidthStr;
     let kept = super::format::columns_in_use(&rows);
-    let others: usize = (0..N)
-        .filter(|&index| index != flex && kept[index])
-        .map(|index| {
-            rows.iter()
-                .map(|row| super::format::plain(&row[index]).width())
-                .chain(std::iter::once(headers[index].width()))
-                .max()
-                .unwrap_or(0)
-                + 2
-        })
-        .sum();
-    let room = width.saturating_sub(others).max(MIN_FLEX_WIDTH);
+    let mut rows: Vec<[String; N]> = rows
+        .into_iter()
+        .map(|row| row.map(|cell| super::format::plain(&cell)))
+        .collect();
+    let column = |rows: &[[String; N]], index: usize| {
+        rows.iter()
+            .map(|row| row[index].width())
+            .chain(std::iter::once(headers[index].width()))
+            .max()
+            .unwrap_or(0)
+    };
+    let others = |rows: &[[String; N]]| -> usize {
+        (0..N)
+            .filter(|&index| index != fit.flex && kept[index])
+            .map(|index| column(rows, index) + 2)
+            .sum()
+    };
+    let paths: Vec<usize> = fit
+        .paths
+        .iter()
+        .copied()
+        .filter(|&index| index != fit.flex && kept[index])
+        .collect();
+    let excess =
+        (others(&rows) + MIN_FLEX_WIDTH.min(column(&rows, fit.flex))).saturating_sub(width);
+    if excess > 0 && !paths.is_empty() {
+        // The widest a path may be so the paths give up `excess` columns
+        // between them, the widest giving way first.
+        let widths: Vec<usize> = paths.iter().map(|&index| column(&rows, index)).collect();
+        let floor = |index: usize| MIN_PATH_WIDTH.max(headers[index].width());
+        let saved = |cap: usize| -> usize {
+            paths
+                .iter()
+                .zip(&widths)
+                .map(|(&index, &wide)| wide.saturating_sub(cap.max(floor(index))))
+                .sum()
+        };
+        let mut cap = widths.iter().copied().max().unwrap_or(0);
+        while cap > MIN_PATH_WIDTH && saved(cap) < excess {
+            cap -= 1;
+        }
+        for row in &mut rows {
+            for &index in &paths {
+                row[index] = super::format::clip_start(&row[index], cap.max(floor(index)));
+            }
+        }
+    }
+    let room = width.saturating_sub(others(&rows)).max(MIN_FLEX_WIDTH);
     for row in &mut rows {
-        row[flex] = super::format::clip(&super::format::plain(&row[flex]), room);
+        row[fit.flex] = super::format::clip(&row[fit.flex], room);
     }
     super::format::table_of(headers, rows, kept, empty)
+}
+
+/// [`super::format::hint`]'s line of `steps`, broken between steps onto
+/// lines of at most `width` columns, each after the first indented under
+/// the first step. A step wider than that has a line of its own.
+pub(super) fn hint<S: AsRef<str>>(steps: &[(S, &str)], width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    const INDENT: &str = "      ";
+    let mut lines: Vec<String> = Vec::new();
+    for (index, (command, does)) in steps.iter().enumerate() {
+        let step = format!(
+            "`{}` {does}{}",
+            command.as_ref(),
+            if index + 1 < steps.len() { ";" } else { "" }
+        );
+        match lines.last_mut() {
+            Some(line) if line.width() + 1 + step.width() <= width => {
+                line.push(' ');
+                line.push_str(&step);
+            }
+            Some(_) => lines.push(format!("{INDENT}{step}")),
+            None => lines.push(format!("hint: {step}")),
+        }
+    }
+    lines.join("\n")
 }
 
 /// How many of `counts` a summary names before it gives the rest as a
@@ -190,7 +286,7 @@ mod tests {
             ["a1".to_owned(), "x".repeat(200), "/somewhere".to_owned()],
             ["b2".to_owned(), "short".to_owned(), String::new()],
         ];
-        let table = fitted_table(["ID", "TITLE", "PATH"], rows, 1, 60, "none");
+        let table = fitted_table(["ID", "TITLE", "PATH"], rows, Fit::flex(1), 60, "none");
         let lines: Vec<&str> = table.lines().collect();
         assert!(
             lines
@@ -201,7 +297,90 @@ mod tests {
         assert!(lines[1].starts_with("a1  xxx"), "{table}");
         assert!(lines[1].ends_with("…  /somewhere"), "{table}");
         assert!(lines[2].starts_with("b2  short"), "{table}");
-        assert_eq!(fitted_table(["ID"], Vec::new(), 0, 60, "none"), "none");
+        assert_eq!(
+            fitted_table(["ID"], Vec::new(), Fit::flex(0), 60, "none"),
+            "none"
+        );
+    }
+
+    /// #7395: a deep path no longer pushes a row past the line. Titles give
+    /// way first; then paths, from the start, the widest first.
+    #[test]
+    fn deep_paths_are_cut_from_the_start_once_titles_give_way() {
+        let deep = format!("~/{}notes", "nested/".repeat(20));
+        let rows = vec![
+            [
+                "a1".to_owned(),
+                "a title long enough to be cut".repeat(3),
+                deep.clone(),
+                "~/repositories/cagents/.worktrees/fix-the-flaky-login-test".to_owned(),
+            ],
+            [
+                "b2".to_owned(),
+                "short".to_owned(),
+                "~/src".to_owned(),
+                String::new(),
+            ],
+        ];
+        let fit = Fit {
+            flex: 1,
+            paths: &[2, 3],
+        };
+        let table = fitted_table(
+            ["ID", "TITLE", "DIRECTORY", "CHECKOUT"],
+            rows.clone(),
+            fit,
+            120,
+            "none",
+        );
+        let lines: Vec<&str> = table.lines().collect();
+        assert!(
+            lines
+                .iter()
+                .all(|line| unicode_width::UnicodeWidthStr::width(*line) <= 120),
+            "{table}"
+        );
+        // The title is at its fewest columns and each path keeps its leaf.
+        assert!(
+            lines[1].contains("  …/nested/") && lines[1].contains("/nested/notes  "),
+            "{table}"
+        );
+        assert!(lines[1].ends_with("/fix-the-flaky-login-test"), "{table}");
+        assert!(lines[2].contains("  ~/src"), "{table}");
+        // With room, nothing is cut.
+        let wide = fitted_table(
+            ["ID", "TITLE", "DIRECTORY", "CHECKOUT"],
+            rows,
+            fit,
+            400,
+            "none",
+        );
+        assert!(wide.contains(&deep) && !wide.contains('…'), "{wide}");
+    }
+
+    /// #7395: a hint breaks between its steps to keep to the line.
+    #[test]
+    fn a_long_hint_breaks_between_its_steps() {
+        let steps = [
+            ("cagents ls --limit 0", "lists them all"),
+            ("cagents ls --project NAME", "lists one project's"),
+            ("cagents transcript SESSION", "reads one"),
+            ("cagents send SESSION MESSAGE", "messages one"),
+        ];
+        assert_eq!(
+            hint(&steps, 400),
+            super::super::format::hint(&steps),
+            "a hint with room is the one line it was"
+        );
+        let wrapped = hint(&steps, 80);
+        assert_eq!(
+            wrapped,
+            "hint: `cagents ls --limit 0` lists them all;\n      \
+             `cagents ls --project NAME` lists one project's;\n      \
+             `cagents transcript SESSION` reads one;\n      \
+             `cagents send SESSION MESSAGE` messages one"
+        );
+        assert_eq!(hint::<&str>(&[], 80), "");
     }
 
     #[test]
