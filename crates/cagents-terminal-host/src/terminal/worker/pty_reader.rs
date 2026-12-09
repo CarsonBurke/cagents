@@ -174,9 +174,10 @@ async fn read_pty(
         let message = match ready {
             Ok(mut ready) => match ready.try_io(|fd| {
                 let file = fd.get_ref();
-                history
-                    .and_then(|history| history.read(file, PTY_READ_SIZE))
-                    .unwrap_or_else(|| read_message(file))
+                match history {
+                    Some(history) => history.read(file, PTY_READ_SIZE),
+                    None => read_message(file),
+                }
             }) {
                 Ok(Ok(message)) => message,
                 Ok(Err(error)) if error.raw_os_error() == Some(libc::EIO) => PtyMessage::Eof,

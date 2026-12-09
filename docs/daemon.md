@@ -487,20 +487,29 @@ actors also reap tool processes that their provider left behind and that have
 exited, without signalling any process that is still running. They reap when a
 child exits, read from a signalfd, rather than on a timer, so an idle actor
 does not wake.
-On Linux, a registered terminal holder keeps up to 1 MiB of shared PTY
-history, plus a bounded list of emulator resizes and scrollback clears. The
-replacement daemon replays it from launch or from the last planned handover.
-It draws that history without repeating replies or bells, then processes
-the bytes the holder read while detached and resumes reading the same PTY.
-The shared history lives only as long as the holder. If the daemon dies
-after parsing a terminal query but before writing its reply, recovery does
-not resend that reply, since the child may already have received it.
+On Linux, a registered terminal holder keeps a shared 1 MiB ring of PTY
+output and a baseline: the emulator's screen and up to 128 KiB of its newest
+scrollback, formatted at a point in that output, plus a bounded list of the
+emulator resizes and scrollback clears since. After each 512 KiB of output,
+once the parser has caught up and is between escape sequences on the primary
+screen, the daemon formats a new baseline, so the ring only has to hold the
+output since the last one. A planned handover makes the carried screen the
+baseline. The replacement daemon draws the baseline and replays the ring
+without repeating replies or bells, then processes the bytes the holder read
+while detached and resumes reading the same PTY. The shared history lives
+only as long as the holder. If the daemon dies after parsing a terminal query
+but before writing its reply, recovery does not resend that reply, since the
+child may already have received it.
 
-When the budget runs out, the holder cannot replay a byte suffix from the
-middle of an escape sequence or after a mode change. The pane marks the
-missing output after reattachment. The same fallback covers a changed
-terminal theme, an interrupted PTY read, and holders without shared history. The UI also warns once for that pane and requests a redraw
-from foreground programs. The redraw temporarily toggles one pixel-size
+A baseline keeps what a planned handover carries; images drawn with an
+image protocol and palette colours a program set are not kept. While a
+program holds the alternate screen, or a long escape sequence such as an
+image is arriving, no baseline is taken; once 1 MiB of output has gone by
+since the last one, the history cannot be replayed until the next. The pane
+then marks the missing output after reattachment. The same fallback covers
+an interrupted PTY read and holders without shared history. A changed
+terminal theme takes a new baseline at once. The UI also warns once for that
+pane and requests a redraw from foreground programs. The redraw temporarily toggles one pixel-size
 bit and restores the exact rows, columns, and pixel dimensions.
 
 The rest of this section concerns the sessions that are restarted.

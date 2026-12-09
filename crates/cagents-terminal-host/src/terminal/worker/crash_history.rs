@@ -1,22 +1,49 @@
 //! A shared PTY history with a known emulator starting state. The holder
-//! keeps the mapping alive across daemon crashes. Only the current reader
-//! writes bytes, and only its renderer records changes made outside the PTY.
+//! keeps the mapping alive across daemon crashes.
+//!
+//! The reader copies every PTY read into a byte ring and counts what it has
+//! written. The renderer owns everything else: the parsed offset, the
+//! changes it makes outside the PTY stream, and baselines. A baseline is the
+//! emulator's screen formatted at a parsed offset where the parser was idle.
+//! Replay draws the current baseline, then the ring from that offset. The
+//! renderer publishes a fresh baseline after each interval of output, so the
+//! ring only has to hold the output since the last one.
+
+mod boundary;
 
 use std::{
     fs::File,
     io::{self, Read},
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
-use ghostty_vt::Terminal;
+use ghostty_vt::{Terminal, screen::Screen};
 use portable_pty::PtySize;
 
-use super::{PtyMessage, TerminalSize};
+use super::{PtyMessage, TerminalSize, carry};
+use boundary::Boundary;
 
-const CAPACITY: usize = 1 << 20;
+/// PTY output since the current baseline.
+const RING: usize = 1 << 20;
+/// Large enough for a carried screen. A checkpoint uses only
+/// `CHECKPOINT_BUDGET` of it, so its pages are touched only after a planned
+/// carry.
+const BASELINE: usize = 1 << 20;
 const MAX_CHANGES: usize = 512;
+/// The newest scrollback a checkpoint keeps, and how much parsed output
+/// earns another one. Formatting runs about seven times slower per byte than
+/// parsing, so a 128 KiB screen every 512 KiB costs under a quarter of the
+/// parse work, about 4 ms on fw16 at a time when no output is waiting.
+const CHECKPOINT_BUDGET: usize = 128 << 10;
+const CHECKPOINT_INTERVAL: usize = 512 << 10;
+/// A checkpoint taken while the reader is further ahead than this could not
+/// last until the next one before the ring overwrote its start.
+const CHECKPOINT_MAX_LAG: usize = RING - CHECKPOINT_INTERVAL;
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -57,21 +84,32 @@ struct Event {
     size: Geometry,
 }
 
+/// Offsets count PTY bytes since the holder last reset the history.
 #[repr(C)]
 struct Header {
-    length: AtomicUsize,
+    written: AtomicUsize,
     parsed: AtomicUsize,
-    changes: AtomicUsize,
+    current: AtomicUsize,
     reading: AtomicBool,
     invalid: AtomicBool,
 }
 
 #[repr(C)]
+struct Baseline {
+    /// The PTY offset the screen was formatted at.
+    origin: usize,
+    length: usize,
+    size: Geometry,
+    changes: AtomicUsize,
+    events: [Event; MAX_CHANGES],
+    bytes: [u8; BASELINE],
+}
+
+#[repr(C)]
 struct Mapping {
     header: Header,
-    size: Geometry,
-    events: [Event; MAX_CHANGES],
-    bytes: [u8; CAPACITY],
+    baselines: [Baseline; 2],
+    ring: [u8; RING],
 }
 
 pub(super) struct History {
@@ -79,17 +117,26 @@ pub(super) struct History {
     mapping: NonNull<Mapping>,
 }
 
-// SAFETY: The reader has exclusive write access to the byte array and the
-// renderer has exclusive write access to the event array. The holder takes
-// over both only after disconnect. A successor reads only before activation,
-// while the holder is waiting for CommitAdoption. Atomics publish lengths so
-// a process dying mid-write cannot expose an incomplete entry.
+// SAFETY: The reader has exclusive write access to the ring and the written
+// offset. The renderer has exclusive write access to the parsed offset and
+// the baselines, and it writes a baseline only while the other one is
+// current. The holder and a successor take over both only while no daemon is
+// reading, the successor before activation while the holder waits for
+// CommitAdoption. Atomics publish lengths and the current baseline so a
+// process dying mid-write cannot expose an incomplete entry.
 unsafe impl Send for History {}
 // SAFETY: The same ownership rules apply to borrows across threads.
 unsafe impl Sync for History {}
 
+/// What a detached commit replaced, so a failed handover can restore it.
+pub(super) struct Detached {
+    written: usize,
+    end: usize,
+    invalid: bool,
+}
+
 impl History {
-    pub(super) const MAX_SCREEN_ENCODING: usize = CAPACITY.div_ceil(3) * 4;
+    pub(super) const MAX_SCREEN_ENCODING: usize = BASELINE.div_ceil(3) * 4;
 
     #[cfg(target_os = "linux")]
     pub(super) fn create(size: PtySize) -> io::Result<Self> {
@@ -175,23 +222,45 @@ impl History {
         unsafe { &*ptr::addr_of!((*self.mapping.as_ptr()).header) }
     }
 
-    fn bytes(&self) -> *mut u8 {
+    fn ring(&self) -> *mut u8 {
         // SAFETY: taking the address does not access any bytes.
-        unsafe { ptr::addr_of_mut!((*self.mapping.as_ptr()).bytes).cast() }
+        unsafe { ptr::addr_of_mut!((*self.mapping.as_ptr()).ring).cast() }
     }
 
-    fn events(&self) -> *mut Event {
-        // SAFETY: taking the address does not access any events.
-        unsafe { ptr::addr_of_mut!((*self.mapping.as_ptr()).events).cast() }
+    fn baseline(&self, index: usize) -> *mut Baseline {
+        // SAFETY: taking the address does not access the baseline.
+        unsafe { ptr::addr_of_mut!((*self.mapping.as_ptr()).baselines[index & 1]) }
     }
 
+    fn current(&self) -> *mut Baseline {
+        self.baseline(self.header().current.load(Ordering::Acquire))
+    }
+
+    fn changes(&self, baseline: *mut Baseline) -> &AtomicUsize {
+        // SAFETY: the zero-filled counter is a valid atomic.
+        unsafe { &*ptr::addr_of!((*baseline).changes) }
+    }
+
+    fn origin(&self) -> usize {
+        // SAFETY: only the renderer or a sole adopter writes the current
+        // baseline's origin, and neither does so concurrently with this read.
+        unsafe { ptr::addr_of!((*self.current()).origin).read() }
+    }
+
+    /// The offset the replay would end at, when the current baseline and
+    /// every byte since it are intact.
     pub(super) fn available(&self) -> Option<usize> {
         let header = self.header();
         if header.reading.load(Ordering::Acquire) || header.invalid.load(Ordering::Acquire) {
             return None;
         }
-        let length = header.length.load(Ordering::Acquire);
-        (length <= CAPACITY).then_some(length)
+        let written = header.written.load(Ordering::Acquire);
+        let origin = self.origin();
+        (origin <= written && written - origin <= RING).then_some(written)
+    }
+
+    pub(super) fn written(&self) -> usize {
+        self.header().written.load(Ordering::Acquire)
     }
 
     pub(super) fn invalidate(&self) {
@@ -201,135 +270,218 @@ impl History {
     /// Called only by the holder with neither daemon reading the PTY.
     pub(super) fn reset(&self, size: TerminalSize, screen: &[u8]) {
         self.invalidate();
-        if screen.len() > CAPACITY {
+        if screen.len() > BASELINE {
             return;
         }
         // SAFETY: the holder has exclusive use of the mapping.
+        unsafe { self.write_baseline(0, 0, size, screen) };
+        let header = self.header();
+        header.current.store(0, Ordering::Relaxed);
+        header.reading.store(false, Ordering::Relaxed);
+        header.parsed.store(0, Ordering::Relaxed);
+        header.written.store(0, Ordering::Relaxed);
+        header.invalid.store(false, Ordering::Release);
+    }
+
+    /// Start counting again from the adopter's empty parser. Called only by
+    /// an adopter that cannot replay, before it activates. The history stays
+    /// invalid until the adopter publishes a checkpoint.
+    pub(super) fn rebase(&self) {
+        let header = self.header();
+        header.invalid.store(true, Ordering::Release);
+        // SAFETY: with no reader, the adopter has exclusive use of the mapping.
         unsafe {
-            ptr::addr_of_mut!((*self.mapping.as_ptr()).size).write(size.into());
-            ptr::copy_nonoverlapping(screen.as_ptr(), self.bytes(), screen.len());
+            let current = self.current();
+            ptr::addr_of_mut!((*current).origin).write(0);
+            ptr::addr_of_mut!((*current).length).write(0);
         }
-        self.header().changes.store(0, Ordering::Relaxed);
-        self.header().reading.store(false, Ordering::Relaxed);
-        self.header().parsed.store(screen.len(), Ordering::Relaxed);
-        self.header().length.store(screen.len(), Ordering::Relaxed);
-        self.header().invalid.store(false, Ordering::Release);
+        self.changes(self.current()).store(0, Ordering::Relaxed);
+        header.reading.store(false, Ordering::Relaxed);
+        header.parsed.store(0, Ordering::Relaxed);
+        header.written.store(0, Ordering::Release);
+    }
+
+    /// # Safety
+    ///
+    /// The caller must be the only writer of `index`, which is not current
+    /// unless no daemon is reading.
+    unsafe fn write_baseline(
+        &self,
+        index: usize,
+        origin: usize,
+        size: TerminalSize,
+        screen: &[u8],
+    ) {
+        let baseline = self.baseline(index);
+        // SAFETY: guaranteed by the caller; `screen` fits the baseline.
+        unsafe {
+            ptr::addr_of_mut!((*baseline).origin).write(origin);
+            ptr::addr_of_mut!((*baseline).length).write(screen.len());
+            ptr::addr_of_mut!((*baseline).size).write(size.into());
+            ptr::copy_nonoverlapping(
+                screen.as_ptr(),
+                ptr::addr_of_mut!((*baseline).bytes).cast::<u8>(),
+                screen.len(),
+            );
+        }
+        self.changes(baseline).store(0, Ordering::Relaxed);
     }
 
     /// Fold the detached output into history before allowing live reads.
-    pub(super) fn commit_detached(&self, bytes: &[u8]) -> Option<usize> {
-        let offset = self.available()?;
-        if bytes.len() > CAPACITY - offset {
-            self.invalidate();
-        } else {
-            // SAFETY: neither daemon has access to the output region until commit.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), self.bytes().add(offset), bytes.len())
-            };
-            self.header()
-                .length
-                .store(offset + bytes.len(), Ordering::Release);
+    pub(super) fn commit_detached(&self, bytes: &[u8]) -> Detached {
+        let header = self.header();
+        let written = header.written.load(Ordering::Acquire);
+        // SAFETY: neither daemon has access to the ring until commit.
+        unsafe { self.write_ring(written, bytes) };
+        let end = written + bytes.len();
+        header.written.store(end, Ordering::Release);
+        Detached {
+            written,
+            end,
+            invalid: header.invalid.load(Ordering::Acquire),
         }
-        Some(offset)
     }
 
-    pub(super) fn rollback_detached(&self, offset: usize) {
-        self.header().length.store(offset, Ordering::Relaxed);
-        self.header().invalid.store(false, Ordering::Release);
+    pub(super) fn rollback_detached(&self, detached: Detached) {
+        self.header()
+            .written
+            .store(detached.written, Ordering::Release);
+        // The commit overwrote the ring's oldest bytes. They are needed when
+        // they come after the current baseline.
+        if detached.invalid || detached.end - self.origin().min(detached.end) > RING {
+            self.invalidate();
+        }
     }
 
-    pub(super) fn consumed(&self, offset: usize) {
-        self.header().parsed.store(offset, Ordering::Release);
+    /// # Safety
+    ///
+    /// The caller must have exclusive write access to the ring.
+    unsafe fn write_ring(&self, offset: usize, bytes: &[u8]) {
+        let skip = bytes.len().saturating_sub(RING);
+        let (mut offset, mut bytes) = (offset + skip, &bytes[skip..]);
+        while !bytes.is_empty() {
+            let start = offset % RING;
+            let count = bytes.len().min(RING - start);
+            // SAFETY: start + count is within the ring.
+            unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), self.ring().add(start), count) };
+            offset += count;
+            bytes = &bytes[count..];
+        }
+    }
+
+    /// The ring's bytes from `from` to `to`, which must be at most a ring
+    /// apart, in order.
+    fn ring_slices(&self, from: usize, to: usize) -> [&[u8]; 2] {
+        let start = from % RING;
+        let length = to - from;
+        let first = length.min(RING - start);
+        // SAFETY: both ranges are within the ring, and only a writer that has
+        // already been ruled out could change them.
+        unsafe {
+            [
+                std::slice::from_raw_parts(self.ring().add(start), first),
+                std::slice::from_raw_parts(self.ring(), length - first),
+            ]
+        }
     }
 
     /// Read straight into shared memory, then make the usual inbox copy. If
     /// SIGKILL interrupts the read/commit pair, the holder cannot know if
     /// the kernel consumed the bytes, so that history cannot be replayed.
-    pub(super) fn read(&self, mut file: &File, max: usize) -> Option<io::Result<PtyMessage>> {
-        if self.header().invalid.load(Ordering::Acquire) {
-            return None;
-        }
-        let offset = self.header().length.load(Ordering::Relaxed);
-        let room = (CAPACITY - offset).min(max);
-        self.header().reading.store(true, Ordering::Release);
-        if room == 0 {
-            let result = super::pty_reader::read_message(file);
-            if matches!(result, Ok(PtyMessage::Bytes(_))) {
-                self.invalidate();
-            }
-            self.header().reading.store(false, Ordering::Release);
-            return Some(result);
-        }
-        // SAFETY: this sole reader owns the uncommitted suffix.
-        let buffer = unsafe { std::slice::from_raw_parts_mut(self.bytes().add(offset), room) };
+    /// A read wraps to overwrite the oldest bytes; once those are needed,
+    /// replay waits for the next baseline.
+    pub(super) fn read(&self, mut file: &File, max: usize) -> io::Result<PtyMessage> {
+        let header = self.header();
+        let written = header.written.load(Ordering::Relaxed);
+        let start = written % RING;
+        let room = (RING - start).min(max);
+        header.reading.store(true, Ordering::Release);
+        // SAFETY: this sole reader owns the ring and no one else reads the
+        // bytes being replaced before `reading` clears.
+        let buffer = unsafe { std::slice::from_raw_parts_mut(self.ring().add(start), room) };
         let result = file.read(buffer);
         if let Ok(read) = result {
-            self.header().length.store(offset + read, Ordering::Release);
+            header.written.store(written + read, Ordering::Release);
         }
-        self.header().reading.store(false, Ordering::Release);
-        Some(result.map(|read| {
+        header.reading.store(false, Ordering::Release);
+        result.map(|read| {
             if read == 0 {
                 PtyMessage::Eof
             } else {
                 PtyMessage::Bytes(buffer[..read].to_vec())
             }
-        }))
-    }
-
-    pub(super) fn resize(&self, offset: usize, size: TerminalSize) {
-        self.record(offset, size.into());
-    }
-
-    pub(super) fn clear(&self, offset: usize) {
-        self.record(
-            offset,
-            Geometry {
-                columns: 0,
-                rows: 0,
-                cell_width: 0,
-                cell_height: 0,
-            },
-        );
+        })
     }
 
     fn record(&self, offset: usize, size: Geometry) {
         if self.header().invalid.load(Ordering::Acquire) {
             return;
         }
-        let index = self.header().changes.load(Ordering::Relaxed);
+        let current = self.current();
+        let changes = self.changes(current);
+        let index = changes.load(Ordering::Relaxed);
         if index == MAX_CHANGES {
             self.invalidate();
             return;
         }
-        // SAFETY: only the renderer writes events while the daemon is active.
-        unsafe { self.events().add(index).write(Event { offset, size }) };
-        self.header().changes.store(index + 1, Ordering::Release);
+        // SAFETY: only the renderer writes the current baseline's events.
+        unsafe {
+            ptr::addr_of_mut!((*current).events)
+                .cast::<Event>()
+                .add(index)
+                .write(Event { offset, size })
+        };
+        changes.store(index + 1, Ordering::Release);
+    }
+
+    /// Make the screen formatted at `offset` the replay's starting point.
+    /// Called only by the renderer.
+    fn publish(&self, offset: usize, size: TerminalSize, screen: &[u8]) {
+        debug_assert!(screen.len() <= BASELINE);
+        let next = self.header().current.load(Ordering::Relaxed) ^ 1;
+        // SAFETY: the renderer is the only writer of baselines, and replay
+        // reads only the current one.
+        unsafe { self.write_baseline(next, offset, size, screen) };
+        self.header().current.store(next, Ordering::Release);
+        self.header().invalid.store(false, Ordering::Release);
     }
 
     /// Only called before the successor starts reading, with the holder
-    /// parked on the adoption connection.
-    pub(super) fn replay(
+    /// parked on the adoption connection. Returns the offset parsed, the
+    /// size the parser ended at, and the bytes read but not yet parsed.
+    fn replay(
         &self,
         terminal: &mut Terminal<'_>,
+        boundary: &mut Boundary,
     ) -> Result<(usize, TerminalSize, Vec<u8>), String> {
-        let length = self.available().ok_or("terminal history is unavailable")?;
+        let written = self.available().ok_or("terminal history is unavailable")?;
         let parsed = self.header().parsed.load(Ordering::Acquire);
-        if parsed > length {
-            return Err("invalid terminal history parse offset".into());
-        }
-        let changes = self.header().changes.load(Ordering::Acquire);
-        if changes > MAX_CHANGES {
-            return Err("invalid terminal history change count".into());
-        }
-        // SAFETY: no writer can use the journal while replay is being prepared.
-        let (initial, events, bytes) = unsafe {
+        let current = self.current();
+        let changes = self.changes(current).load(Ordering::Acquire);
+        // SAFETY: no writer can use the history while replay is being prepared.
+        let (origin, length, initial) = unsafe {
             (
-                ptr::addr_of!((*self.mapping.as_ptr()).size).read(),
-                std::slice::from_raw_parts(self.events(), changes),
-                std::slice::from_raw_parts(self.bytes(), length),
+                ptr::addr_of!((*current).origin).read(),
+                ptr::addr_of!((*current).length).read(),
+                ptr::addr_of!((*current).size).read(),
             )
         };
-        let (bytes, unread) = bytes.split_at(parsed);
+        if !(origin..=written).contains(&parsed) {
+            return Err("invalid terminal history parse offset".into());
+        }
+        if changes > MAX_CHANGES || length > BASELINE {
+            return Err("invalid terminal history baseline".into());
+        }
+        // SAFETY: as above, and both lengths are within their arrays.
+        let (events, screen) = unsafe {
+            (
+                std::slice::from_raw_parts(
+                    ptr::addr_of!((*current).events).cast::<Event>(),
+                    changes,
+                ),
+                std::slice::from_raw_parts(ptr::addr_of!((*current).bytes).cast::<u8>(), length),
+            )
+        };
         let mut size = initial.into();
         let resize = |terminal: &mut Terminal<'_>, size: TerminalSize| {
             terminal
@@ -342,12 +494,20 @@ impl History {
                 .map_err(|error| format!("resize recovered terminal: {error}"))
         };
         resize(terminal, size)?;
-        let mut from = 0;
+        terminal.vt_write(screen);
+        *boundary = Boundary::default();
+        let mut write = |terminal: &mut Terminal<'_>, from, to| {
+            for bytes in self.ring_slices(from, to) {
+                terminal.vt_write(bytes);
+                boundary.advance(bytes);
+            }
+        };
+        let mut from = origin;
         for event in events {
-            let batch = bytes
-                .get(from..event.offset)
-                .ok_or("invalid terminal history offset")?;
-            terminal.vt_write(batch);
+            if !(from..=parsed).contains(&event.offset) {
+                return Err("invalid terminal history offset".into());
+            }
+            write(terminal, from, event.offset);
             if event.size.columns == 0 {
                 terminal.vt_write(b"\x1b[3J");
             } else {
@@ -356,8 +516,8 @@ impl History {
             }
             from = event.offset;
         }
-        terminal.vt_write(&bytes[from..]);
-        Ok((parsed, size, unread.to_vec()))
+        write(terminal, from, parsed);
+        Ok((parsed, size, self.ring_slices(parsed, written).concat()))
     }
 }
 
@@ -373,149 +533,109 @@ fn size_seals() -> libc::c_int {
     libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL
 }
 
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-    use ghostty_vt::{
-        TerminalOptions,
-        screen::Screen,
-        terminal::{Mode, Point, PointCoordinate},
-    };
-    use std::io::Write;
+/// The renderer's side of a history: what it has parsed, and when the parser
+/// next reaches a point a checkpoint can start from.
+pub(super) struct Recorder {
+    history: Arc<History>,
+    offset: usize,
+    boundary: Boundary,
+    /// A failed checkpoint waits for this offset before formatting again.
+    retry_at: usize,
+}
 
-    fn size() -> PtySize {
-        PtySize {
-            rows: 4,
-            cols: 20,
-            pixel_width: 200,
-            pixel_height: 80,
+impl Recorder {
+    pub(super) fn new(history: Arc<History>, offset: usize) -> Self {
+        history.header().parsed.store(offset, Ordering::Release);
+        Self {
+            history,
+            offset,
+            boundary: Boundary::default(),
+            retry_at: 0,
         }
     }
 
-    fn terminal() -> Terminal<'static> {
-        Terminal::new(TerminalOptions {
-            cols: 20,
-            rows: 4,
-            max_scrollback: 16_384,
-        })
-        .unwrap()
+    /// Replay the history into `terminal`, then record from where it ends.
+    pub(super) fn replay(
+        history: Arc<History>,
+        terminal: &mut Terminal<'_>,
+    ) -> Result<(Self, TerminalSize, Vec<u8>), String> {
+        let mut boundary = Boundary::default();
+        let (offset, size, unread) = history.replay(terminal, &mut boundary)?;
+        Ok((
+            Self {
+                history,
+                offset,
+                boundary,
+                retry_at: 0,
+            },
+            size,
+            unread,
+        ))
     }
 
-    #[track_caller]
-    fn glyph(terminal: &Terminal<'_>, x: u16, y: u32) -> char {
-        let cell = terminal
-            .grid_ref(Point::Active(PointCoordinate { x, y }))
-            .unwrap();
-        let mut buf = [' '; 4];
-        assert_eq!(cell.graphemes(&mut buf).unwrap(), 1);
-        buf[0]
+    pub(super) fn history(&self) -> &Arc<History> {
+        &self.history
     }
 
-    #[test]
-    fn reload_preserves_resize_mode_and_parser_state_across_both_output_seams() {
-        let holder = History::create(size()).unwrap();
-        let daemon = History::open(holder.file.as_fd().try_clone_to_owned().unwrap()).unwrap();
-        let (read, mut write) = io::pipe().unwrap();
-        let read = File::from(OwnedFd::from(read));
-        let primary = b"primary";
-        write.write_all(primary).unwrap();
-        assert!(
-            matches!(daemon.read(&read, 4096).unwrap().unwrap(), PtyMessage::Bytes(bytes) if bytes == primary)
-        );
-        daemon.consumed(primary.len());
-        daemon.resize(
-            primary.len(),
-            TerminalSize {
-                columns: 24,
-                rows: 6,
-                cell_width_px: 10,
-                cell_height_px: 20,
+    /// Note that the parser has consumed `bytes`.
+    pub(super) fn parsed(&mut self, bytes: &[u8]) {
+        self.offset += bytes.len();
+        self.boundary.advance(bytes);
+        self.history
+            .header()
+            .parsed
+            .store(self.offset, Ordering::Release);
+    }
+
+    pub(super) fn resize(&self, size: TerminalSize) {
+        self.history.record(self.offset, size.into());
+    }
+
+    pub(super) fn clear(&self) {
+        self.history.record(
+            self.offset,
+            Geometry {
+                columns: 0,
+                rows: 0,
+                cell_width: 0,
+                cell_height: 0,
             },
         );
-        // A 1049 set command is incomplete at the crash, and the UTF-8
-        // character on the alternate screen is incomplete at adoption.
-        let prefix = b"\x1b[?10";
-        write.write_all(prefix).unwrap();
-        assert!(
-            matches!(daemon.read(&read, 4096).unwrap().unwrap(), PtyMessage::Bytes(bytes) if bytes == prefix)
-        );
-        daemon.consumed(primary.len() + prefix.len());
-
-        let queued = b"49";
-        write.write_all(queued).unwrap();
-        assert!(
-            matches!(daemon.read(&read, 4096).unwrap().unwrap(), PtyMessage::Bytes(bytes) if bytes == queued)
-        );
-        drop(daemon);
-
-        let detached = b"h\x1b[H\x1b[?2004h\xe7\x95";
-        let successor = History::open(holder.fd().try_clone_to_owned().unwrap()).unwrap();
-        let mut parser = terminal();
-        let (parsed, _, unread) = successor.replay(&mut parser).unwrap();
-        assert_eq!(parsed, primary.len() + prefix.len());
-        assert_eq!(unread, queued);
-        assert_eq!((parser.cols().unwrap(), parser.rows().unwrap()), (24, 6));
-        assert_eq!(parser.active_screen().unwrap(), Screen::Primary);
-        let offset = holder.commit_detached(detached).unwrap();
-        holder.rollback_detached(offset);
-        assert_eq!(holder.available(), Some(offset));
-        holder.commit_detached(detached).unwrap();
-        parser.vt_write(&unread);
-        parser.vt_write(detached);
-        successor.consumed(offset + detached.len());
-        assert_eq!(parser.active_screen().unwrap(), Screen::Alternate);
-        assert!(parser.mode(Mode::BRACKETED_PASTE).unwrap());
-
-        let live = b"\x8c";
-        write.write_all(live).unwrap();
-        let PtyMessage::Bytes(bytes) = successor.read(&read, 4096).unwrap().unwrap() else {
-            panic!("expected live bytes");
-        };
-        parser.vt_write(&bytes);
-        successor.consumed(offset + detached.len() + bytes.len());
-        assert_eq!(glyph(&parser, 0, 0), '界');
-        assert_eq!(parser.cursor_x().unwrap(), 2);
-        drop(successor);
-
-        let mut parser = terminal();
-        holder.replay(&mut parser).unwrap();
-        assert_eq!(glyph(&parser, 0, 0), '界');
-        assert_eq!(parser.cursor_x().unwrap(), 2);
-        parser.vt_write(b"\x1b[?1049l");
-        assert_eq!(parser.active_screen().unwrap(), Screen::Primary);
-        assert_eq!(glyph(&parser, 0, 0), 'p');
-        assert_eq!(parser.cursor_x().unwrap(), 7);
     }
 
-    #[test]
-    fn an_interrupted_read_or_exhausted_budget_refuses_a_partial_history() {
-        let history = History::create(size()).unwrap();
-        history.header().reading.store(true, Ordering::Release);
-        assert!(history.available().is_none());
-        assert!(history.replay(&mut terminal()).is_err());
-        history.reset(
-            TerminalSize {
-                columns: 20,
-                rows: 4,
-                cell_width_px: 10,
-                cell_height_px: 20,
-            },
-            &[],
-        );
-        for _ in 0..=MAX_CHANGES {
-            history.clear(0);
+    pub(super) fn invalidate(&self) {
+        self.history.invalidate();
+    }
+
+    /// Publish a new baseline once enough output has passed since the last
+    /// one, or once something invalidated it. Waits for the parser to be
+    /// idle on the primary screen: formatting the alternate screen would
+    /// leave it, and no format can resume a sequence midway. The format
+    /// places the cursor, which would drop a wrap pending at the last column.
+    pub(super) fn checkpoint(&mut self, terminal: &mut Terminal<'_>, size: TerminalSize) {
+        let history = &*self.history;
+        let invalid = history.header().invalid.load(Ordering::Acquire);
+        if self.offset < self.retry_at
+            || (!invalid && self.offset.saturating_sub(history.origin()) < CHECKPOINT_INTERVAL)
+            || history.written().saturating_sub(self.offset) > CHECKPOINT_MAX_LAG
+            || !self.boundary.idle()
+            || !matches!(terminal.active_screen(), Ok(Screen::Primary))
+            || terminal.has_failed_resize()
+            || terminal.cols().ok() != Some(size.columns)
+            || terminal.rows().ok() != Some(size.rows)
+            || terminal.cursor_x().is_ok_and(|x| x + 1 >= size.columns)
+        {
+            return;
         }
-        assert!(history.available().is_none());
-        history.reset(
-            TerminalSize {
-                columns: 20,
-                rows: 4,
-                cell_width_px: 10,
-                cell_height_px: 20,
-            },
-            &vec![b'x'; CAPACITY],
-        );
-        assert_eq!(history.commit_detached(b"overflow"), Some(CAPACITY));
-        assert!(history.available().is_none());
+        match carry::screen(terminal, CHECKPOINT_BUDGET) {
+            Ok(screen) => history.publish(self.offset, size, &screen),
+            Err(error) => {
+                tracing::debug!(%error, "terminal history checkpoint was skipped");
+                self.retry_at = self.offset + CHECKPOINT_INTERVAL;
+            }
+        }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
