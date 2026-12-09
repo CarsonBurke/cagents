@@ -2341,8 +2341,10 @@ mod tests {
             } else if palette {
                 assert_eq!(statuses, [Status::Captured]);
                 assert!(messages.is_empty(), "blocked find cannot emit Next");
-                assert!(!app.palette.is_open(), "Enter submits the palette command");
-                assert_eq!(
+                // The find field holds focus and captured the Enter, so it
+                // was not the palette's: the command it lists stays unrun.
+                assert!(app.palette.is_open(), "Enter is not the palette's");
+                assert_ne!(
                     app.settings.palette_recents.first().map(String::as_str),
                     Some("command:move_pane_left")
                 );

@@ -534,8 +534,17 @@ fn tab_steps_the_selection_that_enter_answers_and_keeps_focus_in_the_field() {
         Some(tidy.id),
         "Shift+Tab is Up"
     );
+    // Up from the first result wraps to the last, and back.
     press_in_palette(&mut app, field(), tab(true));
-    assert_eq!(app.selected_saved_command(), Some(triage.id), "it wraps");
+    assert_eq!(
+        app.selected_palette_index(),
+        Some(app.palette.matches.len() - 1),
+        "it wraps"
+    );
+    press_in_palette(&mut app, field(), tab(false));
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    press_in_palette(&mut app, field(), tab(false));
+    assert_eq!(app.selected_saved_command(), Some(triage.id));
     press_in_palette(&mut app, field(), enter_press(keyboard::Modifiers::empty()));
     assert_eq!(flow(&app).command.id, triage.id, "Enter runs the selection");
     assert!(
