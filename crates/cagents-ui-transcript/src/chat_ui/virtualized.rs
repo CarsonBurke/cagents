@@ -172,7 +172,6 @@ impl<'a, Message: 'a> Row<'a, Message> {
             content: None,
         }
     }
-    /// A row of empty space, such as the gap between two other rows.
     /// A row that `build` makes, as often as it is mounted, from `index` and
     /// the row's revision. A long column's rows share one builder, so the
     /// rows it never mounts cost no allocation and no copy of what the
@@ -196,6 +195,7 @@ impl<'a, Message: 'a> Row<'a, Message> {
             content: None,
         }
     }
+    /// A row of empty space, such as the gap between two other rows.
     pub fn space(key: u64, revision: u64, height: f32) -> Self {
         Self {
             key,

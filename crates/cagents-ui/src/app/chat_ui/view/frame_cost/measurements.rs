@@ -350,8 +350,9 @@ fn a_streaming_frame_of_a_long_answer() {
         *pane.tail() = long_report(bytes);
         pane.publish();
         pane.prepare_publication();
-        // The frame that installs a publication's parse, which is the one
-        // that rebuilds the answer, and the parse itself, on the worker.
+        // The first frame after a publication's parse is installed, which is
+        // the one that rebuilds the answer, and the preparation with its
+        // install (the worker's parse plus the interface thread's install).
         let mut installing = Stages::default();
         let mut parse = Stage::default();
         for frame in 0..WARMUP + SAMPLES {
@@ -373,7 +374,7 @@ fn a_streaming_frame_of_a_long_answer() {
             }
         }
         println!(
-            "{:>28}: parse (worker) median {:>8.3} ms",
+            "{:>28}: preparation + install median {:>8.3} ms",
             format!("{} KB answer", bytes / 1000),
             parse.median().as_secs_f64() * 1e3
         );
