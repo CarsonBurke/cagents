@@ -4306,11 +4306,12 @@ mod tests {
     #[test]
     fn cloned_code_descriptors_share_the_entire_body_and_release_it_together() {
         let content = Content::parse(&format!("```text\n{}\n```", "x".repeat(1024 * 1024)));
-        let Item::CodeBlock { code, .. } = &content.items()[0] else {
+        let block = content.iter().next().expect("parsed block");
+        let Item::CodeBlock { code, .. } = block else {
             panic!("code fixture")
         };
         let weak = Arc::downgrade(code);
-        let copies: Vec<_> = (0..1000).map(|_| content.items()[0].clone()).collect();
+        let copies: Vec<_> = (0..1000).map(|_| block.clone()).collect();
         assert_eq!(Arc::strong_count(code), 2002);
         assert!(
             copies
