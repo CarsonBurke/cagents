@@ -2482,30 +2482,42 @@ fn process_admitted_request(
                     .unwrap_or_else(|p| p.into_inner())
                     .mobile_snapshot_started(client_id, crate::terminal_ipc::MobileWatch::Sessions);
             }
-            let reply = super::agent_execution::process_request(host, authority, operation)
-                .map_err(|error| match error {
-                    crate::agent_execution::AcceptanceError::Invalid(message) => {
-                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
-                    }
-                    crate::agent_execution::AcceptanceError::StoreBusy(message) => {
-                        ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
-                    }
-                    crate::agent_execution::AcceptanceError::UpdateInProgress => {
-                        ProtocolError::new(
-                            ProtocolErrorCode::TerminalUnavailable,
-                            error.to_string(),
-                            true,
-                        )
-                    }
-                    crate::agent_execution::AcceptanceError::MailboxFull(message) => {
-                        ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
-                    }
-                    // Its sentence carries the counts and holders, which the
-                    // CLI reads back out of it.
-                    crate::agent_execution::AcceptanceError::LimitReached(refusal) => {
-                        ProtocolError::new(ProtocolErrorCode::QueueFull, refusal.to_string(), true)
-                    }
-                })?;
+            let peer = matches!(operation, crate::agent_execution::Operation::Hook(_))
+                .then(|| {
+                    host.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .client_peer_pid(client_id)
+                })
+                .flatten();
+            let reply =
+                super::agent_execution::process_request_from_peer(host, authority, operation, peer)
+                    .map_err(|error| match error {
+                        crate::agent_execution::AcceptanceError::Invalid(message) => {
+                            ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                        }
+                        crate::agent_execution::AcceptanceError::StoreBusy(message) => {
+                            ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+                        }
+                        crate::agent_execution::AcceptanceError::UpdateInProgress => {
+                            ProtocolError::new(
+                                ProtocolErrorCode::TerminalUnavailable,
+                                error.to_string(),
+                                true,
+                            )
+                        }
+                        crate::agent_execution::AcceptanceError::MailboxFull(message) => {
+                            ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
+                        }
+                        // Its sentence carries the counts and holders, which the
+                        // CLI reads back out of it.
+                        crate::agent_execution::AcceptanceError::LimitReached(refusal) => {
+                            ProtocolError::new(
+                                ProtocolErrorCode::QueueFull,
+                                refusal.to_string(),
+                                true,
+                            )
+                        }
+                    })?;
             Ok((ServerResponse::Agent(reply), Vec::new(), false))
         }
         ClientRequest::ObserveReviewMonitor { update } => {

@@ -3781,6 +3781,7 @@ fn start_publishing(
             .map_err(launch_account_error)?;
             crate::agent_execution::bundled::install(
                 Some(session.launch.provider),
+                &spec.arguments,
                 &spec.environment,
                 &spec.working_directory,
             );

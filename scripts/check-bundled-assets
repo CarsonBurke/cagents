@@ -21,12 +21,15 @@ from pathlib import Path
 # include_str!, and the constant listing every revision's hash, oldest first.
 BUNDLES = (
     (Path("src/agent_execution/bundled.rs"), "CONTENT", "BUNDLED"),
+    (Path("src/agent_execution/bundled.rs"), "PLUGIN_MANIFEST", "PLUGIN_MANIFEST_BUNDLED"),
+    (Path("src/agent_execution/bundled.rs"), "PLUGIN_HOOKS", "PLUGIN_HOOKS_BUNDLED"),
+    (Path("src/agent_execution/bundled.rs"), "PLUGIN_DELIVER", "PLUGIN_DELIVER_BUNDLED"),
 )
-# Assets under here are installed outside cagents and need a recorded history.
-INSTALLED = "assets/skills/"
+# Assets under these are installed outside cagents and need a recorded history.
+INSTALLED = ("assets/skills/", "assets/antigravity-plugin/")
 INCLUDE = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]+)"\s*,?\s*\)')
 # Any Rust source naming an installed asset, however it includes it.
-NAMED = re.compile(r"assets/skills/[^\s\"')]+")
+NAMED = re.compile(r"assets/(?:skills|antigravity-plugin)/[^\s\"')]+")
 UNSCANNED = {".git", ".worktrees", "target"}
 HASH = re.compile(r"[0-9a-f]{64}")
 
@@ -36,7 +39,7 @@ def without_comments(text: str) -> str:
 
 
 def recorded(text: str, name: str) -> list[str] | None:
-    found = re.search(rf"\bconst {name}: &\[&str\] = &\[(.*?)\];", text, re.DOTALL)
+    found = re.search(rf"\bconst {name}: &\[&str\] =\s*&\[(.*?)\];", text, re.DOTALL)
     if found is None:
         return None
     return re.findall(r'"([^"]*)"', without_comments(found.group(1)))

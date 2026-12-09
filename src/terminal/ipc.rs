@@ -514,7 +514,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 288 appends `ConversationWorktree::head_comparison` and
 /// `Item::head_comparison`, whose `unpushed` and `unpulled` are each unknown
 /// until Git has answered; see `WORKTREE_HEAD_COMPARISON`.
-pub const PROTOCOL_VERSION: u16 = 288;
+/// Version 289 appends `Reach::Hooked`, restated for older clients, and the
+/// `Hook` agent operation a provider's hook in a terminal makes; see
+/// `TERMINAL_HOOKS`.
+pub const PROTOCOL_VERSION: u16 = 289;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
@@ -567,8 +570,8 @@ pub use peer_encoding::{
     CHOICES_ONLY, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS,
     INTERNAL_CHANNELS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS,
     PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
-    RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
+    RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, USAGE_COMPACT_LIMIT,
+    WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
     before_acp_reasoning_observations, before_browser_agents, before_choices_only,
     before_conversation_taking, before_history_extents, before_project_order,
     before_pull_request_reads, before_queue_holds, before_resumed_pane_moves,

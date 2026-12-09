@@ -1,0 +1,10 @@
+#!/bin/sh
+# Installed by cagents. In a cagents terminal, this asks the cagents daemon
+# that hosts the terminal for messages other sessions sent this agent, and
+# adds them to its turn. Anywhere else it does nothing. Disable the plugin
+# with /plugin to stop it. cagents puts back a missing copy when it starts
+# Antigravity, and never replaces one that was edited.
+if [ -n "${CAGENTS_AGENT_AUTHORITY:-}" ] && command -v cagents >/dev/null 2>&1; then
+    exec cagents --terminal-hook agy "$1"
+fi
+exec cat >/dev/null

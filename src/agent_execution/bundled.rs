@@ -49,6 +49,52 @@ const BUNDLED: &[&str] = &[
     "b0d5ea094fe477481259bfefa236d84ad634e72718bd2005229c128d9066e037",
 ];
 
+/// Antigravity's plugin that gives an agent in a cagents terminal its
+/// session's messages; see `terminal_hook`. Each file keeps its own
+/// append-only hash list, as [`BUNDLED`] does.
+const PLUGIN_MANIFEST: &str = include_str!("../../assets/antigravity-plugin/cagents/plugin.json");
+const PLUGIN_MANIFEST_BUNDLED: &[&str] =
+    &["7ae58c68f72968f2c9c7e18b85e84c500690c85593727d620436952d25f56047"];
+const PLUGIN_HOOKS: &str = include_str!("../../assets/antigravity-plugin/cagents/hooks.json");
+const PLUGIN_HOOKS_BUNDLED: &[&str] =
+    &["8a1ba88dc5145132f580f6b050484a9664634d09ecf1d3979fbc6f9c75d22143"];
+const PLUGIN_DELIVER: &str = include_str!("../../assets/antigravity-plugin/cagents/deliver");
+const PLUGIN_DELIVER_BUNDLED: &[&str] =
+    &["51a19e301e8c0705f50a706054ccf78a7e585f4f0a5a56c840038e0f42c3ccca"];
+/// The plugin's files, its manifest last: Antigravity loads a plugin
+/// directory with a manifest, so it never loads one only partly installed.
+const PLUGIN: &[BundledFile] = &[
+    BundledFile {
+        name: "deliver",
+        content: PLUGIN_DELIVER,
+        previous: PLUGIN_DELIVER_BUNDLED,
+        executable: true,
+    },
+    BundledFile {
+        name: "hooks.json",
+        content: PLUGIN_HOOKS,
+        previous: PLUGIN_HOOKS_BUNDLED,
+        executable: false,
+    },
+    BundledFile {
+        name: "plugin.json",
+        content: PLUGIN_MANIFEST,
+        previous: PLUGIN_MANIFEST_BUNDLED,
+        executable: false,
+    },
+];
+
+/// One file cagents installs into a provider's configuration.
+struct BundledFile {
+    name: &'static str,
+    content: &'static str,
+    /// The hash of every revision bundled, the last being `content`'s.
+    previous: &'static [&'static str],
+    /// Installed runnable by its owner and readable by everyone, as a hook
+    /// script must be.
+    executable: bool,
+}
+
 /// Recognized copies of the retired cagents-agents skill, used only for cleanup.
 const LEGACY_BUNDLED: &[&str] = &[
     // 0e2d75a / #437: the first bundled revision.
@@ -66,7 +112,15 @@ const LEGACY_BUNDLED: &[&str] = &[
 /// without being read in full.
 const READ_LIMIT: u64 = 1 << 20;
 
-pub fn install(provider: Option<Provider>, environment: &BTreeMap<String, String>, cwd: &Path) {
+/// Install cagents' skill, and Antigravity's plugin, where the agent that
+/// `provider` launches with `arguments` reads them; a shell, with no
+/// provider, gets those of each agent it may run.
+pub fn install(
+    provider: Option<Provider>,
+    arguments: &[String],
+    environment: &BTreeMap<String, String>,
+    cwd: &Path,
+) {
     let Some(home) = environment
         .get("HOME")
         .map(|home| cwd.join(home))
@@ -74,8 +128,9 @@ pub fn install(provider: Option<Provider>, environment: &BTreeMap<String, String
     else {
         return;
     };
-    for (root, create_root) in roots(provider, environment, cwd, &home) {
-        #[cfg(test)]
+    let antigravity = antigravity_config(provider, arguments, cwd, &home);
+    for (root, create_root) in roots(provider, arguments, environment, cwd, &home) {
+        #[cfg(any(test, feature = "test-support"))]
         if in_account_home(&root) {
             continue;
         }
@@ -92,7 +147,47 @@ pub fn install(provider: Option<Provider>, environment: &BTreeMap<String, String
             tracing::warn!(path = %root.join("skills").join(NAME).join("SKILL.md").display(), %error,
                 "cannot install bundled agent skill; cagents --json agent remains available");
         }
+        if antigravity
+            .as_ref()
+            .is_some_and(|(config, _)| *config == root)
+            && let Err(error) = install_plugin(&root)
+        {
+            tracing::warn!(path = %root.join("plugins").join(NAME).display(), %error,
+                "cannot install the plugin that gives Antigravity its messages; they wait in its inbox");
+        }
     }
+}
+
+/// Antigravity's plugin under `root`, a configuration root that exists.
+/// Each file is installed, upgraded or kept as the skill is, so a file the
+/// user edited, and the plugin with it, stays theirs.
+fn install_plugin(root: &Path) -> io::Result<()> {
+    if !root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "provider configuration root is absent",
+        ));
+    }
+    let plugins = root.join("plugins");
+    directory(&plugins)?;
+    let plugin = plugins.join(NAME);
+    directory(&plugin)?;
+    for file in PLUGIN {
+        match place(
+            &plugin,
+            file.name,
+            file.content.as_bytes(),
+            file.previous,
+            file.executable,
+        ) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                tracing::debug!(path = %plugin.join(file.name).display(), %error,
+                    "preserving edited Antigravity plugin");
+            }
+            result => result?,
+        }
+    }
+    Ok(())
 }
 
 /// Each configuration root `provider`'s skills are read from, beside whether
@@ -100,6 +195,7 @@ pub fn install(provider: Option<Provider>, environment: &BTreeMap<String, String
 /// so launching one never warns about an agent the user has not set up.
 fn roots(
     provider: Option<Provider>,
+    arguments: &[String],
     environment: &BTreeMap<String, String>,
     cwd: &Path,
     home: &Path,
@@ -112,18 +208,7 @@ fn roots(
         // process HOME, including an explicitly overridden one.
         roots.push((home.join(".agents"), true));
     }
-    if matches!(provider, None | Some(Provider::Antigravity)) {
-        // Antigravity reads `.agents/skills` only from the workspace up to
-        // its repository root; a user's own are in its global configuration,
-        // `~/.gemini/config/skills` (its own data is beside it, in
-        // `~/.gemini/antigravity-cli`). An Antigravity agent gets the bundle
-        // there before its first run; a shell that may run it later, only
-        // once that configuration exists.
-        let config = home.join(".gemini").join("config");
-        if provider.is_some() || config.is_dir() {
-            roots.push((config, provider.is_some()));
-        }
-    }
+    roots.extend(antigravity_config(provider, arguments, cwd, home));
     if provider.is_none() || provider == Some(Provider::Claude) {
         let selected = environment
             .get("CLAUDE_CONFIG_DIR")
@@ -136,11 +221,49 @@ fn roots(
     roots
 }
 
+/// The configuration root Antigravity reads its user skills and plugins
+/// from, beside whether installing may create it, when `provider` may run it.
+///
+/// Antigravity reads `.agents/skills` only from the workspace up to its
+/// repository root; a user's own are in its global configuration,
+/// `~/.gemini/config/skills` (its own data is beside it, in
+/// `~/.gemini/antigravity-cli`). An Antigravity agent gets the bundle there
+/// before its first run; a shell that may run it later, only once that
+/// configuration exists. `--gemini_dir` replaces `~/.gemini`, as an
+/// account's own home does; Antigravity 1.5.25 then reads only that home's
+/// `config`, and the home itself is never created here.
+fn antigravity_config(
+    provider: Option<Provider>,
+    arguments: &[String],
+    cwd: &Path,
+    home: &Path,
+) -> Option<(std::path::PathBuf, bool)> {
+    match provider {
+        None => {
+            let config = home.join(".gemini").join("config");
+            config.is_dir().then_some((config, false))
+        }
+        Some(Provider::Antigravity) => {
+            match crate::agent::antigravity::selected_home(arguments) {
+                Ok(Some(selected)) => {
+                    let selected = cwd.join(selected);
+                    selected.is_dir().then(|| (selected.join("config"), true))
+                }
+                Ok(None) => Some((home.join(".gemini").join("config"), true)),
+                // Antigravity refuses a launch it cannot parse.
+                Err(_) => None,
+            }
+        }
+        Some(_) => None,
+    }
+}
+
 /// Unit tests launch providers and shells with the developer's inherited
-/// environment, `CLAUDE_CONFIG_DIR` included. Only fixture roots outside the
-/// account's home may receive the bundle; an account that cannot be looked up
-/// refuses every root.
-#[cfg(test)]
+/// environment, `CLAUDE_CONFIG_DIR` included, the daemon's own tests among
+/// them, which build this crate with `test-support`. Only fixture roots
+/// outside the account's home may receive the bundle; an account that cannot
+/// be looked up refuses every root.
+#[cfg(any(test, feature = "test-support"))]
 fn in_account_home(root: &Path) -> bool {
     use std::{ffi::CStr, os::unix::ffi::OsStrExt};
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -306,15 +429,32 @@ fn install_bundle(
     directory(&skills)?;
     let skill = skills.join(NAME);
     directory(&skill)?;
-    let destination = skill.join("SKILL.md");
+    place(&skill, "SKILL.md", content, previous, false)
+}
+
+/// Installs `content` as `name` in `parent`, upgrading an unedited earlier
+/// revision, one of `previous`, and keeping anything else.
+fn place(
+    parent: &Path,
+    name: &str,
+    content: &[u8],
+    previous: &[&str],
+    executable: bool,
+) -> io::Result<()> {
+    let destination = parent.join(name);
     match read_regular(&destination, 0) {
         Ok((existing, _)) if existing == content => return Ok(()),
-        Ok(_) => return upgrade(&skill, &destination, content, previous),
+        Ok(_) => return upgrade(parent, &destination, content, previous),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    let mut pending = tempfile::NamedTempFile::new_in(&skill)?;
+    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
     pending.write_all(content)?;
+    if executable {
+        pending
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o755))?;
+    }
     pending.as_file().sync_all()?;
     match pending.persist_noclobber(&destination) {
         Ok(_) => Ok(()),
@@ -584,7 +724,7 @@ mod tests {
             .into_iter()
             .filter(|p| p.has_native_chat() && !p.speaks_acp())
         {
-            install(Some(provider), &environment, directory.path());
+            install(Some(provider), &[], &environment, directory.path());
             let launch = crate::chat::Launch {
                 provider,
                 session_id: None,
@@ -619,7 +759,7 @@ mod tests {
                 selected.to_str().unwrap().into(),
             ),
         ]);
-        install(Some(Provider::Claude), &environment, directory.path());
+        install(Some(Provider::Claude), &[], &environment, directory.path());
         assert_eq!(
             std::fs::read_to_string(selected.join("skills/cagents/SKILL.md")).unwrap(),
             CONTENT
@@ -627,7 +767,7 @@ mod tests {
         assert!(!home.join(".claude").exists());
         assert!(!home.join(".agents").exists());
         for provider in [Provider::Codex, Provider::Omp] {
-            install(Some(provider), &environment, directory.path());
+            install(Some(provider), &[], &environment, directory.path());
         }
         assert_eq!(
             std::fs::read_to_string(home.join(".agents/skills/cagents/SKILL.md")).unwrap(),
@@ -646,13 +786,147 @@ mod tests {
 
         // Even before Antigravity has first run, and never in `~/.agents`,
         // which it does not read.
-        install(Some(Provider::Antigravity), &environment, directory.path());
+        install(
+            Some(Provider::Antigravity),
+            &[],
+            &environment,
+            directory.path(),
+        );
         assert_eq!(std::fs::read_to_string(&antigravity).unwrap(), CONTENT);
         assert!(!home.join(".agents").exists());
 
         // Muse loads `~/.agents/skills` as the user's own skills.
-        install(Some(Provider::Muse), &environment, directory.path());
+        install(Some(Provider::Muse), &[], &environment, directory.path());
         assert_eq!(std::fs::read_to_string(&agents).unwrap(), CONTENT);
+    }
+
+    #[test]
+    fn antigravity_gets_its_plugin_beside_the_skill() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let home = directory.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let environment = BTreeMap::from([("HOME".into(), home.to_str().unwrap().into())]);
+        let plugin = home.join(".gemini/config/plugins/cagents");
+        install(
+            Some(Provider::Antigravity),
+            &[],
+            &environment,
+            directory.path(),
+        );
+        for file in PLUGIN {
+            assert_eq!(
+                std::fs::read_to_string(plugin.join(file.name)).unwrap(),
+                file.content
+            );
+        }
+        let mode = |name| {
+            fs::metadata(plugin.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode("deliver"), 0o755);
+        // The hooks name the script by the path Antigravity accepts for a
+        // plugin's own command, and the script by the event.
+        let hooks: serde_json::Value = serde_json::from_str(PLUGIN_HOOKS).unwrap();
+        for event in ["SessionStart", "PreInvocation", "Stop"] {
+            assert_eq!(
+                hooks["cagents"][event][0]["command"],
+                format!("./deliver {event}")
+            );
+        }
+
+        // An edited file stays, and so does the rest of the plugin.
+        std::fs::write(plugin.join("hooks.json"), "{}").unwrap();
+        std::fs::remove_file(plugin.join("deliver")).unwrap();
+        install(
+            Some(Provider::Antigravity),
+            &[],
+            &environment,
+            directory.path(),
+        );
+        assert_eq!(
+            std::fs::read_to_string(plugin.join("hooks.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(plugin.join("deliver")).unwrap(),
+            PLUGIN_DELIVER
+        );
+
+        // No other agent gets it, nor a Claude configuration named `config`.
+        let claude = directory.path().join("config");
+        std::fs::create_dir(&claude).unwrap();
+        let claude_environment = BTreeMap::from([
+            ("HOME".into(), home.to_str().unwrap().into()),
+            ("CLAUDE_CONFIG_DIR".into(), claude.to_str().unwrap().into()),
+        ]);
+        install(
+            Some(Provider::Claude),
+            &[],
+            &claude_environment,
+            directory.path(),
+        );
+        assert!(!claude.join("plugins").exists());
+    }
+
+    #[test]
+    fn a_selected_antigravity_home_gets_the_bundle_in_its_own_configuration() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let selected = directory.path().join("account");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&selected).unwrap();
+        let environment = BTreeMap::from([("HOME".into(), home.to_str().unwrap().into())]);
+        let arguments = [
+            crate::agent::antigravity::HOME_OPTION.to_owned(),
+            selected.to_str().unwrap().to_owned(),
+        ];
+        install(
+            Some(Provider::Antigravity),
+            &arguments,
+            &environment,
+            directory.path(),
+        );
+        assert_eq!(
+            std::fs::read_to_string(selected.join("config/skills/cagents/SKILL.md")).unwrap(),
+            CONTENT
+        );
+        assert!(
+            selected
+                .join("config/plugins/cagents/plugin.json")
+                .is_file()
+        );
+        assert!(!home.join(".gemini").exists());
+
+        // A removed account's home is never made again.
+        let removed = directory.path().join("removed");
+        let arguments = [
+            crate::agent::antigravity::HOME_OPTION.to_owned(),
+            removed.to_str().unwrap().to_owned(),
+        ];
+        install(
+            Some(Provider::Antigravity),
+            &arguments,
+            &environment,
+            directory.path(),
+        );
+        assert!(!removed.exists());
+    }
+
+    #[test]
+    fn plugin_revision_hashes_are_recorded() {
+        for file in PLUGIN {
+            let actual = sha256(file.content.as_bytes());
+            assert_eq!(
+                file.previous.last(),
+                Some(&actual.as_str()),
+                "Antigravity's plugin file {} changed. Append {actual} to its hash \
+                 list and keep every earlier entry, so installed copies of them upgrade",
+                file.name
+            );
+        }
     }
 
     #[test]
@@ -664,7 +938,7 @@ mod tests {
         // Each root left uncreated must already be there, or installing into
         // it fails and every terminal launch warns.
         let installable = || {
-            roots(None, &environment, directory.path(), &home)
+            roots(None, &[], &environment, directory.path(), &home)
                 .into_iter()
                 .all(|(root, create)| create || install_at(&root, false).is_ok())
         };
@@ -673,7 +947,7 @@ mod tests {
         assert!(installable());
         std::fs::create_dir(home.join(".gemini/config")).unwrap();
         assert!(
-            roots(None, &environment, directory.path(), &home)
+            roots(None, &[], &environment, directory.path(), &home)
                 .contains(&(home.join(".gemini/config"), false))
         );
         assert!(installable());
@@ -685,15 +959,15 @@ mod tests {
         let home = directory.path().join("home");
         std::fs::create_dir(&home).unwrap();
         let environment = BTreeMap::from([("HOME".into(), home.to_str().unwrap().into())]);
-        install(None, &environment, directory.path());
+        install(None, &[], &environment, directory.path());
         assert!(!home.join(".gemini").exists());
         // Set up, but without a configuration directory yet: a shell never
         // creates one.
         std::fs::create_dir(home.join(".gemini")).unwrap();
-        install(None, &environment, directory.path());
+        install(None, &[], &environment, directory.path());
         assert!(!home.join(".gemini/config").exists());
         std::fs::create_dir(home.join(".gemini/config")).unwrap();
-        install(None, &environment, directory.path());
+        install(None, &[], &environment, directory.path());
         assert_eq!(
             std::fs::read_to_string(home.join(".gemini/config/skills/cagents/SKILL.md")).unwrap(),
             CONTENT

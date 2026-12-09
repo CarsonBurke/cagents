@@ -2663,6 +2663,24 @@ pub(super) fn close_owned(
     Ok(result)
 }
 
+/// [`process_request`] for a connection whose process the kernel named as
+/// `peer`: a provider's hook proves that its provider runs the hook by the
+/// process that asks.
+pub(super) fn process_request_from_peer(
+    host: &SharedHost,
+    authority: Authority,
+    operation: crate::agent_execution::Operation,
+    peer: Option<u32>,
+) -> Result<crate::agent_execution::Reply, crate::agent_execution::AcceptanceError> {
+    match operation {
+        crate::agent_execution::Operation::Hook(hook) => {
+            mailbox::take_for_hook(host, &authority, hook, peer)
+                .map(crate::agent_execution::Reply::Hook)
+        }
+        operation => process_request(host, authority, operation),
+    }
+}
+
 /// Preserve typed mailbox capacity, agent concurrency limits and store
 /// contention at the service boundary. Other operations retain their original
 /// validation and String-returning API.
@@ -2800,6 +2818,10 @@ pub(super) fn process(
         Operation::SuspendForUpdate { chat } => {
             suspend_for_update(host, &authority, chat).map(|()| Reply::Requests(Vec::new()))
         }
+        // Only a connection says which process asked; see `process_request_from_peer`.
+        Operation::Hook(hook) => mailbox::take_for_hook(host, &authority, hook, None)
+            .map(Reply::Hook)
+            .map_err(|error| error.to_string()),
         Operation::SendMessage(outgoing) => mailbox::send(host, &authority, outgoing)
             .map(Reply::Sent)
             .map_err(|error| error.to_string()),

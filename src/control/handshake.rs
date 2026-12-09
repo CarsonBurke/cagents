@@ -33,6 +33,21 @@ impl ControlClient {
         Self::connect_observing_socket(socket_path, |_| Ok(()))
     }
 
+    /// Connect and complete the handshake by `deadline`, for a caller that
+    /// gives up then, such as a provider's hook, rather than after the
+    /// ordinary handshake budget.
+    pub fn connect_before(socket_path: &Path, deadline: Instant) -> Result<Self, ControlError> {
+        let stream =
+            connect_until(socket_path, deadline, || false).map_err(ControlError::Connect)?;
+        Self::from_stream_at(
+            stream,
+            deadline,
+            deadline,
+            HandshakePolicy::Correlated(PROTOCOL_VERSION),
+            None::<fn() -> Instant>,
+        )
+    }
+
     /// Read status from the current daemon or from protocols 266 and 267.
     /// A legacy connection is only used for the two read-only status requests.
     pub fn inspect_daemon(

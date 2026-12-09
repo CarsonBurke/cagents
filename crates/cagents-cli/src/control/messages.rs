@@ -1138,6 +1138,12 @@ mod tests {
                 Arrival::Handed,
             ),
             (Reach::Inbox, State::Pending, None, Arrival::Inbox),
+            (
+                Reach::Hooked,
+                State::Pending,
+                None,
+                Arrival::HookedWhenWorking,
+            ),
             (Reach::Offline, State::Pending, None, Arrival::NextSession),
         ] {
             let line = sent_line(

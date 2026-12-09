@@ -895,6 +895,8 @@ fn arrival(arrival: Arrival) -> &'static str {
         Arrival::NextStep => "Handed to them; arrives at their next step",
         Arrival::Handed => "Handed to them; not yet confirmed",
         Arrival::Inbox => "Left in their inbox; they see it only once they check it",
+        Arrival::Hooked => "Arrives before their agent's next step",
+        Arrival::HookedWhenWorking => "Arrives when their agent next starts working",
         Arrival::NextSession => "Held for their next session",
         Arrival::User => "Left in your inbox",
         Arrival::Started => "Started a run for them",
@@ -916,8 +918,12 @@ fn received(arrival_of: Arrival) -> RowStatus {
             | Arrival::NextSession
             | Arrival::Queued
             | Arrival::Behind
-            | Arrival::NoSlot => RowStatus::plain("Queued"),
-            // A provider in a terminal is never prompted: the message waits
+            | Arrival::NoSlot
+            // A provider in a terminal that runs cagents' hook takes it
+            // into its agent's turn by itself.
+            | Arrival::Hooked
+            | Arrival::HookedWhenWorking => RowStatus::plain("Queued"),
+            // Any other provider in a terminal is never prompted: the message waits
             // until its agent reads its inbox, which nothing tells it to do.
             Arrival::Inbox => RowStatus::plain("In inbox"),
             // Their agent has it, and takes it at once or soon.
@@ -3597,6 +3603,16 @@ mod identity_tests {
         assert_eq!(status.text, "In inbox");
         assert_eq!(status.mark, None);
         assert_eq!(status.detail.as_deref(), Some(arrival(Arrival::Inbox)));
+    }
+
+    #[test]
+    fn a_message_a_terminal_agents_hook_takes_reads_as_queued() {
+        for hooked in [Arrival::Hooked, Arrival::HookedWhenWorking] {
+            let status = received(hooked);
+            assert_eq!(status.text, "Queued");
+            assert_eq!(status.mark, None);
+            assert_eq!(status.detail.as_deref(), Some(arrival(hooked)));
+        }
     }
 
     #[test]

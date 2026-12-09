@@ -268,6 +268,8 @@ fn agent_access(operation: &AgentOperation) -> Access<'static> {
         | O::Inbox(_)
         | O::PeekInbox(_)
         | O::AcknowledgeInbox(_)
+        // A terminal's own messages; never a retained conversation's.
+        | O::Hook(_)
         | O::Transcript(_)
         | O::Members(_)
         | O::Sessions(_)

@@ -31,6 +31,8 @@
 mod account_watch;
 mod compact;
 pub(super) use compact::{compact, status as compaction_status};
+mod hook;
+pub(in crate::host) use hook::take as take_for_hook;
 mod wait;
 
 use super::{SharedHost, SharedRegistry, caller, directory, registry};
@@ -745,6 +747,7 @@ fn leave(
         true,
     )?;
     let live = directory::live_sessions(host);
+    let hooked = hook::hooked_terminals(host);
     let registry = registry(host)?;
     let now = super::now();
     let (message, reach, recipient) = {
@@ -815,6 +818,8 @@ fn leave(
                     Reach::Conversation
                 } else if members.is_empty() {
                     Reach::Offline
+                } else if members.iter().any(|entry| hooked.contains(&entry.id)) {
+                    Reach::Hooked
                 } else {
                     Reach::Inbox
                 }
