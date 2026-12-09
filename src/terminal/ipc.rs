@@ -576,9 +576,8 @@ pub use peer_encoding::{
     WithoutTrailing, before_acp_reasoning_observations, before_browser_agents, before_choices_only,
     before_conversation_issues, before_conversation_taking, before_history_extents,
     before_project_order, before_pull_request_reads, before_queue_holds, before_resumed_pane_moves,
-    before_schedules,
-    before_send_queued_now, before_side_questions, before_worktree_head_comparison,
-    decoding_before, decoding_from, encoding_before, encoding_for,
+    before_schedules, before_send_queued_now, before_side_questions,
+    before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

@@ -562,10 +562,8 @@ mod tests {
                 assert_eq!(decoded.session, session);
             } else {
                 let decoded: ChatOpenHistoryReply =
-                    super::super::peer_encoding::decoding_from(284, || {
-                        decoded.decode_payload()
-                    })
-                    .unwrap();
+                    super::super::peer_encoding::decoding_from(284, || decoded.decode_payload())
+                        .unwrap();
                 assert_eq!(decoded.session, attached);
                 assert_eq!(decoded.snapshot, snapshot);
             }
