@@ -500,35 +500,16 @@ take_built() {
     exec 7>&-
 }
 
-# Reuse the copy a previous pair took from the sentinel even if the sentinel
-# has since evicted its own copy. A separately compiled build has no marker.
-reuse_main_build() (
-    local side=$1 checkout=$2 zig=$3 cargo_bin=$4 target=$5 executable
-    local -a recorded
-    lock_build_side "$side"
-    [ -d "$target" ] || return 1
-    exec 8<"$target"
-    [ -f "$target/evidence-source" ] || return 1
-    mapfile -t recorded <"$target/evidence-source" || return 1
-    [ "${recorded[6]-}" = sentinel ] &&
-        [ "${recorded[0]}" = "$checkout" ] &&
-        [ "${recorded[1]}" = "$zig" ] &&
-        [ "${recorded[2]}" = "$cargo_bin" ] &&
-        [ "${recorded[3]}"$'\n'"${recorded[4]}" = "$(source_state "$checkout")" ] || return 1
-    while IFS= read -r executable; do
-        [ -f "$target/dev-runtime/$executable" ] && [ -x "$target/dev-runtime/$executable" ] || return 1
-    done < <(built_executables "$checkout")
-    printf 'reused %s at %s from this task\n' "$side" "${recorded[3]}"
-)
-
 cmd_build() {
-    local side=${1:-} checkout=${2:-} lane=browserless executables='' reuse_main=false
+    local side=${1:-} checkout=${2:-} lane=browserless executables=''
     require_side "$side"
     [ -n "$checkout" ] || die 'build needs a checkout' 2
     shift 2
     while [ "$#" -gt 0 ]; do
         case $1 in
-            --reuse-main) reuse_main=true; shift ;;
+            # An unchanged side is never built again now; older wrappers
+            # still ask for that of a before side taken from main.
+            --reuse-main) shift ;;
             --integrated) lane=integrated; shift ;;
             --cef) lane=cef; shift ;;
             --executables)
@@ -589,12 +570,11 @@ cmd_build() {
     fi
     # A retry, or a pair run again after a failed step, finds its side
     # already built from the same source, tools and arguments.
-    if ! build_environment_changed && built_current "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane"; then
+    # It reads the side under the side's lock, as a build writes it. Main's
+    # copy taken earlier is found the same way after the sentinel drops it.
+    if ! build_environment_changed &&
+        (lock_build_side "$side" && built_current "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane"); then
         printf 'already built %s (%s) at %s\n' "$side" "$lane" "$(git -C "$checkout" rev-parse HEAD)"
-        return
-    fi
-    if [ "$reuse_main" = true ] && [ "$lane" = browserless ] && ! build_environment_changed &&
-        reuse_main_build "$side" "$checkout" "$zig" "${cargo_path%/*}" "$target"; then
         return
     fi
     if [ "$lane" = browserless ] && ! build_environment_changed &&

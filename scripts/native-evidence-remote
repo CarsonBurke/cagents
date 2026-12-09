@@ -849,7 +849,7 @@ cmd_pair() {
     resolve_source "$before"
     if [ ! -d "$before" ] && [ "${#build_options[@]}" -eq 0 ] && ! build_environment_changed; then
         pin_pair_before "$before" "$after_commit"
-        build_source before "$before" --reuse-main
+        build_source before "$before"
     else
         build_source before "$before" "${build_options[@]}"
     fi

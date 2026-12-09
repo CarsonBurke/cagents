@@ -963,6 +963,7 @@ class Evidence(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("has not been built", self.run_tool("start", "after", check=False).stderr)
         self.run_tool("build", "after", str(after))
+        (after / "changed").write_text("since")
         self.assertNotEqual(self.run_tool("build", "after", str(after), check=False,
                                           extra={"STUB_CARGO_FAILS": "1"}).returncode, 0)
         self.assertIn("has not been built", self.run_tool("start", "after", check=False).stderr)
@@ -1003,14 +1004,14 @@ class Evidence(unittest.TestCase):
     def test_a_pair_reuses_its_sentinel_copy_after_cache_eviction(self) -> None:
         checkout = self.checkout()
         prebuilt = self.main_build(checkout)
-        self.run_tool("build", "before", str(checkout), "--reuse-main")
+        self.run_tool("build", "before", str(checkout))
         shutil.rmtree(prebuilt)
-        result = self.run_tool("build", "before", str(checkout), "--reuse-main")
-        self.assertIn("reused before", result.stdout)
+        result = self.run_tool("build", "before", str(checkout))
+        self.assertIn("already built before", result.stdout)
         self.assertFalse((self.logs / "cargo").exists())
 
         (self.task / "target-before/dev-runtime/cagentsd").unlink()
-        result = self.run_tool("build", "before", str(checkout), "--reuse-main")
+        result = self.run_tool("build", "before", str(checkout))
         self.assertIn("built before", result.stdout)
         self.assertTrue((self.logs / "cargo").exists())
 
@@ -1868,9 +1869,11 @@ class Evidence(unittest.TestCase):
         before = (self.logs / "cargo").read_text()
         with self.cargo_lock.open("a") as shared:
             fcntl.flock(shared, fcntl.LOCK_EX)
+            # Built with other compiler settings, so it has something to
+            # compile once it gets a share.
             queued = subprocess.Popen(
                 [str(SCRIPT), "build", "after", str(self.root / "after")],
-                env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                env={**self.env, "RUSTFLAGS": "-Cdebuginfo=0"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
             queue = Path(f"{self.cargo_lock}.queue")
             self.wait_for(lambda: queue.exists() and not self.lock_is_free(queue), "the build to queue for a share")
