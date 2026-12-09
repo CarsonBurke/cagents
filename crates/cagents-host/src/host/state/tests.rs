@@ -91,7 +91,7 @@ fn restore_keeps_the_checkpoint_until_ready_publication_is_finalized() {
     store.save(&checkpoint).unwrap();
     let restore = |store: Store| {
         let saved = store.load_for_restore_with_digest(None).unwrap();
-        restore_upgrade_checkpoint(&host, store, saved, directory.path(), None).unwrap()
+        restore_upgrade_checkpoint(&host, store, saved, directory.path(), None, false).unwrap()
     };
     let interrupted = restore(store);
     let evidence = std::fs::read(&path).unwrap();
