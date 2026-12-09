@@ -3140,14 +3140,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if let Some(mut pending) = state.pending_paste.take()
                     && pending.target == self.paste_target()
                 {
-                    for (_, text) in pending.reads.drain_replies() {
-                        match text {
-                            Some(text) => {
-                                self.paste(text, shell);
-                                state.restart_blink();
-                            }
-                            None => {}
-                        }
+                    for text in pending.reads.drain_ready() {
+                        self.paste(text, shell);
+                        state.restart_blink();
                     }
                     state.pending_paste = (!pending.reads.is_empty()).then_some(pending);
                 }

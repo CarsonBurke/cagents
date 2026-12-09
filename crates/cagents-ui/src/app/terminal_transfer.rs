@@ -421,59 +421,60 @@ fn transfer_task(
     id: uuid::Uuid,
     keep: impl FnOnce(Progress<'_>) -> Result<(Insertion, Vec<String>), String> + Send + 'static,
 ) -> Task<Message> {
-    Task::stream(iced::stream::channel(8, move |mut output| async move {
-        let (reports, mut receiver) = tokio::sync::mpsc::channel(1);
-        let work = tokio::task::spawn_blocking(move || {
-            let mut last = None::<Instant>;
-            keep(&mut |received, total, file| {
-                let now = Instant::now();
-                if total >= 1024 * 1024
-                    && (received == total
-                        || last.is_none_or(|last| {
-                            now.duration_since(last) >= Duration::from_millis(250)
-                        }))
+    cosmic::task::stream(iced::stream::channel(
+        8,
+        move |mut output: iced::futures::channel::mpsc::Sender<Message>| async move {
+            let (reports, mut receiver) = tokio::sync::mpsc::channel(1);
+            let work = tokio::task::spawn_blocking(move || {
+                let mut last = None::<Instant>;
+                keep(&mut |received, total, file| {
+                    let now = Instant::now();
+                    if total >= 1024 * 1024
+                        && (received == total
+                            || last.is_none_or(|last| {
+                                now.duration_since(last) >= Duration::from_millis(250)
+                            }))
+                    {
+                        last = Some(now);
+                        let _ = reports.try_send(Action::Progress {
+                            id,
+                            received,
+                            total,
+                            file: file.map(str::to_owned),
+                        });
+                    }
+                })
+            });
+            while let Some(report) = receiver.recv().await {
+                if output
+                    .send(Message::TerminalTransfer(report))
+                    .await
+                    .is_err()
                 {
-                    last = Some(now);
-                    let _ = reports.try_send(Action::Progress {
-                        id,
-                        received,
-                        total,
-                        file: file.map(str::to_owned),
-                    });
+                    return;
                 }
-            })
-        });
-        while let Some(report) = receiver.recv().await {
-            if output
-                .send(cosmic::Action::App(Message::TerminalTransfer(report)))
+            }
+            let kept = work
                 .await
-                .is_err()
-            {
-                return;
-            }
-        }
-        let kept = work
-            .await
-            .map_err(|error| format!("Couldn't keep the pasted copy: {error}"))
-            .and_then(|kept| kept);
-        let (result, note) = match kept {
-            Ok((insertion, left_out)) => {
-                let left_out =
-                    (!left_out.is_empty()).then(|| format!("Left out {}.", left_out.join("; ")));
-                let note = match (insertion.refusal(), left_out) {
-                    (Some(refusal), Some(left_out)) => Some(format!("{refusal} {left_out}")),
-                    (refusal, left_out) => refusal.or(left_out),
-                };
-                (Ok(insertion.text), note)
-            }
-            Err(error) => (Err(error), None),
-        };
-        let _ = output
-            .send(cosmic::Action::App(Message::TerminalTransfer(
-                Action::Kept { id, result, note },
-            )))
-            .await;
-    }))
+                .map_err(|error| format!("Couldn't keep the pasted copy: {error}"))
+                .and_then(|kept| kept);
+            let (result, note) = match kept {
+                Ok((insertion, left_out)) => {
+                    let left_out = (!left_out.is_empty())
+                        .then(|| format!("Left out {}.", left_out.join("; ")));
+                    let note = match (insertion.refusal(), left_out) {
+                        (Some(refusal), Some(left_out)) => Some(format!("{refusal} {left_out}")),
+                        (refusal, left_out) => refusal.or(left_out),
+                    };
+                    (Ok(insertion.text), note)
+                }
+                Err(error) => (Err(error), None),
+            };
+            let _ = output
+                .send(Message::TerminalTransfer(Action::Kept { id, result, note }))
+                .await;
+        },
+    ))
 }
 
 #[cfg(test)]
