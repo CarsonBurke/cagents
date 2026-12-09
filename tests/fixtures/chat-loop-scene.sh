@@ -29,9 +29,9 @@
 # state is visible in the log and the shot.
 set -u
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
-: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
-require_fixture_home HOME "$CAGENTS_EVIDENCE_TASK/fixture/home"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 require_fixture_home CLAUDE_CONFIG_DIR "$CAGENTS_EVIDENCE_TASK/fixture/home/.claude"
+: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
 
 here=$(cd "$(dirname "$0")" && pwd)
 ne=${CAGENTS_EVIDENCE_COMMAND:-$here/../../scripts/native-evidence}
