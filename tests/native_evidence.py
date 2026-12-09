@@ -1043,23 +1043,6 @@ class Evidence(unittest.TestCase):
         self.run_tool("build", "before", str(other))
         self.assertTrue((self.logs / "cargo").exists())
 
-    def test_rustup_left_off_path_is_found_where_it_installs_itself(self) -> None:
-        # A service's PATH, as the main build sentinel's, may leave it out.
-        cargo_home = self.root / "real-home" / ".cargo" / "bin"
-        cargo_home.mkdir(parents=True)
-        (self.bin / "rustup").rename(cargo_home / "rustup")
-        # Everything else on PATH, which may keep rustup beside coreutils.
-        system = self.root / "system-bin"
-        system.mkdir()
-        for entry in self.env["PATH"].split(os.pathsep):
-            with contextlib.suppress(OSError):
-                for name in os.listdir(entry):
-                    if name != "rustup" and not (system / name).exists():
-                        (system / name).symlink_to(Path(entry) / name)
-        path = os.pathsep.join([str(self.bin), str(self.root / "zig-install"), str(system)])
-        self.assertIn("built after", self.run_tool("build", "after", str(self.checkout()),
-                                                   extra={"PATH": path}).stdout)
-
     def test_an_unchanged_side_is_not_built_again(self) -> None:
         checkout = self.built()
         (self.logs / "cargo").unlink()

@@ -380,19 +380,6 @@ build_environment_changed() {
     return 1
 }
 
-# rustup, which a service's PATH may leave out, as the main build sentinel's
-# did: its native-evidence builds then failed and Before compiled every time.
-rustup_executable() {
-    local rustup
-    if rustup=$(command -v rustup); then
-        printf '%s\n' "$rustup"
-        return
-    fi
-    rustup=${CARGO_HOME:-$real_home/.cargo}/bin/rustup
-    [ -x "$rustup" ] || die "could not find rustup on PATH or in ${rustup%/*}; put it on PATH or set CARGO_HOME"
-    printf '%s\n' "$rustup"
-}
-
 # The directory of main's prebuilt executables for CHECKOUT: a clean checkout
 # of a commit scripts/main-build-sentinel built with these build arguments.
 main_build_of() {
@@ -549,8 +536,7 @@ cmd_build() {
     # The runner puts Zig's directory first on PATH, ahead of the session's cargo.
     [ ! -e "${zig%/*}/cargo" ] ||
         die "$zig has a cargo beside it, which a session would run while holding the native lock; set CAGENTS_ZIG to a Zig installed apart from Cargo"
-    cargo_path=$(cd -- "$checkout" && "$(rustup_executable)" which cargo) ||
-        die "could not resolve the checkout's cargo with rustup"
+    cargo_path=$(cd -- "$checkout" && rustup which cargo)
     # The other side stays in use while this one builds, even if the guard
     # below starts the pruner.
     mark_used
