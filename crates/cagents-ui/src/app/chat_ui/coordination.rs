@@ -894,7 +894,7 @@ fn arrival(arrival: Arrival) -> &'static str {
         Arrival::Prompted => "Started their next turn",
         Arrival::NextStep => "Handed to them; arrives at their next step",
         Arrival::Handed => "Handed to them; not yet confirmed",
-        Arrival::Inbox => "Left in their inbox",
+        Arrival::Inbox => "Waiting in their inbox until they check it",
         Arrival::NextSession => "Held for their next session",
         Arrival::User => "Left in your inbox",
         Arrival::Started => "Started a run for them",
@@ -917,12 +917,14 @@ fn received(arrival_of: Arrival) -> RowStatus {
             | Arrival::Queued
             | Arrival::Behind
             | Arrival::NoSlot => RowStatus::plain("Queued"),
+            // A provider in a terminal is never prompted: the message waits
+            // until its agent reads its inbox, which nothing tells it to do.
+            Arrival::Inbox => RowStatus::plain("In inbox"),
             // Their agent has it, and takes it at once or soon.
             Arrival::NextStep | Arrival::Handed => RowStatus::plain("Handed over"),
             // A run that ended had the message all the same.
             Arrival::Steered
             | Arrival::Prompted
-            | Arrival::Inbox
             | Arrival::User
             | Arrival::Started
             | Arrival::Ended
@@ -3587,6 +3589,14 @@ mod identity_tests {
             assert_eq!(status.detail.as_deref(), Some(arrival(given)));
         }
         assert_eq!(received(Arrival::WhenIdle).text, "Queued");
+    }
+
+    #[test]
+    fn a_message_left_in_a_terminal_sessions_inbox_does_not_read_as_delivered() {
+        let status = received(Arrival::Inbox);
+        assert_eq!(status.text, "In inbox");
+        assert_eq!(status.mark, None);
+        assert_eq!(status.detail.as_deref(), Some(arrival(Arrival::Inbox)));
     }
 
     #[test]
