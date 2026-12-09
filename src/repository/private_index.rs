@@ -18,7 +18,7 @@
 use std::{
     collections::HashMap,
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -60,11 +60,20 @@ impl Identity {
 pub struct IndexCopy {
     path: PathBuf,
     identity: Identity,
+    gitlinks: bool,
 }
 
 impl IndexCopy {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether the index may record a submodule or another nested
+    /// repository. Git runs a status of its own in each one it finds checked
+    /// out, and that status inherits the optional locks but not the copy, so
+    /// it would refresh the nested repository's real index.
+    pub fn may_have_gitlinks(&self) -> bool {
+        self.gitlinks
     }
 }
 
@@ -228,11 +237,18 @@ impl PrivateIndexes {
             "{}.index",
             self.next.fetch_add(1, Ordering::Relaxed)
         ));
-        let copy = Arc::new(IndexCopy { path, identity });
-        if let Err(error) = write_copy(&mut source, &metadata, copy.path()) {
-            tracing::debug!(%error, index = %real.display(), "Could not copy a worktree index");
-            return None;
-        }
+        let gitlinks = match write_copy(&mut source, &metadata, &path) {
+            Ok(bytes) => may_have_gitlinks(&bytes),
+            Err(error) => {
+                tracing::debug!(%error, index = %real.display(), "Could not copy a worktree index");
+                return None;
+            }
+        };
+        let copy = Arc::new(IndexCopy {
+            path,
+            identity,
+            gitlinks,
+        });
         // Another scan may have copied this index first, or a newer one.
         let current = fs::metadata(&real)
             .ok()
@@ -291,23 +307,86 @@ fn release_abandoned_lock(copy: &Path) {
 
 /// The bytes of the open index, with its mtime: the copy must look exactly as
 /// old to Git as the index it stands for.
-fn write_copy(source: &mut fs::File, metadata: &fs::Metadata, path: &Path) -> io::Result<()> {
+fn write_copy(source: &mut fs::File, metadata: &fs::Metadata, path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(metadata.size() as usize);
+    source.take(metadata.size() + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != metadata.size() {
+        return Err(io::Error::other("the index changed size while copied"));
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    let copied = io::copy(source, &mut file).and_then(|copied| {
-        file.flush()?;
-        if copied != metadata.size() {
-            return Err(io::Error::other("the index changed size while copied"));
-        }
-        file.set_modified(metadata.modified()?)
-    });
-    if copied.is_err() {
+    let written = file
+        .write_all(&bytes)
+        .and_then(|()| file.set_modified(metadata.modified()?));
+    if let Err(error) = written {
         let _ = fs::remove_file(path);
+        return Err(error);
     }
-    copied
+    Ok(bytes)
+}
+
+/// Whether `index` may contain a gitlink (mode 160000) entry. It reads the
+/// entries with each object ID width Git uses and answers no only when a
+/// width that parses the whole file finds none. A split index lists only
+/// changes to a shared index it does not contain, so it always may.
+/// See <https://git-scm.com/docs/gitformat-index>.
+fn may_have_gitlinks(index: &[u8]) -> bool {
+    [20, 32]
+        .into_iter()
+        .filter_map(|oid_bytes| gitlinks_in(index, oid_bytes))
+        .reduce(|one, other| one || other)
+        .unwrap_or(true)
+}
+
+/// Whether the entries of `index`, read with `oid_bytes` wide object IDs,
+/// include a gitlink; `None` when they don't parse at that width.
+fn gitlinks_in(index: &[u8], oid_bytes: usize) -> Option<bool> {
+    let data = index.get(..index.len().checked_sub(oid_bytes)?)?;
+    let (header, mut entries) = data.split_first_chunk::<12>()?;
+    let version = u32::from_be_bytes(header[4..8].try_into().ok()?);
+    let count = u32::from_be_bytes(header[8..12].try_into().ok()?);
+    if &header[..4] != b"DIRC" || !matches!(version, 2..=4) {
+        return None;
+    }
+    let mut gitlinks = false;
+    for _ in 0..count {
+        let mode = u32::from_be_bytes(entries.get(24..28)?.try_into().ok()?);
+        gitlinks |= mode & 0o170000 == 0o160000;
+        let flags_at = 40 + oid_bytes;
+        let flags = u16::from_be_bytes(entries.get(flags_at..flags_at + 2)?.try_into().ok()?);
+        let mut path_at = flags_at + 2;
+        if flags & 0x4000 != 0 {
+            if version < 3 {
+                return None;
+            }
+            path_at += 2;
+        }
+        let rest = entries.get(path_at..)?;
+        entries = if version == 4 {
+            // A varint of how much of the previous path to drop, then the
+            // rest of this one up to a NUL, with no padding.
+            let prefix = rest.iter().position(|byte| byte & 0x80 == 0)? + 1;
+            let suffix = rest.get(prefix..)?;
+            suffix.get(suffix.iter().position(|byte| *byte == 0)? + 1..)?
+        } else {
+            let length = rest.iter().position(|byte| *byte == 0)?;
+            // Entries are padded with 1 to 8 NULs to a multiple of 8 bytes.
+            let entry_end = (path_at + length + 1).next_multiple_of(8);
+            entries.get(entry_end..)?
+        };
+    }
+    while !entries.is_empty() {
+        let (extension, payload) = entries.split_first_chunk::<8>()?;
+        if &extension[..4] == b"link" {
+            return Some(true);
+        }
+        let length = u32::from_be_bytes(extension[4..].try_into().ok()?) as usize;
+        entries = payload.get(length..)?;
+    }
+    Some(gitlinks)
 }
 
 fn process_exists(pid: i32) -> bool {
@@ -426,7 +505,8 @@ mod tests {
         let plain = RepositoryService::system("git");
         let private = RepositoryService::system("git").with_private_indexes(indexes.clone());
         let cancellation = CancellationToken::new();
-        for untracked in [false, true] {
+        // The first read of an index uses it in place, the second a copy.
+        for untracked in [false, false, true, true] {
             assert_eq!(
                 private
                     .status_with_untracked(root, untracked, &cancellation)
@@ -460,32 +540,49 @@ mod tests {
     }
 
     #[test]
-    fn status_never_refreshes_a_submodules_real_index() {
+    fn status_never_refreshes_a_nested_repositorys_real_index() {
+        // A submodule, and a clone added as a bare gitlink with no
+        // `.gitmodules`, as an agent adding a nested checkout does.
+        for submodule in [true, false] {
+            let module = repository();
+            let root = repository();
+            let index = if submodule {
+                git(
+                    root.path(),
+                    &[
+                        "-c",
+                        "protocol.file.allow=always",
+                        "submodule",
+                        "add",
+                        "-q",
+                        module.path().to_str().unwrap(),
+                        "nested",
+                    ],
+                );
+                root.path().join(".git/modules/nested/index")
+            } else {
+                git(
+                    root.path(),
+                    &["clone", "-q", module.path().to_str().unwrap(), "nested"],
+                );
+                git(root.path(), &["add", "nested"]);
+                root.path().join("nested/.git/index")
+            };
+            git(root.path(), &["commit", "-qm", "nested"]);
+            status_leaves_nested_index_alone(root.path(), &index);
+        }
+    }
+
+    fn status_leaves_nested_index_alone(root: &Path, index: &Path) {
         use crate::{process::CancellationToken, repository::RepositoryService};
 
-        let module = repository();
-        let root = repository();
-        git(
-            root.path(),
-            &[
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                "-q",
-                module.path().to_str().unwrap(),
-                "module",
-            ],
-        );
-        git(root.path(), &["commit", "-qm", "module"]);
-        let index = root.path().join(".git/modules/module/index");
-        let checkout = fs::metadata(root.path().join("module/tracked"))
+        let checkout = fs::metadata(root.join("nested/tracked"))
             .unwrap()
             .modified()
             .unwrap();
         fs::File::options()
             .write(true)
-            .open(&index)
+            .open(index)
             .unwrap()
             .set_modified(checkout)
             .unwrap();
@@ -497,19 +594,58 @@ mod tests {
                 fs::read(path).unwrap(),
             )
         };
-        let before = identity(&index);
+        let before = identity(index);
 
         let cache = tempfile::tempdir().unwrap();
         let indexes = Arc::new(PrivateIndexes::at(cache.path()).unwrap());
-        let service = RepositoryService::system("git").with_private_indexes(indexes);
+        let service = RepositoryService::system("git").with_private_indexes(indexes.clone());
         let cancellation = CancellationToken::new();
         for _ in 0..2 {
             let status = service
-                .status_with_untracked(root.path(), true, &cancellation)
+                .status_with_untracked(root, true, &cancellation)
                 .unwrap();
             assert!(status.entries.is_empty(), "{:?}", status.entries);
         }
-        assert_eq!(identity(&index), before);
+        assert!(indexes.copy(root).unwrap().may_have_gitlinks());
+        assert_eq!(identity(index), before);
+    }
+
+    #[test]
+    fn gitlinks_are_found_in_every_index_format() {
+        for format in ["sha1", "sha256"] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            git(root, &["init", "-q", &format!("--object-format={format}")]);
+            fs::write(root.join("tracked"), "one\n").unwrap();
+            git(root, &["add", "tracked"]);
+            git(root, &["commit", "-qm", "initial"]);
+            let index = root.join(".git/index");
+            let head = git(root, &["rev-parse", "HEAD"]);
+            for version in ["2", "3", "4"] {
+                git(root, &["update-index", "--index-version", version]);
+                assert!(
+                    !may_have_gitlinks(&fs::read(&index).unwrap()),
+                    "{format} v{version}"
+                );
+            }
+            git(
+                root,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{},nested", head.trim()),
+                ],
+            );
+            for version in ["2", "3", "4"] {
+                git(root, &["update-index", "--index-version", version]);
+                assert!(
+                    may_have_gitlinks(&fs::read(&index).unwrap()),
+                    "{format} v{version}"
+                );
+            }
+        }
+        assert!(may_have_gitlinks(b"not an index"));
     }
 
     #[test]

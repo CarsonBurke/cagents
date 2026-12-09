@@ -4204,11 +4204,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return (command, None);
         };
         command = command.env("GIT_INDEX_FILE", copy.path());
-        // The status Git runs in each populated submodule inherits the
-        // optional locks, but not the index file, and would refresh the
-        // submodule's real index under its lock.
+        // The status Git runs in each populated submodule or other nested
+        // repository inherits the optional locks, but not the index file,
+        // and would refresh that repository's real index under its lock.
         let refresh = refresh
-            && (!worktree.join(".gitmodules").exists()
+            && (!copy.may_have_gitlinks()
                 || command.arguments.iter().any(|argument| {
                     argument == "--ignore-submodules=dirty" || argument == "--ignore-submodules=all"
                 }));
