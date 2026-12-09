@@ -695,8 +695,10 @@ fn a_native_discovery_owner_refuses_lost_agent_close() {
     );
     refuses("live paired view");
     handle.shutdown().unwrap();
+    // The worker publishes completion before the daemon's event pump records
+    // the view's exit, and Close counts the view live until that record.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !handle.is_completed() {
+    while host.lock().unwrap().is_live(&paired) {
         assert!(Instant::now() < deadline, "the paired view did not exit");
         thread::sleep(Duration::from_millis(10));
     }
