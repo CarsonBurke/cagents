@@ -1892,6 +1892,12 @@ impl Codex {
             .map(|(id, child)| (id.clone(), child.parent.clone()))
             .collect::<Vec<_>>();
         for (id, parent) in candidates {
+            // Without room, discovery would only republish the unread row.
+            if self.children.len() >= MAX_LIVE_CHILDREN
+                && self.child_to_retire(parent.as_deref()).is_none()
+            {
+                break;
+            }
             let metadata = json!({"parentThreadId":parent,"status":"running"});
             self.discover_child(&id, &metadata, step)?;
             if !self.children.contains_key(&id) {
@@ -1945,9 +1951,8 @@ impl Codex {
                 Some(ToolStatus::Succeeded) if child.observed && !child.status.is_live() => None,
                 status => status,
             },
-            "thread/closed" | "thread/deleted" if !child.observed || child.status.is_live() => {
-                Some(ToolStatus::Stopped)
-            }
+            // An idle thread the server unloads was not interrupted.
+            "thread/closed" if child.status.is_live() => Some(ToolStatus::Stopped),
             _ => None,
         };
         if let Some(status) = status

@@ -10865,3 +10865,30 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
     assert_eq!(codex.plain_answer(&gone, "accept"), None);
     assert_eq!(codex.approval_line(&gone), None);
 }
+
+#[test]
+fn closing_an_idle_unread_child_does_not_mark_it_stopped() {
+    let mut parent = adapter();
+    let mut listed = Step::default();
+    parent
+        .discover_child_as(
+            "idle",
+            &json!({"status":{"type":"idle"},"parentThreadId":"thread-exact"}),
+            ChildName::Listed,
+            false,
+            false,
+            &mut listed,
+        )
+        .unwrap();
+    let closed = parent
+        .receive(json!({"method":"thread/closed","params":{"threadId":"idle"}}))
+        .unwrap();
+    assert!(!closed.events.iter().any(|event| matches!(
+        event,
+        Event::Subagent {
+            status: Some(ToolStatus::Stopped),
+            ..
+        }
+    )));
+    assert_ne!(parent.listed_unloaded["idle"].status, ToolStatus::Stopped);
+}
