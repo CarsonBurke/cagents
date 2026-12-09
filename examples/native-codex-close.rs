@@ -583,6 +583,7 @@ mod tests {
             title: "Fixture".into(),
             title_source: Default::default(),
             ordinal: 1,
+            internal: false,
             checkout: None,
         });
         // An existing target is never an overwrite capability.
@@ -621,6 +622,7 @@ mod tests {
             title: "Fixture".into(),
             title_source: Default::default(),
             ordinal: 1,
+            internal: false,
             checkout: None,
         });
         model.views[0].scope = Scope::Channel(Default::default());
@@ -659,6 +661,7 @@ mod tests {
             title: "Fixture".into(),
             title_source: Default::default(),
             ordinal: 1,
+            internal: false,
             checkout: None,
         });
         assert_eq!(publish_revision(&model, &target, &repository).unwrap(), 0);
