@@ -67,8 +67,8 @@ const FIRST_READ: u64 = 64 * 1024 * 1024;
 /// are skipped. They name no pull request worth listing, so skipping one
 /// does not make the list partial.
 const MAX_LINE: usize = 4 * 1024 * 1024;
-/// Distinct references kept, and so looked up, per conversation; the oldest
-/// mentions go first.
+/// Distinct references kept per conversation, each looked up once due; the
+/// oldest mentions go first.
 const REFERENCES: usize = 256;
 /// Distinct edited directories kept per conversation; the least recently
 /// edited go first. Worktrees are resolved from them when a list is built,

@@ -909,54 +909,27 @@ pub fn pull_request_urls(text: &str) -> Vec<PullRequestKey> {
     keys
 }
 
-/// `owner/repo#N` and `#N` in one line of prose.
+/// `owner/repo#N` and `#N` in one line of prose, read as the chat reads a
+/// reference (see [`scope::references_within`]), so every one it may link
+/// is asked about: `**#12**`, `"#12"` and the second number of `#12–#14` as
+/// well as `#12,` and `(#12)`.
 fn hash_references(line: &str, signals: &mut Vec<Signal>) {
-    let bytes = line.as_bytes();
-    for (index, _) in line.match_indices('#') {
-        let digits = bytes[index + 1..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        if digits == 0 || digits > 7 {
-            continue;
-        }
-        let end = index + 1 + digits;
-        if bytes
-            .get(end)
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-        {
-            continue; // `#123abc`: a colour or an anchor
-        }
-        let Ok(number) = line[index + 1..end].parse::<u64>() else {
-            continue;
-        };
-        if number == 0 {
-            continue;
-        }
-        let before = &line[..index];
-        // The token starts after the last character outside it, which may
-        // take more than one byte, as a dash in `#1084–#1090` does.
-        let token_start = before
-            .char_indices()
-            .rfind(|&(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')))
-            .map_or(0, |(at, c)| at + c.len_utf8());
-        let token = &before[token_start..];
-        if token.is_empty() {
-            let previous = before.chars().next_back();
-            if previous.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | ',' | ':')) {
-                signals.push(signal(Reference::Number(number), Relation::Mentioned));
+    for (_, reference) in scope::references_within(line, 0..line.len(), scope::MARKDOWN_DELIMITERS)
+    {
+        let number = reference.number;
+        match reference.repository {
+            None => signals.push(signal(Reference::Number(number), Relation::Mentioned)),
+            Some((owner, name)) => {
+                if let Ok(repository) = GitHubRepoKey::new("github.com", None, &*owner, &*name) {
+                    signals.push(signal(
+                        Reference::PullRequest(PullRequestKeyOrd {
+                            repository: (&repository).into(),
+                            number,
+                        }),
+                        Relation::Mentioned,
+                    ));
+                }
             }
-        } else if let Some((owner, name)) = token.split_once('/')
-            && !name.contains('/')
-            && let Ok(repository) = GitHubRepoKey::new("github.com", None, owner, name)
-        {
-            signals.push(signal(
-                Reference::PullRequest(PullRequestKeyOrd {
-                    repository: (&repository).into(),
-                    number,
-                }),
-                Relation::Mentioned,
-            ));
         }
     }
 }

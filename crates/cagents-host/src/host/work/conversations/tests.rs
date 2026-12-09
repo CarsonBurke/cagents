@@ -883,7 +883,9 @@ fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
 /// worth, so none stays plain text beside its linked neighbours.
 #[test]
 fn every_mention_kept_is_read_however_many_there_are() {
-    let mentioned = (100..220).collect::<Vec<u64>>();
+    // As many as a conversation keeps, which takes more than one pass's reads;
+    // #1 and #2 are on the board already, and ask nothing.
+    let mentioned = (1..=REFERENCES as u64).collect::<Vec<u64>>();
     let watched = watched(
         &mentioned
             .iter()
@@ -901,44 +903,57 @@ fn every_mention_kept_is_read_however_many_there_are() {
     let work = Handle::idle(Weak::new());
     work.conversations().watched.insert(conversation, watched);
     let due = || work.conversations().due_lookups(&[conversation], &facts).0;
+    let numbers = |lookups: &[(Relation, Lookup)]| {
+        lookups
+            .iter()
+            .map(|(_, lookup)| match lookup {
+                Lookup::PullRequest(key) => key.number,
+                Lookup::Branch { .. } => panic!("only pull requests are named"),
+            })
+            .collect::<Vec<_>>()
+    };
     let lookups = due();
-    let mut asked = lookups
-        .iter()
-        .map(|(_, lookup)| match lookup {
-            Lookup::PullRequest(key) => key.number,
-            Lookup::Branch { .. } => panic!("only pull requests are named"),
-        })
-        .collect::<Vec<_>>();
+    let mut asked = numbers(&lookups);
     // The most recently mentioned are asked about first.
-    assert_eq!(asked.first(), Some(&219));
+    assert_eq!(asked.first(), Some(&(REFERENCES as u64)));
     asked.sort_unstable();
-    assert_eq!(asked, mentioned);
+    assert_eq!(asked, mentioned[2..]);
 
     let forge = Arc::new(BatchForge::default());
     let gh = GitHubService::new("gh", forge.clone());
-    polling::with_scope("conversation-every-mention-test", || {
+    let next = polling::with_scope("conversation-every-mention-test", || {
         work.run_lookups(&gh, lookups)
     });
-    let commands = forge.0.lock().unwrap();
-    assert_eq!(
-        commands.len(),
-        mentioned.len().div_ceil(50),
-        "{commands:#?}"
+    // A pass reads as many batches as its budget allows, and comes back soon
+    // for the rest.
+    assert_eq!(forge.0.lock().unwrap().len(), LOOKUPS_PER_PASS);
+    assert!(
+        next.deadline
+            .is_some_and(|due| due <= Instant::now() + TICK)
     );
+    let rest = due();
+    assert_eq!(rest.len(), asked.len() - LOOKUPS_PER_PASS * 50);
+    polling::with_scope("conversation-every-mention-test", || {
+        work.run_lookups(&gh, rest)
+    });
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(commands.len(), asked.len().div_ceil(50), "{commands:#?}");
     assert!(
         commands
             .iter()
             .all(|command| command.contains("query CagentsPullRequestsByNumber("))
     );
     drop(commands);
-    for number in &mentioned {
+    let state = work.conversations();
+    for number in &asked {
+        let read = &state.observed[&key("me", *number)];
+        // The forge says #13 is no pull request and can't read #14.
         assert!(
-            work.conversations().observed[&key("me", *number)]
-                .pull_request
-                .is_some(),
+            read.pull_request.is_some() || matches!(number, 13 | 14),
             "#{number}"
         );
     }
+    drop(state);
     // Each is now read, and none is due again yet.
     assert!(due().is_empty());
 }
