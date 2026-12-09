@@ -282,7 +282,7 @@ impl Cagents {
             ));
             return Task::none();
         };
-        let opened = self.system_url_opener.open(url);
+        let opened = self.system_url_opener.open_item(url);
         cosmic::task::future(async move {
             Message::SystemFileOpened {
                 name,
@@ -1020,6 +1020,28 @@ mod tests {
         assert_eq!(
             *opened.lock().unwrap(),
             [Url::from_file_path(home.join(".config/app/my settings.toml")).unwrap()]
+        );
+    }
+
+    /// An item the desktop only selects, because it could run, says so;
+    /// the person asked to open it.
+    #[test]
+    fn an_item_shown_instead_of_opened_says_why() {
+        let mut app = app();
+        drop(app.update(Message::SystemFileOpened {
+            name: "tool.AppImage".into(),
+            in_dialog: false,
+            result: Ok(cagents_ui_kit::file_manager::Opened::ShownInFolder),
+        }));
+        assert!(
+            app.notices.recent().any(|entry| entry.notice.message
+                == "tool.AppImage can run as a program, so it is shown in your file manager \
+                    instead of opened"),
+            "{:?}",
+            app.notices
+                .recent()
+                .map(|entry| &entry.notice.message)
+                .collect::<Vec<_>>()
         );
     }
 
