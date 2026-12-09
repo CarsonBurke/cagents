@@ -41,6 +41,7 @@ pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES 
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 pub mod copy_edits;
 pub mod editor;
+pub mod editor_save;
 pub mod file_download;
 pub mod file_upload;
 pub mod image_upload;
@@ -186,6 +187,8 @@ pub enum Operation {
         root: PathBuf,
         paths: Vec<PathBuf>,
     },
+    /// A repository pane's save, sent on one connection. Appended wire tag.
+    RepositorySave(editor_save::Request),
 }
 
 /// The most entries one [`Operation::ListPage`] answers with. Names are at
@@ -405,6 +408,8 @@ pub enum Reply {
     /// or none for a path that names no regular file the daemon can see.
     /// Appended wire tag.
     ImageStamps(Vec<Option<FileStamp>>),
+    /// The save's metadata or part was accepted. Finish returns Repository.
+    RepositorySavePending,
 }
 
 /// The most paths one [`Operation::ImageStamps`] asks about.
@@ -559,7 +564,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::AccountLogin { account } => account_login(account),
         Operation::AccountProbe { account, force } => probe_account(account, force, false),
         Operation::AccountProbeAfterLogin { account } => probe_account(account, true, true),
-        Operation::Repository(_) => {
+        Operation::Repository(_) | Operation::RepositorySave(_) => {
             Err("Repository operations require the daemon's Git service".into())
         }
         Operation::ConversationHistory(_) => {
@@ -3712,19 +3717,19 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
     }
 }
 
-/// Sends a repository pane's save on the existing Device operation.
+/// Saves a repository pane's buffer on one connection to its device.
 #[cfg(feature = "ui")]
-pub fn request_editor_save(operation: Operation) -> Result<Reply, FileSaveFailure> {
+pub fn request_editor_save(
+    request: crate::repository::editor_file::FileWriteRequest,
+) -> Result<crate::repository::editor_file::FileWriteOutcome, FileSaveFailure> {
     let mut client = editor_client().map_err(|message| FileSaveFailure {
         message,
         outcome_unknown: false,
     })?;
-    client.device_operation(operation).map_err(|error| {
-        let outcome_unknown = !matches!(error, crate::control::ControlError::Remote { .. });
-        FileSaveFailure {
-            message: reader_message(error),
-            outcome_unknown,
-        }
+    let multipart =
+        client.supports(crate::terminal_ipc::capabilities::Capability::DeviceRepositorySaveParts);
+    editor_save::send(request, multipart, |operation| {
+        client.device_operation(operation)
     })
 }
 

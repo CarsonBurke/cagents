@@ -18,8 +18,7 @@ pub mod retained_save;
 /// its first page, and the view asks for the pages after that.
 pub use crate::document_render::{DocumentPage, PageSize, render_document_page};
 
-/// Files above this size are never loaded into an editable buffer.
-pub const MAX_EDITABLE_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub use crate::repository::editor_file::MAX_EDITABLE_FILE_BYTES;
 
 /// Bound both decoder working memory and the final GPU upload.
 pub(crate) const MAX_IMAGE_DIMENSION: u32 = 4096;

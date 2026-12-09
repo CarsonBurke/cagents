@@ -878,6 +878,7 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     crate::device_service::image_upload::forget_connection(client_id);
     crate::device_service::file_upload::forget_connection(client_id);
     crate::device_service::file_download::forget_connection(client_id);
+    crate::device_service::editor_save::forget_connection(client_id);
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
@@ -2215,6 +2216,18 @@ fn process_admitted_request(
                                 request,
                                 stream.map(AsFd::as_fd),
                             )
+                        }
+                        Operation::RepositorySave(part) => {
+                            match device_service::editor_save::receive(client_id, part) {
+                                Ok(Some(write)) => {
+                                    cagents_source_control::device::execute_request_for_peer(
+                                        crate::repository::RepositoryRequest::WriteFile(write),
+                                        stream.map(AsFd::as_fd),
+                                    )
+                                }
+                                Ok(None) => Ok(device_service::Reply::RepositorySavePending),
+                                Err(message) => Err(message),
+                            }
                         }
                         // A page reads up to hundreds of transcripts, which
                         // must not hold back shutdown or an upgrade, so
