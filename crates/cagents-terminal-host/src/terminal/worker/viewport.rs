@@ -11,6 +11,11 @@ use ghostty_vt::{
 
 /// A client's requested top row. The worker keeps the corresponding Ghostty
 /// pin on its own thread and records its last resolved position here.
+///
+/// A target that reaches the bottom of the scrollback is not a position
+/// above it: like Ghostty's viewport entering the active area, it resumes
+/// following output. The host makes that decision for targets it can
+/// resolve itself, and the worker for those relative to a pinned row.
 #[derive(Debug)]
 pub struct ViewportAnchor {
     row: Arc<AnchorRow>,
@@ -27,58 +32,81 @@ enum AnchorTarget {
 struct AnchorRow(AtomicU64);
 
 impl AnchorRow {
+    const UNRESOLVED: u64 = u64::MAX;
+    const FOLLOWING: u64 = u64::MAX - 1;
+
     fn offset(&self) -> Option<u64> {
         let offset = self.0.load(Ordering::Relaxed);
-        (offset != u64::MAX).then_some(offset)
+        (offset < Self::FOLLOWING).then_some(offset)
+    }
+
+    fn follows(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::FOLLOWING
+    }
+
+    fn store(&self, offset: u64) {
+        self.0.store(offset, Ordering::Relaxed);
     }
 }
 
 impl ViewportAnchor {
-    pub fn new(offset: u64) -> Self {
-        Self::for_target(AnchorTarget::Absolute(offset))
+    /// The view whose top row is `offset`, or none, to follow output, when
+    /// that row is at or below `maximum`, the top row of the bottom view.
+    pub fn at(offset: u64, maximum: u64) -> Option<Self> {
+        (offset < maximum).then(|| Self::for_target(AnchorTarget::Absolute(offset)))
     }
 
     fn for_target(target: AnchorTarget) -> Self {
         Self {
-            row: Arc::new(AnchorRow(AtomicU64::new(u64::MAX))),
+            row: Arc::new(AnchorRow(AtomicU64::new(AnchorRow::UNRESOLVED))),
             target,
         }
     }
 
-    pub fn scroll_by(&self, lines: i64, maximum: u64) -> Self {
+    /// Whether the worker found this view's target at the bottom, so that
+    /// it follows output like a view that was never scrolled.
+    pub fn follows(&self) -> bool {
+        self.row.follows()
+    }
+
+    /// Moves the view by `lines`; none means it reached the bottom.
+    /// `maximum` is the host's latest bottom row, which only bounds targets
+    /// that are not yet relative to a pinned row.
+    pub fn scroll_by(&self, lines: i64, maximum: u64) -> Option<Self> {
         if self.row.offset().is_some() {
-            return Self::for_target(AnchorTarget::Relative {
+            return Some(Self::for_target(AnchorTarget::Relative {
                 basis: self.row.clone(),
                 lines,
-            });
+            }));
         }
-        let target = match &self.target {
-            AnchorTarget::Absolute(offset) => AnchorTarget::Absolute(
-                (*offset)
-                    .min(maximum)
-                    .saturating_add_signed(lines)
-                    .min(maximum),
-            ),
+        match &self.target {
+            AnchorTarget::Absolute(offset) => {
+                Self::at((*offset).min(maximum).saturating_add_signed(lines), maximum)
+            }
             // Wheel events before the next frame share one predecessor pin.
             AnchorTarget::Relative {
                 basis,
                 lines: pending,
-            } => AnchorTarget::Relative {
+            } => Some(Self::for_target(AnchorTarget::Relative {
                 basis: basis.clone(),
                 lines: pending.saturating_add(lines),
-            },
-        };
-        Self::for_target(target)
+            })),
+        }
     }
 
-    fn offset(&self) -> u64 {
-        self.row.offset().unwrap_or_else(|| match &self.target {
-            AnchorTarget::Absolute(offset) => *offset,
-            AnchorTarget::Relative { basis, lines } => basis
-                .offset()
-                .unwrap_or_default()
-                .saturating_add_signed(*lines),
-        })
+    fn offset(&self) -> Option<u64> {
+        if self.follows() {
+            return None;
+        }
+        Some(self.row.offset().unwrap_or_else(|| {
+            match &self.target {
+                AnchorTarget::Absolute(offset) => *offset,
+                AnchorTarget::Relative { basis, lines } => basis
+                    .offset()
+                    .unwrap_or_default()
+                    .saturating_add_signed(*lines),
+            }
+        }))
     }
 }
 
@@ -92,7 +120,7 @@ impl ViewportPosition {
     pub(super) fn offset(&self) -> Option<u64> {
         match self {
             Self::Absolute(offset) => *offset,
-            Self::Anchored(anchor) => Some(anchor.offset()),
+            Self::Anchored(anchor) => anchor.offset(),
         }
     }
 }
@@ -120,6 +148,9 @@ impl ViewportAnchors {
         let ViewportPosition::Anchored(anchor) = position else {
             return Ok(position.offset());
         };
+        if anchor.follows() {
+            return Ok(None);
+        }
         // The alternate screen has no history. Keep the primary pin ready
         // for when the terminal switches back.
         if terminal.active_screen()? == Screen::Alternate {
@@ -141,7 +172,12 @@ impl ViewportAnchors {
                     .min(maximum)
                     .saturating_add_signed(*lines),
             };
-            let offset = offset.min(maximum);
+            if offset >= maximum {
+                // Scrolling reached the bottom, which follows from now on
+                // instead of holding these rows as output arrives below.
+                anchor.row.store(AnchorRow::FOLLOWING);
+                return Ok(None);
+            }
             let pin = terminal.track_grid_ref(Point::Screen(PointCoordinate {
                 x: 0,
                 y: offset
@@ -154,7 +190,7 @@ impl ViewportAnchors {
             self.0.push((Arc::downgrade(&anchor.row), pin));
             offset
         };
-        anchor.row.0.store(offset, Ordering::Relaxed);
+        anchor.row.store(offset);
         Ok(Some(offset.min(maximum)))
     }
 
@@ -165,9 +201,7 @@ impl ViewportAnchors {
             if let Some(anchor) = owner.upgrade()
                 && let Ok(offset) = pin_offset(&pin)
             {
-                anchor
-                    .0
-                    .store(offset.saturating_sub(omitted), Ordering::Relaxed);
+                anchor.store(offset.saturating_sub(omitted));
             }
         }
     }

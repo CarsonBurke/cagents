@@ -683,6 +683,16 @@ impl TerminalScrollbar {
         (fraction as f64 * self.max_offset as f64).round() as u64
     }
 
+    /// The viewport move for a thumb dragged to `pointer_y`. Its end of
+    /// travel follows output, rather than naming the bottom row this frame
+    /// shows, which output may already have scrolled past.
+    fn scroll_at(self, pointer_y: f32, grab_offset: f32) -> ViewportScroll {
+        match self.row_at(pointer_y, grab_offset) {
+            row if row >= self.max_offset => ViewportScroll::Bottom,
+            row => ViewportScroll::Row(row),
+        }
+    }
+
     /// Whether the rail is painted.
     ///
     /// The focused terminal always shows it; an unfocused one only while its
@@ -2589,12 +2599,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                         bar.thumb.height / 2.0
                     };
                     state.scrollbar_drag = Some(grab);
-                    Some(bar.row_at(position.y, grab))
+                    Some(bar.scroll_at(position.y, grab))
                 }
                 Event::Mouse(mouse::Event::CursorMoved { position })
                     if state.scrollbar_drag.is_some() =>
                 {
-                    Some(bar.row_at(
+                    Some(bar.scroll_at(
                         drag_position(cursor, *position).y,
                         state.scrollbar_drag.unwrap(),
                     ))
@@ -2607,8 +2617,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 }
                 _ => None,
             };
-            if let Some(row) = target {
-                self.defer_scroll(state, ViewportScroll::Row(row), shell);
+            if let Some(scroll) = target {
+                self.defer_scroll(state, scroll, shell);
                 shell.capture_event();
                 return;
             }
@@ -4298,6 +4308,13 @@ mod tests {
         assert_eq!(bar.row_at(bar.thumb.y + 10.0, 10.0), 40);
         assert_eq!(bar.row_at(-500.0, 10.0), 0);
         assert_eq!(bar.row_at(900.0, 10.0), 80);
+        // The end of travel follows output instead of holding the row this
+        // frame shows at the bottom.
+        assert_eq!(
+            bar.scroll_at(bar.thumb.y + 10.0, 10.0),
+            ViewportScroll::Row(40)
+        );
+        assert_eq!(bar.scroll_at(900.0, 10.0), ViewportScroll::Bottom);
         assert_eq!(bar.track.x + bar.track.width, bounds.x + bounds.width);
     }
 
