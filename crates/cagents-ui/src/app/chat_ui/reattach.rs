@@ -1253,6 +1253,64 @@ mod tests {
         assert!(!chat_runtime(&app, card).daemon_stopped);
     }
 
+    /// Once the window gave up rejoining a device's chat because the device
+    /// is back without its daemon, the reader's Reconnect is a start of
+    /// their own: it may start the daemon, unlike the window's attach-only
+    /// attempts, and once it connects the window no longer follows the chat.
+    #[test]
+    fn reconnect_after_a_rejoin_gave_up_takes_the_path_that_may_start_the_daemon() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        attach_only(&mut app, card);
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        assert_eq!(
+            app.chat_ui.attempt(card).map(|attempt| attempt.intent),
+            Some(chat::Intent::RestoreExisting)
+        );
+        refuse(&mut app, card, chat::Recovery::DaemonStopped);
+        assert!(app.chat_ui.reattach.gave_up(card));
+
+        let target = chat_runtime(&app, card).target;
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        let started = app.chat_ui.attempt(card).expect("the reader's start");
+        assert_eq!(started.intent, chat::Intent::Restore);
+        assert!(
+            !app.chat_ui.reattach.attaching(started.target),
+            "it is the reader's, not the window's"
+        );
+        reconnect(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.disconnected && !runtime.daemon_stopped);
+        assert!(!app.chat_ui.reattach.tracks(card));
+        assert!(!app.chat_ui.reattach.follows_any());
+    }
+
+    /// The window watches for this computer waking while a chat is on its
+    /// way back or gave up in a way another attempt could answer, and not
+    /// once the chat is back, or refused for a reason of its own.
+    #[test]
+    fn a_chat_keeps_the_wake_watched_for_only_while_a_wake_could_bring_it_back() {
+        let watched = |app: &Cagents| {
+            !cosmic::iced::advanced::subscription::into_recipes(app.computer_wake_subscription())
+                .is_empty()
+        };
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        assert!(!watched(&app));
+        lose(&mut app, card, Instant::now());
+        assert!(watched(&app), "it waits for its attempt");
+        make_attempt(&mut app, card);
+        reconnect(&mut app, card);
+        assert!(!watched(&app), "it is back");
+
+        lose(&mut app, card, Instant::now() + SETTLED_AFTER);
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::Blocked);
+        assert!(!chat_runtime(&app, card).reattaching);
+        assert!(!watched(&app), "only the reader can answer its refusal");
+    }
+
     /// The window never saw the daemon go: its attempts failed on a link
     /// the computer's sleep had cut, and ran out before the network came
     /// back. Waking asks again at once, with the attempts restored.
