@@ -1163,6 +1163,17 @@ impl Workspace {
         })
     }
 
+    /// Whether the card intersects the current viewport. A destination
+    /// can be mounted and marked Visible before the camera reaches it.
+    pub fn is_in_viewport(&self, id: CardId) -> bool {
+        !self.hidden.contains_key(&id)
+            && self
+                .visibility_bands
+                .as_ref()
+                .zip(self.card_indices.get(&id))
+                .is_some_and(|(bands, index)| bands.visible.contains(index))
+    }
+
     /// Whether a card on screen is one the camera is leaving or crossing on
     /// its way somewhere else, rather than one it is heading for.
     pub fn is_passing(&self, id: CardId) -> bool {
@@ -3898,6 +3909,7 @@ mod tests {
         // Its slot has not been scrolled to yet.
         assert!(pane.start >= workspace.camera.offset() + 800.0);
         assert_eq!(pane.visibility, VisibilityClass::Visible);
+        assert!(!workspace.is_in_viewport(id));
         for _ in 0..40 {
             let update = workspace.tick(Duration::from_millis(16));
             assert!(
@@ -3909,6 +3921,7 @@ mod tests {
         }
         assert!(!workspace.is_animating());
         assert_eq!(workspace.visibility(id), Some(VisibilityClass::Visible));
+        assert!(workspace.is_in_viewport(id));
     }
 
     #[test]

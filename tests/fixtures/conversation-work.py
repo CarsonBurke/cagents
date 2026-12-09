@@ -4,7 +4,7 @@
 Run it in a session's fixture, then start a Claude chat in the project:
     scripts/native-evidence env python3 tests/fixtures/conversation-work.py
 
-It adds four worktrees of the fixture project under .worktrees/, gives the
+It adds five worktrees of the fixture project under .worktrees/, gives the
 project a github.com remote, seeds the offline forge with the pull requests
 they head and two others, and writes home/.claude/fixture-frames.jsonl from
 conversation-work/frames.jsonl. The next Claude turn in the fixture then
@@ -17,6 +17,8 @@ replays a conversation that
   into it on GitHub, so its head there is not the worktree's commit;
 - merged #35 (`gh pr merge`);
 - edited docs/locale-notes, a worktree with no pull request;
+- reworked octocat's open #47 on pr-47-rework, a local branch made from its
+  head, whose commit there is not pushed to it;
 - mentioned #12 by URL and #29 by number.
 
 The conversation's inspector lists these as its Work. Every Claude turn in
@@ -28,6 +30,10 @@ device's home, so a Claude chat in a window on the device has this work
 there. The forge is the fixture's one, which answers the device too; its
 pull requests then head the device project's commits, not this computer's.
 Running it again rewrites the forge seeds and frames and keeps the worktrees.
+
+With --author-pushed, octocat has since pushed to #47 from elsewhere: its
+head is a commit this repository has not fetched. Run it again with the flag
+while the app shows the conversation to see #47 move under the rework.
 Nothing here reaches the network or a real provider home.
 """
 
@@ -71,6 +77,11 @@ RETRY_BUDGET = RETRY_ATTEMPTS.replace(
     "pub const BUDGET: std::time::Duration = std::time::Duration::from_secs(20);\n")
 METRICS = "pub fn record_miss(path: &str) {\n    let _ = path;\n}\n"
 METRICS_LOCALE = "pub fn record_miss(path: &str, locale: &str) {\n    let _ = (path, locale);\n}\n"
+PAGES = "pub fn page(items: &[u32], number: usize) -> &[u32] {\n    let start = number * 20;\n    &items[start.min(items.len())..(start + 20).min(items.len())]\n}\n"
+PAGES_CURSOR = PAGES + (
+    "\npub fn after(items: &[u32], cursor: u32) -> &[u32] {\n"
+    "    let start = items.partition_point(|item| *item <= cursor);\n"
+    "    &items[start..(start + 20).min(items.len())]\n}\n")
 LOCALES = "# Locales\n\nResponses are cached per path.\n"
 LOCALES_NOTED = LOCALES.replace(
     "Responses are cached per path.",
@@ -106,7 +117,7 @@ def track(project, branch, oid):
 
 
 def prepare_worktrees(project):
-    """The project's four worktrees, made once. Returns their branches' oids."""
+    """The project's five worktrees, made once. Returns their branches' oids."""
     worktrees = project / ".worktrees"
     # The last step tracks the retry budget's branch; until then, nothing is.
     started = (worktrees / "cache-key").exists()
@@ -142,6 +153,14 @@ def prepare_worktrees(project):
         metrics = commit(worktrees / "cache-metrics", {"src/metrics.rs": METRICS_LOCALE},
                          "Count cache misses per locale", "2026-11-17T15:12:00Z")
         track(project, "feat/cache-metrics", metrics)
+        # Someone else's #47, fetched, and a local rework of it on a branch
+        # of its own that nothing was pushed from.
+        git(project, "worktree", "add", "--quiet", "-b", "pr-47-rework", str(worktrees / "page-rework"), base)
+        pages = commit(worktrees / "page-rework", {"src/pages.rs": PAGES},
+                       "Page the archive by number", "2026-11-16T10:00:00Z")
+        git(project, "update-ref", "refs/remotes/origin/octo/numbered-pages", pages)
+        commit(worktrees / "page-rework", {"src/pages.rs": PAGES_CURSOR},
+               "Page the archive from a cursor", "2026-11-17T15:30:00Z")
         track(project, "feat/retry-budget", retry)
     return {
         "base": git(project, "rev-parse", "main"),
@@ -149,6 +168,7 @@ def prepare_worktrees(project):
         "retry_base": git(project, "rev-parse", "feat/retry-budget~1"),
         "retry": git(project, "rev-parse", "feat/retry-budget"),
         "metrics": git(project, "rev-parse", "feat/cache-metrics"),
+        "pages": git(project, "rev-parse", "refs/remotes/origin/octo/numbered-pages"),
     }
 
 
@@ -161,7 +181,7 @@ def check_run(name, status, conclusion, started, completed=None):
             "detailsUrl": f"{REMOTE}/actions/runs/7001/job/{JOBS[name]}"}
 
 
-def pull_requests(oids):
+def pull_requests(oids, author_pushed=False):
     """Seeds in the shape `gh pr list --json` prints; see fixture-gh.sh."""
     def pull(number, title, state, branch, author, updated, **extra):
         return {
@@ -199,6 +219,16 @@ def pull_requests(oids):
         pull(12, "Fall back to the default locale", "MERGED", "feat/locale-fallback", "octocat",
              "2026-11-10T16:45:00Z", head="12" * 20, additions=21, deletions=4, changedFiles=3,
              reviewDecision="APPROVED", mergeable="UNKNOWN", mergeStateStatus="UNKNOWN"),
+        # Pushed to since, from octocat's fork, the head is not here.
+        pull(47, "Page the archive by number", "OPEN", "octo/numbered-pages", "octocat",
+             "2026-11-17T16:30:00Z", head="47" * 20, additions=9, deletions=0, changedFiles=2,
+             reviewDecision="REVIEW_REQUIRED") if author_pushed else
+        pull(47, "Page the archive by number", "OPEN", "octo/numbered-pages", "octocat",
+             "2026-11-16T10:05:00Z", head=oids["pages"], additions=4, deletions=0, changedFiles=1,
+             reviewDecision="REVIEW_REQUIRED", statusCheckRollup=[
+                 check_run("build", "COMPLETED", "SUCCESS", "2026-11-16T10:01:00Z", "2026-11-16T10:03:30Z"),
+                 check_run("lint", "COMPLETED", "SUCCESS", "2026-11-16T10:01:00Z", "2026-11-16T10:02:10Z"),
+                 check_run("test", "COMPLETED", "SUCCESS", "2026-11-16T10:01:00Z", "2026-11-16T10:04:50Z")]),
     ]
 
 
@@ -206,7 +236,8 @@ def frames(project, oids):
     template = (HERE / "conversation-work" / "frames.jsonl").read_text()
     replacements = {"@PROJECT@": str(project), "@RETRY_BASE@": oids["retry_base"][:7],
                     "@RETRY_HEAD@": oids["retry"][:7],
-                    "@METRICS_BASE@": oids["base"][:7], "@METRICS_HEAD@": oids["metrics"][:7]}
+                    "@METRICS_BASE@": oids["base"][:7], "@METRICS_HEAD@": oids["metrics"][:7],
+                    "@PAGES_HEAD@": oids["pages"][:7]}
     lines = []
     for line in template.splitlines():
         # Substituted in the decoded strings, so a path is escaped as JSON.
@@ -234,12 +265,14 @@ def write(path, content):
 def main():
     require_fixture_home("HOME")
     arguments = sys.argv[1:]
+    author_pushed = "--author-pushed" in arguments
+    arguments = [argument for argument in arguments if argument != "--author-pushed"]
     device = None
     # A name fixture-ssh.sh resolves, so never `..` or a path.
     if len(arguments) == 2 and arguments[0] == "--device" and re.fullmatch(r"[A-Za-z0-9_-]+", arguments[1]):
         device = arguments[1]
     elif arguments:
-        fail(f"takes only --device NAME; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
+        fail(f"takes only --device NAME and --author-pushed; run it as: scripts/native-evidence env python3 {sys.argv[0]}")
     fixture = os.environ.get("CAGENTS_EVIDENCE_FIXTURE")
     if not fixture:
         fail("run it in a native-evidence fixture: scripts/native-evidence env python3 " + sys.argv[0])
@@ -271,7 +304,7 @@ def main():
     # The switch goes on before the remote appears: a failed read while the
     # remote is there makes the app wait before asking again.
     (config / "fixture-forge").touch()
-    write(config / "fixture-forge-prs.json", json.dumps(pull_requests(oids), indent=1) + "\n")
+    write(config / "fixture-forge-prs.json", json.dumps(pull_requests(oids, author_pushed), indent=1) + "\n")
     if "origin" not in git(project, "remote").split():
         git(project, "remote", "add", "origin", REMOTE)
     write(claude / "fixture-frames.jsonl", frames(project, oids))

@@ -1,34 +1,92 @@
-//! Preserve wheel zoom and drag state during ordinary redraws, but reset both
-//! on Fit or navigation. The pinned iced keyed column only reconciles key
-//! changes when its child count changes, so it cannot provide this contract.
+//! Preserve wheel zoom and drag state during ordinary redraws, and take the
+//! zoom the gallery sets on Fit, a zoom button or navigation. The pinned iced
+//! keyed column only reconciles key changes when its child count changes, so
+//! it cannot provide this contract. The canvas also reports how large it draws
+//! the picture, which only its layout and renderer know, so the toolbar can
+//! show the zoom.
 use super::*;
 use iced::advanced::{
-    Clipboard, Layout, Shell, Widget, layout, renderer,
+    Clipboard, Layout, Shell, Widget,
+    image::Renderer as _,
+    layout, renderer,
     widget::{Operation, Tree, tree},
 };
 use iced::widget::image::viewer;
 use iced::{Event, Rectangle, Size, mouse};
 use std::{cell::Cell, rc::Rc};
 
-pub(super) type Geometry = Rc<Cell<viewer::State>>;
+/// How the viewer fits a picture before any zoom.
+pub(super) const CONTENT_FIT: iced::ContentFit = iced::ContentFit::Contain;
 
+/// The zoom and pan the viewer keeps across redraws, and the zoom last
+/// reported to the toolbar.
+#[derive(Default)]
+pub(super) struct View {
+    /// The completed zoom and pan, without any image pixels.
+    pub(super) state: Cell<viewer::State>,
+    /// How large the picture is drawn, in percent of its own size; `None`
+    /// until the canvas has measured it.
+    pub(super) percent: Cell<Option<u32>>,
+    /// The picture's fitted size and the viewer's bounds, as the canvas last
+    /// laid them out; `None` until then.
+    pub(super) measure: Cell<Option<(Size, Size)>>,
+}
+
+impl View {
+    /// Whether the picture is drawn fitted to the viewer. A fitted picture
+    /// can't pan, so its scale alone decides, within the drift of zooming in
+    /// and back out.
+    pub(super) fn fitted(&self) -> bool {
+        (self.state.get().scale() - 1.0).abs() < 1e-3
+    }
+}
+
+pub(super) type Geometry = Rc<View>;
+
+/// The viewer `content` drawing `handle`, keeping its zoom and pan in
+/// `geometry` and taking the one there again whenever `revision` changes.
+/// A changed drawn size is reported to `host`'s gallery.
 pub(super) fn resettable<'a>(
     revision: u64,
     geometry: Geometry,
+    host: ViewerHost,
+    handle: iced::widget::image::Handle,
     content: Element<'a, Message>,
 ) -> Element<'a, Message> {
     Element::new(Canvas {
         revision,
         geometry,
+        host,
+        handle,
         content,
     })
 }
 struct Canvas<'a> {
     revision: u64,
     geometry: Geometry,
+    host: ViewerHost,
+    handle: iced::widget::image::Handle,
     content: Element<'a, Message>,
 }
 struct Revision(u64, Geometry);
+
+impl Canvas<'_> {
+    /// How large `state` draws the picture in `bounds`, in percent of its
+    /// own size.
+    fn percent(
+        &self,
+        renderer: &cosmic::Renderer,
+        state: &viewer::State,
+        bounds: Size,
+    ) -> Option<u32> {
+        let natural = renderer.measure_image(&self.handle)?;
+        if natural.width == 0 {
+            return None;
+        }
+        let drawn = viewer::scaled_image_size(renderer, &self.handle, state, bounds, CONTENT_FIT);
+        Some((drawn.width / natural.width as f32 * 100.0).round() as u32)
+    }
+}
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Revision>()
@@ -38,16 +96,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_> {
     }
     fn children(&self) -> Vec<Tree> {
         let mut viewer = Tree::new(self.content.as_widget());
-        *viewer.state.downcast_mut::<viewer::State>() = self.geometry.get();
+        *viewer.state.downcast_mut::<viewer::State>() = self.geometry.state.get();
         vec![viewer]
     }
     fn diff(&mut self, tree: &mut Tree) {
         let revision = tree.state.downcast_mut::<Revision>();
-        let same_viewer = Rc::ptr_eq(&revision.1, &self.geometry);
-        if !same_viewer || revision.0 != self.revision {
-            if same_viewer {
-                self.geometry.set(viewer::State::default());
-            }
+        // A new revision means the gallery set the zoom: take it.
+        if !Rc::ptr_eq(&revision.1, &self.geometry) || revision.0 != self.revision {
             *revision = Revision(self.revision, self.geometry.clone());
             tree.children = self.children();
         } else {
@@ -102,8 +157,30 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_> {
         let geometry = *tree.children[0].state.downcast_ref::<viewer::State>();
         // A gesture owns its grab only while a native canvas is drawn.
         // Remember the completed zoom/pan, without keeping any image pixels.
-        if !geometry.is_cursor_grabbed() {
-            self.geometry.set(geometry);
+        if geometry.is_cursor_grabbed() {
+            return;
+        }
+        self.geometry.state.set(geometry);
+        // Only a wheel turn, a resize or a drawn frame can change how large
+        // the picture is drawn; a key or a pointer move never does. The
+        // toolbar hears of each change once.
+        if matches!(
+            event,
+            Event::Window(_) | Event::Mouse(mouse::Event::WheelScrolled { .. })
+        ) {
+            let bounds = layout.bounds().size();
+            let fitted = viewer::scaled_image_size(
+                renderer,
+                &self.handle,
+                &viewer::State::default(),
+                bounds,
+                CONTENT_FIT,
+            );
+            self.geometry.measure.set(Some((fitted, bounds)));
+            let percent = self.percent(renderer, &geometry, bounds);
+            if percent.is_some() && percent != self.geometry.percent.get() {
+                shell.publish(action(Action::ImageZoomed(self.host, percent)));
+            }
         }
     }
     fn mouse_interaction(
@@ -167,6 +244,8 @@ mod tests {
             resettable(
                 revision,
                 geometry.clone(),
+                ViewerHost::Dialog,
+                handle.clone(),
                 Viewer::new(handle.clone())
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -212,6 +291,17 @@ mod tests {
         };
         let zoomed = scale(&tree);
         assert!(zoomed.width > 200.0);
+        // The wheel tells the toolbar how large the picture is now drawn:
+        // the 1 px picture fitted at 200 px, then zoomed in.
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::ImageZoomed(ViewerHost::Dialog, Some(percent)))]
+                    if *percent > 20_000
+            ),
+            "{messages:?}"
+        );
+        assert!(!geometry.fitted());
         let mut redraw = element(0);
         tree.diff(redraw.as_widget_mut());
         assert_eq!(scale(&tree), zoomed);
@@ -229,6 +319,8 @@ mod tests {
                 .downcast_ref::<viewer::State>()
                 .is_cursor_grabbed()
         );
+        // Fit sets the default zoom, then a new revision has the canvas take it.
+        geometry.state.set(viewer::State::default());
         let mut reset = element(1);
         tree.diff(reset.as_widget_mut());
         assert_eq!(scale(&tree), Size::new(200.0, 200.0));

@@ -3,10 +3,11 @@
 //! Text has UI-local caches, so roots use Rc rather than claiming Sync. Only
 //! the raw Send graph leaves the UI thread: at its final release it goes to
 //! the root's [`Retire`] function, such as a reclaimer on another thread.
-use super::{image_preview, markdown, virtualized};
+use super::{image_preview, markdown, syntax_fences, virtualized};
 use crate::design;
 use cosmic::iced;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -82,9 +83,39 @@ impl Stats {
 #[derive(Default)]
 struct Metadata {
     stats: Stats,
+    /// A hash of everything the node draws, its children included, so a
+    /// block or row can be kept while a reparse gives it the same content.
+    /// A streaming answer changes its last block; its other blocks keep
+    /// theirs (#7161).
+    fingerprint: u64,
+    /// The [`syntax_fences::fence_key`] of a fenced block, which finds its
+    /// highlighting.
+    fence: Option<u64>,
     outline: std::ops::Range<usize>,
     children: Vec<Metadata>,
     code_lines: Option<virtualized::LineRanges>,
+}
+/// A fingerprint of `value`, hashed alike in every run.
+fn fingerprint(value: impl Hash) -> u64 {
+    let mut hasher = cagents_ui_kit::fingerprint::hasher();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+/// The fingerprint of `children`, in order, under `tag`.
+fn sequence(tag: u8, children: &[Metadata]) -> u64 {
+    let mut hasher = cagents_ui_kit::fingerprint::hasher();
+    (tag, children.len()).hash(&mut hasher);
+    for child in children {
+        child.fingerprint.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+/// The fingerprint of `text` under `tag`.
+fn text_fingerprint(tag: impl Hash, text: &markdown::Text) -> u64 {
+    let mut hasher = cagents_ui_kit::fingerprint::hasher();
+    tag.hash(&mut hasher);
+    text.fingerprint(&mut hasher);
+    hasher.finish()
 }
 struct Leaf {
     path: Box<[u32]>,
@@ -99,7 +130,7 @@ impl Metadata {
     fn items(items: &[markdown::Item], path: &mut Vec<u32>, outline: &mut Vec<Leaf>) -> Self {
         let start = outline.len();
         let mut stats = Stats::default();
-        let children = items
+        let children: Vec<_> = items
             .iter()
             .enumerate()
             .map(|(index, item)| {
@@ -113,12 +144,14 @@ impl Metadata {
         stats.nodes = stats.nodes.saturating_add(1);
         Self {
             stats,
+            fingerprint: sequence(0, &children),
+            fence: None,
             outline: start..outline.len(),
             children,
             code_lines: None,
         }
     }
-    fn text(bytes: usize, path: &[u32], outline: &mut Vec<Leaf>) -> Self {
+    fn text(bytes: usize, fingerprint: u64, path: &[u32], outline: &mut Vec<Leaf>) -> Self {
         let start = outline.len();
         outline.push(Leaf {
             path: path.into(),
@@ -134,6 +167,8 @@ impl Metadata {
                 blocks: 1,
                 ..Stats::default()
             },
+            fingerprint,
+            fence: None,
             outline: start..outline.len(),
             children: vec![],
             code_lines: None,
@@ -143,9 +178,25 @@ impl Metadata {
         use markdown::Item;
         let start = outline.len();
         match item {
-            Item::Paragraph(text) | Item::Heading(_, text) => Self::text(text.len(), path, outline),
-            Item::CodeBlock { code, source, .. } => {
-                let mut metadata = Self::text(code.len(), path, outline);
+            Item::Paragraph(text) => {
+                Self::text(text.len(), text_fingerprint(1u8, text), path, outline)
+            }
+            Item::Heading(level, text) => Self::text(
+                text.len(),
+                text_fingerprint((2u8, *level as u8), text),
+                path,
+                outline,
+            ),
+            Item::CodeBlock {
+                language,
+                code,
+                source,
+                ..
+            } => {
+                // The source is drawn, and is made from the code.
+                let fence = syntax_fences::fence_key(language.as_deref(), code);
+                let mut metadata = Self::text(code.len(), fingerprint((3u8, fence)), path, outline);
+                metadata.fence = Some(fence);
                 metadata.stats.prose_bytes = 0;
                 metadata.stats.prose_rows = 0;
                 metadata.stats.code_rows = if source.len() > INLINE_CODE_BYTES {
@@ -158,18 +209,28 @@ impl Metadata {
                 };
                 metadata
             }
-            Item::Quote(items) => Self::items(items, path, outline),
-            Item::List { bullets, .. } => {
+            Item::Quote(items) => {
+                let mut metadata = Self::items(items, path, outline);
+                metadata.fingerprint = fingerprint((4u8, metadata.fingerprint));
+                metadata
+            }
+            Item::List {
+                start: first,
+                bullets,
+            } => {
                 let mut stats = Stats::default();
-                let children = bullets
+                let children: Vec<_> = bullets
                     .iter()
                     .enumerate()
                     .map(|(index, bullet)| {
-                        let (markdown::Bullet::Point { items }
-                        | markdown::Bullet::Task { items, .. }) = bullet;
+                        let (items, task) = match bullet {
+                            markdown::Bullet::Point { items } => (items, None),
+                            markdown::Bullet::Task { items, done } => (items, Some(*done)),
+                        };
                         path.push(index as u32);
-                        let metadata = Self::items(items, path, outline);
+                        let mut metadata = Self::items(items, path, outline);
                         path.pop();
+                        metadata.fingerprint = fingerprint((task, metadata.fingerprint));
                         stats.vertical(metadata.stats);
                         metadata
                     })
@@ -177,6 +238,8 @@ impl Metadata {
                 stats.nodes = stats.nodes.saturating_add(1);
                 Self {
                     stats,
+                    fingerprint: fingerprint((5u8, first, sequence(0, &children))),
+                    fence: None,
                     outline: start..outline.len(),
                     children,
                     code_lines: None,
@@ -184,12 +247,12 @@ impl Metadata {
             }
             Item::Table { columns, rows } => {
                 let mut stats = Stats::default();
-                let children = (0..=rows.len())
+                let children: Vec<_> = (0..=rows.len())
                     .map(|row| {
                         path.push(row as u32);
                         let row_start = outline.len();
                         let mut row_stats = Stats::default();
-                        let cells = columns
+                        let cells: Vec<_> = columns
                             .iter()
                             .enumerate()
                             .map(|(column, header)| {
@@ -213,6 +276,8 @@ impl Metadata {
                         stats.vertical(row_stats);
                         Self {
                             stats: row_stats,
+                            fingerprint: sequence(1, &cells),
+                            fence: None,
                             outline: row_start..outline.len(),
                             children: cells,
                             code_lines: None,
@@ -220,8 +285,16 @@ impl Metadata {
                     })
                     .collect();
                 stats.nodes = stats.nodes.saturating_add(1);
+                let mut hasher = cagents_ui_kit::fingerprint::hasher();
+                (6u8, columns.len()).hash(&mut hasher);
+                for column in columns {
+                    std::mem::discriminant(&column.alignment).hash(&mut hasher);
+                }
+                sequence(0, &children).hash(&mut hasher);
                 Self {
                     stats,
+                    fingerprint: hasher.finish(),
+                    fence: None,
                     outline: start..outline.len(),
                     children,
                     code_lines: None,
@@ -231,7 +304,7 @@ impl Metadata {
                 url,
                 title,
                 title_text,
-                ..
+                alt,
             } => {
                 // The alternative text is drawn as no text of its own: it
                 // names the preview or its link. The title is a caption.
@@ -241,19 +314,29 @@ impl Metadata {
                 let caption = if title.is_empty() {
                     Self::default()
                 } else {
-                    Self::text(title_text.len(), path, outline)
+                    Self::text(
+                        title_text.len(),
+                        text_fingerprint(0u8, title_text),
+                        path,
+                        outline,
+                    )
                 };
                 path.pop();
                 stats.vertical(caption.stats);
-                children.push(caption);
                 if image_preview::previewed(url) {
                     stats.previews = stats.previews.saturating_add(1);
                 } else {
                     stats.prose_rows = stats.prose_rows.saturating_add(1);
                 }
                 stats.nodes = stats.nodes.saturating_add(1);
+                let mut hasher = cagents_ui_kit::fingerprint::hasher();
+                (7u8, url, title, caption.fingerprint).hash(&mut hasher);
+                alt.fingerprint(&mut hasher);
+                children.push(caption);
                 Self {
                     stats,
+                    fingerprint: hasher.finish(),
+                    fence: None,
                     outline: start..outline.len(),
                     children,
                     code_lines: None,
@@ -266,6 +349,8 @@ impl Metadata {
                     blocks: 1,
                     ..Stats::default()
                 },
+                fingerprint: fingerprint(8u8),
+                fence: None,
                 outline: start..start,
                 children: vec![],
                 code_lines: None,
@@ -391,6 +476,34 @@ impl Document {
     pub fn stats(&self, path: &[u32]) -> Stats {
         self.metadata(path)
             .map_or_else(Stats::default, |metadata| metadata.stats)
+    }
+    /// A hash of everything the node at `path` draws, computed with the
+    /// document off the UI thread. It is the same for the same content in
+    /// any revision of the document, whatever changed elsewhere in it.
+    pub fn fingerprint(&self, path: &[u32]) -> u64 {
+        self.metadata(path)
+            .map_or(0, |metadata| metadata.fingerprint)
+    }
+    /// The [`syntax_fences::fence_key`]s of the fenced blocks under `path`,
+    /// in document order: what finds their highlighting, which the
+    /// [fingerprint](Self::fingerprint) does not hold.
+    pub fn fences(&self, path: &[u32], mut visit: impl FnMut(u64)) {
+        fn walk(metadata: &Metadata, visit: &mut impl FnMut(u64)) {
+            if let Some(fence) = metadata.fence {
+                visit(fence);
+            }
+            for child in &metadata.children {
+                // A fenced block counts at least one code row.
+                if child.stats.code_rows > 0 {
+                    walk(child, visit);
+                }
+            }
+        }
+        if let Some(metadata) = self.metadata(path)
+            && metadata.stats.code_rows > 0
+        {
+            walk(metadata, &mut visit);
+        }
     }
     pub fn code_lines(&self, path: &[u32]) -> Option<virtualized::LineRanges> {
         self.metadata(path)?.code_lines.clone()
@@ -586,6 +699,73 @@ mod tests {
             "large composite estimates prevent each nested initial window mounting its complete tree"
         );
         assert!(data.metadata.stats.estimate(settings).is_finite());
+    }
+    /// A streaming answer grows its last block. Every block before it keeps
+    /// its fingerprint, so it is not built, laid out or diffed again, while
+    /// a block whose drawing changes, its text or a reference it resolves,
+    /// gets a new one.
+    #[test]
+    fn appending_to_the_last_block_keeps_every_earlier_fingerprint() {
+        let fingerprints = |content: &markdown::Content| {
+            let document = Document::snapshot(content, drop);
+            (0..document.items().len() as u32)
+                .map(|index| document.fingerprint(&[index]))
+                .collect::<Vec<_>>()
+        };
+        let head = "# Plan\n\nSee [the docs][docs] first.\n\n- [ ] one\n- [x] two\n\n\
+                    > quoted **text**\n\n| a | b |\n| - | -: |\n| 1 | 2 |\n\n\
+                    ```rust\nfn main() {}\n```\n\n![alt](https://example.test/i.png \"t\")\n\n---\n\n";
+        let mut content = markdown::Content::parse(&format!("{head}The last paragraph"));
+        let before = fingerprints(&content);
+        assert_eq!(before.len(), 9, "one block per kind: {before:?}");
+        assert_eq!(
+            before
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            before.len(),
+            "blocks with different content have different fingerprints"
+        );
+        content.push_str(" grows by a few more words");
+        let after = fingerprints(&content);
+        assert_eq!(after.len(), before.len());
+        assert_eq!(
+            after[..8],
+            before[..8],
+            "appending to the last paragraph keeps the earlier blocks' keys"
+        );
+        assert_ne!(after[8], before[8], "the grown paragraph is keyed anew");
+        assert_eq!(
+            before,
+            fingerprints(&markdown::Content::parse(&format!(
+                "{head}The last paragraph"
+            ))),
+            "the same text fingerprints alike in another parse"
+        );
+
+        // A definition arriving later changes what an earlier link resolves
+        // to, so the paragraph that links is keyed anew; the rest are not.
+        content.push_str("\n\n[docs]: https://example.test/docs\n");
+        let defined = fingerprints(&content);
+        assert_ne!(defined[1], before[1], "the resolved link is drawn anew");
+        assert_eq!(defined[0], before[0]);
+        assert_eq!(defined[2..8], before[2..8]);
+
+        // Checking a task, or changing a fence, changes only its own block.
+        let checked = fingerprints(&markdown::Content::parse(&format!(
+            "{}The last paragraph",
+            head.replace("- [ ] one", "- [x] one")
+        )));
+        assert_ne!(checked[2], before[2]);
+        assert_eq!(checked[..2], before[..2]);
+        assert_eq!(checked[3..], before[3..]);
+        let fenced = fingerprints(&markdown::Content::parse(&format!(
+            "{}The last paragraph",
+            head.replace("fn main() {}", "fn main() { }")
+        )));
+        assert_ne!(fenced[5], before[5]);
+        assert_eq!(fenced[..5], before[..5]);
+        assert_eq!(fenced[6..], before[6..]);
     }
     #[test]
     fn composite_rows_share_one_outline_binding_per_namespace() {

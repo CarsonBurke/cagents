@@ -116,31 +116,8 @@ fn save_checked(
     active: impl Fn() -> Result<(), String>,
 ) -> Result<crate::chat::Attachment, StagingError> {
     active().map_err(StagingError::Refused)?;
-    if image.oversized {
-        return Err(StagingError::Refused(
-            "Clipboard image exceeds the 32 MiB size limit.".into(),
-        ));
-    }
     let max_bytes = max_bytes.min(MAX_CLIPBOARD_IMAGE_BYTES);
-    let expected = match image.mime.as_str() {
-        "image/png" => image::ImageFormat::Png,
-        "image/jpeg" => image::ImageFormat::Jpeg,
-        "image/webp" => image::ImageFormat::WebP,
-        "image/gif" => image::ImageFormat::Gif,
-        _ => {
-            return Err(StagingError::Refused(
-                "Unsupported clipboard image type".into(),
-            ));
-        }
-    };
-    let actual = super::image_decode::validate_attachment(&image.bytes, max_bytes)
-        .map_err(StagingError::Refused)?;
-    if actual != expected {
-        return Err(StagingError::Refused(
-            "Clipboard image data does not match its image type.".into(),
-        ));
-    }
-    let extension = extension(actual).map_err(StagingError::Refused)?;
+    let extension = checked_extension(&image, max_bytes).map_err(StagingError::Refused)?;
     active().map_err(StagingError::Refused)?;
     publish(
         &image.bytes,
@@ -151,6 +128,81 @@ fn save_checked(
         progress,
         &active,
     )
+}
+
+/// The file extension for a clipboard image no larger than `max_bytes` whose
+/// bytes decode as the type the clipboard offered them as.
+fn checked_extension(image: &Image, max_bytes: u64) -> Result<&'static str, String> {
+    if image.oversized {
+        return Err("Clipboard image exceeds the 32 MiB size limit.".into());
+    }
+    let expected = match image.mime.as_str() {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/webp" => image::ImageFormat::WebP,
+        "image/gif" => image::ImageFormat::Gif,
+        _ => return Err("Unsupported clipboard image type".into()),
+    };
+    let actual = super::image_decode::validate_attachment(&image.bytes, max_bytes)?;
+    if actual != expected {
+        return Err("Clipboard image data does not match its image type.".into());
+    }
+    extension(actual)
+}
+
+/// The size rule a device holds a file sent for its terminal to: a
+/// terminal's program reads the file by its path, as Codex does, so only the
+/// device's upload store limits it.
+const TERMINAL_UPLOAD_RULE: crate::agent::Provider = crate::agent::Provider::Codex;
+
+/// Keeps a clipboard image pasted into a terminal where the terminal's shell
+/// runs, and answers its path there, for the paste to name: in this
+/// computer's paste cache, or in a device window in the device's upload
+/// store. Both keep a paste for 30 days, long enough for any prompt that names
+/// it to be read.
+pub fn stage_for_terminal(image: &Image) -> Result<PathBuf, String> {
+    let extension = checked_extension(image, MAX_CLIPBOARD_IMAGE_BYTES)?;
+    let directory =
+        cache_directory().ok_or("This computer has no cache folder to keep a pasted image in.")?;
+    crate::secure_file::prepare_private_directory(directory)
+        .map_err(|error| format!("Cannot prepare {}: {error}", directory.display()))?;
+    prune_cache();
+    let path = directory.join(format!("paste-{}.{extension}", uuid::Uuid::new_v4()));
+    write_new_private(&path, &image.bytes)
+        .map_err(|error| format!("Cannot keep the pasted image: {error}"))?;
+    if !crate::device::is_remote() {
+        return Ok(path);
+    }
+    let sent = send_for_terminal(&path);
+    // The device keeps its own copy, and this one was only the way there.
+    let _ = fs::remove_file(&path);
+    sent
+}
+
+/// Sends a file on this computer to a device window's device for its
+/// terminal to read, and answers the path the device keeps it at.
+pub fn send_for_terminal(path: &Path) -> Result<PathBuf, String> {
+    crate::device_service::file_upload::send(path, TERMINAL_UPLOAD_RULE, |_| Ok(()), &|| Ok(()))
+        .map(|attachment| attachment.path)
+        .map_err(|error| match error {
+            crate::device_service::image_upload::SendError::Refused(message)
+            | crate::device_service::image_upload::SendError::Failed(message) => message,
+        })
+}
+
+fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
 /// Keeps a validated image where its conversation runs: in this computer's
@@ -400,6 +452,28 @@ mod tests {
                 1
             );
         });
+    }
+
+    #[test]
+    fn a_terminal_paste_keeps_a_private_copy_named_for_its_type() {
+        crate::chat::attachment_assets::with_test_image(|existing| {
+            use std::os::unix::fs::PermissionsExt;
+            let bytes = std::fs::read(&existing.path).unwrap();
+            let image = Image::try_from((bytes.clone(), "image/png".into())).unwrap();
+            let path = stage_for_terminal(&image).unwrap();
+            assert!(is_pasted(&path), "{}", path.display());
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            // A second paste of the same image is a copy of its own.
+            let again = stage_for_terminal(&image).unwrap();
+            assert_ne!(again, path);
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_file(again).unwrap();
+        });
+        let mislabeled = Image::try_from((b"plain text".to_vec(), "image/png".into())).unwrap();
+        assert!(stage_for_terminal(&mislabeled).is_err());
     }
 
     #[test]

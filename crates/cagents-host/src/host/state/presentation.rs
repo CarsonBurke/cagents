@@ -1,15 +1,28 @@
 //! Per-attachment presentation. No observer can scroll another client's view.
 use super::*;
+use crate::terminal::ViewportAnchor;
 
 #[derive(Default)]
 pub(super) struct Viewport {
     pub epoch: u64,
-    pub offset: Option<u64>,
+    pub anchor: Option<Arc<ViewportAnchor>>,
     pub size: Option<crate::terminal::TerminalSize>,
     pub focused: bool,
     pub source_generation: u64,
     pub revision: u64,
+    /// The worker generation of the capture this viewport was last sent.
     pub acknowledged_source: u64,
+    /// The newest presentation revision the subscriber acknowledged drawing.
+    pub acknowledged: u64,
+    /// Whether a redraw skipped this subscriber because it had not yet
+    /// acknowledged the frame it was last sent. Its acknowledgement brings it
+    /// the current screen.
+    pub owed: bool,
+    /// Whether the subscriber attached with no grid and has acknowledged
+    /// nothing since. Its client may still carry the acknowledgement mark of
+    /// an attachment this daemon never saw, as one to a daemon that has since
+    /// restarted: see [`HostState::adopt_acknowledgement_floor`].
+    pub fresh: bool,
 }
 impl Viewport {
     /// Numbers a new presentation of `source`, always above the last one.
@@ -79,10 +92,18 @@ impl HostState {
         id: TerminalId,
         after: u64,
     ) {
-        // Replay suppression carries no finite client cursor. Rebase above
-        // both departed views and still-connected views: the replacement
-        // connection can attach before the old socket unregisters.
-        let after = if after == crate::terminal_ipc::SUPPRESS_GRID_REPLAY {
+        // Replay suppression carries no finite client cursor, and a client
+        // with no grid (cursor 0) may still carry the acknowledgement
+        // watermark of an earlier attachment. Rebase above both departed
+        // views and still-connected views: the replacement connection can
+        // attach before the old socket unregisters. Numbered below that
+        // watermark, the client would acknowledge none of its frames, and a
+        // redraw sends nothing more to a subscriber that has not. A daemon
+        // that restarted retained no watermark; the client's first
+        // acknowledgement sets the floor instead (see
+        // `adopt_acknowledgement_floor`).
+        let fresh = after == 0 || after == crate::terminal_ipc::SUPPRESS_GRID_REPLAY;
+        let after = if fresh {
             let retained = self
                 .terminals
                 .get(&id)
@@ -98,6 +119,7 @@ impl HostState {
         };
         let view = self.viewport_mut(client, id);
         view.revision = view.revision.max(after.saturating_add(1));
+        view.fresh = fresh;
     }
     pub(super) fn retain_presentation_watermark(&mut self, client: ClientId, id: TerminalId) {
         if let Some(view) = self.subscriptions.viewports.get(&(client, id))
@@ -117,18 +139,18 @@ impl HostState {
         let view = self.viewport_mut(client, id);
         let rows = view.size.map_or(snapshot.rows, |size| size.rows);
         let maximum = snapshot.scroll.total.saturating_sub(u64::from(rows));
-        let current = view.offset.unwrap_or(maximum).min(maximum);
-        view.offset = match scroll {
+        view.anchor = match scroll {
             crate::terminal::ipc::TerminalScroll::Bottom => None,
-            crate::terminal::ipc::TerminalScroll::Top => Some(0),
-            crate::terminal::ipc::TerminalScroll::Row(row) => Some(row.min(maximum)),
-            crate::terminal::ipc::TerminalScroll::Lines(delta) if delta < 0 => {
-                Some(current.saturating_sub(delta.unsigned_abs()))
+            crate::terminal::ipc::TerminalScroll::Top => Some(ViewportAnchor::new(0)),
+            crate::terminal::ipc::TerminalScroll::Row(row) => {
+                Some(ViewportAnchor::new(row.min(maximum)))
             }
-            crate::terminal::ipc::TerminalScroll::Lines(delta) => {
-                Some(current.saturating_add(delta as u64).min(maximum))
-            }
-        };
+            crate::terminal::ipc::TerminalScroll::Lines(delta) => Some(match &view.anchor {
+                Some(anchor) => anchor.scroll_by(delta, maximum),
+                None => ViewportAnchor::new(maximum.saturating_add_signed(delta).min(maximum)),
+            }),
+        }
+        .map(Arc::new);
         self.viewport_changed(client, id, snapshot.generation);
         self.notify_viewport(client, id);
         Ok(())
@@ -250,6 +272,115 @@ impl HostState {
             0
         }
     }
+    /// Records that `client` drew `generation`, in one hold: the worker
+    /// generation whose capture credit it returns, and whether the subscriber
+    /// is owed the screen a redraw withheld from it meanwhile.
+    pub(in crate::host) fn acknowledge_redraw(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        generation: u64,
+    ) -> Result<RedrawAcknowledgement, ProtocolError> {
+        self.attached_terminal(client, id)?;
+        if let Some(in_flight) = self.adopt_acknowledgement_floor(client, id, generation) {
+            // The frame in flight returns its credit, and the subscriber is
+            // owed the current screen, numbered above its floor and full:
+            // what it holds is unknown here.
+            let handle = self.redraw_ack_handle(client, id, in_flight)?;
+            let source = self.redraw_source(client, id, in_flight);
+            if let Some(view) = self.subscriptions.viewports.get_mut(&(client, id)) {
+                view.acknowledged = view.acknowledged.max(in_flight);
+                view.owed = false;
+            }
+            return Ok(RedrawAcknowledgement {
+                handle,
+                source,
+                owed: true,
+            });
+        }
+        let handle = self.redraw_ack_handle(client, id, generation)?;
+        let source = self.redraw_source(client, id, generation);
+        let sent = self.subscriptions.sent.get_mut(&(client, id)).map(|sent| {
+            // The subscriber drew this frame, so it holds it: a delta
+            // against it is safe even if it was a snapshot reply its
+            // connection queued after the lock. Only an acknowledgement
+            // that follows the recording says so; one of an equal number
+            // from before, such as of the screen a hibernated view gave
+            // up, does not.
+            if generation >= sent.snapshot.generation {
+                sent.queued = true;
+            }
+            sent.snapshot.generation
+        });
+        let owed = self
+            .subscriptions
+            .viewports
+            .get_mut(&(client, id))
+            .is_some_and(|view| {
+                view.acknowledged = view.acknowledged.max(generation);
+                // An acknowledgement of an older frame still leaves the last
+                // one in flight; the subscriber stays owed until it draws it.
+                sent.is_none_or(|sent| sent <= view.acknowledged) && std::mem::take(&mut view.owed)
+            });
+        Ok(RedrawAcknowledgement {
+            handle,
+            source,
+            owed,
+        })
+    }
+    /// A subscriber that attached with no grid starts with fresh
+    /// acknowledgement state here, but its client keeps the highest
+    /// generation it ever acknowledged, and acknowledges again only once it
+    /// draws a higher one. A daemon that restarted since, and so retained no
+    /// watermark for the terminal, numbers its frames from the bottom again:
+    /// the client's first acknowledgement then names a generation this
+    /// daemon never published, and it would acknowledge nothing more until
+    /// the frames passed its old mark, receiving none meanwhile.
+    ///
+    /// So an acknowledgement above anything published here is taken as the
+    /// client's floor: frames after it are numbered above it. The view stays
+    /// fresh until an acknowledgement of what it was sent is accepted, since
+    /// a client whose UI had not drawn its newest frame when the daemon went
+    /// away holds a generation above its mark, and acknowledges it later.
+    ///
+    /// Returns the generation of the frame in flight, which the client drops
+    /// as below its own and never acknowledges, when the floor was adopted.
+    /// What the subscriber holds is unknown, so the next frame is full.
+    fn adopt_acknowledgement_floor(
+        &mut self,
+        client: ClientId,
+        id: TerminalId,
+        generation: u64,
+    ) -> Option<u64> {
+        let Subscriptions {
+            viewports, sent, ..
+        } = &mut self.subscriptions;
+        let view = viewports.get_mut(&(client, id))?;
+        if !view.fresh {
+            return None;
+        }
+        if generation <= view.revision {
+            // Only an acknowledgement of what this daemon sent the client
+            // ends the floor. A view numbered above the other subscribers'
+            // can also cover the client's old mark, below a frame it holds.
+            if sent
+                .get(&(client, id))
+                .is_some_and(|sent| generation >= sent.snapshot.generation)
+            {
+                view.fresh = false;
+            }
+            return None;
+        }
+        // Numbering stays clear of the replay-suppression cursor.
+        if generation >= crate::terminal_ipc::SUPPRESS_GRID_REPLAY - 1 {
+            return None;
+        }
+        view.revision = generation + 1;
+        Some(sent.get_mut(&(client, id)).map_or(0, |sent| {
+            sent.queued = false;
+            sent.snapshot.generation
+        }))
+    }
     fn notify_viewport(&mut self, client: ClientId, id: TerminalId) {
         let generation = self.presentation_revision(client, id);
         if let Some(delivery) = self.clients.get(&client) {
@@ -262,6 +393,16 @@ impl HostState {
             ));
         }
     }
+}
+
+/// What one `AcknowledgeRedraw` settled under the host lock, to act on after
+/// releasing it.
+pub(in crate::host) struct RedrawAcknowledgement {
+    pub handle: TerminalHandle,
+    /// The worker generation whose capture credit this returns, or 0.
+    pub source: u64,
+    /// Whether to send the subscriber the screen it was skipped for.
+    pub owed: bool,
 }
 
 /// Validates a capture taken outside the lock, once the lock is held again.
@@ -307,7 +448,7 @@ pub(in crate::host) fn snapshot(
     after: u64,
 ) -> Result<Option<TerminalSnapshot>, ProtocolError> {
     for _ in 0..4 {
-        let (handle, offset, rows, epoch, shown, share_rows, gate, requested_base) = {
+        let (handle, anchor, rows, epoch, shown, share_rows, gate, requested_base) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             let handle = state.history_handle(client, id)?;
             let revision = state.presentation_revision(client, id);
@@ -326,7 +467,7 @@ pub(in crate::host) fn snapshot(
             let share_rows = visible.next().is_some();
             (
                 handle.clone(),
-                view.offset,
+                view.anchor.clone(),
                 view.size.map(|size| size.rows),
                 view.epoch,
                 shown,
@@ -342,7 +483,7 @@ pub(in crate::host) fn snapshot(
         // Queue the read as terminal I/O, so no read enters a worker while an
         // exclusive request holds the gate; wait for its frame outside it.
         let captured = handle
-            .viewport_snapshot_admitted(offset, rows, shown, share_rows, || gate.terminal_io())
+            .viewport_snapshot_admitted(anchor, rows, shown, share_rows, || gate.terminal_io())
             .map_err(|message| {
                 ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
             })?;
@@ -480,6 +621,12 @@ mod tests {
         )
     }
     fn fixture_with(script: &str) -> (SharedHost, TerminalHandle, TerminalId, tempfile::TempDir) {
+        fixture_with_config(script, TerminalConfig::default())
+    }
+    fn fixture_with_config(
+        script: &str,
+        config: TerminalConfig,
+    ) -> (SharedHost, TerminalHandle, TerminalId, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let recipe = LaunchRecipe {
             program: "/bin/sh".into(),
@@ -502,8 +649,7 @@ mod tests {
             },
         };
         let id = session.id;
-        let handle =
-            TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+        let handle = TerminalHandle::spawn(session.clone(), config, |_| {}).unwrap();
         let mut state = HostState::new(HostSessionProof {
             host_session_id: HostSessionId::new("view-test"),
             boot_id: BootId::new("boot"),
@@ -538,6 +684,98 @@ mod tests {
             id,
             directory,
         )
+    }
+
+    #[test]
+    fn scrolled_clients_keep_their_rows_when_scrollback_prunes() {
+        use crate::terminal::ipc::TerminalScroll;
+        use cagents_terminal_client::apply_snapshot;
+
+        let (host, handle, id, _dir) = fixture_with_config(
+            r#"stty -echo
+               i=1
+               while [ "$i" -le 5600 ]; do printf 'ROW-%05d\n' "$i"; i=$((i+1)); done
+               printf 'READY\n'
+               while IFS= read -r phase; do
+                   stop=$((i+48))
+                   while [ "$i" -lt "$stop" ]; do printf 'ROW-%05d\n' "$i"; i=$((i+1)); done
+                   printf 'PHASE-%s\n' "$phase"
+               done"#,
+            TerminalConfig {
+                max_scrollback_bytes: 2 * 1024 * 1024,
+                ..TerminalConfig::default()
+            },
+        );
+        let wait_for_line = |expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let live = handle.snapshot();
+                if live.lines.iter().any(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                        .trim_end()
+                        == expected
+                }) {
+                    return live;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "terminal did not print {expected}"
+                );
+                handle.acknowledge_redraw(live.generation);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let ready = wait_for_line("READY");
+        assert!(ready.scroll.total < 5602, "fixture must fill scrollback");
+        let start = ready.scroll.max_offset().checked_sub(80).unwrap();
+        {
+            let mut state = host.lock().unwrap();
+            for client in [1, 2] {
+                state
+                    .scroll_client(client, id, TerminalScroll::Row(start))
+                    .unwrap();
+            }
+        }
+        let read = |client| {
+            apply_snapshot(snapshot(&host, client, id, 0).unwrap().unwrap(), None).unwrap()
+        };
+        let before = read(1);
+        assert_eq!(read(2).lines, before.lines);
+
+        let mut previous_total = ready.scroll.total;
+        let mut pruned = false;
+        for phase in 1..=30 {
+            handle.input(format!("{phase}\n").into_bytes()).unwrap();
+            let live = wait_for_line(&format!("PHASE-{phase}"));
+            if live.scroll.total < previous_total {
+                pruned = true;
+                break;
+            }
+            previous_total = live.scroll.total;
+        }
+        assert!(pruned, "fixture must evict a scrollback page");
+
+        let after = read(1);
+        assert!(after.scroll.offset < before.scroll.offset);
+        assert_eq!(after.lines, before.lines);
+        {
+            let mut state = host.lock().unwrap();
+            // This client still has the pre-prune presentation. Two wheel
+            // events must continue from its pinned row before the next read.
+            state
+                .scroll_client(2, id, TerminalScroll::Lines(1))
+                .unwrap();
+            state
+                .scroll_client(2, id, TerminalScroll::Lines(2))
+                .unwrap();
+        }
+        let moved = read(2);
+        assert_eq!(moved.scroll.offset, after.scroll.offset + 3);
+        assert_eq!(moved.lines[..moved.lines.len() - 3], before.lines[3..]);
+        handle.shutdown().unwrap();
     }
     #[test]
     fn scrolling_one_client_does_not_move_another_or_the_parser_viewport() {

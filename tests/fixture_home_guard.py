@@ -141,8 +141,10 @@ EXTERNAL_GUARDED = {
     "courier-receipt-lock.py": "NewWriterContracts",
     "stale-chat-copy.py": "NewWriterContracts",
     "pull-request-reference-scope.py": "NewWriterContracts",
+    "pull-request-reference-table.py": "NewWriterContracts",
     "offline-review-cache.py": "NewWriterContracts and tests/offline_review_cache_fixture.py",
     "work-board-projects.py": "NewWriterContracts and tests/work_board_projects_fixture.py",
+    "device-files-large.py": "NewWriterContracts",
     "account-history.py": "tests/account_history_fixture.py",
     "work-board.py": "NewWriterContracts",
     "image-gallery-scene.sh": "NewWriterContracts",
@@ -1425,7 +1427,9 @@ class NewWriterContracts(Home):
 
     def test_fixture_seeders_refuse_an_unmarked_fixture(self):
         for script in ("work-board.py", "work-board-projects.py", "offline-review-cache.py",
-                       "stale-chat-copy.py", "pull-request-reference-scope.py"):
+                       "device-files-large.py",
+                       "stale-chat-copy.py", "pull-request-reference-scope.py",
+                       "pull-request-reference-table.py"):
             with self.subTest(script=script):
                 args = ["Example"] if script == "stale-chat-copy.py" else []
                 self.assert_untouched([sys.executable, "-I", str(FIXTURES / script), *args],

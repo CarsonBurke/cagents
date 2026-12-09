@@ -176,6 +176,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.scroll_memory.cancel_history_wheel();
         runtime.find_navigation.cancel_navigation();
         let intent = runtime.find_navigation.guard();
         let expiry = intent.clone();

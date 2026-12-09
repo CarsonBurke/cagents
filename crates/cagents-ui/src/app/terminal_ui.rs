@@ -1044,13 +1044,23 @@ impl Cagents {
                 self.terminal_context = None;
                 let terminal = handle.terminal_id();
                 let execution = handle.execution_instance();
-                return iced::clipboard::read().and_then(move |text| {
-                    cosmic::task::message(Message::TerminalFind(Action::ClipboardPasteRead {
-                        card,
-                        terminal,
-                        execution,
-                        text,
-                    }))
+                return iced::clipboard::read().map(move |text| {
+                    cosmic::Action::App(match text {
+                        Some(text) => Message::TerminalFind(Action::ClipboardPasteRead {
+                            card,
+                            terminal,
+                            execution,
+                            text,
+                        }),
+                        // As the terminal's own paste does, a clipboard with
+                        // no text is looked at for an image.
+                        None => {
+                            Message::TerminalTransfer(super::terminal_transfer::Action::Requested(
+                                card,
+                                cagents_ui_terminal::ImagePaste::WithoutText,
+                            ))
+                        }
+                    })
                 });
             }
             Action::Paste(_, text) => {
@@ -1300,10 +1310,15 @@ impl Cagents {
             widget::row::with_children(vec![
                 input,
                 widget::text(count).into(),
-                crate::ui_controls::button::quiet("Aa")
-                    .instead("Aa ✓", find.case_sensitive)
-                    .on_press(message(Action::Case(card)))
-                    .into(),
+                // The match-case option the editor's find bar and worktree
+                // search draw.
+                crate::interaction::tooltip(
+                    crate::ui_controls::field::checkbox(find.case_sensitive)
+                        .label("Aa")
+                        .name("Match case")
+                        .on_toggle(move |_| message(Action::Case(card))),
+                    "Match case",
+                ),
                 crate::ui_controls::icon_button(
                     Icon::ChevronUp,
                     crate::interaction::find_tips::previous(),

@@ -29,7 +29,10 @@ use serde::{Deserialize, Serialize};
 
 pub use super::observations::{Catalog, CatalogObservation, Entry};
 
-use super::{Identity, codex, history, resets::may_act_for, schedule::CLOCK_SLACK};
+use super::{
+    Account, AccountId, Identity, codex, history, login_history, resets::may_act_for,
+    schedule::CLOCK_SLACK,
+};
 use crate::{agent::Provider, chat::Model};
 
 const FILE_NAME: &str = "account-usage.json";
@@ -279,6 +282,9 @@ struct Document {
     /// for [`super::history`]. Never written.
     #[serde(skip)]
     observed: BTreeSet<String>,
+    /// Whether the published observation replaced the usage entry itself.
+    #[serde(skip)]
+    replaced_entry: bool,
     /// Evidence from complete Antigravity reports and their own sessions.
     /// Earlier caches have usage figures but no evidence of completeness.
     #[serde(
@@ -395,6 +401,7 @@ impl Document {
         }
         self.complete_antigravity_quota.remove(key);
         self.entries.insert(key.to_owned(), entry);
+        self.replaced_entry = true;
         self.observed.insert(key.to_owned());
         true
     }
@@ -578,18 +585,31 @@ fn readable_catalogs<'de, D: serde::Deserializer<'de>>(
 #[derive(Debug, Clone)]
 pub struct Cache {
     directory: PathBuf,
+    login_history_dir: PathBuf,
+}
+
+/// Keeps the logical account and its provider home reserved until publication.
+pub(super) struct ProbeLock {
+    _account: crate::instance::OwnedLock,
+    _home: Option<crate::instance::OwnedLock>,
 }
 
 impl Cache {
     /// The cache of the running installation, or `None` where the platform
     /// offers no cache directory.
     pub fn installation() -> Option<Self> {
-        crate::instance::project_dirs().map(|dirs| Self::at(dirs.cache_dir()))
+        let dirs = crate::instance::project_dirs()?;
+        Some(Self {
+            directory: dirs.cache_dir().to_owned(),
+            login_history_dir: login_history::at(dirs.data_dir()),
+        })
     }
 
     pub fn at(directory: impl Into<PathBuf>) -> Self {
+        let directory = directory.into();
         Self {
-            directory: directory.into(),
+            login_history_dir: login_history::at(&directory),
+            directory,
         }
     }
 
@@ -646,6 +666,16 @@ impl Cache {
         self.store_observed(key, entry, None)
     }
 
+    /// Publishes a live usage observation with its account's local diagnostic ID.
+    pub fn store_account(&self, account: &Account, entry: Entry) -> io::Result<()> {
+        let Some(key) = account.cache_key() else {
+            return Ok(());
+        };
+        self.publish_for(Some((&key, &account.id())), |document, now| {
+            document.record_entry(&key, entry, None, now)
+        })
+    }
+
     /// [`Cache::store`], remembering the `fingerprint` of what the entry's
     /// answer depended on, for [`Cache::unchanged`]. An entry stored without
     /// one forgets any earlier one.
@@ -666,10 +696,13 @@ impl Cache {
         key: &str,
         entry: Entry,
         fingerprint: Option<String>,
-        provider: Provider,
+        account: &Account,
         catalog: Option<CatalogObservation>,
         complete_antigravity_quota: Option<CompleteAntigravityQuota>,
     ) {
+        let account_id = account.id();
+        let diagnostics = Some((key, &account_id));
+        let provider = account.provider;
         let observed_at = entry.snapshot.observed_at;
         let record_entry = |document: &mut Document, entry: Entry, fingerprint, now| {
             let changed = document.record_entry(key, entry, fingerprint, now);
@@ -688,16 +721,20 @@ impl Cache {
             changed
         };
         let Some(catalog) = catalog else {
-            let _ = self.publish(|document, now| record_entry(document, entry, fingerprint, now));
+            let _ = self.publish_for(diagnostics, |document, now| {
+                record_entry(document, entry, fingerprint, now)
+            });
             return;
         };
-        let result = self.publish(|document, now| {
+        let result = self.publish_for(diagnostics, |document, now| {
             let entry_changed = record_entry(document, entry.clone(), fingerprint.clone(), now);
             let catalog_changed = document.record_catalog(provider, catalog.clone(), now);
             entry_changed || catalog_changed
         });
         if result.is_err() {
-            let _ = self.publish(|document, now| record_entry(document, entry, fingerprint, now));
+            let _ = self.publish_for(diagnostics, |document, now| {
+                record_entry(document, entry, fingerprint, now)
+            });
             let _ = self.store_catalog(provider, catalog);
         }
     }
@@ -860,9 +897,24 @@ impl Cache {
     }
 
     fn publish(&self, record: impl FnOnce(&mut Document, u64) -> bool) -> io::Result<()> {
+        self.publish_for(None, record)
+    }
+
+    fn publish_for(
+        &self,
+        account: Option<(&str, &AccountId)>,
+        record: impl FnOnce(&mut Document, u64) -> bool,
+    ) -> io::Result<()> {
         crate::secure_file::prepare_private_directory(&self.directory)?;
         let _lock = self.lock(libc::LOCK_EX)?;
         let mut document = read_document(&self.path()).unwrap_or_default();
+        let previous = account.and_then(|(key, _)| {
+            let entry = document.entries.get(key)?;
+            Some((
+                entry.snapshot.observed_at,
+                login_history::login_state(entry)?,
+            ))
+        });
         // Read after acquiring the lock: waiting to publish can outlast
         // CLOCK_SLACK without a clock rollback having occurred.
         let now = crate::chat::now_ms()
@@ -871,6 +923,14 @@ impl Cache {
             document.version = VERSION;
             self.write(&document)?;
             self.record_history(&document, now);
+            if document.replaced_entry
+                && let Some((key, id)) = account
+                && let Some(entry) = document.entries.get(key)
+                && let Err(error) =
+                    login_history::record(&self.login_history_dir, key, id, previous, entry, now)
+            {
+                tracing::debug!(%error, "account sign-in history could not be kept");
+            }
         }
         Ok(())
     }
@@ -1128,6 +1188,37 @@ impl Cache {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// Also excludes differently registered accounts sharing one provider home.
+    /// Keep the logical lock for peers that still use it and homes without a key.
+    pub(super) fn try_account_probe_lock(
+        &self,
+        account: &super::Account,
+        home_key: Option<&str>,
+    ) -> io::Result<Option<ProbeLock>> {
+        use sha2::{Digest, Sha256};
+
+        let Some(account) = self.try_probe_lock(&account.lock_name())? else {
+            return Ok(None);
+        };
+        let home = if let Some(key) = home_key {
+            let name = format!("home-{:x}", Sha256::digest(key));
+            match self.try_probe_lock(&name) {
+                Ok(Some(lock)) => Some(lock),
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    tracing::debug!(%error, "account home probe lock unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Some(ProbeLock {
+            _account: account,
+            _home: home,
+        }))
     }
 
     fn lock(&self, operation: i32) -> io::Result<crate::instance::OwnedLock> {
@@ -1860,7 +1951,7 @@ mod tests {
             key,
             usage,
             fingerprint,
-            Provider::Codex,
+            &Account::system(Provider::Codex),
             Some(models.into()),
             None,
         );
@@ -1886,7 +1977,7 @@ mod tests {
             key,
             usage.clone(),
             Some("current".into()),
-            Provider::Codex,
+            &Account::system(Provider::Codex),
             Some(known.into()),
             None,
         );
@@ -1894,7 +1985,7 @@ mod tests {
             key,
             entry(20, "older usage"),
             Some("older".into()),
-            Provider::Codex,
+            &Account::system(Provider::Codex),
             Some(catalog(40, "model").into()),
             None,
         );
@@ -1909,7 +2000,7 @@ mod tests {
             key,
             usage.clone(),
             Some("newer".into()),
-            Provider::Codex,
+            &Account::system(Provider::Codex),
             Some(catalog(20, "older model").into()),
             None,
         );
@@ -1930,7 +2021,7 @@ mod tests {
             key,
             usage.clone(),
             None,
-            Provider::Codex,
+            &Account::system(Provider::Codex),
             Some(models.into()),
             None,
         );
@@ -1942,7 +2033,7 @@ mod tests {
             key,
             entry(20, &oversized),
             None,
-            Provider::Codex,
+            &Account::system(Provider::Codex),
             Some(models.clone().into()),
             None,
         );

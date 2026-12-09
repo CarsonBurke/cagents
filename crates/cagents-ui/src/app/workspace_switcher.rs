@@ -358,7 +358,16 @@ impl Cagents {
                 self.cancel_workspace_preview();
                 Task::none()
             }
-            keyboard::Key::Named(Named::Enter) => self.commit_workspace_preview(),
+            keyboard::Key::Named(Named::Enter) => {
+                if self.held_key.admits(
+                    event,
+                    held_key::Surface::WorkspaceSwitcher(self.chrome_ui.workspace_preview_since),
+                ) {
+                    self.commit_workspace_preview()
+                } else {
+                    Task::none()
+                }
+            }
             keyboard::Key::Named(Named::Tab) => self.cycle_workspace(
                 if modifiers.shift() {
                     crate::workspace::FocusDirection::Left

@@ -70,9 +70,11 @@ pub struct ModelProject {
 /// the active channel and focused pane remain local to each client.
 ///
 /// A client from before [`CHANNEL_CHECKOUT`] is sent a channel without its
-/// checkout: see the [`Serialize`] implementation below.
+/// checkout, and one from before [`INTERNAL_CHANNELS`] without its mark: see
+/// the [`Serialize`] implementation below.
 ///
 /// [`CHANNEL_CHECKOUT`]: crate::terminal_ipc::CHANNEL_CHECKOUT
+/// [`INTERNAL_CHANNELS`]: crate::terminal_ipc::INTERNAL_CHANNELS
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct ModelChannel {
@@ -96,14 +98,41 @@ pub struct ModelChannel {
     /// worktree of [`Self::repository`]. A recorded path can outlive its worktree.
     #[serde(default)]
     pub checkout: Option<PathBuf>,
+    /// Whether the daemon keeps this channel for an automation's own
+    /// sessions, such as the Permission reviewer's. The person never works
+    /// in it, so windows leave it out of every list of channels. Derived by
+    /// the daemon from the agents placed in the channel; never edited.
+    #[serde(default)]
+    pub internal: bool,
 }
 
 /// As derived, except that a client from before channels had a checkout is
 /// sent the fields it decodes, in its positional order.
 impl Serialize for ModelChannel {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::CHANNEL_CHECKOUT) {
+        if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::INTERNAL_CHANNELS) {
             return Self::serialize(self, serializer);
+        }
+        if !crate::terminal_ipc::encoding_before(crate::terminal_ipc::CHANNEL_CHECKOUT) {
+            #[derive(Serialize)]
+            #[serde(rename = "ModelChannel")]
+            struct BeforeInternal<'a> {
+                id: ChannelId,
+                repository: &'a Path,
+                title: &'a str,
+                title_source: crate::model::ChannelTitleSource,
+                ordinal: u32,
+                checkout: &'a Option<PathBuf>,
+            }
+            return BeforeInternal {
+                id: self.id,
+                repository: &self.repository,
+                title: &self.title,
+                title_source: self.title_source,
+                ordinal: self.ordinal,
+                checkout: &self.checkout,
+            }
+            .serialize(serializer);
         }
         #[derive(Serialize)]
         #[serde(rename = "ModelChannel")]
@@ -597,6 +626,7 @@ impl WorkspaceModel {
                         title: title.clone(),
                         ordinal: PENDING_ORDINAL,
                         checkout: checkout.clone(),
+                        internal: false,
                     });
                 }
             }
@@ -1390,6 +1420,7 @@ mod tests {
             title_source: ChannelTitleSource::Manual,
             ordinal: 3,
             checkout: Some("/repo/worktrees/feature".into()),
+            internal: true,
         };
         #[derive(Deserialize)]
         struct OlderChannel {
@@ -1409,6 +1440,24 @@ mod tests {
             (read.id, read.repository, read.title, read.ordinal),
             (id, channel.repository.clone(), channel.title.clone(), 3)
         );
+        // A client from before channels were marked internal reads the
+        // checkout and nothing after it.
+        #[derive(Deserialize)]
+        struct UnmarkedChannel {
+            _id: ChannelId,
+            _repository: PathBuf,
+            _title: String,
+            _title_source: ChannelTitleSource,
+            _ordinal: u32,
+            checkout: Option<PathBuf>,
+        }
+        let sent = encoding_for(crate::terminal_ipc::INTERNAL_CHANNELS - 1, || {
+            postcard::to_allocvec(&channel)
+        })
+        .unwrap();
+        let (read, rest) = postcard::take_from_bytes::<UnmarkedChannel>(&sent).unwrap();
+        assert!(rest.is_empty(), "the mark isn't sent to it");
+        assert_eq!(read.checkout, channel.checkout);
         let bytes = postcard::to_allocvec(&channel).unwrap();
         assert_eq!(
             postcard::from_bytes::<ModelChannel>(&bytes).unwrap(),

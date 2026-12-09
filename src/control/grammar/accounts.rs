@@ -25,11 +25,22 @@ pub enum AccountCommand {
     )]
     Link {
         /// Provider whose existing home is registered: claude, codex, or agy.
-        #[arg(value_parser = parse_link_provider)]
+        #[arg(value_parser = parse_home_provider)]
         provider: crate::agent::Provider,
         /// Absolute home on the selected device, or one starting with ~/ (quote it).
         #[arg(value_parser = parse_link_home)]
         home: String,
+    },
+    /// Restore a managed home missing from the account list.
+    #[command(
+        after_help = "Checks the selected home's sign-in with its provider CLI and restores it under its original account ID. Use the UUID from the managed home's directory name on the selected device."
+    )]
+    Restore {
+        /// Provider for the managed home.
+        #[arg(value_parser = parse_home_provider)]
+        provider: crate::agent::Provider,
+        /// UUID of the managed home's directory.
+        key: uuid::Uuid,
     },
     /// Choose the selected daemon's account for new conversations.
     Default {
@@ -76,6 +87,15 @@ pub enum AccountCommand {
         #[arg(long)]
         ids: bool,
     },
+    /// Show locally observed sign-in changes and provider processes.
+    #[command(
+        after_help = "Reads this installation's last 32 changes per account. Use account list --ids to look up an ID. The timestamp is when cagents observed the state."
+    )]
+    LoginHistory {
+        /// Limit the history to this account ID, for example claude/system.
+        #[arg(long)]
+        account: Option<crate::account::AccountId>,
+    },
     /// Show each account's plan, usage windows, resets and extra usage in detail.
     #[command(
         after_help = "Inside a cagents session, also shows the caller's context occupancy and account. Reads the selected daemon's last usage readings and probes no provider unless --refresh asks. For one line per account, use account list."
@@ -115,12 +135,12 @@ impl std::str::FromStr for DefaultChoice {
     }
 }
 
-pub fn parse_link_provider(value: &str) -> Result<Provider, String> {
+pub fn parse_home_provider(value: &str) -> Result<Provider, String> {
     let provider = super::agents::parse_provider(value)
         .map_err(|_| "Choose claude, codex, or agy".to_owned())?;
     if !crate::account::Account::PROVIDERS.contains(&provider) {
         return Err(format!(
-            "{} does not support linked homes. Choose claude, codex, or agy",
+            "{} does not support additional account homes. Choose claude, codex, or agy",
             provider.label()
         ));
     }

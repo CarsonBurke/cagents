@@ -2789,7 +2789,10 @@ impl Cagents {
         crosses: bool,
         destination: &crate::workspace_model::ModelChannel,
     ) -> bool {
-        *source != Scope::Channel(destination.id)
+        // An internal channel holds an automation's own sessions; nothing
+        // the person works on moves there.
+        !destination.internal
+            && *source != Scope::Channel(destination.id)
             && (crosses || destination.repository == shown_in)
             && self
                 .workspace_model
@@ -6796,9 +6799,12 @@ impl Cagents {
             _ => return Task::none(),
         };
         // Lightweight panes are ready immediately; terminal/browser engines
-        // continue through their deferred lifecycle hydration above.
-        self.lifecycle
-            .register(pane.id, Exposure::Offscreen, Residency::Hot, Instant::now());
+        // continue through their deferred lifecycle hydration above. A
+        // repository pane's attachment has already registered it.
+        if !matches!(pane.kind, CardKind::Repository(_)) {
+            self.lifecycle
+                .register(pane.id, Exposure::Offscreen, Residency::Hot, Instant::now());
+        }
         self.set_residency(pane.id, Residency::Hot);
         task
     }

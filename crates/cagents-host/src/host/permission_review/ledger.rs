@@ -45,14 +45,13 @@ pub(super) struct Turn {
 /// Whether the reviewer may still answer a prompt it was asked about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Claim {
-    /// It still waits, unchanged, on this turn's answer.
-    Current,
+    /// It still waits, unchanged. Carry its deadline to the delivery step.
+    Current { deadline_ms: u64 },
     /// The person, or the provider, settled or replaced it first.
     Gone,
     /// Its time ran out and it was left for the person.
     Expired,
-    /// It still waits, but its time ran out as this turn's answers were
-    /// being sent: it is left for the person now.
+    /// It still waits, but its time ran out before it was claimed.
     Late,
 }
 
@@ -245,9 +244,13 @@ impl Ledger {
     pub(super) fn claim(&mut self, key: &Key, expected: &chat::Request, now_ms: u64) -> Claim {
         if self.is_current(key, expected) {
             let tracked = self.prompts.remove(key).expect("current");
-            let late = now_ms.saturating_sub(tracked.seen_ms) >= ANSWER_WINDOW_MS;
+            let deadline_ms = tracked.seen_ms.saturating_add(ANSWER_WINDOW_MS);
             self.settled.insert(key.clone(), (tracked.request, now_ms));
-            if late { Claim::Late } else { Claim::Current }
+            if now_ms >= deadline_ms {
+                Claim::Late
+            } else {
+                Claim::Current { deadline_ms }
+            }
         } else if self
             .settled
             .get(key)

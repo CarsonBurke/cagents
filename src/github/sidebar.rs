@@ -60,6 +60,9 @@ pub enum SidebarProbe {
 pub struct SidebarValidator {
     key: ListingKey,
     etag: Option<String>,
+    /// Whether GitHub answered the probe within a signed-in account's rate
+    /// limit, which proves gh holds a token for the host without asking it.
+    answered: bool,
 }
 
 const HISTORY_FIELDS: &str = "id number title state isDraft headRefName headRefOid baseRefName baseRefOid author{login} updatedAt url headRepository{name owner{login}}";
@@ -107,11 +110,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 }
                 SidebarProbe::Read(validator) => validator,
             };
-            let auth = self
-                .auth_status(&key, cancellation)
-                .map_err(GitHubAvailability::from_error)?;
-            if auth.state != GhAuthState::Authenticated {
-                return Err(GitHubAvailability::Unauthenticated);
+            // A probe that went unanswered, such as one GitHub refused,
+            // leaves asking gh whether it is signed in at all.
+            if !validator.answered {
+                let auth = self
+                    .auth_status(&key, cancellation)
+                    .map_err(GitHubAvailability::from_error)?;
+                if auth.state != GhAuthState::Authenticated {
+                    return Err(GitHubAvailability::Unauthenticated);
+                }
             }
             *authenticated = true;
             let listed = self
@@ -177,7 +184,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .get(&key)
                 .is_some_and(|at| at.elapsed() < REFUSED_FOR)
             {
-                return SidebarProbe::Read(SidebarValidator { key, etag: None });
+                return SidebarProbe::Read(SidebarValidator {
+                    key,
+                    etag: None,
+                    answered: false,
+                });
             }
             match listings.read.get(&key) {
                 Some(listing) => (
@@ -189,25 +200,31 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
         };
         let path = repository_probe_path(repository);
-        let etag = match self.revalidate(repository, &path, validator.as_deref(), cancellation) {
-            Ok(Revalidation::NotModified) => match current {
-                Some(listed) => return SidebarProbe::Unchanged(listed),
-                None => validator,
-            },
-            Ok(Revalidation::Modified { etag, .. }) => etag,
-            Ok(Revalidation::Refused) => {
-                lock(&LISTINGS).refused.insert(key.clone(), Instant::now());
-                None
-            }
-            // Out of quota, deferred or unreachable: the validator is older
-            // than the listing about to be read, so it still serves.
-            Err(_) => validator,
-        };
-        SidebarProbe::Read(SidebarValidator { key, etag })
+        let (etag, answered) =
+            match self.revalidate(repository, &path, validator.as_deref(), cancellation) {
+                Ok(Revalidation::NotModified) => match current {
+                    Some(listed) => return SidebarProbe::Unchanged(listed),
+                    None => (validator, true),
+                },
+                Ok(Revalidation::Modified {
+                    etag, signed_in, ..
+                }) => (etag, signed_in),
+                Ok(Revalidation::Refused) => {
+                    lock(&LISTINGS).refused.insert(key.clone(), Instant::now());
+                    (None, false)
+                }
+                // Out of quota, deferred or unreachable: the validator is older
+                // than the listing about to be read, so it still serves.
+                Err(_) => (validator, false),
+            };
+        SidebarProbe::Read(SidebarValidator {
+            key,
+            etag,
+            answered,
+        })
     }
 
-    /// The open page and recent history, kept with `validator` when both
-    /// were read.
+    /// The open page and recent history, kept with `validator`.
     pub fn sidebar_listing(
         &self,
         repository: &GitHubRepoKey,
@@ -217,13 +234,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<SidebarListing, GitHubError> {
         let at = Instant::now();
         let at_unix_ms = unix_ms();
-        let mut pull_requests = self.sidebar_open(repository, limit, cancellation)?;
+        let (mut pull_requests, history) = self.sidebar_pages(repository, limit, cancellation)?;
         let settling = checks_settling(&pull_requests);
-        // Closed history must not consume the open-PR page. Its failure also
-        // must not discard successfully refreshed open conversation authority,
-        // but leaves nothing new to keep: what was kept before is still older
-        // than its validator, so the next probe still sees what changed since.
-        let history = self.recent_history(repository, limit, cancellation);
+        append_recent_history(&mut pull_requests, history);
         // Read as another account than it would be kept for.
         let switched = crate::github_status::credential_fingerprint().ok() != validator.key.0;
         let read = (validator.key.0.as_deref().filter(|_| !switched))
@@ -233,22 +246,19 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .read
             .retain(|_, listing| listing.at.elapsed() < REPOSITORY_FOR);
         listings.refused.retain(|_, at| at.elapsed() < REFUSED_FOR);
-        if let Ok(history) = history {
-            append_recent_history(&mut pull_requests, history);
-            if !switched {
-                listings.read.insert(
-                    validator.key,
-                    Listing {
-                        at,
-                        etag: validator.etag,
-                        settling,
-                        listed: SidebarListing {
-                            pull_requests: pull_requests.clone(),
-                            read,
-                        },
+        if !switched {
+            listings.read.insert(
+                validator.key,
+                Listing {
+                    at,
+                    etag: validator.etag,
+                    settling,
+                    listed: SidebarListing {
+                        pull_requests: pull_requests.clone(),
+                        read,
                     },
-                );
-            }
+                },
+            );
         }
         Ok(SidebarListing {
             pull_requests,
@@ -256,35 +266,22 @@ impl<E: ProcessExecutor> GitHubService<E> {
         })
     }
 
-    /// The sidebar shows aggregate check state. Individual check runs are
-    /// loaded by the inspector when the person opens the pull request.
-    pub fn sidebar_open(
+    /// The open pull requests with their aggregate check state, and recent
+    /// history in any state without it, in one request. Each page is one
+    /// connection of at most a hundred nodes, so at the sidebar's limit the
+    /// pair costs the single point either did alone. One request also fails
+    /// as one, so an error in either page shows neither.
+    /// Individual check runs are loaded by the inspector when the person
+    /// opens the pull request, and history rows, which also hold open ones,
+    /// must not replace the open page's.
+    pub fn sidebar_pages(
         &self,
         repository: &GitHubRepoKey,
         limit: u16,
         cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequest>, GitHubError> {
-        self.sidebar_page(repository, limit, false, cancellation)
-    }
-
-    fn sidebar_page(
-        &self,
-        repository: &GitHubRepoKey,
-        limit: u16,
-        history: bool,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequest>, GitHubError> {
-        let (operation, state, fields) = if history {
-            ("SidebarHistory", "", HISTORY_FIELDS)
-        } else {
-            (
-                "SidebarPullRequests",
-                "states:OPEN,",
-                BROWSER_PULL_REQUEST_FIELDS,
-            )
-        };
+    ) -> Result<(Vec<PullRequest>, Vec<PullRequest>), GitHubError> {
         let query = format!(
-            "query {operation}($owner:String!,$name:String!,$limit:Int!){{rateLimit{{cost}} repository(owner:$owner,name:$name){{pullRequests(first:$limit,{state}orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{{fields}}}}}}}}}"
+            "query SidebarPullRequests($owner:String!,$name:String!,$limit:Int!){{rateLimit{{cost}} repository(owner:$owner,name:$name){{open:pullRequests(first:$limit,states:OPEN,orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{{BROWSER_PULL_REQUEST_FIELDS}}}}} history:pullRequests(first:$limit,orderBy:{{field:CREATED_AT,direction:DESC}}){{nodes{{{HISTORY_FIELDS}}}}}}}}}"
         );
         let data = self.graphql(
             repository,
@@ -296,29 +293,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
             ],
             cancellation,
         )?;
-        let nodes = data
-            .pointer("/repository/pullRequests/nodes")
-            .and_then(serde_json::Value::as_array)
-            .ok_or_else(|| {
-                GitHubError::Inspection("GitHub returned no sidebar pull requests".into())
-            })?;
-        nodes
-            .iter()
-            .cloned()
-            .map(|node| decode_browser_pull_request(node, repository))
-            .collect()
-    }
-
-    /// Keep the same recent-history membership as the full listing, while
-    /// excluding expensive checks, labels and mergeability calculations.
-    /// Open rows from this read must not replace the full open-page rows.
-    pub fn recent_history(
-        &self,
-        repository: &GitHubRepoKey,
-        limit: u16,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequest>, GitHubError> {
-        self.sidebar_page(repository, limit, true, cancellation)
+        let page = |name: &str| {
+            data.pointer(&format!("/repository/{name}/nodes"))
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| {
+                    GitHubError::Inspection("GitHub returned no sidebar pull requests".into())
+                })?
+                .iter()
+                .cloned()
+                .map(|node| decode_browser_pull_request(node, repository))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok((page("open")?, page("history")?))
     }
 }
 
@@ -359,24 +345,33 @@ pub fn append_recent_history(open: &mut Vec<PullRequest>, history: Vec<PullReque
 mod tests {
     use super::*;
 
-    /// Answers the repository probe by validator and both sidebar pages,
-    /// naming each call.
+    /// Answers the repository probe by validator, gh's sign-in and the
+    /// sidebar's listing, naming each call.
     struct Forge {
+        /// The repository's owner, a test's own so their listings stay apart.
+        owner: &'static str,
         etag: Mutex<&'static str>,
         checks: Mutex<&'static str>,
         /// How the probe fails, if it does: a status line.
         fails: Mutex<Option<&'static str>>,
-        history_fails: Mutex<bool>,
+        /// The hourly limit the probe answers within: 60 when gh sent no
+        /// token.
+        rate_limit: Mutex<u32>,
         calls: Mutex<Vec<&'static str>>,
     }
 
     impl Forge {
         fn new() -> Arc<Self> {
+            Self::owned_by("sidebar-probe")
+        }
+
+        fn owned_by(owner: &'static str) -> Arc<Self> {
             Arc::new(Self {
+                owner,
                 etag: Mutex::new("W/\"1\""),
                 checks: Mutex::new("SUCCESS"),
                 fails: Mutex::default(),
-                history_fails: Mutex::default(),
+                rate_limit: Mutex::new(5000),
                 calls: Mutex::default(),
             })
         }
@@ -404,45 +399,47 @@ mod tests {
             };
             if arguments.iter().any(|argument| argument == "view") {
                 self.calls.lock().unwrap().push("resolve");
+                let owner = self.owner;
                 return output(
                     true,
-                    r#"{"nameWithOwner":"sidebar-probe/repo","url":"https://github.com/sidebar-probe/repo"}"#
+                    format!(
+                        r#"{{"nameWithOwner":"{owner}/repo","url":"https://github.com/{owner}/repo"}}"#
+                    ),
+                );
+            }
+            if arguments.iter().any(|argument| argument == "auth") {
+                self.calls.lock().unwrap().push("auth");
+                return output(
+                    true,
+                    r#"{"hosts":{"github.com":[{"state":"success","active":true,"host":"github.com","login":"reader","tokenSource":"keyring","gitProtocol":"https"}]}}"#
                         .into(),
                 );
             }
             if arguments.iter().any(|argument| argument == "graphql") {
-                let history = arguments
-                    .iter()
-                    .any(|argument| argument.contains("SidebarHistory"));
-                self.calls
-                    .lock()
-                    .unwrap()
-                    .push(if history { "history" } else { "open" });
-                if history && *self.history_fails.lock().unwrap() {
-                    return output(false, String::new());
-                }
-                let nodes = if history {
-                    serde_json::json!([])
-                } else {
-                    serde_json::json!([{
-                        "number": 1, "title": "t", "state": "OPEN", "isDraft": false,
-                        "headRefName": "b", "headRefOid": "a", "baseRefName": "main",
-                        "updatedAt": "2026-01-01T00:00:00Z",
-                        "url": "https://github.com/sidebar-probe/repo/pull/1",
-                        "headRepository": {"name": "repo", "owner": {"login": "sidebar-probe"}},
-                        "commits": {"nodes": [{"commit": {"statusCheckRollup": {
-                            "state": *self.checks.lock().unwrap()
-                        }}}]},
-                    }])
-                };
-                let body =
-                    serde_json::json!({"data": {"repository": {"pullRequests": {"nodes": nodes}}}});
+                self.calls.lock().unwrap().push("listing");
+                let open = serde_json::json!([{
+                    "number": 1, "title": "t", "state": "OPEN", "isDraft": false,
+                    "headRefName": "b", "headRefOid": "a", "baseRefName": "main",
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                    "url": format!("https://github.com/{}/repo/pull/1", self.owner),
+                    "headRepository": {"name": "repo", "owner": {"login": self.owner}},
+                    "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+                        "state": *self.checks.lock().unwrap()
+                    }}}]},
+                }]);
+                let body = serde_json::json!({"data": {"repository": {
+                    "open": {"nodes": open},
+                    "history": {"nodes": []},
+                }}});
                 return output(true, body.to_string());
             }
             self.calls.lock().unwrap().push("probe");
             assert_eq!(
-                arguments.last().unwrap(),
-                "repos/sidebar-probe/repo/issues?state=all&sort=updated&direction=desc&per_page=1"
+                *arguments.last().unwrap(),
+                format!(
+                    "repos/{}/repo/issues?state=all&sort=updated&direction=desc&per_page=1",
+                    self.owner
+                )
             );
             if let Some(status) = *self.fails.lock().unwrap() {
                 return output(false, format!("HTTP/2.0 {status}\r\n\r\n{{}}"));
@@ -451,7 +448,11 @@ mod tests {
             if arguments.contains(&format!("If-None-Match: {etag}")) {
                 return output(false, "HTTP/2.0 304 Not Modified\r\n\r\n".into());
             }
-            output(true, format!("HTTP/2.0 200 OK\r\nEtag: {etag}\r\n\r\n[]"))
+            let limit = *self.rate_limit.lock().unwrap();
+            output(
+                true,
+                format!("HTTP/2.0 200 OK\r\nEtag: {etag}\r\nX-Ratelimit-Limit: {limit}\r\n\r\n[]"),
+            )
         }
     }
 
@@ -474,18 +475,18 @@ mod tests {
         };
 
         // Opening a project reads it, and its probe's validator serves next.
-        assert_eq!(read(false), ["probe", "open", "history"]);
+        assert_eq!(read(false), ["probe", "listing"]);
         assert_eq!(read(true), ["probe"]);
-        assert_eq!(read(false), ["probe", "open", "history"]);
+        assert_eq!(read(false), ["probe", "listing"]);
         // A change GitHub dates.
         *forge.etag.lock().unwrap() = "W/\"2\"";
-        assert_eq!(read(true), ["probe", "open", "history"]);
+        assert_eq!(read(true), ["probe", "listing"]);
         assert_eq!(read(true), ["probe"]);
         // Pending checks change without the probe noticing.
         *forge.checks.lock().unwrap() = "PENDING";
-        assert_eq!(read(false), ["probe", "open", "history"]);
+        assert_eq!(read(false), ["probe", "listing"]);
         *forge.checks.lock().unwrap() = "SUCCESS";
-        assert_eq!(read(true), ["probe", "open", "history"]);
+        assert_eq!(read(true), ["probe", "listing"]);
         assert_eq!(read(true), ["probe"]);
         // An old listing is read again.
         let key = (
@@ -493,32 +494,23 @@ mod tests {
             repository.clone(),
         );
         lock(&LISTINGS).read.get_mut(&key).unwrap().at -= RELIST_AFTER;
-        assert_eq!(read(true), ["probe", "open", "history"]);
+        assert_eq!(read(true), ["probe", "listing"]);
         // A probe that fails in passing keeps its validator for the next.
         *forge.fails.lock().unwrap() = Some("502 Bad Gateway");
-        assert_eq!(read(true), ["probe", "open", "history"]);
+        assert_eq!(read(true), ["probe", "listing"]);
         *forge.fails.lock().unwrap() = None;
         assert_eq!(read(true), ["probe"]);
         // A repository GitHub refuses to probe is read every time, and asked
         // again only after a while.
         *forge.fails.lock().unwrap() = Some("410 Gone");
-        assert_eq!(read(true), ["probe", "open", "history"]);
-        assert_eq!(read(true), ["open", "history"]);
+        assert_eq!(read(true), ["probe", "listing"]);
+        assert_eq!(read(true), ["listing"]);
         *forge.fails.lock().unwrap() = None;
         let refused_at = lock(&LISTINGS).refused.get(&key).copied().unwrap();
         lock(&LISTINGS)
             .refused
             .insert(key.clone(), refused_at - REFUSED_FOR);
-        assert_eq!(read(true), ["probe", "open", "history"]);
-        assert_eq!(read(true), ["probe"]);
-
-        // A failed history read still shows the open page, and keeps what
-        // was kept before, whose validator still sees the change.
-        *forge.history_fails.lock().unwrap() = true;
-        *forge.etag.lock().unwrap() = "W/\"3\"";
-        assert_eq!(read(true), ["probe", "open", "history"]);
-        *forge.history_fails.lock().unwrap() = false;
-        assert_eq!(read(true), ["probe", "open", "history"]);
+        assert_eq!(read(true), ["probe", "listing"]);
         assert_eq!(read(true), ["probe"]);
 
         // A listing read after the account changed is not kept for the
@@ -527,11 +519,50 @@ mod tests {
         let validator = SidebarValidator {
             key: other.clone(),
             etag: Some("W/\"3\"".into()),
+            answered: true,
         };
         service
             .sidebar_listing(&repository, validator, 50, &cancellation)
             .unwrap();
         assert!(!lock(&LISTINGS).read.contains_key(&other));
+    }
+
+    /// The probe answered within a signed-in account's limit proves gh
+    /// signed in; only one that went unanswered, or was answered
+    /// anonymously, leaves asking gh, which costs another request of GitHub.
+    #[test]
+    fn a_relist_asks_whether_gh_is_signed_in_only_when_the_probe_went_unanswered() {
+        let forge = Forge::owned_by("sidebar-sign-in");
+        let service = GitHubService::new("gh", forge.clone());
+        let cancellation = CancellationToken::new();
+        let remotes = [crate::repository::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/sidebar-sign-in/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let read = || {
+            let read = service.read_repository(
+                Path::new("/sidebar-sign-in/checkout"),
+                &remotes,
+                false,
+                &cancellation,
+            );
+            assert!(matches!(
+                read.availability,
+                GitHubAvailability::Ready { .. }
+            ));
+            assert_eq!(read.resolved.map(|(_, signed_in)| signed_in), Some(true));
+            std::mem::take(&mut *forge.calls.lock().unwrap())
+        };
+        assert_eq!(read(), ["resolve", "probe", "listing"]);
+        // gh sends no token to a host it is not signed in to, and GitHub
+        // still answers for a public repository, here one that changed.
+        *forge.etag.lock().unwrap() = "W/\"2\"";
+        *forge.rate_limit.lock().unwrap() = 60;
+        assert_eq!(read(), ["resolve", "probe", "auth", "listing"]);
+        *forge.fails.lock().unwrap() = Some("502 Bad Gateway");
+        assert_eq!(read(), ["resolve", "probe", "auth", "listing"]);
     }
 
     #[test]
@@ -582,7 +613,9 @@ mod tests {
                     success: true,
                     exit_code: Some(0),
                     signal: None,
-                    stdout: br#"{"data":{"repository":{"pullRequests":{"nodes":[]}}}}"#.to_vec(),
+                    stdout:
+                        br#"{"data":{"repository":{"open":{"nodes":[]},"history":{"nodes":[]}}}}"#
+                            .to_vec(),
                     stderr: vec![],
                 })
             }
@@ -591,33 +624,24 @@ mod tests {
         let executor = Arc::new(Empty::default());
         let service = GitHubService::new("gh", executor.clone());
         let cancellation = CancellationToken::new();
-        assert!(
-            service
-                .recent_history(&repository, 50, &cancellation)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            service
-                .sidebar_open(&repository, 50, &cancellation)
-                .unwrap()
-                .is_empty()
-        );
+        let (open, history) = service
+            .sidebar_pages(&repository, 50, &cancellation)
+            .unwrap();
+        assert!(open.is_empty() && history.is_empty());
         let calls = executor.0.lock().unwrap();
         assert_eq!(
             calls.len(),
-            2,
-            "one request per page, with no gh CLI discovery queries"
+            1,
+            "one request for both pages, with no gh CLI discovery queries"
         );
-        let query = |command: &CommandSpec| {
-            command
-                .arguments
-                .iter()
-                .find_map(|arg| arg.to_str().and_then(|s| s.strip_prefix("query=")))
-                .unwrap()
-                .to_owned()
-        };
-        let history = query(&calls[0]);
+        let query = calls[0]
+            .arguments
+            .iter()
+            .find_map(|arg| arg.to_str().and_then(|s| s.strip_prefix("query=")))
+            .unwrap()
+            .to_owned();
+        assert!(query.contains("rateLimit{cost}"));
+        let (open, history) = query.split_once(" history:").unwrap();
         assert!(history.contains("field:CREATED_AT,direction:DESC"));
         assert!(!history.contains("states:OPEN"));
         for expensive in [
@@ -628,11 +652,9 @@ mod tests {
         ] {
             assert!(!history.contains(expensive));
         }
-        let open = query(&calls[1]);
         assert!(open.contains("states:OPEN"));
         assert!(open.contains("statusCheckRollup{state}"));
         assert!(!open.contains("contexts("));
-        assert!(open.contains("rateLimit{cost}"));
     }
 
     #[test]

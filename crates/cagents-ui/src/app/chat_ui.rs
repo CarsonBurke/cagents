@@ -105,6 +105,7 @@ use cagents_ui_transcript::chat_ui::{
     reader_source, reasoning, retained, revised, row_owners, syntax_fences, tool_title, unloaded,
     virtualized,
 };
+use draft_images::TrayPlace;
 mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
@@ -747,12 +748,20 @@ pub enum Action {
     /// hands it back.
     FocusImage(Target),
     CloseImage(images::ViewerHost),
+    /// The image dialog closing on its own Escape, which the window then
+    /// leaves alone rather than also closing what it returns to.
+    EscapeImageDialog,
     ImageNext(images::ViewerHost, bool),
     /// The whole picture the viewer the host shows, opened as the given
     /// serial, read for the entry the string names.
-    ViewerLoaded(images::ViewerHost, u64, String, images::Loaded),
+    ViewerLoaded(images::ViewerHost, u64, String, images::Viewed),
     ResumeImageViewer(Target, u64),
     ImageFit(images::ViewerHost),
+    /// One step in (`true`) or out about the viewer's center.
+    ImageZoom(images::ViewerHost, bool),
+    /// How large the viewer the host shows draws its picture now, in
+    /// percent of the picture's own size.
+    ImageZoomed(images::ViewerHost, Option<u32>),
     ImageExternal(images::ViewerHost),
     /// A context menu, viewer control or shortcut acting on displayed pixels.
     Image(images::ImageRef, images::ImageCommand),
@@ -974,7 +983,7 @@ pub enum Action {
     /// Native viewport geometry and, for deliberate navigation, its direction.
     /// A collapsed page can fit at both edges; geometry cannot choose its next page.
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
-    HistoryRetryViewportChanged(Target),
+    HistoryViewportChanged(Target),
     RetryEarlierHistory(Target),
     /// Opens or closes the model search.
     ModelPicker(Target, bool),
@@ -1156,12 +1165,16 @@ impl Action {
             | Self::ComposerCursor(target, ..)
             | Self::Files(target, ..)
             | Self::Scrolled(target, ..)
-            | Self::HistoryRetryViewportChanged(target)
+            | Self::HistoryViewportChanged(target)
             | Self::CompletionScrolled(target, ..)
             | Self::CompletionMove(target, ..)
             | Self::ChangeListScrolled(target, ..)
             | Self::DropHover(target, ..)
-            | Self::ClearCopied(target, ..) => Some(LocalScope::Card(target.card)),
+            | Self::ClearCopied(target, ..)
+            // A wheel turn over the viewer reports its zoom at input rate.
+            | Self::ImageZoomed(images::ViewerHost::Pane(target), _) => {
+                Some(LocalScope::Card(target.card))
+            }
             // Asking changes nothing, and an answer changes only what the
             // panes waiting on it say; releasing them is its own action.
             Self::PreparationAvailable
@@ -1332,10 +1345,13 @@ impl Action {
             Self::ThumbnailLoaded(..) => "ThumbnailLoaded",
             Self::FocusImage(..) => "FocusImage",
             Self::CloseImage(..) => "CloseImage",
+            Self::EscapeImageDialog => "EscapeImageDialog",
             Self::ImageNext(..) => "ImageNext",
             Self::ViewerLoaded(..) => "ViewerLoaded",
             Self::ResumeImageViewer(..) => "ResumeImageViewer",
             Self::ImageFit(..) => "ImageFit",
+            Self::ImageZoom(..) => "ImageZoom",
+            Self::ImageZoomed(..) => "ImageZoomed",
             Self::ImageExternal(..) => "ImageExternal",
             Self::Image(..) => "Image",
             Self::ImageCopied(..) => "ImageCopied",
@@ -1423,7 +1439,7 @@ impl Action {
             Self::ReopenRefusedClose(..) => "ReopenRefusedClose",
             Self::DismissCloseFailure(..) => "DismissCloseFailure",
             Self::Scrolled(..) => "Scrolled",
-            Self::HistoryRetryViewportChanged(..) => "HistoryRetryViewportChanged",
+            Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
             Self::RetryEarlierHistory(..) => "RetryEarlierHistory",
             Self::ModelPicker(..) => "ModelPicker",
             Self::PermissionPicker(..) => "PermissionPicker",
@@ -1531,13 +1547,17 @@ impl Action {
                 // The dialog's own controls; a pane's viewer sits under a
                 // dialog like the rest of its pane.
                 | Self::CloseImage(images::ViewerHost::Dialog)
+                | Self::EscapeImageDialog
                 | Self::ImageNext(images::ViewerHost::Dialog, _)
                 | Self::ImageFit(images::ViewerHost::Dialog)
+                | Self::ImageZoom(images::ViewerHost::Dialog, _)
                 | Self::ImageExternal(images::ViewerHost::Dialog)
                 | Self::Image(images::ImageRef::Viewer(images::ViewerHost::Dialog, _), _)
                 // A read finishing is no input, so it lands in any viewer.
                 | Self::ViewerLoaded(..)
                 | Self::ResumeImageViewer(..)
+                // Nor is the canvas reporting what it draws.
+                | Self::ImageZoomed(..)
                 | Self::ImageCopied(..)
         )
     }
@@ -2781,6 +2801,16 @@ struct CachedItem {
     item: Option<Arc<chat::Item>>,
     /// Unique presentation identity for retained turns, including tail collisions.
     revision: u64,
+    /// Changes only when the item is presented anew rather than carried on
+    /// from the one before, with new scroll memory, figures and layout
+    /// caches. A Markdown block is kept by its own content and this, so a
+    /// streamed update does not build every block again, but a kept block
+    /// never outlives the handles it was built with.
+    presentation: u64,
+    /// Changes when a full-context layout one of its paragraphs or fences
+    /// waited for arrives. A kept Markdown block lays out from the layout it
+    /// was built with, so it is built again to take up the new one.
+    flow_revision: u64,
     diagnostic: bool,
     report_expanded: Option<bool>,
     /// The body as the Markdown parser is given it, resumed on each append.
@@ -3158,6 +3188,10 @@ impl CachedItem {
         let stamp = previous.as_ref().and_then(|cached| cached.stamp.clone());
         // Weak descriptors survive append publication; only mounted row owners
         // retain glyphs. Each leaf independently proves styled-prefix lineage.
+        let presentation = previous
+            .as_ref()
+            .map_or_else(Self::next_revision, |cached| cached.presentation);
+        let flow_revision = previous.as_ref().map_or(0, |cached| cached.flow_revision);
         let flow_cache = previous
             .as_ref()
             .map(|cached| cached.flow_cache.clone())
@@ -3319,6 +3353,8 @@ impl CachedItem {
             token: ChangeToken::of(content),
             item,
             revision: Self::next_revision(),
+            presentation,
+            flow_revision,
             source: markdown_source::Source::default(),
             prose_start: logical_prose::ProseStart::Markdown,
             reference_rows: None,
@@ -3673,6 +3709,14 @@ enum HistoryNavigation {
     Seek,
     /// The current request must finish before its next provider page.
     ContinueSeek,
+}
+
+impl HistoryNavigation {
+    fn needs_viewport(self, edge: Option<scroll::Edge>) -> bool {
+        matches!(self, Self::EarlierEdge | Self::NewerEdge)
+            || (matches!(self, Self::Seek | Self::ContinueSeek)
+                && edge != Some(scroll::Edge::Start))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -4515,6 +4559,13 @@ pub(super) struct Runtime {
     /// The window is putting this disconnected conversation back by itself
     /// (see `reattach`), so its pane says so rather than asking for a click.
     reattaching: bool,
+    /// While it is on its way back, the window cannot reach the daemon or
+    /// the device that hosts it, and says so once for every pane; the pane
+    /// only says it waits.
+    out_of_reach: bool,
+    /// The window stopped reconnecting it because its device has no cagents
+    /// daemon running, which only the reader's Reconnect starts.
+    daemon_stopped: bool,
     /// A fingerprint of the models this conversation last listed to the
     /// catalog, which takes each list once rather than on every change.
     listed_models: u64,
@@ -4603,7 +4654,7 @@ pub(super) struct Runtime {
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.
     window_held: bool,
-    /// Whether the reader left the live end while the command lane was busy.
+    /// The reader left the live end before current layout or command admission.
     deferred_hold: bool,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
@@ -4849,7 +4900,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.named_in_draft();
     }
 
@@ -5098,18 +5149,18 @@ impl Runtime {
             })
             .map(|reference| reference.id)
             .collect();
-        self.reconcile_named_references(&before);
+        self.reconcile_named_references(&before, TrayPlace::BesideReferences);
     }
 
     /// Brings the attachments in line with the text after a bulk edit.
-    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>) {
+    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>, place: TrayPlace) {
         self.refresh_reference_counts();
         if let Some(inline) = inline {
-            self.reconcile_named_references(&inline);
+            self.reconcile_named_references(&inline, place);
         }
     }
 
-    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>) {
+    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>, place: TrayPlace) {
         let Some(counts) = self.reference_counts.as_ref() else {
             return;
         };
@@ -5125,6 +5176,12 @@ impl Runtime {
             &mut self.detached_attachments,
             capacity,
             |reference| counts.contains(reference.number),
+        );
+        draft_images::place_restored(
+            &self.composer,
+            &mut self.attachments,
+            &reconciled.restored,
+            place,
         );
         if let Some(note) = not_attached(reconciled.refused, ATTACHMENT_LIMIT_REACHED) {
             self.note_attempt(note);
@@ -5203,7 +5260,14 @@ impl Runtime {
         if changed {
             self.sync_thumbnails();
         }
-        self.reconcile_references(inline);
+        // Undo returns an image the undone edit took out, to the place it
+        // left; Redo replays an edit made by hand, which placed it by the text.
+        let place = if redo {
+            TrayPlace::BesideReferences
+        } else {
+            TrayPlace::Saved
+        };
+        self.reconcile_references(inline, place);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
         self.end_history_walk();
@@ -5278,7 +5342,7 @@ impl Runtime {
             self.composer.cursor(),
             std::time::Instant::now(),
         );
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.end_history_walk();
         true
     }
@@ -6174,6 +6238,8 @@ impl Runtime {
             next_command: 0,
             disconnected: false,
             reattaching: false,
+            out_of_reach: false,
+            daemon_stopped: false,
             listed_models: 0,
             visible: AtomicBool::new(visible),
             warm: None,
@@ -6800,7 +6866,7 @@ impl Runtime {
                 std::time::Instant::now(),
             );
         }
-        self.reconcile_references(inline);
+        self.reconcile_references(inline, TrayPlace::BesideReferences);
         self.named_in_draft();
     }
 
@@ -7065,6 +7131,29 @@ impl Runtime {
             .get(&None)
             .copied()
             .unwrap_or(self.scroll)
+    }
+
+    fn settled_history_scroll(&self) -> Option<view::Scroll> {
+        let scroll = self.parent_scroll();
+        (scroll.history_layout() == Some(self.history_layout())).then_some(scroll)
+    }
+
+    fn awaits_history_viewport(&self) -> bool {
+        self.deferred_hold
+            || self
+                .deferred_page
+                .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))
+            // A newly settled layout can put a held reader back at the end.
+            || (self.window_held && self.sought.is_none())
+    }
+
+    fn defer_history_hold(&mut self) {
+        // When the live window already holds Latest, a wheel away from its
+        // end replaces the deferred snap to the bottom.
+        if self.deferred_page == Some(HistoryNavigation::Latest) && !self.needs_latest_history() {
+            self.deferred_page = None;
+        }
+        self.deferred_hold = true;
     }
 
     fn live_window_end(&self) -> Option<u64> {
@@ -9758,6 +9847,9 @@ struct LabelSources {
     watched: bool,
     /// The revision of what the chat's tool calls named.
     tooled: u64,
+    /// The revision of what was remembered of the conversation's list,
+    /// which may come after the chat first labels its links.
+    remembered: u64,
 }
 
 /// A name belongs to the actor and provider conversation that supplied it.
@@ -9811,6 +9903,7 @@ impl Cagents {
         let watched = self.listed_watched_conversations();
         drop(watched_part);
         let stale_part = part(Phase::Projection, "labels stale chats");
+        let memory = &self.pull_request_memory;
         let stale = self
             .cards
             .iter()
@@ -9823,6 +9916,7 @@ impl Cagents {
                         conversation,
                         watched: watched.contains(&conversation),
                         tooled: runtime.pull_request_tooled.revision(),
+                        remembered: memory.revision(conversation),
                     };
                     let lapsed = runtime
                         .pull_request_inspected
@@ -9875,12 +9969,18 @@ impl Cagents {
             runtime.pull_request_inspected = pull_request_links::Inspected::default();
         }
         // A list the inspector took before this runtime existed, or while it
-        // was parked, is still the latest for its conversation.
+        // was parked, is still the latest for its conversation; otherwise
+        // what was listed for it last, before a restart perhaps.
         let conversation = runtime.session.id;
-        if let Some(list) = self.pull_request_inspector.conversation_list(conversation) {
+        if let Some(list) = pull_request_ui::labelling_list(
+            self.pull_request_inspector.conversation_list(conversation),
+            &runtime.pull_request_inspected,
+            conversation,
+            self.pull_request_memory.list(conversation, now),
+        ) {
             runtime
                 .pull_request_inspected
-                .accept(conversation, list, now);
+                .accept(conversation, &list, now);
         }
         runtime.pull_request_inspected.lapse(now);
         let labels = self
@@ -9899,7 +9999,7 @@ impl Cagents {
     /// Labels `conversation`'s chats from the list the inspector now holds for
     /// it, so they never watch the conversation themselves.
     pub(super) fn label_chat_pull_request_links(&mut self, conversation: TerminalId) {
-        let Some(list) = self
+        let Some(listed) = self
             .pull_request_inspector
             .conversation_list(conversation)
             .cloned()
@@ -9912,23 +10012,38 @@ impl Cagents {
         );
         let watched = self.inspector_watches(conversation);
         let now = unix_ms();
+        let memory = &self.pull_request_memory;
+        let remembered = memory.list(conversation, now);
         let changed = self
             .cards
             .iter_mut()
             .filter_map(|(card, runtime)| match runtime {
-                CardRuntime::Chat(runtime) if runtime.session.id == conversation => runtime
-                    .pull_request_inspected
-                    .accept(conversation, &list, now)
-                    .then_some((
-                        *card,
-                        LabelSources {
-                            board,
-                            worktrees,
-                            conversation,
-                            watched,
-                            tooled: runtime.pull_request_tooled.revision(),
-                        },
-                    )),
+                CardRuntime::Chat(runtime) if runtime.session.id == conversation => {
+                    pull_request_ui::labelling_list(
+                        Some(&listed),
+                        &runtime.pull_request_inspected,
+                        conversation,
+                        remembered,
+                    )
+                    .filter(|list| {
+                        runtime
+                            .pull_request_inspected
+                            .accept(conversation, list, now)
+                    })
+                    .map(|_| {
+                        (
+                            *card,
+                            LabelSources {
+                                board,
+                                worktrees,
+                                conversation,
+                                watched,
+                                tooled: runtime.pull_request_tooled.revision(),
+                                remembered: memory.revision(conversation),
+                            },
+                        )
+                    })
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -10667,12 +10782,10 @@ impl Cagents {
     /// Offers to restore `own`'s account after the daemon refused `card`
     /// because its account list does not name it, and asks for that at once.
     ///
-    /// Restoring is what the daemon does by itself for such a home, so the
-    /// refusal asks for it rather than waiting on a click or the daemon's next
-    /// look. Unless `again`, a later refusal for the same account keeps its
-    /// reason on screen and leaves retrying, or another account, to the
-    /// reader. A draft's message, back in its composer, is remembered to be
-    /// sent once the account is restored.
+    /// The refused start requests restoration of the conversation's account.
+    /// Unless `again`, a later refusal for the same account keeps its reason
+    /// on screen and leaves retrying, or another account, to the reader. A
+    /// draft's message is sent once the account is restored.
     fn offer_chat_account_restore(
         &mut self,
         card: CardId,
@@ -12702,10 +12815,24 @@ impl Cagents {
             })
             .map(|(card, pending)| (*card, &pending.candidate))
             .collect::<HashMap<_, _>>();
-        if defaults.is_empty() && draft_starts.is_empty() && admission_sources.is_empty() {
+        // Workspace home keeps no channel or worktree record of its own: the
+        // window's saved focus is what it comes back to after a restart, so
+        // that is the pane the person was in, not one the pointer crossed.
+        let home_focus = (self.durable.active_channel.is_none() && self.active_workspace.is_none())
+            .then(|| self.remembered_focus())
+            .flatten()
+            .filter(|focus| Some(*focus) != self.durable.focused);
+        if defaults.is_empty()
+            && draft_starts.is_empty()
+            && admission_sources.is_empty()
+            && home_focus.is_none()
+        {
             return Arc::clone(&self.durable);
         }
         let mut saved = (*self.durable).clone();
+        if let Some(focus) = home_focus {
+            saved.focused = Some(focus);
+        }
         for card in &mut saved.cards {
             if let Some(pending) = draft_starts.get(&card.id) {
                 // Only the writer sees B before its receipt. Autosaves of A
@@ -17415,25 +17542,50 @@ impl Cagents {
         {
             return Task::none();
         }
-        if runtime.deferred_hold {
-            // A hidden pane with follow-ups still receives updates. Otherwise
-            // wait for the visibility wake and, if needed, a fresh body.
-            if (!runtime.is_visible() && runtime.followups.is_empty())
-                || runtime.presentation_evicted
-            {
-                return Task::none();
-            }
-            runtime.deferred_hold = false;
-            if matches!(
+        let scroll = runtime.settled_history_scroll();
+        let edge = runtime.scroll_memory.edge(None);
+        // A hidden pane with follow-ups still receives updates. Otherwise
+        // defer only the hold until it can see a fresh body, so it does not
+        // prevent a page the reader already requested from finishing.
+        if runtime.deferred_hold
+            && (runtime.is_visible() || !runtime.followups.is_empty())
+            && !runtime.presentation_evicted
+        {
+            let holding_live_window = matches!(
                 runtime.deferred_page,
                 None | Some(HistoryNavigation::EarlierEdge)
             ) && !runtime.window_held
-                && !runtime.snapshot.has_later
-                && !runtime.parent_scroll().at_bottom()
-                && let Some(index) = runtime.live_window_end()
-            {
-                return self.chat_send(target, Command::Seek { index }, false);
+                && !runtime.snapshot.has_later;
+            // The acknowledgment itself can install a replacement. A visible
+            // pane waits for its layout before interpreting the old position.
+            if holding_live_window && scroll.is_none() && runtime.is_visible() {
+                return Task::none();
             }
+            runtime.deferred_hold = false;
+            if holding_live_window {
+                // A hidden pane never lays out the replacement, so its last
+                // observation can only say whether the reader left the end.
+                let left_end = scroll.map_or_else(
+                    || !runtime.parent_scroll().at_bottom(),
+                    |scroll| !scroll.at_bottom(),
+                );
+                if left_end {
+                    if let Some(sought) = scroll.and_then(|scroll| runtime.history_index(scroll)) {
+                        runtime.deferred_page = None;
+                        return self.follow_into_history(target, sought);
+                    }
+                    if let Some(index) = runtime.live_window_end() {
+                        return self.chat_send(target, Command::Seek { index }, false);
+                    }
+                }
+            }
+        }
+        if scroll.is_none()
+            && runtime
+                .deferred_page
+                .is_some_and(|page| page.needs_viewport(edge))
+        {
+            return Task::none();
         }
         let page = match runtime.deferred_page.take() {
             Some(page) => page,
@@ -17441,9 +17593,7 @@ impl Cagents {
             // what asks for the next page. A refresh, a reconnect or a
             // subagent read meanwhile can drop what was deferred; the reader
             // still waiting there resumes it.
-            None if runtime.scroll_memory.edge(None) == Some(scroll::Edge::Start) => {
-                HistoryNavigation::Seek
-            }
+            None if edge == Some(scroll::Edge::Start) => HistoryNavigation::Seek,
             // A reader can come to rest at the end of a held window without a
             // gesture saying so, when a page or a narrower layout brings it
             // to them. That end is the conversation's, as they were last
@@ -17455,20 +17605,20 @@ impl Cagents {
             // is going there instead.
             None if runtime.window_held
                 && runtime.sought.is_none()
-                && runtime.parent_scroll().at_bottom()
-                && matches!(
-                    runtime.history_index(runtime.parent_scroll()),
-                    None | Some(view::Sought::Latest)
-                ) =>
+                && scroll.is_some_and(|scroll| {
+                    scroll.at_bottom()
+                        && matches!(
+                            runtime.history_index(scroll),
+                            None | Some(view::Sought::Latest)
+                        )
+                }) =>
             {
                 return self.chat_send(target, Command::Refresh, false);
             }
             None => return Task::none(),
         };
         match page {
-            HistoryNavigation::Latest
-                if runtime.scroll_memory.edge(None) == Some(scroll::Edge::Latest) =>
-            {
+            HistoryNavigation::Latest if edge == Some(scroll::Edge::Latest) => {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
@@ -17480,13 +17630,10 @@ impl Cagents {
                 LatestReader::Preserve,
             ),
             // Home since: the reader waits at the start instead.
-            HistoryNavigation::Latest
-                if runtime.scroll_memory.edge(None) != Some(scroll::Edge::Start) =>
-            {
-                Task::none()
-            }
+            HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge
-                if runtime.parent_scroll().prefetch_later() && runtime.snapshot.has_later =>
+                if scroll.is_some_and(view::Scroll::prefetch_later)
+                    && runtime.snapshot.has_later =>
             {
                 self.chat_send(target, Command::LoadLater, false)
             }
@@ -17494,7 +17641,8 @@ impl Cagents {
                 self.chat_send(target, Command::LoadEarlier, false)
             }
             HistoryNavigation::EarlierEdge
-                if runtime.parent_scroll().prefetch_earlier() && runtime.snapshot.has_earlier =>
+                if scroll.is_some_and(view::Scroll::prefetch_earlier)
+                    && runtime.snapshot.has_earlier =>
             {
                 self.chat_send(target, Command::LoadEarlier, false)
             }
@@ -17507,10 +17655,10 @@ impl Cagents {
             HistoryNavigation::Seek
             | HistoryNavigation::ContinueSeek
             | HistoryNavigation::Latest => {
-                let sought = if runtime.scroll_memory.edge(None) == Some(scroll::Edge::Start) {
+                let sought = if edge == Some(scroll::Edge::Start) {
                     (runtime.snapshot.history.earlier() > 0).then(|| runtime.history_start())
                 } else {
-                    runtime.history_index(runtime.parent_scroll())
+                    scroll.and_then(|scroll| runtime.history_index(scroll))
                 };
                 match sought {
                     Some(sought) => self.follow_into_history(target, sought),
@@ -18519,6 +18667,7 @@ impl Cagents {
                                 .any(|tool| tool.flow_cache.find(request.id).is_some());
                         if owns {
                             cached.revision = CachedItem::next_revision();
+                            cached.flow_revision = cached.revision;
                         }
                     }
                 }
@@ -20513,7 +20662,12 @@ impl Cagents {
                         if runtime.snapshot.exited {
                             runtime.side_question_stopped();
                         }
+                        let settle_part = crate::performance::ui_trace::part(
+                            crate::performance::ui_trace::Phase::Update,
+                            "wake settle",
+                        );
                         let settled = runtime.settle_streaming_answer();
+                        drop(settle_part);
                         // First hydration can load historical provider errors
                         // never classified in this window. Current Snapshot/
                         // Local rejection handoff is recorded by refresh itself.
@@ -22605,6 +22759,7 @@ impl Cagents {
                     runtime.find_navigation.cancel_all();
                     runtime.child_picker = None;
                     if selected != runtime.selected_subagent {
+                        runtime.scroll_memory.cancel_history_wheel();
                         runtime.dismiss_image_viewer();
                         runtime.deferred_hold = false;
                         runtime.restore_find_disclosures();
@@ -22843,10 +22998,13 @@ impl Cagents {
             Action::OpenImage(..)
             | Action::FocusImage(_)
             | Action::CloseImage(_)
+            | Action::EscapeImageDialog
             | Action::ImageNext(..)
             | Action::ViewerLoaded(..)
             | Action::ResumeImageViewer(..)
             | Action::ImageFit(_)
+            | Action::ImageZoom(..)
+            | Action::ImageZoomed(..)
             | Action::ImageExternal(_) => {
                 return self.image_viewer_action(&action).unwrap_or_else(Task::none);
             }
@@ -23662,8 +23820,14 @@ impl Cagents {
                 }
                 return self.continue_card_close(target.card, false);
             }
-            // The viewport observation is already shared with the view.
-            Action::HistoryRetryViewportChanged(_) => {}
+            Action::HistoryViewportChanged(target) => {
+                if self
+                    .chat_runtime(target)
+                    .is_some_and(Runtime::awaits_history_viewport)
+                {
+                    return self.resume_history_navigation(target);
+                }
+            }
             Action::Scrolled(target, subagent, scroll, direction) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -23671,11 +23835,58 @@ impl Cagents {
                 if runtime.selected_subagent != subagent {
                     return Task::none();
                 }
+                if let Some(id) = subagent {
+                    if direction.is_some() {
+                        runtime.find_navigation.cancel();
+                    }
+                    runtime.subagent_scroll.insert(id, scroll);
+                    return Task::none();
+                }
+                let current_layout = scroll.history_layout() == Some(runtime.history_layout());
+                let hold_requested = !runtime.window_held
+                    && runtime.visible.load(Ordering::Relaxed)
+                    && direction.is_some()
+                    && !scroll.at_bottom()
+                    && !runtime.snapshot.has_later
+                    && !runtime.disconnected;
                 if direction.is_some() {
                     runtime.find_navigation.cancel();
                 }
-                if let Some(id) = subagent {
-                    runtime.subagent_scroll.insert(id, scroll);
+                if !current_layout {
+                    // An old or provisional report can leave the live end.
+                    // Its pixels cannot decide where to seek or fetch next,
+                    // so keep the gesture for the settled layout to place.
+                    if hold_requested {
+                        runtime.defer_history_hold();
+                    }
+                    // A page already on its way answers the gesture.
+                    let paging = runtime
+                        .commands
+                        .iter()
+                        .any(|pending| pending.page.is_some());
+                    let page = match direction {
+                        _ if paging => None,
+                        Some(view::Page::Earlier)
+                            if runtime.snapshot.has_earlier
+                                && runtime
+                                    .deferred_page
+                                    .is_none_or(|page| page == HistoryNavigation::EarlierEdge) =>
+                        {
+                            Some(HistoryNavigation::EarlierEdge)
+                        }
+                        Some(view::Page::Newer)
+                            if runtime.snapshot.has_later && runtime.deferred_page.is_none() =>
+                        {
+                            Some(HistoryNavigation::NewerEdge)
+                        }
+                        _ => None,
+                    };
+                    if page.is_some() {
+                        runtime.deferred_page = page;
+                    }
+                    if hold_requested || page.is_some() {
+                        return self.resume_history_navigation(target);
+                    }
                     return Task::none();
                 }
                 runtime.scroll = scroll;
@@ -23720,25 +23931,13 @@ impl Cagents {
                     return self.handle_chat_action(Action::Latest(target));
                 }
                 let mut hold = Task::none();
-                if !runtime.window_held
-                    && runtime.visible.load(Ordering::Relaxed)
-                    && direction.is_some()
-                    && !scroll.at_bottom()
-                    && !runtime.snapshot.has_later
-                    && !runtime.disconnected
-                {
-                    // The live window already has what Latest would fetch.
-                    // This gesture supersedes its deferred snap to the end.
-                    if runtime.deferred_page == Some(HistoryNavigation::Latest)
-                        && !runtime.needs_latest_history()
-                    {
-                        runtime.deferred_page = None;
-                    }
-                    runtime.deferred_hold = !runtime.commands.is_idle() || runtime.queued.is_some();
-                    if !runtime.deferred_hold
-                        && let Some(index) = runtime.live_window_end()
-                    {
-                        hold = self.chat_send(target, Command::Seek { index }, false);
+                if hold_requested {
+                    runtime.defer_history_hold();
+                    if runtime.commands.is_idle() && runtime.queued.is_none() {
+                        runtime.deferred_hold = false;
+                        if let Some(index) = runtime.live_window_end() {
+                            hold = self.chat_send(target, Command::Seek { index }, false);
+                        }
                     }
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -23784,6 +23983,10 @@ impl Cagents {
                         }
                         return hold;
                     }
+                    // This gesture answers one a stale layout deferred.
+                    if runtime.deferred_page == Some(HistoryNavigation::EarlierEdge) {
+                        runtime.deferred_page = None;
+                    }
                     return self.chat_send(target, Command::LoadEarlier, false);
                 }
                 if direction == Some(view::Page::Newer)
@@ -23797,7 +24000,13 @@ impl Cagents {
                         }
                         return hold;
                     }
+                    if runtime.deferred_page == Some(HistoryNavigation::NewerEdge) {
+                        runtime.deferred_page = None;
+                    }
                     return self.chat_send(target, Command::LoadLater, false);
+                }
+                if runtime.awaits_history_viewport() {
+                    return Task::batch([hold, self.resume_history_navigation(target)]);
                 }
                 return hold;
             }

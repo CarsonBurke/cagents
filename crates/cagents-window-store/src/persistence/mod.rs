@@ -1,6 +1,8 @@
 #[cfg(any(feature = "ui", test))]
 mod chat_terminal_handoff;
 mod project_owners;
+#[cfg(feature = "ui")]
+mod pull_request_memory;
 mod refusal;
 #[cfg(feature = "ui")]
 mod review_cache;

@@ -7,7 +7,7 @@ use std::{
 use p256::ecdsa::{Signature, VerifyingKey, signature::Verifier as _};
 use tempfile::TempDir;
 
-use super::*;
+use super::{super::phone_watch::Seen, *};
 use crate::{
     agent::Provider,
     model::TerminalId,
@@ -132,6 +132,8 @@ struct Fixture {
     phone: Enrolment,
     /// The urgency of each wake sent, in order.
     urgencies: Vec<Urgency>,
+    /// The phones watching their notices at each pass.
+    watching: Watching,
 }
 
 impl Fixture {
@@ -143,6 +145,7 @@ impl Fixture {
             journal,
             phone: enrolment("https://fcm.googleapis.com/fcm/send/phone"),
             urgencies: Vec::new(),
+            watching: Watching::default(),
         }
     }
 
@@ -167,6 +170,7 @@ impl Fixture {
                 &mut self.journal,
                 std::slice::from_ref(&self.phone),
                 finished,
+                &self.watching,
                 |_, wake, urgency| {
                     sent.push(wake);
                     urgencies.push(urgency);
@@ -516,6 +520,7 @@ fn a_pass_that_fails_partway_loses_no_wake() {
                 &mut UnreadChecksFail(&mut fixture.journal),
                 std::slice::from_ref(&fixture.phone),
                 false,
+                &Watching::default(),
                 |_, _, _| panic!("nothing is sent from a failed pass"),
             )
             .is_err()
@@ -560,6 +565,7 @@ fn the_worker_keeps_reading_after_the_journal_fails_to_open() {
             &keys,
             stopping,
             Duration::from_millis(20),
+            |_| Watching::default(),
             |_, wake, _| {
                 let _ = sent.send(wake);
                 Ok(())
@@ -772,5 +778,182 @@ fn an_agent_asking_soon_after_a_close_carries_its_clear() {
             )
             .0,
         []
+    );
+}
+
+const PHONE: &str = "SHA256:phone";
+
+#[test]
+fn a_watching_phone_is_not_woken_and_is_woken_for_what_stays_unread_once_it_stops() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, true, ok);
+
+    fixture.watching = Watching::of([(PHONE, Seen::Now)]);
+    let answered = fixture.record(Kind::Waiting);
+    fixture.record(Kind::Succeeded);
+    let mut now = start;
+    for _ in 0..10 {
+        assert_eq!(fixture.poll(&mut wakes, now, true, ok).0, []);
+        now += MIN_INTERVAL;
+    }
+    // The person answers one in the app; the other stays unread.
+    fixture.journal.acknowledge(answered.id).unwrap();
+    fixture.poll(&mut wakes, now, true, ok);
+
+    // The app goes to the background: one wake, for the finished agent it
+    // only showed on its screen.
+    fixture.watching = Watching::of([(PHONE, Seen::Until(now))]);
+    now += Duration::from_secs(1);
+    assert_eq!(fixture.poll(&mut wakes, now, true, ok).0, []);
+    assert_eq!(
+        fixture.poll(&mut wakes, now + QUIET_COALESCE, true, ok).0,
+        [Wake::Done]
+    );
+    // And nothing more for it.
+    let later = now + QUIET_COALESCE + HOUR;
+    assert_eq!(fixture.poll(&mut wakes, later, true, ok).0, []);
+}
+
+#[test]
+fn a_wake_waiting_when_the_phone_starts_watching_waits_for_the_watch_to_end() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    // The app opens before the wake is due.
+    fixture.watching = Watching::of([(PHONE, Seen::Now)]);
+    assert_eq!(fixture.poll(&mut wakes, start + HOUR, false, ok).0, []);
+
+    let ended = start + 2 * HOUR;
+    fixture.watching = Watching::of([(PHONE, Seen::Until(ended))]);
+    fixture.poll(&mut wakes, ended, false, ok);
+    assert_eq!(
+        fixture
+            .poll(&mut wakes, ended + URGENT_COALESCE, false, ok)
+            .0,
+        [Wake::Needs]
+    );
+}
+
+#[test]
+fn nothing_read_while_watching_ends_in_a_wake() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.watching = Watching::of([(PHONE, Seen::Now)]);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    fixture.poll(&mut wakes, start + MIN_INTERVAL, false, ok);
+    let ended = start + 2 * MIN_INTERVAL;
+    fixture.watching = Watching::of([(PHONE, Seen::Until(ended))]);
+    for pass in 0..10 {
+        let now = ended + MIN_INTERVAL * pass;
+        assert_eq!(fixture.poll(&mut wakes, now, false, ok).0, []);
+    }
+}
+
+#[test]
+fn a_notice_the_phone_reads_itself_wakes_it_to_clear_nothing() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+
+    // The person opens the alert and answers it in the app.
+    fixture.watching = Watching::of([(PHONE, Seen::Now)]);
+    let opened = woke + MIN_INTERVAL;
+    fixture.poll(&mut wakes, opened, false, ok);
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    fixture.poll(&mut wakes, opened + Duration::from_secs(1), false, ok);
+    let closed = opened + Duration::from_secs(2);
+    fixture.watching = Watching::of([(PHONE, Seen::Until(closed))]);
+    for pass in 0..5 {
+        let now = closed + QUIET_COALESCE * pass;
+        assert_eq!(fixture.poll(&mut wakes, now, false, ok).0, []);
+    }
+}
+
+#[test]
+fn a_notice_read_as_the_watch_ends_is_withdrawn_by_the_phone() {
+    // Read in the same pass the watch is seen to end, it was read while
+    // the phone could still see it.
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    fixture.poll(&mut wakes, start, false, ok);
+    let waiting = fixture.record(Kind::Waiting);
+    fixture.poll(&mut wakes, start, false, ok);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(fixture.poll(&mut wakes, woke, false, ok).0, [Wake::Needs]);
+    let later = woke + MIN_INTERVAL;
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    fixture.watching = Watching::of([(PHONE, Seen::Until(later))]);
+    fixture.poll(&mut wakes, later + Duration::from_secs(1), false, ok);
+    assert_eq!(fixture.poll(&mut wakes, later + HOUR, false, ok).0, []);
+}
+
+#[test]
+fn a_clear_wakes_only_the_phones_that_were_woken_for_the_notice() {
+    let mut fixture = Fixture::new();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    let first = fixture.phone.clone();
+    let mut second = enrolment("https://fcm.googleapis.com/fcm/send/second");
+    second.phone = "SHA256:second".into();
+    let phones = [first.clone(), second.clone()];
+    let poll = |wakes: &mut Wakes, journal: &mut Journal, now: Instant, fail_second: bool| {
+        let mut sent = Vec::new();
+        wakes
+            .poll(
+                now,
+                journal,
+                &phones,
+                false,
+                &Watching::default(),
+                |phone, wake, _| {
+                    sent.push((phone.phone.clone(), wake));
+                    if fail_second && phone.phone == "SHA256:second" {
+                        Err(Failure::Refused)
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap();
+        sent
+    };
+    poll(&mut wakes, &mut fixture.journal, start, false);
+    let waiting = fixture.record(Kind::Waiting);
+    poll(&mut wakes, &mut fixture.journal, start, true);
+    // The second phone's push service refuses its wake, so it never shows.
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut fixture.journal, woke, true),
+        [
+            (first.phone.clone(), Wake::Needs),
+            (second.phone.clone(), Wake::Needs)
+        ]
+    );
+    fixture.journal.acknowledge(waiting.id).unwrap();
+    let read = woke + MIN_INTERVAL;
+    poll(&mut wakes, &mut fixture.journal, read, false);
+    assert_eq!(
+        poll(
+            &mut wakes,
+            &mut fixture.journal,
+            read + QUIET_COALESCE,
+            false
+        ),
+        [(first.phone.clone(), Wake::Clear)]
     );
 }

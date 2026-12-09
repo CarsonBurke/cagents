@@ -4,15 +4,25 @@
 //! goes to whatever holds the keyboard.
 use super::super::tests::{chat_runtime, draft_chat, live_chat, task_focuses};
 use super::*;
-use crate::app::chat_ui::test_support::{PlacedTexts, laid_out, operated, texts};
+use crate::app::chat_ui::test_support::{laid_out, texts};
 use crate::app::dialog_ui::tests::{key_control, key_press};
-use images::{Gallery, ViewerHost, viewer_focus};
+use images::{External, Gallery, ViewerHost, viewer_focus};
 use keyboard::key::Named;
 
 /// Shows `count` more decoded images in `runtime`'s transcript, after any it
 /// shows already and so in the same gallery, returning their item ids and the
 /// pixels each is drawn with.
 fn show_images(runtime: &mut Runtime, count: u8) -> Vec<(String, iced::advanced::image::Id)> {
+    show_images_stored(runtime, count, false)
+}
+
+/// As [`show_images`], with each image the app's own stored one when
+/// `stored`, its digest its index.
+fn show_images_stored(
+    runtime: &mut Runtime,
+    count: u8,
+    stored: bool,
+) -> Vec<(String, iced::advanced::image::Id)> {
     let shown = runtime
         .snapshot
         .items
@@ -25,7 +35,14 @@ fn show_images(runtime: &mut Runtime, count: u8) -> Vec<(String, iced::advanced:
             let content = ItemContent::Image {
                 path: format!("/fixture/image-{index}.png"),
                 description: format!("Chart {index}"),
-                reference: None,
+                reference: stored.then(|| chat::ImageReference {
+                    id: uuid::Uuid::new_v4(),
+                    number: u64::from(index) + 1,
+                    device: uuid::Uuid::new_v4(),
+                    name: format!("image-{index}.png"),
+                    sha256: format!("{index:064x}"),
+                    extension: "png".into(),
+                }),
             };
             let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![index, 0, 0, 255]);
             let item = Arc::new(chat::Item {
@@ -358,6 +375,80 @@ fn step(app: &mut Cagents, target: Target, steps: usize) -> Option<images::Image
     shown(app, target)
 }
 
+/// An Open that finds a stored image's copy gone withholds it from other
+/// apps in the viewer showing it, as the transcript changes around it and
+/// the reader browses away and back, until a read finds it.
+#[test]
+fn a_stored_image_that_could_not_be_opened_stays_withheld() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("session"));
+    let target = chat_runtime(&app, card).target;
+    let host = ViewerHost::Pane(target);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    runtime.visible.store(true, Ordering::Relaxed);
+    let images = show_images_stored(runtime, 2, true);
+    drop(app.update(Message::ChatUi(Action::OpenImage(
+        target,
+        images[0].0.clone().into(),
+    ))));
+    let external = |app: &Cagents| app.image_viewer(host).unwrap().external();
+    let Some(External::Stored { reference, .. }) = external(&app) else {
+        panic!("a stored image opens in another app");
+    };
+    drop(app.stored_image_kept(
+        "Image 1".into(),
+        reference.clone(),
+        Err(images::StoredCopyFailure::Unreadable(
+            images::Unreadable::missing("Image 1"),
+        )),
+    ));
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some(
+            "Couldn't open Image 1 in another app. Its stored copy is missing or has changed. Attach the image again."
+        )
+    );
+    assert_eq!(
+        app.status
+            .as_ref()
+            .and_then(|notice| notice.details.as_deref()),
+        None,
+        "the store's words would only repeat it"
+    );
+    assert_eq!(external(&app), None, "Open is withheld at once");
+    // The other image still opens.
+    step(&mut app, target, 1);
+    assert!(matches!(external(&app), Some(External::Stored { .. })));
+    // A picture joining the gallery rebuilds the entries it doesn't show,
+    // the unreadable one from the transcript's whole preview, which is no
+    // read of its stored copy.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.cache.get_mut(&images[0].0).unwrap().image_whole = true;
+    show_images_stored(runtime, 1, true);
+    images::sync(runtime);
+    assert_eq!(app.image_viewer(host).unwrap().position(), (2, 3));
+    // Back on it, a read starts again, and Open waits for what it finds.
+    named(&mut app, Named::ArrowLeft, false);
+    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 3));
+    assert_eq!(external(&app), None);
+    let (serial, reading) = app.image_viewer(host).unwrap().awaiting();
+    assert!(
+        serial != 0 && reading == images[0].0,
+        "its stored copy is read again despite the whole preview"
+    );
+    // An open that does read it offers it again.
+    drop(app.stored_image_kept(
+        "Image 1".into(),
+        reference.clone(),
+        Ok(PathBuf::from("/fixture/copy.png")),
+    ));
+    assert!(matches!(
+        external(&app),
+        Some(External::Stored { reference: offered, .. }) if offered == reference
+    ));
+}
+
 /// A reply's image usually finishes decoding after the snapshot that brought
 /// it. It joins the open viewer's gallery at once, so the count and the steps
 /// don't change under the reader, and shows as loading until its pixels
@@ -523,16 +614,19 @@ fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
     assert_ne!(serial, resume);
     assert_eq!(shown_item, item);
 
-    drop(app.handle_chat_ui(Action::ViewerLoaded(
-        host,
-        resume,
-        item.clone(),
-        images::Loaded::Ready(iced::widget::image::Handle::from_rgba(
-            1,
-            1,
-            vec![255, 0, 0, 255],
+    drop(
+        app.handle_chat_ui(Action::ViewerLoaded(
+            host,
+            resume,
+            item.clone(),
+            images::Loaded::Ready(iced::widget::image::Handle::from_rgba(
+                1,
+                1,
+                vec![255, 0, 0, 255],
+            ))
+            .into(),
         )),
-    )));
+    );
     assert_eq!(shown(&app, target), None);
 
     let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![32, 128, 0, 255]);
@@ -541,7 +635,7 @@ fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
         host,
         serial,
         item,
-        images::Loaded::Ready(handle),
+        images::Loaded::Ready(handle).into(),
     )));
     assert_eq!(
         shown(&app, target),
@@ -569,7 +663,7 @@ fn a_whole_picture_waiting_for_memory_displaces_other_panes_previews_first() {
         host,
         serial,
         id,
-        images::Loaded::Deferred(images::Pressure::on_pixels(4)),
+        images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
     ))));
     assert!(
         chat_runtime(&app, other).cache[&elsewhere].image.is_none(),
@@ -648,7 +742,7 @@ fn the_viewer_holds_the_transcript_area_and_keeps_the_composer_in_place() {
         );
         // Everything the viewer draws, from its toolbar to its hint, fits the
         // pane above the composer.
-        for needle in ["1 / 2", "Scroll to zoom"] {
+        for needle in ["1 / 2", "Fit", "Scroll to zoom"] {
             let (bounds, _) = open
                 .placed_text
                 .iter()
@@ -664,13 +758,14 @@ fn the_viewer_holds_the_transcript_area_and_keeps_the_composer_in_place() {
             );
         }
         assert!(open.text.iter().any(|text| text == "1 / 2"));
-        // A narrow pane keeps every command by naming them with icons.
-        assert_eq!(
-            open.text.iter().any(|text| text == "Open externally"),
-            width > 520.0,
-            "{width}: {:?}",
-            open.text
-        );
+        // Every command is an icon at any width; only the zoom reads out.
+        for word in ["Copy", "Open externally", "Open in another app"] {
+            assert!(
+                !open.text.iter().any(|text| text == word),
+                "{width}: {:?}",
+                open.text
+            );
+        }
     }
 }
 
@@ -686,7 +781,7 @@ fn the_image_menu_claims_the_escape_that_closes_it() {
     let renderer = crate::app::tests::headless_renderer();
     let window = iced::Size::new(900.0, 700.0);
     let viewport = iced::Rectangle::with_size(window);
-    let mut element = gallery.pane_view(runtime.target, window.width, 0.0);
+    let mut element = gallery.pane_view(runtime.target, 0.0);
     let (mut tree, node) = laid_out(&mut element, &renderer, window);
     let pointer = mouse::Cursor::Available(viewport.center());
     let mut send = |element: &mut Element<'_, Message>, event: iced::Event| {
@@ -789,7 +884,7 @@ fn a_device_file_opens_as_a_dialog_that_escape_closes() {
     assert!(
         matches!(
             messages.as_slice(),
-            [Message::ChatUi(Action::CloseImage(ViewerHost::Dialog))]
+            [Message::ChatUi(Action::EscapeImageDialog)]
         ),
         "{messages:?}"
     );
@@ -802,38 +897,42 @@ fn a_device_file_opens_as_a_dialog_that_escape_closes() {
 /// does, so Close is never under the toggle.
 #[test]
 fn the_toolbar_clears_the_inspector_toggle() {
-    let (mut runtime, _handle) = super::tests::furnished_runtime();
-    let images = show_images(&mut runtime, 2);
-    let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target, _) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    // Zoomed in on a small picture, the readout is at its widest.
+    drop(app.update(Message::ChatUi(Action::ImageZoom(host, true))));
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(10_000)))));
+    let gallery = app.image_viewer(host).unwrap();
+    assert_eq!(gallery.zoom_label(), "10000%");
     let renderer = crate::app::tests::headless_renderer();
     let clearance = crate::app::pane_inspector::TOGGLE_CLEARANCE;
-    let width = 640.0;
-    let mut element = gallery.pane_view(runtime.target, width, clearance);
-    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
-    let texts = operated(
-        &mut element,
-        &mut tree,
-        &node,
-        &renderer,
-        PlacedTexts::default(),
-    );
-    let (_, open) = texts
-        .0
-        .iter()
-        .find(|(text, _)| text == "Open externally")
-        .expect("the wide toolbar names its commands");
-    // Close follows the last named command on the toolbar's row, and the
-    // row ends where the clearance begins.
-    let row_end = node.bounds().width - clearance;
-    assert!(
-        open.x + open.width <= row_end,
-        "{open:?} reaches past {row_end}"
-    );
-    let toolbar = node.children()[0].bounds();
-    assert!(
-        toolbar.x + toolbar.width <= row_end + 0.5,
-        "the toolbar {toolbar:?} reaches under the toggle at {row_end}"
-    );
+    // A pane as narrow as the transcript allows keeps every command too.
+    for width in [360.0_f32, 640.0] {
+        let mut element = gallery.pane_view(target, clearance);
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 600.0));
+        let accessible = element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        // Close ends the toolbar's row, and the row ends where the clearance
+        // begins; every command before it is in the row too.
+        let row_end = node.bounds().width - clearance;
+        for label in ["Previous image", "Copy image", "Zoom in", "Close image"] {
+            let button = crate::app::chat_ui::test_support::button_bounds(&accessible, label)
+                .unwrap_or_else(|| panic!("the toolbar names {label:?} at {width}"));
+            assert!(
+                button.x0 >= 0.0 && button.x1 as f32 <= row_end + 0.5,
+                "{label} {button:?} reaches past {row_end} at {width}"
+            );
+        }
+        let toolbar = node.children()[0].bounds();
+        assert!(
+            toolbar.x + toolbar.width <= row_end + 0.5,
+            "the toolbar {toolbar:?} reaches under the toggle at {row_end} at {width}"
+        );
+    }
 }
 
 /// The viewer browses the gallery the reader opened, not every picture of the
@@ -880,16 +979,714 @@ fn a_lone_picture_draws_no_gallery_counter() {
         let images = show_images(&mut runtime, count);
         let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
         texts(
-            &mut gallery.pane_view(runtime.target, 640.0, 0.0),
+            &mut gallery.pane_view(runtime.target, 0.0),
             iced::Size::new(640.0, 600.0),
         )
     };
     let lone = drawn(1);
-    assert!(
-        lone.iter().any(|text| text == "Open externally"),
-        "{lone:?}"
-    );
+    assert!(lone.iter().any(|text| text == "Fit"), "{lone:?}");
     assert!(!lone.iter().any(|text| text.contains(" / ")), "{lone:?}");
     let pair = drawn(2);
     assert!(pair.iter().any(|text| text == "1 / 2"), "{pair:?}");
+}
+
+/// The viewer's commands are icons named for assistive technology, and one
+/// that can't act says why rather than looking broken.
+#[test]
+fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
+    use iced::advanced::Layout;
+    use iced_accessibility::accesskit::Role;
+    /// Each button the viewer draws: its name, whether it is disabled and
+    /// its description.
+    fn buttons(gallery: &Gallery, target: Target) -> Vec<(String, bool, Option<String>)> {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = gallery.pane_view(target, 0.0);
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(640.0, 600.0));
+        let accessible = element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        crate::app::chat_ui::test_support::a11y_nodes(&accessible)
+            .map(|node| node.node())
+            .filter(|node| node.role() == Role::Button)
+            .filter_map(|node| {
+                Some((
+                    node.label()?.to_owned(),
+                    node.is_disabled(),
+                    node.description().map(str::to_owned),
+                ))
+            })
+            .collect()
+    }
+    let find = |buttons: &[(String, bool, Option<String>)], label: &str| {
+        buttons
+            .iter()
+            .find(|(name, ..)| name == label)
+            .cloned()
+            .unwrap_or_else(|| panic!("no {label:?} button in {buttons:?}"))
+    };
+    let (mut runtime, _handle) = super::tests::furnished_runtime();
+    let images = show_images(&mut runtime, 2);
+    let gallery = Gallery::new(&runtime, &images[0].0).unwrap();
+    let shown = buttons(&gallery, runtime.target);
+    for label in [
+        "Previous image",
+        "Next image",
+        "Copy image",
+        "Open in another app",
+        "Zoom out",
+        "Fit to the viewer",
+        "Zoom in",
+        "Close image",
+    ] {
+        assert!(!find(&shown, label).1, "{label} is enabled: {shown:?}");
+    }
+    // A draft's attachment the app stores itself opens in another app from
+    // a copy of its verified bytes.
+    chat::attachment_assets::with_test_image(|stored| {
+        let attachment = Gallery::attachment(
+            None,
+            stored.clone(),
+            iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+        );
+        assert!(matches!(
+            attachment.external(),
+            Some(External::Stored { reference, .. }) if Some(&reference) == stored.reference.as_ref()
+        ));
+        let (_, disabled, _) = find(&buttons(&attachment, runtime.target), "Open in another app");
+        assert!(!disabled, "a stored image opens in another app");
+        // One whose stored copy the viewer couldn't read couldn't be given
+        // to another app either, and the control says why.
+        let mut unreadable = attachment;
+        let aside = stored.path.with_extension("aside");
+        std::fs::rename(&stored.path, &aside).unwrap();
+        unreadable.read_again_here();
+        assert!(unreadable.external().is_none());
+        let (_, disabled, description) =
+            find(&buttons(&unreadable, runtime.target), "Open in another app");
+        assert!(disabled);
+        assert_eq!(
+            description.as_deref(),
+            Some("Its stored copy is missing or has changed")
+        );
+        let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Copy image");
+        assert!(disabled);
+        // Once a read finds it again, it opens in another app again.
+        std::fs::rename(&aside, &stored.path).unwrap();
+        unreadable.read_again_here();
+        let (_, disabled, _) = find(&buttons(&unreadable, runtime.target), "Open in another app");
+        assert!(!disabled);
+    });
+    // A draft's image with no stored copy has only the draft's path, which
+    // it hands to no other app, and the control says so instead of looking
+    // broken.
+    let fileless = Gallery::attachment(
+        None,
+        chat::Attachment::file("/fixture/picture.png"),
+        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+    );
+    assert!(fileless.external().is_none());
+    let (_, disabled, description) =
+        find(&buttons(&fileless, runtime.target), "Open in another app");
+    assert!(disabled);
+    assert_eq!(
+        description.as_deref(),
+        Some("This image has no file another app can open")
+    );
+}
+
+/// Zoom in and out step about the center within the viewer's range, the
+/// readout shows the zoom the canvas reports, and Fit, or Ctrl+0, returns to
+/// the fitted picture.
+#[test]
+fn the_zoom_controls_step_report_and_fit() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (_, target, _) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let view = |app: &Cagents| {
+        let gallery = app.image_viewer(host).unwrap();
+        (gallery.zoom_scale(), gallery.zoom_label())
+    };
+    assert_eq!(view(&app), (1.0, "Fit".to_owned()));
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(40)))));
+    assert_eq!(view(&app), (1.0, "Fit".to_owned()), "fitted says so");
+    drop(app.update(Message::ChatUi(Action::ImageZoom(host, true))));
+    // The canvas reports the new size as it draws it.
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(50)))));
+    assert_eq!(view(&app), (1.25, "50%".to_owned()));
+    // Zooming out stops at the viewer's least zoom.
+    for _ in 0..40 {
+        drop(app.update(Message::ChatUi(Action::ImageZoom(host, false))));
+    }
+    assert!((view(&app).0 - 0.1).abs() < 1e-6, "{:?}", view(&app));
+    // Ctrl+0 fits the picture again, wherever the keyboard is not typing.
+    press(
+        &mut app,
+        keyboard::Key::Character("0".into()),
+        keyboard::Modifiers::CTRL,
+        Some("0"),
+        false,
+    );
+    assert_eq!(view(&app).0, 1.0);
+    press(
+        &mut app,
+        keyboard::Key::Character("=".into()),
+        keyboard::Modifiers::CTRL,
+        Some("="),
+        false,
+    );
+    assert_eq!(view(&app).0, 1.25);
+    // A plain key is the draft's, not the viewer's.
+    press(
+        &mut app,
+        keyboard::Key::Character("-".into()),
+        keyboard::Modifiers::empty(),
+        Some("-"),
+        false,
+    );
+    assert_eq!(view(&app).0, 1.25);
+}
+
+/// `element` laid out in a window and driven as the app drives one: a key
+/// reaches the widgets first, and a Tab that none of them claimed moves
+/// focus as COSMIC's keyboard navigation does.
+struct Window<'a> {
+    element: Element<'a, Message>,
+    tree: iced::advanced::widget::Tree,
+    node: iced::advanced::layout::Node,
+    renderer: cosmic::Renderer,
+    viewport: iced::Rectangle,
+}
+
+impl<'a> Window<'a> {
+    fn new(mut element: Element<'a, Message>) -> Self {
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(900.0, 700.0);
+        let (tree, node) = laid_out(&mut element, &renderer, size);
+        Self {
+            element,
+            tree,
+            node,
+            renderer,
+            viewport: iced::Rectangle::with_size(size),
+        }
+    }
+
+    /// `element` laid out over the widget state a previous window left, as
+    /// the next frame's view is, so focus carries over where the tree
+    /// matches.
+    fn with_tree(
+        mut element: Element<'a, Message>,
+        mut tree: iced::advanced::widget::Tree,
+    ) -> Self {
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(900.0, 700.0);
+        element.as_widget_mut().diff(&mut tree);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(iced::Size::ZERO, size),
+        );
+        Self {
+            element,
+            tree,
+            node,
+            renderer,
+            viewport: iced::Rectangle::with_size(size),
+        }
+    }
+
+    /// The widget state, for the next frame's window.
+    fn into_tree(self) -> iced::advanced::widget::Tree {
+        self.tree
+    }
+
+    /// Tabs forward until the button named `name` holds focus.
+    fn tab_to(&mut self, name: &str) {
+        for _ in 0..16 {
+            if self.focused_name().as_deref() == Some(name) {
+                return;
+            }
+            self.tab(false);
+        }
+        panic!("Tab never reaches {name}");
+    }
+
+    fn operate(&mut self, operation: &mut dyn iced::advanced::widget::Operation) {
+        self.element.as_widget_mut().operate(
+            &mut self.tree,
+            iced::advanced::Layout::new(&self.node),
+            &self.renderer,
+            operation,
+        );
+    }
+
+    fn focus(&mut self, id: iced::widget::Id) {
+        self.operate(&mut iced::advanced::widget::operation::focusable::focus::<()>(id));
+    }
+
+    /// What `event` published, and whether a widget claimed it.
+    fn key(&mut self, event: keyboard::Event) -> (Vec<Message>, bool) {
+        use iced::advanced::widget::operation::focusable;
+        let mut messages = Vec::new();
+        let mut shell = iced::advanced::Shell::new(&mut messages);
+        self.element.as_widget_mut().update(
+            &mut self.tree,
+            &iced::Event::Keyboard(event.clone()),
+            iced::advanced::Layout::new(&self.node),
+            iced::mouse::Cursor::Unavailable,
+            &self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &self.viewport,
+        );
+        let captured = shell.is_event_captured();
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(Named::Tab),
+            modifiers,
+            ..
+        } = &event
+            && !captured
+            && !modifiers.control()
+        {
+            let mut step: Box<dyn iced::advanced::widget::Operation> = if modifiers.shift() {
+                Box::new(focusable::focus_previous::<()>())
+            } else {
+                Box::new(focusable::focus_next::<()>())
+            };
+            // Each counts the stops before it moves focus.
+            loop {
+                self.operate(&mut iced::advanced::widget::operation::black_box(
+                    step.as_mut(),
+                ));
+                match step.finish() {
+                    iced::advanced::widget::operation::Outcome::Chain(next) => step = next,
+                    _ => break,
+                }
+            }
+        }
+        (messages, captured)
+    }
+
+    /// Whether `event` reaches the app unclaimed, having published nothing.
+    fn passes(&mut self, event: keyboard::Event) -> bool {
+        let (messages, captured) = self.key(event);
+        messages.is_empty() && !captured
+    }
+
+    fn tab(&mut self, backwards: bool) {
+        let tab = crate::app::tests::KeyPress::named(Named::Tab)
+            .shift(backwards)
+            .event();
+        assert!(!self.key(tab).1, "nothing in the viewer claims Tab");
+    }
+
+    /// The control holding focus, and where it is.
+    fn focused(&mut self) -> Option<(Option<iced::widget::Id>, iced::Rectangle)> {
+        #[derive(Default)]
+        struct Focused(Option<(Option<iced::widget::Id>, iced::Rectangle)>);
+        impl iced::advanced::widget::Operation for Focused {
+            fn traverse(
+                &mut self,
+                operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+            ) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&iced::widget::Id>,
+                bounds: iced::Rectangle,
+                state: &mut dyn iced::advanced::widget::operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = Some((id.cloned(), bounds));
+                }
+            }
+        }
+        let mut focused = Focused::default();
+        self.operate(&mut focused);
+        focused.0
+    }
+
+    /// Each enabled button's accessible name and bounds.
+    fn buttons(&self) -> Vec<(String, iced::Rectangle)> {
+        use iced_accessibility::accesskit::Role;
+        let accessible = self.element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&self.node),
+            &self.tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        crate::app::chat_ui::test_support::a11y_nodes(&accessible)
+            .map(|node| node.node())
+            .filter(|node| node.role() == Role::Button && !node.is_disabled())
+            .filter_map(|node| {
+                let bounds = node.bounds()?;
+                Some((
+                    node.label()?.to_owned(),
+                    iced::Rectangle::new(
+                        iced::Point::new(bounds.x0 as f32, bounds.y0 as f32),
+                        iced::Size::new(bounds.width() as f32, bounds.height() as f32),
+                    ),
+                ))
+            })
+            .collect()
+    }
+
+    /// The accessible name of the focused button.
+    fn focused_name(&mut self) -> Option<String> {
+        let (_, focused) = self.focused()?;
+        let near = |a: iced::Rectangle, b: iced::Rectangle| {
+            (a.x - b.x).abs() < 0.5
+                && (a.y - b.y).abs() < 0.5
+                && (a.width - b.width).abs() < 0.5
+                && (a.height - b.height).abs() < 0.5
+        };
+        self.buttons()
+            .into_iter()
+            .find(|(_, bounds)| near(*bounds, focused))
+            .map(|(name, _)| name)
+    }
+
+    /// The viewer's enabled commands, left to right, as its toolbar draws
+    /// them along the row that holds Close.
+    fn toolbar(&self) -> Vec<String> {
+        let buttons = self.buttons();
+        let close = buttons
+            .iter()
+            .find(|(name, _)| name == "Close image")
+            .expect("the viewer draws Close")
+            .1;
+        let mut row: Vec<_> = buttons
+            .into_iter()
+            .filter(|(_, bounds)| (bounds.center_y() - close.center_y()).abs() < 1.0)
+            .collect();
+        row.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        row.into_iter().map(|(name, _)| name).collect()
+    }
+}
+
+/// Tab from the open viewer reaches its commands in the order they are
+/// drawn, then the composer below; Shift+Tab walks back through them. A
+/// focused command answers Enter and Space, and leaves the viewer's own keys
+/// to the pane: the arrows browse, the zoom and copy chords act, and Escape
+/// closes the viewer and gives the composer the keyboard (#7041).
+#[test]
+fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, images) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let composer = card_control_id(card, "chat-composer");
+    let first = shown(&app, target);
+    let mut window = Window::new(app.chat_view(card));
+    let toolbar = window.toolbar();
+    for name in [
+        "Previous image",
+        "Next image",
+        "Copy image",
+        "Zoom out",
+        "Fit to the viewer",
+        "Zoom in",
+        "Close image",
+    ] {
+        assert!(toolbar.iter().any(|drawn| drawn == name), "{toolbar:?}");
+    }
+    assert_eq!(toolbar[0], "Previous image", "{toolbar:?}");
+    // The pane hands the viewer its keyboard as it opens.
+    window.focus(viewer_focus(card));
+    for name in &toolbar {
+        window.tab(false);
+        assert_eq!(window.focused_name().as_ref(), Some(name));
+    }
+    // Past Close, Tab leaves the viewer for the composer's row below it.
+    let actions = card_control_id(card, "chat-actions");
+    for control in [&actions, &composer] {
+        window.tab(false);
+        assert_eq!(
+            window.focused().and_then(|(id, _)| id).as_ref(),
+            Some(control)
+        );
+    }
+    window.tab(true);
+    assert_eq!(window.focused().and_then(|(id, _)| id), Some(actions));
+    for name in toolbar.iter().rev() {
+        window.tab(true);
+        assert_eq!(window.focused_name().as_ref(), Some(name));
+    }
+
+    // Enter and Space press the focused command.
+    while window.focused_name().as_deref() != Some("Zoom in") {
+        window.tab(false);
+    }
+    for press in [
+        key_press(Named::Enter),
+        crate::app::dialog_ui::tests::space(),
+    ] {
+        let (messages, captured) = window.key(press);
+        assert!(captured);
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::ImageZoom(zoomed, true))] if *zoomed == host
+            ),
+            "{messages:?}"
+        );
+    }
+    // A held Space presses once, and its repeats aren't typed into the draft.
+    let held = crate::app::tests::KeyPress::character(" ")
+        .repeat(true)
+        .event();
+    let (messages, captured) = window.key(held);
+    assert!(captured && messages.is_empty(), "{messages:?}");
+
+    // The viewer's keys pass the focused command by, for the pane to answer.
+    let chords = [
+        key_press(Named::ArrowRight),
+        crate::app::tests::KeyPress::character("=")
+            .modifiers(keyboard::Modifiers::CTRL)
+            .event(),
+        crate::app::tests::KeyPress::character("c")
+            .modifiers(keyboard::Modifiers::CTRL)
+            .event(),
+        key_press(Named::Escape),
+    ];
+    for chord in chords {
+        assert!(window.passes(chord.clone()), "{chord:?}");
+    }
+    drop(window);
+    named(&mut app, Named::ArrowRight, false);
+    assert_eq!(
+        shown(&app, target),
+        Some(images::ImageRef::Viewer(host, images[1].1))
+    );
+    assert_ne!(shown(&app, target), first);
+    press(
+        &mut app,
+        keyboard::Key::Character("=".into()),
+        keyboard::Modifiers::CTRL,
+        Some("="),
+        false,
+    );
+    assert_eq!(app.image_viewer(host).unwrap().zoom_scale(), 1.25);
+    let escape = app.update(crate::app::tests::KeyPress::named(Named::Escape).message(false));
+    assert!(shown(&app, target).is_none(), "Escape closes the viewer");
+    assert!(
+        task_focuses(escape, &composer).0,
+        "and the composer takes the keyboard back"
+    );
+}
+
+/// Space typed while the viewer holds the pane's keyboard presses nothing:
+/// it goes on to the composer, as any typing there does.
+#[test]
+fn space_on_the_viewer_itself_is_left_for_typing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, _, _) = viewing(&mut app);
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(viewer_focus(card));
+    let (messages, _) = window.key(crate::app::dialog_ui::tests::space());
+    assert!(
+        !messages.is_empty()
+            && messages
+                .iter()
+                .all(|message| matches!(message, Message::ChatUi(Action::Composer(..)))),
+        "the composer takes it: {messages:?}"
+    );
+}
+
+/// The device file's viewer dialog keeps Tab among its own commands, in the
+/// order they are drawn, and a focused one answers Space.
+#[test]
+fn tab_walks_the_dialog_viewer_toolbar() {
+    let gallery = Gallery::file(
+        "/fixture/photo.png".into(),
+        None,
+        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+    );
+    let mut window = Window::new(gallery.dialog_view());
+    let toolbar = window.toolbar();
+    for name in ["Copy image", "Zoom in", "Close image"] {
+        assert!(toolbar.iter().any(|drawn| drawn == name), "{toolbar:?}");
+    }
+    // The modal dialog is all COSMIC's Tab traverses, so it wraps within it.
+    for name in toolbar.iter().chain(toolbar.first()) {
+        window.tab(false);
+        assert_eq!(window.focused_name().as_ref(), Some(name));
+    }
+    window.tab(true);
+    assert_eq!(window.focused_name().as_ref(), toolbar.last());
+    while window.focused_name().as_deref() != Some("Zoom in") {
+        window.tab(true);
+    }
+    let (messages, captured) = window.key(crate::app::dialog_ui::tests::space());
+    assert!(captured);
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::ImageZoom(ViewerHost::Dialog, true))]
+        ),
+        "{messages:?}"
+    );
+    assert!(
+        window.passes(key_press(Named::ArrowRight)),
+        "the arrows stay the viewer's"
+    );
+}
+
+/// The viewer of a reply's lone picture, before any other joins it.
+fn viewing_one(app: &mut Cagents) -> (CardId, Target) {
+    let card = live_chat(app, Some("session"));
+    let target = chat_runtime(app, card).target;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).busy = false;
+    runtime.visible.store(true, Ordering::Relaxed);
+    let (id, _) = show_images(runtime, 1).pop().unwrap();
+    drop(app.update(Message::ChatUi(Action::OpenImage(target, id.into()))));
+    (card, target)
+}
+
+/// A picture joining the gallery while a command holds focus adds the
+/// browsing arrows without taking that focus, so Tab carries on from it.
+#[test]
+fn a_focused_command_keeps_focus_as_the_gallery_grows() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = viewing_one(&mut app);
+    let host = ViewerHost::Pane(target);
+    let mut window = Window::new(app.chat_view(card));
+    assert!(!window.toolbar().iter().any(|name| name == "Next image"));
+    window.focus(viewer_focus(card));
+    window.tab_to("Zoom in");
+    let tree = window.into_tree();
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    show_images(runtime, 1);
+    images::sync(runtime);
+    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 2));
+    let mut window = Window::with_tree(app.chat_view(card), tree);
+    assert!(window.toolbar().iter().any(|name| name == "Next image"));
+    assert_eq!(window.focused_name().as_deref(), Some("Zoom in"));
+    window.tab(false);
+    assert_eq!(window.focused_name().as_deref(), Some("Close image"));
+}
+
+/// A focused command that can no longer act, such as Zoom in at its limit,
+/// takes the Space pressed on it without acting or typing it into the draft.
+#[test]
+fn space_on_a_focused_command_that_cannot_act_does_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, _) = viewing_one(&mut app);
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(viewer_focus(card));
+    window.tab_to("Zoom in");
+    let mut tree = window.into_tree();
+    let mut at_limit = false;
+    for _ in 0..64 {
+        let mut window = Window::with_tree(app.chat_view(card), tree);
+        if !window.toolbar().iter().any(|name| name == "Zoom in") {
+            assert!(
+                window.focused().is_some(),
+                "Zoom in keeps focus at its limit"
+            );
+            let (messages, captured) = window.key(crate::app::dialog_ui::tests::space());
+            assert!(captured && messages.is_empty(), "{messages:?}");
+            at_limit = true;
+            break;
+        }
+        assert_eq!(window.focused_name().as_deref(), Some("Zoom in"));
+        let (messages, _) = window.key(key_press(Named::Enter));
+        tree = window.into_tree();
+        for message in messages {
+            drop(app.update(message));
+        }
+    }
+    assert!(at_limit, "Enter zooms in up to the limit");
+}
+
+/// Enter held on Close closes the viewer once, and the repeats that follow
+/// reach the composer it hands the keyboard to without sending the draft
+/// there (#7283). The composer's own next Enter still sends.
+#[test]
+fn enter_held_on_close_leaves_the_draft_unsent() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.chat_enter_sends = true;
+    let (card, target) = viewing_one(&mut app);
+    app.chat_runtime_mut(target).unwrap().composer = text_editor::Content::with_text("Ship it");
+    let enter =
+        || crate::app::tests::KeyPress::named(Named::Enter).code(keyboard::key::Code::Enter);
+    let release = keyboard::Event::KeyReleased {
+        key: keyboard::Key::Named(Named::Enter),
+        modified_key: keyboard::Key::Named(Named::Enter),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+    };
+    let sends = |messages: &[Message]| {
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::Submit(..))))
+    };
+
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(viewer_focus(card));
+    window.tab_to("Close image");
+    let (messages, captured) = window.key(enter().event());
+    assert!(captured && !sends(&messages), "{messages:?}");
+    let tree = window.into_tree();
+    for message in messages {
+        drop(app.update(message));
+    }
+    assert!(app.image_viewer(ViewerHost::Pane(target)).is_none());
+
+    // Closing gives the composer the keyboard while Enter is still down.
+    let mut window = Window::with_tree(app.chat_view(card), tree);
+    window.focus(card_control_id(card, "chat-composer"));
+    for _ in 0..3 {
+        let (messages, _) = window.key(enter().repeat(true).event());
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+    assert_eq!(chat_runtime(&app, card).composer.text(), "Ship it");
+    window.key(release);
+    let (messages, _) = window.key(enter().event());
+    assert!(
+        sends(&messages),
+        "the composer's own Enter sends: {messages:?}"
+    );
+}
+
+/// A held Tab that reaches the composer moves on past it, as through any
+/// other control: only the keys the composer would act on are held back.
+#[test]
+fn a_held_tab_moves_on_past_the_composer() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("session"));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Window::new(app.chat_view(card));
+    window.focus(composer.clone());
+    let tab = crate::app::tests::KeyPress::named(Named::Tab)
+        .code(keyboard::key::Code::Tab)
+        .repeat(true)
+        .event();
+    let (messages, captured) = window.key(tab);
+    assert!(!captured && messages.is_empty(), "{messages:?}");
+    assert_ne!(window.focused().and_then(|(id, _)| id), Some(composer));
+}
+
+/// A device image opened from a link, with no Files list behind it, closes
+/// back to the pane that holds the keyboard (#7284).
+#[test]
+fn closing_a_linked_device_image_returns_to_the_pane() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some("session"));
+    assert!(app.card_holds_keyboard(card));
+    app.chat_ui.image_dialog = Some(Gallery::file(
+        "/fixture/photo.png".into(),
+        None,
+        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
+    ));
+    let task = app.update(Message::ChatUi(Action::CloseImage(ViewerHost::Dialog)));
+    assert!(app.chat_ui.image_dialog.is_none());
+    assert_eq!(
+        task_focuses(task, &app.card_keyboard_focus(card)),
+        (true, false)
+    );
 }

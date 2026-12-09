@@ -307,6 +307,15 @@ zig_executable() (
         -e 's/^[[:space:]]*\.zig_exe[[:space:]]*=[[:space:]]*"\([^"]*\)",\{0,1\}[[:space:]]*$/\1/p'
 )
 
+build_manifest() {
+    local checkout=$1 revision=$2 package=$3
+    if [ -n "$revision" ]; then
+        git -C "$checkout" show "$revision:crates/$package/Cargo.toml" 2>/dev/null
+    else
+        cat -- "$checkout/crates/$package/Cargo.toml" 2>/dev/null
+    fi
+}
+
 # What `build` compiles, and all a session's cargo accepts, for the lane in $1:
 # browserless, integrated for the UI with the embedded browser, or cef for
 # that UI with the CEF browser host beside it, in the
@@ -315,19 +324,19 @@ zig_executable() (
 # before side may predate any option. A real-runner test fails if they drift.
 # Older checkouts build the CLI, daemon or UI from the root package.
 build_arguments() {
-    local lane=${1:-browserless} checkout=${2:-.} ui
+    local lane=${1:-browserless} checkout=${2:-.} revision=${3:-} ui manifest
     local common='--locked --profile dev-runtime --no-default-features --features'
-    if [ -e "$checkout/crates/cagents-cli/Cargo.toml" ]; then
+    if build_manifest "$checkout" "$revision" cagents-cli >/dev/null; then
         printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-cli --features development --bin cagents'
     else
         printf '%s\n' "$common development --bin cagents"
     fi
-    if [ -e "$checkout/crates/cagents-host/Cargo.toml" ]; then
+    if build_manifest "$checkout" "$revision" cagents-host >/dev/null; then
         printf '%s\n' '--locked --profile dev-runtime --no-default-features -p cagents-host --features development --bin cagentsd'
     else
         printf '%s\n' "$common development,host --bin cagentsd"
     fi
-    if [ -e "$checkout/crates/cagents-ui/Cargo.toml" ]; then
+    if manifest=$(build_manifest "$checkout" "$revision" cagents-ui); then
         ui='--locked --profile dev-runtime -p cagents-ui --features development'
         [ "$lane" = browserless ] || ui+=',integrated-browser'
     elif [ "$lane" != browserless ]; then
@@ -337,7 +346,7 @@ build_arguments() {
     fi
     printf '%s\n' "$ui --bin cagents-ui"
     # Dictation's helper, beside the UI that starts it, once the UI does.
-    if grep -qs '^cagents-dictate *=' "$checkout/crates/cagents-ui/Cargo.toml"; then
+    if grep -q '^cagents-dictate *=' <<<"$manifest"; then
         printf '%s\n' '--locked --profile dev-runtime -p cagents-dictate --features engine --bin cagents-dictate'
     fi
     if [ "$lane" = cef ]; then
@@ -383,9 +392,11 @@ main_build_of() {
 }
 
 write_build_record() {
-    local target=$1 checkout=$2 zig=$3 cargo_bin=$4 revision=$5 lane=$6 record
+    local target=$1 checkout=$2 zig=$3 cargo_bin=$4 revision=$5 lane=$6 origin=${7:-} record
     record=$(mktemp -- "$target/.evidence-source.XXXXXXXX") || die "could not stage the build record in $target"
-    if ! printf '%s\n' "$checkout" "$zig" "$cargo_bin" "$revision" "lane $lane" >"$record" ||
+    local provenance="lane $lane"
+    [ -z "$origin" ] || provenance+=$'\n'"$origin"
+    if ! printf '%s\n' "$checkout" "$zig" "$cargo_bin" "$revision" "$provenance" >"$record" ||
         ! mv -f -- "$record" "$target/evidence-source"; then
         rm -f -- "$record"
         die "could not write the build record in $target"
@@ -456,17 +467,41 @@ take_built() {
     fi
     [ "$(source_state "$checkout")" = "$revision" ] ||
         die "$checkout changed while its executables were taken; build it again"
-    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" browserless
+    local origin=
+    [ "$how" != copy ] || origin=sentinel
+    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" browserless "$origin"
     exec 7>&-
 }
 
+# Reuse the copy a previous pair took from the sentinel even if the sentinel
+# has since evicted its own copy. A separately compiled build has no marker.
+reuse_main_build() (
+    local side=$1 checkout=$2 zig=$3 cargo_bin=$4 target=$5 executable
+    local -a recorded
+    lock_build_side "$side"
+    [ -d "$target" ] || return 1
+    exec 8<"$target"
+    [ -f "$target/evidence-source" ] || return 1
+    mapfile -t recorded <"$target/evidence-source" || return 1
+    [ "${recorded[6]-}" = sentinel ] &&
+        [ "${recorded[0]}" = "$checkout" ] &&
+        [ "${recorded[1]}" = "$zig" ] &&
+        [ "${recorded[2]}" = "$cargo_bin" ] &&
+        [ "${recorded[3]}"$'\n'"${recorded[4]}" = "$(source_state "$checkout")" ] || return 1
+    while IFS= read -r executable; do
+        [ -f "$target/dev-runtime/$executable" ] && [ -x "$target/dev-runtime/$executable" ] || return 1
+    done < <(built_executables "$checkout")
+    printf 'reused %s at %s from this task\n' "$side" "${recorded[3]}"
+)
+
 cmd_build() {
-    local side=${1:-} checkout=${2:-} lane=browserless executables=''
+    local side=${1:-} checkout=${2:-} lane=browserless executables='' reuse_main=false
     require_side "$side"
     [ -n "$checkout" ] || die 'build needs a checkout' 2
     shift 2
     while [ "$#" -gt 0 ]; do
         case $1 in
+            --reuse-main) reuse_main=true; shift ;;
             --integrated) lane=integrated; shift ;;
             --cef) lane=cef; shift ;;
             --executables)
@@ -522,6 +557,10 @@ cmd_build() {
             rmdir -- "$executables" 2>/dev/null || :
         fi
         printf 'took %s at %s from %s\n' "$side" "$(git -C "$checkout" rev-parse HEAD)" "$executables"
+        return
+    fi
+    if [ "$reuse_main" = true ] && [ "$lane" = browserless ] && ! build_environment_changed &&
+        reuse_main_build "$side" "$checkout" "$zig" "${cargo_path%/*}" "$target"; then
         return
     fi
     local prebuilt
@@ -796,7 +835,9 @@ prepare_fixture() {
     # SSH reaches only the devices under devices/, each a second daemon on
     # this computer: save a device whose host is `fixture-device`.
     install -m 755 "$tool_root/tests/fixtures/fixture-ssh.sh" "$fixture/bin/ssh"
-    mkdir -p "$fixture/devices/fixture-device/home"
+    # Its own Claude home, as a computer someone signed in on has: without
+    # one, a chat on the device can't start its provider.
+    mkdir -p "$fixture/devices/fixture-device/home/.claude"
     install_codex
     install_acp
     install_omp
@@ -970,11 +1011,13 @@ install_omp() {
 # Retained actors may already have moved into their own session and scope.
 # Use the fixture paths their environments carry as proof of ownership.
 session_processes() {
-    /usr/bin/python3 -I - "$1" "$task" "$$" "$BASHPID" <<'PYTHON'
+    /usr/bin/python3 -I - "$1" "$task" "${2:-}" "$$" "$BASHPID" <<'PYTHON'
+import json
 import os
 from pathlib import Path
 import select
 import signal
+import subprocess
 import sys
 import time
 
@@ -985,7 +1028,7 @@ def private_path(value, root):
     return value.startswith(root + b"/") and b".." not in value.split(b"/")
 
 
-def fixture_processes(task, excluded, owned=None):
+def fixture_processes(task, excluded, owned=None, candidates=None):
     task = os.fsencode(task)
     fixture = task + b"/fixture"
     home = fixture + b"/home"
@@ -999,7 +1042,8 @@ def fixture_processes(task, excluded, owned=None):
     }
     device = b"CAGENTS_FIXTURE_DEVICE_OF=" + fixture
     found = []
-    for entry in Path("/proc").iterdir():
+    entries = Path("/proc").iterdir() if candidates is None else (Path(f"/proc/{pid}") for pid in candidates)
+    for entry in entries:
         if not entry.name.isdecimal() or (pid := int(entry.name)) in excluded:
             continue
         if owned is not None and pid in owned:
@@ -1030,7 +1074,168 @@ def fixture_processes(task, excluded, owned=None):
     return sorted(found)
 
 
-def settle(task, excluded):
+def user_scope(pid):
+    """The user manager's scope holding `pid`, if it is in one."""
+    try:
+        cgroup = Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return None
+    manager = f"user@{os.getuid()}.service"
+    for line in cgroup.splitlines():
+        parts = line.partition("::")[2].split("/")
+        if manager in parts:
+            start = parts.index(manager) + 1
+            for index, part in enumerate(parts[start:], start):
+                if part.endswith(".scope"):
+                    return part, "/sys/fs/cgroup" + "/".join(parts[: index + 1])
+    return None
+
+
+def process_stat(pid):
+    """Parent PID and start time in kernel ticks, which distinguishes reused PIDs."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[-1].split()
+        return int(fields[1]), int(fields[19])
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        return None
+
+
+def fixture_snapshot(task, excluded):
+    roots = fixture_processes(task, excluded)
+    if not roots:
+        return set(), set()
+    processes = {}
+    children = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal() or (pid := int(entry.name)) in excluded:
+            continue
+        if (info := process_stat(pid)) is not None:
+            parent, start = info
+            processes[pid] = start
+            children.setdefault(parent, []).append(pid)
+
+    # Confirm the roots still carry the fixture environment after reading the
+    # process tree. Record the descendants before cleanup can reparent them.
+    pending = fixture_processes(task, excluded, candidates=roots)
+    identities = set()
+    scopes = set()
+    while pending:
+        pid = pending.pop()
+        start = processes.get(pid)
+        if start is None or (pid, start) in identities:
+            continue
+        if (info := process_stat(pid)) is None or info[1] != start:
+            continue
+        identities.add((pid, start))
+        scope = user_scope(pid)
+        if scope is not None and (current := process_stat(pid)) is not None and current[1] == start:
+            scopes.add(scope)
+        pending.extend(child for child in children.get(pid, ()) if processes[child] >= start)
+    return identities, scopes
+
+
+def scope_pids(directory):
+    """Read all members, including nested cgroups that are still present."""
+    pids = set()
+    for root, _, _ in os.walk(directory):
+        try:
+            pids.update(map(int, Path(root, "cgroup.procs").read_text().split()))
+        except FileNotFoundError:
+            pass
+    return pids
+
+
+def systemctl(*arguments, timeout=20):
+    return subprocess.run(
+        ["systemctl", "--user", *arguments],
+        env={"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def loaded(unit, timeout=20):
+    """Whether the user manager still knows `unit`. A query that gets no
+    answer, because it timed out or systemctl couldn't run, counts as loaded,
+    so a scope is never reported gone without an answer."""
+    try:
+        state = systemctl("show", "--property=LoadState", "--value", unit, timeout=timeout)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return True
+    return state.returncode == 0 and state.stdout.strip() not in ("", "not-found")
+
+
+def settle_scopes(scopes, foreign, task, excluded, identities):
+    """Collect empty fixture scopes and report who remains in shared ones."""
+    if not scopes or not Path(f"/run/user/{os.getuid()}/systemd/private").exists():
+        return
+    # Scopes that also hold the caller can stay loaded indefinitely.
+    left = sorted(scopes - foreign)
+    # Each query waits at most until the deadline, so a slow manager can't
+    # stretch the wait past it.
+    deadline = time.monotonic() + 5
+    while left and time.monotonic() < deadline:
+        still = []
+        for unit, path in left:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or loaded(unit, timeout=remaining):
+                still.append((unit, path))
+        left = still
+        if left:
+            time.sleep(min(0.2, max(0, deadline - time.monotonic())))
+    problems = []
+    for unit, path in [*left, *sorted(scopes & foreign)]:
+        pids = scope_pids(path)
+        if pids:
+            fixture = set(fixture_processes(task, excluded, candidates=pids))
+            for pid in pids - excluded - fixture:
+                if (info := process_stat(pid)) is not None and (pid, info[1]) in identities:
+                    fixture.add(pid)
+            if unrelated := pids - fixture - excluded:
+                print(f"leaving {unit} running for unrelated processes:", *sorted(unrelated), flush=True)
+            if fixture:
+                pids_text = ", ".join(map(str, sorted(fixture)))
+                problems.append(f"{unit} still runs fixture processes: {pids_text}")
+            continue
+        if (unit, path) in foreign:
+            continue
+        print("removing leftover fixture scope:", unit, flush=True)
+        try:
+            systemctl("stop", unit)
+            systemctl("reset-failed", unit)
+        except subprocess.TimeoutExpired:
+            problems.append(f"{unit} stop timed out")
+            continue
+        if loaded(unit):
+            problems.append(f"{unit} survived stop")
+    if problems:
+        raise RuntimeError(f"fixture scopes outlived cleanup: {'; '.join(problems)}")
+
+
+def encode_snapshot(identities, scopes):
+    return json.dumps((sorted(identities), sorted(scopes))) + "\n"
+
+
+def settle(task, excluded, snapshot):
+    foreign = {scope for pid in excluded if (scope := user_scope(pid)) is not None}
+    identities, scopes = fixture_snapshot(task, excluded)
+    if snapshot:
+        receipt = Path(snapshot)
+        earlier_identities, earlier_scopes = json.loads(receipt.read_text())
+        identities.update(map(tuple, earlier_identities))
+        scopes.update(map(tuple, earlier_scopes))
+        # A later stop must still recognize newly recorded descendants after
+        # their marked parents have exited or the supervisor has been killed.
+        temporary = receipt.with_suffix(f".{os.getpid()}.new")
+        temporary.write_text(encode_snapshot(identities, scopes))
+        temporary.replace(receipt)
+    settle_processes(task, excluded, scopes)
+    settle_scopes(scopes, foreign, task, excluded, identities)
+
+
+def settle_processes(task, excluded, scopes):
     owned = {}
     poller = select.poll()
     try:
@@ -1046,6 +1251,8 @@ def settle(task, excluded):
                     print("ending leftover fixture processes:", *found, flush=True)
                 for pid in found:
                     poller.register(owned[pid], select.POLLIN)
+                    if (scope := user_scope(pid)) is not None:
+                        scopes.add(scope)
                 for pid in [*pending, *found]:
                     try:
                         signal.pidfd_send_signal(owned[pid], signum)
@@ -1068,17 +1275,30 @@ def settle(task, excluded):
             os.close(fd)
 
 
-action, task, *shells = sys.argv[1:]
+action, task, snapshot, *shells = sys.argv[1:]
 excluded = {os.getpid(), *map(int, shells)}
 try:
     if action == "list":
         for pid in fixture_processes(task, excluded):
             print(pid)
+    elif action == "snapshot":
+        identities, scopes = fixture_snapshot(task, excluded)
+        sys.stdout.write(encode_snapshot(identities, scopes))
     else:
-        settle(task, excluded)
-except (OSError, RuntimeError) as error:
+        settle(task, excluded, snapshot)
+except (OSError, RuntimeError, ValueError) as error:
     sys.exit(f"native-evidence: {error}")
 PYTHON
+}
+
+request_session_stop() {
+    [ ! -e "$state/stop" ] || return 0
+    # Publish the request and the pre-teardown ancestry together. Several
+    # callers can request a stop, so keep the first snapshot.
+    local pending="$state/stop.$BASHPID"
+    session_processes snapshot >"$pending" || printf '[[], []]\n' >"$pending"
+    ln -- "$pending" "$state/stop" 2>/dev/null || [ -e "$state/stop" ]
+    rm -f -- "$pending"
 }
 
 stop_fixture_daemon() {
@@ -1104,9 +1324,12 @@ finish_session() {
     local status=$1
     trap ':' TERM INT HUP
     {
+        request_session_stop
         end_compositor
         stop_fixture_daemon
-        if ! session_processes settle; then
+        if session_processes settle "$state/stop"; then
+            rm -f -- "$state/stop"
+        else
             status=1
         fi
     } 9>&-
@@ -1333,7 +1556,7 @@ RULES
                 stop_deadline=$((SECONDS + 40))
             elif [ "$SECONDS" -ge "$deadline" ]; then
                 printf 'stopping: the session reached its %s second limit\n' "$limit"
-                touch "$state/stop"
+                request_session_stop
                 stop_deadline=$((SECONDS + 40))
             fi
         elif [ "$SECONDS" -ge "$stop_deadline" ]; then
@@ -1365,7 +1588,7 @@ run_inner() {
     fi
     if [ -n "$failure" ]; then
         [ -e "$state/failed" ] || printf '%s\n' "$failure" >"$state/failed"
-        touch "$state/stop"
+        request_session_stop
     else
         {
             printf 'WAYLAND_DISPLAY=%s\n' "$WAYLAND_DISPLAY"
@@ -1666,7 +1889,7 @@ cmd_open_window() {
             sleep 0.1
         done
         printf 'the additional window did not appear; see %s\n' "$logs/ui-$side-$slot.log" >"$state/failed"
-        touch "$state/stop"
+        request_session_stop
     ) 8>&- &
     watcher=$!
     trap '
@@ -1734,7 +1957,7 @@ cmd_relaunch() {
             sleep 0.1
         done
         printf 'the relaunched app window did not appear; see %s\n' "$logs/ui-$side.log" >"$state/failed"
-        touch "$state/stop"
+        request_session_stop
     ) 7>&- &
     watcher=$!
     trap 'rm -f -- "$state/replaying"; kill "$watcher" 2>/dev/null || :; wait "$watcher" 2>/dev/null || :' EXIT
@@ -1799,6 +2022,7 @@ cmd_start() {
         die 'this task already selected another instance; use a new task to change it' 2
     fi
     live_session && die 'a session is already running for this task; stop it first'
+    [ ! -s "$state/stop" ] || die 'the previous fixture cleanup is unfinished; run: stop'
     if [ "$keep_state" = false ] && [ -d "$seed" ] && [ -d "$fixture" ] && ! command -v rsync >/dev/null 2>&1; then
         die 'restoring the seed needs rsync, which keeps the directories its chats recorded; install rsync'
     fi
@@ -1873,6 +2097,7 @@ require_stopped_fixture() {
     local remaining
     lock_fixture_lifecycle
     live_session && die 'stop the session before changing its fixture'
+    [ ! -s "$state/stop" ] || die 'the previous fixture cleanup is unfinished; run: stop'
     remaining=$(session_processes list) || return
     [ -z "$remaining" ] || die 'processes of a lost session still use the fixture; run: stop'
 }
@@ -2127,7 +2352,7 @@ cmd_stop() {
     lock_fixture_lifecycle
     if live_session; then
         pid=$(cat "$state/pid")
-        touch "$state/stop"
+        request_session_stop
         local stopped_by=$((SECONDS + 120))
         while [ "$SECONDS" -lt "$stopped_by" ] && live_session; do
             sleep 0.1
@@ -2135,7 +2360,9 @@ cmd_stop() {
         live_session && die "session $pid has not stopped after 120 seconds; see $logs"
     fi
     remaining=$(session_processes list) || return
-    if [ -n "$remaining" ]; then
+    if [ -n "$remaining" ] || [ -s "$state/stop" ]; then
+        [ -s "$state/stop" ] || rm -f -- "$state/stop"
+        request_session_stop
         if [ -f "$state/source" ] && [ -f "$state/side" ]; then
             (
                 instance_name=$(cat "$state/instance" 2>/dev/null) || instance_name=
@@ -2143,9 +2370,14 @@ cmd_stop() {
                 stop_fixture_daemon
             ) 5>&- || :
         fi
-        session_processes settle || return
-        printf 'ended what remained of a lost session\n'
-    elif [ -n "${pid:-}" ]; then
+        session_processes settle "$state/stop" || return
+        rm -f -- "$state/stop"
+        if [ -z "${pid:-}" ]; then
+            printf 'ended what remained of a lost session\n'
+            return
+        fi
+    fi
+    if [ -n "${pid:-}" ]; then
         printf 'stopped\n'
     else
         printf 'no session is running\n'
@@ -2159,8 +2391,8 @@ cmd_status() {
             "$([ -e "$state/ready" ] && echo ready || echo starting)"
     else
         remaining=$(session_processes list) || return
-        if [ -n "$remaining" ]; then
-            printf 'session: lost, its supervisor is gone but processes remain; run: stop\n'
+        if [ -n "$remaining" ] || [ -s "$state/stop" ]; then
+            printf 'session: lost, fixture cleanup is unfinished; run: stop\n'
         else
             printf 'session: none\n'
             [ ! -e "$state/over-limit" ] || printf 'last session: %s\n' "$(cat "$state/over-limit")"
@@ -2185,7 +2417,7 @@ cmd_status() {
 # What build compiles, for builds made elsewhere: in the caller's own checkout
 # by native-evidence-remote, and of main by scripts/main-build-sentinel.
 if [ "${1:-}" = __build-arguments ]; then
-    build_arguments
+    build_arguments browserless . "${2:-}"
     exit 0
 fi
 

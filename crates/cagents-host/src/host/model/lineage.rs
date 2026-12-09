@@ -575,45 +575,26 @@ impl Registry {
         Self::predecessors_in(&self.db, session)
     }
 
+    /// Recorded predecessor links, closest first. A legacy lineage membership
+    /// by itself does not identify which process preceded a resume.
+    pub(in crate::host) fn session_predecessors(
+        &self,
+        session: TerminalId,
+    ) -> Result<Vec<TerminalId>, String> {
+        exact_predecessors(&self.db, session).map(|(_, visits)| visits)
+    }
+
     pub(super) fn predecessors_in(
         db: &rusqlite::Connection,
         session: TerminalId,
     ) -> Result<std::collections::BTreeSet<TerminalId>, String> {
-        let mut predecessors = std::collections::BTreeSet::new();
-        let Some(lineage) = lineage_in(db, session)? else {
-            return Ok(predecessors);
-        };
-        if session == lineage.0 {
-            return Ok(predecessors);
-        }
-        let mut direct = db
-            .prepare_cached(
-                "SELECT predecessor FROM session_lineage_predecessors WHERE successor=?1",
-            )
-            .map_err(|error| error.to_string())?;
-        let mut current = session;
-        while current != lineage.0 {
-            let Some(previous) = direct
-                .query_row([current.to_string()], |row| row.get::<_, String>(0))
-                .optional()
-                .map_err(|error| error.to_string())?
-            else {
-                break;
-            };
-            let previous = previous
-                .parse::<TerminalId>()
-                .map_err(|_| "Stored session predecessor is invalid".to_owned())?;
-            if previous == session
-                || !predecessors.insert(previous)
-                || lineage_in(db, previous)?.is_some_and(|stored| stored != lineage)
-            {
-                return Err("Stored session predecessor conflicts with its lineage".into());
-            }
-            current = previous;
-        }
+        let (lineage, exact) = exact_predecessors(db, session)?;
+        let mut predecessors = exact.into_iter().collect::<std::collections::BTreeSet<_>>();
         // A legacy row records membership and a root, but migration seeded
         // rows in UUID order. Only the root is a proven earlier session.
-        predecessors.insert(lineage.0);
+        if let Some(lineage) = lineage.filter(|lineage| session != lineage.0) {
+            predecessors.insert(lineage.0);
+        }
         Ok(predecessors)
     }
 
@@ -644,6 +625,42 @@ impl Registry {
         }
         Ok(channels)
     }
+}
+
+fn exact_predecessors(
+    db: &Connection,
+    session: TerminalId,
+) -> Result<(Option<Lineage>, Vec<TerminalId>), String> {
+    let lineage = lineage_in(db, session)?;
+    let mut predecessors = Vec::new();
+    let Some(lineage) = lineage.filter(|lineage| lineage.0 != session) else {
+        return Ok((lineage, predecessors));
+    };
+    let mut seen = std::collections::BTreeSet::from([session]);
+    let mut direct = db
+        .prepare_cached("SELECT predecessor FROM session_lineage_predecessors WHERE successor=?1")
+        .map_err(|error| error.to_string())?;
+    let mut current = session;
+    while current != lineage.0 {
+        let Some(previous) = direct
+            .query_row([current.to_string()], |row| row.get::<_, String>(0))
+            .optional()
+            .map_err(|error| error.to_string())?
+        else {
+            break;
+        };
+        let previous = previous
+            .parse::<TerminalId>()
+            .map_err(|_| "Stored session predecessor is invalid".to_owned())?;
+        if !seen.insert(previous)
+            || lineage_in(db, previous)?.is_some_and(|stored| stored != lineage)
+        {
+            return Err("Stored session predecessor conflicts with its lineage".into());
+        }
+        predecessors.push(previous);
+        current = previous;
+    }
+    Ok((Some(lineage), predecessors))
 }
 
 fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<Lineage>, String> {

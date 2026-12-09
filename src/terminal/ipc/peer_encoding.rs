@@ -16,6 +16,11 @@ pub const ENDED_TOOL_STATUS: u16 = 177;
 /// in at the agent's next step, as it was before.
 pub const QUEUE_WITH_AGENT: u16 = 286;
 
+/// The first protocol whose channels say whether they are internal: kept
+/// for an automation's own sessions. A client before it is sent channels
+/// without the mark.
+pub const INTERNAL_CHANNELS: u16 = 287;
+
 /// Earlier clients receive retryable Internal errors for store contention.
 pub(super) const STORE_BUSY_ERROR: u16 = 179;
 
@@ -164,6 +169,17 @@ pub const PULL_REQUEST_READS: u16 = 263;
 /// Omit the trailing read from older wire layouts.
 pub fn before_pull_request_reads<T>(_: &T) -> bool {
     encoding_before(PULL_REQUEST_READS)
+}
+
+/// The first protocol whose conversation worktrees and board cards say how
+/// their commit compares with their pull request's head, each side of it
+/// unknown until Git has answered. A client before it is sent them without,
+/// and marks nothing.
+pub const WORKTREE_HEAD_COMPARISON: u16 = 288;
+
+/// Omit the trailing head comparison from older wire layouts.
+pub fn before_worktree_head_comparison<T>(_: &T) -> bool {
+    encoding_before(WORKTREE_HEAD_COMPARISON)
 }
 
 /// Reads a struct whose last `omitted` fields a source from before the

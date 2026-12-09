@@ -607,12 +607,27 @@ fn board_json(
         .into_value()
 }
 
+/// Whether the card's commit is missing from its pull request: for an open
+/// one as the board marks it, unknown until Git has answered; for a
+/// finished one, whether anything local is left beyond it.
+fn unpushed(
+    pull: &cagents::work::PullRequest,
+    comparison: Option<cagents::work::HeadComparison>,
+) -> Option<bool> {
+    match pull.state {
+        PullRequestState::Open => comparison.and_then(|compared| compared.unpushed),
+        _ => Some(!pull.contains_local_head),
+    }
+}
+
 /// A card as a compact row. `card` is how commands name it: its branch, or
 /// its worktree's path when the branch is another card's or there is none,
 /// and then `branch` names the branch it has. `base` appears only where it
 /// is not the project's. Its pull request carries its number, title, state
-/// unless open, check outcome and review, and `unpushed` when the local
-/// head is not in it; its sessions their ID and state, which a terminal
+/// unless open, check outcome and review, `unpushed` when the local head is
+/// not in it and, while it is open, `unpulled` when it has commits the
+/// local head lacks; neither is said while Git has not answered. Its
+/// sessions their ID and state, which a terminal
 /// with no observed agent does not have. `active_at` is in Unix seconds.
 fn card_json(item: &Item, project_base: Option<&str>, detail: Detail) -> Value {
     let card = match &item.key {
@@ -635,7 +650,11 @@ fn card_json(item: &Item, project_base: Option<&str>, detail: Detail) -> Value {
             .put("draft", pull.draft)
             .put("checks", pull.checks.and_then(|checks| checks.outcome()))
             .put("review", pull.review)
-            .put("unpushed", !pull.contains_local_head)
+            .put("unpushed", unpushed(pull, item.head_comparison))
+            .put(
+                "unpulled",
+                item.head_comparison.and_then(|compared| compared.unpulled),
+            )
             .into_value()
     });
     let ticket = item.linear.as_ref().map(|ticket| {
@@ -1127,6 +1146,7 @@ mod tests {
             column: Column::Active,
             derived: Column::Active,
             pinned: true,
+            head_comparison: None,
         }
     }
 
@@ -1212,6 +1232,17 @@ mod tests {
         assert_eq!(complete["base"], "origin/main");
         assert_eq!(complete["primary"], false);
         assert_eq!(complete["pull_request"]["state"], "open");
+        // Open, what Git has not answered is not claimed either way.
+        assert_eq!(complete["pull_request"]["unpushed"], Value::Null);
+        assert_eq!(complete["pull_request"]["unpulled"], Value::Null);
+        let mut moved = card.clone();
+        moved.head_comparison = Some(cagents::work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: Some(true),
+        });
+        let moved = card_json(&moved, Some("origin/main"), Detail::Sparse);
+        assert_eq!(moved["pull_request"]["unpushed"], true);
+        assert_eq!(moved["pull_request"]["unpulled"], true);
         assert_eq!(complete["error"], Value::Null);
         // A card named by its worktree names its branch too, and a base
         // other than the project's is given.

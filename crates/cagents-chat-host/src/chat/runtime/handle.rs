@@ -13,6 +13,14 @@ use std::collections::BTreeMap;
 #[derive(Clone)]
 pub struct Handle(Owner);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderState {
+    Running,
+    Retiring,
+    Parked,
+    Exited,
+}
+
 /// The observed parent turn on one exact actor, used by delayed interrupts.
 pub struct InteractiveTurn {
     actor: LocalHandle,
@@ -291,6 +299,12 @@ impl Handle {
         proof: &crate::model::HostSessionProof,
     ) -> Result<u64, String> {
         RemoteActor::compact_retired_receipt(record, proof)
+    }
+    pub fn remove_retired_receipts(
+        record: &crate::daemon::holder_registry::Record,
+        proof: &crate::model::HostSessionProof,
+    ) -> Result<u64, String> {
+        RemoteActor::remove_retired_receipts(record, proof)
     }
     pub fn is_remote_record(record: &crate::daemon::holder_registry::Record) -> bool {
         RemoteActor::is_record(record)
@@ -682,7 +696,36 @@ impl Handle {
     /// Whether this attachment runs a provider. Saved history readers stay
     /// resident, and completed providers can still own other work.
     pub fn provider_running(&self) -> bool {
-        !self.is_read_only_history() && !self.is_completed()
+        matches!(
+            self.provider_state(),
+            ProviderState::Running | ProviderState::Retiring
+        )
+    }
+
+    pub fn provider_state(&self) -> ProviderState {
+        match &self.0 {
+            Owner::Remote(remote) => {
+                let retirement_unconfirmed = remote.retirement_unconfirmed();
+                let state = remote.state();
+                if state.completed {
+                    if state.provider_parked {
+                        ProviderState::Parked
+                    } else {
+                        ProviderState::Exited
+                    }
+                } else if state.provider_parked
+                    || (state.failure.is_none() && retirement_unconfirmed)
+                {
+                    ProviderState::Retiring
+                } else {
+                    ProviderState::Running
+                }
+            }
+            Owner::Local(local) if !local.is_read_only_history() && !local.is_completed() => {
+                ProviderState::Running
+            }
+            Owner::Local(_) => ProviderState::Exited,
+        }
     }
     pub fn resident_generation(&self) -> u64 {
         match &self.0 {
@@ -714,6 +757,25 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.try_stop_if_idle(generation, detached),
             Owner::Remote(remote) => remote.try_stop_if_idle(generation, detached),
+        }
+    }
+    pub fn supports_provider_retirement(&self) -> bool {
+        matches!(&self.0, Owner::Remote(remote) if remote.supports_provider_retirement())
+    }
+
+    /// A completed provider that its helper deliberately parked while idle.
+    pub fn provider_parked(&self) -> bool {
+        self.provider_state() == ProviderState::Parked
+    }
+
+    pub fn try_retire_idle_provider(
+        &self,
+        generation: u64,
+        detached: crate::daemon::owned_children::DetachedWork,
+    ) -> Result<bool, String> {
+        match &self.0 {
+            Owner::Remote(remote) => remote.try_retire_idle_provider(generation, detached),
+            Owner::Local(_) => Ok(false),
         }
     }
     pub fn usage(&self) -> chat::Usage {
@@ -1101,15 +1163,30 @@ impl Handle {
         directory: Option<&std::path::Path>,
     ) -> Option<chat::RequestSummary> {
         match &self.0 {
-            Owner::Local(local) => local
-                .0
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .requests
-                .first()?
-                .summary(directory),
-            Owner::Remote(remote) => remote.state().requests.first()?.summary(directory),
+            Owner::Local(local) => local.request_summary(directory),
+            // The actor elsewhere reads its requests as a local one does; a
+            // helper that predates sending its readings offers nothing in
+            // one tap.
+            Owner::Remote(remote) => {
+                let state = remote.state();
+                let request = state.requests.first()?;
+                request.summary(directory, state.request_readings.get(&request.id))
+            }
+        }
+    }
+    /// How the provider read `action` of the pending request `request_id`
+    /// when it asked it: `None` for an action it reads neither way, and for
+    /// any action of a retained helper that predates sending its readings.
+    pub fn plain_answer(&self, request_id: &str, action: &str) -> Option<chat::PlainAnswer> {
+        match &self.0 {
+            Owner::Local(local) => local.plain_answer(request_id, action),
+            Owner::Remote(remote) => remote
+                .state()
+                .request_readings
+                .get(request_id)?
+                .answers
+                .get(action)
+                .copied(),
         }
     }
     pub fn requests(&self) -> Vec<chat::Request> {
@@ -1264,12 +1341,25 @@ impl Handle {
             Owner::Remote(remote) => remote.close(),
         }
     }
-    /// Answers in the person's place, only while the exact request is still
-    /// pending; see [`crate::chat::ReviewedAnswer`].
-    pub fn answer_reviewed(&self, review: crate::chat::ReviewedAnswer) -> Result<(), Rejection> {
+    /// Admits a reviewed answer without waiting on the actor. The returned
+    /// delivery must run after admission ends: it sends a retained input and
+    /// waits for the actor's reply.
+    pub fn prepare_reviewed(
+        &self,
+        review: crate::chat::ReviewedAnswer,
+    ) -> Result<Box<dyn FnOnce() -> Result<(), Rejection>>, Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.answer_reviewed(review),
-            Owner::Remote(remote) => remote.answer_reviewed(review),
+            Owner::Local(actor) => Ok(Box::new(actor.enqueue_reviewed(review)?)),
+            Owner::Remote(actor) => Ok(Box::new(actor.reserve_reviewed(review)?)),
+        }
+    }
+    /// Answers the person's answer from outside the conversation only while
+    /// its request is pending as they read it; see
+    /// [`crate::chat::PendingAnswer`].
+    pub fn answer_pending(&self, answer: crate::chat::PendingAnswer) -> Result<(), Rejection> {
+        match &self.0 {
+            Owner::Local(local) => local.answer_pending(answer),
+            Owner::Remote(remote) => remote.answer_pending(answer),
         }
     }
     pub fn decline_answer(&self, command: Command) -> Result<(), String> {

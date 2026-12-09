@@ -476,3 +476,31 @@ fn targeted_removal_preserves_registered_worktrees_and_publishes_the_later_delet
     assert!(!registry.view_operation_seen(operation).unwrap());
     assert_eq!(registry.view_snapshot(&scope).unwrap(), snapshot);
 }
+
+#[test]
+fn a_scopes_operations_are_found_by_index() {
+    let (registry, _root, _repository) = fixture(ProjectKind::Folder);
+    // The compaction guard and the cascade from a removed scope both look up
+    // its operations by scope, which a busy week's retention made a scan.
+    for query in [
+        "SELECT 1 FROM view_operations WHERE scope = 7",
+        &format!(
+            "SELECT s.id FROM view_scopes s WHERE s.id = 7 AND {}",
+            super::super::compaction::UNUSED_WORKTREE
+        ),
+    ] {
+        let plan: Vec<String> = registry
+            .db
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("view_operations_by_scope")),
+            "{query}: {plan:?}"
+        );
+    }
+}

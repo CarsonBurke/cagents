@@ -760,6 +760,37 @@ esac
         self.assertEqual([json.loads(line)["type"] for line in history.read_text().splitlines()],
                          ["user", "assistant"])
 
+    def test_send_now_withdraws_a_waiting_question_before_starting_the_queue(self):
+        (self.config / "fixture-send-now").touch()
+        self.frames(
+            {"type": "assistant", "uuid": "ask-message",
+             "message": {"role": "assistant", "content": [
+                 {"type": "tool_use", "id": "ask-tool", "name": "AskUserQuestion", "input": {}}
+             ]}},
+            control("can_use_tool", "waiting question", tool_name="AskUserQuestion",
+                    tool_use_id="ask-tool", input={}),
+            {"_await": "answer"},
+        )
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.until(lambda frame: frame.get("request_id") == "waiting question")
+        now = control("interrupt", "send-now", send_now=True, message_uuid="prompt-2")
+
+        peer.send(now)
+        self.assertEqual(peer.response("send-now")["response"]["response"],
+                         {"still_queued": [], "send_now": "nothing_waiting"})
+        self.assertFalse(any(frame["type"] == "control_cancel_request" for frame in peer.frames))
+
+        peer.send(dict(prompt(2), priority="later"), now)
+        self.assertEqual(peer.response("send-now")["response"]["response"],
+                         {"still_queued": ["prompt-2"], "send_now": "stopped"})
+        self.assertEqual(peer.frames[-2],
+                         {"type": "control_cancel_request", "request_id": "waiting question"})
+        self.assertEqual(peer.result()["terminal_reason"], "aborted_tools")
+        peer.until(lambda frame: frame.get("command_uuid") == "prompt-2"
+                   and frame.get("state") == "started")
+        self.assertEqual(peer.result()["terminal_reason"], "completed")
+
     def test_send_now_stopped_records_a_stop_then_starts_the_queue(self):
         _, answer, after = self.send_now("stopped")
         self.assertEqual(answer["send_now"], "stopped")

@@ -887,7 +887,7 @@ impl Cagents {
         if self.active_workspace.is_none() {
             return false;
         }
-        let focused = self.workspace.focused();
+        let focused = self.remembered_focus();
         let active_order = self.active_channel_order();
         if let Some(id) = self.durable.active_channel {
             self.channel_offsets
@@ -1906,7 +1906,7 @@ impl Cagents {
             let key = if promoted { &path } else { previous };
             self.worktree_offsets
                 .insert(key.clone(), self.workspace.camera().offset());
-            if let Some(focused) = self.workspace.focused() {
+            if let Some(focused) = self.remembered_focus() {
                 self.worktree_focus.insert(key.clone(), focused);
             } else {
                 self.worktree_focus.remove(key);
@@ -2506,6 +2506,184 @@ mod tests {
         );
     }
 
+    /// With focus following the mouse, the pointer crosses other panes on its
+    /// way to the sidebar. Coming back to the channel, then or after a
+    /// restart, lands on the pane last chosen there, not the last crossed.
+    #[test]
+    fn returning_to_a_channel_lands_on_its_chosen_pane_not_the_last_hovered() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.settings.focus_follows_mouse = true;
+        register_worktrees(&mut app, &["/repo"]);
+        let project_id = app.sidebar_model.projects[0].id;
+        let [left, chosen, crossed, other] = std::array::from_fn(|_| terminal("/repo"));
+        let (a, b) = (ChannelId::new(), ChannelId::new());
+        let channel = |id, title: &str, cards: Vec<CardId>| ProjectChannel {
+            title_source: Default::default(),
+            id,
+            project_id,
+            title: title.into(),
+            ordinal: 0,
+            shared: false,
+            focused: cards.first().copied(),
+            cards,
+            checkout: None,
+        };
+        app.durable = Arc::new(WorkspaceState {
+            cards: vec![left.clone(), chosen.clone(), crossed.clone(), other.clone()].into(),
+            active_channel: Some(a),
+            channels: vec![
+                channel(a, "A", vec![left.id, chosen.id, crossed.id]),
+                channel(b, "B", vec![other.id]),
+            ],
+            ..WorkspaceState::default()
+        });
+        // The first two panes show, the second only in part.
+        app.workspace.resize_viewport(1_000.0);
+        let _ = app.restore_worktree_scope();
+        assert_eq!(app.workspace.focused(), Some(left.id));
+        let viewport = |app: &mut Cagents, event| {
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event,
+            }));
+        };
+        viewport(
+            &mut app,
+            WorkspaceViewportEvent::PointerFocused {
+                card: chosen.id,
+                primary: true,
+            },
+        );
+        assert_eq!(app.workspace.focused(), Some(chosen.id));
+        // On the way to the sidebar the pointer crosses a pane, which takes
+        // the focus without being chosen.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
+        assert_eq!(app.workspace.focused(), Some(crossed.id));
+
+        // Choosing the channel already open goes back to the chosen pane.
+        let _ = app.handle_channel_ui(channel_ui::Action::Open(a));
+        assert_eq!(app.workspace.focused(), Some(chosen.id));
+
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
+        assert_eq!(app.workspace.focused(), Some(crossed.id));
+        let _ = app.handle_channel_ui(channel_ui::Action::Open(b));
+        assert_eq!(app.workspace.focused(), Some(other.id));
+        let _ = app.handle_channel_ui(channel_ui::Action::Open(a));
+        assert_eq!(app.workspace.focused(), Some(chosen.id));
+
+        // The memory is saved with the window and survives a restart, even
+        // when the channel was left showing a pane the pointer only crossed.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
+        assert_eq!(app.workspace.focused(), Some(crossed.id));
+        app.snapshot_workspace_scope();
+        let saved = serde_json::to_string(&*app.durable).unwrap();
+        let mut restarted = super::super::tests::context_inspector_test_app(false);
+        restarted.sidebar_model = app.sidebar_model.clone();
+        restarted.durable = Arc::new(serde_json::from_str(&saved).unwrap());
+        let _ = restarted.restore_worktree_scope();
+        assert_eq!(restarted.durable.active_channel, Some(a));
+        assert_eq!(restarted.workspace.focused(), Some(chosen.id));
+
+        // A chosen pane scrolled out of sight gives way to the focused one,
+        // which the strip's restored scroll position shows.
+        viewport(
+            &mut app,
+            WorkspaceViewportEvent::PointerFocused {
+                card: left.id,
+                primary: true,
+            },
+        );
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(chosen.id));
+        assert_eq!(app.remembered_focus(), Some(left.id));
+        let _ = app.workspace.native_scroll(800.0, 1_000.0);
+        assert_eq!(app.remembered_focus(), Some(chosen.id));
+        // So does one that is closing.
+        let _ = app.workspace.native_scroll(0.0, 1_000.0);
+        assert_eq!(app.remembered_focus(), Some(left.id));
+        Arc::make_mut(&mut app.durable).cards[0].existence = Existence::Closing {
+            operation_id: crate::model::OperationId::new(),
+        };
+        assert_eq!(app.remembered_focus(), Some(chosen.id));
+    }
+
+    /// A pane the pointer stops on to read is remembered as one chosen is,
+    /// while one it only crosses on the way out is not. Workspace home keeps
+    /// no channel or worktree record, so the window's saved focus is what it
+    /// comes back to after a restart, and that follows the same rule.
+    #[test]
+    fn home_and_rested_panes_are_remembered_and_crossed_panes_are_not() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.settings.focus_follows_mouse = true;
+        let [chosen, read, crossed, parked] = std::array::from_fn(|_| terminal("/scratch"));
+        app.durable = Arc::new(WorkspaceState {
+            cards: vec![
+                chosen.clone(),
+                read.clone(),
+                crossed.clone(),
+                parked.clone(),
+            ]
+            .into(),
+            focused: Some(chosen.id),
+            ..WorkspaceState::default()
+        });
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        // The first two panes show, the second only in part.
+        app.workspace.resize_viewport(1_000.0);
+        assert_eq!(app.active_workspace, None);
+        let viewport = |app: &mut Cagents, event| {
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event,
+            }));
+        };
+        viewport(
+            &mut app,
+            WorkspaceViewportEvent::PointerFocused {
+                card: chosen.id,
+                primary: true,
+            },
+        );
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
+        assert_eq!(app.workspace.focused(), Some(crossed.id));
+        assert_eq!(app.durable.focused, Some(crossed.id));
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.focused, Some(chosen.id));
+
+        let saved = serde_json::to_string(&*saved).unwrap();
+        let mut restarted = super::super::tests::context_inspector_test_app(false);
+        restarted.durable = Arc::new(serde_json::from_str(&saved).unwrap());
+        let _ = restarted.restore_workspace_scope(true, None);
+        assert_eq!(restarted.active_workspace, None);
+        assert_eq!(restarted.workspace.focused(), Some(chosen.id));
+
+        // Passing over a pane does not make it the one to come back to;
+        // stopping on it does.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(read.id));
+        assert_eq!(app.remembered_focus(), Some(chosen.id));
+        assert_eq!(app.rest_wanted(), Some(read.id));
+        viewport(&mut app, WorkspaceViewportEvent::PointerRested(read.id));
+        assert_eq!(app.remembered_focus(), Some(read.id));
+        assert_eq!(app.rest_wanted(), None, "a pane is rested on once");
+        // Nor does a rest reported for a pane the pointer has since left.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(crossed.id));
+        viewport(&mut app, WorkspaceViewportEvent::PointerRested(read.id));
+        assert_eq!(app.workspace.focused(), Some(crossed.id));
+        assert_eq!(app.remembered_focus(), Some(read.id));
+        assert_eq!(app.persistent_workspace().focused, Some(read.id));
+        // A rest remembers the pane without choosing it: news there stays
+        // unread, and new panes still open beside the pane last clicked.
+        assert_eq!(app.placement_anchor(), Some(chosen.id));
+
+        // Parking the pointer on a pane while typing elsewhere, such as in
+        // sidebar search, is not stopping there to read it.
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(parked.id));
+        drop(app.update(Message::HoverKeyboardHeldOutside(parked.id)));
+        assert_eq!(app.rest_wanted(), None);
+        viewport(&mut app, WorkspaceViewportEvent::PointerRested(parked.id));
+        assert_eq!(app.workspace.focused(), Some(parked.id));
+        assert_eq!(app.remembered_focus(), Some(read.id));
+    }
+
     #[test]
     fn closing_last_channel_card_keeps_empty_scope_available_for_new_cards() {
         let mut app = super::super::tests::context_inspector_test_app(false);
@@ -3059,6 +3237,7 @@ mod tests {
                 workspace_widget::Events {
                     viewport: |_| (),
                     reads_on_scroll: |_| false,
+                    rests_on: None,
                 },
             )
         };

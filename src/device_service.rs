@@ -4,8 +4,42 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
+
+/// Why [`Operation::Read`] refused a regular file as text the device's
+/// editor can show. Each is told by the daemon's message, which daemons of
+/// every version send unchanged, so a window can offer to open the file in
+/// its computer's app instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadRefusal {
+    Binary,
+    NotUtf8,
+    TooLarge,
+}
+
+impl ReadRefusal {
+    const ALL: [Self; 3] = [Self::Binary, Self::NotUtf8, Self::TooLarge];
+
+    /// What the daemon says, the wire contract a window recognizes.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Binary => "binary files cannot be edited",
+            Self::NotUtf8 => "file is not UTF-8 text",
+            Self::TooLarge => "text exceeds remote editor limit (512 KiB)",
+        }
+    }
+
+    /// The refusal a Read's error reports, after whatever the connection
+    /// put before the daemon's message.
+    pub fn recognize(error: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|refusal| error.ends_with(refusal.message()))
+    }
+}
 /// Leave room for the response envelope without increasing the IPC frame cap.
 pub const MAX_DEVICE_IMAGE_BYTES: usize = crate::terminal::ipc::MAX_FRAME_BYTES - 4096;
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub mod copy_edits;
 pub mod editor;
 pub mod file_download;
 pub mod file_upload;
@@ -509,11 +543,9 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
             ) = serde_json::from_value(reports).map_err(|error| error.to_string())?;
             let cache = Cache::installation().ok_or("The device account cache is unavailable")?;
             for (account, entry) in entries {
-                if let Some(key) = account.cache_key() {
-                    cache
-                        .store(&key, entry)
-                        .map_err(|error| error.to_string())?;
-                }
+                cache
+                    .store_account(&account, entry)
+                    .map_err(|error| error.to_string())?;
             }
             for (provider, catalog) in catalogs {
                 cache
@@ -639,6 +671,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
         Operation::ReadImageAsset { reference } => {
             crate::chat::attachment_assets::read(&reference, MAX_DEVICE_IMAGE_BYTES)
                 .map(Reply::Image)
+                .map_err(String::from)
         }
         Operation::ImageAssetSizes(references) => {
             crate::chat::attachment_assets::sizes(&references).map(Reply::ImageAssetSizes)
@@ -721,6 +754,35 @@ fn write_with_sync(
     })
 }
 
+/// Picks a retained root and the canonical path used for the save lock.
+#[cfg(feature = "host")]
+fn editor_write_root(root: &std::path::Path) -> std::io::Result<(crate::fs_safety::Root, PathBuf)> {
+    let opened = crate::fs_safety::Root::open(root)?;
+    let canonical = root.canonicalize()?;
+    Ok((opened, canonical))
+}
+
+/// The directory selected by the lock must still have the same name and
+/// identity. A symlink used to reach it can move without changing either.
+#[cfg(feature = "host")]
+fn verify_editor_write_root(
+    root: &crate::fs_safety::Root,
+    canonical: &std::path::Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let named = std::fs::metadata(canonical)?;
+    let retained = root.metadata()?;
+    if (retained.dev(), retained.ino()) != (named.dev(), named.ino())
+        || canonical.canonicalize()? != canonical
+    {
+        return Err(std::io::Error::other(
+            "the device folder changed before saving",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "host")]
 fn write_editor_text(
     root: &std::path::Path,
@@ -730,20 +792,25 @@ fn write_editor_text(
     content: &str,
     sync_parent: impl FnOnce(&crate::fs_safety::Root) -> std::io::Result<()>,
 ) -> Result<editor::Saved, String> {
-    use crate::fs_safety;
-    let canonical_root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
-    let lock = mutation_lock(canonical_root.join(path));
+    let (root, canonical) = editor_write_root(root).map_err(|error| error.to_string())?;
+    let lock = mutation_lock(canonical.join(path));
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     if content.len() as u64 > MAX_TEXT_BYTES {
-        return Err("text exceeds remote editor limit (512 KiB)".into());
+        return Err(ReadRefusal::TooLarge.message().into());
     }
-    let root = fs_safety::Root::open(root).map_err(|error| error.to_string())?;
-    verify_editor_text(&root, path, expected, revision)?;
+    let verify_root =
+        || verify_editor_write_root(&root, &canonical).map_err(|error| error.to_string());
+    let verify_file = || verify_editor_text(&root, path, expected, revision);
+    verify_root()?;
+    verify_file()?;
     let published = crate::repository::editor_file::publish_replacement(
         &root,
         path,
         content.as_bytes(),
-        || verify_editor_text(&root, path, expected, revision),
+        || {
+            verify_file()?;
+            verify_root()
+        },
         sync_parent,
     )?;
     // Rename can change ctime. Report the installed descriptor's revision
@@ -873,15 +940,16 @@ fn read(root: &crate::fs_safety::Root, path: &std::path::Path) -> Result<String,
     decode_editor_text(bytes)
 }
 
-#[cfg(feature = "host")]
-fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
+/// The text the device's editor reads `bytes` as, or why it can't edit them.
+#[cfg(any(feature = "host", feature = "ui"))]
+pub fn decode_editor_text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() as u64 > MAX_TEXT_BYTES {
-        return Err("text exceeds remote editor limit (512 KiB)".into());
+        return Err(ReadRefusal::TooLarge.message().into());
     }
     if bytes.contains(&0) {
-        return Err("binary files cannot be edited".into());
+        return Err(ReadRefusal::Binary.message().into());
     }
-    String::from_utf8(bytes).map_err(|_| "file is not UTF-8 text".into())
+    String::from_utf8(bytes).map_err(|_| ReadRefusal::NotUtf8.message().into())
 }
 #[cfg(feature = "host")]
 fn read_editor_text(
@@ -2293,6 +2361,44 @@ mod tests {
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
+    /// A window tells which refusals another app can open from the daemon's
+    /// message, whatever the connection puts before it; other failures,
+    /// such as a missing file, are not among them.
+    #[test]
+    fn read_refusals_are_recognized_from_the_daemons_message() {
+        let directory = tempfile::tempdir().unwrap();
+        let load = |name: &str, bytes: &[u8]| {
+            std::fs::write(directory.path().join(name), bytes).unwrap();
+            let error = execute(Operation::Read {
+                root: directory.path().into(),
+                path: name.into(),
+            })
+            .unwrap_err();
+            // As the window receives it: the daemon's refusal, rendered as
+            // the control connection reports it.
+            ReadRefusal::recognize(
+                &crate::control::ControlError::Remote {
+                    code: crate::terminal_ipc::ProtocolErrorCode::InvalidRequest,
+                    message: error,
+                    retryable: false,
+                }
+                .to_string(),
+            )
+        };
+        assert_eq!(load("report.pdf", b"%PDF-1.7\0"), Some(ReadRefusal::Binary));
+        assert_eq!(load("latin1.txt", b"caf\xe9"), Some(ReadRefusal::NotUtf8));
+        assert_eq!(
+            load("large.log", &vec![b'x'; MAX_TEXT_BYTES as usize + 1]),
+            Some(ReadRefusal::TooLarge)
+        );
+        let missing = execute(Operation::Read {
+            root: directory.path().into(),
+            path: "missing".into(),
+        })
+        .unwrap_err();
+        assert_eq!(ReadRefusal::recognize(&missing), None);
+    }
+
     #[test]
     fn remote_editor_refuses_save_after_file_grows_beyond_read_limit() {
         let directory = tempfile::tempdir().unwrap();
@@ -3395,6 +3501,68 @@ mod tests {
     }
 
     #[test]
+    fn a_device_save_retains_the_folder_selected_for_its_lock() {
+        use std::os::unix::fs::symlink;
+        use std::path::Path;
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original/project");
+        let elsewhere = directory.path().join("elsewhere/project");
+        for (root, text) in [(&original, "first"), (&elsewhere, "second")] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("draft.txt"), text).unwrap();
+        }
+        let alias = directory.path().join("alias");
+        symlink("original", &alias).unwrap();
+        let path = Path::new("draft.txt");
+        assert!(
+            editor_write_root(&alias).is_err(),
+            "a final symlink is refused"
+        );
+        let (selected, canonical) = editor_write_root(&alias.join("project")).unwrap();
+        let (_, direct) = editor_write_root(&original).unwrap();
+        assert_eq!(canonical, direct, "both callers use the same save lock");
+
+        std::fs::remove_file(&alias).unwrap();
+        symlink("elsewhere", &alias).unwrap();
+        let lock = mutation_lock(canonical.join(path));
+        let _guard = lock.lock().unwrap();
+        verify_editor_write_root(&selected, &canonical).unwrap();
+        let (_, revision) = read_editor_text(&selected, path).unwrap();
+        crate::repository::editor_file::publish_replacement(
+            &selected,
+            path,
+            b"saved",
+            || verify_editor_text(&selected, path, "first", Some(revision)),
+            crate::fs_safety::sync_directory,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(original.join(path)).unwrap(),
+            "saved"
+        );
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.join(path)).unwrap(),
+            "second"
+        );
+    }
+
+    #[test]
+    fn a_save_refuses_a_root_moved_outside_its_lock_path() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("original");
+        let moved = directory.path().join("moved");
+        std::fs::create_dir(&original).unwrap();
+        let (selected, canonical) = editor_write_root(&original).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        // Even an alias to the same directory now names a different lock.
+        symlink(&moved, &original).unwrap();
+        assert!(verify_editor_write_root(&selected, &canonical).is_err());
+    }
+
+    #[test]
     fn published_save_reports_unconfirmed_durability_and_accepts_the_new_baseline() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("file");
@@ -3562,6 +3730,45 @@ pub fn request_versioned_editor_save(
     operation: Operation,
     revision: Option<crate::fs_safety::FileRevision>,
 ) -> Result<editor::Saved, FileSaveFailure> {
+    let Operation::Write {
+        root,
+        path,
+        expected,
+        content,
+    } = operation
+    else {
+        return Err(FileSaveFailure {
+            message: "This request is not a device file save.".into(),
+            outcome_unknown: false,
+        });
+    };
+    let revision = revision.ok_or_else(|| FileSaveFailure {
+        message: "Reload this file from the device before saving.".into(),
+        outcome_unknown: false,
+    })?;
+    let saved = request_editor_write(editor::Request::Write {
+        root,
+        path,
+        expected,
+        revision,
+        content,
+    })?;
+    if saved.revision.is_some() {
+        Ok(saved)
+    } else {
+        Err(FileSaveFailure {
+            message: saved.durability_error.unwrap_or_else(|| {
+                "Could not confirm the revision after saving on the device.".into()
+            }),
+            outcome_unknown: true,
+        })
+    }
+}
+
+/// A publication can be confirmed even if its response cannot name the
+/// resulting revision. Write-back reads it again and keeps any sync warning.
+#[cfg(feature = "ui")]
+pub fn request_editor_write(request: editor::Request) -> Result<editor::Saved, FileSaveFailure> {
     use crate::terminal_ipc::capabilities::Capability;
 
     let unasked = |message: String| FileSaveFailure {
@@ -3574,31 +3781,8 @@ pub fn request_versioned_editor_save(
             "Update the selected device's cagents daemon before saving this file.".into(),
         ));
     }
-    let Operation::Write {
-        root,
-        path,
-        expected,
-        content,
-    } = operation
-    else {
-        return Err(unasked("This request is not a device file save.".into()));
-    };
-    let revision = revision
-        .ok_or_else(|| unasked("Reload this file from the device before saving.".into()))?;
-    match client.device_editor_operation(editor::Request::Write {
-        root,
-        path,
-        expected,
-        revision,
-        content,
-    }) {
-        Ok(Some(editor::Reply::Saved(saved))) if saved.revision.is_some() => Ok(saved),
-        Ok(Some(editor::Reply::Saved(saved))) => Err(FileSaveFailure {
-            message: saved.durability_error.unwrap_or_else(|| {
-                "Could not confirm the revision after saving on the device.".into()
-            }),
-            outcome_unknown: true,
-        }),
+    match client.device_editor_operation(request) {
+        Ok(Some(editor::Reply::Saved(saved))) => Ok(saved),
         Ok(None) => Err(unasked(
             "This device does not support versioned file saves.".into(),
         )),

@@ -2417,6 +2417,7 @@ fn shared_channel_edges_leave_every_channel_id_naming_one_node() {
         title: title.to_owned(),
         ordinal,
         checkout: None,
+        internal: false,
     };
 
     draw_frames(&mut app, 4, |app, frame| {
@@ -6956,6 +6957,201 @@ fn restored_live_terminal(program: &str) -> CardState {
     card
 }
 
+#[test]
+fn an_older_device_can_only_attach_an_exact_live_terminal_on_its_original_daemon() {
+    use crate::terminal::ipc::{
+        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        ServerResponse, TerminalDescriptor, read_frame, write_frame,
+    };
+    use std::os::unix::net::UnixStream;
+
+    for (original_daemon, live) in [(true, true), (true, false), (false, true)] {
+        let CardKind::Terminal(source) = restored_live_terminal("/bin/sh").kind else {
+            unreachable!()
+        };
+        let mut proof = source.continuity.live_proof().unwrap();
+        if !original_daemon {
+            proof.host_incarnation = "another-daemon".into();
+        }
+        let mut terminal = TerminalDescriptor::relaunchable(source.id, source.launch.clone(), None);
+        if live {
+            terminal.session = source.clone();
+        }
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let server_proof = proof.clone();
+        let server = std::thread::spawn(move || {
+            let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+            let respond = |peer: &mut UnixStream, request_id, response| {
+                write_frame(
+                    peer,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request_id),
+                        proof: server_proof.clone(),
+                        message: ServerMessage::Response { response },
+                    },
+                )
+                .unwrap();
+            };
+            respond(
+                &mut peer,
+                connect.request_id,
+                ServerResponse::Connected {
+                    proof: server_proof.clone(),
+                    resumed: Vec::new(),
+                },
+            );
+            if original_daemon {
+                let list: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                assert!(matches!(
+                    list.request,
+                    ClientRequest::ListPage { after: None }
+                ));
+                respond(
+                    &mut peer,
+                    list.request_id,
+                    ServerResponse::ListedPage {
+                        terminals: vec![terminal],
+                        complete: true,
+                    },
+                );
+            }
+            assert!(read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none());
+        });
+        let client = crate::control::ControlClient::from_stream(stream).unwrap();
+        let socket = PathBuf::from("/device/legacy-daemon.sock");
+        let selected = recover_device_terminal_on(
+            crate::terminal::ReadyDaemon {
+                socket: socket.clone(),
+                client,
+            },
+            source.clone(),
+            Some(crate::terminal::ipc::named::TerminalRecoveryOpen {
+                explicit_retry: true,
+                options: Default::default(),
+                capture: None,
+            }),
+        );
+        if original_daemon && live {
+            let Ok(Some((recovered, TerminalStartMode::Attach(attached)))) = selected else {
+                panic!("an exact live terminal should keep its legacy attach path");
+            };
+            assert_eq!(recovered.session, source);
+            assert_eq!(recovered.socket, Some(socket));
+            assert_eq!(attached, proof);
+        } else {
+            assert!(matches!(selected, Err(message) if message.contains("Update cagents")));
+        }
+        server.join().unwrap();
+    }
+}
+
+/// A Restart refused for an ended terminal leaves a failed pane over the
+/// final screen. The failure view draws Copy details and Open transcript
+/// folder under their named ids, and the ended footer used to draw the same
+/// diagnostics again: the duplicate named ids shared one widget state, which
+/// left a button stateless and panicked the next draw. The footer under a
+/// failed pane keeps only how the process ended and its saved output.
+#[test]
+fn a_refused_restart_draws_the_failed_pane_and_its_footer() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.durable.cards[0].id;
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(3),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    app.set_exposure(card, Exposure::Visible);
+    app.cards.insert(card, CardRuntime::Completed);
+    let diagnostics = card_control_id(card, "failure.copy").to_string();
+    assert!(
+        widget_id_counts(&mut app.view()).contains_key(&diagnostics),
+        "the ended footer has to draw its diagnostics before the refusal"
+    );
+    draw_frames(&mut app, 2, |app, frame| {
+        if frame == 0 {
+            app.fail_runtime(card, "The device refused the Restart".into());
+        }
+    });
+    let mounted = widget_id_counts(&mut app.view());
+    assert_eq!(mounted.get(&diagnostics), Some(&1), "{mounted:?}");
+    assert!(
+        !mounted.contains_key(&card_control_id(card, "ended.relaunch").to_string()),
+        "the failure view offers the next attempt: {mounted:?}"
+    );
+}
+
+/// Which route a start takes. In a device window, Retry of a terminal lost
+/// with a live proof goes to the device's recovery, which launches the
+/// replacement from a shared pane's captured source. An ended one is
+/// reconciled from the window, whose launch of a shared pane goes through the
+/// capture-checked shared spawn on the daemon the window uses, the device's.
+/// This checks the route only: `shared` stands for `attaches_as_shared`,
+/// and the capture itself is decided separately from `pane_is_shared`.
+#[test]
+fn a_shared_device_retry_is_decided_by_the_device() {
+    let CardKind::Terminal(live) = restored_live_terminal("/bin/sh").kind else {
+        unreachable!()
+    };
+    let mut ended = live.clone();
+    ended.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(3),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    let ended = fresh_terminal_relaunch(&ended).unwrap();
+    assert!(matches!(
+        terminal_start_mode(&ended),
+        Ok(TerminalStartMode::Spawn(_))
+    ));
+
+    let route = |session, shared, retry, reserved, device| {
+        terminal_start_route(session, shared, retry, reserved, device)
+    };
+    // Retry of a shared pane on a device.
+    assert_eq!(
+        route(&live, true, true, false, true),
+        TerminalStartRoute::Device
+    );
+    assert_eq!(
+        route(&ended, true, true, false, true),
+        TerminalStartRoute::Reconcile
+    );
+    // Opening a shared pane attaches the terminal its view's daemon hosts,
+    // and a reserved save completes there, on any computer.
+    for device in [false, true] {
+        assert_eq!(
+            route(&live, true, false, false, device),
+            TerminalStartRoute::Shared
+        );
+        assert_eq!(
+            route(&ended, true, true, true, device),
+            TerminalStartRoute::Shared
+        );
+    }
+    // A window-local pane on a device is the device's to recover too, and
+    // on this computer every Retry is reconciled here.
+    assert_eq!(
+        route(&live, false, false, false, true),
+        TerminalStartRoute::Device
+    );
+    for shared in [false, true] {
+        assert_eq!(
+            route(&live, shared, true, false, false),
+            TerminalStartRoute::Reconcile
+        );
+    }
+}
+
 /// All saved owners, including plain shells, use one metadata-only lane.
 #[test]
 fn restored_agents_attach_one_at_a_time_after_visible_cards_start() {
@@ -9597,6 +9793,114 @@ fn closing_a_card_retires_everything_it_held_at_the_lsp_boundary() {
     assert!(!app.lsp_pending_jumps.contains_key(&card));
 }
 
+/// A server idles out only once it holds no documents, so a hidden pane
+/// that kept its document would keep its server for the whole session and,
+/// one worktree at a time, fill the session cap.
+#[test]
+fn hibernating_a_repository_pane_releases_its_document_until_it_returns() {
+    let executor = current_thread_runtime();
+    let _entered = executor.enter();
+    let mut app = lsp_test_app();
+    app.lsp = LspManager::new(AppSettings::default().language_servers);
+    app.lifecycle = LifecycleManager::new(LifecycleBudget {
+        max_hot_cards: 6,
+        offscreen_grace: Duration::ZERO,
+    });
+    let now = Instant::now();
+    let panes: Vec<_> = (0..3)
+        .map(|index| {
+            let card = repository_card(&mut app, "/repo");
+            let (runtime, _) =
+                RepositoryRuntime::open_fixture(card, &format!("{index}.rs"), "fn main() {}\n");
+            app.cards
+                .insert(card, CardRuntime::Repository(Box::new(runtime)));
+            app.lifecycle
+                .register(card, Exposure::Visible, Residency::Hot, now);
+            drop(app.drain_lsp_intents(card));
+            card
+        })
+        .collect();
+    let [hidden, other, shown] = panes[..] else {
+        unreachable!()
+    };
+    let opened: Vec<_> = panes
+        .iter()
+        .map(|card| app.lsp_document(*card).unwrap())
+        .collect();
+    // An unsaved edit the reopened document has to carry.
+    let runtime = repository_runtime_mut(&mut app, hidden);
+    runtime.move_cursor_to(LspPosition::new(0, 0));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card: hidden,
+        action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(Arc::new(
+            "\n".into(),
+        ))),
+    }));
+    drop(app.drain_lsp_intents(hidden));
+    assert_eq!(app.lsp.document_version(opened[0]), Some(2));
+
+    drop(app.reconcile_lifecycle(&HashSet::from([shown]), &HashSet::new(), &HashSet::new()));
+
+    let open_documents = opened
+        .iter()
+        .filter(|doc| app.lsp.document_version(**doc).is_some())
+        .count();
+    for card in [hidden, other] {
+        assert_eq!(
+            app.lifecycle.state(card).map(|(_, residency)| residency),
+            Some(&Residency::Hibernated)
+        );
+        assert!(app.lsp_document(card).is_none());
+    }
+    assert_eq!(open_documents, 1);
+    assert_eq!(app.lsp_document(shown), Some(opened[2]));
+    assert!(repository_runtime_mut(&mut app, hidden).is_dirty());
+
+    // A file that loads while the pane is hidden waits for it to return.
+    repository_runtime_mut(&mut app, other).resync_lsp();
+    drop(app.drain_lsp_intents(other));
+    assert!(app.lsp_document(other).is_none());
+
+    drop(app.reconcile_lifecycle(
+        &HashSet::from([hidden, shown]),
+        &HashSet::new(),
+        &HashSet::new(),
+    ));
+
+    let reopened = app.lsp_document(hidden).unwrap();
+    assert_ne!(reopened, opened[0]);
+    assert_eq!(app.lsp.document_version(reopened), Some(2));
+    assert_eq!(app.lsp_document(shown), Some(opened[2]));
+    assert!(app.lsp_document(other).is_none());
+
+    // The pane whose open waited reopens too, once, when it returns.
+    drop(app.reconcile_lifecycle(
+        &HashSet::from([hidden, other, shown]),
+        &HashSet::new(),
+        &HashSet::new(),
+    ));
+    assert!(app.lsp_document(other).is_some());
+    assert_eq!(app.lsp_document(hidden), Some(reopened));
+}
+
+/// A repository pane is opened like any other, so the lifecycle has to hold
+/// it for hibernation to ever release its language server.
+#[test]
+fn an_attached_repository_pane_is_held_by_the_lifecycle() {
+    let mut app = lsp_test_app();
+    let card = repository_card(&mut app, "/repo");
+    let view = match &app.card_state(card).unwrap().kind {
+        CardKind::Repository(view) => view.clone(),
+        _ => unreachable!(),
+    };
+    drop(app.attach_repository_pane(card, view));
+    assert_eq!(
+        app.lifecycle.state(card).map(|(_, residency)| residency),
+        Some(&Residency::Hot)
+    );
+    assert!(app.lifecycle.is_unbudgeted(card));
+}
+
 #[test]
 fn inexact_editor_changes_invalidate_diagnostics_through_the_real_drain() {
     let executor = current_thread_runtime();
@@ -9927,7 +10231,7 @@ fn a_jump_into_stale_diagnostics_is_refused() {
 }
 
 /// A current-thread Tokio runtime, entered or blocked on by the test.
-fn current_thread_runtime() -> tokio::runtime::Runtime {
+pub(super) fn current_thread_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -12337,6 +12641,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         observed_run: None,
         released_repository_navigation: HashMap::new(),
         keyboard_owed: None,
+        escape_answered: false,
+        held_key: held_key::HeldKey::default(),
         hover_focus: None,
         reported_title_save: ReportedTitleSave::default(),
         lifecycle_sweep_destination: None,
@@ -12425,6 +12731,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         browser_parent_lifetime: None,
         system_url_opener: file_manager::SystemUrlOpener::default(),
         device_file_opens: Default::default(),
+        device_copies: Default::default(),
+        stored_image_opens: Default::default(),
         window_scale_factor: 1.0,
         window_width: 1_600.0,
         window_height: 900.0,
@@ -12435,6 +12743,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         core,
         settings_path: None,
         uncertain_terminal_proofs: HashMap::new(),
+        rejoining_terminals: super::terminal_rejoin::Rejoins::default(),
         terminal_recovery_attempts: HashSet::new(),
         retained_outputs: HashMap::new(),
         pending_terminal_handoffs: HashMap::new(),
@@ -12455,6 +12764,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         pane_follow: None,
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
+        pull_request_memory: Default::default(),
         branch_ui: branch_ui::State::default(),
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),

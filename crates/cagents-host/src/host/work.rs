@@ -19,6 +19,7 @@ mod census;
 mod conversations;
 mod forge;
 mod items;
+mod private_index;
 mod removal;
 mod scan;
 mod store;
@@ -1076,10 +1077,26 @@ fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
 }
 
 /// Live sessions with their directories canonicalized, so a session started
-/// through a symlink still lands on its worktree.
+/// through a symlink still lands on its worktree. The Permission reviewer's
+/// own sessions are left out: they are its instructions, not the person's
+/// work.
 fn live_sessions(host: &SharedHost) -> Vec<board::LiveSession> {
+    let reviewers: Vec<crate::model::TerminalId> = agent_execution::registry(host)
+        .and_then(|registry| {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .agents(Some(&crate::agent_execution::Origin::Automation {
+                    id: crate::permission_review::AUTOMATION_ID,
+                }))
+        })
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|agent| agent.session.as_ref().map(|session| session.id()))
+        .collect();
     agent_execution::live_sessions(host)
         .into_iter()
+        .filter(|live| !reviewers.contains(&live.id))
         .map(|live| board::LiveSession {
             id: live.id,
             provider: live.provider,

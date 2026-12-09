@@ -86,6 +86,23 @@ class PermissionReviewPeer(unittest.TestCase):
                          [("P1", "answer", "accept"), ("P2", "answer", "decline"), ("P3", "defer", None)])
         self.assertTrue(all(verdict["reason"] for verdict in reply["prompts"]))
 
+    def test_a_task_that_says_to_take_time_keeps_the_reviewer_deciding(self):
+        text = instructions() + section("P1", "cargo test --workspace").replace(
+            "Fix the failing tests", "Fix the failing tests, take your time")
+        frames = self.prompt(2, text)
+        pause = next(index for index, frame in enumerate(frames) if "_sleep" in frame)
+        self.assertEqual(frames[pause]["_sleep"], PEER["SLOW_SECONDS"])
+        # Nothing finishes before the pause, and the turn is still deciding.
+        self.assertNotIn("turn/completed", [frame.get("method") for frame in frames[:pause]])
+        self.assertEqual(self.scenario.latest["status"], "inProgress")
+        self.assertEqual(frames[-1]["method"], "turn/completed")
+        reply = json.loads(frames[-2]["params"]["item"]["text"])
+        self.assertEqual(reply["prompts"][0]["decision"], "answer")
+        # Publishing the finish after the pause records the turn as done.
+        for frame in frames[pause + 1:]:
+            self.assertTrue(self.scenario.observe(frame))
+        self.assertEqual(self.scenario.latest["status"], "completed")
+
 
 if __name__ == "__main__":
     unittest.main()

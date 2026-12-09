@@ -49,6 +49,7 @@ const CAPABILITY: &str = registry::RETAINED_CLAUDE_CAPABILITY;
 const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 #[cfg(target_os = "macos")]
 const SCOPED_CLOSE: &str = "retained-close-scope-1";
+const PROVIDER_RETIREMENT: &str = "retained-provider-retirement-1";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the serve loop checks admitted inputs for completion.
 const INPUT_COMPLETION_POLL: Duration = Duration::from_millis(20);
@@ -155,6 +156,10 @@ enum InputPayload {
     /// An answer given in the person's place. A helper that predates it
     /// refuses it as unsupported, which leaves the request for the person.
     Reviewed(Box<chat::ReviewedAnswer>),
+    /// The person's answer from outside the conversation. A helper that
+    /// predates it refuses it as unsupported, which leaves the request
+    /// for them to answer in the conversation.
+    Pending(Box<chat::PendingAnswer>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,9 +219,16 @@ pub struct Resident {
     pub usage: chat::Usage,
     pub native_continuity: chat::NativeContinuity,
     pub requests: Vec<chat::Request>,
+    /// How the provider reads each pending request; see
+    /// [`chat::Snapshot::request_readings`]. A helper that predates it
+    /// reports none, so its requests offer nothing in one tap.
+    #[serde(default)]
+    pub request_readings: BTreeMap<String, chat::RequestReading>,
     pub notification_content: Vec<(crate::notifications::Kind, crate::notifications::Content)>,
     prompt_revision: u64,
     pub completed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provider_parked: bool,
     pub owns_work: bool,
     pub installed: bool,
     pub close: CloseObservation,
@@ -503,6 +515,9 @@ struct Remote {
     pending: Mutex<Vec<Pending>>,
     retiring_inputs: Mutex<Vec<InputIdentity>>,
     recovering_inputs: AtomicBool,
+    /// After a lost retirement reply, cached idle metadata cannot authorize
+    /// more input until the helper answers a state read past the deadline.
+    retirement_unconfirmed: AtomicBool,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
     stop: AtomicBool,
     installed: AtomicBool,
@@ -731,9 +746,11 @@ impl RemoteActor {
             usage: Default::default(),
             native_continuity: Default::default(),
             requests: Vec::new(),
+            request_readings: Default::default(),
             notification_content: Vec::new(),
             prompt_revision: 0,
             completed: false,
+            provider_parked: false,
             owns_work: true,
             installed: true,
             close: CloseObservation {
@@ -820,6 +837,7 @@ impl RemoteActor {
             pending: Mutex::new(Vec::new()),
             retiring_inputs: Mutex::new(Vec::new()),
             recovering_inputs: AtomicBool::new(false),
+            retirement_unconfirmed: AtomicBool::new(false),
             notify: Arc::new(|_| {}),
             stop: AtomicBool::new(false),
             installed: AtomicBool::new(true),
@@ -1012,6 +1030,15 @@ impl RemoteActor {
         validate_evidence_record(record, proof)?;
         final_snapshot::compact_retired(record, proof)
     }
+    /// Delete a retired actor's receipts once its census row is collected.
+    pub fn remove_retired_receipts(
+        record: &Record,
+        proof: &HostSessionProof,
+    ) -> Result<u64, String> {
+        authorize_reader(proof)?;
+        validate_evidence_record(record, proof)?;
+        final_snapshot::remove_retired(record, proof)
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn retired_actor_receipt(
         record: &Record,
@@ -1163,6 +1190,16 @@ impl RemoteActor {
             .clone()
     }
 
+    pub(in crate::chat::runtime) fn retirement_unconfirmed(&self) -> bool {
+        self.0.retirement_unconfirmed.load(Ordering::Acquire)
+    }
+
+    fn resolve_retirement_observation(&self) {
+        if self.0.retirement_unconfirmed.swap(false, Ordering::AcqRel) && self.state().idle {
+            (self.0.notify)(Update::PromptAvailable);
+        }
+    }
+
     pub(in crate::chat::runtime) fn try_session_id(&self) -> Option<Option<String>> {
         super::super::session_id_if_available(&self.0.state, |state| &state.session_id)
     }
@@ -1178,6 +1215,7 @@ impl RemoteActor {
         self.refresh_state_until(Instant::now() + TIMEOUT)
     }
     fn refresh_state_until(&self, deadline: Instant) -> Result<(), String> {
+        let resolves_retirement = self.retirement_unconfirmed();
         let closed = self
             .0
             .final_snapshot
@@ -1188,7 +1226,13 @@ impl RemoteActor {
             return Err("This retained actor attachment is unavailable; authenticate a new attachment before refreshing".into());
         }
         let before = self.state();
-        let after = before.waiting_state_cursor();
+        // An unchanged revision alone does not take the actor's snapshot
+        // lock, which serializes the close decision with this observation.
+        let after = if resolves_retirement {
+            0
+        } else {
+            before.waiting_state_cursor()
+        };
         if let Some(mut resident) =
             self.call_until::<Option<Resident>>("state", json!([after]), deadline)?
         {
@@ -1229,6 +1273,9 @@ impl RemoteActor {
             {
                 return Err("Retained actor attachment closed during refresh".into());
             }
+        }
+        if resolves_retirement {
+            self.resolve_retirement_observation();
         }
         Ok(())
     }
@@ -1302,6 +1349,7 @@ impl RemoteActor {
             waiting: state.waiting,
             usage: state.usage.clone(),
             requests: state.requests.clone(),
+            request_readings: state.request_readings.clone(),
             native_continuity: state.native_continuity.clone(),
             error: state.failure.clone(),
             exited: state.completed,
@@ -1722,6 +1770,7 @@ impl RemoteActor {
             pending: Mutex::new(Vec::new()),
             retiring_inputs: Mutex::new(Vec::new()),
             recovering_inputs: AtomicBool::new(recovering_inputs),
+            retirement_unconfirmed: AtomicBool::new(false),
             notify: Arc::new(notify),
             stop: AtomicBool::new(false),
             installed: AtomicBool::new(false),
@@ -1771,14 +1820,19 @@ impl RemoteActor {
                     {
                         actor.0.desired_observe.store(true, Ordering::Release);
                     }
+                    let resolves_retirement = actor.retirement_unconfirmed();
                     let old = actor.state();
+                    let after = if resolves_retirement {
+                        0
+                    } else {
+                        old.waiting_state_cursor()
+                    };
                     #[cfg(debug_assertions)]
                     let held = super::fixture_refusal::hold_read(Instant::now() + TIMEOUT);
                     #[cfg(not(debug_assertions))]
                     let held = Ok(());
-                    let response = held.and_then(|()| {
-                        actor.call::<Option<Resident>>("state", json!([old.waiting_state_cursor()]))
-                    });
+                    let response =
+                        held.and_then(|()| actor.call::<Option<Resident>>("state", json!([after])));
                     let mut retry_housekeeping = response.is_err();
                     // What the reader shows was published before the helper
                     // went quiet, and may no longer be so: a turn shown
@@ -1806,11 +1860,15 @@ impl RemoteActor {
                         actor.publish_unavailable(error);
                         break;
                     }
+                    let answered = response.is_ok();
                     if let Ok(Some(state)) = response
                         && !actor.publish_resident_inner(state, false, Some(&old))
                         && actor.0.stop.load(Ordering::Acquire)
                     {
                         break;
+                    }
+                    if resolves_retirement && answered {
+                        actor.resolve_retirement_observation();
                     }
                     retry_housekeeping |= actor.reconcile_terminal_inputs().is_err();
                     let identities: Vec<_> = actor
@@ -2299,14 +2357,35 @@ impl RemoteActor {
             decline_only: false,
         })
     }
-    /// The actor in the helper checks that the request is still pending.
-    pub fn answer_reviewed(&self, review: chat::ReviewedAnswer) -> Result<(), Rejection> {
+    /// Reserve this answer's place without waiting for an unconfirmed input.
+    pub(in crate::chat::runtime) fn reserve_reviewed(
+        &self,
+        review: chat::ReviewedAnswer,
+    ) -> Result<impl FnOnce() -> Result<(), Rejection> + use<>, Rejection> {
         if !review.is_consistent() {
             return Err(Rejection::Refused(
                 "A reviewed answer must answer its own request".into(),
             ));
         }
-        self.enqueue_payload(InputPayload::Reviewed(Box::new(review)))
+        let reserved = self
+            .reserve_input(InputPayload::Reviewed(Box::new(review)), Duration::ZERO)
+            .map_err(Rejection::Refused)?;
+        let actor = self.clone();
+        Ok(move || {
+            actor
+                .send_reserved(reserved)
+                .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+                .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+        })
+    }
+    /// The actor in the helper checks that the request is still pending.
+    pub fn answer_pending(&self, answer: chat::PendingAnswer) -> Result<(), Rejection> {
+        if !answer.is_consistent() {
+            return Err(Rejection::Refused(
+                "An answer must answer its own request".into(),
+            ));
+        }
+        self.enqueue_payload(InputPayload::Pending(Box::new(answer)))
             .map_err(Rejection::Refused)?
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
@@ -3257,6 +3336,44 @@ impl RemoteActor {
     ) -> Result<bool, String> {
         self.try_close_if_idle_with(json!([generation, detached == DetachedWork::Spare]))
     }
+    pub(in crate::chat::runtime) fn supports_provider_retirement(&self) -> bool {
+        self.0.identity.record.build.as_ref().is_some_and(|build| {
+            build
+                .capabilities
+                .iter()
+                .any(|capability| capability == PROVIDER_RETIREMENT)
+        })
+    }
+
+    pub(in crate::chat::runtime) fn try_retire_idle_provider(
+        &self,
+        generation: u64,
+        detached: DetachedWork,
+    ) -> Result<bool, String> {
+        let expires_at =
+            crate::process::clock::since_boot().map_err(|error| error.to_string())? + TIMEOUT;
+        let deadline = Instant::now() + TIMEOUT;
+        let response = self.call_until(
+            "try_retire_idle_provider",
+            json!([generation, detached == DetachedWork::Spare, expires_at]),
+            deadline,
+        );
+        if response.is_err() {
+            // The exchange can disconnect early after the helper accepted
+            // the request. Keep the daemon reservation until it expires.
+            // The observer learns the result of any close already admitted.
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            self.0.retirement_unconfirmed.store(true, Ordering::Release);
+            self.0.wake.notify();
+        }
+        match response? {
+            ConditionalClosePublication::Changed => Ok(false),
+            ConditionalClosePublication::Closed(publication) => {
+                self.publish_close_result(Ok(*publication), detached == DetachedWork::Stop)?;
+                Ok(true)
+            }
+        }
+    }
     fn try_close_if_idle_with(&self, args: Value) -> Result<bool, String> {
         let require_exact = args.get(1).and_then(Value::as_bool) != Some(true);
         let publication = match self.call("try_close_if_idle", self.close_args(args, require_exact))
@@ -3737,8 +3854,8 @@ impl Server {
         let environment = crate::terminal_ipc::ChatExecutionEnvironment(spec.environment.clone());
         let initial = spec_and_adapter.1.initialize()?;
         let mut initial = initial;
-        let store = super::super::preflight(spec, &mut initial)?;
-        let journal = Arc::new(Mutex::new(Journal::open(store.directory())?));
+        let mut store = super::super::preflight(spec, &mut initial)?;
+        let journal = Arc::new(Mutex::new(Journal::open(store.retained_directory()?)?));
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let published = changed.clone();
         let watcher = Arc::new(push::Watcher::default());
@@ -3813,6 +3930,7 @@ impl Server {
                 .map_err(|error| error.to_string())?;
             let mut build = registry::BuildIdentity::current(Kind::Native);
             build.capabilities.push(CAPABILITY.into());
+            build.capabilities.push(PROVIDER_RETIREMENT.into());
             build.capabilities.push(STARTUP_EXIT_CAPABILITY.into());
             build
                 .capabilities
@@ -3986,6 +4104,7 @@ impl Server {
         let waiting = state.waiting;
         let usage = state.usage.clone();
         let requests = state.requests.clone();
+        let request_readings = state.request_readings.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
         let sampled_activity = state.activity();
@@ -4068,6 +4187,7 @@ impl Server {
             activity,
             usage,
             requests,
+            request_readings,
             notification_content,
             prompt_revision,
             native_continuity: if self.installed {
@@ -4080,6 +4200,7 @@ impl Server {
             installed: self.installed,
             owns_work: owns_work || failure.is_some(),
             completed,
+            provider_parked: self.actor.0.provider_parked.load(Ordering::Acquire),
             idle,
             queued_input,
             steers_courier,
@@ -4346,6 +4467,7 @@ impl Server {
                     | "close_if_idle"
                     | "close_if_idle_for_resume"
                     | "try_close_if_idle"
+                    | "try_retire_idle_provider"
                     | "relocate_directory"
                     | "update_source"
             )
@@ -4672,6 +4794,9 @@ impl Server {
                     InputPayload::Reviewed(review) => {
                         (super::super::ActorCommand::Reviewed(review), None, None)
                     }
+                    InputPayload::Pending(answer) => {
+                        (super::super::ActorCommand::Pending(answer), None, None)
+                    }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
                 self.changed.fetch_add(1, Ordering::Release);
@@ -4863,6 +4988,21 @@ impl Server {
                 let (generation,) = decode!((u64,));
                 value!(self.close_if_idle_for_resume(generation, IdleClose::Default)?)
             }
+            "try_retire_idle_provider" => {
+                let (generation, spare, expires_at) = decode!((u64, bool, Duration));
+                let detached = if spare {
+                    DetachedWork::Spare
+                } else {
+                    DetachedWork::Stop
+                };
+                value!(self.try_close_if_idle(
+                    generation,
+                    IdleClose::Retirement {
+                        detached,
+                        expires_at,
+                    },
+                )?)
+            }
             "close_if_idle_for_resume" | "try_close_if_idle" => {
                 // `[generation, spare]` decides what the provider leaves
                 // running, as `close` does. A daemon that sends only the
@@ -5040,7 +5180,16 @@ impl Server {
         let detached = mode.detached_work();
         #[cfg(target_os = "macos")]
         self.ensure_close_scope(detached.unwrap_or(DetachedWork::Stop))?;
+        let retirement = matches!(mode, IdleClose::Retirement { .. });
         if self.closed_snapshot.is_none() {
+            if !self.pending.is_empty() {
+                if retirement {
+                    return Ok(ConditionalClosePublication::Changed);
+                }
+                if matches!(mode, IdleClose::Capacity(_)) {
+                    return Err("Retained provider input still awaits acknowledgement".into());
+                }
+            }
             let closed = match mode {
                 IdleClose::Default => self.actor.try_close_if_idle(generation)?,
                 IdleClose::Capacity(detached) => {
@@ -5048,6 +5197,14 @@ impl Server {
                 }
                 IdleClose::AccountSwitch(detached) => {
                     self.actor.close_if_idle_for_resume(generation, detached)?;
+                    true
+                }
+                IdleClose::Retirement { .. } => {
+                    if !self.actor.claim_idle_close(generation, mode)? {
+                        return Ok(ConditionalClosePublication::Changed);
+                    }
+                    self.changed.fetch_add(1, Ordering::Release);
+                    self.actor.close()?;
                     true
                 }
             };
@@ -5065,6 +5222,8 @@ impl Server {
             }
             self.reap_provider_orphans()?;
             self.finish_inputs();
+        } else if retirement && !self.actor.0.provider_parked.load(Ordering::Acquire) {
+            return Ok(ConditionalClosePublication::Changed);
         }
         self.publish_close()
             .map(|publication| ConditionalClosePublication::Closed(Box::new(publication)))
@@ -5141,6 +5300,7 @@ impl Server {
             &snapshot,
             self.published_exit_queue,
             recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
+            self.actor.stopped_claude_settings(),
             #[cfg(target_os = "macos")]
             self.actor.detached_cleanup_proved(),
         )?;

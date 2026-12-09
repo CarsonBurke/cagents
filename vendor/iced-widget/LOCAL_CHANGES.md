@@ -98,3 +98,17 @@ does. Upstream announced such a checkbox as enabled, and the app's tooltips,
 which read a control's node to hide a name tip on a disabled control, showed
 one on a greyed-out option. The regression is in
 crates/cagents-ui-kit/src/interaction.rs (the disabled tooltip tests).
+
+Local change: image viewer zoom (src/image/viewer.rs)
+
+`viewer::State` adds `scale()` and `zoomed(factor, min, max, fitted, bounds)`.
+The chat image viewer reads the zoom to show it and zooms from buttons and keys
+about the viewer's center, recentering each axis the image no longer overflows,
+as a wheel turn does. Wheel and drag handling are unchanged.
+
+## A text editor ignores repeats of keys pressed elsewhere (cagents #7283)
+
+`TextEditor` captures and ignores a repeated key whose press it did not see
+while focused (`keyboard::Held`, see vendor/iced-core/README.cagents.md). A
+held Enter on a control that gave the composer focus used to send its draft
+or break its lines. Its own held keys still repeat.

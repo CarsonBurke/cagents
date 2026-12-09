@@ -1270,8 +1270,78 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
     assert!(acp.answer_declines(&request.id, "allow"));
     assert!(acp.answer_declines(&request.id, "never"));
     assert!(!acp.answer_declines("another-request", "never"));
+    // The reviewer's projection of these choices agrees with the actor.
+    use crate::permission_review::{Outcome, Verdict, VerdictKind, resolve};
+    for (action, outcome) in [("yes", Outcome::Approved), ("allow", Outcome::Denied)] {
+        let resolution = resolve(
+            &request,
+            &Verdict {
+                reference: "P1".into(),
+                decision: VerdictKind::Answer,
+                action: Some(action.into()),
+                answers: Vec::new(),
+                reason: "Test verdict".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(resolution.outcome, outcome);
+        assert_eq!(
+            outcome == Outcome::Denied,
+            acp.answer_declines(&request.id, action)
+        );
+    }
     // An action no option has cancels the request, which declines it.
     assert!(acp.answer_declines(&request.id, "cancel"));
+    // One tap allows and refuses by the options' kinds: the refusal whose ID
+    // reads like consent is the plain refusal, and the lasting one neither.
+    use crate::chat::PlainAnswer;
+    assert_eq!(acp.plain_answer(&request, "yes"), Some(PlainAnswer::Allow));
+    assert_eq!(
+        acp.plain_answer(&request, "allow"),
+        Some(PlainAnswer::Refuse)
+    );
+    assert_eq!(acp.plain_answer(&request, "never"), None);
+    assert_eq!(acp.plain_answer(&request, "cancel"), None);
+    // An agent's request is its own text, never stated as a line, so even
+    // one that holds a command block offers nothing in one tap.
+    let reading = |request: &crate::chat::Request| crate::chat::RequestReading {
+        line: acp.approval_line(request),
+        answers: request
+            .actions
+            .iter()
+            .filter_map(|action| {
+                acp.plain_answer(request, &action.id)
+                    .map(|reading| (action.id.clone(), reading))
+            })
+            .collect(),
+    };
+    let fenced = crate::chat::Request {
+        title: "Run".into(),
+        description: "```sh\nls\n```".into(),
+        ..request.clone()
+    };
+    for asked in [&request, &fenced] {
+        assert_eq!(acp.approval_line(asked), None);
+        let read = reading(asked);
+        assert!(asked.summary(None, Some(&read)).unwrap().quick.is_empty());
+    }
+    // Were one stated whole, the options' kinds would choose its answers.
+    let stated = crate::chat::RequestReading {
+        line: Some(crate::chat::ApprovalLine {
+            tool: "Run".into(),
+            target: crate::chat::ApprovalTarget::Command("ls".into()),
+            whole: true,
+        }),
+        ..reading(&fenced)
+    };
+    let quick = fenced.summary(None, Some(&stated)).unwrap().quick;
+    assert_eq!(
+        quick
+            .iter()
+            .map(|quick| (quick.action.as_str(), quick.declines))
+            .collect::<Vec<_>>(),
+        [("yes", false), ("allow", true)]
+    );
     assert!(
         acp.command(Command::Answer {
             request_id: request.id.clone(),

@@ -497,12 +497,11 @@ impl Pane {
                 );
                 return probe.ready_bytes;
             }
+            // As `FlowReady` marks what owns a completed layout.
             for id in changed {
-                self.runtime
-                    .presentation_cache_mut()
-                    .get_mut(&id)
-                    .unwrap()
-                    .revision = CachedItem::next_revision();
+                let cached = self.runtime.presentation_cache_mut().get_mut(&id).unwrap();
+                cached.revision = CachedItem::next_revision();
+                cached.flow_revision = cached.revision;
             }
         }
         panic!("visible geometry preparation did not quiesce");

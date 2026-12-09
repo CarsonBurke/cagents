@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use crate::model::{CardId, HostSessionProof, TerminalId};
+use crate::model::{CardId, HostSessionProof, TerminalId, TerminalSession};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
@@ -107,6 +107,55 @@ impl ReopenObservedProjectReply {
     }
 }
 
+/// Inspection can return a retained worker. Only an explicit open can replay
+/// a saved launch after the daemon proves that its previous worker is gone.
+#[derive(Serialize, Deserialize)]
+pub struct RecoverTerminal {
+    pub source: TerminalSession,
+    pub open: Option<Box<TerminalRecoveryOpen>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TerminalRecoveryOpen {
+    pub explicit_retry: bool,
+    pub options: super::TerminalSpawnOptions,
+    pub capture: Option<Box<crate::workspace_model::views::CapturedTerminalSource>>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct TerminalRecoveryAttachment {
+    pub session: TerminalSession,
+    pub worker: uuid::Uuid,
+    pub completed: bool,
+    pub started_here: bool,
+}
+
+impl Operation for RecoverTerminal {
+    const CAPABILITY: Capability = Capability::RecoverTerminal;
+    type Reply = Option<Box<TerminalRecoveryAttachment>>;
+}
+
+/// Confirm the individual worker under the host lock before subscribing to
+/// its presentation. A matching terminal ID alone does not justify replay.
+#[derive(Serialize, Deserialize)]
+pub struct AttachCheckedTerminal {
+    pub terminal_id: TerminalId,
+    pub worker: uuid::Uuid,
+    pub after_generation: u64,
+    pub after_event_sequence: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AttachCheckedTerminalReply {
+    pub terminal: super::TerminalDescriptor,
+    pub worker: uuid::Uuid,
+}
+
+impl Operation for AttachCheckedTerminal {
+    const CAPABILITY: Capability = Capability::AttachCheckedTerminal;
+    type Reply = AttachCheckedTerminalReply;
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct PrepareTerminalTranscript {
     pub terminal: TerminalId,
@@ -119,6 +168,224 @@ impl Operation for PrepareTerminalTranscript {
     const CAPABILITY: Capability = Capability::PrepareTerminalTranscript;
     type Reply = Option<std::path::PathBuf>;
 }
+
+/// The person's answer to the pending request `token` names
+/// ([`crate::chat::Request::token`]), given outside the conversation without
+/// attaching to it, as from a phone's notification. The conversation takes it
+/// only while that exact request is still pending, for that request alone,
+/// and until `expires_at_ms`; see [`crate::chat::PendingAnswer`]. Only the
+/// person may send it: an agent's connection or authority is refused.
+///
+/// Refused with `TerminalNotFound` when that request is no longer pending,
+/// `NotAdmitted` for a lasting or wider permission or an action that neither
+/// allows nor refuses the request once, retryable
+/// `TerminalUnavailable` when the answer was not given, and
+/// `TerminalUnavailable` carrying [`crate::chat::ANSWER_UNCONFIRMED`] when the
+/// conversation took it without confirming it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAnswerPending {
+    /// The sender's own claim, refused when it names an agent session.
+    /// Serialized as its `Option<String>`.
+    pub authority: crate::agent_execution::Authority,
+    pub chat_id: uuid::Uuid,
+    pub token: String,
+    pub action: String,
+    pub answers: Vec<PendingFieldAnswer>,
+    pub expires_at_ms: u64,
+}
+
+/// One field's answer in [`ChatAnswerPending`], kept apart from
+/// [`crate::chat::Answer`] so this operation's layout is its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingFieldAnswer {
+    pub field: String,
+    pub values: Vec<String>,
+}
+
+/// The conversation took the answer and confirmed it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ChatAnswerPendingReply;
+
+impl Operation for ChatAnswerPending {
+    const CAPABILITY: Capability = Capability::ChatAnswerPending;
+    type Reply = ChatAnswerPendingReply;
+}
+
+impl From<crate::chat::Answer> for PendingFieldAnswer {
+    fn from(answer: crate::chat::Answer) -> Self {
+        Self {
+            field: answer.field,
+            values: answer.values,
+        }
+    }
+}
+
+impl From<PendingFieldAnswer> for crate::chat::Answer {
+    fn from(answer: PendingFieldAnswer) -> Self {
+        Self {
+            field: answer.field,
+            values: answer.values,
+        }
+    }
+}
+
+/// Each waiting session's first pending request as the person reads it,
+/// with what answers it from outside the conversation: the
+/// [`ChatAnswerPending`] token and the one-tap answers its line offers. A
+/// session listing carries only the line; a client that offers those
+/// answers reads them here, and shows each request's line from here too,
+/// so what the person reads is what the token names.
+///
+/// Admitted exactly as the baseline session listing it complements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPendingRequests {
+    /// As the baseline listing's. Serialized as its `Option<String>`.
+    pub authority: crate::agent_execution::Authority,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatPendingRequestsReply {
+    pub requests: Vec<PendingRequestLine>,
+}
+
+impl Operation for ChatPendingRequests {
+    const CAPABILITY: Capability = Capability::ChatPendingRequests;
+    type Reply = ChatPendingRequestsReply;
+}
+
+/// One session's [`crate::chat::RequestSummary`], whole.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingRequestLine {
+    pub chat_id: uuid::Uuid,
+    pub kind: PendingRequestKind,
+    pub summary: String,
+    pub id: String,
+    pub token: String,
+    pub quick: Vec<PendingQuickAnswer>,
+}
+
+/// A [`crate::chat::RequestKind`], kept apart so this operation's layout is
+/// its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PendingRequestKind {
+    Approval,
+    Question,
+    Consent,
+    Plan,
+}
+
+impl From<crate::chat::RequestKind> for PendingRequestKind {
+    fn from(kind: crate::chat::RequestKind) -> Self {
+        use crate::chat::RequestKind;
+        match kind {
+            RequestKind::Approval => Self::Approval,
+            RequestKind::Question => Self::Question,
+            RequestKind::Consent => Self::Consent,
+            RequestKind::Plan => Self::Plan,
+        }
+    }
+}
+
+impl From<PendingRequestKind> for crate::chat::RequestKind {
+    fn from(kind: PendingRequestKind) -> Self {
+        match kind {
+            PendingRequestKind::Approval => Self::Approval,
+            PendingRequestKind::Question => Self::Question,
+            PendingRequestKind::Consent => Self::Consent,
+            PendingRequestKind::Plan => Self::Plan,
+        }
+    }
+}
+
+/// A [`crate::chat::QuickAnswer`], kept apart so this operation's layout is
+/// its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingQuickAnswer {
+    pub label: String,
+    pub action: String,
+    pub answers: Vec<PendingFieldAnswer>,
+    pub declines: bool,
+}
+
+impl PendingRequestLine {
+    pub fn new(chat_id: TerminalId, request: crate::chat::RequestSummary) -> Self {
+        Self {
+            chat_id: chat_id.as_uuid(),
+            kind: request.kind.into(),
+            summary: request.summary,
+            id: request.id,
+            token: request.token,
+            quick: request
+                .quick
+                .into_iter()
+                .map(|quick| PendingQuickAnswer {
+                    label: quick.label,
+                    action: quick.action,
+                    answers: quick.answers.into_iter().map(Into::into).collect(),
+                    declines: quick.declines,
+                })
+                .collect(),
+        }
+    }
+
+    /// The session this line belongs to, and the summary it carries.
+    pub fn into_summary(self) -> (TerminalId, crate::chat::RequestSummary) {
+        let summary = crate::chat::RequestSummary {
+            kind: self.kind.into(),
+            summary: self.summary,
+            id: self.id,
+            token: self.token,
+            quick: self
+                .quick
+                .into_iter()
+                .map(|quick| crate::chat::QuickAnswer {
+                    label: quick.label,
+                    action: quick.action,
+                    answers: quick.answers.into_iter().map(Into::into).collect(),
+                    declines: quick.declines,
+                })
+                .collect(),
+        };
+        (TerminalId::from_uuid(self.chat_id), summary)
+    }
+}
+
+/// Which paired phone this connection serves, and whether it is watching
+/// its notices, so the daemon doesn't wake a phone that sees them live. The
+/// mobile bridge sends it once the phone has proved its pairing key, and
+/// again whenever the watch opens or closes.
+///
+/// The report holds only for the connection that sent it: closing that
+/// connection ends it, as does [`PHONE_WATCHING_LEASE`] passing without
+/// another report, so a phone that silently lost its network is woken again.
+/// Only the person may send it: an agent's connection is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneWatching {
+    /// The SHA-256 fingerprint of the phone's pairing key, as its push
+    /// registration names it.
+    pub phone: String,
+    pub watching: bool,
+}
+
+/// The daemon holds the report until its connection closes or its lease ends.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PhoneWatchingReply;
+
+impl Operation for PhoneWatching {
+    const CAPABILITY: Capability = Capability::PhoneWatching;
+    type Reply = PhoneWatchingReply;
+}
+
+/// How long a [`PhoneWatching`] report that the phone is watching holds
+/// without being renewed. The bridge renews it while the phone keeps talking,
+/// which the app does at least every 10 seconds while it shows the computer,
+/// however busy the connection is. An app from before that renews only while
+/// the computer is quiet, so on a busy connection its watch lapses and it is
+/// woken as if it weren't watching, as before this report existed.
+pub const PHONE_WATCHING_LEASE: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// The longest [`PhoneWatching::phone`] the daemon takes.
+pub const MAX_PHONE_FINGERPRINT_BYTES: usize = 256;
 
 /// A valid legacy envelope starts with a positive postcard protocol number.
 /// Zero is reserved for this separate, capability-gated envelope.
@@ -417,6 +684,110 @@ mod tests {
     }
 
     #[test]
+    fn terminal_recovery_named_frames_match_the_recordings() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let id = TerminalId::from_uuid(uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f));
+        let worker = uuid::Uuid::from_u128(0x101112131415161718191a1b1c1d1e1f);
+        let launch = crate::model::LaunchRecipe {
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: "/work".into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        let mut terminal = super::super::TerminalDescriptor::relaunchable(id, launch, None);
+        terminal.session.continuity = crate::model::TerminalContinuity::Live {
+            host_session_id: proof.host_session_id.clone(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: proof.host_incarnation.clone(),
+        };
+        terminal.generation = 128;
+        terminal.event_sequence = 2;
+        terminal.attached = true;
+
+        let discovered = recorded_exchange(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/terminal.recover.v1.json"
+            ),
+            &proof,
+            RecoverTerminal {
+                source: terminal.session.clone(),
+                open: None,
+            },
+            Some(Box::new(TerminalRecoveryAttachment {
+                session: terminal.session.clone(),
+                worker,
+                completed: false,
+                started_here: false,
+            })),
+        )
+        .expect("the inspection found its worker");
+        assert_eq!(discovered.session, terminal.session);
+        assert_eq!(discovered.worker, worker);
+        let attached = recorded_exchange(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/terminal.attach_checked.v1.json"
+            ),
+            &proof,
+            AttachCheckedTerminal {
+                terminal_id: id,
+                worker,
+                after_generation: 128,
+                after_event_sequence: 2,
+            },
+            AttachCheckedTerminalReply {
+                terminal: terminal.clone(),
+                worker,
+            },
+        );
+        assert_eq!(attached.worker, worker);
+        assert_eq!(attached.terminal, terminal);
+    }
+
+    fn recorded_exchange<R: Operation>(
+        fixture: &str,
+        proof: &HostSessionProof,
+        request: R,
+        response: R::Reply,
+    ) -> R::Reply {
+        let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+        let capability = R::CAPABILITY;
+        assert_eq!(fixture["feature"], capability.name());
+        let frame = |name, envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes.iter() {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap());
+            let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
+            else {
+                panic!("expected a named frame")
+            };
+            assert_eq!(decoded.capability(), Some(capability));
+            assert_eq!(&decoded.proof, proof);
+            assert_eq!(decoded.request_id, 41);
+            decoded
+        };
+        let request = frame(
+            "request",
+            NamedEnvelope::new(283, 41, proof.clone(), capability, request).unwrap(),
+        );
+        request.decode_payload::<R>().unwrap();
+        frame(
+            "response",
+            NamedEnvelope::new(283, 41, proof.clone(), capability, response).unwrap(),
+        )
+        .decode_payload::<R::Reply>()
+        .unwrap()
+    }
+
+    #[test]
     fn device_editor_frames_match_the_recording() {
         use crate::device_service::editor::{Reply, Request, Saved};
 
@@ -541,5 +912,154 @@ mod tests {
         let decoded: <PrepareTerminalTranscript as Operation>::Reply =
             response.decode_payload().unwrap();
         assert_eq!(decoded, path);
+    }
+
+    #[test]
+    fn chat_answer_pending_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.answer_pending.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatAnswerPending::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 286;
+        let answer = ChatAnswerPending {
+            authority: crate::agent_execution::Authority::default(),
+            chat_id: uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f),
+            token: "tok".into(),
+            action: "allow".into(),
+            answers: vec![PendingFieldAnswer {
+                field: "reason".into(),
+                values: vec!["ci".into()],
+            }],
+            expires_at_ms: 1_700_000_030_000,
+        };
+        let request = NamedEnvelope::new(version, 42, proof.clone(), feature, &answer).unwrap();
+        let response =
+            NamedEnvelope::new(version, 42, proof.clone(), feature, ChatAnswerPendingReply)
+                .unwrap();
+        for (name, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request.wire()).unwrap();
+        let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&frame[4..]).unwrap() else {
+            panic!("expected a named frame");
+        };
+        assert_eq!(decoded.capability(), Some(feature));
+        assert_eq!(
+            decoded.decode_payload::<ChatAnswerPending>().unwrap(),
+            answer
+        );
+    }
+
+    #[test]
+    fn chat_pending_requests_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.pending_requests.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatPendingRequests::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 286;
+        let request = ChatPendingRequests {
+            authority: crate::agent_execution::Authority::default(),
+        };
+        let reply = ChatPendingRequestsReply {
+            requests: vec![PendingRequestLine {
+                chat_id: uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f),
+                kind: PendingRequestKind::Approval,
+                summary: "Run ls".into(),
+                id: "call-1".into(),
+                token: "tok".into(),
+                quick: vec![PendingQuickAnswer {
+                    label: "Allow".into(),
+                    action: "allow".into(),
+                    answers: vec![PendingFieldAnswer {
+                        field: "reason".into(),
+                        values: vec!["ci".into()],
+                    }],
+                    declines: false,
+                }],
+            }],
+        };
+        let sent = NamedEnvelope::new(version, 42, proof.clone(), feature, &request).unwrap();
+        let answered = NamedEnvelope::new(version, 42, proof, feature, &reply).unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        assert_eq!(
+            answered
+                .decode_payload::<ChatPendingRequestsReply>()
+                .unwrap(),
+            reply
+        );
+        // The line carries the summary whole, which a listing doesn't.
+        let (chat, summary) = reply.requests[0].clone().into_summary();
+        assert_eq!(chat.as_uuid(), reply.requests[0].chat_id);
+        assert_eq!(PendingRequestLine::new(chat, summary), reply.requests[0]);
+    }
+
+    #[test]
+    fn phone_watching_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/mobile.phone_watching.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = PhoneWatching::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 286;
+        let report = PhoneWatching {
+            phone: "SHA256:lbmsoA0yIEcEiVDRnMWuzm+nV+3ZEEpVIURqFoeSspg".into(),
+            watching: true,
+        };
+        let request = NamedEnvelope::new(version, 42, proof.clone(), feature, &report).unwrap();
+        let response = NamedEnvelope::new(version, 42, proof, feature, PhoneWatchingReply).unwrap();
+        for (name, envelope) in [("request", &request), ("response", &response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        let mut frame = Vec::new();
+        write_frame(&mut frame, &request.wire()).unwrap();
+        let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&frame[4..]).unwrap() else {
+            panic!("expected a named frame");
+        };
+        assert_eq!(decoded.capability(), Some(feature));
+        assert_eq!(decoded.decode_payload::<PhoneWatching>().unwrap(), report);
     }
 }

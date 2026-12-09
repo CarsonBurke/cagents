@@ -51,7 +51,7 @@ use crossbeam_channel::{Receiver, Sender};
 use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::ChildExit;
+use super::{ChildExit, TerminalSize, crash_history::History};
 use crate::pinned_process::{PinnedChild, PinnedProcess, peer_credentials};
 use crate::terminal::{
     SPAWN_START_TIMEOUT as START_TIMEOUT,
@@ -68,6 +68,8 @@ const ADOPTABLE: std::ops::RangeInclusive<u32> = 2..=PROTOCOL;
 /// Minimum qualified protocol for a registered holder to retain replay on
 /// disconnect before the adopter sends CommitAdoption.
 const PARKABLE: u32 = 5;
+/// 2 replaced the history from launch with a ring and published baselines.
+const HISTORY_VERSION: u32 = 2;
 /// A spawn request carries the root's whole environment; nothing legitimate
 /// comes near this.
 const MAX_FRAME: u32 = 16 << 20;
@@ -124,6 +126,8 @@ enum Request {
         /// What the daemon last showed of the terminal, base64, for the
         /// successor to show again. Opaque to the holder.
         screen: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parser_size: Option<TerminalSize>,
     },
     /// A successor, connected to a detached holder's socket, takes the
     /// terminal over. Answered with [`Report::Attached`].
@@ -134,6 +138,8 @@ enum Request {
         omit_history: bool,
         #[serde(default)]
         archive_reference: bool,
+        #[serde(default)]
+        history_version: u32,
     },
     Attach {
         protocol: u32,
@@ -141,6 +147,8 @@ enum Request {
         recovery: Option<Recovery>,
         #[serde(default)]
         protect_replay: bool,
+        #[serde(default)]
+        history_version: u32,
     },
 }
 
@@ -192,6 +200,8 @@ enum Report {
         output: String,
         #[serde(default)]
         screen_lost: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replay_history: bool,
         #[serde(default)]
         launch_directory: Option<crate::agent_execution::DirectoryIdentity>,
         /// See [`RootPin`]; Linux leaves it out.
@@ -266,6 +276,7 @@ pub(super) struct Held {
     pub(super) child: HeldChild,
     pub(super) holder: Holder,
     pub(super) launch_directory: Option<LaunchDirectoryPin>,
+    pub(super) history: Option<Arc<History>>,
 }
 
 pub(super) type LaunchDirectoryPin = (crate::agent_execution::DirectoryIdentity, Arc<File>);
@@ -483,12 +494,12 @@ pub(super) fn spawn_reserved(
             &holder.control,
             deadline,
             MAX_FRAME as usize,
-            3,
+            MAX_DESCRIPTORS,
             crate::descriptor_frame::FrameByteOrder::LittleEndian,
         )
     })
     .map_err(|error| format!("start terminal holder: {error}"))?;
-    let (report, descriptors) = started;
+    let (report, mut descriptors) = started;
     let (pid, launch_directory, root_started, adopts_orphans) = match report {
         Report::Started {
             protocol,
@@ -527,6 +538,7 @@ pub(super) fn spawn_reserved(
     if expected_directory.is_some() && launch_directory != expected_directory {
         return Err("Terminal holder acknowledged a different launch directory".into());
     }
+    let history = offered_history(&mut descriptors).map_err(|error| error.to_string())?;
     watched(
         holder,
         pid,
@@ -536,6 +548,7 @@ pub(super) fn spawn_reserved(
         exits,
         launch_directory,
         adopts_orphans,
+        history,
     )
 }
 
@@ -548,6 +561,7 @@ pub(super) struct Adopted {
     /// unread on the terminal.
     pub(super) output: Vec<u8>,
     pub(super) screen_lost: bool,
+    pub(super) replay_history: bool,
 }
 
 /// An authenticated registered terminal whose holder still owns the replay.
@@ -597,7 +611,14 @@ pub(super) fn attach(
     exits: Sender<ChildExit>,
     recovery: Option<Recovery>,
 ) -> Result<Attachment, String> {
-    attach_with_replay_protection(socket, exits, recovery, cfg!(target_os = "macos"), false)
+    attach_with_replay_protection(
+        socket,
+        exits,
+        recovery,
+        cfg!(target_os = "macos"),
+        false,
+        HISTORY_VERSION,
+    )
 }
 
 pub(super) fn attach_parked(
@@ -605,7 +626,7 @@ pub(super) fn attach_parked(
     exits: Sender<ChildExit>,
     recovery: Option<Recovery>,
 ) -> Result<ParkedAdoption, String> {
-    match attach_with_replay_protection(socket, exits, recovery, true, true)? {
+    match attach_with_replay_protection(socket, exits, recovery, true, true, HISTORY_VERSION)? {
         Attachment::Parked(parked) => Ok(parked),
         Attachment::Legacy(_) => Err("The registered terminal holder cannot park replay".into()),
     }
@@ -617,6 +638,7 @@ fn attach_with_replay_protection(
     recovery: Option<Recovery>,
     protect_replay: bool,
     require_registered: bool,
+    history_version: u32,
 ) -> Result<Attachment, String> {
     let evidence = crate::daemon::holder_registry::recovery_candidate(
         socket,
@@ -694,13 +716,15 @@ fn attach_with_replay_protection(
     holder.detached = true;
     holder.pin = Some(HolderPin::Adopted(pin));
     let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    let request = Request::Attach {
+        protocol: PROTOCOL,
+        recovery,
+        protect_replay: protect_replay && evidence.is_some(),
+        history_version,
+    };
     crate::descriptor_frame::send_json_with_fds_until(
         &holder.control,
-        &Request::Attach {
-            protocol: PROTOCOL,
-            recovery,
-            protect_replay: protect_replay && evidence.is_some(),
-        },
+        &request,
         &[],
         deadline,
         MAX_FRAME as usize,
@@ -712,11 +736,11 @@ fn attach_with_replay_protection(
         &holder.control,
         deadline,
         MAX_FRAME as usize,
-        3,
+        MAX_DESCRIPTORS,
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     )
     .map_err(|error| failed(io::Error::other(error)))?;
-    let (report, descriptors) = attached;
+    let (report, mut descriptors) = attached;
     let Report::Attached {
         protocol,
         pid,
@@ -724,6 +748,7 @@ fn attach_with_replay_protection(
         screen,
         output,
         screen_lost,
+        replay_history,
         launch_directory,
         root_started,
         adopts_orphans,
@@ -748,6 +773,28 @@ fn attach_with_replay_protection(
     }) {
         return Err("holder root process no longer matches discovery evidence".into());
     }
+    let history = if protocol == PROTOCOL && history_version == HISTORY_VERSION {
+        match offered_history(&mut descriptors) {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::warn!(%error, "terminal history could not be mapped on adoption");
+                drop(holder);
+                let Request::Attach { recovery, .. } = request else {
+                    unreachable!();
+                };
+                return attach_with_replay_protection(
+                    socket,
+                    exits,
+                    recovery,
+                    protect_replay,
+                    require_registered,
+                    0,
+                );
+            }
+        }
+    } else {
+        None
+    };
     let decode = |encoded: String| {
         STANDARD
             .decode(encoded)
@@ -772,6 +819,7 @@ fn attach_with_replay_protection(
         exits,
         launch_directory,
         adopts_orphans,
+        history,
     )?;
     held.holder.detached = false;
     let parkable = held.holder.registered && protocol >= PARKABLE;
@@ -780,6 +828,7 @@ fn attach_with_replay_protection(
         screen,
         output,
         screen_lost,
+        replay_history,
     };
     Ok(if parkable {
         Attachment::Parked(ParkedAdoption(adopted))
@@ -798,6 +847,7 @@ fn watched(
     exits: Sender<ChildExit>,
     launch_directory: Option<crate::agent_execution::DirectoryIdentity>,
     adopts_orphans: bool,
+    history: Option<Arc<History>>,
 ) -> Result<Held, String> {
     let (master, root, launch_directory) = decode_held_descriptors(
         holder.protocol,
@@ -860,7 +910,16 @@ fn watched(
         },
         holder,
         launch_directory,
+        history,
     })
+}
+
+fn offered_history(descriptors: &mut Vec<OwnedFd>) -> io::Result<Option<Arc<History>>> {
+    if cfg!(target_os = "linux") && descriptors.len() == MAX_DESCRIPTORS {
+        let fd = descriptors.pop().expect("counted history descriptor");
+        return History::open(fd).map(Arc::new).map(Some);
+    }
+    Ok(None)
 }
 
 fn decode_held_descriptors(
@@ -1156,7 +1215,12 @@ impl Holder {
     /// terminal's output meanwhile. Nothing may read the terminal here once
     /// this succeeds: the holder reads it now, and dropping this leaves it be.
     /// On failure the holder is still attached.
-    pub(super) fn detach(&mut self, socket: &Path, screen: &[u8]) -> Result<(), String> {
+    pub(super) fn detach(
+        &mut self,
+        socket: &Path,
+        screen: &[u8],
+        parser_size: Option<TerminalSize>,
+    ) -> Result<(), String> {
         if !ADOPTABLE.contains(&self.protocol) {
             return Err(format!(
                 "terminal holder speaks protocol {}, which cannot be detached",
@@ -1180,6 +1244,7 @@ impl Holder {
         let request = Request::Detach {
             socket: socket.to_owned(),
             screen: STANDARD.encode(screen),
+            parser_size,
         };
         // A holder that stopped reading must not hold its daemon's shutdown.
         self.control
@@ -1504,6 +1569,7 @@ struct PtyRoot {
     pin: PinnedChild,
     exit: Option<libc::c_int>,
     private_tmp: Option<crate::daemon::codex_temp::PrivateDir>,
+    activity: Option<crate::account::login_activity::Activity>,
     /// The terminal's orphans, which this holder reaps.
     orphans: Option<Orphans>,
 }
@@ -1521,6 +1587,9 @@ impl PtyRoot {
     fn reap(&mut self) -> Option<libc::c_int> {
         let status = reap(self.pid)?;
         self.exit = Some(status);
+        if let Some(activity) = self.activity.take() {
+            activity.reaped();
+        }
         drop(self.private_tmp.take());
         // An exited root waiting to be reaped can hide exited orphans.
         self.reap_orphans();
@@ -1676,6 +1745,15 @@ fn serve(control: UnixStream) -> i32 {
     } else {
         None
     };
+    let activity = command.get_argv().first().and_then(|program| {
+        crate::account::login_activity::Launch::for_program(
+            program,
+            command.get_argv().get(1).map(std::ffi::OsString::as_os_str),
+            command.get_cwd().map(Path::new),
+            |key| command.get_env(key).map(std::ffi::OsStr::to_owned),
+            crate::account::login_activity::ProcessKind::Terminal,
+        )
+    });
     let child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
         Err(error) => return fail(format!("spawn {program}: {error:#}")),
@@ -1721,6 +1799,7 @@ fn serve(control: UnixStream) -> i32 {
             return fail(format!("register terminal holder: {error}"));
         }
     };
+    let history = residence.as_ref().and_then(|_| History::create(size).ok());
     let started = Report::Started {
         protocol: PROTOCOL,
         pid,
@@ -1728,18 +1807,20 @@ fn serve(control: UnixStream) -> i32 {
         root_started: RootPin::started(pin.process()),
         adopts_orphans: orphans.as_ref().is_some_and(Orphans::adopted),
     };
+    let activity = activity.and_then(|activity| activity.started(pid as u32));
     // SAFETY: pair.master owns this exact live descriptor through the send.
     let master_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };
     let mut rights = vec![master_fd];
     rights.extend(RootPin::rights(pin.process()));
     rights.push(launch_directory.1.as_fd());
+    rights.extend(history.as_ref().map(History::fd));
     let mut lost = crate::descriptor_frame::send_json_with_fds_until(
         &control,
         &started,
         &rights,
         Instant::now() + START_TIMEOUT,
         MAX_FRAME as usize,
-        3,
+        MAX_DESCRIPTORS,
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     )
     .is_err();
@@ -1750,6 +1831,7 @@ fn serve(control: UnixStream) -> i32 {
         pin,
         exit: None,
         private_tmp,
+        activity,
         orphans,
     };
     let mut cached_screen = None;
@@ -1760,9 +1842,15 @@ fn serve(control: UnixStream) -> i32 {
         let disposition = if lost {
             Attendance::Lost
         } else {
-            attend(&control, &mut root, &mut cached_screen, &mut pending_replay)
+            attend(
+                &control,
+                &mut root,
+                &mut cached_screen,
+                &mut pending_replay,
+                history.as_ref(),
+            )
         };
-        let (socket, replay) = match disposition {
+        let (socket, replay, baseline) = match disposition {
             Attendance::Release => break,
             Attendance::ReleaseProved => {
                 cleanup_proved = true;
@@ -1781,16 +1869,22 @@ fn serve(control: UnixStream) -> i32 {
                     (
                         registry::socket(&residence.directory, residence.record.terminal),
                         replay,
+                        None,
                     )
                 }
                 None => break,
             },
-            Attendance::Detach { socket, screen } => (
+            Attendance::Detach {
+                socket,
+                screen,
+                parser_size,
+            } => (
                 socket,
                 Replay {
                     screen,
                     ..Replay::default()
                 },
+                Some(parser_size),
             ),
         };
         let listener = match &residence {
@@ -1815,6 +1909,27 @@ fn serve(control: UnixStream) -> i32 {
                 continue;
             }
         };
+        if let (Some(parser_size), Some(history)) = (baseline, &history) {
+            // Planned carry draws its screen at the live PTY size. If a
+            // prior resize split the two sizes, that image is still usable
+            // for carry but is not an exact baseline for a later replay.
+            if let Some(size) = parser_size
+                && master_size(master).is_ok_and(|pty| {
+                    pty.cols == size.columns
+                        && pty.rows == size.rows
+                        && u32::from(pty.pixel_width)
+                            == u32::from(pty.cols).saturating_mul(size.cell_width_px)
+                        && u32::from(pty.pixel_height)
+                            == u32::from(pty.rows).saturating_mul(size.cell_height_px)
+                })
+                && replay.screen.len() <= History::MAX_SCREEN_ENCODING
+                && let Ok(bytes) = STANDARD.decode(&replay.screen)
+            {
+                history.reset(size, &bytes);
+            } else {
+                history.invalidate();
+            }
+        }
         if !replay.screen_lost
             && send(&control, &Report::Detached, &[]).is_err()
             && residence.is_none()
@@ -1831,6 +1946,7 @@ fn serve(control: UnixStream) -> i32 {
             &mut recovery,
             replay,
             &launch_directory,
+            history.as_ref(),
         );
         if residence.is_none() {
             let _ = std::fs::remove_file(&socket);
@@ -1881,13 +1997,37 @@ struct Replay {
     protective: bool,
 }
 
+impl Replay {
+    fn has_history(&self, history: Option<&History>) -> bool {
+        self.screen_lost && history.and_then(History::available).is_some()
+    }
+}
+
+fn master_size(master: RawFd) -> io::Result<PtySize> {
+    // SAFETY: master is a live PTY and the kernel initializes the winsize.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(master, libc::TIOCGWINSZ, &mut size) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(PtySize {
+        rows: size.ws_row,
+        cols: size.ws_col,
+        pixel_width: size.ws_xpixel,
+        pixel_height: size.ws_ypixel,
+    })
+}
+
 /// Serves an attached daemon until it releases the terminal, which answers
 /// `None`, or asks for it to be detached onto a socket, with its screen.
 enum Attendance {
     Release,
     ReleaseProved,
     Lost,
-    Detach { socket: PathBuf, screen: String },
+    Detach {
+        socket: PathBuf,
+        screen: String,
+        parser_size: Option<TerminalSize>,
+    },
 }
 
 fn attend(
@@ -1895,6 +2035,7 @@ fn attend(
     root: &mut PtyRoot,
     cached_screen: &mut Option<(String, bool)>,
     pending_replay: &mut Option<Replay>,
+    history: Option<&History>,
 ) -> Attendance {
     loop {
         let mut targets = [
@@ -1936,6 +2077,13 @@ fn attend(
         if targets[0].revents != 0 {
             let request = receive::<Request>(control);
             if matches!(&request, Ok(Some((Request::CommitAdoption, _)))) {
+                let rollback = history
+                    .zip(pending_replay.as_ref())
+                    .map(|(history, replay)| {
+                        let detached =
+                            history.commit_detached(&replay.output[replay.acknowledged_prefix..]);
+                        (history, detached)
+                    });
                 if send(control, &Report::AdoptionCommitted, &[]).is_ok() {
                     if let Some(replay) = pending_replay.as_mut().filter(|replay| replay.protective)
                     {
@@ -1945,6 +2093,9 @@ fn attend(
                         *pending_replay = None;
                     }
                     continue;
+                }
+                if let Some((history, detached)) = rollback {
+                    history.rollback_detached(detached);
                 }
                 return Attendance::Lost;
             }
@@ -1976,9 +2127,18 @@ fn attend(
                 return Attendance::Lost;
             }
             return match request {
-                Ok(Some((Request::Detach { socket, screen }, _))) => {
-                    Attendance::Detach { socket, screen }
-                }
+                Ok(Some((
+                    Request::Detach {
+                        socket,
+                        screen,
+                        parser_size,
+                    },
+                    _,
+                ))) => Attendance::Detach {
+                    socket,
+                    screen,
+                    parser_size,
+                },
                 Ok(Some((Request::Release, _))) => Attendance::Release,
                 Ok(Some((Request::ReleaseProved, _))) => Attendance::ReleaseProved,
                 _ => Attendance::Lost,
@@ -1998,6 +2158,7 @@ fn await_successor(
     recovery: &mut Option<Recovery>,
     mut replay: Replay,
     launch_directory: &LaunchDirectoryPin,
+    history: Option<&History>,
 ) -> Option<(UnixStream, Replay)> {
     let deadline = orphan_deadline(record.is_some(), Instant::now());
     let mut buffer = vec![0u8; 64 << 10];
@@ -2073,6 +2234,7 @@ fn await_successor(
                 recovery,
                 launch_directory,
                 root.adopts_orphans(),
+                history,
             )
         {
             replay.protective = protective;
@@ -2098,6 +2260,7 @@ fn hand_over(
     recovery: &mut Option<Recovery>,
     launch_directory: &LaunchDirectoryPin,
     adopts_orphans: bool,
+    history: Option<&History>,
 ) -> io::Result<Option<bool>> {
     // SAFETY: getuid cannot fail.
     let peer = peer_credentials(successor)?;
@@ -2113,12 +2276,13 @@ fn hand_over(
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     )
     .map_err(io::Error::other)?;
-    let (proposed, protective) = match Some(request) {
+    let (proposed, protective, history_version) = match Some(request) {
         Some((
             Request::Inspect {
                 proof,
                 omit_history,
                 archive_reference,
+                history_version,
             },
             _,
         )) => {
@@ -2142,27 +2306,24 @@ fn hand_over(
                 recovery.clone().with_history().map_err(io::Error::other)?
             };
             // Size belongs to the live PTY, not the original spawn recipe.
-            let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-            // SAFETY: master is this holder's live PTY and size is writable.
-            if unsafe { libc::ioctl(master, libc::TIOCGWINSZ, &mut size) } == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            recovery.options.columns = size.ws_col.max(1);
-            recovery.options.rows = size.ws_row.max(1);
-            if size.ws_xpixel > 0 {
+            let size = master_size(master)?;
+            recovery.options.columns = size.cols.max(1);
+            recovery.options.rows = size.rows.max(1);
+            if size.pixel_width > 0 {
                 recovery.options.cell_width_px =
-                    u32::from(size.ws_xpixel / size.ws_col.max(1)).max(1);
+                    u32::from(size.pixel_width / size.cols.max(1)).max(1);
             }
-            if size.ws_ypixel > 0 {
+            if size.pixel_height > 0 {
                 recovery.options.cell_height_px =
-                    u32::from(size.ws_ypixel / size.ws_row.max(1)).max(1);
+                    u32::from(size.pixel_height / size.rows.max(1)).max(1);
             }
             crate::descriptor_frame::send_json_with_fds_until(
                 successor,
                 &Report::Inspected {
                     record: record.clone(),
                     recovery: Box::new(recovery),
-                    screen_lost: replay.screen_lost,
+                    screen_lost: replay.screen_lost
+                        && !(history_version == HISTORY_VERSION && replay.has_history(history)),
                     protects_replay: true,
                     archives_history: true,
                 },
@@ -2180,11 +2341,13 @@ fn hand_over(
                 protocol,
                 recovery: proposed,
                 protect_replay,
+                history_version,
             },
             _,
         )) if protocol >= PROTOCOL => (
             proposed,
             record.is_some() && (protect_replay || replay.protective),
+            history_version,
         ),
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
@@ -2220,6 +2383,7 @@ fn hand_over(
     // effects or transcript. Keep previously acknowledged output in that
     // same presentation payload; only output observed since then is fresh.
     let (presented, fresh) = replay.output.split_at(replay.acknowledged_prefix);
+    let replay_history = history_version == HISTORY_VERSION && replay.has_history(history);
     let screen = if presented.is_empty() {
         replay.screen.clone()
     } else {
@@ -2235,7 +2399,8 @@ fn hand_over(
         exited: exit,
         screen,
         output: STANDARD.encode(fresh),
-        screen_lost: replay.screen_lost,
+        screen_lost: replay.screen_lost && !replay_history,
+        replay_history,
         launch_directory: Some(launch_directory.0),
         root_started: RootPin::started(root),
         adopts_orphans,
@@ -2245,16 +2410,25 @@ fn hand_over(
     let mut rights = vec![master];
     rights.extend(RootPin::rights(root));
     rights.push(launch_directory.1.as_fd());
+    if history_version == HISTORY_VERSION {
+        rights.extend(history.map(History::fd));
+    }
     crate::descriptor_frame::send_json_with_fds_until(
         successor,
         &attached,
         &rights,
         deadline,
         MAX_FRAME as usize,
-        3,
+        MAX_DESCRIPTORS,
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     )
     .map_err(io::Error::other)?;
+    if history_version != HISTORY_VERSION
+        && let Some(history) = history
+    {
+        // A rollback daemon reads directly but does not publish read offsets.
+        history.invalidate();
+    }
     if proposed.is_some() {
         *recovery = proposed;
     }
@@ -2352,6 +2526,7 @@ fn inspect_replay(
             proof: proof.clone(),
             omit_history,
             archive_reference: true,
+            history_version: HISTORY_VERSION,
         },
         &[],
     )
@@ -2608,16 +2783,17 @@ mod tests {
             pin: reaped_child_pin(),
             exit: Some(0),
             private_tmp: None,
+            activity: None,
             orphans: None,
         };
-        let result = attend(&holder, &mut root, &mut None, &mut replay);
+        let result = attend(&holder, &mut root, &mut None, &mut replay, None);
         assert!(matches!(result, Attendance::Lost));
         assert_eq!(replay, expected);
 
         let (successor, holder) = UnixStream::pair().unwrap();
         send(&successor, &Request::CommitAdoption, &[]).unwrap();
         send(&successor, &Request::Release, &[]).unwrap();
-        let result = attend(&holder, &mut root, &mut None, &mut replay);
+        let result = attend(&holder, &mut root, &mut None, &mut replay, None);
         assert!(matches!(result, Attendance::Release));
         assert!(matches!(
             receive::<Report>(&successor).unwrap(),
@@ -2657,6 +2833,7 @@ mod tests {
                 protocol: PROTOCOL,
                 recovery: None,
                 protect_replay: false,
+                history_version: 0,
             },
             &[],
         )
@@ -2682,6 +2859,7 @@ mod tests {
                 &mut None,
                 &directory,
                 false,
+                None,
             )
             .unwrap_err()
             .to_string()
@@ -2983,7 +3161,9 @@ mod tests {
         std::fs::create_dir(&original).unwrap();
         std::fs::write(original.join("payload"), "REPLACEMENT_PAYLOAD\n").unwrap();
         let socket = directory.path().join("holder.sock");
-        held.holder.detach(&socket, b"original screen").unwrap();
+        held.holder
+            .detach(&socket, b"original screen", None)
+            .unwrap();
         drop(held);
         let (exits, exited) = crossbeam_channel::bounded(1);
         let adopted = adopt(&socket, exits).unwrap();
@@ -3120,6 +3300,7 @@ mod tests {
                     screen: String::new(),
                     output: String::new(),
                     screen_lost: false,
+                    replay_history: false,
                     launch_directory: Some(expected),
                     root_started: RootPin::started(&root),
                     adopts_orphans: false,
@@ -3451,7 +3632,7 @@ mod tests {
         let root = registry::Process::read(held.child.pid()).unwrap();
         assert_eq!(reaper.free(), 0);
         let socket = directory.path().join("custody.sock");
-        held.holder.detach(&socket, b"screen").unwrap();
+        held.holder.detach(&socket, b"screen", None).unwrap();
         drop(held);
         assert!(owner.is_current());
         assert!(root.is_current());
@@ -3518,7 +3699,7 @@ mod tests {
         let owner = registry::Process::read(holder_pid(&held) as i32).unwrap();
         let root = registry::Process::read(held.child.pid()).unwrap();
         let socket = directory.path().join("retry.sock");
-        held.holder.detach(&socket, b"screen").unwrap();
+        held.holder.detach(&socket, b"screen", None).unwrap();
         reaper.fail_wake(true);
         drop(held);
         assert!(reaper.is_suspended(owner.pid as u32));
@@ -3839,7 +4020,7 @@ mod tests {
             "a reused PID is not the recorded holder"
         );
         let (mut recovery, screen_lost) = inspect(&socket, &record, &replacement).unwrap();
-        assert!(screen_lost);
+        assert_eq!(screen_lost, cfg!(not(target_os = "linux")));
         assert_eq!((recovery.options.columns, recovery.options.rows), (120, 40));
         let original = recovery.source.clone();
         recovery.previous_sources.push(original.clone());
@@ -3859,7 +4040,11 @@ mod tests {
         let (exits, _exited) = crossbeam_channel::bounded(1);
         let adopted = adopt_recoverable(&socket, exits, Some(recovery.clone())).unwrap();
         assert_eq!(adopted.held.child.pid(), record.root.pid);
-        assert!(adopted.screen_lost);
+        assert_eq!(adopted.replay_history, cfg!(target_os = "linux"));
+        if let Some(history) = &adopted.held.history {
+            // The direct PTY reads below stand in for an unrecorded reader.
+            history.invalidate();
+        }
         let Held {
             master,
             child,
@@ -3995,7 +4180,7 @@ mod tests {
         );
         let (exits, _) = crossbeam_channel::bounded(1);
         let mut protected =
-            attach_with_replay_protection(&socket, exits, Some(next.clone()), true, false)
+            attach_with_replay_protection(&socket, exits, Some(next.clone()), true, false, 0)
                 .unwrap()
                 .into_worker();
         assert_eq!(protected.output, replay);
@@ -4009,7 +4194,7 @@ mod tests {
         let (mut adopted, exited) = loop {
             let (exits, exited) = crossbeam_channel::bounded(1);
             let adopted =
-                attach_with_replay_protection(&socket, exits, Some(next.clone()), false, false)
+                attach_with_replay_protection(&socket, exits, Some(next.clone()), false, false, 0)
                     .unwrap()
                     .into_worker();
             if String::from_utf8_lossy(&adopted.output)
@@ -4150,7 +4335,7 @@ mod tests {
         cleanup.holder = Some(PinnedProcess::open(holder_pid(&held)).unwrap());
         read_until(&held.master, "ready");
         let socket = registry::socket(&holders, source.id);
-        held.holder.detach(&socket, b"").unwrap();
+        held.holder.detach(&socket, b"", None).unwrap();
         drop(held);
         let (worker, mut promotion) = crate::terminal::TerminalHandle::spawn_parked_for_update(
             source,
@@ -4249,7 +4434,7 @@ mod tests {
         } = spawn(command(script), size(), exits).unwrap();
         read_until(&master, "ready");
         let socket = directory.join("holder.sock");
-        if let Err(error) = holder.detach(&socket, b"screen") {
+        if let Err(error) = holder.detach(&socket, b"screen", None) {
             panic!("{error}");
         }
         // The daemon's descriptors close with it.
@@ -4287,6 +4472,7 @@ mod tests {
             screen,
             output,
             screen_lost,
+            ..
         } = adopt(&socket, exits).unwrap();
         assert!(!screen_lost);
         assert_eq!(held.child.pid(), root);
@@ -4360,7 +4546,7 @@ mod tests {
         let (exits, _exited) = crossbeam_channel::bounded(1);
         let mut held = adopt(&socket, exits).unwrap().held;
         held.holder
-            .detach(&socket, b"again")
+            .detach(&socket, b"again", None)
             .expect("detach again from the first successor");
         drop(held);
         let (exits, exited) = crossbeam_channel::bounded(1);

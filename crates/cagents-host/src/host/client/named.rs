@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    ChatOpenHistory, ChatOpenHistoryReply, NamedEnvelope, Operation, PrepareTerminalTranscript,
-    ReopenObservedProject, ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
+    AttachCheckedTerminal, AttachCheckedTerminalReply, ChatAnswerPending, ChatAnswerPendingReply,
+    ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply,
+    WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -54,9 +57,10 @@ pub(super) fn serve(
         );
         return false;
     }
-    let _custody_reply = if frame.capability() == Some(ChatOpenHistory::CAPABILITY)
-        && negotiated.contains(ChatOpenHistory::CAPABILITY)
-    {
+    let capability = frame.capability().filter(|&name| negotiated.contains(name));
+    let replay =
+        (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
+    let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY) {
         match CustodyReply::new(host, client_id) {
             Ok(reply) => Some(reply),
             Err(error) => return push_error(delivery, host, frame.request_id, error).is_ok(),
@@ -70,8 +74,8 @@ pub(super) fn serve(
             client_id,
             stream,
             &frame,
-            proof,
-            negotiated,
+            &proof,
+            capability,
             pending_transcript,
         )
     }))
@@ -83,9 +87,25 @@ pub(super) fn serve(
         ))
     });
     match result {
-        Ok(reply) => delivery
-            .push(super::super::delivery::Outbound::named(reply))
-            .is_ok(),
+        Ok((reply, extras)) => {
+            let reply = super::super::delivery::Outbound::named(reply);
+            if let Some(replay) = replay {
+                replay.push(reply).is_ok()
+                    && extras.into_iter().all(|message| {
+                        replay
+                            .push(ServerEnvelope {
+                                version: PROTOCOL_VERSION,
+                                request_id: None,
+                                proof: proof.clone(),
+                                message,
+                            })
+                            .is_ok()
+                    })
+            } else {
+                debug_assert!(extras.is_empty());
+                delivery.push(reply).is_ok()
+            }
+        }
         Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
     }
 }
@@ -95,13 +115,12 @@ fn dispatch(
     client_id: ClientId,
     stream: &UnixStream,
     frame: &NamedEnvelope,
-    proof: HostSessionProof,
-    negotiated: Capabilities,
+    proof: &HostSessionProof,
+    capability: Option<crate::terminal_ipc::capabilities::Capability>,
     pending_transcript: &mut Option<PendingTranscript>,
-) -> Result<NamedEnvelope, ProtocolError> {
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::{device_service, workspace_model::metadata};
 
-    let capability = frame.capability().filter(|&name| negotiated.contains(name));
     match capability {
         Some(WorkspaceSequence::CAPABILITY) => {
             frame.decode_payload::<WorkspaceSequence>().map_err(|_| {
@@ -116,24 +135,21 @@ fn dispatch(
             let request = ClientRequest::ReadWorkspaceMetadata {
                 query: metadata::Query::Sequence,
             };
-            let (reply, _, _) = process_wire_request(host, client_id, request, Some(stream), None)
-                .map_err(WireFailure::reply)?;
-            match reply {
+            let (response, _, _) =
+                process_wire_request(host, client_id, request, Some(stream), None)
+                    .map_err(WireFailure::reply)?;
+            match response {
                 crate::terminal_ipc::PreparedResponse::Decoded(
                     ServerResponse::WorkspaceMetadata(metadata::Reply::Sequence {
                         identity,
                         sequence,
                     }),
-                ) => NamedEnvelope::new(
-                    frame.version,
-                    frame.request_id,
+                ) => reply::<WorkspaceSequence>(
+                    frame,
                     proof,
-                    WorkspaceSequence::CAPABILITY,
                     WorkspaceSequenceReply { identity, sequence },
-                )
-                .map_err(|error| {
-                    ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-                }),
+                    Vec::new(),
+                ),
                 _ => Err(ProtocolError::new(
                     ProtocolErrorCode::Internal,
                     "workspace sequence request returned an unexpected reply",
@@ -175,16 +191,56 @@ fn dispatch(
                     false,
                 ));
             };
-            NamedEnvelope::new(
-                frame.version,
-                frame.request_id,
+            reply::<ChatOpenHistory>(
+                frame,
                 proof,
-                ChatOpenHistory::CAPABILITY,
                 ChatOpenHistoryReply { session, snapshot },
+                Vec::new(),
             )
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })
+        }
+        Some(RecoverTerminal::CAPABILITY) => {
+            let recovery = payload::<RecoverTerminal>(frame)?;
+            let recovered = super::terminal_recovery::answer(host, client_id, &recovery, stream)
+                .map_err(WireFailure::reply)?;
+            reply::<RecoverTerminal>(frame, proof, recovered, Vec::new())
+        }
+        Some(AttachCheckedTerminal::CAPABILITY) => {
+            let attach = payload::<AttachCheckedTerminal>(frame)?;
+            let request = ClientRequest::Attach {
+                terminal_id: attach.terminal_id,
+                after_generation: attach.after_generation,
+                after_event_sequence: attach.after_event_sequence,
+            };
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            ensure_request_open(host, &request)?;
+            ensure_startup_recovery_request(host, &request)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &request)?;
+            super::super::account_lifecycle::admit(host, &request)?;
+            super::super::worktree_removal::admit(host, &request)?;
+            if request_abandoned(stream, true) {
+                return Err(WireFailure::Abandoned.reply());
+            }
+            let (response, extras, _) = attach_terminal_for_replay(
+                host,
+                client_id,
+                attach.terminal_id,
+                attach.after_generation,
+                attach.after_event_sequence,
+                Some(attach.worker),
+            )?;
+            let ServerResponse::Attached { terminal } = response else {
+                unreachable!("checked attachment uses the standard terminal replay")
+            };
+            reply::<AttachCheckedTerminal>(
+                frame,
+                proof,
+                AttachCheckedTerminalReply {
+                    terminal,
+                    worker: attach.worker,
+                },
+                extras,
+            )
         }
         Some(ReopenObservedProject::CAPABILITY) => {
             let request = frame
@@ -197,23 +253,14 @@ fn dispatch(
                     )
                 })?;
             let receipt = reopen_observed_project(host, client_id, stream, request)?;
-            let reply = ReopenObservedProjectReply::from_receipt(receipt).ok_or_else(|| {
+            let opened = ReopenObservedProjectReply::from_receipt(receipt).ok_or_else(|| {
                 ProtocolError::new(
                     ProtocolErrorCode::Internal,
                     "project reopen did not return its project row",
                     false,
                 )
             })?;
-            NamedEnvelope::new(
-                frame.version,
-                frame.request_id,
-                proof,
-                ReopenObservedProject::CAPABILITY,
-                reply,
-            )
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })
+            reply::<ReopenObservedProject>(frame, proof, opened, Vec::new())
         }
         Some(device_service::editor::Request::CAPABILITY) => {
             use device_service::editor::Request;
@@ -244,19 +291,10 @@ fn dispatch(
             super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
             super::super::account_lifecycle::admit(host, &baseline)?;
             super::super::worktree_removal::admit(host, &baseline)?;
-            let reply = device_service::editor::execute(request).map_err(|error| {
+            let saved = device_service::editor::execute(request).map_err(|error| {
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
             })?;
-            NamedEnvelope::new(
-                frame.version,
-                frame.request_id,
-                proof,
-                Request::CAPABILITY,
-                reply,
-            )
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })
+            reply::<Request>(frame, proof, saved, Vec::new())
         }
         Some(PrepareTerminalTranscript::CAPABILITY) => {
             let request = frame
@@ -285,16 +323,62 @@ fn dispatch(
                     path,
                 });
             }
-            NamedEnvelope::new(
-                frame.version,
-                frame.request_id,
+            reply::<PrepareTerminalTranscript>(frame, proof, path, Vec::new())
+        }
+        Some(ChatAnswerPending::CAPABILITY) => {
+            let answer = payload::<ChatAnswerPending>(frame)?;
+            let answered = answer_pending(host, client_id, answer);
+            // Taking an answer can let a conversation's retention go, as any
+            // baseline chat request can.
+            crate::daemon::wake();
+            answered?;
+            reply::<ChatAnswerPending>(frame, proof, ChatAnswerPendingReply, Vec::new())
+        }
+        Some(ChatPendingRequests::CAPABILITY) => {
+            let request = payload::<ChatPendingRequests>(frame)?;
+            // Read and admitted as the baseline session listing is, whose
+            // summaries keep in the daemon what the listing doesn't send.
+            let listing = ClientRequest::Agent {
+                authority: request.authority,
+                operation: crate::agent_execution::Operation::Context {
+                    scope: crate::agent_execution::directory::Scope::All,
+                    standing: false,
+                },
+            };
+            let (listed, _, _) = process_wire_request(host, client_id, listing, Some(stream), None)
+                .map_err(WireFailure::reply)?;
+            let crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Agent(
+                crate::agent_execution::Reply::Context(context),
+            )) = listed
+            else {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    "the session listing returned an unexpected reply",
+                    false,
+                ));
+            };
+            let requests = context
+                .sessions
+                .sessions
+                .into_iter()
+                .filter_map(|member| {
+                    let id = member.session.id;
+                    member
+                        .request
+                        .map(|request| PendingRequestLine::new(id, request))
+                })
+                .collect();
+            reply::<ChatPendingRequests>(
+                frame,
                 proof,
-                PrepareTerminalTranscript::CAPABILITY,
-                path,
+                ChatPendingRequestsReply { requests },
+                Vec::new(),
             )
-            .map_err(|error| {
-                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
-            })
+        }
+        Some(PhoneWatching::CAPABILITY) => {
+            let report = payload::<PhoneWatching>(frame)?;
+            report_phone_watching(host, client_id, report)?;
+            reply::<PhoneWatching>(frame, proof, PhoneWatchingReply, Vec::new())
         }
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
@@ -332,12 +416,103 @@ fn reopen_observed_project(
         super::super::account_lifecycle::admit(host, &ordinary)?;
         super::super::worktree_removal::admit(host, &ordinary)
     })?;
+    #[cfg(debug_assertions)]
+    super::super::fixture_hold::hold_project_open();
     if request_abandoned(stream, false) {
         return Err(WireFailure::Abandoned.reply());
     }
     let receipt = super::super::workspace::reopen_observed_project(
-        host, client, repository, name, kind, observed,
+        host,
+        client,
+        repository,
+        name,
+        kind,
+        observed,
+        || request_abandoned(stream, false),
     )?;
     crate::daemon::wake();
     Ok(receipt)
+}
+
+fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {
+    frame.decode_payload().map_err(|_| {
+        ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "invalid named request payload",
+            false,
+        )
+    })
+}
+
+fn reply<R: Operation>(
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+    payload: R::Reply,
+    extras: Vec<ServerMessage>,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    NamedEnvelope::new(
+        frame.version,
+        frame.request_id,
+        proof.clone(),
+        R::CAPABILITY,
+        payload,
+    )
+    .map(|reply| (reply, extras))
+    .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false))
+}
+
+/// Admitted as registering a mobile bridge is: the person's alone, since a
+/// report that a phone is watching keeps it from being woken.
+fn report_phone_watching(
+    host: &SharedHost,
+    client_id: ClientId,
+    report: PhoneWatching,
+) -> Result<(), ProtocolError> {
+    super::super::agent_execution::terminals::admit_person_only(host, client_id)?;
+    if report.phone.is_empty()
+        || report.phone.len() > crate::terminal_ipc::named::MAX_PHONE_FINGERPRINT_BYTES
+    {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "the phone's fingerprint is empty or too long",
+            false,
+        ));
+    }
+    let watch = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .phone_watch
+        .clone();
+    watch.report(client_id, report.phone, report.watching);
+    Ok(())
+}
+
+/// Admitted as a baseline request that acts on one conversation and belongs
+/// to the person alone would be: refused while the daemon shuts down, while
+/// startup recovery holds that conversation, and on an agent's connection.
+fn answer_pending(
+    host: &SharedHost,
+    client_id: ClientId,
+    answer: ChatAnswerPending,
+) -> Result<(), ProtocolError> {
+    let chat_id = TerminalId::from_uuid(answer.chat_id);
+    let open = || {
+        ensure_open(host, None)?;
+        super::super::recovery_admission::admit_target(host, chat_id)
+    };
+    // Refused before waiting at the gate, and again once admitted.
+    open()?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    open()?;
+    super::super::agent_execution::terminals::admit_person_only(host, client_id)?;
+    super::super::chat::answer_pending(
+        host,
+        &answer.authority,
+        chat_id,
+        &answer.token,
+        answer.action,
+        answer.answers.into_iter().map(Into::into).collect(),
+        answer.expires_at_ms,
+    )
 }

@@ -15988,6 +15988,25 @@ mod row_interaction {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// How many times a row walked its controls to find its focus.
+        pub(super) static FOCUS_WALKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A key's press or release that doesn't move focus, which only a row
+    /// with focus, the pointer, a menu or a drag can act on. Keys that move
+    /// focus still reach every row: the tooltip of the control they move it
+    /// to watches for them while it has none, to open for a key's focus.
+    fn is_inert_key(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::Keyboard(
+                keyboard::Event::KeyPressed { key, .. } | keyboard::Event::KeyReleased { key, .. }
+            ) if !crate::interaction::moves_focus(key)
+        )
+    }
+
     /// One coordinate shared by the list and its groups, refreshed on each widget
     /// callback, including operations/accessibility before the next draw.
     #[derive(Clone, Default)]
@@ -16300,8 +16319,24 @@ mod row_interaction {
             }
         }
 
+        /// Whether `focus` finds this row's focus, rather than leaving it to
+        /// the members of a container.
+        fn tracks_focus(&self) -> bool {
+            matches!(
+                self.kind,
+                Kind::Selectable { .. }
+                    | Kind::WorktreeDisclosure { .. }
+                    | Kind::Actions { .. }
+                    | Kind::Search { .. }
+            )
+        }
+
         fn focus(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer) {
             let mut focus = FocusWithin::default();
+            #[cfg(test)]
+            if self.tracks_focus() {
+                FOCUS_WALKS.with(|walks| walks.set(walks.get() + 1));
+            }
             match self.kind {
                 Kind::Selectable { row, .. } => focus.1 = Some(super::selection_row_focus_id(row)),
                 Kind::WorktreeDisclosure { project, .. } => {
@@ -16633,13 +16668,25 @@ mod row_interaction {
             // would stay frozen there without them.
             let routine = routine(event);
             let state = tree.state.downcast_ref::<State>();
-            if !layout.bounds().intersects(viewport)
-                && !state.hovered
+            let idle = !state.hovered
                 && !state.focus_within
                 && !state.overlaid.get()
-                && state.origin.is_none()
-                && routine
-            {
+                && state.origin.is_none();
+            if idle && routine && !layout.bounds().intersects(viewport) {
+                return;
+            }
+            // A key goes to every widget in the window, typing into a
+            // composer included, and before this each of a long list's rows
+            // walked its controls for focus twice and handed every key to
+            // them. A row that tracks its focus and holds none of it, with
+            // no pointer, menu or drag on it, has nothing a typed key could
+            // reach, in view or not. Focus only arrives through an operation or an
+            // event the row handles, and both find it again, so the last
+            // focus found holds even after a rebuild lapsed `focus_known`.
+            // Containers don't track focus and pass keys on to their
+            // members, which decide for themselves. Modifier changes still
+            // reach every row, which keep them for the clicks they modify.
+            if idle && self.tracks_focus() && is_inert_key(event) {
                 return;
             }
             // Finding focus walks the row's controls, so a frame that moves

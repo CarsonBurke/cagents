@@ -51,6 +51,10 @@ pub enum WorkspaceViewportEvent {
     /// The pointer moved into this pane, and was still over it when the next
     /// frame was drawn.
     PointerEntered(CardId),
+    /// The pointer has stayed over this focused pane for [`HOVER_REST`] since
+    /// it crossed in: someone stopped there to read it, rather than passing
+    /// over it on the way somewhere else.
+    PointerRested(CardId),
     /// The wheel turned over this pane's content: someone is reading it.
     /// Published only for a pane [`Events::reads_on_scroll`] names.
     PointerScrolled(CardId),
@@ -1245,6 +1249,11 @@ pub struct Events<ViewportMessage, ReadsOnScroll> {
     /// wheel publishes [`WorkspaceViewportEvent::PointerScrolled`] only for
     /// those panes rather than on every turn over any pane.
     pub reads_on_scroll: ReadsOnScroll,
+    /// The pane whose [`WorkspaceViewportEvent::PointerRested`] the owner
+    /// wants: one holding focus only because the pointer entered it, and not
+    /// yet rested on. No other pane reports a rest, which would change
+    /// nothing.
+    pub rests_on: Option<CardId>,
 }
 
 /// Renders the workspace strip.
@@ -1285,6 +1294,7 @@ where
     let Events {
         viewport: on_viewport,
         reads_on_scroll,
+        rests_on,
     } = events;
     let projection = workspace.projection(viewport_width);
     let strip =
@@ -1328,6 +1338,11 @@ where
                             .on_pointer_enter((focus_follows_mouse && !focused).then(|| {
                                 on_viewport(WorkspaceViewportEvent::PointerEntered(card.id))
                             }))
+                            .on_pointer_rest(
+                                (focus_follows_mouse && rests_on == Some(card.id)).then(|| {
+                                    on_viewport(WorkspaceViewportEvent::PointerRested(card.id))
+                                }),
+                            )
                             .on_pointer_scroll(reads_on_scroll(card.id).then(|| {
                                 on_viewport(WorkspaceViewportEvent::PointerScrolled(card.id))
                             }))
@@ -1378,6 +1393,7 @@ struct CardSurface<'a, Message> {
     /// Published for a primary press and for any other press.
     on_pointer_focus: Option<(Message, Message)>,
     on_pointer_enter: Option<Message>,
+    on_pointer_rest: Option<Message>,
     on_pointer_scroll: Option<Message>,
     input: InputTrace,
     on_screen: bool,
@@ -1389,6 +1405,7 @@ impl<'a, Message> CardSurface<'a, Message> {
             content: content.into(),
             on_pointer_focus: None,
             on_pointer_enter: None,
+            on_pointer_rest: None,
             on_pointer_scroll: None,
             input: InputTrace::default(),
             on_screen: false,
@@ -1420,6 +1437,13 @@ impl<'a, Message> CardSurface<'a, Message> {
     /// see [`CardPointerState`] for what counts.
     fn on_pointer_enter(mut self, message: Option<Message>) -> Self {
         self.on_pointer_enter = message;
+        self
+    }
+
+    /// Published once the pointer has stayed over this pane for
+    /// [`HOVER_REST`] since it crossed in; see [`rest_step`].
+    fn on_pointer_rest(mut self, message: Option<Message>) -> Self {
+        self.on_pointer_rest = message;
         self
     }
 
@@ -1464,7 +1488,48 @@ struct CardPointerState {
     /// When the pointer crossed into the pane, until the next frame reports
     /// it.
     entered_at: Option<Instant>,
+    /// When the pointer crossed into the pane, while it has stayed over the
+    /// pane since and its rest is not yet reported.
+    resting_since: Option<Instant>,
     selecting: bool,
+}
+
+/// How long the pointer stays over a pane it crossed into before it counts
+/// as resting there. Long enough that crossing panes on the way to the
+/// sidebar or a menu never does; short enough that stopping to read does.
+pub const HOVER_REST: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestStep {
+    /// Not resting, or already reported.
+    None,
+    /// Resting, but not for long enough yet: look again at this instant.
+    WakeAt(Instant),
+    /// Resting long enough, with the pointer still over the pane.
+    Rested,
+}
+
+/// What a frame drawn at `now` makes of a pointer that crossed into the pane
+/// at `resting_since`. A pointer no longer over the pane (or on its resize
+/// handle) rested nowhere: the motion that took it away cleared
+/// `resting_since` already, and this catches a pane that moved away from
+/// under it instead. A frame long after the deadline, as a pane scrolled out
+/// of the mounted band gets on its return, says nothing about what the
+/// pointer did meanwhile, and reports nothing.
+fn rest_step(resting_since: Option<Instant>, now: Instant, over: bool) -> RestStep {
+    match resting_since {
+        Some(since) if over => {
+            let due = since + HOVER_REST;
+            if now < due {
+                RestStep::WakeAt(due)
+            } else if now <= due + HOVER_ACTIVATION_LATENESS {
+                RestStep::Rested
+            } else {
+                RestStep::None
+            }
+        }
+        _ => RestStep::None,
+    }
 }
 
 /// How late after the crossing an entry may still be reported. A pane
@@ -1558,6 +1623,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
             Event::Mouse(mouse::Event::ButtonPressed(button)) => {
                 pointer.selecting |= *button == mouse::Button::Left;
                 pointer.entered_at = None;
+                // A press chooses the pane outright.
+                pointer.resting_since = None;
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 pointer.selecting = false
@@ -1586,10 +1653,19 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
                             }));
                 if !hovered {
                     pointer.entered_at = None;
-                } else if crossed_in && self.on_pointer_enter.is_some() {
+                    pointer.resting_since = None;
+                } else if crossed_in {
                     let now = Instant::now();
-                    pointer.entered_at = Some(now);
-                    shell.request_redraw();
+                    if self.on_pointer_enter.is_some() {
+                        pointer.entered_at = Some(now);
+                        shell.request_redraw();
+                    }
+                    // Without focus following the mouse nothing reports
+                    // either, and a rest is no reason to draw again.
+                    if self.on_pointer_enter.is_some() || self.on_pointer_rest.is_some() {
+                        pointer.resting_since = Some(now);
+                        shell.request_redraw_at(now + HOVER_REST);
+                    }
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
@@ -1604,6 +1680,20 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
                     // Gone when the pane became active in the meantime.
                     if entered_now && let Some(message) = &self.on_pointer_enter {
                         shell.publish(message.clone());
+                    }
+                }
+                let over = pointer.resting_since.is_some()
+                    && !crate::input_trace::on_resize_handle()
+                    && clipped_viewport(layout.bounds(), viewport)
+                        .is_some_and(|clip| cursor.is_over(clip));
+                match rest_step(pointer.resting_since, *now, over) {
+                    RestStep::None => pointer.resting_since = None,
+                    RestStep::WakeAt(due) => shell.request_redraw_at(due),
+                    RestStep::Rested => {
+                        pointer.resting_since = None;
+                        if let Some(message) = &self.on_pointer_rest {
+                            shell.publish(message.clone());
+                        }
                     }
                 }
             }

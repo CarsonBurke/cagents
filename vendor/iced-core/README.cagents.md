@@ -160,3 +160,32 @@ independently in its parent column without copying the layout below it.
 Ordinary layout construction continues to store descendants in a vector.
 The chat UI's retained-layout tests cover reuse and recomputation at a
 different width.
+
+## Held keys belong to the control they went down on
+
+`keyboard::Held` remembers the key a control saw go down while it had focus,
+until that key is released. `Held::admits` refuses a repeat of any other key:
+a key pressed on one control that moved focus, as Enter on the image viewer's
+Close hands the composer the keyboard, keeps repeating at the new focus, and a
+held Enter there sent the draft (cagents #7283). A modifier pressed while a
+key is held leaves that key repeating, as Shift does when it joins a held
+arrow. The vendored text editor, and libcosmic's text input and button,
+consult it before acting on a key, and take a refused repeat only when they
+would have acted on it, so a held Tab still moves on through the window. A
+release the control never sees, as under a keyboard-modal popup, can leave
+its key admitted until the next press it does see. The
+`keyboard::held` unit tests cover the rule, and
+`enter_held_on_close_leaves_the_draft_unsent` in crates/cagents-ui covers the
+viewer. Remove this when upstream widgets ignore repeats they did not see
+pressed.
+
+## Repeated custom IDs (#7005)
+
+`Tree::take_all_named` keeps one entry per custom widget ID, so a second
+widget with the same name used to replace the first one's state silently. The
+widget left without state then panicked later, far from the cause, such as
+cosmic's `Button::draw` reporting "Downcast on stateless state". Debug builds
+now assert when extraction meets a name it has already taken, naming the ID,
+wherever the two widgets sit in the tree. Release builds keep the upstream
+behavior. `extracting_named_state_reports_duplicates_across_branches` in
+`tests/support/iced_tree.rs` covers it.

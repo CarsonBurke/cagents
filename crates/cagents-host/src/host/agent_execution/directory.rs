@@ -1261,6 +1261,7 @@ mod tests {
                 title_source: Default::default(),
                 ordinal: ordinal as u32,
                 checkout: None,
+                internal: false,
             });
         }
         let home = |id| {

@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cagents_mobile_api as api;
 use cagents_terminal_client::HostedTerminalHandle;
-use crossbeam_channel::{Receiver, Sender, TryRecvError, after, bounded, never, select_biased};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, after, at, bounded, never, select_biased};
 use unicode_width::UnicodeWidthStr;
 
 use cagents::{
@@ -25,6 +25,11 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_ROWS: usize = 128;
 const MAX_ROW_BYTES: usize = 2048;
 const MAX_SCREEN_BYTES: usize = 32 * 1024;
+/// The phone shows about ten screens a second. Its acknowledgement releases
+/// the daemon's next capture, so acknowledging every frame as it arrives
+/// would only make a busy terminal capture frames no one sees, and push them
+/// to every other window showing it.
+const ACKNOWLEDGEMENT_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(super) struct Watch {
     pub session: TerminalId,
@@ -207,10 +212,12 @@ fn follow(
     let mut deadline = after(OPEN_TIMEOUT);
     let mut previous = None;
     let mut last_generation = None;
+    let mut acknowledgement = Acknowledgement::default();
     loop {
         select_biased! {
             recv(stopped) -> _ => return None,
             recv(deadline) -> _ => return Some(unavailable("The computer did not open the terminal in time.")),
+            recv(acknowledgement.due) -> _ => {}
             recv(updates) -> update => {
                 if update.is_err() {
                     return Some(unavailable("The connection to the terminal ended."));
@@ -261,6 +268,9 @@ fn follow(
         let last_output_at = handle
             .activity()
             .and_then(|output| output.last_output_at_unix_ms.try_into().ok());
+        if let Some(generation) = acknowledgement.take_due(frame.generation, Instant::now()) {
+            handle.acknowledge_redraw(generation);
+        }
         if last_generation == Some(frame.generation)
             && previous
                 .as_ref()
@@ -271,14 +281,50 @@ fn follow(
             continue;
         }
         let screen = screen(publisher.session, &frame, activity, last_output_at);
-        if last_generation.replace(frame.generation) != Some(frame.generation) {
-            handle.acknowledge_redraw(frame.generation);
-        }
+        last_generation = Some(frame.generation);
         if previous.as_ref() != Some(&screen) {
             publisher.screen(screen.clone());
             previous = Some(screen);
             deadline = never();
         }
+    }
+}
+
+/// Paces the phone's redraw acknowledgements to [`ACKNOWLEDGEMENT_INTERVAL`].
+struct Acknowledgement {
+    generation: u64,
+    at: Option<Instant>,
+    /// Fires when a held-back acknowledgement is due. Nothing else may wake
+    /// the watch: until the phone acknowledges, the daemon sends no frame.
+    due: Receiver<Instant>,
+}
+
+impl Default for Acknowledgement {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            at: None,
+            due: never(),
+        }
+    }
+}
+
+impl Acknowledgement {
+    /// The generation to acknowledge now that the phone shows `shown`, if
+    /// any. A newer frame within the interval is acknowledged when it ends.
+    fn take_due(&mut self, shown: u64, now: Instant) -> Option<u64> {
+        if shown <= self.generation {
+            return None;
+        }
+        let due = self.at.map_or(now, |at| at + ACKNOWLEDGEMENT_INTERVAL);
+        if now < due {
+            self.due = at(due);
+            return None;
+        }
+        self.generation = shown;
+        self.at = Some(now);
+        self.due = never();
+        Some(shown)
     }
 }
 

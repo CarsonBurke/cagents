@@ -238,6 +238,7 @@ fn the_list_ranks_worked_on_first_and_marks_the_current_branch() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(list.repository, Some(repo("me")));
     assert_eq!(
@@ -276,6 +277,7 @@ fn rows_use_the_repository_s_own_spelling_and_the_board_s_sync_time() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let row = &first.pull_requests[0];
     // The key is kept in one case, but the row names the repository as the
@@ -291,6 +293,7 @@ fn rows_use_the_repository_s_own_spelling_and_the_board_s_sync_time() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(first.pull_requests, second.pull_requests);
 }
@@ -305,6 +308,7 @@ fn the_current_branch_s_pull_request_is_listed_before_anything_touches_it() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(rows(&list), vec![(1, Relation::CheckedOut, true, false)]);
     // On a branch without one, there is nothing.
@@ -315,6 +319,7 @@ fn the_current_branch_s_pull_request_is_listed_before_anything_touches_it() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert!(list.pull_requests.is_empty());
 }
@@ -333,6 +338,7 @@ fn an_old_merged_pull_request_of_the_branch_is_listed_only_once_touched() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert!(list.pull_requests.is_empty());
     let watched = watched(&[(
@@ -347,6 +353,7 @@ fn an_old_merged_pull_request_of_the_branch_is_listed_only_once_touched() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(rows(&list), vec![(2, Relation::Pushed, true, false)]);
 }
@@ -384,6 +391,7 @@ fn numbers_appear_only_once_github_says_they_are_pull_requests() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let mut numbers = rows(&list).into_iter().map(|row| row.0).collect::<Vec<_>>();
     numbers.sort();
@@ -462,6 +470,7 @@ fn a_bare_number_in_prose_is_the_chat_s_own_only_where_nothing_points_elsewhere(
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let mut listed = list
         .pull_requests
@@ -512,6 +521,7 @@ fn a_pull_request_is_by_a_subagent_only_when_every_signal_was() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let mut found = rows(&list);
     found.sort();
@@ -540,6 +550,7 @@ fn the_list_carries_why_github_could_not_be_asked() {
         &BTreeMap::new(),
         Some("gh: rate limited".into()),
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(list.forge_error.as_deref(), Some("gh: rate limited"));
     // The board's own poll failing says more about the project than a lookup.
@@ -551,6 +562,7 @@ fn the_list_carries_why_github_could_not_be_asked() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(list.forge_error.as_deref(), Some("gh is not signed in"));
     // What the board listed is still shown.
@@ -747,6 +759,255 @@ fn a_new_rate_limit_ends_an_outage_but_a_near_reset_backs_off() {
             assert_eq!(next.reset, Some(reset + 1));
         }
     }
+}
+
+/// Answers the batched query with every asked number but 13, an issue, and
+/// 14, whose answer is another pull request's; a repository owned by
+/// `ghost` GitHub can't resolve; and `gh pr view` with the one pull request
+/// asked.
+#[derive(Default)]
+struct BatchForge(Mutex<Vec<String>>);
+
+impl crate::repository::ProcessExecutor for BatchForge {
+    fn execute(
+        &self,
+        command: &crate::repository::CommandSpec,
+        _: &crate::repository::CancellationToken,
+    ) -> Result<crate::repository::ProcessOutput, crate::repository::ProcessFailure> {
+        let arguments = command
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        self.0.lock().unwrap().push(arguments.join(" "));
+        let owner = arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix("owner="))
+            .unwrap_or("me");
+        let pull_request = |number: u64| {
+            serde_json::json!({
+                "number": number, "title": format!("PR {number}"), "state": "MERGED",
+                "isDraft": false, "headRefName": format!("b{number}"), "headRefOid": "abc",
+                "baseRefName": "main", "updatedAt": "2026-11-01T00:00:00Z",
+                "url": format!("https://github.com/{owner}/repo/pull/{number}"),
+                "headRepository": {"name": "repo", "owner": {"login": owner}},
+                "headRepositoryOwner": {"login": owner},
+            })
+        };
+        let stdout = if arguments.first().map(String::as_str) != Some("api") {
+            pull_request(arguments[2].parse().unwrap())
+        } else if owner == "ghost" {
+            serde_json::json!({
+                "data": {"repository": null},
+                "errors": [{"type": "NOT_FOUND", "path": ["repository"],
+                            "message": "Could not resolve to a Repository with the name 'ghost/repo'."}],
+            })
+        } else {
+            let mut repository = serde_json::Map::new();
+            let mut errors = Vec::new();
+            for (name, number) in arguments
+                .iter()
+                .filter_map(|argument| argument.split_once('='))
+                .filter(|(name, _)| name.starts_with('p') && name[1..].parse::<u8>().is_ok())
+            {
+                let number = number.parse::<u64>().unwrap();
+                if number == 13 {
+                    errors.push(
+                        serde_json::json!({"type": "NOT_FOUND", "path": ["repository", name]}),
+                    );
+                    repository.insert(name.into(), serde_json::Value::Null);
+                } else if number == 14 {
+                    repository.insert(name.into(), pull_request(41));
+                } else {
+                    repository.insert(name.into(), pull_request(number));
+                }
+            }
+            let mut body = serde_json::json!({"data": {"repository": repository}});
+            if !errors.is_empty() {
+                body["errors"] = errors.into();
+            }
+            body
+        };
+        let success = stdout.get("errors").is_none();
+        Ok(crate::repository::ProcessOutput {
+            success,
+            exit_code: Some(i32::from(!success)),
+            signal: None,
+            stdout: stdout.to_string().into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn mentioned_pull_requests_are_read_in_one_request_per_repository() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    // More mentions than single reads in a pass, and one pull request the
+    // conversation worked on.
+    let lookups = (10..30)
+        .map(|number| (Relation::Mentioned, Lookup::PullRequest(key("me", number))))
+        .chain([(Relation::Pushed, Lookup::PullRequest(key("me", 7)))]);
+    polling::with_scope("conversation-batched-mentions-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(commands.len(), 2, "{commands:#?}");
+    // What the conversation worked on is read first, still with its checks.
+    assert!(commands[0].starts_with("pr view 7 "));
+    assert!(commands[1].contains("query CagentsPullRequestsByNumber("));
+    let state = work.conversations();
+    assert_eq!(state.observed.len(), 21);
+    assert!(state.observed[&key("me", 13)].missing);
+    // An answer that isn't of the number asked waits as a failed read does.
+    let unreadable = &state.observed[&key("me", 14)];
+    assert!(unreadable.pull_request.is_none() && !unreadable.missing);
+    assert_eq!(unreadable.failures, 1);
+    assert!(unreadable.refresh_at(false).unwrap() > Instant::now());
+    for number in (10..30).filter(|&number| number != 13 && number != 14) {
+        let read = &state.observed[&key("me", number)];
+        assert_eq!(
+            read.pull_request.as_ref().unwrap().state,
+            PullRequestState::Merged
+        );
+        assert!(read.observed_at_unix_ms.is_some());
+    }
+    assert!(state.forge_error.is_none());
+    assert!(state.failed.is_none());
+}
+
+/// A placeholder such as `ghost/repo#5` names a repository GitHub can't
+/// resolve: its numbers name no pull request, as `gh pr view` used to say,
+/// without failing the pass or holding up any other lookup.
+#[test]
+fn mentions_in_a_repository_github_cannot_resolve_are_missing() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let lookups = [5, 6]
+        .map(|number| {
+            (
+                Relation::Mentioned,
+                Lookup::PullRequest(key("ghost", number)),
+            )
+        })
+        .into_iter()
+        .chain([(Relation::Mentioned, Lookup::PullRequest(key("me", 20)))]);
+    polling::with_scope("conversation-missing-repository-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    assert_eq!(forge.0.lock().unwrap().len(), 2);
+    let state = work.conversations();
+    assert!(state.observed[&key("ghost", 5)].missing);
+    assert!(state.observed[&key("ghost", 6)].missing);
+    assert!(state.observed[&key("me", 20)].pull_request.is_some());
+    assert!(state.failed.is_none() && state.forge_error.is_none());
+}
+
+/// Mentions in many repositories take one read each, but never all of a
+/// pass's reads before what the conversation worked on.
+#[test]
+fn mentions_in_many_repositories_leave_reads_for_what_was_worked_on() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let lookups = ["a", "b", "c", "d", "e"]
+        .map(|owner| (Relation::Mentioned, Lookup::PullRequest(key(owner, 20))))
+        .into_iter()
+        .chain(
+            [7, 8, 9, 10, 11]
+                .map(|number| (Relation::Pushed, Lookup::PullRequest(key("me", number)))),
+        );
+    polling::with_scope("conversation-crowded-mentions-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(commands.len(), LOOKUPS_PER_PASS, "{commands:#?}");
+    for (command, number) in commands.iter().zip(7..) {
+        if command.contains("query CagentsPullRequestsByNumber(") {
+            break;
+        }
+        assert!(
+            command.starts_with(&format!("pr view {number} ")),
+            "{command}"
+        );
+    }
+    // More worked on than a pass reads still leaves the last read for the
+    // mentions.
+    assert!(commands[LOOKUPS_PER_PASS - 1].contains("query CagentsPullRequestsByNumber("));
+}
+
+/// A worked-on read that failed before goes after the mentions, so one that
+/// keeps failing doesn't end every pass before they are asked.
+#[test]
+fn a_worked_on_read_that_failed_before_waits_behind_the_mentions() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    work.conversations().observed.insert(
+        key("me", 7),
+        Observed {
+            checked: Some(Instant::now() - Duration::from_secs(3600)),
+            failures: 2,
+            ..Observed::default()
+        },
+    );
+    let lookups = [
+        (Relation::Pushed, Lookup::PullRequest(key("me", 7))),
+        (Relation::Pushed, Lookup::PullRequest(key("me", 8))),
+        (Relation::Mentioned, Lookup::PullRequest(key("me", 20))),
+    ];
+    polling::with_scope("conversation-failed-worked-on-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    let commands = forge.0.lock().unwrap();
+    assert_eq!(commands.len(), 3, "{commands:#?}");
+    assert!(commands[0].starts_with("pr view 8 "));
+    assert!(commands[1].contains("query CagentsPullRequestsByNumber("));
+    assert!(commands[2].starts_with("pr view 7 "));
+}
+
+/// A number too large to ask about names no pull request, but asks
+/// nothing, so it says nothing of whether GitHub has recovered.
+#[test]
+fn an_unaskable_number_does_not_end_an_outage() {
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    let work = Handle::idle(Weak::new());
+    let failed_at = Instant::now();
+    {
+        let mut state = work.conversations();
+        state.failures = 3;
+        state.failed = Some(failed_at);
+    }
+    let too_large = key("me", u64::from(u32::MAX));
+    polling::with_scope("conversation-unaskable-test", || {
+        work.run_lookups(
+            &gh,
+            [(Relation::Mentioned, Lookup::PullRequest(too_large.clone()))],
+        )
+    });
+    assert!(forge.0.lock().unwrap().is_empty());
+    let state = work.conversations();
+    assert!(state.observed[&too_large].missing);
+    assert_eq!((state.failures, state.failed), (3, Some(failed_at)));
+}
+
+#[test]
+fn reads_no_watch_names_are_kept_up_to_a_limit_newest_first() {
+    let mut state = State::default();
+    let now = Instant::now();
+    for number in 0..KEPT_OBSERVED as u64 + 10 {
+        let mut read = observed_now(&listed(number, "b", "MERGED"), 1, None);
+        read.checked = Some(now + Duration::from_millis(number));
+        state.observed.insert(key("me", number), read);
+    }
+    state.prune_caches();
+    assert_eq!(state.observed.len(), KEPT_OBSERVED);
+    assert!(!state.observed.contains_key(&key("me", 9)));
+    assert!(state.observed.contains_key(&key("me", 10)));
 }
 
 /// A transcript file in a directory owned by its test.
@@ -985,6 +1246,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(
         list.worktrees
@@ -1032,6 +1294,7 @@ fn edited_worktrees_are_listed_most_recent_first_and_outside_ones_dropped() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(
         list.worktrees
@@ -1088,6 +1351,7 @@ fn an_edit_stays_with_the_pull_request_it_was_made_for_and_not_with_a_reused_nam
             &BTreeMap::new(),
             None,
             &BTreeMap::new(),
+            &bases::Heads::default(),
         )
     };
     let edited_two = |list: &ConversationPullRequests| {
@@ -1205,6 +1469,7 @@ fn merged_branch_list(
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     )
 }
 
@@ -1347,6 +1612,7 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let counted = |list: &ConversationPullRequests| {
         list.worktrees
@@ -1386,6 +1652,7 @@ fn an_edited_worktree_counts_its_changed_paths_and_takes_its_measured_lines() {
         &BTreeMap::new(),
         None,
         &measured,
+        &bases::Heads::default(),
     );
     assert_eq!(
         counted(&list)["/w/app"],
@@ -1444,6 +1711,7 @@ fn closing_the_inspector_keeps_its_diff_until_the_watch_expires() {
             &state.branches,
             None,
             &state.measured,
+            &bases::Heads::default(),
         );
         assert_eq!(list.worktrees[0].diff, diff);
         state
@@ -1532,6 +1800,7 @@ fn a_recorded_conversation_lists_the_worktree_it_edited_and_the_pull_request_it_
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     assert_eq!(list.transcript, TranscriptCoverage::Complete);
     assert_eq!(rows(&list), vec![(1, Relation::Created, false, false)]);
@@ -1902,7 +2171,7 @@ fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
 }
 
 #[test]
-fn closing_projects_and_watches_releases_forge_history_before_restart() {
+fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_restart() {
     use crate::{
         host::{
             model::Registry,
@@ -2105,9 +2374,15 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
         assert!(
             state.watched[&closing_chat]
                 .references
-                .contains_key(&Reference::PullRequest(closing_pr))
+                .contains_key(&Reference::PullRequest(closing_pr.clone()))
         );
-        assert_eq!(state.observed.keys().collect::<Vec<_>>(), [&shared_pr]);
+        // A read no watch names is kept, so the chat lists it at once when
+        // it is watched again; the branch, which says nothing by itself,
+        // goes.
+        assert_eq!(
+            state.observed.keys().collect::<BTreeSet<_>>(),
+            BTreeSet::from([&closing_pr, &shared_pr])
+        );
         assert_eq!(state.branches.keys().collect::<Vec<_>>(), [&shared_branch]);
     }
     assert!(closing_snapshot.upgrade().is_none());
@@ -2117,17 +2392,13 @@ fn closing_projects_and_watches_releases_forge_history_before_restart() {
     );
     work.unwatch_conversation(2);
     work.conversation_pass(&host, &mut files);
-    assert_eq!(
-        work.conversations().observed.keys().collect::<Vec<_>>(),
-        [&shared_pr]
-    );
     work.conversations()
         .watched
         .get_mut(&remaining_chat)
         .unwrap()
         .unwatched_since = Some(Instant::now() - KEPT_UNWATCHED);
     work.conversation_pass(&host, &mut files);
-    assert!(work.conversations().observed.is_empty());
+    assert_eq!(work.conversations().observed.len(), 2);
     assert!(work.conversations().branches.is_empty());
     drop(work);
 
@@ -2447,6 +2718,7 @@ fn pushed_row(
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     )
     .pull_requests
     .into_iter()
@@ -2554,6 +2826,7 @@ fn a_pull_request_looked_up_by_its_branch_is_as_old_as_that_lookup() {
         &BTreeMap::new(),
         None,
         &BTreeMap::new(),
+        &bases::Heads::default(),
     );
     let row = list
         .pull_requests
@@ -2671,4 +2944,725 @@ fn an_open_pull_request_is_asked_about_itself_only_while_its_listing_fails() {
     // A read just made answers until it is due again.
     state.observed = observation("MERGED", "2026-11-02T00:00:00Z", 2_000);
     assert!(due(&state, Some("gh: failed")).is_empty());
+}
+
+/// A conversation in `/w/app` that names #3, someone else's open pull
+/// request from `their-branch` at `theirs`, and edits a worktree on
+/// `rework`, a local branch at `mine`, `ahead` commits beyond the default
+/// branch. The board does not list #3; looking it up read it.
+fn rework(state: &str, ahead: u32) -> (Watched, Facts, BTreeMap<PullRequestKeyOrd, Observed>) {
+    let mut facts = facts("/w/app");
+    let project = facts.project.as_mut().unwrap();
+    let mut local = (**project.local.as_ref().unwrap()).clone();
+    let mut worktree = worktree("/w/app/.worktrees/rework", "rework");
+    worktree.head = Some(crate::work::Head {
+        oid: "mine".into(),
+        committed_at_unix_ms: None,
+    });
+    worktree.comparison = Some(crate::work::Comparison {
+        base: "main".into(),
+        ahead,
+        behind: 0,
+    });
+    local.worktrees.push(worktree);
+    project.local = Some(Arc::new(local));
+    let mut watched = watched(&[(Reference::Number(3), Relation::Mentioned, false)]);
+    watched.apply(
+        Scanned {
+            found: vec![transcript::Found {
+                signal: Signal {
+                    reference: Reference::CurrentBranch {
+                        directory: Some(".worktrees/rework/src".to_owned()),
+                    },
+                    relation: Relation::Edited,
+                },
+                by_subagent: false,
+            }],
+            coverage: TranscriptCoverage::Complete,
+        },
+        Some(&facts),
+    );
+    let observed = BTreeMap::from([(key("me", 3), read_at(3, "theirs", state))]);
+    (watched, facts, observed)
+}
+
+/// #`number`, as a lookup read it, with its head at `head`.
+fn read_at(number: u64, head: &str, state: &str) -> Observed {
+    let mut found = listed(number, "their-branch", state);
+    found.head_ref_oid = head.into();
+    observed_now(&found, now_unix_ms(), None)
+}
+
+fn rework_list(
+    (watched, facts, observed): &(Watched, Facts, BTreeMap<PullRequestKeyOrd, Observed>),
+    heads: &bases::Heads,
+) -> ConversationPullRequests {
+    assemble(
+        watched,
+        Some(facts),
+        observed,
+        &BTreeMap::new(),
+        None,
+        &BTreeMap::new(),
+        heads,
+    )
+}
+
+fn rework_rows(list: &ConversationPullRequests) -> (Vec<(u64, Relation)>, Vec<Option<u64>>) {
+    (
+        list.pull_requests
+            .iter()
+            .map(|row| (row.number, row.relation))
+            .collect(),
+        list.worktrees
+            .iter()
+            .map(|worktree| worktree.pull_request)
+            .collect(),
+    )
+}
+
+fn contains(answer: bases::Containment) -> bases::Heads {
+    bases::Heads {
+        contained: BTreeMap::from([(("theirs".to_owned(), "mine".to_owned()), answer)]),
+        here: BTreeMap::new(),
+        fetched: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn a_branch_made_from_a_named_pull_request_lists_that_pull_request_with_its_worktree() {
+    let reworked = rework("OPEN", 6);
+    let (watched, facts, observed) = &reworked;
+    // Git is asked about the worktree's commit against #3's head, once.
+    let candidates = bases::candidates(watched, facts, observed, &BTreeMap::new());
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.question().pair())
+            .collect::<Vec<_>>(),
+        vec![("theirs".to_owned(), "mine".to_owned())]
+    );
+    // Until Git answers, the branch is listed alone and #3 only mentioned.
+    let unanswered = rework_list(&reworked, &bases::Heads::default());
+    assert_eq!(
+        rework_rows(&unanswered),
+        (vec![(3, Relation::Mentioned)], vec![None])
+    );
+    // Its commits are #3's and four more: #3 is the work, on that worktree.
+    let list = rework_list(
+        &reworked,
+        &contains(bases::Containment::Answered {
+            ahead: 4,
+            behind: 0,
+        }),
+    );
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+    assert_eq!(list.worktrees[0].branch.as_deref(), Some("rework"));
+    // The four are not on #3 yet.
+    let row = list.pull_requests[0].pull_request.as_ref().unwrap();
+    assert!(!row.contains_local_head);
+    // #3's author pushed again since: it lacks the new commits, but the
+    // two still share #3's.
+    let list = rework_list(
+        &reworked,
+        &contains(bases::Containment::Answered {
+            ahead: 4,
+            behind: 2,
+        }),
+    );
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+    // Pushed to #3, whose head is the worktree's commit then, it is still
+    // #3's work, with nothing left to push and nothing for Git to answer.
+    let mut pushed = rework("OPEN", 6);
+    pushed.2 = BTreeMap::from([(key("me", 3), read_at(3, "mine", "OPEN"))]);
+    let list = rework_list(&pushed, &bases::Heads::default());
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+    let row = list.pull_requests[0].pull_request.as_ref().unwrap();
+    assert!(row.contains_local_head);
+}
+
+#[test]
+fn a_pull_request_listed_with_its_worktree_says_whether_its_head_holds_the_worktree_s_commits() {
+    // `feat`, which #1 heads at `abc`, edited at `local`.
+    let mut facts = facts("/w/app");
+    let project = facts.project.as_mut().unwrap();
+    let mut local = (**project.local.as_ref().unwrap()).clone();
+    local.worktrees[1].head = Some(crate::work::Head {
+        oid: "local".into(),
+        committed_at_unix_ms: None,
+    });
+    project.local = Some(Arc::new(local));
+    let mut watched = Watched::new();
+    watched.apply(
+        Scanned {
+            found: vec![transcript::Found {
+                signal: Signal {
+                    reference: Reference::CurrentBranch {
+                        directory: Some(".worktrees/feat/src".to_owned()),
+                    },
+                    relation: Relation::Edited,
+                },
+                by_subagent: false,
+            }],
+            coverage: TranscriptCoverage::Complete,
+        },
+        Some(&facts),
+    );
+    let questions = bases::questions(&watched, &facts, &BTreeMap::new(), &BTreeMap::new())
+        .iter()
+        .map(|question| (question.path.to_owned(), question.pair()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        questions,
+        vec![(
+            PathBuf::from("/w/app/.worktrees/feat"),
+            ("abc".to_owned(), "local".to_owned())
+        )]
+    );
+    let compared = |heads: &bases::Heads| {
+        let list = assemble(
+            &watched,
+            Some(&facts),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            None,
+            &BTreeMap::new(),
+            heads,
+        );
+        assert_eq!(list.worktrees[0].pull_request, Some(1));
+        let held = list.pull_requests[0]
+            .pull_request
+            .as_ref()
+            .unwrap()
+            .contains_local_head;
+        let comparison = list.worktrees[0].head_comparison;
+        assert_eq!(
+            held,
+            !comparison.is_some_and(|compared| compared.unpushed())
+        );
+        comparison
+    };
+    // Unknown is not claimed either way.
+    assert_eq!(compared(&bases::Heads::default()), None);
+    let answer = |answer| bases::Heads {
+        contained: BTreeMap::from([(("abc".to_owned(), "local".to_owned()), answer)]),
+        here: BTreeMap::new(),
+        fetched: BTreeMap::new(),
+    };
+    let comparison = |unpushed, unpulled| Some(crate::work::HeadComparison { unpushed, unpulled });
+    let answered = |ahead, behind| answer(bases::Containment::Answered { ahead, behind });
+    assert_eq!(
+        compared(&answered(2, 0)),
+        comparison(Some(true), Some(false))
+    );
+    assert_eq!(
+        compared(&answered(0, 3)),
+        comparison(Some(false), Some(true))
+    );
+    assert_eq!(
+        compared(&answered(2, 3)),
+        comparison(Some(true), Some(true))
+    );
+    // #1's head is not here, pushed from elsewhere: it has commits not
+    // pulled, and what was not pushed is unknown.
+    let absent = answer(bases::Containment::Unanswered {
+        at: Instant::now(),
+        absent: true,
+    });
+    assert_eq!(compared(&absent), comparison(None, Some(true)));
+    // A failure that says nothing claims nothing.
+    let failed = answer(bases::Containment::Unanswered {
+        at: Instant::now(),
+        absent: false,
+    });
+    assert_eq!(compared(&failed), None);
+}
+
+#[test]
+fn a_reworked_pull_request_its_author_pushed_to_from_elsewhere_stays_the_work() {
+    let reworked = rework("OPEN", 6);
+    let k3 = key("me", 3);
+    // Git answered for #3's head `theirs`, then #3's author pushed `newer`,
+    // which is not here.
+    let mut heads = contains(bases::Containment::Answered {
+        ahead: 1,
+        behind: 0,
+    });
+    let question = |reworked: &(Watched, Facts, BTreeMap<PullRequestKeyOrd, Observed>)| {
+        let (watched, facts, observed) = reworked;
+        bases::questions(watched, facts, observed, &BTreeMap::new())
+            .iter()
+            .map(|question| (question.key.clone(), question.pair()))
+            .collect::<Vec<_>>()
+    };
+    let (watched, facts, observed) = &reworked;
+    heads.note_here(&bases::questions(
+        watched,
+        facts,
+        observed,
+        &BTreeMap::new(),
+    ));
+    assert_eq!(heads.here.get(&k3).map(String::as_str), Some("theirs"));
+    let mut moved = rework("OPEN", 6);
+    moved.2 = BTreeMap::from([(k3.clone(), read_at(3, "newer", "OPEN"))]);
+    assert_eq!(
+        question(&moved),
+        vec![(k3.clone(), ("newer".to_owned(), "mine".to_owned()))]
+    );
+    // Before Git is asked about `newer`, the worktree is still compared by
+    // `theirs`.
+    let list = rework_list(&moved, &heads);
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+    // Git does not have `newer`: #3 stays the work, what was not pushed to
+    // `theirs` is still not on #3, and #3 has commits not pulled here.
+    heads.contained.insert(
+        ("newer".to_owned(), "mine".to_owned()),
+        bases::Containment::Unanswered {
+            at: Instant::now(),
+            absent: true,
+        },
+    );
+    let list = rework_list(&moved, &heads);
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+    assert_eq!(
+        list.worktrees[0].head_comparison,
+        Some(crate::work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: Some(true),
+        })
+    );
+    // Both pairs stay asked about, and kept, while `newer` is not here.
+    let (watched, facts, observed) = &moved;
+    let questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    assert_eq!(
+        heads.pairs(&questions[0]),
+        vec![
+            ("newer".to_owned(), "mine".to_owned()),
+            ("theirs".to_owned(), "mine".to_owned())
+        ]
+    );
+    heads.retain(&questions);
+    assert_eq!(heads.contained.len(), 2);
+    assert_eq!(heads.here.get(&k3).map(String::as_str), Some("theirs"));
+    // Once fetched and answered, `newer` is the head compared by.
+    heads.contained.insert(
+        ("newer".to_owned(), "mine".to_owned()),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 2,
+        },
+    );
+    heads.note_here(&questions);
+    heads.retain(&questions);
+    assert_eq!(heads.here.get(&k3).map(String::as_str), Some("newer"));
+    assert_eq!(
+        heads.contained.keys().collect::<Vec<_>>(),
+        [&("newer".to_owned(), "mine".to_owned())]
+    );
+    // The rework pushed to #3 before its author pushed again: nothing of the
+    // worktree's is missing from #3, only #3's from it.
+    let mut pushed_then_moved = bases::Heads::default();
+    pushed_then_moved.here.insert(k3.clone(), "mine".to_owned());
+    pushed_then_moved.contained.insert(
+        ("newer".to_owned(), "mine".to_owned()),
+        bases::Containment::Unanswered {
+            at: Instant::now(),
+            absent: true,
+        },
+    );
+    let list = rework_list(&moved, &pushed_then_moved);
+    assert_eq!(list.worktrees[0].pull_request, Some(3));
+    assert_eq!(
+        list.worktrees[0].head_comparison,
+        Some(crate::work::HeadComparison {
+            unpushed: Some(false),
+            unpulled: Some(true),
+        })
+    );
+}
+
+fn pair(pull_request_head: &str, head: &str) -> (String, String) {
+    (pull_request_head.to_owned(), head.to_owned())
+}
+
+/// #3 as [`rework`] has it, its author since having pushed `newer`, which
+/// is not here, and the rework having been compared with `theirs`.
+fn moved() -> (
+    (Watched, Facts, BTreeMap<PullRequestKeyOrd, Observed>),
+    bases::Heads,
+) {
+    let mut reworked = rework("OPEN", 6);
+    let mut heads = bases::Heads::default();
+    heads.here.insert(key("me", 3), "theirs".to_owned());
+    heads.contained.insert(
+        pair("theirs", "mine"),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 0,
+        },
+    );
+    reworked.2 = BTreeMap::from([(key("me", 3), read_at(3, "newer", "OPEN"))]);
+    (reworked, heads)
+}
+
+#[derive(Default)]
+struct Git {
+    answers: BTreeMap<(String, String), bases::Containment>,
+    fetched: Option<String>,
+    asked: Vec<(String, String)>,
+}
+
+impl bases::Git for Git {
+    fn containment(&mut self, _: &Path, pull_request_head: &str, head: &str) -> bases::Containment {
+        let asked = pair(pull_request_head, head);
+        self.asked.push(asked.clone());
+        self.answers
+            .get(&asked)
+            .copied()
+            .unwrap_or(bases::Containment::Unanswered {
+                at: Instant::now(),
+                absent: true,
+            })
+    }
+
+    fn fetched(&mut self, _: &Path, branch: &bases::Branch) -> Option<String> {
+        assert_eq!(branch.name, "their-branch");
+        self.fetched.clone()
+    }
+}
+
+#[test]
+fn a_moved_head_not_asked_about_yet_keeps_what_stands_in_for_it() {
+    let (moved, mut heads) = moved();
+    let (watched, facts, observed) = &moved;
+    let questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    // Pruned between reading `newer` and asking Git about it.
+    heads.retain(&questions);
+    assert!(heads.contained.contains_key(&pair("theirs", "mine")));
+    drop(questions);
+    let list = rework_list(&moved, &heads);
+    assert_eq!(
+        rework_rows(&list),
+        (vec![(3, Relation::Edited)], vec![Some(3)])
+    );
+}
+
+#[test]
+fn git_is_asked_about_a_moved_head_then_what_stands_in_for_it() {
+    let (moved, mut heads) = moved();
+    // Pruned before, as when a pass ran out of questions.
+    heads.contained.clear();
+    let (watched, facts, observed) = &moved;
+    let questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    let due = heads.due(&questions, Instant::now());
+    assert_eq!(
+        due.iter().map(|due| &due.pair).collect::<Vec<_>>(),
+        [&pair("newer", "mine"), &pair("theirs", "mine")]
+    );
+    // The rework was since pushed to #3's branch from here.
+    let mut git = Git {
+        answers: BTreeMap::from([
+            (
+                pair("theirs", "mine"),
+                bases::Containment::Answered {
+                    ahead: 1,
+                    behind: 0,
+                },
+            ),
+            (
+                pair("pushed", "mine"),
+                bases::Containment::Answered {
+                    ahead: 0,
+                    behind: 0,
+                },
+            ),
+        ]),
+        fetched: Some("pushed".to_owned()),
+        ..Git::default()
+    };
+    let more = bases::ask(due, 8, &mut git, |asked, answer, fetched| {
+        heads.record(asked, answer, fetched)
+    });
+    assert!(!more);
+    assert_eq!(
+        git.asked,
+        [
+            pair("theirs", "mine"),
+            pair("newer", "mine"),
+            pair("pushed", "mine")
+        ]
+    );
+    drop(questions);
+    let list = rework_list(&moved, &heads);
+    assert_eq!(list.worktrees[0].pull_request, Some(3));
+    assert_eq!(
+        list.worktrees[0].head_comparison,
+        Some(crate::work::HeadComparison {
+            unpushed: Some(false),
+            unpulled: Some(true),
+        })
+    );
+}
+
+#[test]
+fn git_is_asked_the_user_s_own_first_each_pair_once_and_a_few_a_pass() {
+    let due = |priority, pull_request_head: &str| bases::Due {
+        priority,
+        pair: pair(pull_request_head, "mine"),
+        path: PathBuf::from("/w/app/.worktrees/rework"),
+        key: key("me", 3),
+        branch: None,
+    };
+    let (_, heads) = moved();
+    let ask = |limit| {
+        let mut heads = bases::Heads {
+            here: heads.here.clone(),
+            ..bases::Heads::default()
+        };
+        let mut git = Git::default();
+        // `newer` is not here, so `theirs` is asked about next, once.
+        let more = bases::ask(
+            vec![due(1, "theirs"), due(2, "other"), due(u64::MAX, "newer")],
+            limit,
+            &mut git,
+            |asked, answer, fetched| heads.record(asked, answer, fetched),
+        );
+        (git.asked, more)
+    };
+    assert_eq!(
+        ask(8),
+        (
+            vec![
+                pair("newer", "mine"),
+                pair("theirs", "mine"),
+                pair("other", "mine")
+            ],
+            false
+        )
+    );
+    assert_eq!(ask(1), (vec![pair("newer", "mine")], true));
+    // Of questions, the user's own pull requests' go first.
+    let (moved, _) = moved();
+    let (watched, facts, observed) = &moved;
+    let mut questions = bases::questions(watched, facts, observed, &BTreeMap::new());
+    let mut own = questions[0].clone();
+    own.pull_request_head = "own";
+    own.priority = u64::MAX;
+    questions.push(own);
+    let due = bases::Heads::default().due(&questions, Instant::now());
+    assert_eq!(due.last().unwrap().pair, pair("own", "mine"));
+}
+
+#[test]
+fn a_pull_request_a_worktree_builds_on_is_read_as_often_as_one_worked_on() {
+    let (watched, facts, mut observed) = rework("OPEN", 6);
+    // #3 was read two minutes ago: due again if worked on, not if merely
+    // mentioned.
+    observed.get_mut(&key("me", 3)).unwrap().checked =
+        Instant::now().checked_sub(Duration::from_secs(120));
+    let conversation = TerminalId::new();
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts)))]);
+    let mut state = State {
+        watched: BTreeMap::from([(conversation, watched)]),
+        observed,
+        ..State::default()
+    };
+    let due = |state: &State| {
+        state
+            .due_lookups(&[conversation], &facts)
+            .0
+            .into_iter()
+            .filter_map(|(relation, lookup)| match lookup {
+                Lookup::PullRequest(key) => Some((relation, key.number)),
+                Lookup::Branch { .. } => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(due(&state).is_empty());
+    state.heads = contains(bases::Containment::Answered {
+        ahead: 1,
+        behind: 0,
+    });
+    assert_eq!(due(&state), [(Relation::Edited, 3)]);
+}
+
+#[test]
+fn a_branch_is_not_another_pull_request_s_work_without_that_pull_request_s_own_commits() {
+    let alone = (vec![(3, Relation::Mentioned)], vec![None]);
+    // None of its commits beyond the default branch are #3's.
+    let list = rework_list(
+        &rework("OPEN", 6),
+        &contains(bases::Containment::Answered {
+            ahead: 6,
+            behind: 2,
+        }),
+    );
+    assert_eq!(rework_rows(&list), alone);
+    // #3's head is on the default branch already: everything the worktree
+    // adds is its own.
+    let list = rework_list(
+        &rework("OPEN", 4),
+        &contains(bases::Containment::Answered {
+            ahead: 4,
+            behind: 0,
+        }),
+    );
+    assert_eq!(rework_rows(&list), alone);
+    // A finished pull request is not asked about.
+    let (watched, facts, observed) = rework("MERGED", 6);
+    assert!(bases::candidates(&watched, &facts, &observed, &BTreeMap::new()).is_empty());
+}
+
+#[test]
+fn a_branch_heading_its_own_pull_request_is_not_asked_about_another() {
+    let (mut watched, facts, observed) = rework("OPEN", 6);
+    // Editing `feat`, which heads #1, is #1's work whatever else it builds on.
+    watched.apply(
+        Scanned {
+            found: vec![transcript::Found {
+                signal: Signal {
+                    reference: Reference::CurrentBranch {
+                        directory: Some(".worktrees/feat".to_owned()),
+                    },
+                    relation: Relation::Edited,
+                },
+                by_subagent: false,
+            }],
+            coverage: TranscriptCoverage::Complete,
+        },
+        Some(&facts),
+    );
+    let mut facts = facts;
+    let project = facts.project.as_mut().unwrap();
+    let mut local = (**project.local.as_ref().unwrap()).clone();
+    local.worktrees[1].head = Some(crate::work::Head {
+        oid: "feature".into(),
+        committed_at_unix_ms: None,
+    });
+    local.worktrees[1].comparison = Some(crate::work::Comparison {
+        base: "main".into(),
+        ahead: 9,
+        behind: 0,
+    });
+    project.local = Some(Arc::new(local));
+    // Nor is a branch stacked on `feat` #1's work: only #3 is asked about,
+    // and only for the rework.
+    let asked = bases::candidates(&watched, &facts, &observed, &BTreeMap::new())
+        .iter()
+        .map(|candidate| (candidate.path.to_owned(), candidate.key.number))
+        .collect::<Vec<_>>();
+    assert_eq!(asked, vec![(PathBuf::from("/w/app/.worktrees/rework"), 3)]);
+}
+
+#[test]
+fn of_two_pull_requests_a_branch_builds_on_the_nearest_is_its_work() {
+    let mut reworked = rework("OPEN", 6);
+    // #4 is stacked on #3, and the rework on #4.
+    reworked
+        .2
+        .insert(key("me", 4), read_at(4, "stacked", "OPEN"));
+    reworked.0.record(transcript::Found {
+        signal: Signal {
+            reference: Reference::Number(4),
+            relation: Relation::Mentioned,
+        },
+        by_subagent: false,
+    });
+    let mut contained = contains(bases::Containment::Answered {
+        ahead: 4,
+        behind: 0,
+    });
+    contained.contained.insert(
+        ("stacked".to_owned(), "mine".to_owned()),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 0,
+        },
+    );
+    let list = rework_list(&reworked, &contained);
+    assert_eq!(list.worktrees[0].pull_request, Some(4));
+    assert!(
+        list.pull_requests
+            .iter()
+            .any(|row| row.number == 4 && row.relation == Relation::Edited)
+    );
+    assert!(
+        list.pull_requests
+            .iter()
+            .any(|row| row.number == 3 && row.relation == Relation::Mentioned)
+    );
+}
+
+#[test]
+fn git_here_says_a_head_is_absent_and_reads_the_branch_its_remote_fetched() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    let run = |arguments: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(arguments)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    run(&["init", "-q"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    let base = run(&["rev-parse", "HEAD"]);
+    run(&["commit", "-q", "--allow-empty", "-m", "mine"]);
+    let mine = run(&["rev-parse", "HEAD"]);
+    run(&["remote", "add", "origin", "https://github.com/me/app.git"]);
+    run(&["remote", "add", "fork", "git@github.com:octo/repo.git"]);
+    run(&["update-ref", "refs/remotes/origin/their-branch", &base]);
+    run(&["update-ref", "refs/remotes/fork/their-branch", &mine]);
+    let git = crate::repository::RepositoryService::system("git");
+    let cancellation = crate::repository::CancellationToken::new();
+    let mut asking = Asking {
+        git: &git,
+        cancellation: &cancellation,
+    };
+    use bases::Git as _;
+    assert_eq!(
+        asking.containment(path, &base, &mine),
+        bases::Containment::Answered {
+            ahead: 1,
+            behind: 0,
+        }
+    );
+    let absent = "4747474747474747474747474747474747474747";
+    assert!(matches!(
+        asking.containment(path, absent, &mine),
+        bases::Containment::Unanswered { absent: true, .. }
+    ));
+    let branch = |owner: &str| bases::Branch {
+        repository: crate::github_identity::GitHubRepoKey::new("github.com", None, owner, "repo")
+            .unwrap(),
+        name: "their-branch".to_owned(),
+    };
+    // Only a remote naming the branch's repository says what it holds.
+    assert_eq!(asking.fetched(path, &branch("octo")), Some(mine));
+    assert_eq!(asking.fetched(path, &branch("someone")), None);
 }

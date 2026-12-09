@@ -2,6 +2,7 @@ package dev.cagents.mobile.protocol
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
 
 // The server-to-client messages of docs/mobile-api.md, API version 1. The
 // definitions mirror crates/mobile-api/src/lib.rs. Every field the server may
@@ -504,6 +505,8 @@ sealed interface ItemBody {
         val thinking: Boolean = false,
         /** Narration while the turn works, rather than its answer. */
         val commentary: Boolean = false,
+        /** Local identity shared by text produced from the same series of validated appends. */
+        @Transient val appendOrigin: Any? = null,
     ) : ItemBody
 
     @Serializable

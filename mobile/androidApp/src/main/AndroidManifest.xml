@@ -60,6 +60,12 @@
             android:exported="false"
             android:noHistory="true"
             android:theme="@android:style/Theme.NoDisplay" />
+        <!-- Hears that the person swiped an agent's notification or their
+             bundle away. Not exported: only the app's own notifications
+             reach it. -->
+        <receiver
+            android:name=".push.NotificationDismissedReceiver"
+            android:exported="false" />
         <!-- Receives the computer's push wakes from the UnifiedPush
              distributor, through the library's own receiver. -->
         <service

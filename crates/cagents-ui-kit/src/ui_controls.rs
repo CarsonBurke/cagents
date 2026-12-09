@@ -37,6 +37,8 @@ mod shrinkable;
 mod tabs;
 mod trailing;
 pub use trailing::trailing;
+mod usage_chart;
+pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
 pub use yielding::yielding;
 mod moment;
@@ -78,9 +80,10 @@ pub use popover::{
     scrolling_popover_surface, scrolling_width, surface_overlay_anchor, surface_popover,
 };
 pub use pull_request_state::{
-    ChecksSummary, UNPUSHED_LABEL, WorktreePullRequestState, check_state_glyph, check_state_label,
-    check_state_look, checks_glyph, pull_request_review_glyph, pull_request_state_glyph,
-    review_label, review_look, uncommitted_glyph, uncommitted_label, unpushed_glyph,
+    ChecksSummary, HeadMark, UNPULLED_LABEL, UNPUSHED_LABEL, WorktreePullRequestState,
+    check_state_glyph, check_state_label, check_state_look, checks_glyph,
+    pull_request_review_glyph, pull_request_state_glyph, review_label, review_look,
+    uncommitted_glyph, uncommitted_label, unpulled_glyph, unpushed_glyph,
 };
 pub use reserved::reserved;
 pub use responsive::responsive;

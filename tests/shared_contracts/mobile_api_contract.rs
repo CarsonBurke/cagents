@@ -406,6 +406,35 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 },
             ),
         ),
+        (
+            "request.answer",
+            request(
+                37,
+                Call::AnswerRequest {
+                    session: session(),
+                    token: "pR1q8cJm0kXz4Vb2nT7wYg".into(),
+                    action: "allow".into(),
+                    answers: Vec::new(),
+                    note: String::new(),
+                },
+            ),
+        ),
+        (
+            "request.answer with choice and note",
+            request(
+                38,
+                Call::AnswerRequest {
+                    session: session(),
+                    token: "pR1q8cJm0kXz4Vb2nT7wYg".into(),
+                    action: "deny".into(),
+                    answers: vec![FieldAnswer {
+                        field: "registry".into(),
+                        values: vec!["crates-io".into()],
+                    }],
+                    note: "Wait until the changelog is merged.".into(),
+                },
+            ),
+        ),
         ("list_commands", request(28, Call::ListCommands {})),
         (
             "run_command",
@@ -474,6 +503,19 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 error: Error {
                     code: ErrorCode::CommandChanged,
                     message: "This command changed. Open the menu again to reload it.".into(),
+                    open_url: None,
+                },
+            }),
+        ),
+        (
+            "error answer outcome unknown",
+            server(ServerLine::Error {
+                id: Some(38),
+                error: Error {
+                    code: ErrorCode::OutcomeUnknown,
+                    message: "The session didn't confirm the answer in time; it may or may not \
+                              have been given"
+                        .into(),
                     open_url: None,
                 },
             }),
@@ -1081,6 +1123,9 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         request: Some(RequestSummary {
                             kind: RequestKind::Approval,
                             summary: "Bash: rm -rf target/snapshots && cargo test".into(),
+                            id: String::new(),
+                            token: String::new(),
+                            quick: Vec::new(),
                         }),
                         exited: false,
                         failure: None,
@@ -1106,6 +1151,9 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         request: Some(RequestSummary {
                             kind: RequestKind::Question,
                             summary: "Which registry should I publish to? (+1 more)".into(),
+                            id: String::new(),
+                            token: String::new(),
+                            quick: Vec::new(),
                         }),
                         exited: false,
                         failure: None,
@@ -1115,6 +1163,68 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         terminal_watchable: false,
                     },
                 ],
+                projects: None,
+            })),
+        ),
+        (
+            "welcome answer unwatched features",
+            server(ServerLine::Welcome(Welcome {
+                api: 1,
+                server_version: "0.3.0".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::RequestSummaries,
+                    Feature::AnswerUnwatched,
+                ],
+                push: None,
+            })),
+        ),
+        (
+            "event sessions with answerable requests",
+            event(Event::Sessions(Sessions {
+                sessions: vec![Session {
+                    id: session(),
+                    lineage: session(),
+                    surface: Surface::Chat,
+                    provider: Some("claude".into()),
+                    provider_label: Some("Claude Code".into()),
+                    title: Some("Fix the invoice totals".into()),
+                    project: Some("shop".into()),
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
+                    directory: Some("/home/person/shop".into()),
+                    activity: Activity::Waiting,
+                    waiting_for: Some(WaitingFor::Approval),
+                    request: Some(RequestSummary {
+                        kind: RequestKind::Approval,
+                        summary: "Bash: cargo test -p shop".into(),
+                        id: "toolu_01".into(),
+                        token: "pR1q8cJm0kXz4Vb2nT7wYg".into(),
+                        quick: vec![
+                            QuickAnswer {
+                                label: "Allow once".into(),
+                                action: "allow".into(),
+                                answers: Vec::new(),
+                                declines: false,
+                            },
+                            QuickAnswer {
+                                label: "Deny".into(),
+                                action: "deny".into(),
+                                answers: Vec::new(),
+                                declines: true,
+                            },
+                        ],
+                    }),
+                    exited: false,
+                    failure: None,
+                    active_at: Some(1_700_000_000_000),
+                    agent: None,
+                    watchable: true,
+                    terminal_watchable: false,
+                }],
                 projects: None,
             })),
         ),

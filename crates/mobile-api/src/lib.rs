@@ -274,6 +274,26 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         note: String,
     },
+    /// Answer the pending request a session's [`RequestSummary::token`]
+    /// names, watched or not: from a notification, or a list of sessions.
+    /// The computer takes it only while that exact request still waits,
+    /// and only to allow or refuse that request once: no lasting
+    /// permission, nor an answer that also stops the turn. Under
+    /// [`Feature::AnswerUnwatched`].
+    #[serde(rename = "request.answer")]
+    AnswerRequest {
+        session: String,
+        token: String,
+        /// The `action` of one of the summary's [`QuickAnswer`]s, or of the
+        /// request's own actions.
+        action: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        answers: Vec<FieldAnswer>,
+        /// What the person tells the agent when refusing an approval that
+        /// takes a note.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        note: String,
+    },
     /// List saved commands so a client can offer the ones it can run.
     #[serde(rename = "list_commands")]
     ListCommands {},
@@ -324,6 +344,7 @@ impl Call {
         "conversation.set_fast_mode",
         "conversation.compact",
         "conversation.answer",
+        "request.answer",
         "list_commands",
         "run_command",
     ];
@@ -465,6 +486,10 @@ pub enum Feature {
     /// `notifications.unregister` ops: the computer wakes the phone with a
     /// content-free Web Push when its attention changes.
     PushWake,
+    /// Each [`RequestSummary`]'s `id`, `token` and `quick` answers, and the
+    /// `request.answer` op, which answers a session's pending request
+    /// whether or not the conversation is watched.
+    AnswerUnwatched,
     /// A feature from a newer server.
     #[serde(other)]
     Unknown,
@@ -532,6 +557,10 @@ pub enum ErrorCode {
     ConfirmationRequired,
     PeerScopeRefused,
     CommandChanged,
+    /// The computer may or may not have done it, as when the session took an
+    /// answer without confirming it in time. Read the state again rather
+    /// than repeating the request. Only `request.answer` reports it.
+    OutcomeUnknown,
     #[serde(other)]
     Unknown,
 }
@@ -733,6 +762,35 @@ pub struct RequestSummary {
     pub kind: RequestKind,
     /// Plain text, one line of at most 160 characters, cut with an ellipsis.
     pub summary: String,
+    /// The request's ID in its conversation, as a watched conversation's
+    /// [`PendingRequest`] names it. Under [`Feature::AnswerUnwatched`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    /// Names exactly this request, for `request.answer`: a request the
+    /// agent changes or asks again gets a new one. Under
+    /// [`Feature::AnswerUnwatched`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    /// The answers the computer offers in one tap, given only when
+    /// `summary` shows the whole request: allowing an approval once and
+    /// refusing it, or each of a question's few short choices. Under
+    /// [`Feature::AnswerUnwatched`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quick: Vec<QuickAnswer>,
+}
+
+/// An answer to a pending request that needs nothing but a tap, sent
+/// as is with `request.answer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickAnswer {
+    /// What its button says, such as `Allow once` or a choice's label.
+    pub label: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<FieldAnswer>,
+    /// Whether it turns the request down.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declines: bool,
 }
 
 /// What a waiting session needs from the person.

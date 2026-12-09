@@ -207,11 +207,23 @@ impl Store {
         registry: &'a Registry,
         reference: &ImageReference,
     ) -> Result<&'a Receipt, String> {
-        reference.validate()?;
+        Ok(self.find_receipt(registry, reference)?)
+    }
+    fn find_receipt<'a>(
+        &self,
+        registry: &'a Registry,
+        reference: &ImageReference,
+    ) -> Result<&'a Receipt, ReadError> {
+        reference
+            .validate()
+            .map_err(|message| ReadError::new(ReadErrorKind::Invalid, message))?;
         if reference.device != registry.device {
-            return Err(format!(
-                "{} belongs to another device. Attach the image on this conversation's device.",
-                reference.label()
+            return Err(ReadError::new(
+                ReadErrorKind::Foreign,
+                format!(
+                    "{} belongs to another device. Attach the image on this conversation's device.",
+                    reference.label()
+                ),
             ));
         }
         registry
@@ -219,9 +231,12 @@ impl Store {
             .get(&reference.id)
             .filter(|receipt| receipt.reference == *reference)
             .ok_or_else(|| {
-                format!(
-                    "{} is unavailable. Attach the image again.",
-                    reference.label()
+                ReadError::new(
+                    ReadErrorKind::Missing,
+                    format!(
+                        "{} is unavailable. Attach the image again.",
+                        reference.label()
+                    ),
                 )
             })
     }
@@ -235,24 +250,31 @@ impl Store {
         self.validate_with(&registry, &attachment)?;
         Ok(attachment)
     }
-    fn read(&self, reference: &ImageReference, limit: usize) -> Result<Vec<u8>, String> {
-        let registry = self.read_registry()?;
-        let receipt = self.receipt(&registry, reference)?;
+    fn read(&self, reference: &ImageReference, limit: usize) -> Result<Vec<u8>, ReadError> {
+        let storage = |message| ReadError::new(ReadErrorKind::Storage, message);
+        let registry = self.read_registry().map_err(storage)?;
+        let receipt = self.find_receipt(&registry, reference)?;
         let limit = limit.min(MAX_IMAGE_BYTES as usize);
         if receipt.bytes > limit as u64 {
-            return Err(format!(
-                "{} exceeds the {} KiB image preview limit on its device.",
-                reference.label(),
-                limit / 1024
+            return Err(ReadError::new(
+                ReadErrorKind::TooLarge { limit },
+                format!(
+                    "{} exceeds the {} KiB image preview limit on its device.",
+                    reference.label(),
+                    limit / 1024
+                ),
             ));
         }
-        let mut file = self.private_file(&receipt.leaf())?;
-        let bytes = fs_safety::read_bounded(&mut file, receipt.bytes).map_err(storage_error)?;
+        let mut file = match fs_safety::open_beneath(&self.root, Path::new(&receipt.leaf())) {
+            Ok(file) => file,
+            Err(error) if error.is_not_found() => return Err(ReadError::missing(reference)),
+            Err(error) => return Err(storage(storage_error(error))),
+        };
+        validate_private(&file).map_err(storage)?;
+        let bytes = fs_safety::read_bounded(&mut file, receipt.bytes)
+            .map_err(|error| storage(storage_error(error)))?;
         if bytes.len() as u64 != receipt.bytes || digest(&bytes) != reference.sha256 {
-            return Err(format!(
-                "{} has changed or is missing. Attach the image again.",
-                reference.label()
-            ));
+            return Err(ReadError::missing(reference));
         }
         Ok(bytes)
     }
@@ -681,8 +703,70 @@ pub fn resolve(attachment: &Attachment) -> Result<Attachment, String> {
 /// Read an exact immutable backend receipt within the caller's transport cap.
 /// No caller-supplied path is accepted, and no missing/foreign receipt falls
 /// back to a same-named file on the displaying computer.
-pub fn read(reference: &ImageReference, limit: usize) -> Result<Vec<u8>, String> {
-    store(false)?.read(reference, limit)
+pub fn read(reference: &ImageReference, limit: usize) -> Result<Vec<u8>, ReadError> {
+    let path = store_path().map_err(|message| ReadError::new(ReadErrorKind::Storage, message))?;
+    // A computer that never stored an image holds none of them.
+    if std::fs::symlink_metadata(&path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Err(ReadError::missing(reference));
+    }
+    Store::at(&path, false)
+        .map_err(|message| ReadError::new(ReadErrorKind::Storage, message))?
+        .read(reference, limit)
+}
+
+/// Why [`read`] has no bytes for a stored image: what went wrong, for a
+/// caller that words it its own way, and the store's own sentence about it,
+/// which names the image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadError {
+    pub kind: ReadErrorKind,
+    message: String,
+}
+
+/// What kept a stored image's bytes from being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadErrorKind {
+    /// The conversation's reference to it is malformed.
+    Invalid,
+    /// Another device's store holds it, not this one.
+    Foreign,
+    /// This store has no such image, or its file is gone or has changed.
+    Missing,
+    /// It is larger than the `limit` bytes the caller can take.
+    TooLarge { limit: usize },
+    /// The store itself couldn't be read.
+    Storage,
+}
+
+impl ReadError {
+    fn new(kind: ReadErrorKind, message: String) -> Self {
+        Self { kind, message }
+    }
+    fn missing(reference: &ImageReference) -> Self {
+        Self::new(
+            ReadErrorKind::Missing,
+            format!(
+                "{} has changed or is missing. Attach the image again.",
+                reference.label()
+            ),
+        )
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ReadError {}
+
+impl From<ReadError> for String {
+    fn from(error: ReadError) -> Self {
+        error.message
+    }
 }
 
 /// Size metadata for immutable receipts, in request order. Missing and
@@ -861,6 +945,7 @@ mod tests {
                         MAX_IMAGE_BYTES as usize
                     )
                     .unwrap_err()
+                    .to_string()
                     .contains("another device")
                 );
             });
@@ -872,27 +957,48 @@ mod tests {
         with_test_image(|image| {
             let reference = image.reference.as_ref().unwrap();
             let bytes = std::fs::read(&image.path).unwrap();
-            assert!(
-                read(reference, bytes.len() - 1)
-                    .unwrap_err()
-                    .contains("preview limit")
+            let refused = read(reference, bytes.len() - 1).unwrap_err();
+            assert_eq!(
+                refused.kind,
+                ReadErrorKind::TooLarge {
+                    limit: bytes.len() - 1
+                }
+            );
+            assert!(refused.to_string().contains("preview limit"));
+            let mut foreign = reference.clone();
+            foreign.device = Uuid::new_v4();
+            assert_eq!(
+                read(&foreign, bytes.len()).unwrap_err().kind,
+                ReadErrorKind::Foreign
+            );
+            let mut forged = reference.clone();
+            forged.id = Uuid::new_v4();
+            assert_eq!(
+                read(&forged, bytes.len()).unwrap_err().kind,
+                ReadErrorKind::Missing
             );
             std::fs::write(&image.path, vec![0; bytes.len()]).unwrap();
-            assert!(
-                read(reference, bytes.len())
-                    .unwrap_err()
-                    .contains("changed or is missing")
-            );
+            let changed = read(reference, bytes.len()).unwrap_err();
+            assert_eq!(changed.kind, ReadErrorKind::Missing);
+            assert!(changed.to_string().contains("changed or is missing"));
             std::fs::remove_file(&image.path).unwrap();
             assert!(
                 read(reference, bytes.len() - 1)
                     .unwrap_err()
+                    .to_string()
                     .contains("preview limit"),
                 "cap precedes opening the blob"
             );
-            assert!(
-                read(reference, bytes.len()).is_err(),
+            assert_eq!(
+                read(reference, bytes.len()).unwrap_err().kind,
+                ReadErrorKind::Missing,
                 "missing bytes never fall back to another path"
+            );
+            std::fs::remove_dir_all(image.path.parent().unwrap()).unwrap();
+            assert_eq!(
+                read(reference, bytes.len()).unwrap_err().kind,
+                ReadErrorKind::Missing,
+                "a computer that stored no image holds none"
             );
         });
     }

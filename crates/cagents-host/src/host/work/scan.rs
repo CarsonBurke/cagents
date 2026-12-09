@@ -93,6 +93,11 @@ pub(super) struct Local {
     /// request's repository last fetched it: its remote-tracking ref holding
     /// the commit. A missing entry is no.
     pub ancestry: BTreeMap<(String, String), bool>,
+    /// Whether an open pull request's head has commits a local branch's
+    /// commit lacks, by (local commit, pull request head): pushed from
+    /// elsewhere, and not pulled here. A head Git does not have is. A
+    /// missing entry is not known.
+    pub behind: BTreeMap<(String, String), bool>,
     /// Git's answers to whether one commit is the other or its ancestor,
     /// by (ancestor, descendant), which never change.
     reachable: HashMap<(String, String), bool>,
@@ -592,6 +597,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
     // branch", say) is not an answer; the default branch containing the local
     // head is one.
     let mut ancestry = BTreeMap::new();
+    let mut behind = BTreeMap::new();
     for (name, heads) in &hints.merged {
         let Some(branch) = branches.get(name) else {
             continue;
@@ -632,12 +638,23 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             .filter_map(|refname| tracking_tips.get(refname.as_str()).copied())
             .collect::<Vec<_>>();
         for head in heads.keys() {
-            let contained = contains(&branch.oid, head).unwrap_or_else(|| {
+            let held = contains(&branch.oid, head);
+            let contained = held.unwrap_or_else(|| {
                 fetched
                     .iter()
                     .any(|fetched| contains(&branch.oid, fetched) == Some(true))
             });
             ancestry.insert((branch.oid.clone(), head.clone()), contained);
+            // A head Git could not answer for, as one it was never sent, is
+            // ahead of everything here; one it has is unless the branch
+            // holds it.
+            let ahead = match held {
+                Some(_) => contains(head, &branch.oid).map(|pulled| !pulled),
+                None => Some(true),
+            };
+            if let Some(ahead) = ahead {
+                behind.insert((branch.oid.clone(), head.clone()), ahead);
+            }
         }
     }
 
@@ -770,6 +787,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         branches,
         branch_names: local_tips.into_keys().collect(),
         ancestry,
+        behind,
         reachable,
         unreadable,
         plan,
@@ -1173,6 +1191,19 @@ mod tests {
             contains(&first, &unfetched),
             Some(false),
             "a branch never pushed to the pull request's repository is unpushed"
+        );
+        let ahead = |head: &str| first.behind.get(&(local.clone(), head.to_owned())).copied();
+        assert_eq!(
+            ahead(&behind),
+            Some(true),
+            "a suggestion not pulled is ahead of the branch"
+        );
+        assert_eq!(ahead(&parent), Some(false));
+        assert_eq!(ahead(&diverged), Some(true));
+        assert_eq!(
+            ahead(&unfetched),
+            Some(true),
+            "a head Git does not have is ahead of the branch"
         );
 
         // Pushed before the suggestion, with no upstream configured: the

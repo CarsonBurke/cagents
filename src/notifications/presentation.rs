@@ -179,6 +179,18 @@ pub fn line_ending_with(text: &str, ending: &str, limit: usize) -> String {
     }
 }
 
+/// Whether [`line`] leaves `character` out of what it shows, or starts a
+/// terminal escape whose text it leaves out with it: a control character
+/// other than a line break or tab, or an invisible one. Text holding one
+/// reads as less than it is.
+pub fn hides(character: char) -> bool {
+    (character.is_control() && !matches!(character, '\n' | '\t')) || invisible(character)
+}
+
+fn invisible(character: char) -> bool {
+    matches!(character, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 fn without_controls(text: &str) -> String {
     // Work on a UTF-8 boundary and bound scanning before sanitization.
     let mut end = text.len().min(INPUT_LIMIT);

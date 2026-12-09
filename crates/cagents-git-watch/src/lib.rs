@@ -27,15 +27,43 @@ use cagents::{
     repository::{CancellationToken, RepositoryService, WorktreeRecord},
 };
 
+mod index;
+
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 cagents::test_binary_setup!();
 
-const MAX_DIRECTORIES: usize = 8192;
+const DEFAULT_DIRECTORY_BUDGET: usize = 8192;
+const MAX_DIRECTORY_BUDGET: usize = 32_768;
+const MAX_LINKED_ADMIN_ENTRIES: usize = 8192;
 /// How long metadata that evicting every content watch could not admit waits
 /// before evicting for it again. Capacity can return in another process
 /// meanwhile, but every eviction rewatches and rescans all content.
 const EVICTION_RETRY: Duration = Duration::from_secs(10 * 60);
+
+fn system_watch_limit() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+fn watch_budget(user_limit: Option<usize>) -> usize {
+    // The daemon and window have separate monitors, and the quota is shared
+    // with the user's other processes. Cap the planning work even on hosts
+    // with much higher kernel limits.
+    user_limit.map_or(DEFAULT_DIRECTORY_BUDGET, |limit| {
+        (limit / 4).min(MAX_DIRECTORY_BUDGET)
+    })
+}
 
 /// Paths relative to a worktree root, sorted and kept in one allocation. A
 /// large checkout tracks tens of thousands of paths, and each watcher owner
@@ -434,7 +462,7 @@ impl LinkedAdministration {
         let mut pending = BTreeMap::new();
         let mut unresolved_links = BTreeMap::new();
         for (index, entry) in entries.enumerate() {
-            if index == MAX_DIRECTORIES {
+            if index == MAX_LINKED_ADMIN_ENTRIES {
                 return Err(io::Error::other(WATCH_LIMIT));
             }
             let entry = entry?.path();
@@ -640,17 +668,28 @@ impl Project {
             let remote = filesystem(&record.path)
                 .map_err(|error| error.to_string())?
                 .omits_events();
+            let index_path = git_dir.join("index");
             let index = if filesystem(&git_dir)
                 .map_err(|error| error.to_string())?
                 .reports_rewrites()
             {
-                FileIdentity::of(&git_dir.join("index"))
+                FileIdentity::of(&index_path)
             } else {
                 None
             };
-            let census = match old
-                .filter(|old| index.is_some() && old.index == index && old.git_dir == git_dir)
-            {
+            let census = match old.filter(|old| {
+                old.git_dir == git_dir
+                    && old.interest.watches_files()
+                    && index.is_some_and(|identity| {
+                        old.index == index
+                            || index::matches_census(
+                                &index_path,
+                                identity,
+                                record.head_oid.as_deref(),
+                                &old.census,
+                            )
+                    })
+            }) {
                 Some(old) => old.census.clone(),
                 None => {
                     let paths = git
@@ -1862,7 +1901,7 @@ impl Monitor {
         // Every open of a watched file or directory, by Git status or a build,
         // would otherwise wake this watcher only to be discarded: ask the
         // kernel for changes alone.
-        Self::with_watcher(wake, |handler| {
+        Self::with_watcher(wake, None, |handler| {
             RecommendedWatcher::new(
                 handler,
                 notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
@@ -1877,7 +1916,7 @@ impl Monitor {
         + Send
         + 'static,
     ) -> std::io::Result<Self> {
-        Self::with_watcher(wake, create)
+        Self::with_watcher(wake, Some(DEFAULT_DIRECTORY_BUDGET), create)
     }
 
     #[cfg(feature = "test-support")]
@@ -1892,17 +1931,23 @@ impl Monitor {
 
     fn with_watcher<W: Watcher + Send + 'static>(
         wake: impl Fn() + Send + Sync + 'static,
+        budget: Option<usize>,
         create: impl FnMut(Box<dyn FnMut(notify::Result<Event>) + Send>) -> notify::Result<W>
         + Send
         + 'static,
     ) -> std::io::Result<Self> {
-        Self::with_watcher_and_link_probe(wake, create, LinkProbeRegistry::default(), |path| {
-            std::fs::metadata(path).is_ok_and(|target| target.is_dir())
-        })
+        Self::with_watcher_and_link_probe(
+            wake,
+            budget,
+            create,
+            LinkProbeRegistry::default(),
+            |path| std::fs::metadata(path).is_ok_and(|target| target.is_dir()),
+        )
     }
 
     fn with_watcher_and_link_probe<W: Watcher + Send + 'static>(
         wake: impl Fn() + Send + Sync + 'static,
+        budget: Option<usize>,
         mut create: impl FnMut(Box<dyn FnMut(notify::Result<Event>) + Send>) -> notify::Result<W>
         + Send
         + 'static,
@@ -1930,6 +1975,7 @@ impl Monitor {
                     }))
                 };
                 let mut watcher = create_watcher();
+                let budget = budget.unwrap_or_else(|| watch_budget(system_watch_limit()));
                 let mut registered = BTreeMap::new();
                 let mut unadmitted = BTreeMap::new();
                 // What the last registration left unwatched, per project: a
@@ -1995,7 +2041,7 @@ impl Monitor {
                         .unwrap_or_else(|p| p.into_inner())
                         .replace_projects(new_projects, roots);
                     drop(old_roots);
-                    let mut registrations = Registrations::within(&projects, MAX_DIRECTORIES);
+                    let mut registrations = Registrations::within(&projects, budget);
                     let covered = registrations.combine_overlapping_watches();
                     let Registrations {
                         desired,
@@ -2661,7 +2707,7 @@ mod tests {
             )
         };
         let registrations =
-            |plan| Registrations::within(&BTreeMap::from([(id, plan)]), MAX_DIRECTORIES);
+            |plan| Registrations::within(&BTreeMap::from([(id, plan)]), DEFAULT_DIRECTORY_BUDGET);
         let initial = scan(None);
         assert_eq!(initial.worktrees.len(), 2);
         assert!(registrations(initial.clone()).failures.is_empty());
@@ -2689,9 +2735,10 @@ mod tests {
             move || {
                 let _ = wake.try_send(());
             },
+            Some(DEFAULT_DIRECTORY_BUDGET),
             |_| {
                 Ok(LimitedWatcher {
-                    capacity: MAX_DIRECTORIES,
+                    capacity: DEFAULT_DIRECTORY_BUDGET,
                     ..Default::default()
                 })
             },
@@ -2946,9 +2993,10 @@ mod tests {
             move || {
                 let _ = wake.try_send(());
             },
+            Some(DEFAULT_DIRECTORY_BUDGET),
             |_| {
                 Ok(LimitedWatcher {
-                    capacity: MAX_DIRECTORIES,
+                    capacity: DEFAULT_DIRECTORY_BUDGET,
                     ..Default::default()
                 })
             },
@@ -3110,10 +3158,20 @@ mod tests {
 
     /// A repository at `first` with linked worktrees `linked` and `other`.
     fn repository(directory: &Path) -> (PathBuf, Vec<WorktreeRecord>) {
+        repository_with_format(directory, "sha1")
+    }
+
+    fn repository_with_format(
+        directory: &Path,
+        object_format: &str,
+    ) -> (PathBuf, Vec<WorktreeRecord>) {
         let first = directory.join("first");
         std::fs::create_dir_all(first.join("src")).unwrap();
         std::fs::write(first.join("src/main.rs"), "").unwrap();
-        git(&first, &["init", "-q"]);
+        git(
+            &first,
+            &["init", "-q", &format!("--object-format={object_format}")],
+        );
         git(&first, &["add", "."]);
         git(&first, &["commit", "-qm", "init"]);
         git(&first, &["worktree", "add", "-q", "../linked"]);
@@ -3155,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn replans_find_git_directories_without_git_and_read_only_rewritten_indexes() {
+    fn replans_use_git_only_for_indexes_with_a_new_census() {
         let directory = tempfile::tempdir().unwrap();
         let directory = directory.path().canonicalize().unwrap();
         let (common, records) = repository(&directory);
@@ -3192,10 +3250,35 @@ mod tests {
             assert!(Arc::ptr_eq(&worktree.census, &old.census));
         }
 
-        // Staging rewrites one index, and only that one is read again.
+        // Staging a content edit replaces the index and keeps its census.
+        std::fs::write(other.join("src/main.rs"), "edited").unwrap();
+        git(&other, &["add", "src/main.rs"]);
+        let edited = read(Some(&again)).unwrap();
+        assert!(recording.take().is_empty());
+        for (now, before) in edited.worktrees.iter().zip(&again.worktrees) {
+            assert!(Arc::ptr_eq(&now.census, &before.census));
+            assert_eq!(now.index != before.index, now.root == other);
+        }
+
+        // A rename keeps the entry count and still needs a new census.
+        git(&other, &["mv", "src/main.rs", "src/lib.rs"]);
+        let renamed = read(Some(&edited)).unwrap();
+        assert_eq!(recording.take(), ["ls-files"]);
+        let renamed_other = renamed
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.root == other)
+            .unwrap();
+        assert_eq!(renamed_other.tracks(&other.join("src/main.rs")), None);
+        assert_eq!(
+            renamed_other.tracks(&other.join("src/lib.rs")),
+            Some(Tracked::File)
+        );
+
+        // Adding a path also reads just the one index.
         std::fs::write(other.join("README.md"), "").unwrap();
         git(&other, &["add", "README.md"]);
-        let staged = read(Some(&again)).unwrap();
+        let staged = read(Some(&renamed)).unwrap();
         assert_eq!(recording.take(), ["ls-files"]);
         let staged_other = staged
             .worktrees
@@ -3207,10 +3290,141 @@ mod tests {
             Some(Tracked::File)
         );
 
+        // A path becoming a gitlink has the same name and entry count, but
+        // the worktree now needs to poll for changes inside that submodule.
+        let head = records
+            .iter()
+            .find_map(|record| record.head_oid.as_deref())
+            .unwrap();
+        let gitlink = format!("160000,{head},README.md");
+        git(&other, &["update-index", "--cacheinfo", &gitlink]);
+        let with_gitlink = read(Some(&staged)).unwrap();
+        assert_eq!(recording.take(), ["ls-files"]);
+        let with_gitlink = with_gitlink
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.root == other)
+            .unwrap();
+        assert!(with_gitlink.census.submodules);
+        assert!(with_gitlink.polling.is_some());
+
         // A marker Git would not follow either is left to Git to explain.
         std::fs::write(linked.join(".git"), "not a marker\n").unwrap();
         assert!(read(Some(&staged)).is_err());
         assert!(recording.take().contains(&"rev-parse".to_owned()));
+    }
+
+    #[test]
+    fn indexes_requiring_git_fall_back_to_a_census_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path().canonicalize().unwrap();
+        let (common, records) = repository(&directory);
+        let linked = directory.join("linked");
+        let recording = Arc::new(Recording::default());
+        let service = RepositoryService::new("git", recording.clone());
+        let read = reader(&service, magic::EXT4, &common, &records);
+        let before = read(None).unwrap();
+        recording.take();
+        let check_fallback = |before: &Project| {
+            let after = read(Some(before)).unwrap();
+            assert_eq!(recording.take(), ["ls-files"]);
+            for (now, old) in after.worktrees.iter().zip(&before.worktrees) {
+                assert!(Arc::ptr_eq(&now.census, &old.census));
+            }
+            after
+        };
+        git(&linked, &["update-index", "--index-version", "4"]);
+        let compressed = check_fallback(&before);
+
+        git(&linked, &["update-index", "--index-version", "2"]);
+        git(
+            &linked,
+            &[
+                "-c",
+                "core.splitIndex=true",
+                "update-index",
+                "--split-index",
+            ],
+        );
+        check_fallback(&compressed);
+    }
+
+    #[test]
+    fn extended_and_sha256_indexes_keep_their_census_unless_conflicted() {
+        for object_format in ["sha1", "sha256"] {
+            let directory = tempfile::tempdir().unwrap();
+            let directory = directory.path().canonicalize().unwrap();
+            let (common, records) = repository_with_format(&directory, object_format);
+            let linked = directory.join("linked");
+            let recording = Arc::new(Recording::default());
+            let service = RepositoryService::new("git", recording.clone());
+            let read = reader(&service, magic::EXT4, &common, &records);
+            let initial = read(None).unwrap();
+            recording.take();
+            let replan = |before: &Project, git_reads: &[&str]| {
+                let after = read(Some(before)).unwrap();
+                assert_eq!(recording.take(), git_reads, "{object_format}");
+                for (now, old) in after.worktrees.iter().zip(&before.worktrees) {
+                    assert!(Arc::ptr_eq(&now.census, &old.census), "{object_format}");
+                }
+                after
+            };
+            let index_path =
+                PathBuf::from(git(&linked, &["rev-parse", "--git-path", "index"]).trim());
+            let index_version = || {
+                let index_path = linked.join(&index_path);
+                u32::from_be_bytes(std::fs::read(index_path).unwrap()[4..8].try_into().unwrap())
+            };
+
+            std::fs::write(linked.join("src/main.rs"), "edited").unwrap();
+            git(&linked, &["add", "src/main.rs"]);
+            let edited = replan(&initial, &[]);
+
+            // Skip-worktree and intent-to-add entries carry extended flags,
+            // which make Git write a version 3 index.
+            git(&linked, &["update-index", "--skip-worktree", "src/main.rs"]);
+            assert_eq!(index_version(), 3);
+            let skipped = replan(&edited, &[]);
+            std::fs::write(linked.join("new.rs"), "").unwrap();
+            git(&linked, &["add", "-N", "new.rs"]);
+            let intended = read(Some(&skipped)).unwrap();
+            assert_eq!(recording.take(), ["ls-files"], "{object_format}");
+            // Restaging beside the intent-to-add entry parses its flag.
+            std::fs::write(linked.join("src/main.rs"), "restaged").unwrap();
+            let restaged = git(&linked, &["hash-object", "-w", "src/main.rs"]);
+            let restaged = format!("100644,{},src/main.rs", restaged.trim());
+            git(&linked, &["update-index", "--cacheinfo", &restaged]);
+            assert_eq!(index_version(), 3);
+            let restaged = replan(&intended, &[]);
+            std::fs::write(linked.join("new.rs"), "added").unwrap();
+            git(&linked, &["add", "new.rs"]);
+            let added = replan(&restaged, &[]);
+
+            // Conflict stages name the same paths, but only Git collapses them.
+            let blob = git(&linked, &["hash-object", "-w", "new.rs"]);
+            let blob = blob.trim();
+            let removed = "0".repeat(blob.len());
+            let mut update = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&linked)
+                .args(["update-index", "--index-info"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(
+                update.stdin.as_mut().unwrap(),
+                format!("0 {removed}\tnew.rs\n100644 {blob} 2\tnew.rs\n100644 {blob} 3\tnew.rs\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+            assert!(update.wait().unwrap().success());
+            replan(&added, &["ls-files"]);
+        }
     }
 
     #[test]
@@ -3256,7 +3470,7 @@ mod tests {
                 .is_none())
         );
         let projects = BTreeMap::from([(id, Arc::new(cold.clone()))]);
-        let plan = Registrations::within(&projects, MAX_DIRECTORIES);
+        let plan = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert!(plan.failures.is_empty() && plan.content_failures.is_empty());
         assert_eq!(
             plan.unwatched[&id], every,
@@ -3276,7 +3490,7 @@ mod tests {
         let before = cold.worktrees.iter().find(|w| w.id == worked).unwrap();
         assert!(promoted.needs_read_after(Some(before)));
         let projects = BTreeMap::from([(id, Arc::new(warm.clone()))]);
-        let plan = Registrations::within(&projects, MAX_DIRECTORIES);
+        let plan = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert!(plan.desired.contains_key(&records[1].path));
         assert!(!plan.unwatched[&id].contains(&worked));
 
@@ -3308,9 +3522,12 @@ mod tests {
             for worktree in &mut bare.worktrees {
                 worktree.interest = Interest::Metadata;
             }
-            Registrations::within(&BTreeMap::from([(id, Arc::new(bare))]), MAX_DIRECTORIES)
-                .desired
-                .len()
+            Registrations::within(
+                &BTreeMap::from([(id, Arc::new(bare))]),
+                DEFAULT_DIRECTORY_BUDGET,
+            )
+            .desired
+            .len()
         };
         // Room for the linked checkout's three directories, beyond the
         // first checkout's root, which its metadata already watches.
@@ -3387,6 +3604,14 @@ mod tests {
         assert_eq!(promoted.untracked, BTreeSet::from([id]));
         assert!(reads(&inspected, &inspected).untracked.is_empty());
         assert!(reads(&active, &inspected).untracked.is_empty());
+    }
+
+    #[test]
+    fn watch_budget_reserves_headroom_and_caps_planning_work() {
+        assert_eq!(watch_budget(None), 8192);
+        assert_eq!(watch_budget(Some(8192)), 2048);
+        assert_eq!(watch_budget(Some(65_536)), 16_384);
+        assert_eq!(watch_budget(Some(414_655)), 32_768);
     }
 
     #[test]
@@ -3499,6 +3724,7 @@ mod tests {
             move || {
                 let _ = wake.send(());
             },
+            Some(DEFAULT_DIRECTORY_BUDGET),
             |_| Ok(Accepting),
         )
         .unwrap();
@@ -3739,7 +3965,7 @@ mod tests {
             }
         }
         assert_eq!(registrations.desired.len(), metadata.len() + 1);
-        let complete = Registrations::within(&projects, MAX_DIRECTORIES);
+        let complete = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert!(complete.failures.is_empty());
         assert!(complete.content_failures.is_empty());
         assert!(complete.unwatched.is_empty());
@@ -3897,7 +4123,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut project = project(directory.path());
         project.worktrees.truncate(1);
-        let files = (0..MAX_DIRECTORIES * 4)
+        let files = (0..DEFAULT_DIRECTORY_BUDGET * 4)
             .map(|index| format!("module{index:06}/file.rs"))
             .collect::<Vec<_>>();
         project.worktrees[0].census =
@@ -3909,17 +4135,18 @@ mod tests {
         let projects = BTreeMap::from([(id, Arc::new(project))]);
         let mut inspected = BTreeSet::new();
         let mut checks = 0;
-        let registrations = Registrations::within_with(&projects, MAX_DIRECTORIES, |path| {
-            checks += 1;
-            inspected.insert(path.to_owned());
-            std::fs::symlink_metadata(path)
-        });
+        let registrations =
+            Registrations::within_with(&projects, DEFAULT_DIRECTORY_BUDGET, |path| {
+                checks += 1;
+                inspected.insert(path.to_owned());
+                std::fs::symlink_metadata(path)
+            });
         assert!(
-            checks <= MAX_DIRECTORIES,
+            checks <= DEFAULT_DIRECTORY_BUDGET,
             "the budget bounds actual metadata calls, not only successful watches"
         );
         assert!(!inspected.contains(&root.join("module032767")));
-        assert!(registrations.desired.len() <= MAX_DIRECTORIES);
+        assert!(registrations.desired.len() <= DEFAULT_DIRECTORY_BUDGET);
         assert_eq!(
             registrations.owners.len(),
             registrations.desired.len(),
@@ -3982,7 +4209,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("a")).unwrap();
         let id = project.id;
         let projects = BTreeMap::from([(id, Arc::new(project))]);
-        let registrations = Registrations::within(&projects, MAX_DIRECTORIES);
+        let registrations = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert!(registrations.desired.contains_key(&root));
         assert!(registrations.desired.contains_key(&root.join("a-other")));
         for path in ["a", "a/nested", "missing", "missing/nested"] {
@@ -3994,7 +4221,7 @@ mod tests {
         std::fs::remove_file(root.join("a")).unwrap();
         std::fs::create_dir_all(root.join("a/nested")).unwrap();
         std::fs::create_dir_all(root.join("missing/nested")).unwrap();
-        let registrations = Registrations::within(&projects, MAX_DIRECTORIES);
+        let registrations = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         for path in ["a", "a/nested", "missing", "missing/nested"] {
             assert!(
                 registrations.desired.contains_key(&root.join(path)),
@@ -4284,6 +4511,7 @@ mod tests {
             move || {
                 let _ = wake.try_send(());
             },
+            Some(DEFAULT_DIRECTORY_BUDGET),
             move |emit| {
                 assert!(handler.send(emit).is_ok());
                 Ok(LimitedWatcher {
@@ -4521,14 +4749,14 @@ mod tests {
         let id = project.id;
         let common = project.common_dir.clone();
         let projects = BTreeMap::from([(id, Arc::new(project)), (neighbor.id, Arc::new(neighbor))]);
-        let absent = Registrations::within(&projects, MAX_DIRECTORIES);
+        let absent = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert_eq!(
             absent.desired[directory.path()],
             RecursiveMode::NonRecursive
         );
         assert_eq!(absent.missing_anchors, BTreeSet::from([id]));
         std::fs::create_dir_all(&common).unwrap();
-        let restored = Registrations::within(&projects, MAX_DIRECTORIES);
+        let restored = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert!(restored.missing_anchors.is_empty());
         assert!(restored.desired.contains_key(&common));
     }
@@ -4553,6 +4781,7 @@ mod tests {
             move || {
                 let _ = wake.try_send(());
             },
+            Some(DEFAULT_DIRECTORY_BUDGET),
             |_| {
                 Ok(LimitedWatcher {
                     capacity: 32,
@@ -4592,11 +4821,11 @@ mod tests {
         let id = nested.id;
         let private = nested.worktrees[0].git_dir.clone();
         let projects = BTreeMap::from([(outer.id, Arc::new(outer)), (id, Arc::new(nested))]);
-        let absent = Registrations::within(&projects, MAX_DIRECTORIES);
+        let absent = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert_eq!(absent.desired[&refs], RecursiveMode::Recursive);
         assert_eq!(absent.missing_anchors, BTreeSet::from([id]));
         std::fs::create_dir_all(private).unwrap();
-        let restored = Registrations::within(&projects, MAX_DIRECTORIES);
+        let restored = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert!(restored.missing_anchors.is_empty());
     }
 
@@ -4612,7 +4841,7 @@ mod tests {
         std::fs::create_dir_all(&nested.common_dir).unwrap();
         let id = nested.id;
         let projects = BTreeMap::from([(outer.id, Arc::new(outer)), (id, Arc::new(nested))]);
-        let absent = Registrations::within(&projects, MAX_DIRECTORIES);
+        let absent = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         assert_eq!(absent.missing_anchors, BTreeSet::from([id]));
     }
 
@@ -4630,7 +4859,7 @@ mod tests {
             })
             .into_iter()
             .collect::<BTreeMap<_, _>>();
-        let plan = Registrations::within(&projects, MAX_DIRECTORIES);
+        let plan = Registrations::within(&projects, DEFAULT_DIRECTORY_BUDGET);
         let a_content = directory.path().join("a/first/src");
         let z_metadata = directory.path().join("z/first/.git");
         assert!(

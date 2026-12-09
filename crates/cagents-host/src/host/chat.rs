@@ -110,6 +110,29 @@ pub(super) struct Record {
     pub(super) returning_terminal: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Availability {
+    Running,
+    Retiring,
+    Parked,
+    Exited,
+}
+
+impl Availability {
+    pub(super) fn of(handle: &Handle, retiring: bool) -> Self {
+        if retiring {
+            return Self::Retiring;
+        }
+        use chat::runtime::ProviderState;
+        match handle.provider_state() {
+            ProviderState::Running => Self::Running,
+            ProviderState::Retiring => Self::Retiring,
+            ProviderState::Parked => Self::Parked,
+            ProviderState::Exited => Self::Exited,
+        }
+    }
+}
+
 /// Snapshot the identities of running actors, paging readers and pending transitions.
 pub(super) fn hosted_transcript_sessions(
     host: &SharedHost,
@@ -3276,12 +3299,25 @@ fn start_publishing(
         &process_launch.recipe.unset_environment,
         false,
     )?;
+    let claude_settings = if !saved_history_only && source.is_none() && restart_launch.is_none() {
+        retained_resume::settings_for_successor(
+            host,
+            &requested_source,
+            &process_launch,
+            &allocator,
+        )
+        .map_err(setup_error)?
+    } else {
+        None
+    };
     let (mut spec, mut adapter) = if let Some(owned_socket) = owned_socket {
         chat::protocol::codex::create_with_listener_for_start(&process_launch, owned_socket)
     } else if source.is_some() {
         chat::protocol::create_for_terminal_handoff(&process_launch)
     } else if let Some(policy) = &antigravity_policy {
         chat::protocol::create_for_antigravity_login_resume(&process_launch, policy)
+    } else if let Some(settings) = claude_settings {
+        chat::protocol::claude::create_with_resume_settings(&process_launch, settings)
     } else if process_launch.provider == Provider::Antigravity
         && direct_resume.is_none()
         && (restart_launch.is_some() || requested_source.proof.as_ref() == Some(&allocator))
@@ -3755,6 +3791,13 @@ fn start_publishing(
             {
                 spec.environment.insert("PATH".into(), path);
             }
+            // Transient like the capability: a later start reads the setting
+            // again, and removes the hook an earlier start registered when it
+            // has been turned off since.
+            crate::agent::coauthor::apply_to_map(
+                crate::agent::coauthor::enabled(),
+                &mut spec.environment,
+            );
         }
         // Installation and process creation each validate the selected account
         // under their own lease. Release the installation lease before startup:
@@ -5954,6 +5997,100 @@ fn chat_command(
         }
     })?;
     Ok(ServerResponse::Accepted)
+}
+
+/// The person's answer to the request `token` names, given outside the
+/// conversation: completed as the desktop completes one and handed to the
+/// conversation's actor, which takes it only while that exact request is
+/// still pending.
+pub(super) fn answer_pending(
+    host: &SharedHost,
+    authority: &crate::agent_execution::Authority,
+    chat_id: TerminalId,
+    token: &str,
+    action: String,
+    answers: Vec<chat::Answer>,
+    expires_at_ms: u64,
+) -> Result<(), ProtocolError> {
+    if authority.token().is_some() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::PermissionDenied,
+            "Only the person can answer from outside a conversation, not an agent",
+            false,
+        ));
+    }
+    let gone = || {
+        pending_refusal(chat::runtime::Rejection::Refused(
+            chat::REVIEW_SUPERSEDED.into(),
+        ))
+    };
+    let handle = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .get(&chat_id)
+        .map(|record| record.handle.clone())
+        .ok_or_else(gone)?;
+    let expected = handle
+        .requests()
+        .into_iter()
+        .find(|request| request.token() == token)
+        .ok_or_else(gone)?;
+    // Refused here as well as by the conversation, so that a refused answer
+    // never wakes a stopped one, and so that a retained helper that predates
+    // reading its answers plainly takes none.
+    let lasting = !expected.answers_alone(&action);
+    let plain = handle.plain_answer(&expected.id, &action).is_some();
+    let answer = expected
+        .complete_answer(action, answers)
+        .map_err(|error| error_with(ProtocolErrorCode::InvalidRequest, error.to_string()))?;
+    if lasting {
+        return Err(pending_refusal(chat::runtime::Rejection::Refused(
+            chat::ANSWER_LASTING.into(),
+        )));
+    }
+    if !plain {
+        return Err(pending_refusal(chat::runtime::Rejection::Refused(
+            chat::ANSWER_NOT_PLAIN.into(),
+        )));
+    }
+    let pending = chat::PendingAnswer {
+        expected,
+        answer,
+        expires_at_ms,
+    };
+    super::agent_execution::submit_work(Some(host), chat_id, &handle, || {
+        handle.answer_pending(pending)
+    })
+    .map_err(pending_refusal)
+}
+
+/// How a conversation's refusal of an answer given outside it reads to the
+/// sender: a request no longer pending as read is gone, a lasting or wider
+/// permission, or an action that neither allows nor refuses the request, is
+/// not admitted, and an answer not given is retryable
+/// `TerminalUnavailable`. One the conversation took without confirming is
+/// `TerminalUnavailable` that is not retryable: it may have been given.
+fn pending_refusal(rejection: chat::runtime::Rejection) -> ProtocolError {
+    use chat::runtime::Rejection;
+    match rejection {
+        Rejection::Refused(reason) if reason == chat::REVIEW_SUPERSEDED => ProtocolError::new(
+            ProtocolErrorCode::TerminalNotFound,
+            chat::REVIEW_SUPERSEDED,
+            false,
+        ),
+        Rejection::Refused(reason)
+            if reason == chat::ANSWER_LASTING || reason == chat::ANSWER_NOT_PLAIN =>
+        {
+            error_with(ProtocolErrorCode::NotAdmitted, reason)
+        }
+        Rejection::Refused(reason) => retryable_unavailable(reason),
+        Rejection::Unacknowledged(_) => unavailable(chat::ANSWER_UNCONFIRMED),
+    }
+}
+
+fn error_with(code: ProtocolErrorCode, message: impl Into<String>) -> ProtocolError {
+    ProtocolError::new(code, message, false)
 }
 
 fn resume_registry(

@@ -5,6 +5,7 @@ import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.ConversationUpdate
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.Role
 import dev.cagents.mobile.protocol.TextAppend
 
 /**
@@ -29,6 +30,8 @@ data class Conversation(
     val stale: Boolean = false,
     /** The last catalog the watch sent; a reset without one means a computer that sends none. */
     val catalog: Catalog = Catalog(),
+    /** Assistant prose still arriving, even when a steering message follows it. */
+    val streamingTextId: String? = null,
 ) {
     /** The result of applying an update: the next conversation, and whether it fell out of step. */
     data class Applied(val conversation: Conversation, val desynced: Boolean)
@@ -76,6 +79,7 @@ data class Conversation(
                 readCheckpoint = if (update.reset) update.readCheckpoint else readCheckpoint,
                 stale = stale && !update.reset,
                 catalog = update.catalog ?: if (update.reset) Catalog() else catalog,
+                streamingTextId = nextStreamingTextId(update, placed),
             ),
             desynced = false,
         )
@@ -101,16 +105,53 @@ data class Conversation(
             next[at] = appended(next[at], append) ?: return Applied(this, desynced = true)
         }
         return Applied(
-            copy(state = update.state, items = next, loaded = true, ended = null, catalog = update.catalog ?: catalog),
+            copy(
+                state = update.state,
+                items = next,
+                loaded = true,
+                ended = null,
+                catalog = update.catalog ?: catalog,
+                streamingTextId = nextStreamingTextId(update, next),
+            ),
             desynced = false,
         )
+    }
+
+    private fun nextStreamingTextId(update: ConversationUpdate, next: List<Item>): String? {
+        if (!update.state.busy) return null
+        val newest = next.lastOrNull() ?: return null
+        val candidate = next.lastOrNull { it.role != Role.User } ?: return null
+        val text = candidate.body as? ItemBody.Text ?: return null
+        if (candidate.role != Role.Assistant || text.thinking) return null
+
+        // A steer and the first user message of a new turn look the same.
+        // Text that keeps arriving after a user row can still belong to the
+        // answer before it. Coalesced updates can also carry older text.
+        val userStart = newest.takeIf { it.role == Role.User }?.let { it.startedAt ?: it.at }
+        fun predatesUser(at: Long?) = userStart != null && at != null && at < userStart
+        if (update.appends.any { it.id == candidate.id && it.text.isNotEmpty() && !predatesUser(it.at) }) return candidate.id
+        if (state.busy && !stale && ended == null && streamingTextId == candidate.id && items.lastOrNull()?.id == newest.id) {
+            return candidate.id
+        }
+
+        // A busy reset can arrive before the new turn's prompt. Its trailing
+        // assistant item may be the previous turn's whole answer.
+        if (update.reset || predatesUser(candidate.at)) return null
+        val previous = items.lastOrNull { it.role != Role.User }
+        val previousText = (previous?.body as? ItemBody.Text)?.text
+        return candidate.id.takeIf {
+            (it != previous?.id || text.text != previousText) && update.items.any { item -> item.id == it }
+        }
     }
 
     /** [held] with [append]'s text added, or null when it doesn't follow on from the held text. */
     private fun appended(held: Item, append: TextAppend): Item? {
         val body = held.body as? ItemBody.Text ?: return null
         if (body.text.length.toLong() != append.offset) return null
-        return held.copy(body = body.copy(text = body.text + append.text), at = append.at ?: held.at)
+        val at = append.at ?: held.at
+        if (append.text.isEmpty()) return held.copy(at = at)
+        val next = body.copy(text = body.text + append.text, appendOrigin = body.appendOrigin ?: Any())
+        return held.copy(body = next, at = at)
     }
 }
 

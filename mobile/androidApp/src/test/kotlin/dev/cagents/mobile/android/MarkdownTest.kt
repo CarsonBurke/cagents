@@ -13,9 +13,16 @@ import dev.cagents.mobile.android.ui.MarkdownBlock.Rule
 import dev.cagents.mobile.android.ui.MarkdownBlock.Table
 import dev.cagents.mobile.android.ui.fitColumns
 import dev.cagents.mobile.android.ui.markdownBlocks
+import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.protocol.ConversationUpdate
+import dev.cagents.mobile.protocol.Item
+import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.Role
+import dev.cagents.mobile.protocol.TextAppend
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private val bullet = ListMarker.Bullet
@@ -281,6 +288,115 @@ class MarkdownTest {
     }
 
     @Test
+    fun nulAtTheStartOfALineIsText() {
+        val text = "\u0000first\n\u0000second\n\n> > \u0000marked\n\u0000lazy\n\n```\n\u0000code\n```"
+        val expected = listOf(
+            Paragraph("\u0000first \u0000second"),
+            Quote(listOf(Quote(listOf(Paragraph("\u0000marked \u0000lazy"))))),
+            Code("\u0000code"),
+        )
+        val markdown = IncrementalMarkdown()
+        for (end in 1..text.length) markdown.blocks(text.substring(0, end))
+        assertEquals(expected, markdown.blocks(text, finished = true))
+        assertEquals(expected, markdownBlocks(text, finished = true))
+    }
+
+    @Test
+    fun streamingALongQuoteParsesOnlyNewLinesAndTheTail() {
+        val markdown = IncrementalMarkdown()
+        val stable = "> # Note\n> first paragraph\n>\n"
+        val initial = markdown.blocks(stable)
+        val note = (initial.single() as Quote).blocks.first()
+        var text = stable + "> > nested\n"
+        val lineCount = 400
+        repeat(lineCount) { line ->
+            text += if (line % 2 == 0) "unmarked $line" else "> > marked $line"
+            markdown.blocks(text)
+            text += "\n"
+            markdown.blocks(text)
+        }
+
+        val result = markdown.blocks(text)
+        assertEquals(markdownBlocks(text), result)
+        assertSame(note, (result.single() as Quote).blocks.first())
+        assertEquals(listOf(Quote(listOf(Heading(1, "Note"), Paragraph("first paragraph")))), initial)
+        // At most three readers per line (outer, quote, nested quote), once
+        // for its preview and once for its newline, plus the blank tail.
+        assertTrue(markdown.parsedLines <= 7 * lineCount + 20, "${markdown.parsedLines} line parses")
+
+        text += "> >\n> # End\n\nAfter"
+        assertEquals(markdownBlocks(text, finished = true), markdown.blocks(text, finished = true))
+    }
+
+    @Test
+    fun streamingALongParagraphDoesLinearBlockWork() {
+        assertLinearStream("", "A paragraph line with **bold** text.\n", "\n# After")
+    }
+
+    @Test
+    fun streamingALongFenceDoesLinearBlockWork() {
+        assertLinearStream("```kt\n", "    println(42)\n\n", "```\nAfter")
+    }
+
+    private fun assertLinearStream(start: String, line: String, end: String) {
+        val markdown = IncrementalMarkdown()
+        var conversation = Conversation("session").apply(
+            ConversationUpdate("session", reset = true, items = listOf(Item("answer", Role.Assistant, ItemBody.Text(start)))),
+        ).conversation
+        var body = conversation.items.single().body as ItemBody.Text
+        fun append(delta: String) {
+            conversation = conversation.apply(
+                ConversationUpdate("session", appends = listOf(TextAppend("answer", body.text.length.toLong(), delta))),
+            ).conversation
+            body = conversation.items.single().body as ItemBody.Text
+        }
+        fun blocks(finished: Boolean = false) = markdown.blocks(body.text, finished, body.appendOrigin)
+
+        val lines = 400
+        var firstPreview: List<MarkdownBlock> = emptyList()
+        repeat(lines) { index ->
+            append(line.trimEnd('\n'))
+            val preview = blocks()
+            if (index == 0) firstPreview = preview
+            append(line.takeLastWhile { it == '\n' })
+            blocks()
+        }
+        assertTrue(markdown.parsedLines <= lines * 5 + 5, "${markdown.parsedLines} line parses")
+        assertTrue(
+            markdown.characterWork <= body.text.length * 8L,
+            "${markdown.characterWork} character operations for ${body.text.length} characters",
+        )
+        assertEquals(markdownBlocks(start + line.trimEnd('\n')), firstPreview)
+        assertEquals(markdownBlocks(body.text), blocks())
+        append(end)
+        assertEquals(markdownBlocks(body.text, finished = true), blocks(finished = true))
+    }
+
+    @Test
+    fun lazyLinesKeepTheirPlaceInsideNestedQuotes() {
+        assertStreamedBlocks(
+            "> > inner\n> outer marker only\nno marker\n=\n> > tail\n\noutside",
+            listOf(Quote(listOf(Quote(listOf(Paragraph("inner outer marker only no marker = tail"))))), Paragraph("outside")),
+        )
+    }
+
+    @Test
+    fun aFenceClosesInsideItsQuoteBeforeTheNextParagraph() {
+        assertStreamedBlocks(
+            "> > ~~~~kt\n> > \n> >   val x = 1\n> > ~~~\n> > \n> > ~~~~\n> > after code\n\noutside",
+            listOf(Quote(listOf(Quote(listOf(Code("\n  val x = 1\n~~~"), Paragraph("after code"))))), Paragraph("outside")),
+        )
+    }
+
+    private fun assertStreamedBlocks(text: String, expected: List<MarkdownBlock>) {
+        val markdown = IncrementalMarkdown()
+        val appendOrigin = Any()
+        for (end in 1..text.length) markdown.blocks(text.substring(0, end), appendOrigin = appendOrigin)
+        assertEquals(expected, markdown.blocks(text, finished = true, appendOrigin = appendOrigin))
+        assertEquals(expected, markdownBlocks(text, finished = true))
+    }
+
+    @Test
     fun tableColumnsGiveUpRoomWidestFirstBeforeScrolling() {
         // Fits: each as wide as it wants.
         assertContentEquals(intArrayOf(100, 50), fitColumns(intArrayOf(100, 50), intArrayOf(40, 50), 300))
@@ -349,11 +465,16 @@ class MarkdownTest {
         for (sample in samples) {
             for (chunk in listOf(1, 2, 3, 4, 7, 16)) {
                 val markdown = IncrementalMarkdown()
+                val appendOrigin = Any()
                 var end = 0
                 while (end < sample.length) {
                     end = minOf(sample.length, end + chunk)
                     val text = sample.substring(0, end)
-                    assertEquals(markdownBlocks(text), markdown.blocks(text), "${sample.take(20)}… in chunks of $chunk, at $end")
+                    assertEquals(
+                        markdownBlocks(text),
+                        markdown.blocks(text, appendOrigin = appendOrigin),
+                        "${sample.take(20)}… in chunks of $chunk, at $end",
+                    )
                 }
             }
         }
@@ -362,11 +483,23 @@ class MarkdownTest {
     @Test
     fun textThatChangesRatherThanGrowsStartsOver() {
         val markdown = IncrementalMarkdown()
-        markdown.blocks("First paragraph.\n\nSecond.")
-        assertEquals(markdownBlocks("Other.\n\nSecond."), markdown.blocks("Other.\n\nSecond."))
+        val appendOrigin = Any()
+        markdown.blocks("First paragraph.\n\n", appendOrigin = appendOrigin)
+        markdown.blocks("First paragraph.\n\nSecond.", appendOrigin = appendOrigin)
+        // Same committed length, with a change before its last checked offset.
+        val replacement = "Other paragraph.\n\nSecond."
+        assertEquals(markdownBlocks(replacement), markdown.blocks(replacement))
         assertEquals(markdownBlocks("Oth"), markdown.blocks("Oth"))
         markdown.blocks("- a\n  - b\n")
         assertEquals(markdownBlocks("- a\n- c"), markdown.blocks("- a\n- c"))
+        assertEquals(markdownBlocks("- a\nother\ntext"), markdown.blocks("- a\nother\ntext"))
+
+        markdown.blocks("a\r")
+        markdown.blocks("a\rpartial")
+        assertEquals(markdownBlocks("a\r\nb"), markdown.blocks("a\r\nb"))
+        val suppliedTogether = IncrementalMarkdown()
+        suppliedTogether.blocks("a\rpartial")
+        assertEquals(markdownBlocks("a\r\nb"), suppliedTogether.blocks("a\r\nb"))
     }
 
     private companion object {

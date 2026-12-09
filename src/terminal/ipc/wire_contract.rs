@@ -5,10 +5,11 @@ use std::{collections::BTreeSet, path::PathBuf};
 use super::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHOICES_ONLY, CONVERSATION_TAKING, ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
-    HISTORY_EXTENTS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN, PLAN_AND_RESET_READINGS,
-    PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
-    RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope, TERMINAL_LINEAGE_PROTOCOL,
-    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    HISTORY_EXTENTS, INTERNAL_CHANNELS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
+    PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS,
+    QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
+    ServerEnvelope, TERMINAL_LINEAGE_PROTOCOL, USAGE_COMPACT_LIMIT, WAIT_KINDS,
+    WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -49,6 +50,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         CHANNEL_CHECKOUT,
     ),
     (
+        "cagents::workspace_model::ModelChannel",
+        &["internal"],
+        INTERNAL_CHANNELS,
+    ),
+    (
         "cagents::chat::Usage",
         &["compact_limit"],
         USAGE_COMPACT_LIMIT,
@@ -77,6 +83,16 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         SIDE_QUESTIONS,
     ),
     ("cagents::work::PullRequest", &["read"], PULL_REQUEST_READS),
+    (
+        "cagents::work::ConversationWorktree",
+        &["head_comparison"],
+        WORKTREE_HEAD_COMPARISON,
+    ),
+    (
+        "cagents::work::Item",
+        &["head_comparison"],
+        WORKTREE_HEAD_COMPARISON,
+    ),
     ("cagents::chat::Field", &["choices_only"], CHOICES_ONLY),
     (
         "cagents::workspace_model::WorkspaceModel",

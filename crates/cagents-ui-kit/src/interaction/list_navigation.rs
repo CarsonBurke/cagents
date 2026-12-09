@@ -9,6 +9,13 @@ use cosmic::{
     },
     widget,
 };
+use std::rc::Rc;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum RowKey {
+    SpaceBefore(usize),
+    Row([u8; 32]),
+}
 
 /// A scrolled list of rows of one height, `gap` apart, held `padding` in from
 /// its scrollable's edges (and off the scrollbar's rail).
@@ -89,15 +96,78 @@ impl UniformRows {
         if built.end < count {
             rows.push(room(count - built.end));
         }
-        let padding = iced::Padding::new(self.padding);
+        let positions = (built.start > 0)
+            .then_some(None)
+            .into_iter()
+            .chain(built.clone().map(Some))
+            .chain((built.end < count).then_some(None))
+            .collect::<Vec<_>>();
         widget::column::with_children(rows)
             .spacing(self.gap)
-            .padding(if self.rail_in_padding {
-                padding
-            } else {
-                design::with_vertical_rail(padding)
-            })
+            .padding(self.column_padding())
+            .a11y_virtual_list(count, positions)
             .into()
+    }
+
+    /// Like [`Self::column`], with widget state kept by row identity as the
+    /// window moves. A few extra indices can stay mounted for native focus
+    /// traversal, with gaps wherever no widgets are needed.
+    pub fn keyed_column<'a, Message: 'a>(
+        self,
+        built: std::ops::Range<usize>,
+        count: usize,
+        retained: impl IntoIterator<Item = usize>,
+        mut row: impl FnMut(usize) -> ([u8; 32], Element<'a, Message>),
+        on_focus: impl Fn(Option<usize>) + 'a,
+    ) -> Element<'a, Message> {
+        let mut indices: Vec<_> = built
+            .chain(retained)
+            .filter(|index| *index < count)
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+
+        let mut children = Vec::with_capacity(indices.len() + 2);
+        let mut sources = Vec::with_capacity(children.capacity());
+        let mut next = 0;
+        for index in indices.into_iter().chain([count]) {
+            if next < index {
+                children.push((
+                    RowKey::SpaceBefore(index),
+                    iced::widget::Space::new()
+                        .height(self.span(index - next))
+                        .into(),
+                ));
+                sources.push(None);
+            }
+            if index < count {
+                let (key, element) = row(index);
+                children.push((RowKey::Row(key), element));
+                sources.push(Some(index));
+            }
+            next = index + 1;
+        }
+
+        let positions: Rc<[_]> = sources.into();
+        let focus_positions = Rc::clone(&positions);
+        super::keyed_list::vertical_observed(
+            children,
+            self.gap,
+            self.column_padding(),
+            Some(Box::new(move |child| {
+                on_focus(child.and_then(|index| focus_positions[index]))
+            })),
+            Some((count, positions)),
+        )
+    }
+
+    fn column_padding(self) -> iced::Padding {
+        let padding = iced::Padding::new(self.padding);
+        if self.rail_in_padding {
+            padding
+        } else {
+            design::with_vertical_rail(padding)
+        }
     }
 
     /// The scroll offset that reveals row `index` from `current`, in a view
@@ -196,6 +266,98 @@ mod tests {
         padding: 8.0,
         rail_in_padding: false,
     };
+
+    #[test]
+    fn virtual_lists_expose_the_full_set_and_preserve_the_row_controls() {
+        use cosmic::iced::{
+            Size,
+            advanced::{Layout, layout, widget::Tree},
+            mouse,
+        };
+        use iced_accessibility::accesskit::{Action, NodeId, Role};
+
+        let count = 20_000;
+        let offset = ROWS.top(10_000);
+        let height = 8.0 * ROWS.pitch();
+        let built = ROWS.built(offset, height, count);
+        for keyed in [false, true] {
+            let row = |index: usize| -> Element<'_, usize> {
+                widget::button::text(format!("File {index}"))
+                    .on_press(index)
+                    .into()
+            };
+            let (mut element, positions) = if keyed {
+                let retained = [0, 50, count - 1];
+                (
+                    ROWS.keyed_column(
+                        built.clone(),
+                        count,
+                        retained,
+                        |index| {
+                            let mut key = [0; 32];
+                            key[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                            (key, row(index))
+                        },
+                        |_| {},
+                    ),
+                    [0, 50]
+                        .into_iter()
+                        .chain(built.clone())
+                        .chain([count - 1])
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                (
+                    ROWS.column(offset, height, count, row),
+                    built.clone().collect::<Vec<_>>(),
+                )
+            };
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut tree = Tree::new(element.as_widget());
+            let layout = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(300.0, f32::INFINITY)),
+            );
+            let layout = Layout::new(&layout).with_virtual_offset(iced::Vector::new(0.0, offset));
+            let accessible = || {
+                element
+                    .as_widget()
+                    .a11y_nodes(layout, &tree, mouse::Cursor::Unavailable)
+            };
+            let first = accessible();
+            let [list] = first.root().as_slice() else {
+                panic!("a virtual column exposes one accessible list");
+            };
+            assert_eq!(list.node().role(), Role::List);
+            assert_eq!(list.node().size_of_set(), Some(count));
+            assert_eq!(list.node().children().len(), positions.len());
+            let node = |id: NodeId| {
+                first
+                    .children()
+                    .iter()
+                    .find(|node| NodeId::from(node.id().clone()) == id)
+                    .unwrap()
+                    .node()
+            };
+            for (&item, position) in list.node().children().iter().zip(positions) {
+                let item = node(item);
+                assert_eq!(item.role(), Role::ListItem);
+                assert_eq!(item.position_in_set(), Some(position));
+                assert_eq!(item.size_of_set(), Some(count));
+                let [button] = item.children() else {
+                    panic!("expected the row button");
+                };
+                let button = node(*button);
+                assert_eq!(button.role(), Role::Button);
+                assert!(button.supports_action(Action::Click));
+                assert_eq!(item.bounds(), button.bounds());
+            }
+            let next = accessible();
+            assert_eq!(next.root(), first.root());
+            assert_eq!(next.children(), first.children());
+        }
+    }
 
     #[test]
     fn only_the_rows_in_and_near_view_are_built_and_the_rest_keep_their_room() {

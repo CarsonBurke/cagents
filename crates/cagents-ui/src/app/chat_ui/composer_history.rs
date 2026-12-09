@@ -358,6 +358,7 @@ mod alias_tests {
                 title_source: Default::default(),
                 ordinal: 1,
                 checkout: None,
+                internal: false,
             });
             app.workspace_model.views = vec![View {
                 revision: 1,

@@ -60,9 +60,12 @@ use crate::pull_request_signals::scope::{
 pub use crate::pull_request_signals::scope::{Reference, Scope};
 use crate::sidebar::SidebarProject;
 use crate::ui_controls::WorktreePullRequestState;
-use crate::work::ConversationPullRequests;
 #[cfg(any(test, feature = "test-support"))]
 use crate::work::PullRequestState;
+use crate::work::{
+    Check, CheckState, ConversationPullRequest, ConversationPullRequests, DiffStat, Relation,
+    Review,
+};
 use cosmic::iced;
 use std::{
     borrow::Cow,
@@ -445,19 +448,14 @@ impl Facts {
             list.pull_requests
                 .iter()
                 .filter_map(|row| {
-                    let pull_request = row.pull_request.as_ref()?;
+                    let link = ConversationLink::of(row);
+                    let fact = link.fact?;
                     Some((
                         Id {
-                            repository: Repository::of(&row.repository),
-                            number: row.number,
+                            repository: Repository::of(link.repository),
+                            number: link.number,
                         },
-                        Fact {
-                            title: displayable(&pull_request.title),
-                            glyph: listed_state(row)
-                                .and_then(|(state, until)| (until > now).then_some(state)),
-                            address: Arc::from(pull_request.url.as_str()),
-                            details: card::Details::of_conversation(row, read_at(row)),
-                        },
+                        fact.display(link.relation, conversation_read_at(row), now),
                     ))
                 })
                 .collect(),
@@ -492,17 +490,119 @@ impl Facts {
     }
 }
 
+/// What the conversation says of a link, apart from when it last confirmed it.
+/// Borrow strings so comparing remembered rows needs no rendered labels or cards.
+struct ConversationLink<'a> {
+    repository: &'a GitHubRepoKey,
+    number: u64,
+    relation: Relation,
+    fact: Option<ConversationFact<'a>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ConversationFact<'a> {
+    title: &'a str,
+    address: &'a str,
+    state: WorktreePullRequestState,
+    updated_at: &'a str,
+    counts: Option<crate::work::Checks>,
+    failing: Option<(&'a str, Option<&'a str>)>,
+    review: Option<Review>,
+    diff: Option<DiffStat>,
+}
+
+impl<'a> ConversationLink<'a> {
+    fn of(row: &'a ConversationPullRequest) -> Self {
+        Self {
+            repository: &row.repository,
+            number: row.number,
+            relation: row.relation,
+            fact: row
+                .pull_request
+                .as_ref()
+                .map(|pull_request| ConversationFact {
+                    title: &pull_request.title,
+                    address: &pull_request.url,
+                    state: WorktreePullRequestState::from_work(pull_request),
+                    updated_at: &pull_request.updated_at,
+                    counts: pull_request
+                        .checks
+                        .filter(|counts| counts.outcome().is_some()),
+                    failing: named_failing_check(row).map(|check| {
+                        (
+                            check.name.as_str(),
+                            Some(check.url.as_str()).filter(|url| !url.is_empty()),
+                        )
+                    }),
+                    review: pull_request.review,
+                    diff: row.diff,
+                }),
+        }
+    }
+}
+
+impl ConversationFact<'_> {
+    fn display(self, relation: Relation, read_at: Option<u64>, now: u64) -> Fact {
+        Fact {
+            title: displayable(self.title),
+            address: Arc::from(self.address),
+            glyph: (holds_until(self.state, read_at) > now).then_some(self.state),
+            details: card::Details {
+                updated_at: card::timestamp(self.updated_at),
+                checks: self.counts.map(|counts| Checks::Counted {
+                    counts,
+                    failing: self.failing.map(|(name, url)| FailingCheck {
+                        name: name.into(),
+                        url: url.map(str::to_owned),
+                    }),
+                }),
+                review: self.review,
+                size: self.diff.map(|diff| Size {
+                    additions: diff.additions,
+                    deletions: diff.deletions,
+                    files: None,
+                }),
+                relation: Some(relation).filter(|relation| relation.worked_on()),
+                read_at,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// Whether `listed` would change the remembered label or hover card.
+/// An unread row keeps the last facts known about it.
+pub fn same_conversation_link(
+    held: &ConversationPullRequest,
+    listed: &ConversationPullRequest,
+) -> bool {
+    let held = ConversationLink::of(held);
+    let listed = ConversationLink::of(listed);
+    held.repository == listed.repository
+        && held.number == listed.number
+        && held.relation == listed.relation
+        && (listed.fact.is_none() || held.fact == listed.fact)
+}
+
+/// The only individual check shown in a conversation's hover card.
+pub fn named_failing_check(row: &ConversationPullRequest) -> Option<&Check> {
+    if row.pull_request.as_ref()?.checks?.failed != 1 {
+        return None;
+    }
+    row.checks
+        .iter()
+        .find(|check| check.state == CheckState::Failed)
+}
+
 /// The state a conversation's list gives a pull request, and until when.
-fn listed_state(
-    row: &crate::work::ConversationPullRequest,
-) -> Option<(WorktreePullRequestState, u64)> {
+fn listed_state(row: &ConversationPullRequest) -> Option<(WorktreePullRequestState, u64)> {
     let pull_request = row.pull_request.as_ref()?;
     let state = WorktreePullRequestState::from_work(pull_request);
-    Some((state, holds_until(state, read_at(row))))
+    Some((state, holds_until(state, conversation_read_at(row))))
 }
 
 /// When a conversation's list last confirmed what it says of `row`.
-fn read_at(row: &crate::work::ConversationPullRequest) -> Option<u64> {
+pub fn conversation_read_at(row: &ConversationPullRequest) -> Option<u64> {
     let pull_request = row.pull_request.as_ref()?;
     // A listing GitHub says is unchanged is confirmed later than it was read.
     (pull_request.read.map(|read| read.at_unix_ms)).max(row.observed_at_unix_ms)
@@ -763,6 +863,11 @@ impl Inspected {
     /// The conversation the list taken is of, if any.
     pub fn conversation(&self) -> Option<crate::model::TerminalId> {
         self.conversation
+    }
+
+    /// The list taken, if any.
+    pub fn list(&self) -> Option<&Arc<ConversationPullRequests>> {
+        self.list.as_ref()
     }
 
     /// Takes the list the inspector holds for `conversation`, which keeps

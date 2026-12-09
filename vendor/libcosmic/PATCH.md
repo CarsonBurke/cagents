@@ -111,3 +111,11 @@ the item under the pointer differ. cagents sets `selected` a step past
 `hover` in every theme (`component_states_toward_ink` in `src/settings.rs`),
 whose `a_selected_component_stands_further_off_its_fill_than_a_hovered_one`
 regression covers it.
+
+# Text inputs and buttons ignore repeats of keys pressed elsewhere
+
+`TextInput` and `Button` capture and ignore a repeated key whose press they
+did not see while focused (`keyboard::Held`, see
+`vendor/iced-core/README.cagents.md`). A held Enter on a control that moves
+focus would otherwise submit the field, or press the button, it lands on
+(cagents #7283). A key held on the control itself still repeats there.

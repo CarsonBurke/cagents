@@ -42,7 +42,7 @@ pub(in crate::app) struct Resolved {
     pub(in crate::app) source: Option<(Arc<chat::Item>, Origin)>,
     /// A literal file path the reader may copy; never a managed asset hint.
     pub(in crate::app) path: Option<String>,
-    /// Where Open externally sends it.
+    /// Where Open in another app sends it.
     pub(in crate::app) external: Option<External>,
 }
 
@@ -184,7 +184,7 @@ fn entries(image: ImageRef, path: bool, external: bool) -> Vec<MenuEntry> {
         entries.push(("Copy image path", ImageCommand::CopyPath));
     }
     if external {
-        entries.push(("Open externally", ImageCommand::OpenExternally));
+        entries.push(("Open in another app", ImageCommand::OpenExternally));
     }
     entries
 }
@@ -467,7 +467,10 @@ mod tests {
         );
         assert_eq!(
             entries(viewer, false, true),
-            [("Copy image", Copy), ("Open externally", OpenExternally)]
+            [
+                ("Copy image", Copy),
+                ("Open in another app", OpenExternally)
+            ]
         );
         // Each menu item sends its own command for the same exact image.
         for (_, command) in entries(viewer, true, true) {

@@ -402,12 +402,13 @@ impl Runtime {
         // A fenced pane may have nothing unsent; an empty saved draft would
         // only look like something to copy.
         if !fenced || !text.is_empty() || !attached.is_empty() {
-            let copy = widget::button::custom(design::body("Copy saved draft"))
-                .class(crate::ui_controls::control_style(false, None))
-                .padding([space::S as u16, space::M as u16])
-                .on_press_maybe(
-                    (!text.is_empty()).then(|| Message::ChatUi(Action::CopyLiteral(text.clone()))),
-                );
+            let copy =
+                crate::ui_controls::icon_button(crate::ui_controls::Icon::Copy, "Copy saved draft")
+                    .on_press_maybe(
+                        (!text.is_empty())
+                            .then(|| Message::ChatUi(Action::CopyLiteral(text.clone()))),
+                    )
+                    .disabled_reason("The saved draft has no text to copy");
             children.push(
                 widget::flex_row(vec![design::heading("Saved draft").into(), copy.into()])
                     .align_items(Alignment::Center)

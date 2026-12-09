@@ -1,6 +1,8 @@
 //! Resident actors, in-flight starts and retained startup custody share one budget.
 use super::*;
 
+pub(in crate::host) mod provider_retirement;
+
 /// An explicit Close's claim on removing its pane: the source its teardown
 /// fences, and that source as its actor now holds it, which is what the pane
 /// names once the provider has named a new conversation.
@@ -110,6 +112,7 @@ fn refusal(used: usize, starting: usize, limit: usize) -> String {
 struct Spare {
     id: TerminalId,
     handle: Handle,
+    generation: u64,
     /// A window keeps it in a background tab.
     open: bool,
     finished_at: u64,
@@ -119,6 +122,7 @@ struct Spare {
 
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle;
+    let generation = handle.resident_generation();
     let settled = matches!(
         handle.native_continuity(),
         chat::NativeContinuity::RetainedClaudeActor { .. }
@@ -126,7 +130,7 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
         && !handle.is_close_only()
         && holds_slot(record)
         && !handle.is_completed()
-        && handle.is_idle()
+        && handle.takes_courier()
         && handle.update_activity() == (false, true)
         && handle.background_subagents().is_empty()
         && handle.background_tasks() == Some(0);
@@ -145,6 +149,7 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     Some(Spare {
         id,
         handle: handle.clone(),
+        generation,
         open: !record.subscribers.is_empty(),
         finished_at: handle.finished_at()?,
         agent: None,

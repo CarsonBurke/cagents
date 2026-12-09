@@ -29,6 +29,7 @@ use crate::{
     workspace_model::{ModelChannel, ModelEdit, ModelProject, WorkspaceModel},
 };
 
+mod agent_run_retention;
 mod archived_history;
 mod automation_attention;
 mod automation_audit;
@@ -60,11 +61,15 @@ pub(super) use execution::{
 pub(crate) use mailbox::DeliveredFrames;
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 mod native_actor;
+mod native_actor_collection;
 mod native_actor_retirement;
 mod pane_chat_starts;
 mod permission_review;
 pub(super) use native_actor::NativeActorEvent;
-pub(super) use native_actor_retirement::{NativeActorOwnership, NativeActorRetirement};
+pub(in crate::host) use native_actor_collection::collectable as collectable_native_actors;
+pub(super) use native_actor_retirement::{
+    ActorCensus, NativeActorOwnership, NativeActorRetirement,
+};
 pub(crate) use pane_chat_starts::Succession;
 pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
@@ -85,7 +90,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 49;
+const SCHEMA_VERSION: u32 = 51;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -94,6 +99,7 @@ const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_run_receipts",
 ];
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
+const INTERNAL_CHANNELS_SCHEMA: u32 = 51;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -202,6 +208,9 @@ pub(super) enum EditError {
         "The project was closed again or its registry changed. Open the project again to confirm."
     )]
     ProjectCloseChanged,
+    /// The requester hung up before the registry applied its project open.
+    #[error("The project open was withdrawn before the registry applied it.")]
+    ProjectOpenWithdrawn,
     #[error("{0}")]
     ChangeRefused(String),
     #[error("{0}")]
@@ -217,6 +226,18 @@ impl From<String> for EditError {
 impl From<EditError> for String {
     fn from(error: EditError) -> Self {
         error.to_string()
+    }
+}
+
+/// Checked inside the write transaction, so a withdrawal it sees leaves no
+/// trace, and one after it finds the project already applied.
+fn unless_withdrawn(
+    withdrawn: impl FnOnce() -> bool,
+) -> Result<((), bool, Option<ChatSourceEdit<'static>>), EditError> {
+    if withdrawn() {
+        Err(EditError::ProjectOpenWithdrawn)
+    } else {
+        Ok(((), false, None))
     }
 }
 
@@ -646,7 +667,12 @@ impl Registry {
         let channels = self
             .db
             .prepare(&format!(
-                "SELECT {CHANNEL_COLUMNS} FROM channels ORDER BY ordinal"
+                "SELECT {} FROM channels ORDER BY ordinal",
+                if version >= INTERNAL_CHANNELS_SCHEMA {
+                    CHANNEL_COLUMNS
+                } else {
+                    CHANNEL_COLUMNS_BEFORE_INTERNAL
+                }
             ))
             .map_err(|error| error.to_string())?
             .query_map([], channel_columns)
@@ -773,17 +799,20 @@ impl Registry {
         )
     }
 
+    /// Reopens a project through the close its requester observed, unless
+    /// the requester withdrew the open first.
     pub(super) fn apply_observed_project_reopen(
         &mut self,
         edit: &ModelEdit,
         observed: crate::workspace_model::ProjectCloseObservation,
+        withdrawn: impl FnOnce() -> bool,
     ) -> Result<DeltaApplied, EditError> {
         debug_assert!(matches!(edit, ModelEdit::ReopenProject { .. }));
         self.commit_delta(
             edit,
             None,
             Some(observed),
-            |_, _| Ok(((), false, None)),
+            |_, _| unless_withdrawn(withdrawn),
             true,
         )
     }
@@ -1395,7 +1424,11 @@ fn record_channel(
     Ok(())
 }
 
-const CHANNEL_COLUMNS: &str = "id, repository, title, ordinal, title_source, checkout";
+const CHANNEL_COLUMNS: &str = "id, repository, title, ordinal, title_source, checkout, internal";
+/// [`CHANNEL_COLUMNS`] of a published schema from before channels were
+/// marked internal (51), as a reopening daemon reads its predecessor's.
+const CHANNEL_COLUMNS_BEFORE_INTERNAL: &str =
+    "id, repository, title, ordinal, title_source, checkout, 0";
 
 /// A `channels` row as [`CHANNEL_COLUMNS`] selects it.
 struct ChannelColumns {
@@ -1405,6 +1438,7 @@ struct ChannelColumns {
     ordinal: i64,
     title_source: i64,
     checkout: Option<String>,
+    internal: bool,
 }
 
 fn channel_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelColumns> {
@@ -1415,6 +1449,7 @@ fn channel_columns(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelColumns> 
         ordinal: row.get(3)?,
         title_source: row.get(4)?,
         checkout: row.get(5)?,
+        internal: row.get(6)?,
     })
 }
 
@@ -1432,6 +1467,7 @@ impl ChannelColumns {
             title: self.title,
             ordinal: self.ordinal as u32,
             checkout: self.checkout.map(PathBuf::from),
+            internal: self.internal,
         })
     }
 }
@@ -1780,6 +1816,20 @@ fn migrate_through(
         )
         .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(49)?;
+    }
+    // Index the actor census by allocation and boot, and pane changes by
+    // scope, so neither lookup reads the whole table.
+    if version < 50 && target >= 50 {
+        native_actor_retirement::migrate_census_columns(tx)?;
+        tx.execute_batch(views::store::OPERATIONS_BY_SCOPE)
+            .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(50)?;
+    }
+    // Mark the channels the Permission reviewer's sessions run in as
+    // internal, which windows leave out of their lists.
+    if version < INTERNAL_CHANNELS_SCHEMA && target >= INTERNAL_CHANNELS_SCHEMA {
+        permission_review::migrate_internal_channels(tx)?;
+        schema::migration_checkpoint(INTERNAL_CHANNELS_SCHEMA)?;
     }
     Ok(())
 }
@@ -2581,7 +2631,7 @@ mod tests {
             through: first.sequence,
         };
         let checked = |registry: &mut Registry, observation| {
-            registry.apply_observed_project_reopen(&reopen, observation)
+            registry.apply_observed_project_reopen(&reopen, observation, || false)
         };
         registry.apply(&open("/unrelated")).unwrap();
         assert!(!registry.apply(&close).unwrap().changed);

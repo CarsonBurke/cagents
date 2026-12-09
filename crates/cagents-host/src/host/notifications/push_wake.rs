@@ -10,6 +10,13 @@
 //! awake anyway, a finished agent or a notice read elsewhere, goes `normal`
 //! and gathers changes for longer. The computer sends nothing while
 //! attention is unchanged.
+//!
+//! A phone whose app watches its notices sees them live, so it isn't woken
+//! while it does. Once its watch ends, it is woken for what came meanwhile
+//! and is still unread, which the app showed only on its own screen. A phone
+//! is woken to withdraw an alert only for notices it was woken for, or that
+//! showed on it from before the daemon started, and not for those read while
+//! it watched, which it withdraws itself.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -27,7 +34,11 @@ use base64::Engine as _;
 use crossbeam_channel::{Receiver, Sender, after, bounded, never, select_biased};
 use url::Url;
 
-use super::{journal::Journal, mobile_relay};
+use super::{
+    journal::Journal,
+    mobile_relay,
+    phone_watch::{PhoneWatch, Watching},
+};
 use crate::{
     mobile::{
         notify::Settings,
@@ -159,24 +170,37 @@ pub(super) struct Paths {
 }
 
 impl Worker {
-    pub(super) fn start(paths: Paths, keys: AuthorizedKeys) -> io::Result<Self> {
+    pub(super) fn start(
+        paths: Paths,
+        keys: AuthorizedKeys,
+        phone_watch: Arc<PhoneWatch>,
+    ) -> io::Result<Self> {
         let (stop, stopping) = bounded(1);
         let thread = thread::Builder::new()
             .name("cagentsd-push-wake".into())
             .spawn(move || {
                 let http = mobile_relay::Http::new();
                 let mut counts = Counts::default();
-                run(&paths, &keys, stopping, POLL, |enrolment, wake, urgency| {
-                    let key = VapidKey::load_or_create(&paths.vapid).map_err(|_| {
-                        tracing::warn!("Could not read this computer's push key");
-                        Failure::Retry
-                    })?;
-                    let result = post(http.agent(), &key, enrolment, wake, urgency, now_seconds());
-                    if result.is_ok() {
-                        counts.sent(urgency);
-                    }
-                    result
-                });
+                let watching = |now| phone_watch.at(now);
+                run(
+                    &paths,
+                    &keys,
+                    stopping,
+                    POLL,
+                    watching,
+                    |enrolment, wake, urgency| {
+                        let key = VapidKey::load_or_create(&paths.vapid).map_err(|_| {
+                            tracing::warn!("Could not read this computer's push key");
+                            Failure::Retry
+                        })?;
+                        let result =
+                            post(http.agent(), &key, enrolment, wake, urgency, now_seconds());
+                        if result.is_ok() {
+                            counts.sent(urgency);
+                        }
+                        result
+                    },
+                );
             })?;
         Ok(Self {
             stop,
@@ -240,6 +264,7 @@ fn run(
     keys: &AuthorizedKeys,
     stopping: Receiver<()>,
     poll: Duration,
+    phones_watching: impl Fn(Instant) -> Watching,
     mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
 ) {
     let mut wakes = Wakes::default();
@@ -296,11 +321,13 @@ fn run(
             }
             let finished = Settings::load(&paths.settings).is_ok_and(|settings| settings.finished);
             if let Some(reader) = &mut journal {
+                let now = Instant::now();
                 let outcome = wakes.poll(
-                    Instant::now(),
+                    now,
                     reader,
                     &enrolments.phones,
                     finished,
+                    &phones_watching(now),
                     |phone, wake, urgency| match still_paired(keys, phone) {
                         Ok(true) => send(phone, wake, urgency),
                         Ok(false) => Err(Failure::Gone),
@@ -361,9 +388,8 @@ fn run(
 pub(super) struct Wakes {
     /// Notices already considered, starting with those present at startup.
     through: Option<i64>,
-    /// Unread notices a phone was woken for, which a later clear wakes it
-    /// for again.
-    woken: BTreeSet<i64>,
+    /// When the previous pass read the journal.
+    polled: Option<Instant>,
     phones: HashMap<String, Lane>,
 }
 
@@ -376,6 +402,43 @@ struct Lane {
     high: VecDeque<Instant>,
     /// Whether the push service's refusal of this computer's key was logged.
     unauthorized: bool,
+    /// Unread notices that may show as alerts on this phone: those it was
+    /// woken for, and for a phone registered at startup, those unread then.
+    /// Reading one wakes the phone to withdraw it.
+    shown: BTreeSet<i64>,
+    /// Notices that would have woken this phone while it watched, with the
+    /// wake each calls for. The app showed them only on its screen, so they
+    /// wake it once its watch ends, if still unread.
+    seen_live: BTreeMap<i64, Wake>,
+    /// Whether the phone watched at the previous pass.
+    watching: bool,
+}
+
+impl Lane {
+    /// A new registration starts with no backlog or cooldown. What showed
+    /// on the phone still does.
+    fn registered(&mut self, endpoint: &Url) {
+        if self.endpoint.as_ref() != Some(endpoint) {
+            self.endpoint = Some(endpoint.clone());
+            self.pending = None;
+            self.ready_at = None;
+            self.high.clear();
+            self.unauthorized = false;
+        }
+    }
+}
+
+/// Keeps the newest `MAX_WOKEN` of `notices`.
+fn cap<V>(notices: &mut BTreeMap<i64, V>) {
+    while notices.len() > MAX_WOKEN {
+        notices.pop_first();
+    }
+}
+
+fn cap_set(notices: &mut BTreeSet<i64>) {
+    while notices.len() > MAX_WOKEN {
+        notices.pop_first();
+    }
 }
 
 struct Pending {
@@ -450,22 +513,28 @@ impl Wakes {
         journal: &mut impl Attention,
         phones: &[Enrolment],
         finished: bool,
+        watching: &Watching,
         mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
     ) -> Result<Vec<Enrolment>, diesel::result::Error> {
         let latest = journal.latest_ordinal()?;
         let Some(through) = self.through else {
             // Whatever is unread when the wakes start may already show on a
-            // phone, so reading it later wakes the phone to clear it.
-            self.woken = journal
+            // phone registered then, so reading it later wakes that phone to
+            // clear it.
+            let mut initial: BTreeSet<i64> = journal
                 .unread_notices_since(0, latest)?
                 .into_iter()
                 .filter(|(_, event)| classify(event, finished).is_some())
                 .map(|(ordinal, _)| ordinal)
                 .collect();
-            while self.woken.len() > MAX_WOKEN {
-                self.woken.pop_first();
+            cap_set(&mut initial);
+            for enrolment in phones {
+                let lane = self.phones.entry(enrolment.phone.clone()).or_default();
+                lane.registered(&enrolment.endpoint);
+                lane.shown = initial.clone();
             }
             self.through = Some(latest);
+            self.polled = Some(now);
             return Ok(Vec::new());
         };
         // Every journal read happens before any state changes, so a failed
@@ -478,48 +547,72 @@ impl Wakes {
                 }
             }
         }
-        let woken_unread = if self.woken.is_empty() {
-            BTreeSet::new()
-        } else {
-            journal.unread_among(&self.woken)?
-        };
-        // A notice read while its wake waited needs no alert any more.
-        let waiting: BTreeSet<i64> = self
+        // Which of the notices any phone may show, could see, or waits to be
+        // woken for are still unread.
+        let tracked: BTreeSet<i64> = self
             .phones
             .values()
-            .filter_map(|lane| lane.pending.as_ref())
-            .flat_map(|pending| pending.notices.keys().copied())
+            .flat_map(|lane| {
+                lane.shown
+                    .iter()
+                    .chain(lane.seen_live.keys())
+                    .chain(
+                        lane.pending
+                            .iter()
+                            .flat_map(|pending| pending.notices.keys()),
+                    )
+                    .copied()
+            })
             .chain(news.keys().copied())
             .collect();
-        let unread = if waiting.is_empty() {
+        let unread = if tracked.is_empty() {
             BTreeSet::new()
         } else {
-            journal.unread_among(&waiting)?
+            journal.unread_among(&tracked)?
         };
 
         self.through = Some(latest);
-        let cleared = woken_unread.len() < self.woken.len();
-        if cleared {
-            self.woken = woken_unread;
-        }
-        let incoming = news
-            .values()
-            .copied()
-            .max()
-            .or(cleared.then_some(Wake::Clear));
-
+        let since = self.polled.replace(now).unwrap_or(now);
         self.phones
             .retain(|phone, _| phones.iter().any(|enrolment| enrolment.phone == *phone));
         let mut gone = Vec::new();
         for enrolment in phones {
             let lane = self.phones.entry(enrolment.phone.clone()).or_default();
-            if lane.endpoint.as_ref() != Some(&enrolment.endpoint) {
-                // A new registration starts with no backlog or cooldown.
-                *lane = Lane {
-                    endpoint: Some(enrolment.endpoint.clone()),
-                    ..Lane::default()
-                };
+            lane.registered(&enrolment.endpoint);
+            let shown = lane.shown.len();
+            lane.shown.retain(|ordinal| unread.contains(ordinal));
+            lane.seen_live.retain(|ordinal, _| unread.contains(ordinal));
+            let read = lane.shown.len() < shown;
+            let fresh = news
+                .iter()
+                .filter(|(ordinal, _)| unread.contains(ordinal))
+                .map(|(ordinal, wake)| (*ordinal, *wake));
+            if watching.is_watching(&enrolment.phone) {
+                // It sees these live, and withdraws what is read meanwhile.
+                if let Some(pending) = lane.pending.take() {
+                    lane.seen_live.extend(
+                        pending
+                            .notices
+                            .into_iter()
+                            .filter(|(ordinal, _)| unread.contains(ordinal)),
+                    );
+                }
+                lane.seen_live.extend(fresh);
+                cap(&mut lane.seen_live);
+                lane.watching = true;
+                continue;
             }
+            let mut notices: BTreeMap<i64, Wake> = fresh.collect();
+            if std::mem::take(&mut lane.watching) {
+                notices.append(&mut lane.seen_live);
+            }
+            // A notice read while the phone watched was withdrawn there.
+            let cleared = read && !watching.watched_since(&enrolment.phone, since);
+            let incoming = notices
+                .values()
+                .copied()
+                .max()
+                .or(cleared.then_some(Wake::Clear));
             if let Some(incoming) = incoming {
                 let due = now + incoming.coalesce();
                 let pending = lane.pending.get_or_insert_with(|| Pending {
@@ -536,7 +629,7 @@ impl Wakes {
                     pending.attempts = 0;
                 }
                 pending.due = pending.due.min(due);
-                pending.notices.extend(&news);
+                pending.notices.extend(notices);
                 pending.clear |= cleared;
             }
             let Some(pending) = &mut lane.pending else {
@@ -567,10 +660,8 @@ impl Wakes {
             pending.attempts += 1;
             let wait = match send(enrolment, wake, urgency) {
                 Ok(()) => {
-                    self.woken.extend(pending.notices.keys());
-                    while self.woken.len() > MAX_WOKEN {
-                        self.woken.pop_first();
-                    }
+                    lane.shown.extend(pending.notices.keys());
+                    cap_set(&mut lane.shown);
                     if urgency == Urgency::High {
                         lane.high.push_back(now);
                     }

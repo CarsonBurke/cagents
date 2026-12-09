@@ -553,8 +553,9 @@ column it left out as `data.omitted`. A card is a compact row: `card` is the
 name `rm`, `pin` and `unpin` take, and a fact the card lacks, such as a pull
 request, no commits ahead or no changed paths, is left out rather than given
 as null or zero. Its pull request has its number, title, check outcome and
-review, `state` unless it is open, and `unpushed` when it does not contain
-the local head; `head` is the commit's first 12 hexadecimal digits.
+review, `state` unless it is open, `unpushed` when it does not contain the
+local head, and, while it is open, `unpulled` when it has commits the local
+head lacks (neither is given until Git has answered); `head` is the commit's first 12 hexadecimal digits.
 `--fields` names the fields of each card to keep and prints only the cards,
 each with every field named, even one the row would leave out, and
 `data.omitted`. It implies `--json`; an unknown field is refused with the list
@@ -908,6 +909,14 @@ While it is on, a waiting prompt says whether the reviewer is still deciding
 it or has left it for you, and offers **Turn off for this session**, which
 holds for the sessions that resume it. Only you can change these settings; an agent's
 request is refused.
+
+Its card on the Automations pane lists the open sessions it is turned off
+for, each with a switch to turn it back on. The card's decisions name the
+session, what the prompt asked, such as the command, and when; select one to
+open its session, and **Show all decisions** for the rest of its history. The
+reviewer's own sessions, which read its instructions and other sessions'
+prompts, run in a channel of their own that no list of channels shows, and
+they don't appear on the Work board.
 
 ## Saved commands
 
@@ -1291,8 +1300,8 @@ operations and remaining provider-specific differences.
 Choosing a managed or linked Claude/Codex account uses that home's stored login.
 Cagents removes inherited credential overrides from its account probes, sign-in
 commands, new chats and terminals, and preserves those removals on resume and
-daemon upgrade. **System default** keeps the environment behavior of the provider
-CLI. Only variable names are saved; cagents does not inspect credential values.
+daemon upgrade. The provider's own login (shown as, for example, **Codex's own
+login**) keeps the environment behavior of the provider CLI. Only variable names are saved; cagents does not inspect credential values.
 Older saved recipes that name a managed home inside this installation's account
 directory receive the same protection when a child is restarted. Older recipes
 for linked directories need an explicit account selection to record the policy;
@@ -1318,14 +1327,15 @@ checks supported process tokens before persistent credentials; its
 selects process authentication using the federation markers. `OPENAI_API_KEY`
 is also removed for provider/version compatibility.
 
-**System default** is the home the provider CLI uses outside cagents:
+The provider's own login, such as **Codex's own login**, uses the home the
+provider CLI uses outside cagents:
 `CLAUDE_CONFIG_DIR` or `CODEX_HOME` as cagents was started with, otherwise
 `~/.claude` or `~/.codex`. A home cagents itself selected is never taken for it.
 Every cagents terminal and conversation exports its account's home, and one on
 a managed or linked account also lists that home in `CAGENTS_ACCOUNT_HOMES`.
 The one exception is Claude's default home: unless cagents was started with
-`CLAUDE_CONFIG_DIR`, a terminal, conversation or sign-in on the System default
-Claude login leaves `CLAUDE_CONFIG_DIR` unset, as your own shell does, whichever
+`CLAUDE_CONFIG_DIR`, a terminal, conversation or sign-in on Claude Code's own
+login leaves `CLAUDE_CONFIG_DIR` unset, as your own shell does, whichever
 cagents process starts it. Claude Code keeps who a login is in `~/.claude.json`,
 and an explicit `CLAUDE_CONFIG_DIR=~/.claude` moves that record to
 `~/.claude/.claude.json` instead, although history and credentials stay in
@@ -1381,7 +1391,7 @@ accept the new one, or remove it), and **Same home** or **Same login** when two
 rows are the same directory or signed in to the same login.
 
 **Identity conflict** means a row's login is not known to be the one it names.
-On the System default Claude login, the two records described above name
+On Claude Code's own login, the two records described above name
 different logins: the row names one and lists the other beneath it, its figures
 may be either one's, and **Sign in again** settles it. Signing in again from
 your own terminal settles it as well when it changes the login `~/.claude.json`
@@ -1414,7 +1424,8 @@ tools. Provider settings files, credential helpers, and administrator policies
 remain user-controlled. This policy does not rewrite those settings or an
 already-running conversation. If a terminal later exports an excluded variable,
 switching it to native chat refuses before stopping the CLI. Recovery retains
-the recorded account selection; choose **System default** to inherit credentials.
+the recorded account selection; choose the provider's own login (such as **Codex's own login**) to
+inherit credentials.
 
 ### Updating provider CLIs
 
@@ -1626,6 +1637,14 @@ it, and provider session storage remains the source for resumed history.
   **Shift+Insert** pastes. A multiline paste asks before sending commands to a
   shell unless bracketed paste is active; the confirmation can be disabled in
   Terminal settings.
+- Pasting an image, such as a screenshot, keeps a copy of it and pastes the
+  copy's path, which Claude Code and Codex attach as an image. In a device
+  window the copy is kept on the device, where the terminal runs. There
+  **Ctrl+V** at a command line, in an agent CLI or a shell, also pastes an
+  image on the clipboard, since the program can't read this computer's
+  clipboard itself; full-screen programs such as Vim keep their own Ctrl+V.
+  Files dropped on a device's terminal are sent to the device the same way.
+  Copies are kept for 30 days.
 - Drag over terminal output to select text, then press `Ctrl+Shift+C` to copy.
   Agent terminals keep ordinary clicks available to the CLI while drags select
   text. Hold Alt to send a drag to the agent, or Shift to select text in other

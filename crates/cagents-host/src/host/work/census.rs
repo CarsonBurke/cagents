@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::private_index::PrivateIndexes;
 use crate::repository::{
     CancellationToken, GitParseError, Oid, ProcessExecutor, RepositoryError, RepositoryService,
     StatusSnapshot, nul_terminated_lines, parse_numstat, parse_status,
@@ -132,11 +133,26 @@ fn ref_batches(refs: &[OsString]) -> impl Iterator<Item = &[OsString]> {
 
 pub(super) struct Census<'a, E> {
     git: &'a RepositoryService<E>,
+    indexes: Option<&'a PrivateIndexes>,
 }
 
 impl<'a, E: ProcessExecutor> Census<'a, E> {
     pub(super) fn new(git: &'a RepositoryService<E>) -> Self {
-        Self { git }
+        // Tests never write into the user's cache directory.
+        let indexes = if cfg!(test) {
+            None
+        } else {
+            PrivateIndexes::shared()
+        };
+        Self { git, indexes }
+    }
+
+    #[cfg(test)]
+    fn with_indexes(git: &'a RepositoryService<E>, indexes: &'a PrivateIndexes) -> Self {
+        Self {
+            git,
+            indexes: Some(indexes),
+        }
     }
 
     /// Every ref matching `patterns` in one process, with its commit time,
@@ -251,6 +267,22 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         Ok(matching.is_some())
     }
 
+    /// Whether the object `oid` is here, so Git can answer about it, rather
+    /// than only on the forge, as a push from elsewhere is until fetched.
+    pub(super) fn has_object(
+        &self,
+        repository: &Path,
+        oid: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, RepositoryError> {
+        let matching = self
+            .git
+            .query(repository, ["cat-file", "-e", "--end-of-options", oid])
+            .local_objects()
+            .matching(cancellation)?;
+        Ok(matching.is_some())
+    }
+
     /// The current branch's exact bytes, including an unborn branch. A
     /// detached head has no branch; unlike status, this read never decodes
     /// the ref name for display.
@@ -273,26 +305,32 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
     /// One worktree's head and changed paths, as cheaply as Git can say: no
     /// rename detection, no upstream walk, and an untracked directory is
     /// reported once rather than file by file. Ignored trees are never read.
+    /// Git may refresh the daemon's private copy of the index, so a fresh
+    /// checkout's files are hashed once rather than on every poll.
     pub(super) fn activity_status(
         &self,
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<StatusSnapshot, RepositoryError> {
-        self.git
-            .query(
-                worktree,
-                [
-                    "status",
-                    "--porcelain=v2",
-                    "--branch",
-                    "--no-ahead-behind",
-                    "--untracked-files=normal",
-                    "--no-renames",
-                    "--ignore-submodules=dirty",
-                    "-z",
-                ],
-            )
-            .parse(cancellation, parse_status)
+        let copy = self.indexes.and_then(|indexes| indexes.copy(worktree));
+        let query = self.git.query(
+            worktree,
+            [
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--no-ahead-behind",
+                "--untracked-files=normal",
+                "--no-renames",
+                "--ignore-submodules=dirty",
+                "-z",
+            ],
+        );
+        match &copy {
+            Some(copy) => query.private_index(copy.path(), true),
+            None => query,
+        }
+        .parse(cancellation, parse_status)
     }
 
     /// Lines the worktree's uncommitted changes to tracked files add and
@@ -303,22 +341,27 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         worktree: &Path,
         cancellation: &CancellationToken,
     ) -> Result<(u64, u64), RepositoryError> {
-        let records = self
-            .git
-            .query(
-                worktree,
-                [
-                    "diff",
-                    "HEAD",
-                    "--numstat",
-                    "-z",
-                    "--no-renames",
-                    "--no-color",
-                    "--no-ext-diff",
-                    "--ignore-submodules=dirty",
-                ],
-            )
-            .parse(cancellation, parse_numstat)?;
+        // The status poll keeps this copy refreshed, which spares the diff
+        // from hashing every racily clean file too.
+        let copy = self.indexes.and_then(|indexes| indexes.copy(worktree));
+        let query = self.git.query(
+            worktree,
+            [
+                "diff",
+                "HEAD",
+                "--numstat",
+                "-z",
+                "--no-renames",
+                "--no-color",
+                "--no-ext-diff",
+                "--ignore-submodules=dirty",
+            ],
+        );
+        let records = match &copy {
+            Some(copy) => query.private_index(copy.path(), false),
+            None => query,
+        }
+        .parse(cancellation, parse_numstat)?;
         Ok(records.iter().fold((0, 0), |(added, removed), record| {
             (
                 added + record.added.unwrap_or(0),
@@ -783,6 +826,108 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("refs/remotes/upstream/main")
+        );
+    }
+
+    #[test]
+    fn status_refreshes_a_private_index_once_and_leaves_the_real_one_alone() {
+        for split in [false, true] {
+            status_through_a_private_index(split);
+        }
+    }
+
+    fn status_through_a_private_index(split: bool) {
+        use std::process::Command;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let git = |arguments: &[&str]| {
+            let mut command = Command::new("git");
+            for variable in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_COMMON_DIR",
+                "GIT_INDEX_FILE",
+            ] {
+                command.env_remove(variable);
+            }
+            let output = command
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        git(&["init", "-q"]);
+        if split {
+            // Every write makes a new shared index, as a refresh of the copy
+            // would if it were written split.
+            git(&["config", "core.splitIndex", "true"]);
+            git(&["config", "splitIndex.maxPercentChange", "0"]);
+        }
+        for name in ["a", "b", "c"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "initial"]);
+        // As after `git worktree add`: the index is no newer than the files
+        // it records, so every entry is racily clean.
+        let real = root.join(".git/index");
+        let checkout = fs::metadata(root.join("a")).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&real)
+            .unwrap()
+            .set_modified(checkout)
+            .unwrap();
+        let git_directory = || {
+            fs::read_dir(root.join(".git"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let before = (fs::read(&real).unwrap(), git_directory());
+
+        let service = RepositoryService::system("git");
+        let cache = tempfile::tempdir().unwrap();
+        let indexes = PrivateIndexes::at(cache.path()).unwrap();
+        let census = Census::with_indexes(&service, &indexes);
+        let cancellation = CancellationToken::new();
+        let status = census.activity_status(root, &cancellation).unwrap();
+        assert!(status.entries.is_empty(), "{:?}", status.entries);
+        let copy = indexes.copy(root).unwrap();
+        assert!(
+            fs::metadata(copy.path()).unwrap().modified().unwrap() > checkout,
+            "Git rewrote the racy copy"
+        );
+        assert_eq!(
+            (fs::read(&real).unwrap(), git_directory()),
+            before,
+            "nothing in the Git directory is written"
+        );
+        assert_eq!(fs::metadata(&real).unwrap().modified().unwrap(), checkout);
+        drop(copy);
+
+        // The copy still sees edits, and a staged change replaces the copy.
+        fs::write(root.join("a"), "edited").unwrap();
+        fs::write(root.join("d"), "d").unwrap();
+        git(&["add", "d"]);
+        let status = census.activity_status(root, &cancellation).unwrap();
+        let paths = status
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_path().to_owned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            paths,
+            BTreeSet::from([PathBuf::from("a"), PathBuf::from("d")])
+        );
+        assert_eq!(
+            census.uncommitted_line_totals(root, &cancellation).unwrap(),
+            (2, 1)
         );
     }
 }

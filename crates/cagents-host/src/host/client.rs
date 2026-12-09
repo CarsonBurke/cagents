@@ -41,6 +41,7 @@ mod named;
 mod project_sessions;
 #[cfg(any(test, feature = "development"))]
 mod reply_fixture;
+mod terminal_recovery;
 mod terminal_retained_close;
 
 #[cfg(test)]
@@ -767,8 +768,18 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
 }
 
 fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(), ProtocolError> {
+    ensure_open(host, Some(request))
+}
+
+/// What shutdown admits: `request` names the baseline request, and `None` a
+/// named operation, which no shutdown exemption names.
+pub(super) fn ensure_open(
+    host: &SharedHost,
+    request: Option<&ClientRequest>,
+) -> Result<(), ProtocolError> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if !state.shutting_down || (state.ordinary_exit_admitted() && exit_inspection_request(request))
+    if !state.shutting_down
+        || (state.ordinary_exit_admitted() && request.is_some_and(exit_inspection_request))
     {
         return Ok(());
     }
@@ -776,25 +787,27 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
         let mut failure = ProtocolError::daemon_shutdown_committed();
         // This refused startup admitted no provider work. The same card may
         // reconnect after shutdown finishes.
-        failure.retryable = chat_startup_request(request);
+        failure.retryable = request.is_some_and(chat_startup_request);
         return Err(failure);
     }
     if matches!(
         request,
-        ClientRequest::Attach { .. }
-            | ClientRequest::Detach { .. }
-            | ClientRequest::Snapshot { .. }
-            | ClientRequest::TerminalAcknowledge { .. }
-            | ClientRequest::AcknowledgeRedraw { .. }
-            | ClientRequest::WatchTerminals
-            | ClientRequest::ShutdownTerminal { .. }
-            | ClientRequest::CloseTerminalChecked { .. }
-            | ClientRequest::CloseTerminalSource { .. }
-    ) || (state.ordinary_exit_cleanup_failed() && exit_retry_request(request))
+        Some(
+            ClientRequest::Attach { .. }
+                | ClientRequest::Detach { .. }
+                | ClientRequest::Snapshot { .. }
+                | ClientRequest::TerminalAcknowledge { .. }
+                | ClientRequest::AcknowledgeRedraw { .. }
+                | ClientRequest::WatchTerminals
+                | ClientRequest::ShutdownTerminal { .. }
+                | ClientRequest::CloseTerminalChecked { .. }
+                | ClientRequest::CloseTerminalSource { .. }
+        )
+    ) || (state.ordinary_exit_cleanup_failed() && request.is_some_and(exit_retry_request))
     {
         return Ok(());
     }
-    if let ClientRequest::ShutdownV1 { version, .. } = request
+    if let Some(ClientRequest::ShutdownV1 { version, .. }) = request
         && *version != SHUTDOWN_VERSION
     {
         return Err(ProtocolError::new(
@@ -809,7 +822,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     // can come from remote native panes that would show a local command.
     let message = if matches!(
         request,
-        ClientRequest::Shutdown | ClientRequest::ShutdownV1 { .. }
+        Some(ClientRequest::Shutdown | ClientRequest::ShutdownV1 { .. })
     ) {
         format!("{DRAINING} Run `cagents daemon status` to check progress.")
     } else {
@@ -818,7 +831,7 @@ fn ensure_request_open(host: &SharedHost, request: &ClientRequest) -> Result<(),
     Err(ProtocolError::new(
         ProtocolErrorCode::TerminalUnavailable,
         message,
-        chat_startup_request(request),
+        request.is_some_and(chat_startup_request),
     ))
 }
 
@@ -3080,7 +3093,23 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::ApplyWorkspaceEdit { edit } => {
-            let receipt = super::workspace::edit_delta(host, client_id, edit)?;
+            #[cfg(debug_assertions)]
+            if matches!(
+                edit,
+                crate::workspace_model::ModelEdit::OpenProject { .. }
+                    | crate::workspace_model::ModelEdit::ReopenProject { .. }
+            ) {
+                super::fixture_hold::hold_project_open();
+            }
+            let receipt = match edit {
+                edit @ (crate::workspace_model::ModelEdit::OpenProject { .. }
+                | crate::workspace_model::ModelEdit::ReopenProject { .. }) => {
+                    super::workspace::open_project(host, client_id, edit, || {
+                        stream.is_some_and(|stream| request_abandoned(stream, false))
+                    })?
+                }
+                edit => super::workspace::edit_delta(host, client_id, edit)?,
+            };
             crate::daemon::wake();
             Ok((ServerResponse::WorkspaceEdit(receipt), Vec::new(), false))
         }
@@ -3194,30 +3223,14 @@ fn process_admitted_request(
             terminal_id,
             after_generation,
             after_event_sequence,
-        } => {
-            let (terminal, events, worker) = {
-                let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
-                let terminal =
-                    DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
-                state.resume_presentation(client_id, terminal_id, after_generation);
-                let events = state.replay_events(terminal_id, after_event_sequence)?;
-                let worker = state.worker_marker(terminal_id)?;
-                (terminal, events, worker)
-            };
-            let snapshot =
-                super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
-            let terminal = terminal.resolve_transcript();
-            let mut extras = replay_messages(
-                terminal_id,
-                events,
-                snapshot,
-                terminal.generation,
-                terminal.event_sequence,
-            );
-            extras.insert(0, worker);
-            Ok((ServerResponse::Attached { terminal }, extras, false))
-        }
+        } => attach_terminal_for_replay(
+            host,
+            client_id,
+            terminal_id,
+            after_generation,
+            after_event_sequence,
+            None,
+        ),
         ClientRequest::Detach { terminal_id } => {
             host.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3465,15 +3478,7 @@ fn process_admitted_request(
             terminal_id,
             generation,
         } => {
-            let handle = host
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .redraw_ack_handle(client_id, terminal_id, generation)?;
-            let source = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .redraw_source(client_id, terminal_id, generation);
-            handle.acknowledge_redraw(source);
+            super::state::acknowledge_redraw(host, client_id, terminal_id, generation)?;
             Ok((ServerResponse::Accepted, Vec::new(), false))
         }
         ClientRequest::ShutdownTerminal { terminal_id } => {
@@ -3948,6 +3953,51 @@ fn replay_messages(
         event_sequence,
     });
     messages
+}
+
+fn attach_terminal_for_replay(
+    host: &SharedHost,
+    client_id: ClientId,
+    terminal_id: crate::model::TerminalId,
+    after_generation: u64,
+    after_event_sequence: u64,
+    expected_worker: Option<uuid::Uuid>,
+) -> Result<RequestOutcome, ProtocolError> {
+    let (terminal, events, worker) = {
+        let mut state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(instance) = expected_worker
+            && !state.current_metadata_worker(
+                terminal_id,
+                &crate::workspace_model::views::TerminalRemovalBasis::Worker {
+                    owner: state.proof().clone(),
+                    instance,
+                },
+            )
+        {
+            return Err(ProtocolError::new(
+                ProtocolErrorCode::ProofMismatch,
+                "The device no longer hosts the recovered terminal worker",
+                false,
+            ));
+        }
+        let terminal = attach_for_replay(&mut state, client_id, terminal_id)?;
+        let terminal = DescriptorProjection::new(terminal, &state.terminals[&terminal_id].handle);
+        state.resume_presentation(client_id, terminal_id, after_generation);
+        let events = state.replay_events(terminal_id, after_event_sequence)?;
+        let worker = state.worker_marker(terminal_id)?;
+        (terminal, events, worker)
+    };
+    let snapshot = super::state::client_snapshot(host, client_id, terminal_id, after_generation)?;
+    let terminal = terminal.resolve_transcript();
+    let mut extras = replay_messages(
+        terminal_id,
+        events,
+        snapshot,
+        terminal.generation,
+        terminal.event_sequence,
+    );
+    extras.insert(0, worker);
+    Ok((ServerResponse::Attached { terminal }, extras, false))
 }
 
 fn current_proof(host: &SharedHost) -> HostSessionProof {

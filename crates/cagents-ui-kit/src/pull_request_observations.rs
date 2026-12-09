@@ -208,6 +208,17 @@ impl Observations {
         let shown = Arc::make_mut(&mut board);
         for (index, pull_request) in newer {
             let item = &mut shown.items[index];
+            // A head read since the scan was not compared with the card's
+            // commit.
+            if item
+                .pull_request
+                .as_ref()
+                .is_some_and(|scanned| scanned.head_oid != pull_request.head_oid)
+            {
+                item.head_comparison = item
+                    .head_comparison
+                    .map(|_| crate::work::HeadComparison::default());
+            }
             item.pull_request = Some(PullRequest {
                 // With no branch here, a merge leaves nothing behind.
                 contains_local_head: pull_request.contains_local_head || item.head.is_none(),
@@ -509,6 +520,7 @@ mod tests {
                 column: crate::work::Column::InReview,
                 derived: crate::work::Column::InReview,
                 pinned: false,
+                head_comparison: None,
             }],
             linear_unavailable: None,
         });
@@ -524,6 +536,62 @@ mod tests {
         let kept = &seen.show_board(&pinned, 1).items[0];
         assert_eq!(kept.column, crate::work::Column::InProgress);
         assert_eq!(kept.derived, crate::work::Column::Landed);
+    }
+
+    #[test]
+    fn a_head_read_since_the_board_s_scan_is_not_compared_with_its_card() {
+        let compared = Some(crate::work::HeadComparison {
+            unpushed: Some(true),
+            unpulled: Some(false),
+        });
+        let card = |head_comparison| {
+            Arc::new(Board {
+                generated_at_unix_ms: 1,
+                stale_after_days: 7,
+                projects: Vec::new(),
+                items: vec![Item {
+                    project: "/w".into(),
+                    project_name: "w".into(),
+                    key: crate::work::ItemKey::Branch("retry".into()),
+                    branch: Some("retry".into()),
+                    worktree: None,
+                    head: None,
+                    comparison: None,
+                    dirty: None,
+                    pull_request: Some(row(URL, PullRequestState::Open, 1, 1)),
+                    linear: None,
+                    sessions: Vec::new(),
+                    last_activity: None,
+                    error: None,
+                    column: crate::work::Column::InReview,
+                    derived: crate::work::Column::InReview,
+                    pinned: false,
+                    head_comparison,
+                }],
+                linear_unavailable: None,
+            })
+        };
+        let mut seen = Observations::default();
+        // Read again at the same head: the comparison stands.
+        seen.take_row(&PullRequest {
+            title: "Retry, renamed".into(),
+            ..row(URL, PullRequestState::Open, 2, 2)
+        });
+        let shown = seen.show_board(&card(compared), 1);
+        assert_eq!(shown.items[0].head_comparison, compared);
+        // Its author pushed again: neither side is known until the scan.
+        seen.take_row(&PullRequest {
+            head_oid: "b2".into(),
+            ..row(URL, PullRequestState::Open, 3, 3)
+        });
+        let shown = seen.show_board(&card(compared), 1);
+        assert_eq!(
+            shown.items[0].head_comparison,
+            Some(crate::work::HeadComparison::default())
+        );
+        // A card without one is left without.
+        let shown = seen.show_board(&card(None), 1);
+        assert_eq!(shown.items[0].head_comparison, None);
     }
 
     #[test]

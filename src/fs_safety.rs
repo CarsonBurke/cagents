@@ -56,7 +56,7 @@ pub struct FileRevision {
 
 #[cfg(any(feature = "ui", feature = "host"))]
 impl FileRevision {
-    pub(crate) fn of(file: &File) -> io::Result<Self> {
+    pub fn of(file: &File) -> io::Result<Self> {
         use std::os::unix::fs::MetadataExt;
 
         let metadata = file.metadata()?;

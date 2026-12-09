@@ -46,7 +46,7 @@ pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
 #[cfg(any(test, feature = "test-support"))]
 pub use handle::RetainedInputOutcome;
-pub use handle::{Handle, InteractiveTurn};
+pub use handle::{Handle, InteractiveTurn, ProviderState};
 /// Process evidence only, without the reader lease: no retirement authority.
 pub use retained_actor::execution_exit::abandoned as retained_actor_abandoned;
 pub use retained_actor::execution_exit::codex_abandoned as codex_execution_abandoned;
@@ -127,6 +127,7 @@ const IDLE_FRAME_BUFFER_CAPACITY: usize = 64 * 1024;
 const STATE_LIMIT: usize = 1024 * 1024;
 const QUEUE_LIMIT: usize = 64 * 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const OWNERSHIP_ACKNOWLEDGEMENT: Duration = Duration::from_secs(10);
 /// How long provider frames can keep extending an unfinished initialization.
 /// Hooks, MCP servers and a large resume can legitimately outlast `IO_TIMEOUT`.
 const STARTUP_LIMIT: Duration = Duration::from_secs(300);
@@ -187,15 +188,29 @@ enum IdleClose {
     Default,
     Capacity(DetachedWork),
     AccountSwitch(DetachedWork),
+    Retirement {
+        detached: DetachedWork,
+        expires_at: Duration,
+    },
 }
 
 impl IdleClose {
     fn detached_work(self) -> Option<DetachedWork> {
         match self {
             Self::Default => None,
-            Self::Capacity(detached) | Self::AccountSwitch(detached) => Some(detached),
+            Self::Capacity(detached)
+            | Self::AccountSwitch(detached)
+            | Self::Retirement { detached, .. } => Some(detached),
         }
     }
+}
+
+/// How [`Actor::guard_answer`] words its refusals for one kind of
+/// answer.
+#[derive(Clone, Copy)]
+struct AnswerGuard {
+    late: &'static str,
+    lasting: &'static str,
 }
 
 enum ActorCommand {
@@ -209,6 +224,9 @@ enum ActorCommand {
     UpdateSource(Box<SourceUpdate>),
     /// An answer given in the person's place; see [`crate::chat::ReviewedAnswer`].
     Reviewed(Box<crate::chat::ReviewedAnswer>),
+    /// The person's answer from outside the conversation; see
+    /// [`crate::chat::PendingAnswer`].
+    Pending(Box<crate::chat::PendingAnswer>),
     Provider {
         run: Option<crate::model::RunId>,
         command: Command,
@@ -224,11 +242,6 @@ enum ActorCommand {
         written: Option<crossbeam_channel::Sender<()>>,
     },
     IdleCompact(Option<uuid::Uuid>),
-    CloseIfIdle {
-        generation: u64,
-        mode: IdleClose,
-        closed: crossbeam_channel::Sender<bool>,
-    },
     CheckUpdateReadiness(crossbeam_channel::Sender<UpdateReadiness>),
     #[cfg(target_os = "macos")]
     VerifyUpdateRelease,
@@ -276,7 +289,20 @@ impl Drop for InputEffects {
     }
 }
 
-type CommandRequest = (ActorCommand, CommandReply);
+enum CommandRequest {
+    Actor(ActorCommand, CommandReply),
+    CloseIfIdle(IdleCloseRequest),
+}
+
+struct IdleCloseRequest {
+    generation: u64,
+    mode: IdleClose,
+    reply: crossbeam_channel::Sender<Result<bool, Rejection>>,
+    deadline: Instant,
+    /// Serializes the caller's timeout with publication of the decision.
+    acknowledgement: Arc<Mutex<()>>,
+}
+
 /// Where the actor answers a command: taken, or why not.
 type CommandReply = crossbeam_channel::Sender<Result<(), Rejection>>;
 
@@ -632,8 +658,10 @@ struct Inner {
     observe_next: Arc<AtomicBool>,
     record_observer: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,
+    provider_parked: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
+    stopped_claude_settings: Arc<Mutex<Option<super::protocol::claude::ResumeSettings>>>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -867,7 +895,7 @@ impl LocalHandle {
         mut spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
-        store: Store,
+        mut store: Store,
         source: super::Session,
         notify: impl Fn(Update, Option<String>) + Send + Sync + 'static,
         observer: RetainedObserver,
@@ -881,7 +909,7 @@ impl LocalHandle {
             &spec.arguments,
             |name| spec.environment.get(name).map(std::ffi::OsString::from),
         )?;
-        super::protocol::claude::apply_spawn_attribution(&mut spec, store.directory());
+        super::protocol::claude::apply_spawn_attribution(&mut spec, store.retained_directory()?);
         let confirmed_session = Arc::new(Mutex::new(None));
         let followed = confirmed_session.clone();
         Self::start_with_scope(
@@ -1049,6 +1077,7 @@ impl LocalHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let exited_recovery_queue = Arc::new(Mutex::new(None));
+        let stopped_claude_settings = Arc::new(Mutex::new(None));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let stopped_antigravity_policy = Arc::new(Mutex::new(None));
@@ -1065,6 +1094,7 @@ impl LocalHandle {
         let preserve_native = Arc::new(AtomicBool::new(false));
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
+        let provider_parked = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
         #[cfg(target_os = "macos")]
         let completed_descendants = Arc::new(Mutex::new(None));
@@ -1087,6 +1117,7 @@ impl LocalHandle {
             stop: stop.clone(),
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
+            stopped_claude_settings: stopped_claude_settings.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -1100,6 +1131,7 @@ impl LocalHandle {
             preserve_native: preserve_native.clone(),
             release_native: release_native.clone(),
             retain_cleanup_receipt: retain_cleanup_receipt.clone(),
+            provider_parked: provider_parked.clone(),
             detached_work: detached_work.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
@@ -1161,8 +1193,10 @@ impl LocalHandle {
                     observe_next,
                     record_observer,
                     stop,
+                    release_native: release_native.clone(),
                     detached_work: detached_work.clone(),
                     retain_cleanup_receipt: retain_cleanup_receipt.clone(),
+                    provider_parked,
                     incoming,
                     wake: reader,
                     notify,
@@ -1472,6 +1506,8 @@ impl LocalHandle {
                 // unproved process might still consume its own queue.
                 if had_provider && direct_closed && native_closed && !preserve_holder {
                     actor.recover_exited_queue(&exited_recovery_queue);
+                    *stopped_claude_settings.lock().unwrap_or_else(|p| p.into_inner()) =
+                        actor.adapter.stopped_claude_settings();
                 }
                 if let Some(reply) = actor.courier_reply.take() {
                     let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
@@ -1603,7 +1639,7 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((command, reply))
+            .try_send(CommandRequest::Actor(command, reply))
             .map_err(|error| match error {
                 crossbeam_channel::TrySendError::Full(_) => QueueRefusal::Full,
                 crossbeam_channel::TrySendError::Disconnected(_) => QueueRefusal::Closed,
@@ -1702,16 +1738,44 @@ impl LocalHandle {
     /// Answers in the person's place only while the exact request is still
     /// pending, checked by the provider actor itself, in the same order as
     /// the person's own answers.
+    #[cfg(test)]
     pub(crate) fn answer_reviewed(
         &self,
         review: crate::chat::ReviewedAnswer,
     ) -> Result<(), Rejection> {
+        self.enqueue_reviewed(review)?()
+    }
+
+    fn enqueue_reviewed(
+        &self,
+        review: crate::chat::ReviewedAnswer,
+    ) -> Result<impl FnOnce() -> Result<(), Rejection> + use<>, Rejection> {
         if !review.is_consistent() {
             return Err(Rejection::Refused(
                 "A reviewed answer must answer its own request".into(),
             ));
         }
-        self.submit_actor_command(ActorCommand::Reviewed(Box::new(review)))
+        let reply = self.enqueue_actor_command(ActorCommand::Reviewed(Box::new(review)))?;
+        Ok(move || {
+            reply
+                .recv_timeout(COMMAND_ACKNOWLEDGEMENT)
+                .map_err(|_| unacknowledged_command())?
+        })
+    }
+
+    /// Answers a request the person read outside the conversation only
+    /// while it is still pending exactly as they read it, checked by the
+    /// provider actor itself, in the same order as every other answer.
+    pub(crate) fn answer_pending(
+        &self,
+        answer: crate::chat::PendingAnswer,
+    ) -> Result<(), Rejection> {
+        if !answer.is_consistent() {
+            return Err(Rejection::Refused(
+                "An answer must answer its own request".into(),
+            ));
+        }
+        self.submit_actor_command(ActorCommand::Pending(Box::new(answer)))
     }
 
     fn submit_command(
@@ -1803,7 +1867,7 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((command, reply))
+            .try_send(CommandRequest::Actor(command, reply))
             .map_err(|error| {
                 let refusal = if error.is_full() {
                     QueueRefusal::Full
@@ -1821,32 +1885,51 @@ impl LocalHandle {
             && !self.0.stop.load(Ordering::Acquire)
     }
 
-    fn ownership_command(&self, command: ActorCommand) -> Result<(), String> {
+    fn enqueue_ownership_request(&self, request: CommandRequest) -> Result<(), String> {
         if !self.accepts_ownership_commands() {
             return Err("The provider actor is no longer accepting ownership commands".into());
         }
-        let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((command, reply))
+            .try_send(request)
             .map_err(|error| format!("Chat command queue unavailable: {error}"))?;
         self.wake();
+        Ok(())
+    }
+
+    fn ownership_command(&self, command: ActorCommand) -> Result<(), String> {
+        let (reply, response) = crossbeam_channel::bounded(1);
+        self.enqueue_ownership_request(CommandRequest::Actor(command, reply))?;
         response
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(OWNERSHIP_ACKNOWLEDGEMENT)
             .map_err(|_| "Provider ownership command acknowledgement timed out".to_string())?
             .map_err(String::from)
     }
 
     fn claim_idle_close(&self, generation: u64, mode: IdleClose) -> Result<bool, String> {
-        let (closed, response) = crossbeam_channel::bounded(1);
-        self.ownership_command(ActorCommand::CloseIfIdle {
+        let (reply, response) = crossbeam_channel::bounded(1);
+        let acknowledgement = Arc::new(Mutex::new(()));
+        let deadline = Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT;
+        self.enqueue_ownership_request(CommandRequest::CloseIfIdle(IdleCloseRequest {
             generation,
             mode,
-            closed,
-        })?;
-        response
-            .try_recv()
-            .map_err(|error| format!("Provider idle close was not acknowledged: {error}"))
+            reply,
+            deadline,
+            acknowledgement: acknowledgement.clone(),
+        }))?;
+        match response.recv_deadline(deadline) {
+            Ok(result) => result.map_err(String::from),
+            Err(error) => {
+                let _guard = acknowledgement.lock().unwrap_or_else(|p| p.into_inner());
+                // A decision can arrive as the timed receive expires. Take it
+                // here or disconnect the reply before the actor can send it.
+                let result = response.try_recv();
+                drop(response);
+                result
+                    .map_err(|_| format!("Provider idle close was not acknowledged: {error}"))?
+                    .map_err(String::from)
+            }
+        }
     }
 
     /// False proves the actor was idle but its generation changed. No close
@@ -1935,7 +2018,10 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((ActorCommand::VerifyUpdateRelease, reply))
+            .try_send(CommandRequest::Actor(
+                ActorCommand::VerifyUpdateRelease,
+                reply,
+            ))
             .ok()?;
         self.wake();
         *pending = Some(response.clone());
@@ -1985,7 +2071,7 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send((
+            .try_send(CommandRequest::Actor(
                 ActorCommand::UpdateSource(Box::new(SourceUpdate {
                     source,
                     execution_console,
@@ -2109,6 +2195,32 @@ impl LocalHandle {
         let busy = self.0.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
         Ok((unread, busy))
     }
+    /// What the first pending request asks, in a line, with one-tap
+    /// answers as the provider reads each action, kept while it waits.
+    pub(crate) fn request_summary(
+        &self,
+        directory: Option<&std::path::Path>,
+    ) -> Option<crate::chat::RequestSummary> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let request = state.requests.first()?;
+        request.summary(directory, state.request_readings.get(&request.id))
+    }
+    /// How the provider read `action` of the pending request `request_id`
+    /// when it asked it.
+    pub(crate) fn plain_answer(
+        &self,
+        request_id: &str,
+        action: &str,
+    ) -> Option<crate::chat::PlainAnswer> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .request_readings
+            .get(request_id)?
+            .answers
+            .get(action)
+            .copied()
+    }
+
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2422,6 +2534,14 @@ impl LocalHandle {
     fn exited_recovery_queue(&self) -> Option<Arc<[super::QueuedMessage]>> {
         self.0
             .exited_recovery_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn stopped_claude_settings(&self) -> Option<super::protocol::claude::ResumeSettings> {
+        self.0
+            .stopped_claude_settings
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
@@ -3057,7 +3177,7 @@ fn spawn_provider(
             });
         }
     };
-    let _account =
+    let account_lease =
         crate::account::registry::authorize_command(&process).map_err(|e| e.to_string())?;
     if stop.load(Ordering::Acquire) {
         return Err("Provider startup was cancelled before process creation".into());
@@ -3078,6 +3198,13 @@ fn spawn_provider(
     };
     // A retained actor sweeps its unregistered exited children; this
     // registration keeps the provider's status for its ChildGuard.
+    let activity = crate::account::login_activity::Launch::for_program(
+        std::ffi::OsStr::new(&spec.program),
+        spec.arguments.first().map(std::ffi::OsStr::new),
+        Some(&spec.working_directory),
+        |key| spec.environment.get(key).map(std::ffi::OsString::from),
+        crate::account::login_activity::ProcessKind::Chat,
+    );
     let failure = |e| format!("Cannot start {}: {e}", spec.program);
     #[cfg(target_os = "linux")]
     let isolate = |error| format!("Cannot isolate hosted provider {}: {error}", spec.program);
@@ -3151,6 +3278,8 @@ fn spawn_provider(
             tracing::warn!(%error, pid, "cannot monitor provider command cgroups");
         }
     }
+    drop(account_lease);
+    child.activity = activity.and_then(|activity| activity.started(child.child.id()));
     Ok(Some(child))
 }
 
@@ -3237,6 +3366,7 @@ struct ChildGuard {
     // Dropped after `Drop::drop` has run the final reap in `terminate`.
     _registration: crate::daemon::adopted_orphans::Registration,
     _temp: Option<crate::daemon::codex_temp::PrivateDir>,
+    activity: Option<crate::account::login_activity::Activity>,
 }
 impl ChildGuard {
     /// Wait on the original child capability without reaping it or releasing
@@ -3327,6 +3457,7 @@ impl ChildGuard {
             scope: None,
             _registration: registration,
             _temp: None,
+            activity: None,
         })
     }
 
@@ -3417,6 +3548,9 @@ impl ChildGuard {
         }
         self.child.wait()?;
         self.terminated = true;
+        if let Some(activity) = self.activity.take() {
+            activity.reaped();
+        }
         #[cfg(target_os = "macos")]
         descendants?;
         Ok(())
@@ -3515,9 +3649,11 @@ struct Actor {
     observe_next: Arc<AtomicBool>,
     record_observer: Option<Arc<AtomicBool>>,
     stop: Arc<AtomicBool>,
-    /// What teardown leaves running; see [`ActorCommand::CloseIfIdle`].
+    release_native: Arc<AtomicBool>,
+    /// What teardown leaves running; see [`CommandRequest::CloseIfIdle`].
     detached_work: Arc<DetachedDecision>,
     retain_cleanup_receipt: Arc<AtomicBool>,
+    provider_parked: Arc<AtomicBool>,
     incoming: crossbeam_channel::Receiver<CommandRequest>,
     wake: UnixStream,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
@@ -4079,7 +4215,7 @@ impl Actor {
         // when nobody is subscribed to its presentation.
         (self.notify)(Update::Presentation);
         while !self.stop.load(Ordering::Acquire) {
-            self.drain_commands(false)?;
+            let idle_close_granted = self.drain_commands(false)?;
             if !self.pending.is_empty() {
                 return Err("History reader attempted a provider write".into());
             }
@@ -4089,7 +4225,7 @@ impl Actor {
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
-            if !self.incoming.is_empty() {
+            if idle_close_granted || !self.incoming.is_empty() {
                 continue;
             }
             let ([first, second], timeout) = self.metadata_poll(-1);
@@ -4273,7 +4409,7 @@ impl Actor {
                     ));
                 }
             }
-            self.drain_commands(provider_exited || closing.is_some())?;
+            let idle_close_granted = self.drain_commands(provider_exited || closing.is_some())?;
             // Parse every frame that already arrived. Gating this on an empty stdin
             // queue froze streaming for a whole turn against any provider that reads
             // stdin only between turns, then killed the session by blaming its
@@ -4538,6 +4674,10 @@ impl Actor {
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
+            if idle_close_granted {
+                // Process the stop on the next pass without waiting for a wake.
+                continue;
+            }
             let timeout = if provider_exited
                 || frames_ready
                 || (self.queued <= QUEUE_BACKPRESSURE && !self.incoming.is_empty())
@@ -4776,7 +4916,42 @@ impl Actor {
         });
     }
 
-    fn drain_commands(&mut self, closing: bool) -> Result<(), String> {
+    /// Whether an answer given outside the conversation may go to the
+    /// provider now: before its sender stopped waiting, while `expected` is
+    /// pending exactly as read, and for that one request alone. Checked in
+    /// the order the actor takes answers, so an answer given first in the
+    /// conversation always wins.
+    fn guard_answer(
+        &self,
+        expected: &crate::chat::Request,
+        answer: Option<&Command>,
+        expires_at_ms: u64,
+        guard: AnswerGuard,
+    ) -> Result<(), &'static str> {
+        if crate::chat::now_ms().is_none_or(|now| now >= expires_at_ms) {
+            return Err(guard.late);
+        }
+        let pending = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .requests
+            .contains(expected);
+        if !pending {
+            return Err(crate::chat::REVIEW_SUPERSEDED);
+        }
+        // The provider's reading of the answer is the one that counts.
+        if let Some(Command::Answer { action, .. }) = answer
+            && self.adapter.answer_lasts(&expected.id, action)
+        {
+            return Err(guard.lasting);
+        }
+        Ok(())
+    }
+
+    /// Returns whether this batch granted an idle close.
+    fn drain_commands(&mut self, closing: bool) -> Result<bool, String> {
+        let mut idle_close_granted = false;
         for _ in 0..64 {
             // Backpressure applies to queued bytes, not to the mere existence of a
             // queued write: a provider that reads stdin only between turns keeps
@@ -4785,8 +4960,15 @@ impl Actor {
             if self.queued > QUEUE_BACKPRESSURE {
                 break;
             }
-            let Ok((command, reply)) = self.incoming.try_recv() else {
+            let Ok(request) = self.incoming.try_recv() else {
                 break;
+            };
+            let (command, reply) = match request {
+                CommandRequest::Actor(command, reply) => (command, reply),
+                CommandRequest::CloseIfIdle(request) => {
+                    idle_close_granted |= self.grant_idle_close(request, closing);
+                    continue;
+                }
             };
             let (command, effects) = match command {
                 ActorCommand::RetainedProvider {
@@ -4865,34 +5047,23 @@ impl Actor {
                         note,
                         expires_at_ms,
                     } = *review;
-                    if crate::chat::now_ms().is_none_or(|now| now >= expires_at_ms) {
-                        let _ = refuse(crate::chat::REVIEW_LATE.into());
-                        continue;
-                    }
-                    // Checked here, in the order the actor takes answers, so
-                    // an answer the person gave first always wins.
-                    let pending = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .requests
-                        .contains(&expected);
-                    if !pending {
-                        let _ = refuse(crate::chat::REVIEW_SUPERSEDED.into());
+                    let guard = AnswerGuard {
+                        late: crate::chat::REVIEW_LATE,
+                        lasting: crate::chat::REVIEW_LASTING,
+                    };
+                    if let Err(reason) =
+                        self.guard_answer(&expected, answer.as_ref(), expires_at_ms, guard)
+                    {
+                        let _ = refuse(reason.into());
                         continue;
                     }
                     // The provider's reading of the answer is the one that
-                    // counts: the reviewer gives no lasting permission, and
-                    // its note says what the answer does.
-                    if let Some(Command::Answer { action, .. }) = &answer {
-                        if self.adapter.answer_lasts(&expected.id, action) {
-                            let _ = refuse(crate::chat::REVIEW_LASTING.into());
-                            continue;
-                        }
-                        if self.adapter.answer_declines(&expected.id, action) != declines {
-                            let _ = refuse(crate::chat::REVIEW_DECLINES_OTHERWISE.into());
-                            continue;
-                        }
+                    // counts: the reviewer's note says what the answer does.
+                    if let Some(Command::Answer { action, .. }) = &answer
+                        && self.adapter.answer_declines(&expected.id, action) != declines
+                    {
+                        let _ = refuse(crate::chat::REVIEW_DECLINES_OTHERWISE.into());
+                        continue;
                     }
                     match answer {
                         Some(answer) => {
@@ -4904,6 +5075,51 @@ impl Actor {
                             continue;
                         }
                     }
+                }
+                ActorCommand::Pending(pending) => {
+                    let crate::chat::PendingAnswer {
+                        expected,
+                        answer,
+                        expires_at_ms,
+                    } = *pending;
+                    let guard = AnswerGuard {
+                        late: crate::chat::ANSWER_LATE,
+                        lasting: crate::chat::ANSWER_LASTING,
+                    };
+                    if let Err(reason) =
+                        self.guard_answer(&expected, Some(&answer), expires_at_ms, guard)
+                    {
+                        let _ = refuse(reason.into());
+                        continue;
+                    }
+                    // Nor a plan approved into a mode that edits unasked.
+                    if let Command::Answer { action, .. } = &answer {
+                        if !expected.answers_alone(action) {
+                            let _ = refuse(crate::chat::ANSWER_LASTING.into());
+                            continue;
+                        }
+                        // Only allowing or refusing this one request, as the
+                        // provider reads the action: never one that ends
+                        // the turn or that it reads neither way. A reading
+                        // the provider gave when it asked and no longer
+                        // gives is for a request it has let go of.
+                        if self.adapter.plain_answer(&expected, action).is_none() {
+                            let forgotten = self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .request_readings
+                                .get(&expected.id)
+                                .is_some_and(|reading| reading.answers.contains_key(action));
+                            let _ = refuse(if forgotten {
+                                crate::chat::REVIEW_SUPERSEDED.into()
+                            } else {
+                                crate::chat::ANSWER_NOT_PLAIN.into()
+                            });
+                            continue;
+                        }
+                    }
+                    (None, answer)
                 }
                 ActorCommand::PinnedLaunchDirectory(response) => {
                     let result = if let Some(holder) = self.native_holder.as_mut() {
@@ -5061,45 +5277,6 @@ impl Actor {
                         }
                     }
                     (None, Command::Interrupt)
-                }
-                ActorCommand::CloseIfIdle {
-                    generation,
-                    mode,
-                    closed,
-                } => {
-                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                    // A stale generation must never hide new requests, child
-                    // work or pending transport. Only a proved idle actor can
-                    // return the retryable generation-change receipt.
-                    let readiness = self.update_readiness(&state);
-                    if readiness != UpdateReadiness::Idle {
-                        let _ = refuse(idle_close_refusal(readiness, &state));
-                        continue;
-                    }
-                    if matches!(mode, IdleClose::Capacity(_)) && state.background_tasks != 0 {
-                        let _ = refuse(
-                            "The provider reports background tasks that closing would end".into(),
-                        );
-                        continue;
-                    }
-                    let unchanged = state.generation == generation;
-                    if unchanged {
-                        if let Some(detached) = mode.detached_work() {
-                            self.detached_work.decide(detached);
-                        }
-                        if matches!(mode, IdleClose::AccountSwitch(_))
-                            && matches!(
-                                state.native_continuity,
-                                super::NativeContinuity::Durable { .. }
-                            )
-                        {
-                            self.retain_cleanup_receipt.store(true, Ordering::Release);
-                        }
-                        self.stop.store(true, Ordering::Release);
-                    }
-                    let _ = closed.send(unchanged);
-                    let _ = reply.send(Ok(()));
-                    continue;
                 }
                 #[cfg(target_os = "macos")]
                 ActorCommand::VerifyUpdateRelease => {
@@ -5338,10 +5515,79 @@ impl Actor {
                 }
             }
         }
-        if closing {
-            return Ok(());
+        if !closing && !idle_close_granted {
+            self.fill_history()?;
         }
-        self.fill_history()
+        Ok(idle_close_granted)
+    }
+
+    fn grant_idle_close(&self, request: IdleCloseRequest, closing: bool) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let retirement = matches!(request.mode, IdleClose::Retirement { .. });
+        // Only a proved idle actor can return the retryable generation-change
+        // receipt. A stale generation must not hide new work or pending I/O.
+        // A retirement is opportunistic, so its caller hears a decline as an
+        // ungranted close rather than an error.
+        let decline = |reason: String| {
+            if retirement {
+                Ok(false)
+            } else {
+                Err(Rejection::Refused(reason))
+            }
+        };
+        let readiness = self.update_readiness(&state);
+        let result = if closing || self.stop.load(Ordering::Acquire) {
+            Err(Rejection::Refused("Chat is closing".into()))
+        } else if readiness != UpdateReadiness::Idle {
+            decline(idle_close_refusal(readiness, &state))
+        } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
+            && state.background_tasks != 0
+        {
+            decline("The provider reports background tasks that closing would end".into())
+        } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
+            && !state.queued_messages.is_empty()
+        {
+            decline("The provider still has queued messages".into())
+        } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
+            && (self.adapter.outcome_pending() || self.adapter.control_pending())
+        {
+            decline("The provider still owes a response".into())
+        } else if let IdleClose::Retirement { expires_at, .. } = request.mode
+            // The boot clock is shared with the daemon, whose deadline this is.
+            && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
+        {
+            decline("Idle provider retirement expired".into())
+        } else {
+            Ok(state.generation == request.generation)
+        };
+        let granted = matches!(result, Ok(true));
+        let _guard = request
+            .acknowledgement
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if Instant::now() >= request.deadline || request.reply.try_send(result).is_err() || !granted
+        {
+            return false;
+        }
+        if let Some(detached) = request.mode.detached_work() {
+            self.detached_work.decide(detached);
+        }
+        if matches!(request.mode, IdleClose::AccountSwitch(_))
+            && matches!(
+                state.native_continuity,
+                super::NativeContinuity::Durable { .. }
+            )
+        {
+            self.retain_cleanup_receipt.store(true, Ordering::Release);
+        }
+        if retirement {
+            self.provider_parked.store(true, Ordering::Release);
+        }
+        if self.native_installed.load(Ordering::Acquire) {
+            self.release_native.store(true, Ordering::Release);
+        }
+        self.stop.store(true, Ordering::Release);
+        true
     }
     /// Asks the provider for the earlier page the transcript window has room
     /// for, which no reader asked for; see [`Store::fill`].
@@ -6281,6 +6527,7 @@ impl Actor {
         let child_changed = matches!(
             &event,
             Event::Subagent { .. }
+                | Event::SubagentRetired { .. }
                 | Event::SubagentItem { .. }
                 | Event::SubagentTextDelta { .. }
                 | Event::SubagentOutputDelta { .. }
@@ -6372,7 +6619,32 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
+        // How the provider reads the request, kept while it waits, so a
+        // one-tap answer is chosen by what it gives, not by its ID, for a
+        // request the provider says its line shows whole.
+        if let Event::Request(request) = &event {
+            let answers = request
+                .actions
+                .iter()
+                .filter_map(|action| {
+                    self.adapter
+                        .plain_answer(request, &action.id)
+                        .map(|reading| (action.id.clone(), reading))
+                })
+                .collect();
+            let reading = crate::chat::RequestReading {
+                line: self.adapter.approval_line(request),
+                answers,
+            };
+            state.request_readings.insert(request.id.clone(), reading);
+        }
         apply_projected_event(state, &mut self.indices, event, preview_observed);
+        if !state.request_readings.is_empty() {
+            let requests = &state.requests;
+            state
+                .request_readings
+                .retain(|id, _| requests.iter().any(|request| &request.id == id));
+        }
         name_changed
     }
 
@@ -6719,6 +6991,7 @@ fn apply_projected_event(
     let child_changed = matches!(
         &event,
         Event::Subagent { .. }
+            | Event::SubagentRetired { .. }
             | Event::SubagentItem { .. }
             | Event::SubagentTextDelta { .. }
             | Event::SubagentOutputDelta { .. }
@@ -6989,6 +7262,9 @@ fn apply_projected_event(
                 }
             }
         }
+        Event::SubagentRetired { id } => {
+            state.subagents.retain(|agent| agent.id != id);
+        }
         Event::SubagentMerged { from, into } => {
             if let Some(index) = state.subagents.iter().position(|agent| agent.id == from) {
                 let provisional = state.subagents.remove(index);
@@ -7071,8 +7347,9 @@ fn apply_projected_event(
             offset,
             delta,
         } => {
-            let agent = subagent(state, &id);
-            if let Some(item) = agent.items.iter_mut().find(|item| item.id == item_id) {
+            if let Some(agent) = state.subagents.iter_mut().find(|agent| agent.id == id)
+                && let Some(item) = agent.items.iter_mut().find(|item| item.id == item_id)
+            {
                 let item = Arc::make_mut(item);
                 if let ItemContent::Command { output, .. } | ItemContent::Tool { output, .. } =
                     &mut item.content
@@ -7083,8 +7360,8 @@ fn apply_projected_event(
                     item.started_at = item.started_at.or(item.at).or(at);
                     item.at = at;
                 }
+                trim_subagent(agent);
             }
-            trim_subagent(agent);
         }
         Event::SubagentItemsRemoved { id, ids } => {
             if let Some(agent) = state.subagents.iter_mut().find(|agent| agent.id == id) {
@@ -7321,16 +7598,18 @@ fn trim_subagents(state: &mut Snapshot) {
     // running or settled, neither evicts a followed child's transcript nor
     // is itself retired: its notice would then recreate it as a nameless
     // child that only looks like it is working.
+    let followed_history =
+        |agent: &Subagent| !agent.listed_only() && agent.detail != crate::chat::UNLOADED_CHILD;
     let mut followed = state
         .subagents
         .iter()
-        .filter(|agent| !agent.listed_only())
+        .filter(|agent| followed_history(agent))
         .count();
     while followed > RICH_HISTORY {
         let Some(finished) = state
             .subagents
             .iter()
-            .position(|agent| !agent.listed_only() && !agent.is_live())
+            .position(|agent| followed_history(agent) && !agent.is_live())
         else {
             break;
         };
@@ -7341,7 +7620,7 @@ fn trim_subagents(state: &mut Snapshot) {
         .subagents
         .iter_mut()
         .rev()
-        .filter(|agent| !agent.listed_only())
+        .filter(|agent| followed_history(agent))
         .skip(RICH_HISTORY)
     {
         agent.items.clear();
@@ -7359,6 +7638,8 @@ fn subagent<'a>(state: &'a mut Snapshot, id: &str) -> &'a mut Subagent {
         id: id.into(),
         kind: String::new(),
         description: String::new(),
+        // Claude and OMP can deliver live child output before child metadata.
+        // Codex declares an initial status when it admits a transcript.
         status: ToolStatus::Running,
         background: false,
         items: Vec::new(),

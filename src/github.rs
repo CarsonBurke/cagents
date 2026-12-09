@@ -25,10 +25,12 @@ use crate::repository::{
 mod authored;
 #[cfg(feature = "ui")]
 pub mod avatar;
+mod branch_heads;
 pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+mod numbered;
 pub mod polling;
 pub use crate::github_status as pr_status;
 pub mod review_actions;
@@ -38,7 +40,9 @@ pub mod review_requests;
 mod sidebar;
 mod work;
 pub use authored::AuthoredPullRequests;
+pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{Revalidation, checks_settling};
+pub use numbered::{NumberedPullRequest, PULL_REQUEST_NUMBER_BATCH};
 pub use review_batches::VIEWED_BATCH_SIZE;
 pub use review_refresh::ReviewRefresh;
 pub use sidebar::{
@@ -1396,8 +1400,6 @@ pub enum GitHubError {
         checks: Vec<PullRequestCheck>,
         process: ProcessOutput,
     },
-    #[error("Several pull requests match this checkout's branch and commit")]
-    AmbiguousBranchHead,
     #[error("{0}")]
     Inspection(String),
 }
@@ -1619,7 +1621,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
     }
 
     fn with_transport_scope<T>(&self, host: &str, resource: &str, read: impl FnOnce() -> T) -> T {
-        self.with_host_scope(host, || polling::with_resource(resource, read))
+        self.with_host_scope(host, || {
+            polling::with_resource(resource, || {
+                // Before admission: a limit another process met refuses
+                // this read as the process's own would.
+                polling::adopt_shared(host);
+                read()
+            })
+        })
     }
 
     /// Public GitHub or an enterprise host already known to gh. Arbitrary HTTPS
@@ -2020,37 +2029,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
         Ok(select_branch_pull_request(&candidates, head_repository, branch, head_oid)?.cloned())
     }
 
-    /// Resolve an attached checkout's PR. Exact commits win; a unique PR from
-    /// the proven source repository also matches after a local tip has moved.
-    pub fn resolve_branch_head(
-        &self,
-        repository: &GitHubRepoKey,
-        head_repository: &GitHubRepoKey,
-        branch: &str,
-        head_oid: &str,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<PullRequest>, GitHubError> {
-        let candidates = self.branch_candidates(repository, branch, cancellation)?;
-        if candidates.len() >= 100 {
-            return Err(GitHubError::Inspection(
-                "This branch has too many pull requests to resolve safely".into(),
-            ));
-        }
-        let matching = candidates
-            .into_iter()
-            .filter(|pr| pr.head_ref_name == branch && pr.belongs_to_head(head_repository))
-            .collect::<Vec<_>>();
-        let mut exact = matching.iter().filter(|pr| pr.head_ref_oid == head_oid);
-        let first = exact.next();
-        if exact.next().is_some() {
-            return Err(GitHubError::AmbiguousBranchHead);
-        }
-        if let Some(first) = first {
-            return Ok(Some(first.clone()));
-        }
-        Ok((matching.len() == 1).then(|| matching[0].clone()))
-    }
-
     fn branch_candidates(
         &self,
         repository: &GitHubRepoKey,
@@ -2165,19 +2143,24 @@ impl<E: ProcessExecutor> GitHubService<E> {
         query: &str,
         variables: Vec<(&str, GraphQlValue)>,
         cancellation: &CancellationToken,
+        read: GraphQlRead,
     ) -> Result<serde_json::Value, GitHubError> {
         self.with_transport_scope(&repository.authority(), "graphql", || {
             repository.validate()?;
             if let Some(limit) = polling::rate_limit(&repository.authority()) {
                 return Err(GitHubError::RateLimited { limit });
             }
-            let command = self.graphql_command(repository, query, variables);
+            let mut command = self.graphql_command(repository, query, variables);
+            if let Some(timeout) = read.timeout {
+                command = command.timeout(timeout);
+            }
             let output = self
                 .execute(&command, cancellation)
                 .map_err(GitHubError::from);
             if let Ok(output) = &output
                 && !output.success
-                && let Some(data) = not_found_data(graphql_body(&output.stdout))
+                && let Some(data) =
+                    not_found_data(graphql_body(&output.stdout), read.repository_may_be_missing)
             {
                 // The answer is complete, but its headers can still exhaust the
                 // host's quota, exactly as for a successful request.
@@ -3566,35 +3549,55 @@ fn charge_host<T>(
     result
 }
 
+/// How [`GitHubService::graphql_allowing_not_found`] reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GraphQlRead {
+    /// A `repository` GitHub cannot resolve, because it doesn't exist or
+    /// isn't visible, is an answer, `null` in the data, not a failure.
+    pub repository_may_be_missing: bool,
+    /// How long the request may take, rather than the default.
+    pub timeout: Option<Duration>,
+}
+
 /// The data of a GraphQL envelope whose errors all say a nested object is
 /// missing: each is `NOT_FOUND` at a path whose parent object was found. A
 /// missing top-level object, such as a renamed or inaccessible repository,
-/// stays a failure.
-fn not_found_data(output: &[u8]) -> Option<serde_json::Value> {
+/// stays a failure unless `repository_may_be_missing` and it is the
+/// `repository`.
+fn not_found_data(output: &[u8], repository_may_be_missing: bool) -> Option<serde_json::Value> {
     let mut envelope: serde_json::Value = serde_json::from_slice(output).ok()?;
     let data = envelope.as_object_mut()?.remove("data")?;
     let errors = envelope.get("errors")?.as_array()?;
-    let nested_not_found = |error: &serde_json::Value| {
+    let missing_repository = |path: &[serde_json::Value]| {
+        repository_may_be_missing
+            && matches!(path, [serde_json::Value::String(root)] if root == "repository")
+            && data
+                .get("repository")
+                .is_some_and(serde_json::Value::is_null)
+    };
+    let found_parent = |path: &[serde_json::Value]| {
+        path.split_last().is_some_and(|(_, parent)| {
+            !parent.is_empty()
+                && parent
+                    .iter()
+                    .try_fold(&data, |value, segment| match segment {
+                        serde_json::Value::String(key) => value.get(key.as_str()),
+                        serde_json::Value::Number(index) => {
+                            value.get(usize::try_from(index.as_u64()?).ok()?)
+                        }
+                        _ => None,
+                    })
+                    .is_some_and(serde_json::Value::is_object)
+        })
+    };
+    let not_found = |error: &serde_json::Value| {
         error.get("type").and_then(serde_json::Value::as_str) == Some("NOT_FOUND")
             && error
                 .get("path")
                 .and_then(serde_json::Value::as_array)
-                .and_then(|path| path.split_last())
-                .is_some_and(|(_, parent)| {
-                    !parent.is_empty()
-                        && parent
-                            .iter()
-                            .try_fold(&data, |value, segment| match segment {
-                                serde_json::Value::String(key) => value.get(key.as_str()),
-                                serde_json::Value::Number(index) => {
-                                    value.get(usize::try_from(index.as_u64()?).ok()?)
-                                }
-                                _ => None,
-                            })
-                            .is_some_and(serde_json::Value::is_object)
-                })
+                .is_some_and(|path| found_parent(path) || missing_repository(path))
     };
-    (data.is_object() && !errors.is_empty() && errors.iter().all(nested_not_found)).then_some(data)
+    (data.is_object() && !errors.is_empty() && errors.iter().all(not_found)).then_some(data)
 }
 
 fn parse_graphql(output: &[u8]) -> Result<serde_json::Value, GitHubError> {
@@ -4700,65 +4703,6 @@ mod tests {
         );
         assert!(
             select_branch_pull_request(&candidates, &repository(), "unrelated", Some("def"))
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn exact_head_lookup_finds_older_merged_pr_on_reused_branch() {
-        let fake = Arc::new(FakeExecutor::with_outputs(vec![success(
-            br#"[{"number":9,"title":"New","state":"OPEN","headRefName":"feature","headRefOid":"new","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","updatedAt":"2026-09-01","url":"https://github.com/owner/repo/pull/9"},{"number":7,"title":"Old","state":"MERGED","headRefName":"feature","headRefOid":"old","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","updatedAt":"2026-01-01","url":"https://github.com/owner/repo/pull/7"}]"#,
-        )]));
-        let service = GitHubService::new("gh", fake);
-        let pr = service
-            .resolve_branch_head(
-                &repository(),
-                &repository(),
-                "feature",
-                "old",
-                &CancellationToken::new(),
-            )
-            .unwrap()
-            .unwrap();
-        assert_eq!(pr.number, 7);
-        assert_eq!(pr.state.0, "MERGED");
-    }
-
-    #[test]
-    fn unique_same_repository_branch_survives_a_moved_local_tip() {
-        let same_repo = br#"[{"number":7,"title":"Old","state":"MERGED","headRefName":"feature","headRefOid":"old","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","updatedAt":"2026-01-01","url":"https://github.com/owner/repo/pull/7"}]"#;
-        let fork = br#"[{"number":8,"title":"Fork","state":"MERGED","headRefName":"feature","headRefOid":"old","headRepository":{"name":"fork"},"headRepositoryOwner":{"login":"someone"},"baseRefName":"main","updatedAt":"2026-01-01","url":"https://github.com/owner/repo/pull/8"}]"#;
-        let service = GitHubService::new(
-            "gh",
-            Arc::new(FakeExecutor::with_outputs(vec![
-                success(same_repo),
-                success(fork),
-            ])),
-        );
-        assert_eq!(
-            service
-                .resolve_branch_head(
-                    &repository(),
-                    &repository(),
-                    "feature",
-                    "local-tip",
-                    &CancellationToken::new()
-                )
-                .unwrap()
-                .unwrap()
-                .number,
-            7
-        );
-        assert!(
-            service
-                .resolve_branch_head(
-                    &repository(),
-                    &repository(),
-                    "feature",
-                    "local-tip",
-                    &CancellationToken::new()
-                )
                 .unwrap()
                 .is_none()
         );

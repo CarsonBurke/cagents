@@ -5,7 +5,9 @@
 //!
 //! The calls mirror the app's GitHub entry points: `load_repository_github` and
 //! `attached_worktree_pull_requests` in crates/cagents-ui/src/app.rs, `read` in
-//! crates/cagents-host/src/host/work/forge.rs, and the `GitHubReviewApi` pages. When one of them
+//! crates/cagents-host/src/host/work/forge.rs, `run_lookups` in
+//! crates/cagents-host/src/host/work/conversations.rs, and the
+//! `GitHubReviewApi` pages. When one of them
 //! starts a new gh read, add it here and teach the forge to answer it.
 use super::*;
 use std::process::Command;
@@ -107,11 +109,14 @@ fn the_fixture_forge_reaches_ready_and_lists_nothing() {
     assert_eq!(authored.viewer, "fixture");
     assert!(authored.open.is_empty() && authored.all.is_empty());
     let head = "a".repeat(40);
-    assert!(
-        service
-            .resolve_branch_head(&key, &key, "main", &head, &cancellation)
-            .unwrap()
-            .is_none()
+    let branch = |head_repository: &GitHubRepoKey, branch: &str| BranchHead {
+        head_repository: head_repository.clone(),
+        branch: branch.into(),
+        head_oid: head.clone(),
+    };
+    assert_eq!(
+        service.resolve_branch_heads(&key, &[branch(&key, "main")], &cancellation),
+        [BranchPullRequest::Missing]
     );
 
     let requests = service
@@ -188,7 +193,7 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
     let listed = service.list(&request, &cancellation).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].title, "Teach the sidebar about avatars");
-    let sidebar = service.sidebar_open(&key, 50, &cancellation).unwrap();
+    let (sidebar, _) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
     assert_eq!(sidebar.len(), 1);
     assert_eq!(
         sidebar[0].head_repository_key(),
@@ -200,9 +205,8 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         {"__typename":"StatusContext","context":"ci","state":"FAILURE"}
     ]);
     std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
-    let failing = service.sidebar_open(&key, 50, &cancellation).unwrap();
+    let (failing, history) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
     assert_eq!(failing[0].check_summaries()[0].state.0, "FAILURE");
-    let history = service.recent_history(&key, 50, &cancellation).unwrap();
     assert!(history[0].check_summaries().is_empty());
     let authored = service
         .authored_pull_requests(&key, 50, 100, &cancellation)
@@ -266,23 +270,50 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         (viewed.number, viewed.head_ref_oid.as_str()),
         (7, head.as_str())
     );
-    let attached = service
-        .resolve_branch_head(&key, &key, "feature", &head, &cancellation)
-        .unwrap()
-        .expect("the seeded pull request of the checkout's branch");
-    assert_eq!(attached.number, 7);
-    assert!(
-        service
-            .resolve_branch_head(&key, &key, "other", &head, &cancellation)
-            .unwrap()
-            .is_none()
-    );
-    // A checkout attaches it only when its remote is the seed's head repository.
+    // Every attached checkout's lookup in one request: the seeded pull
+    // request of the checkout's branch, none for another, and none for a
+    // checkout whose remote is not the seed's head repository.
     let fork = GitHubRepoKey::new("github.com", None, "Someone", "fixture-app").unwrap();
-    assert!(
-        service
-            .resolve_branch_head(&key, &fork, "feature", &head, &cancellation)
-            .unwrap()
-            .is_none()
+    let branch = |head_repository: &GitHubRepoKey, branch: &str| BranchHead {
+        head_repository: head_repository.clone(),
+        branch: branch.into(),
+        head_oid: head.clone(),
+    };
+    let answers = service.resolve_branch_heads(
+        &key,
+        &[
+            branch(&key, "feature"),
+            branch(&key, "other"),
+            branch(&fork, "feature"),
+        ],
+        &cancellation,
+    );
+    let [
+        BranchPullRequest::Found(attached),
+        BranchPullRequest::Missing,
+        BranchPullRequest::Missing,
+    ] = &answers[..]
+    else {
+        panic!("{answers:?}");
+    };
+    assert_eq!(attached.number, 7);
+    // A conversation's mentions by number in one request: the seed, and
+    // GitHub's NOT_FOUND for a number with no pull request.
+    let (numbered, failure) =
+        service.view_pull_requests(&key, &[7, 8], Duration::from_secs(30), &cancellation);
+    assert!(failure.is_none(), "{failure:?}");
+    let [
+        NumberedPullRequest::Found(mentioned),
+        NumberedPullRequest::Missing,
+    ] = &numbered[..]
+    else {
+        panic!("{numbered:?}");
+    };
+    assert_eq!(
+        (
+            mentioned.number,
+            mentioned.check_summaries()[0].state.0.as_str()
+        ),
+        (7, "FAILURE")
     );
 }

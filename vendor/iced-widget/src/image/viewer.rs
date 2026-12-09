@@ -406,6 +406,46 @@ impl State {
     pub fn is_cursor_grabbed(&self) -> bool {
         self.cursor_grabbed_at.is_some()
     }
+
+    /// Returns the zoom of the [`State`], relative to the image fitted to
+    /// the [`Viewer`]'s content fit: `1.0` draws it fitted.
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    /// Returns the [`State`] zoomed by `factor` about the center of the
+    /// [`Viewer`], with the result clamped to `min..=max`. `fitted` is the
+    /// image's size at a scale of `1.0` within the viewer's `bounds`. As a
+    /// wheel turn does, the zoom recenters each axis the image no longer
+    /// overflows.
+    pub fn zoomed(
+        self,
+        factor: f32,
+        min: f32,
+        max: f32,
+        fitted: Size,
+        bounds: Size,
+    ) -> Self {
+        let scale = (self.scale * factor).clamp(min, max);
+        let ratio = scale / self.scale;
+        let axis = |offset: f32, fitted: f32, bounds: f32| {
+            if fitted * scale > bounds {
+                offset * ratio
+            } else {
+                0.0
+            }
+        };
+        let offset = Vector::new(
+            axis(self.current_offset.x, fitted.width, bounds.width),
+            axis(self.current_offset.y, fitted.height, bounds.height),
+        );
+        Self {
+            scale,
+            starting_offset: offset,
+            current_offset: offset,
+            cursor_grabbed_at: None,
+        }
+    }
 }
 
 impl<'a, Message, Theme, Renderer, Handle> From<Viewer<Handle>>

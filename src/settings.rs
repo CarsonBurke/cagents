@@ -2161,6 +2161,11 @@ pub struct AppSettings {
     /// [`resume_sessions_after_reboot`].
     #[serde(default)]
     pub resume_sessions_after_reboot: bool,
+    /// Whether commits that agents on this computer make credit cagents as
+    /// co-author. Off by default. The daemon reads it from this file when it
+    /// starts an agent; see [`crate::agent::coauthor`].
+    #[serde(default)]
+    pub credit_cagents_in_commits: bool,
     /// Whether windows look for a new release on their own, at startup and
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
@@ -2325,6 +2330,7 @@ impl Default for AppSettings {
             inspector_show_work: default_inspector_show_work(),
             relaunch_agents_on_upgrade: default_relaunch_agents_on_upgrade(),
             resume_sessions_after_reboot: false,
+            credit_cagents_in_commits: false,
             check_for_updates: default_check_for_updates(),
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
@@ -5890,6 +5896,22 @@ mod tests {
         fs::write(&path, "resume_sessions_after_reboot = true\n[").unwrap();
         assert!(resume_sessions_after_reboot(&path).is_err());
         assert!(resume_sessions_after_reboot(directory.path()).is_err());
+    }
+
+    #[test]
+    fn the_daemon_reads_the_saved_commit_credit_setting() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.toml");
+        let read = || boolean_preference(&path, crate::agent::coauthor::SETTING, false);
+        assert_eq!(read(), Ok(false));
+        save(&path, &AppSettings::default()).unwrap();
+        assert_eq!(read(), Ok(false));
+        let settings = AppSettings {
+            credit_cagents_in_commits: true,
+            ..AppSettings::default()
+        };
+        save(&path, &settings).unwrap();
+        assert_eq!(read(), Ok(true));
     }
 
     /// `cagents daemon boot enable --resume-sessions` changes that one

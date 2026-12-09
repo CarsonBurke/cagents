@@ -3,7 +3,10 @@
 //! The text decides. An image whose reference leaves the draft, by any edit,
 //! leaves the attachments with it and waits here, so that the edit that
 //! brings the reference back (Undo, Redo, or pasting text cut from the
-//! draft) brings the same receipt back, at the place in the tray it left.
+//! draft) brings the same receipt back. A reference typed or pasted back
+//! puts its image between the images whose references surround it in the
+//! text, and Redo of that paste does the same. Undoing the edit that took
+//! it out puts it back beside the attachments it left from.
 //! Nothing is renumbered: the label is the receipt's own.
 //!
 //! A reference is one piece of the draft, not nine characters: the caret
@@ -30,7 +33,44 @@ pub struct Detached {
     /// Where it stood among the attachments the moment it left, after any
     /// image that left before it.
     index: usize,
+    /// The attachments beside it then, `None` at either end. It returns
+    /// beside them while they remain, since a paste may have reordered the
+    /// tray after it left and moved `index`.
+    before: Option<Attachment>,
+    after: Option<Attachment>,
     attachment: Attachment,
+}
+
+impl Detached {
+    fn new(attachments: &[Attachment], index: usize, attachment: Attachment) -> Self {
+        Self {
+            index,
+            before: index
+                .checked_sub(1)
+                .and_then(|before| attachments.get(before))
+                .cloned(),
+            after: attachments.get(index).cloned(),
+            attachment,
+        }
+    }
+
+    /// Where it goes back: after the attachment that stood before it, at the
+    /// start if none did, else before the one that stood after it, else at
+    /// its index.
+    fn place(&self, attachments: &[Attachment]) -> usize {
+        let find = |neighbour: &Attachment| {
+            attachments
+                .iter()
+                .position(|attachment| same(attachment, neighbour))
+        };
+        match &self.before {
+            None => 0,
+            Some(before) => find(before)
+                .map(|before| before + 1)
+                .or_else(|| self.after.as_ref().and_then(find))
+                .unwrap_or_else(|| self.index.min(attachments.len())),
+        }
+    }
 }
 
 /// Most detached images one draft remembers: as many as the undo history
@@ -463,13 +503,13 @@ pub fn reconcile_by(
             && !holds(&attachments[index]);
         if leaves {
             let attachment = attachments.remove(index);
-            detached.push(Detached { index, attachment });
+            detached.push(Detached::new(attachments, index, attachment));
             changed = true;
         } else {
             index += 1;
         }
     }
-    // Each index was read after the images detached before it had gone, so
+    // Each place was read after the images detached before it had gone, so
     // putting them back newest first undoes the removals exactly, whether
     // they left in one edit or over several an undo step joins.
     let mut returning = Vec::new();
@@ -486,15 +526,15 @@ pub fn reconcile_by(
         !back
     });
     let mut refused = Vec::new();
+    let mut restored = Vec::new();
     for entry in returning.into_iter().rev() {
-        let id = entry
-            .attachment
-            .reference
-            .as_ref()
-            .map(|reference| reference.id);
+        let Some(reference) = entry.attachment.reference.as_ref() else {
+            continue;
+        };
+        let id = reference.id;
         if attachments
             .iter()
-            .any(|attachment| attachment.reference.as_ref().map(|r| r.id) == id)
+            .any(|attachment| attachment.reference.as_ref().is_some_and(|r| r.id == id))
         {
             continue;
         }
@@ -502,7 +542,8 @@ pub fn reconcile_by(
             refused.push(entry);
             continue;
         }
-        attachments.insert(entry.index.min(attachments.len()), entry.attachment);
+        attachments.insert(entry.place(attachments), entry.attachment);
+        restored.push(id);
         changed = true;
     }
     let refused = refused
@@ -517,7 +558,83 @@ pub fn reconcile_by(
     if detached.len() > MAX_DETACHED {
         detached.drain(..detached.len() - MAX_DETACHED);
     }
-    Reconciled { changed, refused }
+    Reconciled {
+        changed,
+        refused,
+        restored,
+    }
+}
+
+/// Where an image returns to the tray when an edit brings its reference back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayPlace {
+    /// Undo of the edit that took it out: beside the attachments it left
+    /// from.
+    Saved,
+    /// Any other edit, Redo included: before the first image whose
+    /// reference the text names after its own.
+    BesideReferences,
+}
+
+/// Places the images an edit just restored, which [`reconcile_by`] put back
+/// at their saved places, as `place` says. The other attachments keep their
+/// order.
+pub fn place_restored(
+    content: &Content,
+    attachments: &mut Vec<Attachment>,
+    restored: &[uuid::Uuid],
+    place: TrayPlace,
+) {
+    if restored.is_empty() || place == TrayPlace::Saved {
+        return;
+    }
+    let live = live_numbers(attachments);
+    let mut positions = HashMap::with_capacity(live.len());
+    for line in 0..content.line_count() {
+        content.with_line(line, |line| {
+            for (_, number) in numbered_spans(&line.text) {
+                if live.contains(&number) {
+                    let next = positions.len();
+                    positions.entry(number).or_insert(next);
+                }
+            }
+        });
+        if positions.len() == live.len() {
+            break;
+        }
+    }
+    let position = |attachment: &Attachment| {
+        positions
+            .get(&attachment.reference.as_ref()?.number)
+            .copied()
+    };
+    let mut moving = Vec::with_capacity(restored.len());
+    for (original, attachment) in std::mem::take(attachments).into_iter().enumerate() {
+        if attachment
+            .reference
+            .as_ref()
+            .is_some_and(|reference| restored.contains(&reference.id))
+            && let Some(order) = position(&attachment)
+        {
+            moving.push((order, original, attachment));
+        } else {
+            attachments.push(attachment);
+        }
+    }
+    moving.sort_by_key(|(order, _, _)| *order);
+    for (order, original, attachment) in moving {
+        let index = attachments
+            .iter()
+            .position(|other| position(other).is_some_and(|later| later > order))
+            .or_else(|| {
+                attachments
+                    .iter()
+                    .rposition(|other| position(other).is_some())
+                    .map(|earlier| earlier + 1)
+            })
+            .unwrap_or(original.min(attachments.len()));
+        attachments.insert(index, attachment);
+    }
 }
 
 /// Keeps `refused` images, whose references the draft holds as text, as
@@ -534,10 +651,7 @@ pub fn wait(
             .iter()
             .any(|entry| id(&entry.attachment) == id(&attachment))
         {
-            detached.push(Detached {
-                index: attachments.len(),
-                attachment,
-            });
+            detached.push(Detached::new(attachments, attachments.len(), attachment));
         }
     }
     if detached.len() > MAX_DETACHED {
@@ -553,6 +667,8 @@ pub struct Reconciled {
     /// The labels of images whose references this edit brought back while
     /// the draft was full, in the order they were detached.
     pub refused: Vec<String>,
+    /// The images the edit brought back to the tray.
+    pub restored: Vec<uuid::Uuid>,
 }
 
 /// Forgets detached copies of images the draft holds again by other means.
@@ -593,10 +709,8 @@ pub type History = crate::editor_history::History<Removed>;
 /// Takes the `index`th attachment off the draft, as an undo step's effect.
 pub fn remove(attachments: &mut Vec<Attachment>, index: usize) -> Option<Removed> {
     (index < attachments.len()).then(|| {
-        Removed(Detached {
-            index,
-            attachment: attachments.remove(index),
-        })
+        let attachment = attachments.remove(index);
+        Removed(Detached::new(attachments, index, attachment))
     })
 }
 
@@ -673,7 +787,7 @@ impl EditBuffer<Removed> for Draft<'_> {
                 self.refused.push(entry.attachment.label());
             }
             (true, None) => {
-                let index = entry.index.min(self.attachments.len());
+                let index = entry.place(self.attachments);
                 self.attachments.insert(index, entry.attachment.clone());
                 self.changed = true;
             }
@@ -843,6 +957,32 @@ mod tests {
     }
 
     #[test]
+    fn a_returning_image_follows_its_neighbour_after_the_tray_was_reordered() {
+        attachment_assets::with_test_image(|first| {
+            let second = attachment_assets::test_image("second.png");
+            let third = attachment_assets::test_image("third.png");
+            let token = |a: &Attachment| a.reference.as_ref().unwrap().token();
+            let full = format!("{} {} {}", token(&first), token(&second), token(&third));
+            let without = format!("{} {}", token(&first), token(&third));
+            let mut attachments = vec![first.clone(), second.clone(), third.clone()];
+            let mut detached = Vec::new();
+            let before = inline(&full, &attachments);
+            reconcile(
+                &without,
+                &before,
+                &mut attachments,
+                &mut detached,
+                usize::MAX,
+            );
+            // Something else reorders the tray while the second image is out.
+            attachments.reverse();
+            let before = inline(&without, &attachments);
+            reconcile(&full, &before, &mut attachments, &mut detached, usize::MAX);
+            assert_eq!(ids(&attachments), ids(&[third, first, second]));
+        });
+    }
+
+    #[test]
     fn a_long_draft_with_many_images_detaches_only_the_reference_it_lost() {
         attachment_assets::with_test_image(|first| {
             let mut all = vec![first];
@@ -918,6 +1058,7 @@ mod tests {
                 Reconciled {
                     changed: false,
                     refused: vec![second.label()],
+                    restored: Vec::new(),
                 }
             );
             assert_eq!(attachments, [first.clone(), third.clone()]);

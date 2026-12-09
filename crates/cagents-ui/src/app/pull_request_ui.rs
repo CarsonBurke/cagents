@@ -8,6 +8,9 @@
 use super::*;
 
 mod conversation;
+mod memory;
+
+pub(super) use memory::{Memory as PullRequestMemory, names_pull_requests};
 
 pub(super) use conversation::{Phase as WorkPhase, WorkKey};
 // The inspected conversation's chats label their links from the same list.
@@ -25,25 +28,87 @@ pub enum Action {
         url: Url,
     },
     /// Show this work's changes and files in `card`'s inspector.
-    Choose { card: CardId, key: WorkKey },
+    Choose {
+        card: CardId,
+        key: WorkKey,
+    },
     /// Open one check's details page.
     OpenCheck(Url),
     /// Open a listed pull request in the browser.
     OpenInBrowser(Url),
     /// Show this work's changes in `card`'s inspector, from its row's menu.
-    ShowChanges { card: CardId, key: WorkKey },
+    ShowChanges {
+        card: CardId,
+        key: WorkKey,
+    },
     /// Put a row's link, branch or path on the clipboard.
-    Copy { text: String, notice: String },
+    Copy {
+        text: String,
+        notice: String,
+    },
     /// Open a row's worktree in the file manager, or in a device window,
     /// in the device's files.
     OpenFolder(PathBuf),
     /// Open the page of the candidate filed from a row's worktree.
     OpenCandidate(crate::candidates::CandidateId),
+    /// What the store held of the conversations' lists, read after the
+    /// first frame.
+    MemoryLoaded(Result<memory::Loaded, memory::StoreFailure>),
+    /// Save the conversations' lists remembered since the last save.
+    SaveMemory,
+    MemorySaved(memory::Saved),
+}
+
+/// The list a chat of `conversation` labels from: the inspector's while it
+/// names the conversation's pull requests, as remembered when its rows
+/// GitHub couldn't be read for keep what was remembered of them; otherwise
+/// the newer of the one the chat already took and the one remembered, so a
+/// list that names nothing yet, or an older one, never takes labels away;
+/// otherwise the inspector's.
+///
+/// A list read in full that names nothing, as when the conversation's only
+/// references slide out of a partial read, doesn't clear labels either: the
+/// daemon reports such a list just as it does one for a conversation that
+/// has no ID yet, so the two can't be told apart until it says which (#7287).
+pub(super) fn labelling_list(
+    inspector: Option<&Arc<crate::work::ConversationPullRequests>>,
+    taken: &cagents_ui_transcript::chat_ui::pull_request_links::Inspected,
+    conversation: TerminalId,
+    remembered: Option<&memory::Remembered>,
+) -> Option<Arc<crate::work::ConversationPullRequests>> {
+    let taken = taken
+        .list()
+        .filter(|list| taken.conversation() == Some(conversation) && names_pull_requests(list));
+    if let Some(listed) = inspector.filter(|list| names_pull_requests(list)) {
+        // `Memory::remember` took this list first, filling those rows.
+        let filled = remembered.filter(|remembered| {
+            remembered.listed_at == listed.generated_at_unix_ms
+                && listed
+                    .pull_requests
+                    .iter()
+                    .any(|row| row.pull_request.is_none())
+        });
+        return Some(filled.map_or_else(|| listed.clone(), |held| held.with_unread(listed, taken)));
+    }
+    match (taken, remembered) {
+        (Some(taken), Some(remembered)) if remembered.listed_at > taken.generated_at_unix_ms => {
+            Some(remembered.list.clone())
+        }
+        (Some(taken), _) => Some(taken.clone()),
+        (None, Some(remembered)) => Some(remembered.list.clone()),
+        (None, None) => inspector.cloned(),
+    }
 }
 
 impl Action {
     pub(super) fn allowed_while_modal(&self) -> bool {
-        matches!(self, Self::Conversation(..))
+        matches!(
+            self,
+            Self::Conversation(..)
+                | Self::MemoryLoaded(..)
+                | Self::SaveMemory
+                | Self::MemorySaved(..)
+        )
     }
 }
 
@@ -216,14 +281,27 @@ impl Cagents {
                 }
                 // The conversation's chat labels its links from the same list
                 // rather than watching it a second time.
+                let mut remembered = Task::none();
                 if let ConversationWatch::Listed { conversation, .. } = watch {
+                    // Its chats label from the same list after a restart,
+                    // until an inspector lists it again. Remembered first,
+                    // so the chats label once, from both.
+                    if let Some(list) = self.pull_request_inspector.conversation_list(conversation)
+                        && self.pull_request_memory.remember(conversation, list)
+                    {
+                        remembered = self.pull_request_memory.save_soon();
+                    }
                     self.label_chat_pull_request_links(conversation);
                 }
                 self.place_inspected_work();
                 // Its Work rows link to the candidates filed from their
                 // worktrees.
-                self.freshen_candidates()
+                Task::batch([remembered, self.freshen_candidates()])
             }
+            Action::MemoryLoaded(Ok(loaded)) => self.pull_request_memory.loaded(loaded),
+            Action::MemoryLoaded(Err(failure)) => self.pull_request_memory.load_failed(failure),
+            Action::SaveMemory => self.pull_request_memory.save(),
+            Action::MemorySaved(saved) => self.pull_request_memory.saved(saved),
             Action::Choose { card, key } => self.show_work(card, key, true),
             Action::ShowChanges { card, key } => {
                 let show = self.show_work(card, key, false);
@@ -1219,6 +1297,7 @@ mod tests {
             }),
             pull_request,
             last_activity_unix_ms: None,
+            head_comparison: None,
         }
     }
 
@@ -1409,6 +1488,7 @@ mod workload {
             diff: None,
             pull_request,
             last_activity_unix_ms: None,
+            head_comparison: None,
         };
         let rows: Vec<(u64, Relation)> = (1..=4)
             .map(|number| (number, Relation::Pushed))

@@ -95,10 +95,7 @@ pub(super) const TERMINAL_MOVED: &str = "this shared terminal continues under an
 /// conversation. Recovery preserves that terminal, so Retry cannot help.
 pub(super) const TERMINAL_SUPERSEDED: &str =
     "another live terminal holds this shared terminal's work";
-/// The daemon is still restoring the terminals it adopted after a restart, so
-/// it refuses ordinary requests and its listing can't show this one is gone.
-pub(super) const TERMINALS_RESTORING: &str =
-    "the daemon is still restoring terminals after its restart";
+pub(super) use crate::terminal::recovery::TERMINALS_RESTORING;
 /// What applies to a terminal the daemon does not list. This asks the questions
 /// Retry's reconciliation asks, so what the pane says is what Retry will do.
 pub(super) fn missing_terminal_message(
@@ -181,7 +178,7 @@ fn retry_after_restoring_picker(provider: &str) -> String {
 const RETRY_SHELL: &str = "Retry starts a new shell in this pane.";
 /// Retry would refuse to start anything, so the pane disables it. The disabled
 /// Retry's accessible description repeats this.
-pub(super) const RETRY_UNAVAILABLE: &str = "cagents can't restart this agent. Its saved command may reopen a conversation the agent has since left, and cagents can't open the agent's conversation picker instead. Open a new terminal to keep working.";
+pub(super) use crate::terminal::recovery::RETRY_UNAVAILABLE;
 /// The title of a new terminal's pane when the terminal didn't open, naming
 /// the device it was to run on.
 pub(super) fn creation_title(pane: Option<&str>) -> Cow<'static, str> {
@@ -2270,9 +2267,26 @@ mod tests {
             RETRY_RESUME
         );
     }
-    /// The (enabled, description) of the failure pane's button whose name
-    /// starts with `name`, as assistive technology reads it.
-    fn rendered_button(app: &Cagents, card: CardId, name: &str) -> Option<(bool, Option<String>)> {
+    /// Every button the pane renders, as assistive technology reads it: its
+    /// label, whether it is enabled, and its description.
+    fn rendered_buttons(app: &Cagents, card: CardId) -> Vec<(String, bool, Option<String>)> {
+        rendered_nodes(app, card)
+            .into_iter()
+            .filter(|(role, ..)| *role == iced_accessibility::accesskit::Role::Button)
+            .map(|(_, label, enabled, description)| (label, enabled, description))
+            .collect()
+    }
+    /// Every labelled node the pane renders, as assistive technology reads
+    /// it: its role, label, whether it is enabled, and its description.
+    fn rendered_nodes(
+        app: &Cagents,
+        card: CardId,
+    ) -> Vec<(
+        iced_accessibility::accesskit::Role,
+        String,
+        bool,
+        Option<String>,
+    )> {
         use cosmic::iced::Size;
         use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
         let renderer = crate::app::tests::headless_renderer();
@@ -2287,26 +2301,78 @@ mod tests {
             element
                 .as_widget()
                 .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        let retries: Vec<_> = nodes
+        nodes
             .root()
             .iter()
             .chain(nodes.children())
-            .filter(|entry| {
-                entry.node().role() == iced_accessibility::accesskit::Role::Button
-                    && entry
-                        .node()
-                        .label()
-                        .is_some_and(|label| label.starts_with(name))
+            .filter_map(|entry| {
+                let node = entry.node();
+                Some((
+                    node.role(),
+                    node.label()?.to_owned(),
+                    !node.is_disabled(),
+                    node.description().map(str::to_owned),
+                ))
             })
-            .map(|entry| {
-                (
-                    !entry.node().is_disabled(),
-                    entry.node().description().map(str::to_owned),
-                )
-            })
+            .collect()
+    }
+    /// The (enabled, description) of the failure pane's button whose name
+    /// starts with `name`, as assistive technology reads it.
+    fn rendered_button(app: &Cagents, card: CardId, name: &str) -> Option<(bool, Option<String>)> {
+        let retries: Vec<_> = rendered_buttons(app, card)
+            .into_iter()
+            .filter(|(label, ..)| label.starts_with(name))
+            .map(|(_, enabled, description)| (enabled, description))
             .collect();
         assert!(retries.len() <= 1, "one {name} button");
         retries.into_iter().next()
+    }
+    /// A Restart the device refused leaves an ended terminal that failed.
+    /// Its failure view offers Close, the next attempt and the diagnostics,
+    /// so the ended footer under it doesn't offer them again; it still says
+    /// how the process ended.
+    #[test]
+    fn a_refused_restart_of_an_ended_terminal_draws_each_control_once() {
+        let (mut app, card, _) = app_and_session();
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!()
+        };
+        session.continuity = TerminalContinuity::Exited {
+            last_exit: crate::model::TerminalExit {
+                code: Some(3),
+                signal: None,
+                occurred_at_unix_ms: 1,
+            },
+        };
+        app.fail_runtime(card, "The device refused the Retry".into());
+        let buttons: Vec<_> = rendered_buttons(&app, card)
+            .into_iter()
+            .map(|(label, ..)| label)
+            .collect();
+        for label in ["Copy details", "Close"] {
+            assert_eq!(
+                buttons
+                    .iter()
+                    .filter(|button| button.starts_with(label))
+                    .count(),
+                1,
+                "{label} in {buttons:?}"
+            );
+        }
+        assert!(
+            !buttons.iter().any(|button| button == "Restart"),
+            "{buttons:?}"
+        );
+        let labels: Vec<_> = rendered_nodes(&app, card)
+            .into_iter()
+            .map(|(_, label, ..)| label)
+            .collect();
+        assert!(
+            labels
+                .iter()
+                .any(|label| label.contains("exited with code 3")),
+            "the footer still says how the process ended: {labels:?}"
+        );
     }
     #[test]
     fn retry_is_disabled_when_recovery_refuses_to_replay_the_observed_launch() {

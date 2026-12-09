@@ -59,6 +59,9 @@ pub(crate) use launch::{read_ui_launch_handshake, ui_launch_timeout};
 pub use transcript_output::{Arrival, PlacedIn};
 
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long past an outside answer's expiry its sender waits for the
+/// daemon's reply: longer than a session waits to confirm a command.
+const ANSWER_CONFIRMATION: Duration = Duration::from_secs(15);
 /// A complete paged inventory shares this budget, even while every page advances.
 const TERMINAL_LIST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -160,6 +163,10 @@ pub enum ControlError {
     },
     #[error("the daemon closed the connection before responding")]
     ConnectionClosed,
+    /// The request failed before it was written whole, so the daemon never
+    /// read it, let alone acted on it.
+    #[error(transparent)]
+    NotSent(Box<ControlError>),
     #[error("daemon protocol version {actual} is unsupported; expected {PROTOCOL_VERSION}")]
     UnsupportedVersion { actual: u16 },
     #[error("the daemon returned an incomplete session proof")]
@@ -380,6 +387,7 @@ impl From<String> for RequestError {
 }
 
 /// Ends a [`ControlClient`]'s connection from another thread.
+#[derive(Debug)]
 pub struct Hangup(UnixStream);
 
 impl Hangup {
@@ -498,6 +506,9 @@ pub struct ControlClient {
     protocol: u16,
     capabilities: crate::terminal_ipc::capabilities::Capabilities,
     next_request_id: u64,
+    /// How many requests this connection has written whole, so a caller can
+    /// tell a request that failed before the daemon could have read it.
+    requests_written: u64,
     /// Inventory edges that arrived while a correlated response was pending.
     ///
     /// A subscribed connection can be told about a terminal between sending a
@@ -1402,6 +1413,109 @@ impl ControlClient {
                 &response,
             )),
         }
+    }
+
+    /// The person's answer to the pending request `token` names, without
+    /// attaching to its conversation; see
+    /// [`terminal::ipc::named::ChatAnswerPending`]. A daemon that didn't
+    /// negotiate it refuses with `InvalidRequest`; check
+    /// [`Self::answers_pending`] first. A failure before the daemon could
+    /// have read the answer is [`ControlError::NotSent`]: it was not given.
+    pub fn answer_pending(
+        &mut self,
+        chat_id: crate::model::TerminalId,
+        token: String,
+        action: String,
+        answers: Vec<crate::chat::Answer>,
+        expires_at_ms: u64,
+    ) -> Result<(), ControlError> {
+        // The daemon replies once the session confirms the answer, which it
+        // takes until `expires_at_ms`, or once its confirmation wait ends.
+        let waits = Duration::from_millis(
+            expires_at_ms.saturating_sub(crate::chat::now_ms().unwrap_or(expires_at_ms)),
+        )
+        .saturating_add(ANSWER_CONFIRMATION);
+        let written = self.requests_written;
+        // Whether the answer may have been given depends on whether the
+        // daemon could have read it.
+        let unsent = |client: &Self, error: ControlError| {
+            if client.requests_written == written {
+                ControlError::NotSent(Box::new(error))
+            } else {
+                error
+            }
+        };
+        if let Err(error) = self.stream.set_read_timeout(Some(waits)) {
+            return Err(unsent(self, ControlError::Configure(error)));
+        }
+        let request = terminal::ipc::named::ChatAnswerPending {
+            authority: crate::agent_execution::Authority::from_environment(),
+            chat_id: chat_id.as_uuid(),
+            token,
+            action,
+            answers: answers.into_iter().map(Into::into).collect(),
+            expires_at_ms,
+        };
+        match self
+            .request_named(request)
+            .map_err(|error| unsent(self, error))?
+        {
+            Some(terminal::ipc::named::ChatAnswerPendingReply) => Ok(()),
+            None => Err(ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message: "This computer's cagents daemon can't take an answer outside its conversation; update it".into(),
+                retryable: false,
+            }),
+        }
+    }
+
+    /// Whether this daemon takes [`Self::answer_pending`] and tells which
+    /// requests it takes them for, with [`Self::pending_requests`].
+    pub fn answers_pending(&self) -> bool {
+        use terminal::ipc::capabilities::Capability;
+        self.supports(Capability::ChatAnswerPending)
+            && self.supports(Capability::ChatPendingRequests)
+    }
+
+    /// Each waiting session's first pending request, whole, as
+    /// [`terminal::ipc::named::ChatPendingRequests`] reads it; `None` from a
+    /// daemon that didn't negotiate it.
+    pub fn pending_requests(
+        &mut self,
+    ) -> Result<Option<Vec<(crate::model::TerminalId, crate::chat::RequestSummary)>>, ControlError>
+    {
+        self.stream
+            .set_read_timeout(Some(io_timeout()))
+            .map_err(ControlError::Configure)?;
+        let request = terminal::ipc::named::ChatPendingRequests {
+            authority: crate::agent_execution::Authority::default(),
+        };
+        Ok(self.request_named(request)?.map(|reply| {
+            reply
+                .requests
+                .into_iter()
+                .map(terminal::ipc::named::PendingRequestLine::into_summary)
+                .collect()
+        }))
+    }
+
+    /// Tells the daemon that this connection serves the paired phone
+    /// `phone`, and whether it watches its notices; see
+    /// [`terminal::ipc::named::PhoneWatching`]. `false` from a daemon that
+    /// didn't negotiate it, which wakes the phone regardless.
+    pub fn report_phone_watching(
+        &mut self,
+        phone: &str,
+        watching: bool,
+    ) -> Result<bool, ControlError> {
+        self.stream
+            .set_read_timeout(Some(io_timeout()))
+            .map_err(ControlError::Configure)?;
+        let request = terminal::ipc::named::PhoneWatching {
+            phone: phone.to_owned(),
+            watching,
+        };
+        Ok(self.request_named(request)?.is_some())
     }
 
     pub fn acknowledge_notification(&mut self, id: uuid::Uuid) -> Result<(), ControlError> {
@@ -3518,6 +3632,7 @@ impl ControlClient {
         } else {
             write_frame_for(self.protocol, &mut self.stream, &envelope)?;
         }
+        self.requests_written += 1;
         if let Some(attachment) = self.attachment.take() {
             crate::descriptor_frame::send_json_with_fds_until(
                 &self.stream,

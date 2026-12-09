@@ -24,6 +24,12 @@ fn main() {
         println!("cargo:rustc-link-arg-bin=cagents-ui=-Xlinker");
         println!("cargo:rustc-link-arg-bin=cagents-ui={}", map.display());
     }
+    // The UI trace says when the application's own crates are unoptimized,
+    // as `dev-runtime` leaves them, since its timings are inflated then.
+    println!(
+        "cargo:rustc-env=CAGENTS_UI_OPT_LEVEL={}",
+        std::env::var("OPT_LEVEL").expect("cargo sets OPT_LEVEL")
+    );
     println!("cargo:rerun-if-env-changed=CAGENTS_CHECKOUT_ROOT");
     println!("cargo:rerun-if-env-changed=CAGENTS_BUILD_METADATA_SUPPLIED");
     if std::env::var_os("CAGENTS_BUILD_METADATA_SUPPLIED").is_some_and(|value| value == "1") {

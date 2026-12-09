@@ -1709,10 +1709,9 @@ impl Cagents {
                         pressed: false,
                     }),
                 ));
-            row.push(if let Some(reason) = wait_reason {
-                crate::interaction::disabled_tooltip(hand_over.description(reason), reason)
-            } else {
-                hand_over.into()
+            row.push(match wait_reason {
+                Some(reason) => hand_over.disabled_reason(reason).into(),
+                None => hand_over.into(),
             });
         }
         Some(

@@ -237,6 +237,7 @@ fn the_note_reads_as_the_reviewers_decision_in_the_transcript() {
         reason: "The task runs tests.".into(),
         at_ms: 5,
         reviewer: None,
+        summary: String::new(),
     };
     let item = note(&decision);
     assert_eq!(item.role, chat::Role::System);
@@ -389,6 +390,7 @@ fn the_excerpt_keeps_the_latest_conversation_without_reasoning_or_notes() {
         reason: "ok".into(),
         at_ms: 0,
         reviewer: None,
+        summary: String::new(),
     })));
     items.push(text(
         "last",

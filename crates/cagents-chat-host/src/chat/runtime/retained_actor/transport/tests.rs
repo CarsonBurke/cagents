@@ -2520,6 +2520,100 @@ fn conditional_idle_close_refuses_stale_or_preserved_attachment_without_stopping
 }
 
 #[test]
+fn conditional_idle_close_keeps_provider_owned_queued_input() {
+    let fixture = resident_fixture();
+    let actor = &fixture.server.actor;
+    let generation = {
+        let mut state = actor.0.state.lock().unwrap();
+        state.queued_messages.push(chat::QueuedMessage {
+            id: "queued".into(),
+            text: "Send when ready".into(),
+            editable: true,
+            delivery: chat::QueueDelivery::NextTurn,
+            attachments: Vec::new(),
+        });
+        state.generation
+    };
+    let refused = actor
+        .try_stop_if_idle(generation, DetachedWork::Spare)
+        .unwrap_err();
+    assert!(refused.contains("queued messages"), "{refused}");
+    assert!(!actor.is_completed());
+}
+
+#[test]
+fn retirement_refusal_leaves_provider_and_generation_unchanged() {
+    let mut fixture = resident_fixture();
+    let server = &mut fixture.server;
+    let request = |server: &Server, generation, expires_at| Invocation {
+        proof: server.proof.clone(),
+        epoch: Some(server.epoch),
+        method: "try_retire_idle_provider".into(),
+        args: json!([generation, true, expires_at]),
+    };
+    let generation = server.actor.snapshot(None).unwrap().generation;
+    let expired = crate::process::clock::since_boot().unwrap();
+    let reply = server.invoke(request(server, generation, expired)).unwrap();
+    assert!(matches!(
+        serde_json::from_value::<ConditionalClosePublication>(reply).unwrap(),
+        ConditionalClosePublication::Changed
+    ));
+    assert_eq!(server.actor.snapshot(None).unwrap().generation, generation);
+
+    // Only the actor sees this queue at the point of close admission.
+    server
+        .actor
+        .0
+        .state
+        .lock()
+        .unwrap()
+        .queued_messages
+        .push(chat::QueuedMessage {
+            id: "queued".into(),
+            text: "Send when ready".into(),
+            editable: true,
+            delivery: chat::QueueDelivery::NextTurn,
+            attachments: Vec::new(),
+        });
+    let reply = server
+        .invoke(request(
+            server,
+            generation,
+            expired + Duration::from_secs(5),
+        ))
+        .unwrap();
+    assert!(matches!(
+        serde_json::from_value::<ConditionalClosePublication>(reply).unwrap(),
+        ConditionalClosePublication::Changed
+    ));
+    assert_eq!(server.actor.snapshot(None).unwrap().generation, generation);
+    assert!(!server.actor.is_completed());
+    assert!(!server.resident().unwrap().provider_parked);
+}
+
+#[test]
+fn retirement_is_visible_when_close_publication_is_missing() {
+    let fixture = resident_fixture();
+    let actor = &fixture.server.actor;
+    let generation = actor.snapshot(None).unwrap().generation;
+    let expires_at = crate::process::clock::since_boot().unwrap() + TIMEOUT;
+    assert!(
+        actor
+            .claim_idle_close(
+                generation,
+                IdleClose::Retirement {
+                    detached: DetachedWork::Spare,
+                    expires_at,
+                },
+            )
+            .unwrap()
+    );
+    actor.close().unwrap();
+    assert!(fixture.server.closed_snapshot.is_none());
+    assert!(fixture.server.resident().unwrap().provider_parked);
+}
+
+#[test]
 fn commit_alias_capacity_refuses_before_installation_or_lineage_mutation() {
     for byte_capacity in [false, true] {
         let mut fixture = resident_fixture();
@@ -4423,4 +4517,51 @@ fn a_helper_from_before_courier_steers_reads_every_courier_input_it_is_sent() {
             .unwrap()
             .steers_courier
     );
+}
+
+/// The helper sends how its provider reads each pending request, so a
+/// retained conversation offers one-tap answers as a local one does; a
+/// helper that predates sending them offers none.
+#[test]
+fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
+    let choice = |id: &str| chat::Choice {
+        id: id.into(),
+        label: id.into(),
+        description: String::new(),
+    };
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "toolu_1".into(),
+        title: "Claude: Bash".into(),
+        description: "```sh\ncargo test\n```".into(),
+        fields: Vec::new(),
+        actions: vec![choice("allow"), choice("deny")],
+    };
+    let reading = chat::RequestReading {
+        line: Some(chat::ApprovalLine {
+            tool: "Bash".into(),
+            target: chat::ApprovalTarget::Command("cargo test".into()),
+            whole: true,
+        }),
+        answers: std::collections::BTreeMap::from([
+            ("allow".to_string(), chat::PlainAnswer::Allow),
+            ("deny".to_string(), chat::PlainAnswer::Refuse),
+        ]),
+    };
+    let mut resident = RemoteActor::fixture().state().as_ref().clone();
+    resident.requests = vec![request.clone()];
+    resident.request_readings =
+        std::collections::BTreeMap::from([(request.id.clone(), reading.clone())]);
+    let sent = serde_json::to_value(&resident).unwrap();
+    let received: Resident = serde_json::from_value(sent.clone()).unwrap();
+    assert_eq!(received.request_readings.get("toolu_1"), Some(&reading));
+    let summary = request
+        .summary(None, received.request_readings.get("toolu_1"))
+        .unwrap();
+    assert_eq!(summary.quick.len(), 2);
+
+    let mut old = sent;
+    old.as_object_mut().unwrap().remove("request_readings");
+    let received: Resident = serde_json::from_value(old).unwrap();
+    assert!(received.request_readings.is_empty());
 }

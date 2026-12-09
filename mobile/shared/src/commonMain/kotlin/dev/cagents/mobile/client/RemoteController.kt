@@ -129,7 +129,11 @@ data class RemoteState(
 data class ControllerConfig(
     val clientName: String = "cagents-android",
     val clientVersion: String = "0.1.0",
-    /** How often to check, in the foreground, that the computer still answers. */
+    /**
+     * How often to check, in the foreground, that the computer still answers.
+     * The phone also sends something at least this often, which keeps its
+     * watch alive on the computer; see `mobile.phone_watching.v1`.
+     */
     val pingInterval: Duration = 10.seconds,
     /** How long a check may wait for its answer before the connection counts as gone. */
     val pingTimeout: Duration = 10.seconds,
@@ -681,10 +685,13 @@ class RemoteController(
     private suspend fun keepalive(bridge: BridgeSession, resumes: ReceiveChannel<Unit>) {
         while (true) {
             val checkingOnReturn = if (foreground.value) {
-                // Only once the connection has been quiet a while: what it sends shows it is there.
+                // Once the connection has been quiet a while, since what the
+                // computer sends shows it is there; and once the phone itself
+                // has said nothing for as long, since what it sends tells the
+                // computer it still watches, so it doesn't wake the phone too.
                 var resumed = false
                 while (!resumed) {
-                    val wait = config.pingInterval - bridge.quietFor()
+                    val wait = config.pingInterval - maxOf(bridge.quietFor(), bridge.silentFor())
                     if (!wait.isPositive()) break
                     resumed = withTimeoutOrNull(wait) { resumes.receive() } != null
                 }

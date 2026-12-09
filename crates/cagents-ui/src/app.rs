@@ -25,10 +25,12 @@ mod permission_review_ui;
 use cagents_terminal_client::{HostedTerminalHandle, TerminalSurface};
 use cagents_ui_terminal::TerminalWidget;
 use cagents_ui_transcript::command_text;
+mod computer_wake;
 mod context_sections;
 mod daemon_health_ui;
 mod daemon_recovery;
 mod daemon_stop;
+mod device_copy;
 mod device_github;
 mod device_load_ui;
 mod device_reconnect;
@@ -56,7 +58,9 @@ mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
 mod git_ui;
+mod held_key;
 mod history_ui;
+mod key_filter;
 #[cfg(feature = "latency-harness")]
 mod latency_ui;
 #[cfg(target_os = "macos")]
@@ -103,7 +107,9 @@ mod terminal_end_ui;
 mod terminal_failure;
 #[cfg(test)]
 mod terminal_output_tests;
+mod terminal_rejoin;
 mod terminal_save;
+mod terminal_transfer;
 mod terminal_ui;
 mod update_resume;
 mod update_ui;
@@ -176,7 +182,7 @@ use crate::{
     account::{self, Account},
     design::{self, InspectorLayout, space},
     github::{
-        CreatePullRequestRequest, GitHubAvailability, GitHubError, GitHubRepoKey, GitHubService,
+        CreatePullRequestRequest, GitHubAvailability, GitHubRepoKey, GitHubService,
         PullRequestCreationOutcome,
     },
     inspector::{self, InspectorAction},
@@ -281,7 +287,47 @@ pub struct BrowserFactoryBinding {
 #[derive(Debug, PartialEq, Eq)]
 enum TerminalStartMode {
     Attach(HostSessionProof),
+    AttachRecovered {
+        proof: HostSessionProof,
+        worker: uuid::Uuid,
+        started_here: bool,
+    },
     Spawn(LaunchRecipe),
+}
+
+/// Where a terminal start finds the terminal it attaches, or makes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalStartRoute {
+    /// The exact terminal a shared view's daemon hosts, or the reserved save
+    /// that creates it.
+    Shared,
+    /// The selected device recovers its own saved terminal: its daemon
+    /// checks the loss under its recovery lease and, for a shared pane's
+    /// Retry, launches the replacement from the pane's captured source.
+    Device,
+    /// Reconciled from here. A shared pane's Retry of an ended terminal
+    /// launches the replacement through the capture-checked shared spawn on
+    /// the daemon this window uses, which on a device is the device's.
+    Reconcile,
+}
+
+/// How a start of `session` proceeds: `shared` when it attaches as a shared
+/// pane, `reserved` when it completes a reserved save, and `device` in a
+/// window on another computer.
+fn terminal_start_route(
+    session: &TerminalSession,
+    shared: bool,
+    explicit_retry: bool,
+    reserved: bool,
+    device: bool,
+) -> TerminalStartRoute {
+    if shared && (!explicit_retry || reserved) {
+        TerminalStartRoute::Shared
+    } else if device && session.continuity.live_proof().is_some() {
+        TerminalStartRoute::Device
+    } else {
+        TerminalStartRoute::Reconcile
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,6 +470,9 @@ enum NoticeKey {
     TerminalStart(CardId),
     /// Restoring this card from the window's saved state at startup.
     CardRestore(CardId),
+    /// Sending a pasted image or dropped files to a terminal's device: one
+    /// key per transfer, so the first to finish withdraws only its own.
+    TerminalTransfer(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
     /// A locally closed worktree pane whose shared close can be retried.
@@ -444,6 +493,12 @@ enum NoticeKey {
     ChannelDelete(crate::model::ChannelId),
     /// Opening this device file in this computer's app.
     DeviceFileOpen(uuid::Uuid),
+    /// Saving this copy of a device file, open in this computer's app, back
+    /// to the device.
+    DeviceCopy(uuid::Uuid),
+    /// Opening the image the app stores itself with this digest, read
+    /// from the device, in another app.
+    StoredImageOpen(String),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// Preparing to check out the pull request reviewed in this card.
@@ -1128,8 +1183,8 @@ fn notice_surface_button(severity: NoticeSeverity) -> cosmic::theme::Button {
 
 fn notice_surface_action<'a>(
     severity: NoticeSeverity,
-    label: &'a str,
-    accessible_name: &'a str,
+    label: impl Into<std::borrow::Cow<'a, str>>,
+    accessible_name: impl Into<std::borrow::Cow<'a, str>>,
     id: widget::Id,
     message: Message,
 ) -> Element<'a, Message> {
@@ -2595,7 +2650,9 @@ fn update_workspace_viewport(
         // control the person chose where it is. The workspace's own request
         // would focus the pane's control regardless.
         // Reading a pane moves nothing; the owner answers it before this.
-        WorkspaceViewportEvent::PointerScrolled(_) => (ViewportUpdate::unchanged(), false),
+        WorkspaceViewportEvent::PointerScrolled(_) | WorkspaceViewportEvent::PointerRested(_) => {
+            (ViewportUpdate::unchanged(), false)
+        }
         WorkspaceViewportEvent::PointerEntered(card) => {
             let update = workspace
                 .focus_without_scrolling(card)
@@ -2684,11 +2741,84 @@ pub struct LoadedRepository {
 /// A branch's pull request, and when and as whom it was read.
 type BranchPullRequest = (crate::github::PullRequest, Option<crate::work::Read>);
 type WorktreePrCacheKey = (GitHubRepoKey, GitHubRepoKey, String, String);
-static WORKTREE_PR_CACHE: LazyLock<
-    Mutex<HashMap<WorktreePrCacheKey, (Instant, Option<BranchPullRequest>)>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A branch lookup's answer.
+struct WorktreePrLookup {
+    /// When GitHub answered.
+    answered: Instant,
+    /// When a refresh last needed it.
+    used: Instant,
+    /// The newest change the listing showed, when the lookup was asked, to a
+    /// pull request from the branch at another commit than the checkout's.
+    listed: Option<jiff::Timestamp>,
+    found: Option<BranchPullRequest>,
+}
+static WORKTREE_PR_CACHE: LazyLock<Mutex<HashMap<WorktreePrCacheKey, WorktreePrLookup>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKTREE_PR_LOOKUP_LOCK: Mutex<()> = Mutex::new(());
+/// How many pushes of each branch have been seen, so an answer asked for
+/// before one is not kept as the answer after it.
+static WORKTREE_PR_PUSHES: LazyLock<Mutex<HashMap<(GitHubRepoKey, String), u64>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn worktree_pr_pushes(head_repository: &GitHubRepoKey, branch: &str) -> u64 {
+    WORKTREE_PR_PUSHES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&(head_repository.clone(), branch.to_owned()))
+        .copied()
+        .unwrap_or_default()
+}
+/// How long an open pull request, whose state can still change, or a
+/// branch's lack of one stands when nothing local says otherwise. A new pull
+/// request at the checkout's commit is the newest, so the listing shows it
+/// before a lookup would. A push asks again at once
+/// ([`worktree_pr_pushed`]), as does a change the listing shows to one at
+/// another commit.
 const WORKTREE_PR_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// How long a closed pull request stands: someone may reopen it without a
+/// push, and the listing need not show it.
+const WORKTREE_PR_CLOSED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How long a lookup no refresh needs is kept, such as one for a checkout
+/// that has gone or whose pull request the listing now shows.
+const WORKTREE_PR_UNUSED_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn worktree_pr_merged(lookup: &WorktreePrLookup) -> bool {
+    lookup
+        .found
+        .as_ref()
+        .is_some_and(|(pr, _)| pr.work_state() == crate::work::PullRequestState::Merged)
+}
+
+/// Whether a branch lookup still stands by age. A merged pull request found
+/// at a commit stays that commit's: a later change moves the commit.
+fn worktree_pr_current(lookup: &WorktreePrLookup) -> bool {
+    use crate::work::PullRequestState;
+    let age = lookup.answered.elapsed();
+    match lookup.found.as_ref().map(|(pr, _)| pr.work_state()) {
+        Some(PullRequestState::Merged) => true,
+        Some(PullRequestState::Closed) => age < WORKTREE_PR_CLOSED_TTL,
+        Some(PullRequestState::Open) | None => age < WORKTREE_PR_CACHE_TTL,
+    }
+}
+
+/// A branch was pushed, or its remote-tracking branch otherwise moved:
+/// whatever GitHub said of its pull request may have changed, so its next
+/// refresh asks again. A merged answer stands, being its commit's.
+pub(crate) fn worktree_pr_pushed(head_repository: &GitHubRepoKey, branch: &str) {
+    *WORKTREE_PR_PUSHES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry((head_repository.clone(), branch.to_owned()))
+        .or_default() += 1;
+    WORKTREE_PR_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|(_, head, name, _), lookup| {
+            head != head_repository || name != branch || worktree_pr_merged(lookup)
+        });
+}
 
 /// A historical association is authoritative only for the worktree and local
 /// commit whose ancestry was checked. A reused branch name does not preserve
@@ -2763,7 +2893,7 @@ fn attached_worktree_pull_requests(
     cancellation: &CancellationToken,
 ) -> ArchivedPrRefresh {
     // One repository lookup wave at a time keeps a global refresh from
-    // multiplying the eight gh subprocesses by the number of projects.
+    // asking about a branch again while another project's wave still is.
     let _lookup_guard = WORKTREE_PR_LOOKUP_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -2814,114 +2944,141 @@ fn attached_worktree_pull_requests(
             });
         missing[index].4.push(record.id);
     }
-    if missing.is_empty() {
-        return ArchivedPrRefresh::default();
-    }
-    WORKTREE_PR_CACHE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retain(|_, (at, pr)| {
-            at.elapsed()
-                < if pr.is_some() {
-                    WORKTREE_PR_CACHE_TTL
-                } else {
-                    Duration::from_secs(5 * 60)
-                }
-        });
-    let refresh = Mutex::new(ArchivedPrRefresh::default());
-    std::thread::scope(|scope| {
-        for shard in 0..8 {
-            let missing = &missing;
-            let refresh = &refresh;
-            scope.spawn(move || {
-                for (branch, oid, path, head_repository, ids) in
-                    missing.iter().skip(shard).step_by(8)
-                {
-                    if cancellation.is_cancelled() {
-                        break;
-                    }
-                    let cache_key = (
-                        key.clone(),
-                        head_repository.clone(),
-                        branch.clone(),
-                        oid.clone(),
-                    );
-                    let cached = WORKTREE_PR_CACHE
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(&cache_key)
-                        .filter(|(at, pr)| {
-                            at.elapsed()
-                                < if pr.is_some() {
-                                    WORKTREE_PR_CACHE_TTL
-                                } else {
-                                    Duration::from_secs(5 * 60)
-                                }
-                        })
-                        .map(|(_, pr)| pr.clone());
-                    let reading = crate::github::Reading::start();
-                    let resolved = match cached {
-                        Some(result) => result,
-                        None => match github.resolve_branch_head(
-                            key,
-                            head_repository,
-                            branch,
-                            oid,
-                            cancellation,
-                        ) {
-                            Ok(result) => {
-                                let result = result.filter(|pr| {
-                                    pr.head_ref_oid == *oid
-                                        || pr_head_is_ancestor(path, &pr.head_ref_oid, oid)
-                                });
-                                let result = result.map(|pr| (pr, reading.finish()));
-                                WORKTREE_PR_CACHE
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .insert(cache_key, (Instant::now(), result.clone()));
-                                result
-                            }
-                            Err(GitHubError::AmbiguousBranchHead) => None,
-                            Err(_) => {
-                                refresh
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .unanswered
-                                    .extend(ids.iter().map(|&id| {
-                                        (
-                                            id,
-                                            ArchivedPrLookup {
-                                                source: head_repository.clone(),
-                                                branch: branch.clone(),
-                                                head: oid.clone(),
-                                            },
-                                        )
-                                    }));
-                                continue;
-                            }
-                        },
-                    };
-                    if let Some((pr, read)) = resolved {
-                        refresh
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .associations
-                            .extend(ids.iter().map(|&worktree| ArchivedWorktreePr {
-                                pull_request: pr.clone(),
-                                worktree,
-                                validated_head: oid.clone(),
-                                read,
-                            }));
-                    }
-                }
-            });
-        }
+    let mut cache = WORKTREE_PR_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    // Merged ones never expire, so a lookup goes once no project's refresh
+    // has needed it for a while.
+    cache.retain(|_, lookup| {
+        worktree_pr_current(lookup) && lookup.used.elapsed() < WORKTREE_PR_UNUSED_TTL
     });
-    let mut result = refresh.into_inner().unwrap_or_else(|p| p.into_inner());
-    result
-        .associations
-        .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-    result
+    let mut refresh = ArchivedPrRefresh::default();
+    let mut ask = Vec::new();
+    // The newest change the listing shows to a pull request from each
+    // branch. One at the checkout's commit matched above, so these are at
+    // another commit, or ambiguous.
+    let listed = missing
+        .iter()
+        .map(|(branch, _, _, head_repository, _)| {
+            recent
+                .iter()
+                .filter(|pr| pr.head_ref_name == *branch && pr.belongs_to_head(head_repository))
+                .filter_map(|pr| pr.updated_at.parse::<jiff::Timestamp>().ok())
+                .max()
+        })
+        .collect::<Vec<_>>();
+    for (index, (branch, oid, _, head_repository, ids)) in missing.iter().enumerate() {
+        match cache.get_mut(&(
+            key.clone(),
+            head_repository.clone(),
+            branch.clone(),
+            oid.clone(),
+        )) {
+            // A pull request the listing shows changed since: ask again,
+            // unless the answer is a merged one, which stays its commit's.
+            Some(lookup) if worktree_pr_merged(lookup) || listed[index] <= lookup.listed => {
+                lookup.used = Instant::now();
+                refresh.associate(lookup.found.as_ref(), oid, ids);
+            }
+            _ => ask.push(index),
+        }
+    }
+    drop(cache);
+    if ask.is_empty() {
+        return refresh.sorted();
+    }
+    let heads = ask
+        .iter()
+        .map(|&index| {
+            let (branch, oid, _, head_repository, _) = &missing[index];
+            crate::github::BranchHead {
+                head_repository: head_repository.clone(),
+                branch: branch.clone(),
+                head_oid: oid.clone(),
+            }
+        })
+        .collect::<Vec<_>>();
+    let pushes = heads
+        .iter()
+        .map(|head| worktree_pr_pushes(&head.head_repository, &head.branch))
+        .collect::<Vec<_>>();
+    let reading = crate::github::Reading::start();
+    let answers = github.resolve_branch_heads(key, &heads, cancellation);
+    let read = reading.finish();
+    for ((index, answer), pushes) in ask.into_iter().zip(answers).zip(pushes) {
+        let (branch, oid, path, head_repository, ids) = &missing[index];
+        let found = match answer {
+            crate::github::BranchPullRequest::Found(pr) => (pr.head_ref_oid == *oid
+                || pr_head_is_ancestor(path, &pr.head_ref_oid, oid))
+            .then_some((*pr, read)),
+            crate::github::BranchPullRequest::Missing => None,
+            crate::github::BranchPullRequest::Unanswered => {
+                refresh.unanswered.extend(ids.iter().map(|&id| {
+                    (
+                        id,
+                        ArchivedPrLookup {
+                            source: head_repository.clone(),
+                            branch: branch.clone(),
+                            head: oid.clone(),
+                        },
+                    )
+                }));
+                continue;
+            }
+        };
+        refresh.associate(found.as_ref(), oid, ids);
+        // Pushed while GitHub was answering: the next refresh asks again.
+        if worktree_pr_pushes(head_repository, branch) != pushes {
+            continue;
+        }
+        WORKTREE_PR_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                (
+                    key.clone(),
+                    head_repository.clone(),
+                    branch.clone(),
+                    oid.clone(),
+                ),
+                {
+                    let now = Instant::now();
+                    WorktreePrLookup {
+                        answered: now,
+                        used: now,
+                        listed: listed[index],
+                        found,
+                    }
+                },
+            );
+    }
+    refresh.sorted()
+}
+
+impl ArchivedPrRefresh {
+    /// Proves a found pull request for each checkout at this branch and head.
+    fn associate(
+        &mut self,
+        found: Option<&BranchPullRequest>,
+        head: &str,
+        worktrees: &[crate::model::WorktreeId],
+    ) {
+        let Some((pr, read)) = found else {
+            return;
+        };
+        self.associations
+            .extend(worktrees.iter().map(|&worktree| ArchivedWorktreePr {
+                pull_request: pr.clone(),
+                worktree,
+                validated_head: head.to_owned(),
+                read: *read,
+            }));
+    }
+
+    /// Keeps association selection deterministic.
+    fn sorted(mut self) -> Self {
+        self.associations
+            .sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        self
+    }
 }
 
 fn matching_attached_pr<'a>(
@@ -3067,6 +3224,7 @@ pub struct Startup {
     first_frame_probe: bool,
     bootstrap: Bootstrap,
     window_view: Option<WindowView>,
+    pull_request_memory: pull_request_ui::PullRequestMemory,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3569,6 +3727,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
     match message {
         Message::TerminalFailure(action) => action.is_user_action(),
         Message::SavedTerminal(action) => action.is_user_action(),
+        Message::TerminalTransfer(action) => action.is_user_action(),
         Message::NewTerminal
         | Message::OpenRepository
         | Message::FocusCard(_)
@@ -4025,6 +4184,16 @@ pub enum Message {
         terminal: TerminalId,
         result: Result<RestoredAgentAttachment, String>,
     },
+    /// An attach-only rejoin of a terminal that lost its connection was
+    /// answered (see `terminal_rejoin`).
+    TerminalRejoined {
+        card: CardId,
+        terminal: TerminalId,
+        result: Result<Box<StartedTerminal>, terminal_rejoin::Refused>,
+    },
+    /// The timer armed for this instant to look again for terminals that
+    /// could not reach their daemon fired (see `terminal_rejoin`).
+    TerminalRejoinDue(Instant),
     TerminalHandoffsCommitted {
         result: Result<Vec<(TerminalSession, Result<(), String>)>, String>,
     },
@@ -4331,14 +4500,24 @@ pub enum Message {
     SystemFileOpened {
         name: String,
         in_dialog: bool,
-        result: Result<(), String>,
+        result: Result<file_manager::Opened, String>,
     },
     /// Bytes of a device file being opened here that have arrived, of how
     /// many.
     DeviceFileProgress(uuid::Uuid, u64, u64),
     /// A device file being opened here was copied to this computer, or why
     /// it wasn't.
-    DeviceFileFetched(uuid::Uuid, Result<PathBuf, String>),
+    DeviceFileFetched(uuid::Uuid, Result<file_ui::Fetched, String>),
+    /// A device file's copy, open in this computer's app, changed, or its
+    /// save back to the device came to something.
+    DeviceCopy(device_copy::Event),
+    /// A copy of an image the app stores itself was kept for another app to
+    /// open, or why it wasn't: the image's label and receipt.
+    StoredImageKept {
+        label: String,
+        reference: cagents::chat::ImageReference,
+        result: Result<PathBuf, chat_ui::images::StoredCopyFailure>,
+    },
     FileRevealed(Result<file_manager::RevealOutcome, String>),
     NewBrowser,
     ExternalUrlOpened(Result<(), String>),
@@ -4473,6 +4652,7 @@ pub enum Message {
     FocusAdjacent(crate::workspace::FocusDirection),
     FocusProjectSearch,
     TerminalFind(terminal_ui::Action),
+    TerminalTransfer(terminal_transfer::Action),
     ZoomFont {
         card: CardId,
         delta: i8,
@@ -4537,6 +4717,8 @@ pub enum Message {
     GitUi(git_ui::Action),
     NotificationUi(notification_ui::Action),
     DaemonHealth(crate::daemon_health::State),
+    /// This computer woke after sleeping this long (see `computer_wake`).
+    ComputerWoke(std::time::Duration),
     /// The desktop's text-cursor blink, or `None` once it states none.
     CursorBlink(Option<cosmic::iced::advanced::text::Blink>),
     DaemonHealthUi(daemon_health_ui::Action),
@@ -4548,7 +4730,7 @@ pub enum Message {
     AutomationReceived {
         sequence: u64,
         result: Arc<Result<crate::automations::Response, String>>,
-        host: Option<HostSessionProof>,
+        receipt_source: Option<(CardId, HostSessionProof)>,
     },
     WorkUi(crate::work_ui::Action),
     /// A new reading of this window's device's load.
@@ -5065,6 +5247,10 @@ struct LspInspectorState {
     failure: Option<String>,
     /// The server's current progress report, if it is still working.
     progress: Option<String>,
+    /// The pane is hibernated and its document is closed at the boundary
+    /// while its buffer stays here, so the server can idle out. Hydrating
+    /// the pane reopens the buffer as it is then.
+    dormant: bool,
 }
 
 impl LspInspectorState {
@@ -5124,6 +5310,14 @@ struct HoverFocus {
     /// A field outside the strip, such as sidebar search, kept the keyboard
     /// when the pointer entered, so typing goes there rather than the pane.
     keyboard_outside: bool,
+    /// The pointer stayed on the pane for [`workspace_widget::HOVER_REST`]:
+    /// it stopped there to read rather than passing over it, so the pane is
+    /// where the person was when they leave by a shortcut. It is still not
+    /// chosen: it is not read, nor where a new pane opens.
+    rested: bool,
+    /// The pane to come back to while the pointer only passes over this one:
+    /// the last one chosen or rested on.
+    remembered: Option<CardId>,
 }
 
 pub struct Cagents {
@@ -5204,6 +5398,14 @@ pub struct Cagents {
     /// was focused, which takes the keyboard once it is; see
     /// [`Cagents::focus_pane_keyboard`].
     keyboard_owed: Option<CardId>,
+    /// Whether a surface, such as an account popover or the image dialog,
+    /// has just answered an Escape on its own, so the key reaching the
+    /// window after is spent rather than answered a second time.
+    escape_answered: bool,
+    /// The key last pressed and the surface that acted on it, so the
+    /// window's own handlers refuse the repeats of a press that reached
+    /// another surface; see [`held_key`].
+    held_key: held_key::HeldKey,
     /// The pane focus-follows-mouse gave focus to, and the pane the person
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     hover_focus: Option<HoverFocus>,
@@ -5317,6 +5519,12 @@ pub struct Cagents {
     system_url_opener: file_manager::SystemUrlOpener,
     /// Device files being copied here to open in this computer's apps.
     device_file_opens: HashMap<uuid::Uuid, file_ui::DeviceFileOpen>,
+    /// Device files open in this computer's app whose saves go back to the
+    /// device.
+    device_copies: HashMap<uuid::Uuid, device_copy::EditedCopy>,
+    /// Images the app stores itself being copied for another app, by
+    /// digest, with the progress notice of one read from the device.
+    stored_image_opens: HashMap<String, Option<TransientNotice>>,
     /// Compositor scale, before the user's interface scale multiplier.
     window_scale_factor: f32,
     /// Starts at an estimate, because the pane density and the strip's viewport
@@ -5373,6 +5581,9 @@ pub struct Cagents {
     automation_approval: automation_approval::State,
     chrome_ui: chrome_ui::State,
     pull_request_inspector: pull_request_ui::State,
+    /// What each conversation's pull requests were last listed as, which
+    /// labels its chats until an inspector lists it again.
+    pull_request_memory: pull_request_ui::PullRequestMemory,
     sidebar_state: SidebarState,
     active_workspace: Option<PathBuf>,
     read_only_history_workspace: Option<PathBuf>,
@@ -5442,6 +5653,9 @@ pub struct Cagents {
     /// must not start again.
     proven_gone_cards: HashSet<CardId>,
     uncertain_terminal_proofs: HashMap<CardId, HostSessionProof>,
+    /// Terminals waiting to rejoin what the daemon still hosts, and those
+    /// rejoining now (see `terminal_rejoin`).
+    rejoining_terminals: terminal_rejoin::Rejoins,
     terminal_recovery_attempts: HashSet<TerminalId>,
     /// Restored ended terminals whose final screen the daemon was asked for.
     retained_outputs: HashMap<TerminalId, terminal_end_ui::RetainedOutput>,
@@ -5706,6 +5920,7 @@ impl Cagents {
                 first_frame_probe,
                 bootstrap: Self::fixture_bootstrap(),
                 window_view: None,
+                pull_request_memory: Default::default(),
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
@@ -5733,10 +5948,17 @@ impl Cagents {
                 None
             }
         };
+        // A window that keeps no state records nothing for the others.
+        let pull_request_memory = if bootstrap.session.is_some() {
+            pull_request_ui::PullRequestMemory::opening()
+        } else {
+            Default::default()
+        };
         Ok(Startup {
             first_frame_probe,
             bootstrap,
             window_view,
+            pull_request_memory,
         })
     }
 
@@ -6137,6 +6359,13 @@ impl Cagents {
         let shared = self.attaches_as_shared(card);
         let reserved = reservation.is_some();
         let shared_retry = self.pane_is_shared(card) && explicit_retry && !reserved;
+        let route = terminal_start_route(
+            &session,
+            shared,
+            explicit_retry,
+            reserved,
+            crate::device::is_remote(),
+        );
         let terminal = if shared_retry && session.continuity.live_proof().is_none() {
             session.predecessor.unwrap_or(session.id)
         } else {
@@ -6172,7 +6401,7 @@ impl Cagents {
                 };
                 let mut created = false;
                 let mut save_failure = None;
-                let (recovered, mode) = if shared && (!explicit_retry || reserved) {
+                let (recovered, mode) = if route == TerminalStartRoute::Shared {
                     let crate::terminal::ReadyDaemon { socket, mut client } =
                         crate::terminal::connect_ready_daemon()
                             .map_err(|error| error.to_string())?;
@@ -6197,6 +6426,17 @@ impl Cagents {
                     };
                     let hosted = hosted.ok_or(SHARED_TERMINAL_DISCONNECTED)?;
                     shared_terminal_attachment(hosted.session, client.proof().clone(), socket)
+                } else if route == TerminalStartRoute::Device {
+                    let requested = intent != TerminalStartIntent::Background;
+                    recover_device_terminal(
+                        session,
+                        requested.then(|| crate::terminal_ipc::named::TerminalRecoveryOpen {
+                            explicit_retry,
+                            options: config.clone().into(),
+                            capture: retry_source.clone().map(Box::new),
+                        }),
+                    )?
+                    .ok_or("The device no longer hosts this terminal. Reconnect it to continue.")?
                 } else {
                     recover_terminal(session, explicit_retry)?
                 };
@@ -7860,7 +8100,18 @@ impl Cagents {
         let load = repository_task(runtime.initial_load(card));
         self.cards
             .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        self.hold_repository_pane(card);
         load
+    }
+
+    /// Hands an attached repository pane to the lifecycle, which decides when
+    /// it has been hidden long enough to release its language server. It has
+    /// no engine to start, so it takes no hot slot from panes that do.
+    fn hold_repository_pane(&mut self, card: CardId) {
+        let exposure = self.exposure(card);
+        self.set_presence(card, exposure, Residency::Hot);
+        self.lifecycle
+            .register_unbudgeted(card, exposure, Residency::Hot, Instant::now());
     }
 
     fn attach_pull_request_pane(
@@ -10662,18 +10913,39 @@ impl Cagents {
             WorkspaceViewportEvent::PointerEntered(card)
                 if self.workspace.focused() == Some(card) && previous != Some(card) =>
             {
-                let explicit = match self.hover_focus {
-                    Some(hover) if Some(hover.card) == previous => hover.explicit,
-                    _ => previous,
+                let (explicit, remembered) = match self.hover_focus {
+                    Some(hover) if Some(hover.card) == previous => (
+                        hover.explicit,
+                        if hover.rested {
+                            previous
+                        } else {
+                            hover.remembered
+                        },
+                    ),
+                    _ => (previous, previous),
                 };
                 // Coming back to the pane last chosen leaves it chosen.
                 self.hover_focus = (explicit != Some(card)).then_some(HoverFocus {
                     card,
                     explicit,
                     keyboard_outside: false,
+                    rested: false,
+                    remembered,
                 });
             }
             WorkspaceViewportEvent::PointerFocused { .. } => self.hover_focus = None,
+            // Parking the pointer on a pane while typing elsewhere, such
+            // as in sidebar search, is not stopping there to read it.
+            WorkspaceViewportEvent::PointerRested(card) => {
+                let focused = self.workspace.focused();
+                if let Some(hover) = &mut self.hover_focus
+                    && hover.card == card
+                    && focused == Some(card)
+                    && !hover.keyboard_outside
+                {
+                    hover.rested = true;
+                }
+            }
             _ => {}
         }
     }
@@ -10682,6 +10954,19 @@ impl Cagents {
     /// it. Such a pane is neither where a new pane opens nor read.
     fn hover_focused(&self, card: CardId) -> bool {
         self.hover_focus.is_some_and(|hover| hover.card == card)
+    }
+
+    /// The pane whose rest would change what is remembered: the one holding
+    /// focus only because the pointer entered it, while the keyboard is in
+    /// it and it has not been rested on yet.
+    fn rest_wanted(&self) -> Option<CardId> {
+        self.hover_focus
+            .filter(|hover| {
+                !hover.rested
+                    && !hover.keyboard_outside
+                    && self.workspace.focused() == Some(hover.card)
+            })
+            .map(|hover| hover.card)
     }
 
     /// The pane a new pane opens after when nothing more specific opened it:
@@ -10695,6 +10980,30 @@ impl Cagents {
         }
     }
 
+    /// The pane to come back to in the strip shown now: the one last
+    /// clicked, typed in, focused by a command or rested on. A pane the
+    /// pointer only crossed, such as on its way to the sidebar, is not where
+    /// the person was. The focused pane stands in for a chosen one that is
+    /// closing or has been scrolled out of sight, provided the window still
+    /// holds it open. The strip can retain focus on a pane already closed
+    /// in the durable state.
+    pub(super) fn remembered_focus(&self) -> Option<CardId> {
+        let focused = self.workspace.focused();
+        let is_open = |&card: &CardId| {
+            self.card_state(card)
+                .is_some_and(|state| state.existence.is_open())
+        };
+        self.hover_focus
+            .filter(|hover| Some(hover.card) == focused && !hover.rested)
+            .and_then(|hover| hover.remembered)
+            .filter(|&card| {
+                self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    && !self.closes_out_of_sight(card)
+            })
+            .filter(is_open)
+            .or_else(|| focused.filter(is_open))
+    }
+
     /// Answers a key, with the projection its answer needs. A key that
     /// does something projects everything, as the rest of `update` does:
     /// what it did may move the focus, close a surface or change what any
@@ -10704,6 +11013,24 @@ impl Cagents {
     /// palette's own field answers, a step with nowhere to go. Typing
     /// reaches those at input rate.
     fn key_event(&mut self, event: keyboard::Event, captured: bool) -> (Task<Message>, Projection) {
+        self.held_key.note(&event);
+        // The palette's search field marks the Enter it answers just before
+        // that press arrives here; whatever answers the press spends the
+        // mark, so no later Enter, such as a focused row's, inherits it.
+        let palette_field_entered = matches!(
+            event,
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                ..
+            }
+        ) && self.palette.take_query_entered();
+        // A surface answered this Escape before the window saw it: running
+        // the chain too would answer it twice, such as by closing the menu
+        // whose question an account popover withdrew, or the Files dialog
+        // the image viewer just closed back to.
+        if std::mem::take(&mut self.escape_answered) && is_escape_press(&event) {
+            return (Task::none(), Projection::Unchanged);
+        }
         // An open page menu has every key until it closes.
         #[cfg(feature = "integrated-browser")]
         if let Some(task) = self.browser_menu_key(&event) {
@@ -10756,25 +11083,21 @@ impl Cagents {
         }
         if self.note_typing(&event) {
             let read = self.acknowledge_active_pane();
-            let (task, _) = self.answer_key(event, captured);
+            let (task, _) = self.answer_key(event, captured, palette_field_entered);
             return (Task::batch([read, task]), Projection::Full);
         }
-        self.answer_key(event, captured)
+        self.answer_key(event, captured, palette_field_entered)
     }
 
     /// Answers a key that no dialog took first; see [`Self::key_event`].
+    /// `palette_field_entered` when the widget that captured it was the
+    /// palette's search field, which leaves Enter to the palette.
     fn answer_key(
         &mut self,
         event: keyboard::Event,
         captured: bool,
+        palette_field_entered: bool,
     ) -> (Task<Message>, Projection) {
-        // An account popover's surface answered this Escape before the
-        // window saw it: running the chain too would answer it twice, such
-        // as by closing the menu whose question it withdrew, or cancelling
-        // a rename beneath it.
-        if std::mem::take(&mut self.account_ui.escape_answered) && is_escape_press(&event) {
-            return (Task::none(), Projection::Unchanged);
-        }
         // Letting go of a dictation shortcut held down ends push-to-talk,
         // whatever has the keyboard now.
         if let keyboard::Event::KeyReleased { physical_key, .. } = &event
@@ -10838,7 +11161,9 @@ impl Cagents {
         }
         // Modal key capture must not swallow the modifier release
         // that commits an already active navigation cycle.
-        if let Some(answer) = self.palette_key_event_captured(&event, captured) {
+        if let Some(answer) =
+            self.palette_key_event_captured(&event, captured && !palette_field_entered)
+        {
             return answer;
         }
         if self.chrome_ui.workspace_preview.is_some() {
@@ -11897,6 +12222,7 @@ impl Cagents {
                         Ok(()) => {
                             self.lifecycle.hydration_finished(card, epoch, Ok(()));
                             self.set_residency(card, Residency::Hot);
+                            tasks.push(self.resume_lsp_document(card));
                             schedule_sweep |= offscreen_hot(&self.lifecycle, card);
                         }
                         Err(message) => {
@@ -11923,6 +12249,7 @@ impl Cagents {
                         Ok(()) => {
                             self.lifecycle.hibernation_finished(card, epoch);
                             self.set_residency(card, Residency::Hibernated);
+                            self.suspend_lsp_document(card);
                         }
                         Err(message) => {
                             if let Some(residency) =
@@ -12157,6 +12484,7 @@ impl Cagents {
                             .and_then(TerminalContinuity::live_proof)
                     {
                         self.uncertain_terminal_proofs.insert(card, proof);
+                        self.forget_terminal_rejoin(card);
                     }
                     if operation == "connect to cagents daemon"
                         && let Some(state) = self.card_state(card)
@@ -12835,6 +13163,13 @@ impl Cagents {
                         .on_paste(move |text| {
                             Message::TerminalFind(terminal_ui::Action::Paste(id, text))
                         })
+                        // A device's program can't read this computer's
+                        // clipboard for an image on Ctrl+V; a local one can.
+                        .on_image_paste(crate::device::is_remote(), move |request| {
+                            Message::TerminalTransfer(terminal_transfer::Action::Requested(
+                                id, request,
+                            ))
+                        })
                         .on_copy(move |range| {
                             Message::TerminalFind(terminal_ui::Action::CopySelection(id, range))
                         })
@@ -13011,11 +13346,7 @@ impl Cagents {
             Some(CardRuntime::Accounts) => self.accounts_pane(),
             Some(CardRuntime::Automations) if self.commands.shown() => self.command_pane_view(),
             Some(CardRuntime::Automations) => widget::column::with_children(vec![
-                widget::container(
-                    self.permission_reviewer
-                        .view()
-                        .map(Message::PermissionReviewer),
-                )
+                widget::container(self.permission_reviewer_view())
                 .padding(iced::Padding {
                     top: space::M,
                     right: space::L,
@@ -13103,6 +13434,11 @@ impl Cagents {
             Some(CardRuntime::Failed(_)) if self.unnamed_agent(id).is_some() => self
                 .unnamed_agent_view(id)
                 .expect("an unreachable agent's card has its own state"),
+            // Retry could only fail the same way while nothing answers; the
+            // window's banner says once what can't be reached.
+            Some(CardRuntime::Failed(_)) if self.terminal_waits_to_rejoin(id) => {
+                self.terminal_rejoin_view()
+            }
             Some(CardRuntime::Failed(message)) => widget::container(
                 widget::container(
                     widget::column::with_children(vec![
@@ -13148,6 +13484,8 @@ impl Cagents {
                             }
                         } else if let Some((_, sentence)) = self.update_restore_wait(id) {
                             std::borrow::Cow::Borrowed(sentence)
+                        } else if let Some(sentence) = self.terminal_rejoin_found_no_daemon(id) {
+                            std::borrow::Cow::Owned(sentence)
                         } else if let Some(blocked) = self.blocked_failure(id) {
                             std::borrow::Cow::Borrowed(blocked.reopen.headline())
                         } else if self.chat_capacity_guidance(id).is_some() {
@@ -13229,7 +13567,7 @@ impl Cagents {
                                 crate::ui_controls::button::secondary(retry_label)
                                     .id(card_control_id(id, "retry"))
                                     .name(format!("{retry_label} {}", labels.type_label))
-                                    .description(terminal_failure::RETRY_UNAVAILABLE)
+                                    .disabled_reason(terminal_failure::RETRY_UNAVAILABLE)
                                     .into(),
                             ] } else { vec![
                                 (if self.terminal_retry_is_blocked(id) {
@@ -13416,10 +13754,15 @@ impl Cagents {
             rows.push(toolbar);
         }
         rows.push(content);
+        // A failed pane, or one a Retry is checking, shows its own Close,
+        // next attempt and diagnostics, so its footer only says how the
+        // process ended.
+        let pane_offers_actions = self.terminal_retry_pending(id)
+            || matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)));
         if let Some(session) = self.ended_terminal(id).filter(|_| !closing_terminal) {
             // Under the final screen, where the reader's eye already is when
             // the output stops: the last lines it printed stay in view.
-            rows.push(self.ended_terminal_footer(id, session));
+            rows.push(self.ended_terminal_footer(id, session, pane_offers_actions));
         }
         let surface: Element<'a, Message> =
             widget::container(widget::column::with_children(rows).height(Length::Fill))
@@ -14016,6 +14359,14 @@ impl Cagents {
         let mut tasks = vec![auto_save];
         for intent in intents {
             match intent {
+                // A file that loads into a hibernated pane waits for the pane
+                // to come back; hydrating reopens whatever the buffer is then.
+                LspIntent::Open { .. } if self.lsp_dormant(card) => {
+                    // The buffer the card had is gone, along with its path
+                    // and status.
+                    self.close_lsp_document(card);
+                    self.lsp_contexts.entry(card).or_default().dormant = true;
+                }
                 LspIntent::Open {
                     absolute_path,
                     worktree,
@@ -14071,6 +14422,58 @@ impl Cagents {
         self.lsp_contexts.get(&card)?.context.attachment.document
     }
 
+    /// Whether the lifecycle has released, or is releasing, the card.
+    fn lsp_dormant(&self, card: CardId) -> bool {
+        matches!(
+            self.lifecycle.state(card),
+            Some((_, Residency::Hibernated | Residency::Evicting { .. }))
+        )
+    }
+
+    /// Closes a hibernated pane's document at the boundary, keeping its buffer.
+    ///
+    /// A server idles out only once it holds no documents, and admission never
+    /// evicts one that does, so a hidden pane left open would keep its server
+    /// alive for the whole session and, one worktree at a time, fill the
+    /// session cap. Only the protocol copy goes: unsaved edits stay in the
+    /// buffer and are what [`Self::resume_lsp_document`] reopens.
+    fn suspend_lsp_document(&mut self, card: CardId) {
+        if !matches!(self.cards.get(&card), Some(CardRuntime::Repository(_))) {
+            return;
+        }
+        let Some(state) = self.lsp_contexts.get(&card) else {
+            return;
+        };
+        // A file no server claims holds nothing, and its status says so.
+        if state.context.attachment.document.is_none() && !state.blocked_by_other_buffer {
+            return;
+        }
+        self.close_lsp_document(card);
+        let state = self.lsp_contexts.entry(card).or_default();
+        // The reopened document is analysed afresh, so nothing the old one
+        // reported still applies to it.
+        state.failure = None;
+        state.progress = None;
+        state.refresh_notice();
+        state.dormant = true;
+    }
+
+    /// Reopens the document a hibernated pane closed, from the buffer as it
+    /// is now.
+    fn resume_lsp_document(&mut self, card: CardId) -> Task<Message> {
+        let Some(state) = self.lsp_contexts.get_mut(&card) else {
+            return Task::none();
+        };
+        if !std::mem::take(&mut state.dormant) {
+            return Task::none();
+        }
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
+            return Task::none();
+        };
+        runtime.resync_lsp();
+        self.drain_lsp_intents(card)
+    }
+
     /// Opens `path` at the LSP boundary and answers any jump parked on it.
     fn open_lsp_document(
         &mut self,
@@ -14087,6 +14490,7 @@ impl Cagents {
         // a card that has moved on.
         self.close_lsp_document(card);
         let state = self.lsp_contexts.entry(card).or_default();
+        state.dormant = false;
         state.path = Some(path.to_path_buf());
         let Some(language) = self.lsp.language_for(path) else {
             // No configured server claims this extension. That is a supported
@@ -15371,6 +15775,9 @@ impl Cagents {
         }
         if let Some(action) = self.automation_ui.keep_draft_action() {
             return self.update_automation_ui(action);
+        }
+        if self.device_copy_comparison_shown() {
+            return self.close_device_copy_comparison();
         }
         if self.device_ui.open {
             return self.update_device(device_ui::Action::Close);
@@ -17263,9 +17670,7 @@ impl Cagents {
         if self.device_ui.open {
             return Some(dialog_ui::overlay(
                 self.device_dialog(),
-                self.device_ui
-                    .can_close()
-                    .then_some(Message::Device(device_ui::Action::Close)),
+                self.device_dialog_dismissal(),
                 1.0,
             ));
         }
@@ -17859,6 +18264,8 @@ impl Application for Cagents {
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
             device_file_opens: HashMap::new(),
+            device_copies: HashMap::new(),
+            stored_image_opens: HashMap::new(),
             window_scale_factor,
             window_width: 1_600.0,
             window_height: 900.0,
@@ -17914,6 +18321,7 @@ impl Application for Cagents {
                         .is_some_and(|view| view.projects_sidebar_collapsed),
                 ),
             pull_request_inspector: pull_request_ui::State::default(),
+            pull_request_memory: startup.pull_request_memory,
             active_workspace: None,
             read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
@@ -17958,6 +18366,7 @@ impl Application for Cagents {
             closed_terminal_cards: HashSet::new(),
             proven_gone_cards: HashSet::new(),
             uncertain_terminal_proofs: HashMap::new(),
+            rejoining_terminals: terminal_rejoin::Rejoins::default(),
             terminal_recovery_attempts: HashSet::new(),
             retained_outputs: HashMap::new(),
             pending_terminal_handoffs: HashMap::new(),
@@ -18025,6 +18434,8 @@ impl Application for Cagents {
             observed_run: None,
             released_repository_navigation: HashMap::new(),
             keyboard_owed: None,
+            escape_answered: false,
+            held_key: held_key::HeldKey::default(),
             hover_focus: None,
             reported_title_save: ReportedTitleSave::default(),
             lifecycle_sweep_destination: None,
@@ -18128,6 +18539,7 @@ impl Application for Cagents {
             app.update_update_ui(update_ui::Action::InspectInstallation),
             app.load_accounts(),
             app.update_permission_reviewer(crate::permission_review_ui::Action::Refresh),
+            app.pull_request_memory.load(),
         ];
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
@@ -18177,6 +18589,7 @@ impl Application for Cagents {
             part!("notice expiry", self.notice_expiry_subscription()),
             part!("moved pane notice", self.pane_follow_subscription()),
             Subscription::run(crate::daemon_health::stream).map(Message::DaemonHealth),
+            part!("computer wake", self.computer_wake_subscription()),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
             Subscription::run(crate::code_fence::updates).map(|()| Message::MarkdownFencesReady),
             part!("refresh", self.refresh_subscription()),
@@ -18191,6 +18604,7 @@ impl Application for Cagents {
             part!("work", self.work_subscription()),
             part!("candidates", self.candidates_subscription()),
             part!("device load", self.device_load_subscription()),
+            part!("device copies", self.device_copy_subscription()),
             part!(
                 "conversation pull request",
                 self.conversation_pull_request_subscription()
@@ -18246,10 +18660,13 @@ impl Application for Cagents {
             }),
             event::listen_with(|event, status, event_window| match event {
                 iced::Event::ClipboardReadFailed => Some(Message::ClipboardReadFailed),
-                iced::Event::Keyboard(event) => Some(Message::KeyEvent {
-                    event,
-                    captured: matches!(status, event::Status::Captured),
-                }),
+                // Only the keys `key_event` may act on: each one that
+                // arrives rebuilds every window (`key_filter`).
+                iced::Event::Keyboard(event) => {
+                    let captured = matches!(status, event::Status::Captured);
+                    key_filter::admit(&event, captured)
+                        .then_some(Message::KeyEvent { event, captured })
+                }
                 iced::Event::Window(window::Event::KeyboardLayoutChanged(layout)) => {
                     Some(Message::KeyboardLayoutChanged(event_window, layout))
                 }
@@ -18570,6 +18987,7 @@ impl Application for Cagents {
                         move |event| Message::Viewport { generation, event }
                     },
                     reads_on_scroll: |id| self.reads_on_scroll(id),
+                    rests_on: self.rest_wanted(),
                 },
             )
         };
@@ -18700,6 +19118,13 @@ impl Application for Cagents {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let _trace = crate::performance::ui_trace::update(&message);
+        let key_arrived = matches!(message, Message::KeyEvent { .. });
+        // Against the interest the filter read: what the last update
+        // published.
+        #[cfg(any(test, feature = "development"))]
+        if key_arrived {
+            key_filter::hold(self.key_filtered(&message));
+        }
         // Include dispatch and the shared projection tail. The trace is opt-in;
         // an ordinary update does not read the clock or allocate.
         let _capture_parent = SnapshotCaptureParent::enter(&message);
@@ -18776,6 +19201,11 @@ impl Application for Cagents {
         };
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
+        key_filter::publish(self.key_interest());
+        if key_arrived {
+            // After the publish, so the filter reads this key's effect.
+            key_filter::received();
+        }
         task
     }
 }
@@ -19080,13 +19510,23 @@ impl Cagents {
                 Task::none()
             }
             Message::SavedTerminal(action) => self.update_saved_terminal(action),
-            Message::Device(action) => self.update_device(action),
+            Message::Device(action) => {
+                if matches!(action, device_ui::Action::FilesScrolled { .. })
+                    && !self.update_tail_may_close_or_commit()
+                {
+                    projection = Projection::Unchanged;
+                }
+                self.update_device(action)
+            }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
             Message::Palette(action) => {
                 // Typing a query narrows the palette's own list, which only
-                // its view reads.
-                if matches!(action, palette_ui::Action::Query(_))
+                // its view reads; Enter in its field only marks the press.
+                if matches!(
+                    action,
+                    palette_ui::Action::Query(_) | palette_ui::Action::QueryEntered
+                )
                     && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -19174,6 +19614,12 @@ impl Cagents {
                 terminal,
                 result,
             } => self.retained_terminal_attached(card, terminal, result),
+            Message::TerminalRejoined {
+                card,
+                terminal,
+                result,
+            } => self.terminal_rejoined(card, terminal, result),
+            Message::TerminalRejoinDue(due) => self.terminal_rejoin_due(due),
             Message::RestoredAgentAttached {
                 card,
                 terminal,
@@ -19228,17 +19674,21 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                // A device's shell can't open this computer's files.
+                // A device's shell can't open this computer's files, so they
+                // are sent there and pasted by the paths of their copies.
                 let dropped = payload.decode();
-                let insertion = if crate::device::is_remote() {
-                    dropped.insertion_elsewhere(
-                        crate::file_drop::Spelling::Shell,
-                        "this terminal runs on another computer and can't open files from this one. \
-                         Drop them on a conversation to send them there.",
-                    )
-                } else {
-                    dropped.insertion(crate::file_drop::Spelling::Shell)
-                };
+                if crate::device::is_remote()
+                    && let crate::file_drop::Dropped::Items(items) = &dropped
+                    && items
+                        .iter()
+                        .any(|item| matches!(item, crate::file_drop::Item::File(_)))
+                {
+                    return Task::batch([
+                        self.transfer_drop_to_device(card, dropped),
+                        cosmic::task::message(Message::FocusCard(card)),
+                    ]);
+                }
+                let insertion = dropped.insertion(crate::file_drop::Spelling::Shell);
                 if !insertion.text.is_empty()
                     && let Err(error) =
                         handle.paste(insertion.text.as_str(), crate::terminal::PasteOrigin::Drop)
@@ -19702,6 +20152,7 @@ impl Cagents {
             Message::HoverKeyboardHeldOutside(card) => {
                 if let Some(hover) = self.hover_focus.as_mut().filter(|hover| hover.card == card) {
                     hover.keyboard_outside = true;
+                    hover.rested = false;
                 }
                 Task::none()
             }
@@ -20362,12 +20813,19 @@ impl Cagents {
                     WorkspaceViewportEvent::PointerFocused { .. }
                         | WorkspaceViewportEvent::PointerEntered(_)
                         | WorkspaceViewportEvent::PointerScrolled(_)
+                        | WorkspaceViewportEvent::PointerRested(_)
                 ) && self.workspace_inputs_blocked()
                 {
                     return Task::none();
                 }
                 if let WorkspaceViewportEvent::PointerScrolled(card) = event {
                     return self.read_scrolled_pane(card);
+                }
+                // A rest changes only which pane is remembered, which
+                // nothing derived reads, so it returns before any projection.
+                if let WorkspaceViewportEvent::PointerRested(_) = event {
+                    self.note_viewport_focus(event, self.workspace.focused());
+                    return Task::none();
                 }
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
                     && (!self.settings.focus_follows_mouse
@@ -20693,13 +21151,21 @@ impl Cagents {
                 in_dialog,
                 result,
             } => {
-                if let Err(error) = result {
-                    self.report_file_open(
+                match result {
+                    Ok(file_manager::Opened::WithApplication) => {}
+                    Ok(file_manager::Opened::ShownInFolder) => self.report_file_open(
+                        in_dialog,
+                        TransientNotice::warning(format!(
+                            "{name} can run as a program, so it is shown in your file \
+                             manager instead of opened"
+                        )),
+                    ),
+                    Err(error) => self.report_file_open(
                         in_dialog,
                         TransientNotice::error(format!(
                             "Couldn't open {name} in its default app: {error}"
                         )),
-                    );
+                    ),
                 }
                 Task::none()
             }
@@ -20708,6 +21174,12 @@ impl Cagents {
                 Task::none()
             }
             Message::DeviceFileFetched(id, result) => self.device_file_fetched(id, result),
+            Message::DeviceCopy(event) => self.update_device_copy(event),
+            Message::StoredImageKept {
+                label,
+                reference,
+                result,
+            } => self.stored_image_kept(label, reference, result),
             Message::NewBrowser => self.add_browser(
                 Url::parse("https://github.com/").expect("default browser URL is valid"),
             ),
@@ -21123,7 +21595,13 @@ impl Cagents {
             }
             Message::CancelDialog => self.cancel_form_dialog(),
             Message::KeyEvent { event, captured } => {
+                #[cfg(any(test, feature = "development"))]
+                let check = key_filter::take().map(|label| self.key_filter_check(label));
                 let (task, key_projection) = self.key_event(event, captured);
+                #[cfg(any(test, feature = "development"))]
+                if let Some(check) = check {
+                    self.verify_key_filtered(check, &task, &key_projection);
+                }
                 projection = key_projection;
                 task
             }
@@ -21195,6 +21673,7 @@ impl Cagents {
             }
             Message::ToggleContextInspector if self.modal_is_open() => Task::none(),
             Message::TerminalFind(action) => self.handle_terminal_find(action),
+            Message::TerminalTransfer(action) => self.handle_terminal_transfer(action),
             Message::ToggleContextInspector => match self.focused_inspector_pane() {
                 // The shortcut that expanded a rail collapses it again, as
                 // Escape does, rather than closing the inspector for good.
@@ -21344,9 +21823,14 @@ impl Cagents {
             Message::AutomationUi(action) => self.update_automation_ui(action),
             Message::Commands(action) => self.update_commands(action),
             Message::PermissionReviewer(action) => self.update_permission_reviewer(action),
-            Message::AutomationReceived { sequence, result, host } => {
-                self.apply_automation_ui(crate::automation_ui::Action::Received { sequence, result }, host)
-            }
+            Message::AutomationReceived {
+                sequence,
+                result,
+                receipt_source,
+            } => self.apply_automation_ui(
+                crate::automation_ui::Action::Received { sequence, result },
+                receipt_source,
+            ),
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
@@ -21506,6 +21990,7 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Message::ComputerWoke(slept) => self.computer_woke(slept),
             Message::DaemonHealth(health) => {
                 // A daemon that went away or speaks another protocol may have
                 // been replaced by an install, which is when a stale window
@@ -21526,6 +22011,10 @@ impl Cagents {
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
                 let reattach = self.chat_daemon_health_changed(Instant::now());
+                // So are the terminals that lost their connection to it; and
+                // while it is away, they wait for it and look again now and
+                // then.
+                let rejoin = self.terminal_daemon_health_changed(answered_again);
                 let confirmation = if !self.daemon_health_ui.health.unavailable()
                     && self.daemon_health_ui.confirmation
                 {
@@ -21533,7 +22022,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([inspection, confirmation, reattach])
+                Task::batch([inspection, confirmation, reattach, rejoin])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {
@@ -21892,6 +22381,7 @@ impl Drop for Cagents {
         if let Some(session) = &mut self.session {
             session.shutdown();
         }
+        self.pull_request_memory.flush();
         // Reached without the exit path having run - a panic, or a close this
         // application did not drive - so nothing has awaited the reap and the
         // runtime is going away regardless. `shutdown` alone would leave every
@@ -22159,8 +22649,19 @@ fn attach_initial_terminal(
 ) -> Result<StartedTerminal, String> {
     let socket =
         crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
-    let mut client =
+    let client =
         crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+    attach_initial_terminal_over(card, source, sender, socket, client)
+}
+
+/// [`attach_initial_terminal`], over a daemon it already reached.
+fn attach_initial_terminal_over(
+    card: CardId,
+    source: TerminalSession,
+    sender: async_channel::Sender<TerminalWakeup>,
+    socket: PathBuf,
+    mut client: crate::control::ControlClient,
+) -> Result<StartedTerminal, String> {
     let proof = client.proof().clone();
     let session = initial_terminal_from_daemon(&source, &mut client)?;
     saved_terminal::attach_existing(
@@ -22282,6 +22783,8 @@ fn restored_attachment(
 ) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
     let (recovered, mode) = if shared {
         hosted_shared_terminal(connect()?, session.id)?
+    } else if crate::device::is_remote() && session.continuity.live_proof().is_some() {
+        return recover_device_terminal(session, None);
     } else {
         recover_terminal(session, false)?
     };
@@ -22326,6 +22829,72 @@ fn recover_terminal(
     Ok((recovered, mode))
 }
 
+fn recover_device_terminal(
+    source: TerminalSession,
+    open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
+) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
+    let daemon = if open.is_some() {
+        crate::terminal::connect_ready_daemon_for_explicit_action()
+            .map_err(|error| error.to_string())?
+    } else {
+        let socket =
+            crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
+        let client =
+            crate::control::ControlClient::connect(&socket).map_err(|error| error.to_string())?;
+        crate::terminal::ReadyDaemon { socket, client }
+    };
+    recover_device_terminal_on(daemon, source, open)
+}
+
+fn recover_device_terminal_on(
+    crate::terminal::ReadyDaemon { socket, mut client }: crate::terminal::ReadyDaemon,
+    source: TerminalSession,
+    open: Option<crate::terminal_ipc::named::TerminalRecoveryOpen>,
+) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
+    use crate::{control::ControlError, terminal_ipc::capabilities::Capability};
+
+    if !client.supports(Capability::RecoverTerminal) {
+        let update_required =
+            "Update cagents on the selected device to recover this saved terminal";
+        let proof = client.proof().clone();
+        if !source.continuity.can_resume_live(&proof) {
+            return Err(update_required.into());
+        }
+        let terminals = client.list().map_err(ControlError::reason)?;
+        let existing =
+            crate::terminal::recovery::live_on_original_host(&source, &proof, &terminals)
+                .ok_or(update_required)?;
+        return Ok(Some(shared_terminal_attachment(
+            existing.session.clone(),
+            proof,
+            socket,
+        )));
+    }
+    let recovered = client
+        .recover_terminal_on_device(crate::terminal_ipc::named::RecoverTerminal {
+            source,
+            open: open.map(Box::new),
+        })
+        .map_err(ControlError::reason)?;
+    Ok(recovered.map(|recovered| {
+        let proof = client.proof().clone();
+        (
+            daemon_recovery::RecoveredTerminal {
+                attach_completed: recovered.completed,
+                session: recovered.session,
+                expected_host: Some(proof.clone()),
+                recovery_lease: None,
+                socket: Some(socket),
+            },
+            TerminalStartMode::AttachRecovered {
+                proof,
+                worker: recovered.worker,
+                started_here: recovered.started_here,
+            },
+        )
+    }))
+}
+
 fn open_terminal(
     admission: Option<&workspace_model_sync::WorkspaceWriteAdmission>,
     card: CardId,
@@ -22345,7 +22914,14 @@ fn open_terminal(
     // launch with no proof to keep would have gone ahead on a new daemon,
     // which the pane's Retry still does.
     let socket = recovered.socket;
-    let spawned = matches!(&mode, TerminalStartMode::Spawn(_));
+    let spawned = matches!(
+        &mode,
+        TerminalStartMode::Spawn(_)
+            | TerminalStartMode::AttachRecovered {
+                started_here: true,
+                ..
+            }
+    );
     if spawned && admission.is_none() {
         return Err(chat_ui::WAITING_FOR_WORKSPACE.into());
     }
@@ -22367,6 +22943,9 @@ fn open_terminal(
     let handle = match mode {
         TerminalStartMode::Attach(proof) => {
             HostedTerminalHandle::connect_at(socket, session.id, Some(proof), wake)
+        }
+        TerminalStartMode::AttachRecovered { proof, worker, .. } => {
+            HostedTerminalHandle::connect_recovered_at(socket, session.id, proof, worker, wake)
         }
         TerminalStartMode::Spawn(recipe) => {
             if crate::device::is_remote()

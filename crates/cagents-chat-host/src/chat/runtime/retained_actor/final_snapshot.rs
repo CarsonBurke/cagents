@@ -26,6 +26,7 @@ pub enum RetirementInspection {
 #[derive(Debug)]
 pub struct VerifiedRetirement {
     receipt: Box<RetirementReceipt>,
+    claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
     queued_messages: Option<Vec<chat::QueuedMessage>>,
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
@@ -33,6 +34,10 @@ pub struct VerifiedRetirement {
 impl VerifiedRetirement {
     pub fn receipt(&self) -> &RetirementReceipt {
         &self.receipt
+    }
+
+    pub fn claude_settings(&self) -> Option<&crate::chat::protocol::claude::ResumeSettings> {
+        self.claude_settings.as_ref()
     }
 
     /// The immutable final queue is replayable only by an exact issued
@@ -87,6 +92,8 @@ struct Receipt {
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     confirmed_session: Option<String>,
     snapshot: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
     #[cfg(target_os = "macos")]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     detached_cleanup_proved: bool,
@@ -132,6 +139,7 @@ pub(super) fn save(
     snapshot: &Snapshot,
     queue_digest: Option<[u8; 32]>,
     queue_confirmed: bool,
+    claude_settings: Option<crate::chat::protocol::claude::ResumeSettings>,
     #[cfg(target_os = "macos")] detached_cleanup_proved: bool,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(&Receipt {
@@ -144,6 +152,7 @@ pub(super) fn save(
         launch_account_scope: scope.cloned().map_err(str::to_owned),
         confirmed_session: confirmed_session.map(str::to_owned),
         snapshot: snapshot.clone(),
+        claude_settings,
         #[cfg(target_os = "macos")]
         detached_cleanup_proved,
         compacted: false,
@@ -506,13 +515,14 @@ fn inspect_retirement_with_proof(
         AttachmentProof::SavedSameBoot => &saved.receipt.proof,
     };
     validate_retirement(&saved, record, proof, expected_identity)?;
-    let final_receipt = read_receipt(&saved.receipt.identity.record)?;
+    let mut final_receipt = read_receipt(&saved.receipt.identity.record)?;
     validate_retired_publication(&final_receipt, &saved.receipt)?;
     if registry::retirement_pending(record).map_err(|error| error.to_string())? {
         return Ok(RetirementInspection::ExitedUnproved);
     }
     Ok(RetirementInspection::Verified(VerifiedRetirement {
         receipt: Box::new(saved.receipt),
+        claude_settings: final_receipt.claude_settings.take(),
         queue_digest: final_receipt.queue_digest,
         queue_confirmed: final_receipt.queue_confirmed,
         queued_messages: final_receipt.final_queue(),
@@ -690,6 +700,66 @@ pub(super) fn compact_retired(record: &Record, current: &HostSessionProof) -> Re
     Ok(before.saturating_sub(bytes.len() as u64))
 }
 
+/// Deletes the receipts of a retired actor once the daemon collects its
+/// ownership row, after which nothing reads them, and returns the bytes
+/// released. The retirement goes first, so no reader finds one without the
+/// final receipt it validates against; an actor whose retirement is already
+/// gone is finishing an interrupted removal. The caller must hold the actor's
+/// committed retirement and know that no saved pane names its allocation.
+pub(super) fn remove_retired(record: &Record, current: &HostSessionProof) -> Result<u64, String> {
+    let final_receipt = path(record)?;
+    let retirement = retirement_path(record)?;
+    let retirements = [
+        retirement.clone(),
+        retirement.with_extension("retired-spared"),
+    ];
+    let mut present = false;
+    for candidate in &retirements {
+        present |= published_size(candidate)?.is_some();
+    }
+    if present {
+        if !matches!(
+            inspect_retirement(record, current)?,
+            RetirementInspection::Verified(_)
+        ) {
+            return Err("Retained receipts are removed only after a verified retirement".into());
+        }
+    } else if record.boot != current.boot_id
+        || matches!(
+            execution_exit::observe(&record.holder)?,
+            execution_exit::Observation::Running { .. }
+        )
+        || !execution_exit::identity_absent(&record.root)?
+    {
+        // Without its retirement, only the processes themselves show the
+        // actor ended; one that may still run keeps what it published.
+        return Err("Retained receipts are removed only after the actor ended".into());
+    }
+    let mut released = 0u64;
+    for candidate in retirements.into_iter().chain([
+        recovery_path(record)?,
+        final_receipt.with_extension("final-spared"),
+        final_receipt,
+    ]) {
+        if let Some(size) = published_size(&candidate)? {
+            match std::fs::remove_file(&candidate) {
+                Ok(()) => released = released.saturating_add(size),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    Ok(released)
+}
+
+fn published_size(path: &std::path::Path) -> Result<Option<u64>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.len())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Runtime receipts of actors that no helper or provider backs, for the
 /// daemon's receipt collection tests. Each is published through the same
 /// writers a helper uses, so every reader validates it as it would a real one.
@@ -796,6 +866,7 @@ pub mod fixture {
             &snapshot,
             None,
             false,
+            None,
             #[cfg(target_os = "macos")]
             true,
         )
@@ -896,6 +967,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            claude_settings: None,
         };
         assert!(validate_publication(&live, &identity, &proof, &source).is_err());
         identity.record.root = reaped_process();
@@ -989,6 +1061,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            claude_settings: None,
         };
         let make = || RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1086,6 +1159,7 @@ mod tests {
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            claude_settings: None,
         };
         let retired = RetirementReceipt {
             #[cfg(target_os = "macos")]
@@ -1353,6 +1427,7 @@ os.waitpid(pid,0)
                 &snapshot,
                 None,
                 false,
+                None,
                 false,
             )
             .unwrap();
@@ -1374,6 +1449,7 @@ os.waitpid(pid,0)
             &snapshot,
             Some(recovery_digest),
             false,
+            None,
             #[cfg(target_os = "macos")]
             true,
         )
@@ -1598,6 +1674,7 @@ os.waitpid(pid,0)
             queue_retained: false,
             queue_digest: None,
             queue_confirmed: false,
+            claude_settings: None,
         };
         save_at(&path, &serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert_eq!(

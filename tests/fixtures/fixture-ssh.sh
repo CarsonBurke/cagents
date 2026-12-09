@@ -90,6 +90,23 @@ fi
 mkdir -p "$home" "$data" "$config" "$cache" "$state"
 mkdir -p -m 700 "$runtime"
 chmod 700 "$runtime"
+# A real SSH login has the user's systemd manager, so the device's daemon
+# starts in a user scope, and its lineage records can rule an unreadable
+# process in a login's session scope out of a terminal, as on a real device.
+# The private runtime directory hides it. A `user-manager` file beside the
+# device's home lends it this computer's; the transient scopes it creates
+# hold only this fixture's processes, which `stop` ends.
+manager=/run/user/$(id -u)/systemd/private
+if [ -e "$device/user-manager" ]; then
+    if [ ! -S "$manager" ]; then
+        echo "ssh: the fixture device's user-manager has no systemd user manager at $manager to lend" >&2
+        exit 255
+    fi
+    mkdir -p -m 700 "$runtime/systemd"
+    ln -sfn "$manager" "$runtime/systemd/private"
+else
+    rm -f "$runtime/systemd/private"
+fi
 
 # A slow link: `link-bytes-per-second` beside the device's home paces what
 # this computer sends it, and `download-bytes-per-second` what it sends this
