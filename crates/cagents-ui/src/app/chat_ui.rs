@@ -19963,6 +19963,12 @@ impl Cagents {
                                 .history_chat_readers
                                 .remove(&target.card);
                         }
+                        let confirmed_idle_resume = resumed_source.is_some()
+                            || (attempt.intent == chat::Intent::Resume
+                                && session.id == attempt.session.id
+                                && snapshot.session_id == attempt.session.launch.session_id
+                                && snapshot.ready
+                                && !snapshot.exited);
                         self.chat_ui.explicit_starts.remove(&target.card);
                         self.resolve_notice(NoticeKey::ChatAttach(target.card));
                         if account_source.is_some()
@@ -20065,25 +20071,15 @@ impl Cagents {
                             }
                         }
                         let idle_resume_mode = match self.cards.get_mut(&target.card) {
-                            Some(CardRuntime::Chat(runtime))
-                                if resumed_source.is_some()
-                                    || (attempt.intent == chat::Intent::Resume
-                                        && session.id == attempt.session.id
-                                        && snapshot.session_id
-                                            == attempt.session.launch.session_id
-                                        && snapshot.ready
-                                        && !snapshot.exited) =>
-                            {
-                                runtime
-                                    .idle_resume_send
-                                    .take()
-                                    .filter(|(attempt, revision, _)| {
-                                        !disconnected
-                                            && *attempt == target
-                                            && *revision == runtime.revision
-                                    })
-                                    .map(|(_, _, mode)| mode)
-                            }
+                            Some(CardRuntime::Chat(runtime)) if confirmed_idle_resume => runtime
+                                .idle_resume_send
+                                .take()
+                                .filter(|(attempt, revision, _)| {
+                                    !disconnected
+                                        && *attempt == target
+                                        && *revision == runtime.revision
+                                })
+                                .map(|(_, _, mode)| mode),
                             _ => None,
                         };
                         let submitted = automatic_submit
