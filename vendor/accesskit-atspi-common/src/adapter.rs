@@ -264,6 +264,23 @@ impl<'a> AdapterChangeHandler<'a> {
         }
     }
 
+    /// cagents patch: tells the assistive technology which descendant of
+    /// focused `node` is active, such as the highlighted result of a search
+    /// field that keeps focus while its keys move the highlight, so it reads
+    /// that result as it would a focused one. A descendant the tree lacks,
+    /// or that is filtered out, is not announced.
+    fn emit_active_descendant_changed(&mut self, node: &Node) {
+        let Some(target) = node.data().active_descendant() else {
+            return;
+        };
+        if let Some(active) = find_child(&node.tree_state.root(), target) {
+            if filter(&active) == FilterResult::Include {
+                self.adapter
+                    .emit_object_event(node.id(), ObjectEvent::ActiveDescendantChanged(active.id()));
+            }
+        }
+    }
+
     fn emit_selection_changed(&mut self) {
         for id in self.selection_changed.iter() {
             if self.removed_nodes.contains(id) {
@@ -273,6 +290,25 @@ impl<'a> AdapterChangeHandler<'a> {
                 .emit_object_event(*id, ObjectEvent::SelectionChanged);
         }
     }
+}
+
+/// cagents patch: the node below `parent` that the tree's `target` names.
+/// The consumer keeps its mapping from the tree's IDs private; a parent's
+/// own list of child IDs is in the order of its children. A graft's child
+/// is another tree's, whose IDs are not the same tree's as `target`.
+fn find_child<'a>(parent: &Node<'a>, target: accesskit::NodeId) -> Option<Node<'a>> {
+    if parent.is_graft() {
+        return None;
+    }
+    for (id, child) in parent.data().children().iter().zip(parent.children()) {
+        if *id == target {
+            return Some(child);
+        }
+        if let Some(found) = find_child(&child, target) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 impl TreeChangeHandler for AdapterChangeHandler<'_> {
@@ -316,6 +352,25 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
             if new_node.is_selected() != old_node.is_selected() {
                 self.enqueue_selection_changed_if_needed(new_node);
             }
+            // cagents patch: a focused field moved its active descendant.
+            // A node that has just taken focus announces its own in
+            // `focus_moved`.
+            if old_node.is_focused()
+                && new_node.is_focused()
+                && new_node.data().active_descendant() != old_node.data().active_descendant()
+            {
+                if new_node.data().active_descendant().is_some() {
+                    self.emit_active_descendant_changed(new_node);
+                } else {
+                    // With no descendant active, as when a search matches
+                    // nothing, the reader returns to the focused node
+                    // rather than staying on a descendant that is gone.
+                    self.adapter.emit_object_event(
+                        new_node.id(),
+                        ObjectEvent::StateChanged(State::Focused, true),
+                    );
+                }
+            }
         }
     }
 
@@ -333,6 +388,7 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
             self.adapter
                 .emit_object_event(node.id(), ObjectEvent::StateChanged(State::Focused, true));
             self.emit_text_selection_change(None, node);
+            self.emit_active_descendant_changed(node);
         }
         if let Some(node) = old_node {
             self.adapter
@@ -597,5 +653,122 @@ impl Drop for Adapter {
         // implementation on context, because AppContext owns a second
         // strong reference to Context, and we need that to be released.
         self.context.write_app_context().remove_adapter(self.id);
+    }
+}
+
+#[cfg(test)]
+mod active_descendant_tests {
+    use super::*;
+    use crate::InterfaceSet;
+    use accesskit::{Node as Data, NodeId as Id, Tree as TreeData, TreeId};
+    use std::sync::Mutex;
+
+    /// The descendants focused nodes said were active, and the nodes that
+    /// said they took focus, in order.
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<(&'static str, NodeId)>>>);
+    impl AdapterCallback for Events {
+        fn register_interfaces(&self, _: &Adapter, _: NodeId, _: InterfaceSet) {}
+        fn unregister_interfaces(&self, _: &Adapter, _: NodeId, _: InterfaceSet) {}
+        fn emit_event(&self, _: &Adapter, event: Event) {
+            match event {
+                Event::Object {
+                    target: NodeIdOrRoot::Node(_),
+                    event: ObjectEvent::ActiveDescendantChanged(child),
+                } => self.0.lock().unwrap().push(("active", child)),
+                Event::Object {
+                    target: NodeIdOrRoot::Node(node),
+                    event: ObjectEvent::StateChanged(State::Focused, true),
+                } => self.0.lock().unwrap().push(("focused", node)),
+                _ => {}
+            }
+        }
+    }
+    struct NoActions;
+    impl ActionHandler for NoActions {
+        fn do_action(&mut self, _: accesskit::ActionRequest) {}
+    }
+
+    /// The window, a combo box field, and a list box of two options, the
+    /// field naming `active` as its active descendant.
+    fn tree(focus: Id, active: Option<Id>) -> TreeUpdate {
+        let mut window = Data::new(Role::Window);
+        window.set_children(vec![Id(1), Id(2)]);
+        let mut field = Data::new(Role::EditableComboBox);
+        field.set_label("Search");
+        field.add_action(accesskit::Action::Focus);
+        field.set_controls(vec![Id(2)]);
+        if let Some(active) = active {
+            field.set_active_descendant(active);
+        }
+        let mut list = Data::new(Role::ListBox);
+        list.set_children(vec![Id(3), Id(4)]);
+        let option = |label: &str, selected: bool| {
+            let mut option = Data::new(Role::ListBoxOption);
+            option.set_label(label);
+            option.set_selected(selected);
+            option
+        };
+        TreeUpdate {
+            nodes: vec![
+                (Id(0), window),
+                (Id(1), field),
+                (Id(2), list),
+                (Id(3), option("First", active == Some(Id(3)))),
+                (Id(4), option("Second", active == Some(Id(4)))),
+            ],
+            tree: Some(TreeData::new(Id(0))),
+            tree_id: TreeId::ROOT,
+            focus,
+        }
+    }
+
+    #[test]
+    fn a_focused_field_announces_the_descendant_its_highlight_moves_to() {
+        let events = Events::default();
+        let app = AppContext::new(Some("active-descendant-test".into()));
+        let mut adapter = Adapter::new(
+            &app,
+            events.clone(),
+            tree(Id(0), Some(Id(3))),
+            true,
+            WindowBounds::default(),
+            NoActions,
+        );
+        let announced = |adapter: &mut Adapter, update: TreeUpdate| {
+            std::mem::take(&mut *events.0.lock().unwrap());
+            adapter.update(update);
+            let ids = std::mem::take(&mut *events.0.lock().unwrap());
+            ids.into_iter()
+                .map(|(kind, id)| format!("{kind} {}", adapter.platform_node(id).name().unwrap()))
+                .collect::<Vec<_>>()
+        };
+
+        // Focus arriving on the field reads it, then its highlighted option.
+        assert_eq!(
+            announced(&mut adapter, tree(Id(1), Some(Id(3)))),
+            ["focused Search", "active First"]
+        );
+        // The highlight moving reads the next one, and only then.
+        assert_eq!(
+            announced(&mut adapter, tree(Id(1), Some(Id(4)))),
+            ["active Second"]
+        );
+        assert!(
+            announced(&mut adapter, tree(Id(1), Some(Id(4)))).is_empty(),
+            "an unchanged highlight says nothing"
+        );
+        // With the highlight gone, the reader returns to the field.
+        assert_eq!(
+            announced(&mut adapter, tree(Id(1), None)),
+            ["focused Search"]
+        );
+        // A descendant the tree lacks, or a field without focus, says nothing.
+        assert!(announced(&mut adapter, tree(Id(1), Some(Id(9)))).is_empty());
+        assert!(
+            !announced(&mut adapter, tree(Id(0), Some(Id(3))))
+                .iter()
+                .any(|event| event.starts_with("active"))
+        );
     }
 }

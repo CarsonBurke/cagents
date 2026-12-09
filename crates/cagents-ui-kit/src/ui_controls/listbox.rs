@@ -1,0 +1,355 @@
+//! A picker's results as assistive technologies read them: a list box of
+//! options, one of them selected, that the picker's search field controls.
+//!
+//! A picker keeps keyboard focus in its search field while Up, Down and Tab
+//! move its highlight between results. Focus alone then tells a screen
+//! reader nothing about the highlight, so the field names the highlighted
+//! option as its active descendant ([`TextInput::combobox`]), the results
+//! sit in a [`listbox`], and each result is an [`option`] that says whether
+//! it is the selected one. Build the highlighted result's control with the
+//! [`option_id`] the field names, so both refer to the same node.
+//!
+//! [`TextInput::combobox`]: super::field::TextInput::combobox
+
+use std::{borrow::Cow, cell::RefCell, collections::HashMap};
+
+use cosmic::iced::advanced::widget::{Id, Operation, Tree};
+use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
+use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
+use cosmic::{Element, Renderer, Theme};
+use iced_accessibility::{
+    A11yNode, A11yTree,
+    accesskit::{Node, Rect, Role},
+};
+
+/// How many names [`option_id`] keeps in each of its two generations.
+const GENERATION: usize = 2048;
+
+/// The widget ID named `name`, the same one each time it is asked for.
+///
+/// An accessibility node takes its ID from its widget's, and `Id::new`
+/// numbers each ID it makes afresh, so a control rebuilt with a new
+/// `Id::new` for every view is a new node in every snapshot. A field's
+/// active descendant must name the same node from one snapshot to the next,
+/// or each one would announce the highlighted result again.
+///
+/// Names asked for lately are kept: a full generation becomes the old one,
+/// and a name found there moves back to the new one, so only names unused
+/// for a whole generation are forgotten.
+pub fn option_id(name: impl Into<Cow<'static, str>>) -> Id {
+    #[derive(Default)]
+    struct Ids {
+        new: HashMap<Cow<'static, str>, Id>,
+        old: HashMap<Cow<'static, str>, Id>,
+    }
+    thread_local! {
+        static IDS: RefCell<Ids> = RefCell::new(Ids::default());
+    }
+    let name = name.into();
+    IDS.with_borrow_mut(|ids| {
+        if let Some(id) = ids.new.get(&name) {
+            return id.clone();
+        }
+        if ids.new.len() >= GENERATION {
+            ids.old = std::mem::take(&mut ids.new);
+        }
+        let id = ids
+            .old
+            .remove(&name)
+            .unwrap_or_else(|| Id::new(name.clone()));
+        ids.new.insert(name, id.clone());
+        id
+    })
+}
+
+/// `content`, a column of [`option`]s and perhaps captions about them, as a
+/// list box named `label`. `id` is the one the field that filters the
+/// list names as what it controls; make it with [`option_id`].
+pub fn listbox<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    id: Id,
+    label: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::ListBox {
+            id,
+            label: label.into(),
+        },
+    })
+}
+
+/// `content`, a result's button, as an option of a [`listbox`], `selected`
+/// when it is the result the picker has highlighted. Its button keeps its
+/// name, actions and focus; only what it is changes.
+pub fn option<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    selected: bool,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::Option { selected },
+    })
+}
+
+enum Kind<'a> {
+    ListBox { id: Id, label: Cow<'a, str> },
+    Option { selected: bool },
+}
+
+struct Semantics<'a, Message> {
+    content: Element<'a, Message>,
+    role: Kind<'a>,
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.content));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.content.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        self.content.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn drag_destinations(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            layout,
+            renderer,
+            destinations,
+        );
+    }
+
+    fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> A11yTree {
+        let mut accessible = self
+            .content
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor);
+        match &self.role {
+            Kind::ListBox { id, label } => {
+                let bounds = layout.bounds() - layout.virtual_offset();
+                let mut node = Node::new(Role::ListBox);
+                node.set_label(label.as_ref());
+                node.set_bounds(Rect::new(
+                    f64::from(bounds.x),
+                    f64::from(bounds.y),
+                    f64::from(bounds.x + bounds.width),
+                    f64::from(bounds.y + bounds.height),
+                ));
+                A11yTree::node_with_child_tree(A11yNode::new(node, id.clone()), accessible)
+            }
+            Kind::Option { selected } => {
+                // The result's own button: the first one its tree leads with.
+                if let Some(button) = accessible
+                    .root_mut()
+                    .iter_mut()
+                    .find(|node| node.node().role() == Role::Button)
+                {
+                    let node = button.node_mut();
+                    node.set_role(Role::ListBoxOption);
+                    node.set_selected(*selected);
+                }
+                accessible
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui_controls::accessibility_probe::headless_renderer;
+    use cosmic::widget;
+    use iced_accessibility::{A11yId, IdEq, accesskit::NodeId};
+
+    fn accessible(element: Element<'_, ()>) -> A11yTree {
+        let renderer = headless_renderer();
+        let mut element = element;
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+        );
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable)
+    }
+
+    fn node<'t>(tree: &'t A11yTree, id: &Id) -> &'t Node {
+        let id = A11yId::from(id.clone());
+        tree.root()
+            .iter()
+            .chain(tree.children())
+            .find(|node| IdEq::eq(node.id(), &id))
+            .map(A11yNode::node)
+            .expect("the node is in the tree")
+    }
+
+    /// The results read as a list box whose options say which one is
+    /// selected, and each keeps its button's name and click action.
+    #[test]
+    fn options_in_a_listbox_say_which_one_is_selected() {
+        let list = option_id("listbox-test.list");
+        let ids = [option_id("listbox-test.a"), option_id("listbox-test.b")];
+        let tree = accessible(listbox(
+            widget::column::with_children(
+                ids.iter()
+                    .enumerate()
+                    .map(|(index, id)| {
+                        option(
+                            widget::button::text(format!("Result {index}"))
+                                .id(id.clone())
+                                .on_press(()),
+                            index == 1,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            list.clone(),
+            "Results",
+        ));
+        let listbox = node(&tree, &list);
+        assert_eq!(listbox.role(), Role::ListBox);
+        assert_eq!(listbox.label(), Some("Results"));
+        assert_eq!(
+            listbox.children(),
+            ids.iter()
+                .map(|id| NodeId::from(A11yId::from(id.clone())))
+                .collect::<Vec<_>>()
+        );
+        for (index, id) in ids.iter().enumerate() {
+            let option = node(&tree, id);
+            assert_eq!(option.role(), Role::ListBoxOption);
+            assert_eq!(option.is_selected(), Some(index == 1));
+            assert_eq!(option.label(), Some(format!("Result {index}").as_str()));
+            assert!(option.supports_action(iced_accessibility::accesskit::Action::Click));
+        }
+    }
+
+    /// An option's ID names the same node in every snapshot, so the field's
+    /// active descendant changes only when the highlight does.
+    #[test]
+    fn an_option_id_is_the_same_node_each_time_it_is_asked_for() {
+        let first = NodeId::from(A11yId::from(option_id("listbox-test.same")));
+        let again = NodeId::from(A11yId::from(option_id(String::from("listbox-test.same"))));
+        let other = NodeId::from(A11yId::from(option_id("listbox-test.other")));
+        assert_eq!(first, again);
+        assert_ne!(first, other);
+    }
+}
