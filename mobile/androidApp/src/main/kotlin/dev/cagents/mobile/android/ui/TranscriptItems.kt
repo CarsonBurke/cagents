@@ -111,7 +111,7 @@ internal fun TranscriptItem(
             item.role == Role.User -> UserMessage(body.text)
             body.thinking -> Thinking(item.id, body.text)
             item.role == Role.System -> SystemLine(body.text)
-            else -> AssistantText(body.text, quiet = body.commentary, finished = !streaming)
+            else -> AssistantText(body, finished = !streaming)
         }
         is ItemBody.Command -> ActivityRow(
             id = item.id,
@@ -263,10 +263,12 @@ private fun UserMessage(text: String) {
 }
 
 @Composable
-private fun AssistantText(text: String, quiet: Boolean, finished: Boolean) {
+private fun AssistantText(body: ItemBody.Text, finished: Boolean) {
+    val quiet = body.commentary
     MarkdownText(
-        text,
+        body.text,
         finished = finished,
+        appendOrigin = body.appendOrigin,
         style = if (quiet) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,
         color = if (quiet) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
@@ -281,9 +283,10 @@ internal fun MarkdownText(
     finished: Boolean = true,
     style: TextStyle = MaterialTheme.typography.bodyLarge,
     color: Color = MaterialTheme.colorScheme.onSurface,
+    appendOrigin: Any? = null,
 ) {
     val markdown = remember { IncrementalMarkdown() }
-    val blocks = remember(text, finished) { markdown.blocks(text, finished) }
+    val blocks = remember(text, finished, appendOrigin) { markdown.blocks(text, finished, appendOrigin) }
     // A list item's marker takes a column of its own, wide enough for the
     // answer's longest number, and a nested list's marker sits where its
     // parent's text starts.
