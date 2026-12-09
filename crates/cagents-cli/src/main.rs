@@ -9,6 +9,10 @@ cagents::refuse_filtered_test_run!();
 // daemon install both (see `instance::install_panic_hook`) because their
 // spawners redirect those descriptors to /dev/null.
 fn main() -> std::process::ExitCode {
+    // A provider's hook waits on this; it neither starts nor routes anything.
+    if cagents::agent_execution::terminal_hook::entry() {
+        return std::process::ExitCode::SUCCESS;
+    }
     // SAFETY: first statements of main, before any thread exists. A daemon or
     // window this command starts inherits its environment.
     unsafe {

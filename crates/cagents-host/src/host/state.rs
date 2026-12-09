@@ -382,6 +382,11 @@ pub(crate) struct HostState {
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
     /// Conditional provider closes awaiting a definitive outcome.
     pub(super) retiring_providers: BTreeSet<TerminalId>,
+    /// The provider process in each terminal that showed, by calling it, that
+    /// it runs the hook cagents installs for it. Lost with the daemon; the
+    /// provider's next hook call shows it again.
+    pub(super) terminal_hooks:
+        BTreeMap<TerminalId, crate::model::agent_recovery::AgentProcessIdentity>,
     pub(super) execution_startups: BTreeMap<
         crate::model::AgentId,
         (
@@ -666,6 +671,7 @@ impl HostState {
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
             retiring_providers: BTreeSet::new(),
+            terminal_hooks: BTreeMap::new(),
             execution_startups: BTreeMap::new(),
             model_watchers: BTreeSet::new(),
             #[cfg(target_os = "linux")]
@@ -769,6 +775,11 @@ impl HostState {
                 },
             );
         }
+    }
+
+    /// The process that opened `client`'s connection, when the kernel said.
+    pub(super) fn client_peer_pid(&self, client: ClientId) -> Option<u32> {
+        self.client_peers.get(&client).and_then(|peer| peer.pid)
     }
 
     pub(super) fn client_requires_session_authority(&self, client: ClientId) -> bool {

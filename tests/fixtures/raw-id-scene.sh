@@ -23,6 +23,14 @@
 #               cagents reply 6e21b0c4 ... Replied 9b73d2e1 to session 3f0e2a17;
 #                                          ...
 #             so one row names a titled session and the other an untitled one.
+#   terminal-send
+#             shoots terminal-send-rows: a Claude conversation in the channel
+#             "Terminal messages" whose turn replays
+#             raw-id-scene/terminal-send.jsonl, two `cagents send` calls to
+#             sessions in terminals and the receipts printed for them: one to
+#             an agent whose provider runs cagents' hook, one to an agent that
+#             reads its inbox. A build from before the hook reads only the
+#             second receipt.
 #   approval  shoots approval-dialog: a Claude conversation in the channel
 #             "Releases" runs `cagents automation propose` as a real Bash call
 #             (fixture-run-once, with the conversation's agent authority), for
@@ -32,8 +40,8 @@
 # The approval scene needs SIDE (before or after), to run that side's CLI.
 set -euo pipefail
 
-scene=${1:?usage: raw-id-scene.sh cli-send|approval}
-case "$scene" in cli-send | approval) ;; *) exit 2 ;; esac
+scene=${1:?usage: raw-id-scene.sh cli-send|terminal-send|approval}
+case "$scene" in cli-send | terminal-send | approval) ;; *) exit 2 ;; esac
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
 : "${CAGENTS_EVIDENCE_TASK:?name a ready native-evidence task}"
@@ -84,6 +92,16 @@ channel() {
     evidence cli channel spawn --repository "$fixture/project" --title "$1" | cut -f1
 }
 
+# Click the sidebar row of the channel titled $1, once it is listed.
+open_channel_row() {
+    local x y w h
+    read -r x y w h < <(evidence drive observe 2>/dev/null |
+        grep -F -- "Open channel $1," |
+        sed -nE '1s/^ *\[[a-z0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+) .*/\1 \2 \3 \4/p') || return 1
+    [ -n "${h:-}" ] || return 1
+    evidence drive click "$((x + w / 2)),$((y + h / 2))" >/dev/null 2>&1
+}
+
 # Start a Claude conversation in channel $1 with prompt $2, then show that
 # channel by its title $3.
 converse() {
@@ -91,9 +109,11 @@ converse() {
         --repository "$fixture/project" --channel "$1" --prompt "$2" >/dev/null
     # The channel's sidebar row opens it; the command palette is the
     # fallback, since a session that has only just started can miss a
-    # shortcut.
+    # shortcut. The row's accessible name goes on with the channel's
+    # provider and state ("Open channel T, Claude Code, working"), so it is
+    # clicked at its centre.
     local tries=0
-    until evidence drive click "$3" >/dev/null 2>&1; do
+    until open_channel_row "$3"; do
         tries=$((tries + 1))
         [ "$tries" -lt 15 ] || break
         sleep 2
@@ -136,6 +156,20 @@ if [ "$scene" = cli-send ]; then
     await 'Repl' 10
     shot cli-send-rows
     # Later conversations in this fixture replay nothing.
+    rm -f "$config/fixture-frames.jsonl"
+    exit 0
+fi
+
+if [ "$scene" = terminal-send ]; then
+    cp "$here/raw-id-scene/terminal-send.jsonl" "$config/fixture-frames.jsonl.next"
+    mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+    printf '%s\n' 'Both of them have the news.' >"$config/fixture-reply.md"
+    id=$(channel 'Terminal messages')
+    converse "$id" 'Tell the lead and the reviewer about the failing check.' \
+        'Terminal messages'
+    await 'have the news|Both of them' 120
+    await 'reviewer|Reviewer' 10
+    shot terminal-send-rows
     rm -f "$config/fixture-frames.jsonl"
     exit 0
 fi
