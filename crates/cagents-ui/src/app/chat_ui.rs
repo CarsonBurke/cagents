@@ -826,6 +826,11 @@ pub enum Action {
     /// completion would put in the draft for it.
     ComposerName(Target, String),
     BranchPicker(Target, bool),
+    /// Opens or closes what the provider has scheduled to run by itself.
+    ScheduleDetails(Target, bool),
+    /// Asks the agent to cancel scheduled work: the provider offers no
+    /// other way to.
+    StopScheduled(Target, view::ScheduleStop),
     ChangesPicker(Target, bool),
     ChangeFiles(Target, Option<chat::FileChangeKey>),
     ChangeSelect(Target, chat::FileChangeKey),
@@ -1381,6 +1386,8 @@ impl Action {
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerName(..) => "ComposerName",
             Self::BranchPicker(..) => "BranchPicker",
+            Self::ScheduleDetails(..) => "ScheduleDetails",
+            Self::StopScheduled(..) => "StopScheduled",
             Self::ChangesPicker(..) => "ChangesPicker",
             Self::ChangeFiles(..) => "ChangeFiles",
             Self::ChangeSelect(..) => "ChangeSelect",
@@ -4468,6 +4475,12 @@ pub(super) struct Runtime {
     /// which new conversations of its provider start in once it does.
     mode_to_remember: Option<String>,
     branch_picker: bool,
+    /// Whether what the provider has scheduled is shown over the footer.
+    schedule_details: bool,
+    /// What the reader asked the agent to stop, and the schedule as it was
+    /// then: the rows say they are stopping until the schedule changes or
+    /// the turn that was to stop them ends.
+    schedule_stops: Option<(chat::Schedule, Vec<view::ScheduleStop>)>,
     changes: changes::State,
     /// Joins the parts of a long message back into one before presentation.
     logical_prose: logical_prose::State,
@@ -6208,6 +6221,8 @@ impl Runtime {
             mode_before_plan: None,
             mode_to_remember: None,
             branch_picker: false,
+            schedule_details: false,
+            schedule_stops: None,
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),
             prose_layout: Arc::default(),
@@ -8130,6 +8145,15 @@ impl Runtime {
         // Hidden publications number new children too, so a child keeps the
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
+        // What was scheduled has run its course or been stopped: its details
+        // close with the footer's mark rather than reopen with the next.
+        if !snapshot
+            .schedule
+            .pending(chat::now_ms().unwrap_or_default())
+        {
+            self.schedule_details = false;
+            self.schedule_stops = None;
+        }
         if !self.presents() {
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
@@ -9062,6 +9086,7 @@ impl Runtime {
             || self.account_picker
             || self.composer_actions
             || self.branch_picker
+            || self.schedule_details
     }
 
     /// How a picker opened from its own `control` closes: Escape returns
@@ -12998,7 +13023,8 @@ impl Cagents {
                     || runtime.permission_picker
                     || runtime.account_picker
                     || runtime.composer_actions
-                    || runtime.branch_picker)
+                    || runtime.branch_picker
+                    || runtime.schedule_details)
             })
     }
 
@@ -13013,11 +13039,13 @@ impl Cagents {
             || runtime.permission_picker
             || runtime.account_picker
             || runtime.composer_actions
-            || runtime.branch_picker;
+            || runtime.branch_picker
+            || runtime.schedule_details;
         runtime.permission_picker = false;
         runtime.close_account_picker();
         runtime.composer_actions = false;
         runtime.branch_picker = false;
+        runtime.schedule_details = false;
         runtime.picker_keyboard = false;
         open
     }
@@ -21666,10 +21694,12 @@ impl Cagents {
                 };
                 let open = runtime.account_picker
                     || runtime.permission_picker
-                    || runtime.model_picker.is_some();
+                    || runtime.model_picker.is_some()
+                    || runtime.schedule_details;
                 runtime.close_account_picker();
                 runtime.permission_picker = false;
                 runtime.model_picker = None;
+                runtime.schedule_details = false;
                 runtime.picker_keyboard = false;
                 runtime.picker_opener = None;
                 if !open {
@@ -22246,6 +22276,48 @@ impl Cagents {
                 if open {
                     return self.chat_send(target, Command::ListBranches, false);
                 }
+            }
+            Action::ScheduleDetails(target, open) => {
+                if open {
+                    self.dismiss_chat_picker();
+                }
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.picker_keyboard = false;
+                    runtime.picker_opener = None;
+                    runtime.schedule_details = open;
+                }
+            }
+            Action::StopScheduled(target, stop) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                let now = chat::now_ms().unwrap_or_default();
+                let schedule = runtime.snapshot.schedule.clone();
+                let Some(text) = view::stop_prompt(&schedule, &stop, now) else {
+                    return Task::none();
+                };
+                // Asked while a turn runs, the request steers it where the
+                // provider takes that, or waits for it.
+                let mode = if !runtime.turn_under_way() {
+                    PromptMode::Send
+                } else if runtime.snapshot.capabilities.steer && !runtime.snapshot.stopping() {
+                    PromptMode::Steer
+                } else {
+                    PromptMode::Queue
+                };
+                match &mut runtime.schedule_stops {
+                    Some((asked, stops)) if *asked == schedule => stops.push(stop),
+                    stops => *stops = Some((schedule, vec![stop])),
+                }
+                return self.chat_send(
+                    target,
+                    Command::Prompt {
+                        text,
+                        attachments: Vec::new(),
+                        mode,
+                    },
+                    false,
+                );
             }
             Action::CommandFinished(target, id, result) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

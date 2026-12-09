@@ -140,6 +140,7 @@ icons! {
     Reasoning => "reasoning",
     Refresh => "refresh",
     Rename => "rename",
+    Repeat => "repeat",
     RevertFile => "revert-file",
     ReviewApproved => "review-approved",
     ReviewChanges => "review-changes",

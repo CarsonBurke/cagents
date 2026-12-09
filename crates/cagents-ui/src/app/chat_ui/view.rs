@@ -1,6 +1,9 @@
 use super::coordination::Coordinated;
 use super::*;
 
+mod schedule;
+pub(super) use schedule::{ScheduleStop, stop_prompt};
+
 #[derive(Clone, Copy)]
 enum ViewTransition<'a> {
     Idle,
@@ -5890,6 +5893,7 @@ impl Runtime {
         }
         let mut leading = status;
         leading.extend(notice);
+        leading.extend(self.schedule_control(fit));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
         let trailing: Element<'_, Message> = widget::row::with_children(engine)
