@@ -15805,9 +15805,11 @@ fn detached_history_can_attach_the_writer_after_losing_the_resume_reply() {
     drop(app);
     let mut restored = crate::app::tests::context_inspector_test_app(false);
     restored.durable = Arc::new(saved);
+    // A person's Retry asks for History; its connection first attaches the
+    // writer a lost Resume may have started.
     assert_eq!(
         restored.chat_retry_intent(card, &source),
-        chat::Intent::RestoreExisting
+        chat::Intent::OpenHistory
     );
     drop(restored.open_chat(card, source.clone(), chat::Intent::Restore));
     let attempt = restored.chat_ui.attempt(card).unwrap();

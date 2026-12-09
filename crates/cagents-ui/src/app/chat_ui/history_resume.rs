@@ -12,13 +12,12 @@ pub(super) struct Checkpoint {
 
 pub(super) fn attach(
     session: chat::Session,
-    may_start_daemon: bool,
+    recreate_reader: bool,
     wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
 ) -> Result<ClientHandle, chat::StartFailure> {
     // A Resume may have installed the writer before losing its answer.
     // Attach the exact owner if one exists. Only the history reader may be
-    // recreated by this recovery path, including after a daemon restart,
-    // and only where this window may start its daemon unasked.
+    // recreated by this recovery path, including after a daemon restart.
     let attached = ClientHandle::connect(
         session.clone(),
         chat::Intent::RestoreExisting,
@@ -27,25 +26,41 @@ pub(super) fn attach(
         None,
         wake.clone(),
     );
-    if attached.is_ok() || !may_start_daemon {
+    if attached.is_ok() || !recreate_reader {
         return attached;
     }
     ClientHandle::connect(session, chat::Intent::OpenHistory, None, false, None, wake)
 }
 
-fn start_intent(
-    saved: chat::Intent,
+/// How a saved History pane connects when `requested`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HistoryConnection {
+    pub(super) intent: chat::Intent,
+    /// Whether this attempt may recreate the read-only reader, which can
+    /// start the daemon. A person may always ask for it; restoring the
+    /// window or reconnecting by itself may only where the window may start
+    /// its daemon unasked.
+    pub(super) recreate_reader: bool,
+}
+
+fn history_connection(
+    resuming: bool,
     requested: chat::Intent,
-    may_start_daemon: bool,
-) -> chat::Intent {
-    let unattended = matches!(
+    may_start_unasked: bool,
+) -> HistoryConnection {
+    let asked = !matches!(
         requested,
         chat::Intent::Restore | chat::Intent::RestoreExisting
     );
-    if saved == chat::Intent::OpenHistory && unattended && !may_start_daemon {
-        chat::Intent::RestoreExisting
-    } else {
-        saved
+    let recreate_reader = asked || may_start_unasked;
+    HistoryConnection {
+        // A lost Resume reply first attaches the writer it may have started.
+        intent: if resuming || !recreate_reader {
+            chat::Intent::RestoreExisting
+        } else {
+            chat::Intent::OpenHistory
+        },
+        recreate_reader,
     }
 }
 
@@ -62,32 +77,19 @@ impl Cagents {
             )
     }
 
-    pub(super) fn saved_history_restore_intent(
-        &self,
-        card: CardId,
-        session: &chat::Session,
-    ) -> Option<chat::Intent> {
-        self.is_saved_history_reader(card, session).then(|| {
-            if self.saved_history_resume_matches(card, session) {
-                chat::Intent::RestoreExisting
-            } else {
-                chat::Intent::OpenHistory
-            }
-        })
-    }
-
-    /// The intent a saved History pane connects with when `requested`.
-    /// Restoring the window or reconnecting by itself, unlike a person's
-    /// Retry, may not start a daemon this window may not start unasked: then
-    /// it only attaches to a reader that is still there.
-    pub(super) fn saved_history_start_intent(
+    pub(super) fn saved_history_connection(
         &self,
         card: CardId,
         session: &chat::Session,
         requested: chat::Intent,
-    ) -> Option<chat::Intent> {
-        self.saved_history_restore_intent(card, session)
-            .map(|saved| start_intent(saved, requested, crate::device::unattended_start_allowed()))
+    ) -> Option<HistoryConnection> {
+        self.is_saved_history_reader(card, session).then(|| {
+            history_connection(
+                self.saved_history_resume_matches(card, session),
+                requested,
+                crate::device::unattended_start_allowed(),
+            )
+        })
     }
 
     pub(super) fn checkpoint_history_resume(
@@ -220,6 +222,7 @@ impl Cagents {
                 None,
                 None,
                 None,
+                false,
             );
         }
         Arc::make_mut(&mut self.durable)
@@ -237,15 +240,38 @@ mod tests {
     #[test]
     fn only_a_person_can_recreate_a_reader_where_the_daemon_may_not_start_unasked() {
         use chat::Intent::{OpenHistory, Restore, RestoreExisting};
-        for requested in [Restore, RestoreExisting] {
-            assert_eq!(start_intent(OpenHistory, requested, true), OpenHistory);
-            assert_eq!(start_intent(OpenHistory, requested, false), RestoreExisting);
+        let connect = |intent, recreate_reader| HistoryConnection {
+            intent,
+            recreate_reader,
+        };
+        for unasked in [Restore, RestoreExisting] {
             assert_eq!(
-                start_intent(RestoreExisting, requested, true),
-                RestoreExisting
+                history_connection(false, unasked, true),
+                connect(OpenHistory, true)
+            );
+            assert_eq!(
+                history_connection(false, unasked, false),
+                connect(RestoreExisting, false)
+            );
+            assert_eq!(
+                history_connection(true, unasked, true),
+                connect(RestoreExisting, true)
+            );
+            assert_eq!(
+                history_connection(true, unasked, false),
+                connect(RestoreExisting, false)
             );
         }
-        // Retry asks for the reader in person.
-        assert_eq!(start_intent(OpenHistory, OpenHistory, false), OpenHistory);
+        // Retry and Resume ask for the reader in person.
+        for may_start_unasked in [true, false] {
+            assert_eq!(
+                history_connection(false, OpenHistory, may_start_unasked),
+                connect(OpenHistory, true)
+            );
+            assert_eq!(
+                history_connection(true, OpenHistory, may_start_unasked),
+                connect(RestoreExisting, true)
+            );
+        }
     }
 }

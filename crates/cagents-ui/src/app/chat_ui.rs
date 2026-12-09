@@ -13226,8 +13226,10 @@ impl Cagents {
 
     /// Preserve only the exact explicit launch the failed pane was trying.
     pub(super) fn chat_retry_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
-        if let Some(intent) = self.saved_history_restore_intent(card, session) {
-            return intent;
+        if self.is_saved_history_reader(card, session) {
+            // A person asks to see this pane's history again; see
+            // `saved_history_connection` for how it connects.
+            return chat::Intent::OpenHistory;
         }
         if let Some((request, retry)) = self.chat_ui.explicit_starts.get(&card)
             && request == session
@@ -15282,9 +15284,11 @@ impl Cagents {
         if self.chat_awaiting_admission(card) || self.holds_reopen(card) {
             return Task::none();
         }
-        let intent = self
-            .saved_history_start_intent(card, &session, intent)
-            .unwrap_or(intent);
+        let (intent, recreate_history) = self
+            .saved_history_connection(card, &session, intent)
+            .map_or((intent, false), |connection| {
+                (connection.intent, connection.recreate_reader)
+            });
         let resume_origin = if source.is_none()
             && !terminate_source
             && matches!(
@@ -15320,6 +15324,7 @@ impl Cagents {
             None,
             None,
             resume_origin,
+            recreate_history,
         )
     }
 
@@ -15338,6 +15343,7 @@ impl Cagents {
             Some(canonical),
             None,
             None,
+            false,
         )
     }
 
@@ -15351,6 +15357,7 @@ impl Cagents {
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
+        recreate_history: bool,
     ) -> Task<Message> {
         let Some(admission) = self.workspace_write_admission() else {
             return Task::none();
@@ -15371,8 +15378,9 @@ impl Cagents {
             .startup_gate
             .initial_panes
             .chat_intent(card, initial_session, intent);
-        let attach_history_resume = intent == chat::Intent::RestoreExisting
-            && self.saved_history_resume_matches(card, &session);
+        let attach_history_resume = (intent == chat::Intent::RestoreExisting
+            && self.saved_history_resume_matches(card, &session))
+        .then_some(recreate_history);
         if intent == chat::Intent::OpenHistory {
             self.chat_ui
                 .explicit_starts
@@ -15488,7 +15496,7 @@ impl Cagents {
         upgrade_admission: Option<chat::Session>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
-        attach_history_resume: bool,
+        attach_history_resume: Option<bool>,
         wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
         if let Some(canonical) = upgrade_admission {
@@ -15497,8 +15505,8 @@ impl Cagents {
             ClientHandle::connect_in_pane(pane, session, wake)
         } else if let Some(origin) = resume_origin {
             ClientHandle::resume_in_pane(origin, session, intent, wake)
-        } else if attach_history_resume {
-            history_resume::attach(session, crate::device::unattended_start_allowed(), wake)
+        } else if let Some(recreate_reader) = attach_history_resume {
+            history_resume::attach(session, recreate_reader, wake)
         } else {
             ClientHandle::connect(session, intent, source, terminate_source, None, wake)
         }
@@ -16681,6 +16689,7 @@ impl Cagents {
             None,
             Some(pane_start),
             None,
+            false,
         )
     }
 
@@ -20887,13 +20896,12 @@ impl Cagents {
                     // The reader can disconnect after its button was drawn.
                     // Recover its normal read-only attachment first; a stale
                     // Resume click must neither become a launch nor do nothing.
-                    return self.start_chat(
-                        target.card,
-                        session,
-                        chat::Intent::Restore,
-                        None,
-                        false,
-                    );
+                    let intent = if saved_reader {
+                        chat::Intent::OpenHistory
+                    } else {
+                        chat::Intent::Restore
+                    };
+                    return self.start_chat(target.card, session, intent, None, false);
                 }
                 if !runtime.is_saved_history_snapshot(&snapshot)
                     || snapshot.history_loading

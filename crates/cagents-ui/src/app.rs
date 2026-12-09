@@ -6231,7 +6231,7 @@ impl Cagents {
                 }
                 CardKind::Chat(session) => {
                     if self.is_saved_history_reader(card.id, &session) {
-                        // `saved_history_start_intent` decides whether this
+                        // `saved_history_connection` decides whether this
                         // restore may recreate the reader or only attach.
                         repository_tasks.push(self.open_chat(
                             card.id,
