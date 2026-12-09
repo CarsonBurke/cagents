@@ -905,11 +905,26 @@ pub(super) fn reopen(
     // A chat descriptor can omit the terminal while the registry still
     // binds the original console to its agent. A chat-only start would
     // take over that agent and lose the console binding.
-    let bound = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_for_session(saved.id)?;
-    if bound.is_some_and(|agent| needs_saved_console(host, saved, &agent)) {
+    let (bound, stopped_without_pane) = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let bound = store.agent_for_session(saved.id)?;
+        let stopped_without_pane = if let Some(agent) = &bound
+            && basis != Basis::Boot
+            && !agent.closed
+            && agent.console.is_none()
+            && saved.terminal.is_none()
+            && matches!(&agent.session, Some(HostedSession::Chat(bound)) if bound == saved)
+        {
+            store.agent_process_ended(agent.id)? && store.chat_pane_descriptor(saved.id)?.is_none()
+        } else {
+            false
+        };
+        (bound, stopped_without_pane)
+    };
+    if bound
+        .as_ref()
+        .is_some_and(|agent| needs_saved_console(host, saved, agent))
+    {
         return Err(
             "This managed agent console must reopen with its saved terminal; the provider was not started"
                 .into(),
@@ -958,6 +973,27 @@ pub(super) fn reopen(
             hosted.is_some_and(|record| !record.handle.is_read_only_history()),
         )
     };
+    if stopped_without_pane
+        && saved.owns_codex_listener()
+        && saved.proof.as_ref() != Some(&proof)
+        && let Some(agent) = bound
+    {
+        super::super::chat::codex_reconnect::restore_under_start_gate(
+            host,
+            saved,
+            registry.clone(),
+            agent.id,
+        )
+        .map_err(|error| error.message)?;
+        let session =
+            super::super::chat::resolve_upgrade(host, saved).map_err(|error| error.message)?;
+        return Ok(Reopened {
+            session,
+            note: None,
+            starting: Some(false),
+            boot: None,
+        });
+    }
     let codex_pair = will_reopen_codex_terminal(saved)?;
     if codex_pair && basis == Basis::Prompt {
         return Err(format!(
@@ -988,7 +1024,12 @@ pub(super) fn reopen(
                     .into(),
             );
         }
-        if basis == Basis::Prompt && !ended_here && !earlier_boot {
+        if basis == Basis::Prompt
+            && !ended_here
+            && !earlier_boot
+            && !(stopped_without_pane
+                && !super::super::chat::has_native_owner(source).map_err(|error| error.message)?)
+        {
             return Err(format!(
                 "The daemon restarted since its provider last ran, so it cannot tell whether that process still writes the conversation. Once it has ended, resume it with `cagents resume {}`",
                 source.id

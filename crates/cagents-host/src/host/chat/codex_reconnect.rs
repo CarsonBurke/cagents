@@ -54,12 +54,21 @@ pub(in crate::host) fn restore(host: &SharedHost, source: &Session) -> Result<bo
     };
     let starts = agent_execution::start_gate(host, agent.id);
     let _starting = starts.lock().unwrap_or_else(|p| p.into_inner());
-    let gate = agent_execution::agent_gate(host, agent.id);
+    restore_under_start_gate(host, source, registry, agent.id)
+}
+
+pub(in crate::host) fn restore_under_start_gate(
+    host: &SharedHost,
+    source: &Session,
+    registry: SharedRegistry,
+    agent: AgentId,
+) -> Result<bool, ProtocolError> {
+    let gate = agent_execution::agent_gate(host, agent);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let agent = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .agent(agent.id)
+        .agent(agent)
         .map_err(retryable_unavailable)?;
     // A concurrent window may already have recovered the agent while we
     // waited. Its exact alias is checked by resolve_upgrade.
