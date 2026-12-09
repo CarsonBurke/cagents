@@ -707,6 +707,12 @@ impl Cagents {
         if self.workspace_holds_chat_start(card) || !self.chat_offers_fresh_conversation(card) {
             return Task::none();
         }
+        // Before the first snapshot, a scoped pane may already belong to
+        // a shared view. Wait to learn that before retiring its conversation.
+        if self.shared_registry_connecting() && !self.pane_is_private(card) {
+            self.say_in_chat(card, WORKSPACE_HOLDS_START);
+            return Task::none();
+        }
         // The draft Fresh keeps must be complete: its button is disabled
         // until a pending send, paste or attachment settles.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
@@ -958,11 +964,8 @@ impl Cagents {
                 .views
                 .iter()
                 .any(|view| view.panes.iter().any(|pane| pane.id == target.card));
-        if !shared && self.pane_is_private(target.card) {
-            return self.record_local_fresh_draft(target.card, source, requested, replacement);
-        }
         if !shared {
-            return self.show_fresh_draft(target.card, replacement);
+            return self.record_local_fresh_draft(target.card, source, requested, replacement);
         }
 
         // Keep the stopped pane and unsent composer until the daemon accepts
