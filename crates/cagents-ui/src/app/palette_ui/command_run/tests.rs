@@ -387,3 +387,62 @@ fn a_link_from_another_repository_is_not_sent_with_the_selected_project() {
     flow.project = Some("/work/other".into());
     assert_eq!(flow.request().unwrap().project, flow.project);
 }
+
+#[test]
+fn enter_held_on_the_list_does_not_answer_the_run_it_chose() {
+    let triage = summary("Triage", Accepts::Issue, None);
+    let mut app = app_with(vec![triage.clone()]);
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    assert_eq!(app.selected_saved_command(), Some(triage.id));
+    let enter = |repeat| {
+        crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+            .code(keyboard::key::Code::Enter)
+            .repeat(repeat)
+            .event()
+    };
+    assert!(app.palette_key_event(&enter(false)).is_some());
+    assert!(matches!(flow(&app).stage, Stage::Asking(None)));
+    // The repeats reach the run before its field takes the keyboard.
+    for _ in 0..3 {
+        assert!(app.palette_key_event(&enter(true)).is_some());
+    }
+    assert!(
+        matches!(flow(&app).stage, Stage::Asking(None)),
+        "the held Enter submitted nothing yet: {:?}",
+        flow(&app).stage
+    );
+    // A press made on the run answers it, and so do its own repeats.
+    assert!(app.palette_key_event(&enter(false)).is_some());
+    assert!(matches!(flow(&app).stage, Stage::Asking(Some(_))));
+    assert!(app.palette_key_event(&enter(true)).is_some());
+    assert!(matches!(flow(&app).stage, Stage::Asking(Some(_))));
+}
+
+#[test]
+fn enter_held_on_one_palette_page_chooses_nothing_on_the_next() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone()]);
+    let _ = app.update_palette(super::super::Action::Open);
+    let enter = |repeat| {
+        crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+            .code(keyboard::key::Code::Enter)
+            .repeat(repeat)
+            .event()
+    };
+    // The Enter that chose an entry opening the commands, on the page
+    // before them.
+    assert!(app.held_key.admits(
+        &enter(false),
+        crate::app::held_key::Surface::Palette(app.palette.page())
+    ));
+    let _ = app.update_palette(super::super::Action::OpenCommands);
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    assert!(app.palette_key_event(&enter(true)).is_some());
+    assert!(app.palette.command_run.is_none(), "nothing ran");
+    assert!(app.palette.query.is_some(), "the commands stay open");
+    assert!(app.palette_key_event(&enter(false)).is_some());
+    assert!(
+        matches!(flow(&app).stage, Stage::Running),
+        "a press of its own runs it"
+    );
+}

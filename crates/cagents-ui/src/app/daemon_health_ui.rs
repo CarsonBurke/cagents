@@ -270,6 +270,10 @@ impl Cagents {
             && !modifiers.control()
             && !modifiers.alt()
             && !modifiers.logo()
+            && self.held_key.admits(
+                event,
+                held_key::Surface::DaemonHealth(self.daemon_health_ui.generation),
+            )
         {
             let action = if self.daemon_health_ui.focus == 1 {
                 self.daemon_health_ui
@@ -918,6 +922,14 @@ mod tests {
         assert!(!app.daemon_health_ui.restarting);
         assert!(app.daemon_health_ui.target.is_none());
         assert_eq!(app.daemon_health_ui.focus, 0);
+        // Held on Check again, the Enter does not answer the check it
+        // started.
+        let held = crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+            .code(keyboard::key::Code::Tab)
+            .repeat(true)
+            .event();
+        drop(app.daemon_health_key_event(&held, false));
+        assert!(app.daemon_health_ui.confirmation);
         drop(app.daemon_health_key_event(&key(keyboard::key::Named::Enter), false));
         assert!(
             !app.daemon_health_ui.confirmation,

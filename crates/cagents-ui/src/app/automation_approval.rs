@@ -1095,7 +1095,13 @@ impl Cagents {
                 && !captured
                 && !modifiers.control()
                 && !modifiers.alt()
-                && !modifiers.logo())
+                && !modifiers.logo()
+                // Only an Enter pressed on this approval answers it, not
+                // one held from the approval it replaced.
+                && self.held_key.admits(
+                    event,
+                    held_key::Surface::AutomationApproval(self.automation_approval.generation),
+                ))
         {
             let action = if *key == Named::Escape || self.automation_approval.focus == 0 {
                 Action::Dismiss {
@@ -2180,6 +2186,50 @@ mod tests {
             assert_eq!(app.automation_approval.proposal, Some(proposal));
             assert_eq!(app.automation_approval.focus, 0);
         }
+    }
+
+    #[test]
+    fn approval_answers_only_an_enter_pressed_while_it_shows() {
+        let enter = |repeat| {
+            crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
+                .code(keyboard::key::Code::Enter)
+                .repeat(repeat)
+                .message(false)
+        };
+        let (mut app, proposal) = reviewing();
+        let reopen = |app: &mut Cagents| {
+            drop(app.update(Message::AutomationApproval(Action::Open {
+                id: proposal.id,
+                revision: proposal.revision,
+            })));
+            assert!(app.automation_approval_open());
+        };
+        // Enter on Not now answers this review, and keeps repeating at the
+        // one that takes its place.
+        drop(app.update(enter(false)));
+        assert!(!app.automation_approval_open());
+        reopen(&mut app);
+        drop(app.update(enter(true)));
+        assert!(
+            app.automation_approval_open(),
+            "a held Enter must not answer the review that replaced the one it answered"
+        );
+        // Nor does an Enter pressed before the review showed, as one that
+        // sent a message whose agent asked for it.
+        drop(app.update(Message::AutomationApproval(Action::Dismiss {
+            id: proposal.id,
+            revision: proposal.revision,
+            generation: app.automation_approval.generation,
+        })));
+        drop(app.update(enter(false)));
+        reopen(&mut app);
+        drop(app.update(enter(true)));
+        assert!(app.automation_approval_open());
+        drop(app.update(enter(false)));
+        assert!(
+            !app.automation_approval_open(),
+            "an Enter pressed on the review answers it"
+        );
     }
 
     #[test]

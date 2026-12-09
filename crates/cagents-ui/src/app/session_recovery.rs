@@ -345,6 +345,10 @@ impl Cagents {
             && !modifiers.control()
             && !modifiers.alt()
             && !modifiers.logo()
+            && self.held_key.admits(
+                event,
+                held_key::Surface::SessionRecovery(self.session_recovery.generation),
+            )
         {
             return Some(
                 self.update_session_recovery(if self.session_recovery.focus == 1 {

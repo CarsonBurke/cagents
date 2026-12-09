@@ -58,6 +58,7 @@ mod file_ui;
 #[cfg(any(debug_assertions, feature = "development"))]
 mod fixture_seed;
 mod git_ui;
+mod held_key;
 mod history_ui;
 mod key_filter;
 #[cfg(feature = "latency-harness")]
@@ -5395,6 +5396,10 @@ pub struct Cagents {
     /// has just answered an Escape on its own, so the key reaching the
     /// window after is spent rather than answered a second time.
     escape_answered: bool,
+    /// The key last pressed and the surface that acted on it, so the
+    /// window's own handlers refuse the repeats of a press that reached
+    /// another surface; see [`held_key`].
+    held_key: held_key::HeldKey,
     /// The pane focus-follows-mouse gave focus to, and the pane the person
     /// last clicked or typed in before it; see [`Cagents::placement_anchor`].
     hover_focus: Option<HoverFocus>,
@@ -10994,6 +10999,7 @@ impl Cagents {
     /// palette's own field answers, a step with nowhere to go. Typing
     /// reaches those at input rate.
     fn key_event(&mut self, event: keyboard::Event, captured: bool) -> (Task<Message>, Projection) {
+        self.held_key.note(&event);
         // A surface answered this Escape before the window saw it: running
         // the chain too would answer it twice, such as by closing the menu
         // whose question an account popover withdrew, or the Files dialog
@@ -18393,6 +18399,7 @@ impl Application for Cagents {
             released_repository_navigation: HashMap::new(),
             keyboard_owed: None,
             escape_answered: false,
+            held_key: held_key::HeldKey::default(),
             hover_focus: None,
             reported_title_save: ReportedTitleSave::default(),
             lifecycle_sweep_destination: None,
