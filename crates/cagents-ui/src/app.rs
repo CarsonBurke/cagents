@@ -13450,7 +13450,9 @@ impl Cagents {
                             },
                             design::title(if let Some((title, _)) = self.update_restore_wait(id) {
                                 std::borrow::Cow::Borrowed(title)
-                            } else if self.reopen_failed(id) {
+                            } else if self.reopen_failed(id)
+                                || self.missing_transcript_diagnostic(id).is_some()
+                            {
                                 std::borrow::Cow::Borrowed("Couldn't reopen this conversation")
                             } else if self.terminal_creation_failed(id) {
                                 terminal_failure::creation_title(None)
@@ -13480,15 +13482,16 @@ impl Cagents {
                             std::borrow::Cow::Owned(sentence)
                         } else if let Some(blocked) = self.blocked_failure(id) {
                             std::borrow::Cow::Borrowed(blocked.reopen.headline())
-                        } else if self.chat_capacity_guidance(id).is_some() {
-                            // Its guidance below says what to do next.
+                        } else if self.chat_capacity_guidance(id).is_some()
+                            || crate::chat::failure::missing_claude_transcript_details(message.message()).is_some()
+                        {
                             std::borrow::Cow::Borrowed(crate::chat::failure::headline(message.message()))
                         } else { std::borrow::Cow::Borrowed(message.message()) })
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .width(Length::Fill)
                             .into(),
-                        if self.blocked_failure_source(id).is_some() {
-                            self.blocked_failure_diagnostics(id)
+                        if self.blocked_details_source(id).is_some() {
+                            self.chat_start_diagnostics(id)
                         } else if matches!(message, terminal_failure::Failure::Terminal(_)) {
                             widget::column::with_children(vec![
                                 self.terminal_diagnostic_summary(id),

@@ -313,6 +313,7 @@ pub fn transcript(config: &Path, cwd: &Path, id: &str) -> Result<PathBuf, String
 #[derive(Debug)]
 pub enum TranscriptError {
     Invalid(String),
+    Missing(String),
     Unavailable(String),
 }
 
@@ -320,7 +321,9 @@ pub enum TranscriptError {
 impl std::fmt::Display for TranscriptError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Invalid(message) | Self::Unavailable(message) => message.fmt(formatter),
+            Self::Invalid(message) | Self::Missing(message) | Self::Unavailable(message) => {
+                message.fmt(formatter)
+            }
         }
     }
 }
@@ -331,19 +334,32 @@ pub fn transcript_for_start(
     cwd: &Path,
     id: &str,
 ) -> Result<PathBuf, TranscriptError> {
-    use TranscriptError::{Invalid, Unavailable};
+    use TranscriptError::{Invalid, Missing, Unavailable};
+
+    let inspect = |label: &str, path: &Path, error: std::io::Error| {
+        let details = format!("{label} at {}: {error}", path.display());
+        if error.kind() == std::io::ErrorKind::NotFound {
+            Missing(details)
+        } else {
+            Unavailable(details)
+        }
+    };
     let lookup = TranscriptLookup::new(cwd, id).map_err(Invalid)?;
-    let root = config.join("projects").canonicalize().map_err(|e| {
-        Unavailable(format!(
-            "Claude history project directory is unavailable: {e}"
-        ))
+    let projects_path = config.join("projects");
+    let root = projects_path.canonicalize().map_err(|error| {
+        inspect(
+            "Claude history project directory is unavailable",
+            &projects_path,
+            error,
+        )
     })?;
     let mut projects = lookup
         .projects(&root)
-        .map_err(|e| Unavailable(e.to_string()))?;
+        .map_err(|error| inspect("Cannot list Claude history projects", &root, error))?;
     let project = if lookup.hashed() {
         let mut candidate = None;
         let mut dangling_transcript = false;
+        let mut irregular_transcript = false;
         for project in projects {
             let project = project.map_err(|e| Unavailable(e.to_string()))?;
             let path = project.join(&lookup.filename);
@@ -358,7 +374,9 @@ pub fn transcript_for_start(
                         ));
                     }
                 }
-                Ok(_) => {}
+                // Something other than a transcript holds its name, so the
+                // transcript is not simply missing.
+                Ok(_) => irregular_transcript = true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     match std::fs::symlink_metadata(&path) {
                         Ok(metadata) => dangling_transcript |= metadata.file_type().is_symlink(),
@@ -370,11 +388,20 @@ pub fn transcript_for_start(
             }
         }
         candidate.ok_or_else(|| {
-            let message = "Exact Claude transcript not found for this long project path".into();
             if dangling_transcript {
-                Invalid(message)
+                Invalid("Exact Claude transcript not found for this long project path".into())
+            } else if irregular_transcript {
+                Unavailable(format!(
+                    "{} under {} is not a regular file",
+                    lookup.filename,
+                    root.display()
+                ))
             } else {
-                Unavailable(message)
+                Missing(format!(
+                    "{} was not found under {}",
+                    lookup.filename,
+                    root.display()
+                ))
             }
         })?
     } else {
@@ -385,7 +412,7 @@ pub fn transcript_for_start(
     };
     let project = project
         .canonicalize()
-        .map_err(|e| Unavailable(format!("Claude project history is unavailable: {e}")))?;
+        .map_err(|error| inspect("Claude project history is unavailable", &project, error))?;
     if !project.starts_with(&root) {
         return Err(Invalid(
             "Claude project history escapes its configuration directory".into(),
@@ -393,7 +420,7 @@ pub fn transcript_for_start(
     }
     let path = project.join(lookup.filename);
     if std::fs::symlink_metadata(&path)
-        .map_err(|e| Unavailable(format!("Exact Claude session history is unavailable: {e}")))?
+        .map_err(|error| inspect("Exact Claude session history is unavailable", &path, error))?
         .file_type()
         .is_symlink()
     {
@@ -636,7 +663,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_claude_history_is_unavailable_until_the_same_path_is_restored() {
+    fn missing_claude_history_is_reported_until_the_same_path_is_restored() {
         let root = crate::test_fixture::tempdir().unwrap();
         let config = root.path().join("claude");
         let cwd = root.path().join("project");
@@ -645,7 +672,9 @@ mod tests {
         let file = directory.join(format!("{SESSION}.jsonl"));
         for repair in 0..3 {
             let failure = transcript_for_start(&config, &cwd, SESSION).unwrap_err();
-            assert!(matches!(failure, TranscriptError::Unavailable(_)));
+            assert!(
+                matches!(&failure, TranscriptError::Missing(details) if details.contains(config.to_str().unwrap()))
+            );
             assert_eq!(
                 transcript(&config, &cwd, SESSION).unwrap_err(),
                 failure.to_string(),
@@ -721,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_hashed_claude_history_is_unavailable_but_ambiguity_is_invalid() {
+    fn hashed_history_distinguishes_missing_transcripts_from_ambiguous_paths() {
         let root = crate::test_fixture::tempdir().unwrap();
         let config = root.path().join("claude");
         let cwd = root.path().join("a".repeat(210));
@@ -731,8 +760,16 @@ mod tests {
         std::fs::create_dir_all(config.join("projects")).unwrap();
         assert!(matches!(
             transcript_for_start(&config, &cwd, SESSION),
-            Err(TranscriptError::Unavailable(_))
+            Err(TranscriptError::Missing(_))
         ));
+        // A directory under the transcript's name is not a missing transcript.
+        let irregular = config.join("projects").join(format!("{prefix}-irregular"));
+        std::fs::create_dir_all(irregular.join(format!("{SESSION}.jsonl"))).unwrap();
+        assert!(matches!(
+            transcript_for_start(&config, &cwd, SESSION),
+            Err(TranscriptError::Unavailable(message)) if message.contains("not a regular file")
+        ));
+        std::fs::remove_dir_all(&irregular).unwrap();
         let first = config.join("projects").join(format!("{prefix}-first"));
         let second = config.join("projects").join(format!("{prefix}-second"));
         for directory in [&first, &second] {
@@ -820,7 +857,7 @@ mod transcript_lookup_tests {
         assert!(!transcript_exists(root.path(), Path::new(&cwd), ID));
         assert!(matches!(
             transcript_for_start(root.path(), Path::new(&cwd), ID),
-            Err(TranscriptError::Unavailable(_))
+            Err(TranscriptError::Missing(_))
         ));
     }
 

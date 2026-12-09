@@ -1060,7 +1060,9 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
     // Nothing saved at all.
     assert!(matches!(
         create_for_start(&launch(id)),
-        Err(SetupError::Unavailable(_))
+        Err(SetupError::Unavailable(message))
+            if message.starts_with(crate::chat::failure::MISSING_CLAUDE_TRANSCRIPT)
+                && message.contains(config.join("projects").to_str().unwrap())
     ));
     // Too large for cagents to index, though Claude Code reads it.
     std::fs::create_dir_all(config.join("projects")).unwrap();
@@ -1094,9 +1096,12 @@ fn an_unreadable_transcript_still_resumes_and_a_missing_one_refuses() {
     assert!(body.starts_with("cagents could not read"), "{body}");
     assert!(body.contains("Details: "), "{body}");
     // Another conversation in the same project has no transcript.
+    let missing = "00000000-0000-4000-8000-000000000002";
     assert!(matches!(
-        create_for_start(&launch("00000000-0000-4000-8000-000000000002")),
-        Err(SetupError::Unavailable(_))
+        create_for_start(&launch(missing)),
+        Err(SetupError::Unavailable(message))
+            if message.starts_with(crate::chat::failure::MISSING_CLAUDE_TRANSCRIPT)
+                && message.contains(project.join(format!("{missing}.jsonl")).to_str().unwrap())
     ));
     // A reader with no provider has nothing to show and still refuses.
     std::fs::remove_dir(&cwd).unwrap();

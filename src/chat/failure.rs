@@ -474,6 +474,20 @@ impl<'a> Failure<'a> {
     }
 }
 
+pub const MISSING_CLAUDE_TRANSCRIPT: &str =
+    "The saved Claude transcript is missing. Restore it to reopen this conversation.";
+
+pub fn missing_claude_transcript(diagnostic: &str) -> String {
+    format!("{MISSING_CLAUDE_TRANSCRIPT}\n\n{diagnostic}")
+}
+
+/// Display the reason and diagnostic separately. This does not assign retry
+/// authority, which is carried by the startup refusal.
+pub fn missing_claude_transcript_details(message: &str) -> Option<&str> {
+    let (summary, diagnostic) = message.split_once("\n\n")?;
+    (summary == MISSING_CLAUDE_TRANSCRIPT).then_some(diagnostic)
+}
+
 /// A failure's message in one line: its first line of prose, or "Request
 /// failed" for a raw provider payload, which reads as nothing.
 pub fn headline(message: &str) -> &str {
@@ -845,6 +859,21 @@ impl DeliveryOutcome {
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_transcript_diagnostic_round_trips_without_claiming_unrelated_messages() {
+        let details = "No file exists at the saved path.\n\nCheck the original account.";
+        let message = missing_claude_transcript(details);
+        assert_eq!(missing_claude_transcript_details(&message), Some(details));
+        assert_eq!(
+            missing_claude_transcript_details(MISSING_CLAUDE_TRANSCRIPT),
+            None
+        );
+        assert_eq!(
+            missing_claude_transcript_details(&format!("A different refusal.\n\n{details}")),
+            None
+        );
+    }
 
     #[test]
     fn delivery_outcomes_split_into_their_outcome_and_next_step() {
