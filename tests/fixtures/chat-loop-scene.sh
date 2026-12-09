@@ -148,13 +148,13 @@ press 'Scheduled: ' && wait_for 'Stop all' 10
 shot loop-several-details
 
 frames <<'EOF'
-{"_sleep":8}
+{"_sleep":25}
 {"type":"assistant","uuid":"loop-stop-@TURN@","message":{"id":"loop-stop-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_delete_@TURN@","name":"CronDelete","input":{"id":"4cdd16d5"}},{"type":"tool_use","id":"toolu_unwake_@TURN@","name":"ScheduleWakeup","input":{"stop":true}}]}}
 {"type":"user","uuid":"loop-delete-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_delete_@TURN@","content":"Cancelled job 4cdd16d5."}]},"tool_use_result":{"id":"4cdd16d5"}}
 {"type":"user","uuid":"loop-unwake-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_unwake_@TURN@","content":"Loop stopped."}]},"tool_use_result":{"stopped":true,"cancelledWakeups":1}}
 EOF
 reply "Both are cancelled; nothing else is scheduled."
-press 'Stop all' && sleep 2
+press 'Stop all'
 shot loop-stopping
 wait_for 'nothing else is scheduled' 30
 "$ne" drive key Escape >/dev/null 2>&1
