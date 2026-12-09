@@ -413,14 +413,27 @@ enum PrivateModeSequence {
 }
 
 impl PrivateModeSequence {
-    fn may_change_columns(&mut self, bytes: &[u8]) -> bool {
+    /// Tracks DEC private-mode sequences across writes. Without a retained
+    /// window only the trailing partial sequence matters; every ESC and
+    /// eight-bit CSI restarts the state, so the scan can begin at the last one.
+    fn may_change_columns(&mut self, mut bytes: &[u8], retained: bool) -> bool {
         use PrivateModeSequence::*;
 
-        if matches!(self, Ground) && !bytes.contains(&0x1b) && !bytes.contains(&0x9b) {
-            return false;
+        if !retained && let Some(last) = memchr::memrchr2(0x1b, 0x9b, bytes) {
+            bytes = &bytes[last..];
         }
         let mut changes_columns = false;
-        for &byte in bytes {
+        let mut index = 0;
+        while index < bytes.len() {
+            // Ground text cannot start a sequence; skip to the next introducer.
+            if matches!(self, Ground) {
+                let Some(skip) = memchr::memchr2(0x1b, 0x9b, &bytes[index..]) else {
+                    break;
+                };
+                index += skip;
+            }
+            let byte = bytes[index];
+            index += 1;
             *self = match (&*self, byte) {
                 (_, 0x1b) => Escape,
                 // Ghostty also accepts eight-bit CSI in non-ground states.
@@ -485,7 +498,9 @@ impl ViewportCache {
         // DECCOLM can reflow history even if a later command in the same
         // write restores the original width. Carry a partial CSI separately
         // from the retained window so it survives a clear or idle expiry.
-        let mode_sequence = self.mode_sequence.may_change_columns(bytes);
+        let mode_sequence = self
+            .mode_sequence
+            .may_change_columns(bytes, self.window.is_some());
         let mode3_enabled =
             self.window.is_some() && terminal.mode(Mode::ENABLE_MODE3).unwrap_or(true);
         terminal.vt_write(bytes);
@@ -900,6 +915,25 @@ mod tests {
         cache.write_output(&mut terminal, b"3;25h");
         assert_eq!(terminal.cols().unwrap(), 80);
         assert!(cache.window.is_none());
+    }
+
+    #[test]
+    fn private_mode_tracking_skips_text_and_keeps_only_the_trailing_partial_sequence() {
+        let text = "plain ▛ output ".repeat(64);
+        let mut sequence = PrivateModeSequence::default();
+        // A retained window sees a column mode between runs of text.
+        let chunk = format!("{text}\x1b[?25l{text}\x1b[?3h{text}");
+        assert!(sequence.may_change_columns(chunk.as_bytes(), true));
+        assert!(matches!(sequence, PrivateModeSequence::Ground));
+        assert!(!sequence.may_change_columns(text.as_bytes(), true));
+
+        // Without one, only the state left by the last introducer survives.
+        let chunk = format!("{text}\x1b[?3h{text}\x1b[?4");
+        sequence.may_change_columns(chunk.as_bytes(), false);
+        assert!(sequence.may_change_columns(b"0h", true));
+        assert!(matches!(sequence, PrivateModeSequence::Ground));
+        sequence.may_change_columns(b"\x1b[?3h done", false);
+        assert!(!sequence.may_change_columns(b"more text", true));
     }
 
     #[test]
