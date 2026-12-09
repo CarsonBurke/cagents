@@ -1358,7 +1358,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
     handle
         .0
         .commands
-        .send((
+        .send(CommandRequest::Actor(
             ActorCommand::Provider {
                 run: None,
                 decline_only: false,
@@ -1379,7 +1379,10 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
     handle
         .0
         .commands
-        .send((ActorCommand::CheckUpdateReadiness(result), reply))
+        .send(CommandRequest::Actor(
+            ActorCommand::CheckUpdateReadiness(result),
+            reply,
+        ))
         .unwrap();
     handle.wake();
     assert!(matches!(
@@ -1932,7 +1935,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
     handle
         .0
         .commands
-        .send((
+        .send(CommandRequest::Actor(
             ActorCommand::Provider {
                 run: None,
                 decline_only: false,
@@ -1951,7 +1954,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
     handle
         .0
         .commands
-        .send((
+        .send(CommandRequest::Actor(
             ActorCommand::Interrupt {
                 run: None,
                 including_subagents: false,
@@ -9718,6 +9721,130 @@ fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() 
         assert_eq!(running.detail, crate::chat::WAITING_ON_BACKGROUND_WORK);
     }
     handle.close().unwrap();
+}
+
+#[test]
+fn idle_close_expired_request_leaves_the_actor_available() {
+    let (handle, release) = pause_idle_stdio_actor();
+    drop(queue_idle_close(
+        &handle,
+        IdleClose::Capacity(DetachedWork::Stop),
+        Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
+    ));
+    // The deadline also applies if the caller has not dropped its receiver yet.
+    let expired = queue_idle_close(
+        &handle,
+        IdleClose::AccountSwitch(DetachedWork::Spare),
+        Instant::now(),
+    );
+
+    release.send(()).unwrap();
+    assert_eq!(handle.check_update_readiness(), Ok(UpdateReadiness::Idle));
+    assert_eq!(
+        expired.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Disconnected)
+    );
+    assert!(!handle.0.stop.load(Ordering::Acquire));
+    assert!(handle.0.detached_work.get().is_none());
+    assert!(!handle.0.retain_cleanup_receipt.load(Ordering::Acquire));
+    handle.close().unwrap();
+}
+
+#[test]
+fn idle_close_accepted_request_tears_down_without_another_wake() {
+    let (handle, release) = pause_idle_stdio_actor();
+    let response = queue_idle_close(
+        &handle,
+        IdleClose::Capacity(DetachedWork::Spare),
+        Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT,
+    );
+    release.send(()).unwrap();
+    assert!(
+        response
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+    );
+    // Keep the provider quiet and leave the handle open until teardown finishes.
+    let stopped = until(&handle, |snapshot| snapshot.exited && handle.is_completed());
+    assert!(stopped.error.is_none());
+    assert_eq!(handle.0.detached_work.get(), Some(DetachedWork::Spare));
+    handle.close().unwrap();
+}
+
+fn queue_idle_close(
+    handle: &LocalHandle,
+    mode: IdleClose,
+    deadline: Instant,
+) -> crossbeam_channel::Receiver<Result<bool, Rejection>> {
+    let (reply, response) = crossbeam_channel::bounded(1);
+    handle
+        .0
+        .commands
+        .send(CommandRequest::CloseIfIdle(IdleCloseRequest {
+            generation: handle.snapshot(None).unwrap().generation,
+            mode,
+            reply,
+            deadline,
+            acknowledgement: Arc::new(Mutex::new(())),
+        }))
+        .unwrap();
+    response
+}
+
+fn pause_idle_stdio_actor() -> (LocalHandle, crossbeam_channel::Sender<()>) {
+    struct Idle;
+    impl Adapter for Idle {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                writes: vec![Value::Null],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            panic!("no provider input expected")
+        }
+
+        fn receive(&mut self, frame: Value) -> Result<Step, String> {
+            assert_eq!(frame, Value::Null);
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+    }
+
+    let (entered, parked) = crossbeam_channel::bounded(1);
+    let (release, wait) = crossbeam_channel::bounded(1);
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let mut initial = Idle.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    // Pause on the first ready frame so the test can queue a request that
+    // the actor will discover without any notification on the wake socket.
+    let handle = LocalHandle::start(spec, Box::new(Idle), initial, store, None, move |update| {
+        if matches!(update, Update::Ready) {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    })
+    .unwrap();
+    parked.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.0.state.lock().unwrap().native_continuity = super::super::NativeContinuity::Durable {
+        provider_version: "fixture".into(),
+    };
+    (handle, release)
 }
 
 #[test]
