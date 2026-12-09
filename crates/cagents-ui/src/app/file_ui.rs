@@ -1035,7 +1035,7 @@ mod tests {
         }));
         assert!(
             app.notices.recent().any(|entry| entry.notice.message
-                == "tool.AppImage can run as a program, so it is selected in your file manager \
+                == "tool.AppImage can run as a program, so it is shown in your file manager \
                     instead of opened"),
             "{:?}",
             app.notices

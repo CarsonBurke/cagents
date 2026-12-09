@@ -21106,7 +21106,7 @@ impl Cagents {
                     Ok(file_manager::Opened::ShownInFolder) => self.report_file_open(
                         in_dialog,
                         TransientNotice::warning(format!(
-                            "{name} can run as a program, so it is selected in your file \
+                            "{name} can run as a program, so it is shown in your file \
                              manager instead of opened"
                         )),
                     ),
