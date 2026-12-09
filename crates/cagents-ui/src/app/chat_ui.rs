@@ -22441,10 +22441,18 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Preserve any later draft or messages. An automatic retry
-                // may send only the original, definitely refused prompt.
-                let can_resubmit = !runtime.composer_has_draft()
-                    && runtime.commands.unsent().next().is_none()
+                let Some(pending) = runtime
+                    .commands
+                    .in_flight()
+                    .filter(|pending| pending.id == id)
+                else {
+                    return Task::none();
+                };
+                // Preserve any later draft or messages. The in-flight prompt
+                // itself is the first unsent entry until its refusal is applied.
+                let can_resubmit = pending.has_fresh_unsent_prompt()
+                    && !runtime.composer_has_draft()
+                    && runtime.commands.unsent().nth(1).is_none()
                     && runtime.followups.is_empty();
                 let snapshot = Arc::make_mut(&mut runtime.snapshot);
                 snapshot.provider_parked = true;
