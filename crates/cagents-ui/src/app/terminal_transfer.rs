@@ -65,7 +65,7 @@ impl Action {
 #[derive(Clone)]
 pub enum Clipboard {
     Text(String),
-    Files(crate::file_drop::Payload),
+    Files(Dropped),
     Image(Image),
 }
 
@@ -80,7 +80,7 @@ impl std::fmt::Debug for Clipboard {
     }
 }
 
-struct FileList(crate::file_drop::Payload);
+struct FileList(Dropped);
 
 impl AllowedMimeTypes for FileList {
     fn allowed() -> Cow<'static, [String]> {
@@ -95,7 +95,12 @@ impl TryFrom<(Vec<u8>, String)> for FileList {
         if mime != URI_LIST {
             return Err("Unsupported clipboard file list");
         }
-        Ok(Self(crate::file_drop::Payload::new(mime, bytes)))
+        let dropped = crate::file_drop::Payload::new(mime, bytes).decode();
+        if !matches!(&dropped, Dropped::Items(items) if items.iter().any(|item| matches!(item, Item::File(_))))
+        {
+            return Err("Clipboard has no local files");
+        }
+        Ok(Self(dropped))
     }
 }
 
@@ -117,7 +122,7 @@ fn read_clipboard(remote: bool, explicit: bool) -> iced::Task<ReadResult<Clipboa
     };
     if remote {
         clipboard::read_data_result::<FileList>().then(move |result| match result {
-            Ok(Some(FileList(payload))) => iced::Task::done(Ok(Some(Clipboard::Files(payload)))),
+            Ok(Some(FileList(dropped))) => iced::Task::done(Ok(Some(Clipboard::Files(dropped)))),
             Ok(None) => ordinary(),
             Err(error) => iced::Task::done(Err(error)),
         })
@@ -236,8 +241,8 @@ impl Cagents {
                             ))
                         })
                     }
-                    Ok(Some(Clipboard::Files(payload))) => {
-                        self.transfer_files(id, payload.decode(), "the copied files")
+                    Ok(Some(Clipboard::Files(dropped))) => {
+                        self.transfer_files(id, dropped, "the copied files")
                     }
                     Ok(Some(Clipboard::Text(text))) => {
                         let transfer = self.terminal_transfers.remove(&id).expect("active paste");
@@ -477,17 +482,21 @@ mod tests {
 
     #[test]
     fn copied_file_lists_keep_the_drop_parser_and_its_file_order() {
-        let FileList(payload) = FileList::try_from((
+        let FileList(dropped) = FileList::try_from((
             b"# copied files\r\nfile:///tmp/first%20file\r\nfile:///tmp/second\r\n".to_vec(),
             URI_LIST.into(),
         ))
         .unwrap();
         assert_eq!(
-            payload.decode(),
+            dropped,
             Dropped::Items(vec![
                 Item::File("/tmp/first file".into()),
                 Item::File("/tmp/second".into()),
             ])
+        );
+        assert!(
+            FileList::try_from((b"https://example.test/notes\n".to_vec(), URI_LIST.into()))
+                .is_err()
         );
     }
 
