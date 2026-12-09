@@ -74,12 +74,15 @@ def parallel_frontend(arguments):
     Leave invocations that already choose unstable options, or keep their
     options in an argument file, alone.
     """
-    setting = os.environ.get(FRONTEND_THREADS, "")
-    threads = int(setting) if setting.isdecimal() else DEFAULT_FRONTEND_THREADS
-    if (threads <= 1 or "RUSTC_BOOTSTRAP" in os.environ or not workspace_member()
-            or any(word.startswith(("-Z", "@")) for word in arguments[1:])):
+    setting = os.environ.get(FRONTEND_THREADS) or str(DEFAULT_FRONTEND_THREADS)
+    threads = int(setting) if setting.isdecimal() else 0
+    crate = flag(arguments, "--crate-name")
+    if (threads <= 1 or "RUSTC_BOOTSTRAP" in os.environ or not re.fullmatch(r"\w+", crate)
+            or not workspace_member() or any(word.startswith(("-Z", "@")) for word in arguments[1:])):
         return arguments
-    os.environ["RUSTC_BOOTSTRAP"] = "1"
+    # Naming the crate keeps the bootstrap to this compile, should anything
+    # it runs start another compiler.
+    os.environ["RUSTC_BOOTSTRAP"] = crate
     return [*arguments, f"-Zthreads={threads}", "-Zallow-features="]
 
 
@@ -399,11 +402,11 @@ def main(arguments):
         from hashlib import sha256
 
         started, monotonic = time.time_ns(), time.monotonic_ns()
-        diagnostic_digest = sha256()
+        diagnostic_records = []
     with compiler(arguments) as rustc:
         for record in diagnostics(rustc.stderr):
             if shadow and not artifact_notification(record):
-                diagnostic_digest.update(record)
+                diagnostic_records.append(record)
             plain = COLOR.sub(b"", record)
             human_link = human_link or plain.startswith(b"error: linking with ")
             undefined = undefined or diagnostic(record) or (human_link and bool(UNDEFINED.search(plain)))
@@ -441,7 +444,9 @@ def main(arguments):
         forward(line)
     if shadow and status == 0 and not undefined and not human_link:
         with contextlib.suppress(OSError, ValueError, KeyError, IndexError, RuntimeError):
-            record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest.hexdigest())
+            # The parallel frontend may report diagnostics in any order.
+            diagnostic_digest = sha256(b"".join(sorted(diagnostic_records))).hexdigest()
+            record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest)
     if status < 0:
         ctypes.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE
         number = -status

@@ -273,8 +273,8 @@ class ParallelFrontend(unittest.TestCase):
         for name in ("RUSTC_BOOTSTRAP", "CAGENTS_FRONTEND_THREADS", "CAGENTS_BUILD_LEASE_PHASES"):
             self.env.pop(name, None)
 
-    def compile(self, *flags, environment=None):
-        arguments = ["--crate-name", "fixture", *flags]
+    def compile(self, *flags, environment=None, driver=()):
+        arguments = [*driver, "--crate-name", "fixture", *flags]
         result = subprocess.run(
             [str(ROOT / "scripts/cargo-incremental-retry.py"), str(self.rustc), *arguments],
             env=self.env | (environment or {}), cwd=self.source,
@@ -288,15 +288,21 @@ class ParallelFrontend(unittest.TestCase):
         incremental = f"incremental={self.build / 'debug/incremental'}"
         for flags in ((), ("-C", incremental)):
             with self.subTest(flags=flags):
-                self.assertEqual(self.compile(*flags), (["-Zthreads=8", "-Zallow-features="], "1"))
-        self.assertEqual(self.compile(environment={"CAGENTS_FRONTEND_THREADS": "4"}),
-                         (["-Zthreads=4", "-Zallow-features="], "1"))
+                self.assertEqual(self.compile(*flags), (["-Zthreads=8", "-Zallow-features="], "fixture"))
+        # Clippy's driver takes the compiler's path before the arguments.
+        self.assertEqual(self.compile(driver=["/toolchain/bin/rustc"]),
+                         (["-Zthreads=8", "-Zallow-features="], "fixture"))
+        for setting, threads in (("", 8), ("4", 4)):
+            with self.subTest(setting=setting):
+                self.assertEqual(self.compile(environment={"CAGENTS_FRONTEND_THREADS": setting}),
+                                 ([f"-Zthreads={threads}", "-Zallow-features="], "fixture"))
 
     def test_dependencies_explicit_choices_and_the_setting_keep_the_command(self):
         for flags, environment in (
             ((), {"CARGO_MANIFEST_DIR": str(self.root / "registry/dependency")}),
             ((), {"CAGENTS_FRONTEND_THREADS": "0"}),
             ((), {"CAGENTS_FRONTEND_THREADS": "1"}),
+            ((), {"CAGENTS_FRONTEND_THREADS": "off"}),
             ((), {"RUSTC_BOOTSTRAP": "fixture"}),
             (("-Zthreads=2",), {}),
             (("-Z", "time-passes"), {}),
