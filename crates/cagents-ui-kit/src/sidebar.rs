@@ -3739,9 +3739,6 @@ struct PaneActivity {
     /// reports, which say nothing of it, until the conversation says the
     /// limit no longer holds or the pane stops reporting.
     limited: bool,
-    /// What the pane's provider will run by itself, as its outline. Like
-    /// the limit, it outlives activity reports, which say nothing of it.
-    schedule: crate::chat::Schedule,
 }
 
 /// Persistent interaction state owned by the application.
@@ -3964,6 +3961,12 @@ pub struct SidebarState {
     /// pointer stays; see [`ListHold`].
     list_hold: crate::interaction::hover_hold::Hold<ListHold>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
+    /// What each pane's provider will run by itself, as its outline; see
+    /// [`Self::set_card_schedule`]. Never holds an empty schedule.
+    card_schedules: BTreeMap<CardId, crate::chat::Schedule>,
+    /// Counts changes to [`Self::card_schedules`], so a caller can tell
+    /// whether any changed without comparing them.
+    schedules_revision: u64,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -4627,6 +4630,9 @@ impl SidebarState {
             state.approval_requests.remove(&card);
             state.agent_activity.remove(&card);
         });
+        if self.card_schedules.remove(&card).is_some() {
+            self.schedules_revision += 1;
+        }
     }
 
     /// The caller has proved alias and canonical are the same conversation.
@@ -4714,18 +4720,16 @@ impl SidebarState {
 
     pub fn set_card_activity(&mut self, card: CardId, activity: crate::agent::Activity) {
         self.change_attention(card, |state| {
-            let (limited, schedule) = state
+            let limited = state
                 .agent_activity
-                .remove(&card)
-                .map(|entry| (entry.limited, entry.schedule))
-                .unwrap_or_default();
+                .get(&card)
+                .is_some_and(|entry| entry.limited);
             state.agent_activity.insert(
                 card,
                 PaneActivity {
                     owner: None,
                     activity,
                     limited,
-                    schedule,
                 },
             );
             if let Some(owner) = state.agent_updates.get_mut(&card) {
@@ -4743,18 +4747,16 @@ impl SidebarState {
     ) {
         self.change_attention(card, |state| {
             let owner = Some((project, worktree));
-            let (limited, schedule) = state
+            let limited = state
                 .agent_activity
-                .remove(&card)
-                .map(|entry| (entry.limited, entry.schedule))
-                .unwrap_or_default();
+                .get(&card)
+                .is_some_and(|entry| entry.limited);
             state.agent_activity.insert(
                 card,
                 PaneActivity {
                     owner,
                     activity,
                     limited,
-                    schedule,
                 },
             );
             if let Some(attribution) = state.agent_updates.get_mut(&card) {
@@ -4823,16 +4825,25 @@ impl SidebarState {
 
     /// Replaces what `card`'s provider will run by itself, as its outline.
     /// It is no attention: it changes no count, and a row reads it with
-    /// [`Self::card_schedule`]. A pane reporting no activity has no agent
-    /// to schedule anything. Returns whether it changed.
+    /// [`Self::card_schedule`]. It is kept apart from the pane's activity,
+    /// which reports replace or clear while the schedule still holds.
+    /// Returns whether it changed.
     pub fn set_card_schedule(&mut self, card: CardId, schedule: crate::chat::Schedule) -> bool {
-        match self.agent_activity.get_mut(&card) {
-            Some(entry) if entry.schedule != schedule => {
-                entry.schedule = schedule;
-                true
-            }
-            _ => false,
-        }
+        let changed = if schedule.is_empty() {
+            self.card_schedules.remove(&card).is_some()
+        } else if self.card_schedules.get(&card) == Some(&schedule) {
+            false
+        } else {
+            self.card_schedules.insert(card, schedule);
+            true
+        };
+        self.schedules_revision += u64::from(changed);
+        changed
+    }
+
+    /// Changes each time any pane's schedule does.
+    pub fn schedules_revision(&self) -> u64 {
+        self.schedules_revision
     }
 
     /// What `card`'s idle agent will run by itself, if anything: an agent at
@@ -4841,9 +4852,9 @@ impl SidebarState {
     pub fn card_schedule(&self, card: CardId) -> Option<&crate::chat::Schedule> {
         self.agent_activity
             .get(&card)
-            .filter(|entry| entry.activity.state == crate::agent::ActivityState::Idle)
-            .map(|entry| &entry.schedule)
-            .filter(|schedule| !schedule.is_empty())
+            .is_some_and(|entry| entry.activity.state == crate::agent::ActivityState::Idle)
+            .then(|| self.card_schedules.get(&card))
+            .flatten()
     }
 
     /// Replaces explicit unacknowledged Failed journal news. This never
