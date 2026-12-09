@@ -1163,6 +1163,20 @@ struct PendingPaste {
     reads: clipboard::PendingText,
 }
 
+/// Why the terminal asks its owner to paste the image the clipboard may
+/// hold. The owner reads it, keeps a copy where the terminal's shell runs and
+/// pastes that copy's path, which agent CLIs such as Claude Code and Codex
+/// attach as an image.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImagePaste {
+    /// The terminal's own paste found no text on the clipboard.
+    WithoutText,
+    /// Ctrl+V, held back from a line-editing program that reads its own
+    /// clipboard for an image there but can't reach this computer's. The owner
+    /// sends the key on unchanged when the clipboard holds no image.
+    Key(KeyInput),
+}
+
 impl operation::Focusable for WidgetState {
     fn is_focused(&self) -> bool {
         self.input_focused
@@ -1575,6 +1589,8 @@ pub struct TerminalWidget<Message> {
     on_context: Option<Box<dyn Fn(Point, Option<SearchMatch>, Option<url::Url>) -> Message>>,
     on_copy: Option<Box<dyn Fn(SearchMatch) -> Message>>,
     on_paste: Option<Box<dyn Fn(String) -> Message>>,
+    on_image_paste: Option<Box<dyn Fn(ImagePaste) -> Message>>,
+    key_pastes_images: bool,
     on_command_error: Option<Arc<ErrorMapper<Message>>>,
     on_open_link: Option<Box<LinkMapper<Message>>>,
     working_directory: std::path::PathBuf,
@@ -1631,6 +1647,8 @@ impl<Message> TerminalWidget<Message> {
             on_context: None,
             on_copy: None,
             on_paste: None,
+            on_image_paste: None,
+            key_pastes_images: false,
             on_command_error: None,
             on_open_link: None,
             working_directory: std::path::PathBuf::from("/"),
@@ -1670,6 +1688,19 @@ impl<Message> TerminalWidget<Message> {
     }
     pub fn on_paste(mut self, callback: impl Fn(String) -> Message + 'static) -> Self {
         self.on_paste = Some(Box::new(callback));
+        self
+    }
+    /// Asks the owner to paste a clipboard image whenever a paste finds no
+    /// text. With `key`, Ctrl+V asks too, for a line-editing program on the
+    /// primary screen that takes bracketed pastes, as agent CLIs do; Ctrl+V
+    /// in an alternate-screen program such as an editor always stays its own.
+    pub fn on_image_paste(
+        mut self,
+        key: bool,
+        callback: impl Fn(ImagePaste) -> Message + 'static,
+    ) -> Self {
+        self.on_image_paste = Some(Box::new(callback));
+        self.key_pastes_images = key;
         self
     }
     pub fn on_copy(mut self, callback: impl Fn(SearchMatch) -> Message + 'static) -> Self {
@@ -2694,6 +2725,22 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     text.as_deref(),
                     *repeat,
                 );
+                if self.key_pastes_images
+                    && holds_for_an_image(
+                        key,
+                        *physical_key,
+                        *modifiers,
+                        *repeat,
+                        self.snapshot.scroll,
+                    )
+                    && let Some(callback) = &self.on_image_paste
+                {
+                    tracing::debug!(target: "cagents::terminal_input", terminal_id = %self.terminal_identity,
+                        stage = "image_paste_key", outcome = "held");
+                    shell.publish(callback(ImagePaste::Key(input)));
+                    shell.capture_event();
+                    return;
+                }
                 match self.handle.key(input) {
                     Ok(()) => {
                         if !state.child_keys.contains(physical_key) {
@@ -3054,9 +3101,21 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if let Some(mut pending) = state.pending_paste.take()
                     && pending.target == self.paste_target()
                 {
-                    for text in pending.reads.drain_ready() {
-                        self.paste(text, shell);
-                        state.restart_blink();
+                    for (kind, text) in pending.reads.drain_replies() {
+                        match text {
+                            Some(text) => {
+                                self.paste(text, shell);
+                                state.restart_blink();
+                            }
+                            // The primary selection is text by nature; only
+                            // the clipboard is worth asking for an image.
+                            None if kind == clipboard::Kind::Standard && !self.read_only => {
+                                if let Some(callback) = &self.on_image_paste {
+                                    shell.publish(callback(ImagePaste::WithoutText));
+                                }
+                            }
+                            None => {}
+                        }
                     }
                     state.pending_paste = (!pending.reads.is_empty()).then_some(pending);
                 }
@@ -4099,6 +4158,31 @@ fn clipboard_chord(
     }
 }
 
+/// Whether this press is the Ctrl+V an agent CLI binds to pasting an image,
+/// sent to a program that may be one: a line editor on the primary screen
+/// that takes bracketed pastes. An editor on the alternate screen, such as
+/// Vim, means its own Ctrl+V, and a repeat belongs to whoever took the press.
+/// The key is matched by the Latin key in its place, as [`clipboard_chord`]
+/// reads its chords.
+fn holds_for_an_image(
+    key: &keyboard::Key,
+    physical_key: keyboard::key::Physical,
+    modifiers: keyboard::Modifiers,
+    repeat: bool,
+    scroll: ScrollSnapshot,
+) -> bool {
+    !repeat
+        && scroll.bracketed_paste
+        && !scroll.alternate_screen
+        && modifiers.control()
+        && !modifiers.shift()
+        && !modifiers.alt()
+        && !modifiers.logo()
+        && key
+            .to_latin(physical_key)
+            .is_some_and(|latin| latin.eq_ignore_ascii_case(&'v'))
+}
+
 /// Whether a click with these modifiers held opens the link under it:
 /// Ctrl+click on Linux and Command+click on macOS, as their terminals do.
 fn opens_links(modifiers: &KeyModifiers) -> bool {
@@ -4362,6 +4446,80 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn ctrl_v_is_held_for_an_image_only_by_a_line_editor_taking_pastes() {
+        let key = |text: &str| keyboard::Key::Character(text.into());
+        let v = keyboard::key::Physical::Code(keyboard::key::Code::KeyV);
+        let control = keyboard::Modifiers::CTRL;
+        let agent = ScrollSnapshot {
+            bracketed_paste: true,
+            ..ScrollSnapshot::default()
+        };
+        assert!(holds_for_an_image(&key("v"), v, control, false, agent));
+        // A non-Latin layout's key in the same place.
+        assert!(holds_for_an_image(&key("м"), v, control, false, agent));
+        let editor = ScrollSnapshot {
+            alternate_screen: true,
+            ..agent
+        };
+        let unbracketed = ScrollSnapshot::default();
+        for (input, modifiers, repeat, scroll) in [
+            (key("v"), control, false, editor),
+            (key("v"), control, false, unbracketed),
+            (key("v"), control, true, agent),
+            (key("v"), control | keyboard::Modifiers::SHIFT, false, agent),
+            (key("v"), control | keyboard::Modifiers::ALT, false, agent),
+            (key("v"), keyboard::Modifiers::empty(), false, agent),
+            (key("c"), control, false, agent),
+        ] {
+            let physical = match &input {
+                keyboard::Key::Character(text) if text.as_str() == "c" => {
+                    keyboard::key::Physical::Code(keyboard::key::Code::KeyC)
+                }
+                _ => v,
+            };
+            assert!(
+                !holds_for_an_image(&input, physical, modifiers, repeat, scroll),
+                "{input:?} {modifiers:?} repeat={repeat} {scroll:?}"
+            );
+        }
+    }
+
+    /// A read that found no text is still answered, in request order, so a
+    /// paste can look for an image instead; the primary selection is told
+    /// apart from the clipboard.
+    #[test]
+    fn pending_reads_answer_absent_text_with_the_clipboard_read() {
+        struct Answering;
+        impl Clipboard for Answering {
+            fn read_text(
+                &self,
+                kind: clipboard::Kind,
+                reply: Box<dyn FnOnce(Option<String>) + Send>,
+            ) {
+                reply(match kind {
+                    clipboard::Kind::Standard => None,
+                    clipboard::Kind::Primary => Some("selected".into()),
+                });
+            }
+            fn write(&mut self, _: clipboard::Kind, _: String) {}
+        }
+        let mut reads = clipboard::PendingText::default();
+        reads.request(&Answering, clipboard::Kind::Standard);
+        reads.request(&Answering, clipboard::Kind::Primary);
+        assert_eq!(
+            reads.drain_replies().collect::<Vec<_>>(),
+            [
+                (clipboard::Kind::Standard, None),
+                (clipboard::Kind::Primary, Some("selected".to_owned())),
+            ]
+        );
+        assert!(reads.is_empty());
+        reads.request(&Answering, clipboard::Kind::Standard);
+        reads.request(&Answering, clipboard::Kind::Primary);
+        assert_eq!(reads.drain_ready().collect::<Vec<_>>(), ["selected"]);
     }
 
     /// Control chords are the program's on every platform: Ctrl+C interrupts

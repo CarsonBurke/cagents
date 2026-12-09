@@ -108,6 +108,7 @@ mod terminal_failure;
 mod terminal_output_tests;
 mod terminal_rejoin;
 mod terminal_save;
+mod terminal_transfer;
 mod terminal_ui;
 mod update_resume;
 mod update_ui;
@@ -468,6 +469,8 @@ enum NoticeKey {
     TerminalStart(CardId),
     /// Restoring this card from the window's saved state at startup.
     CardRestore(CardId),
+    /// Sending a pasted image or dropped files to this terminal's device.
+    TerminalTransfer(CardId),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
     /// A locally closed worktree pane whose shared close can be retried.
@@ -3722,6 +3725,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
     match message {
         Message::TerminalFailure(action) => action.is_user_action(),
         Message::SavedTerminal(action) => action.is_user_action(),
+        Message::TerminalTransfer(action) => action.is_user_action(),
         Message::NewTerminal
         | Message::OpenRepository
         | Message::FocusCard(_)
@@ -4646,6 +4650,7 @@ pub enum Message {
     FocusAdjacent(crate::workspace::FocusDirection),
     FocusProjectSearch,
     TerminalFind(terminal_ui::Action),
+    TerminalTransfer(terminal_transfer::Action),
     ZoomFont {
         card: CardId,
         delta: i8,
@@ -13128,6 +13133,13 @@ impl Cagents {
                         .on_paste(move |text| {
                             Message::TerminalFind(terminal_ui::Action::Paste(id, text))
                         })
+                        // A device's program can't read this computer's
+                        // clipboard for an image on Ctrl+V; a local one can.
+                        .on_image_paste(crate::device::is_remote(), move |request| {
+                            Message::TerminalTransfer(terminal_transfer::Action::Requested(
+                                id, request,
+                            ))
+                        })
                         .on_copy(move |range| {
                             Message::TerminalFind(terminal_ui::Action::CopySelection(id, range))
                         })
@@ -19628,17 +19640,21 @@ impl Cagents {
                 {
                     return Task::none();
                 }
-                // A device's shell can't open this computer's files.
+                // A device's shell can't open this computer's files, so they
+                // are sent there and pasted by the paths of their copies.
                 let dropped = payload.decode();
-                let insertion = if crate::device::is_remote() {
-                    dropped.insertion_elsewhere(
-                        crate::file_drop::Spelling::Shell,
-                        "this terminal runs on another computer and can't open files from this one. \
-                         Drop them on a conversation to send them there.",
-                    )
-                } else {
-                    dropped.insertion(crate::file_drop::Spelling::Shell)
-                };
+                if crate::device::is_remote()
+                    && let crate::file_drop::Dropped::Items(items) = &dropped
+                    && items
+                        .iter()
+                        .any(|item| matches!(item, crate::file_drop::Item::File(_)))
+                {
+                    return Task::batch([
+                        self.transfer_drop_to_device(card, dropped),
+                        cosmic::task::message(Message::FocusCard(card)),
+                    ]);
+                }
+                let insertion = dropped.insertion(crate::file_drop::Spelling::Shell);
                 if !insertion.text.is_empty()
                     && let Err(error) =
                         handle.paste(insertion.text.as_str(), crate::terminal::PasteOrigin::Drop)
@@ -21615,6 +21631,7 @@ impl Cagents {
             }
             Message::ToggleContextInspector if self.modal_is_open() => Task::none(),
             Message::TerminalFind(action) => self.handle_terminal_find(action),
+            Message::TerminalTransfer(action) => self.handle_terminal_transfer(action),
             Message::ToggleContextInspector => match self.focused_inspector_pane() {
                 // The shortcut that expanded a rail collapses it again, as
                 // Escape does, rather than closing the inspector for good.
