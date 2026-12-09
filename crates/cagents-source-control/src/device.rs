@@ -62,7 +62,9 @@ fn repository(
     if matches!(&request, RepositoryRequest::WriteFile(write)
         if !matches!(write.expected, SaveExpectation::Observed { .. }))
     {
-        return Err("Update the window before saving a file in the Device repository pane.".into());
+        return Err(
+            "Update the window's cagents installation before saving files on this device.".into(),
+        );
     }
     // A mention's listing names why it can't be had as a value, so the
     // window can tell a missing folder or an outsized listing from a failure.

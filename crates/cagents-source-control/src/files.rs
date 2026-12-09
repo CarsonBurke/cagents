@@ -118,20 +118,35 @@ pub(crate) fn read(request: &FileReadRequest) -> Result<FileReadReply, Repositor
     })
 }
 
+/// How many times a save's check of the current file starts over because
+/// the file changed while it was read.
+const VERSION_READ_ATTEMPTS: usize = 4;
+
 /// The exact version and BLAKE3 hash of the current file, capped at one
 /// byte more than any editable buffer can contain.
 fn current_version(root: &Root, path: &Path) -> Result<(FileRevision, [u8; 32]), RepositoryError> {
-    let reader = Reader::open_beneath(root, path).map_err(|error| resolve_failure(path, &error))?;
-    if !reader.info.regular {
-        return Err(failure(format!(
-            "{} is no longer a regular file. Reload it before saving.",
-            name(path)
-        )));
+    for _ in 0..VERSION_READ_ATTEMPTS {
+        let reader =
+            Reader::open_beneath(root, path).map_err(|error| resolve_failure(path, &error))?;
+        if !reader.info.regular {
+            return Err(failure(format!(
+                "{} is no longer a regular file. Reload it before saving.",
+                name(path)
+            )));
+        }
+        match reader.read_at_versioned(0, MAX_SAVED_OVER_BYTES + 1) {
+            Ok((bytes, revision)) => return Ok((revision, *blake3::hash(&bytes).as_bytes())),
+            // Changed while it was read: the next attempt reads the newer one.
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => {
+                return Err(failure(format!("Couldn't read {}: {error}", name(path))));
+            }
+        }
     }
-    let (bytes, revision) = reader
-        .read_at_versioned(0, MAX_SAVED_OVER_BYTES + 1)
-        .map_err(|error| failure(format!("Couldn't read {}: {error}", name(path))))?;
-    Ok((revision, *blake3::hash(&bytes).as_bytes()))
+    Err(failure(format!(
+        "{} kept changing while it was being saved. Save again once it settles.",
+        name(path)
+    )))
 }
 
 /// Saves `request`'s content over the file it was read from, if that still

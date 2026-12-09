@@ -832,8 +832,41 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
             assert!(error.contains("Update the window"));
         }
         assert_eq!(
-            std::fs::read_to_string(root.join(path)).unwrap(),
+            std::fs::read_to_string(root.join(&path)).unwrap(),
             "original"
         );
+
+        // Either editor's acknowledged revision is the one the next read
+        // names, so the next ordinary save from it is accepted.
+        let RepositoryReply::File(FileReadReply::Part {
+            revision: Some(reread),
+            ..
+        }) = ask(RepositoryRequest::ReadFile(FileReadRequest {
+            worktree: root.clone(),
+            path: path.clone(),
+            offset: 0,
+            expected: None,
+        }))
+        else {
+            panic!("expected the repository editor's exact read");
+        };
+        assert_eq!(reread, committed);
+        let RepositoryReply::FileWritten(FileWriteOutcome::SavedObserved {
+            revision: Some(next),
+            ..
+        }) = ask(RepositoryRequest::WriteFile(FileWriteRequest {
+            worktree: root.clone(),
+            path: path.clone(),
+            expected: SaveExpectation::Observed {
+                revision: committed,
+                content_hash: Some(*blake3::hash(b"original").as_bytes()),
+            },
+            content: "next".into(),
+        }))
+        else {
+            panic!("expected the next save over the acknowledged revision");
+        };
+        assert_ne!(next, committed);
+        assert_eq!(std::fs::read_to_string(root.join(&path)).unwrap(), "next");
     }
 }

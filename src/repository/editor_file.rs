@@ -315,10 +315,12 @@ pub enum FileReadReply {
 /// The content a save may replace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SaveExpectation {
-    /// Whatever is there: the person chose to overwrite.
+    /// Whatever is there. Sent only by windows from before revision checks,
+    /// which a device now refuses.
     Any,
-    /// Only content with one of these BLAKE3 hashes: the version the buffer
-    /// was read from, and any earlier save of it whose outcome went unheard.
+    /// Only content with one of these BLAKE3 hashes. Sent only by windows
+    /// from before revision checks, which a device now refuses: content
+    /// alone can't tell a delayed save from a newer one that restored it.
     OneOf(Vec<[u8; 32]>),
     /// Only the observed revision. An ordinary save checks its content
     /// too. An explicit overwrite uses the revision it chose to replace.
