@@ -3435,7 +3435,11 @@ impl Cagents {
                         chats += 1;
                     }
                     let attention = state.card_attention(*id);
-                    if let Some(schedule) = state.card_schedule(*id) {
+                    // Only a chat's connection reports a schedule, so one
+                    // left from a chat since handed to a terminal is stale.
+                    if matches!(&card.kind, CardKind::Chat(_))
+                        && let Some(schedule) = state.card_schedule(*id)
+                    {
                         schedules.push(schedule);
                     }
                     // A live agent shows as its provider; an open shell with no

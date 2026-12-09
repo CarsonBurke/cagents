@@ -145,37 +145,63 @@ pub(in crate::app::chat_ui) fn headline(schedule: &Schedule, now: u64) -> Option
     })
 }
 
-/// What a sidebar row says of the chats in it that the provider will run
-/// again by themselves: one chat's footer words, or how many chats are
-/// scheduled and when the first runs. `None` when none is.
+/// What a sidebar row says, after "Scheduled:", of the chats in it that the
+/// provider will run again by themselves: one job's or wakeup's footer
+/// words, else what is scheduled or how many chats are, and when the first
+/// runs. `None` when none is.
 pub(in crate::app) fn row_headline<'a>(
     schedules: impl IntoIterator<Item = &'a Schedule>,
     now: u64,
 ) -> Option<String> {
-    let mut pending = schedules
+    let pending = schedules
         .into_iter()
-        .filter(|schedule| schedule.pending(now));
-    let first = pending.next()?;
-    let rest = pending.collect::<Vec<_>>();
-    if rest.is_empty() {
-        return headline(first, now);
-    }
-    let count = rest.len() + 1;
-    let next_at = std::iter::once(first)
-        .chain(rest)
-        .filter_map(|schedule| schedule.next_run(now))
-        .min();
-    Some(match next_at {
-        Some(at) => format!("{count} chats scheduled · {}", next(at, now)),
-        None => format!("{count} chats scheduled"),
-    })
+        .filter(|schedule| schedule.pending(now))
+        .collect::<Vec<_>>();
+    let what = match pending.as_slice() {
+        [] => return None,
+        [one] => {
+            let jobs = one.pending_jobs(now).count();
+            let wakeups = usize::from(one.pending_wakeup(now).is_some());
+            if jobs + wakeups == 1 {
+                return headline(one, now);
+            }
+            let count = |n: usize, one: &str, many: &str| match n {
+                0 => None,
+                1 => Some(format!("1 {one}")),
+                n => Some(format!("{n} {many}")),
+            };
+            [
+                count(jobs, "job", "jobs"),
+                count(wakeups, "wakeup", "wakeups"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" and ")
+        }
+        several => format!("{} chats", several.len()),
+    };
+    Some(
+        match pending
+            .iter()
+            .filter_map(|schedule| schedule.next_run(now))
+            .min()
+        {
+            Some(at) => format!("{what} · {}", next(at, now)),
+            None => what,
+        },
+    )
 }
 
 /// The next time after `now` at which what the schedule's mark says changes
-/// with no word from the provider: a run comes due, or something lapses.
-/// `None` when nothing pending will.
+/// with no word from the provider: a run comes due, something lapses, or a
+/// run shown with its date becomes today's. `None` when nothing pending will.
 pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
     let due = |at: u64| at.saturating_add(ON_TIME_MS).saturating_add(1);
+    let today = schedule
+        .next_run(now)
+        .filter(|&at| !same_day(at, now))
+        .and_then(|_| next_midnight(now));
     schedule
         .pending_jobs(now)
         .flat_map(|job| [job.next_run(now).map(due), Some(job.pending_until())])
@@ -185,9 +211,25 @@ pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
                 .into_iter()
                 .flat_map(|wakeup| [Some(due(wakeup.at)), Some(wakeup.pending_until())]),
         )
+        .chain([today])
         .flatten()
         .filter(|&at| at > now && at != u64::MAX)
         .min()
+}
+
+fn same_day(a: u64, b: u64) -> bool {
+    let day = |ms: u64| {
+        chat::local_time(i64::try_from(ms / 1000).unwrap_or(i64::MAX))
+            .map(|time| (time.year, time.day_of_year))
+    };
+    day(a) == day(b)
+}
+
+/// The first minute of the reader's next local day after `now`.
+fn next_midnight(now: u64) -> Option<u64> {
+    let time = chat::local_time(i64::try_from(now / 1000).ok()?)?;
+    let minutes_left = u64::try_from(24 * 60 - (time.hour * 60 + time.minute)).ok()?;
+    Some(now - now % 60_000 + minutes_left * 60_000)
 }
 
 /// What a Stop asks the agent: there is no way to cancel a provider's job
@@ -604,8 +646,21 @@ mod tests {
         );
         assert_eq!(
             row_headline([&soon, &sooner], now),
+            Some(format!("2 chats · next {}", when(now + MINUTE, now)))
+        );
+        // One chat with several things scheduled names them, as "Scheduled:
+        // 2 scheduled" would not.
+        let both = Schedule {
+            jobs: vec![
+                soon.jobs[0].clone(),
+                job("b", true, Some(now + 20 * MINUTE)),
+            ],
+            wakeup: sooner.wakeup.clone(),
+        };
+        assert_eq!(
+            row_headline([&both], now),
             Some(format!(
-                "2 chats scheduled · next {}",
+                "2 jobs and 1 wakeup · next {}",
                 when(now + MINUTE, now)
             ))
         );
@@ -644,5 +699,17 @@ mod tests {
             changes_at(&recurring, now + 3 * MINUTE),
             recurring.jobs[0].expires_at
         );
+        // A run shown with its date is shown without it from midnight on.
+        let tomorrow = Schedule {
+            jobs: Vec::new(),
+            wakeup: Some(Wakeup {
+                at: now + 30 * 60 * MINUTE,
+                ..Default::default()
+            }),
+        };
+        let midnight = changes_at(&tomorrow, now).unwrap();
+        assert!(midnight > now && midnight <= now + 24 * 60 * MINUTE);
+        assert!(!same_day(midnight - MINUTE, midnight));
+        assert_eq!(midnight % MINUTE, 0);
     }
 }

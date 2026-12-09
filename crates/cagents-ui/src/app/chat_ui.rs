@@ -1065,9 +1065,9 @@ pub(super) struct ProjectionInputs {
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
     attention: sidebar::AttentionSummary,
-    /// What the card's idle agent will run by itself, which its channel's
-    /// row marks.
-    schedule: Option<chat::Schedule>,
+    /// The revision of what panes' agents will run by themselves, which
+    /// their channels' rows mark.
+    schedules: u64,
     attention_stale: bool,
     update: bool,
     preview: Option<usize>,
@@ -1110,7 +1110,7 @@ impl ProjectionInputs {
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
-            schedule: card.and_then(|card| app.sidebar_state.card_schedule(card).cloned()),
+            schedules: app.sidebar_state.schedules_revision(),
             // Attention can change owner without changing its summary.
             attention_stale: app.sidebar_state.attention_projection_stale(),
             update: card.is_some_and(|card| app.sidebar_state.has_card_update(card)),
@@ -1145,7 +1145,7 @@ impl ProjectionInputs {
             && self.scope == after.scope
             && self.activity == after.activity
             && self.attention == after.attention
-            && self.schedule == after.schedule
+            && self.schedules == after.schedules
             && self.attention_stale == after.attention_stale
             && self.update == after.update
             && self.preview == after.preview

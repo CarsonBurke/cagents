@@ -2493,6 +2493,13 @@ fn a_channel_row_says_when_its_idle_chat_runs_again() {
     assert_eq!(scheduled(&app), None);
     activity(&mut app, ActivityState::Idle);
     assert!(scheduled(&app).is_some());
+    // Activity that clears and comes back, as it does when the window
+    // stops reading it a while, does not take the schedule with it.
+    app.sidebar_state.clear_agent_activity(card);
+    app.refresh_sidebar_channels();
+    assert_eq!(scheduled(&app), None);
+    activity(&mut app, ActivityState::Idle);
+    assert!(scheduled(&app).is_some());
 
     // Work that lapsed while nothing was said clears at the check.
     let lapsed = chat::Schedule {

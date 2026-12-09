@@ -952,8 +952,6 @@ fn changed_for_instance(
                 revision: *revision,
                 model: model.clone(),
             }),
-            // Only the window that asked knows the question's identifier;
-            // the rest set the answer aside.
             // A window learns of it for every chat it holds, shown or not,
             // so a row can say the chat will run again by itself.
             Update::Schedule {
@@ -964,6 +962,8 @@ fn changed_for_instance(
                 generation: *generation,
                 schedule: schedule.clone(),
             }),
+            // Only the window that asked knows the question's identifier;
+            // the rest set the answer aside.
             Update::SideAnswer(answer) => Some(ServerMessage::ChatSideAnswer {
                 chat_id: id,
                 answer: answer.clone(),
