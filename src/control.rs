@@ -3388,6 +3388,15 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
+    /// Shows a page in the conversation `request`'s authority belongs to;
+    /// `None` from a daemon that predates artifacts.
+    pub fn show_artifact(
+        &mut self,
+        request: crate::terminal_ipc::named::ArtifactShow,
+    ) -> Result<Option<crate::artifact::Shown>, ControlError> {
+        self.request_named(request)
+    }
+
     /// A part of the device's stored image, or why its store has none;
     /// `None` from a daemon that predates the question.
     pub fn read_image_asset(

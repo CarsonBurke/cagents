@@ -326,6 +326,14 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: BrowserCommand,
     },
+    /// Show pages you made, such as a report, in this session's conversation.
+    #[command(
+        after_help = "The person sees each page as a card in the conversation, and opens it in a browser. A page suits numbers, comparisons, charts and before/after results; Markdown suits prose, lists and small tables."
+    )]
+    Artifact {
+        #[command(subcommand)]
+        command: ArtifactCommand,
+    },
     /// Run the detached updater started by an explicit application Update action.
     #[command(hide = true)]
     UpdateWorker {
@@ -778,6 +786,22 @@ pub enum BrowserCommand {
     /// The URL admits one connection within a minute; mint a new one for
     /// each run rather than saving it. Needs full permissions.
     Endpoint,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ArtifactCommand {
+    /// Show an HTML page in this session's conversation. The daemon keeps a
+    /// copy, so later edits to the file don't change what was shown; show it
+    /// again to share a new version.
+    Show {
+        /// A self-contained .html file, at most 1 MiB: keep its styles,
+        /// scripts and data inline, since it may be opened without a network.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// The card's title [default: the page's <title>, else its file name]
+        #[arg(long)]
+        title: Option<String>,
+    },
 }
 
 /// A `--project` value: a path, made absolute, or the name of an open

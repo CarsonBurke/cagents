@@ -6549,3 +6549,39 @@ fn a_phones_watch_requires_a_negotiated_capability() {
     drop(stream);
     daemon.join().unwrap();
 }
+
+#[test]
+fn only_a_live_agent_session_shows_a_page() {
+    use crate::{
+        agent_execution::Authority, control::ControlClient, terminal_ipc::named::ArtifactShow,
+    };
+
+    let (_proof, host) = panic_test_host("artifact-show-refusals");
+    let (client, peer) = UnixStream::pair().unwrap();
+    let window = thread::spawn(move || {
+        let mut client = ControlClient::from_stream(client).unwrap();
+        let mut show = |authority| {
+            client
+                .show_artifact(ArtifactShow {
+                    authority,
+                    title: "Bytes saved".into(),
+                    source: "report.html".into(),
+                    page: b"<p>hi</p>".to_vec(),
+                })
+                .unwrap_err()
+        };
+        // The person's own connection has no conversation to show it in,
+        // and a credential no live session holds is no session's.
+        for authority in [Authority::default(), Authority::session("forged".into())] {
+            assert!(matches!(
+                show(authority),
+                crate::control::ControlError::Remote {
+                    code: ProtocolErrorCode::PermissionDenied,
+                    ..
+                }
+            ));
+        }
+    });
+    serve(peer, 1, Arc::clone(&host));
+    window.join().unwrap();
+}

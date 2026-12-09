@@ -169,6 +169,25 @@ impl Operation for PrepareTerminalTranscript {
     type Reply = Option<std::path::PathBuf>;
 }
 
+/// A page the calling session shows in its own conversation, which the
+/// daemon keeps a copy of ([`crate::artifact`]). Only an agent session may
+/// send it: an authority naming no live session is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactShow {
+    /// The calling session's. Serialized as its `Option<String>`.
+    pub authority: crate::agent_execution::Authority,
+    pub title: String,
+    /// The name of the file the page came from.
+    pub source: String,
+    /// The page, at most [`crate::artifact::MAX_PAGE_BYTES`].
+    pub page: Vec<u8>,
+}
+
+impl Operation for ArtifactShow {
+    const CAPABILITY: Capability = Capability::ArtifactShow;
+    type Reply = crate::artifact::Shown;
+}
+
 /// The person's answer to the pending request `token` names
 /// ([`crate::chat::Request::token`]), given outside the conversation without
 /// attaching to it, as from a phone's notification. The conversation takes it
@@ -1095,6 +1114,51 @@ mod tests {
         let (chat, summary) = reply.requests[0].clone().into_summary();
         assert_eq!(chat.as_uuid(), reply.requests[0].chat_id);
         assert_eq!(PendingRequestLine::new(chat, summary), reply.requests[0]);
+    }
+
+    #[test]
+    fn artifact_show_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/conversation.artifact.show.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ArtifactShow::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 289;
+        let request = ArtifactShow {
+            authority: crate::agent_execution::Authority::default(),
+            title: "Bytes saved".into(),
+            source: "report.html".into(),
+            page: b"<p>hi</p>".to_vec(),
+        };
+        let reply = crate::artifact::Shown {
+            id: uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f),
+            title: "Bytes saved".into(),
+            path: "/d/artifacts/x.html".into(),
+            bytes: 9,
+        };
+        let sent = NamedEnvelope::new(version, 43, proof.clone(), feature, &request).unwrap();
+        let answered = NamedEnvelope::new(version, 43, proof, feature, &reply).unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        assert_eq!(sent.decode_payload::<ArtifactShow>().unwrap(), request);
+        assert_eq!(
+            answered.decode_payload::<crate::artifact::Shown>().unwrap(),
+            reply
+        );
     }
 
     #[test]
