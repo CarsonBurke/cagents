@@ -527,6 +527,15 @@ file contents and use distinctive new text. The fixture drops the reply
 once it has seen those bytes in a request and on disk, then removes the
 marker so the editor can reconnect and read the file.
 
+To hold a project open that the daemon has already admitted, as a registry
+busy with other work would, create `.cagents-fixture-hold-project-open` in the
+`HOME` of the daemon the window uses: the fixture's own, or
+`devices/fixture-device/home/` for a device window. A debug daemon in a
+native-evidence task keeps every project open it admits waiting before the
+registry applies it while the file exists, for at most two minutes. Choose a
+folder and press **Open**, then **Cancel** while it waits, and remove the file
+to let the daemon go on.
+
 Processes the device starts carry `CAGENTS_FIXTURE_DEVICE_OF`, so `stop`
 reaps its daemon with the session's.
 

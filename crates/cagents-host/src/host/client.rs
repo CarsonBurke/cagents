@@ -3093,6 +3093,14 @@ fn process_admitted_request(
             ))
         }
         ClientRequest::ApplyWorkspaceEdit { edit } => {
+            #[cfg(debug_assertions)]
+            if matches!(
+                edit,
+                crate::workspace_model::ModelEdit::OpenProject { .. }
+                    | crate::workspace_model::ModelEdit::ReopenProject { .. }
+            ) {
+                super::fixture_hold::hold_project_open();
+            }
             let receipt = super::workspace::edit_delta(host, client_id, edit)?;
             crate::daemon::wake();
             Ok((ServerResponse::WorkspaceEdit(receipt), Vec::new(), false))
