@@ -585,7 +585,18 @@ fn ready_restore_leaves_an_unopened_idle_agent_for_its_next_prompt() {
     let person = Authority::default();
     let accepted = submit(&host, &person, request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
-    let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+    let (confirmed, conversation) = confirmed_conversation(&host, &path, &accepted);
+    let source = session_of(&host, accepted.agent.id);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .bind_agent(
+            accepted.agent.id,
+            Some(&HostedSession::Chat(source.clone())),
+            HostedSession::Chat(confirmed.clone()),
+        )
+        .unwrap();
     let (proof, handle) = {
         let state = host.lock().unwrap();
         (
@@ -596,7 +607,7 @@ fn ready_restore_leaves_an_unopened_idle_agent_for_its_next_prompt() {
     // The accepted update has an exact conversation and its provider has
     // stopped. Leave the agent bound as it was when the daemon prepared it.
     assert!(!source.native_continuity.retains_provider());
-    let mut launch = source.launch.clone();
+    let mut launch = confirmed.launch;
     chat::protocol::align_resume_identity(&mut launch).unwrap();
     let store = Store::discover().unwrap();
     let mut checkpoint = Checkpoint::new(
