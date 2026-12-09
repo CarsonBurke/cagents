@@ -9599,11 +9599,13 @@ impl Runtime {
             } else {
                 (body, Alignment::Start)
             };
+            // The answer a settled transcript ends on keeps its footer in
+            // view, since that footer says how and when the turn finished.
             message_actions(
                 body,
                 self.message_copy(item),
                 alignment,
-                self.row_copy_note_shown(item),
+                self.row_copy_note_shown(item) || self.closing_footer(item).is_some(),
             )
         };
         if slot == turn::Slot::Commentary {
