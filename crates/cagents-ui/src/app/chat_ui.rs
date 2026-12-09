@@ -883,6 +883,8 @@ pub enum Action {
     ),
     CloseFind(Target),
     Tick,
+    /// Time has passed: reread "5 min ago" and the like where one is due.
+    RelabelTimes,
     ClearCopied(Target, Instant),
     DropHover(Target, bool),
     Attach(Target),
@@ -1197,6 +1199,7 @@ impl Action {
     fn name(&self) -> &'static str {
         match self {
             Self::PreparationAvailable => "PreparationAvailable",
+            Self::RelabelTimes => "RelabelTimes",
             Self::Dictate(..) => "Dictate",
             Self::DictationStop(..) => "DictationStop",
             Self::DictationDiscard(..) => "DictationDiscard",
@@ -2948,28 +2951,27 @@ fn working_on_newest(snapshot: &Snapshot) -> bool {
     snapshot.busy && !snapshot.has_later
 }
 
-/// Format a recorded message time once when its metadata changes. The
-/// current day only chooses the short label; it never supplies a missing time.
+/// A recorded message time as its footer reads it now, with the full time
+/// for its tooltip, and when that reading next changes.
 fn recorded_message_stamp(
     at: u64,
-    today: Option<&chat::LocalTime>,
-) -> Option<(u64, String, String)> {
-    let time = chat::local_time(i64::try_from(at / 1000).ok()?)?;
-    let full = format!(
-        "{:04}-{:02}-{:02} {}",
-        time.year + 1900,
-        time.month + 1,
-        time.day,
-        time.clock()
-    );
-    let label = if today
-        .is_some_and(|today| today.year == time.year && today.day_of_year == time.day_of_year)
-    {
-        time.clock()
-    } else {
-        full.clone()
-    };
-    Some((at, label, full))
+    calendar: &crate::ui_controls::Calendar,
+) -> Option<((u64, String, String), Option<jiff::Timestamp>)> {
+    let time = crate::ui_controls::timestamp_ms(at)?;
+    let recent = calendar.recent(time);
+    Some(((at, recent.text, calendar.full(time)), recent.changes))
+}
+
+/// How often visible conversations check whether a relative time is due to
+/// read differently; a minute label lags by at most this.
+const RELABEL_INTERVAL: Duration = Duration::from_secs(20);
+
+/// The sooner of two times a label changes.
+fn sooner(a: Option<jiff::Timestamp>, b: Option<jiff::Timestamp>) -> Option<jiff::Timestamp> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 impl CachedItem {
@@ -3761,11 +3763,30 @@ enum Carrying {
 /// When and how the last turn ended, as the transcript's closing stamp says.
 struct FinishedStamp {
     at: u64,
-    clock: String,
+    /// When the turn finished, as it reads inside "Finished 5 min ago".
+    when: String,
     full: String,
     /// Settled when the turn finishes, so a later notice or an unrelated
     /// local error does not rewrite how it ended.
     outcome: &'static str,
+}
+
+impl FinishedStamp {
+    /// How a turn that finished at `at` (Unix milliseconds) reads now: the
+    /// phrase after "Finished", the full time, and when the phrase changes.
+    fn read(
+        at: u64,
+        calendar: &crate::ui_controls::Calendar,
+    ) -> Option<(String, String, Option<jiff::Timestamp>)> {
+        let time = crate::ui_controls::timestamp_ms(at)?;
+        let recent = calendar.recent(time);
+        Some((recent.in_sentence(), calendar.full(time), recent.changes))
+    }
+
+    /// The caption closing a settled transcript, as "Finished 5 min ago".
+    fn caption(&self, outcome: &str) -> String {
+        format!("{outcome} {}", self.when)
+    }
 }
 
 /// [`Action::CommandsDue`] for `target`, once a turn has had time to begin.
@@ -4452,6 +4473,10 @@ pub(super) struct Runtime {
     source_clock: Option<chat::client::SourceClock>,
     status: std::cell::RefCell<status::Memo>,
     finished_stamp: Option<FinishedStamp>,
+    /// When the soonest relative time this conversation shows ("5 min ago",
+    /// "Yesterday at 23:42") next reads differently, so a clock tick relabels
+    /// them then and not before.
+    stamps_change_at: Option<jiff::Timestamp>,
     cache: HashMap<String, CachedItem>,
     /// Only the selected child has presentation. Parent grouping continues to
     /// use its own cache, even when a child uses the same opaque item IDs.
@@ -6156,6 +6181,7 @@ impl Runtime {
             source_clock: None,
             status: Default::default(),
             finished_stamp: None,
+            stamps_change_at: None,
             connection,
             reopening: None,
             reopening_queue_source: None,
@@ -7376,6 +7402,34 @@ impl Runtime {
             })
     }
 
+    /// Reads every shown time again once the soonest of them reads
+    /// differently, as "5 min ago" becoming "6 min ago". Until one is due
+    /// this is a comparison; the full times in tooltips never change.
+    fn relabel_times(&mut self, calendar: &crate::ui_controls::Calendar) {
+        if self.stamps_change_at.is_none_or(|due| calendar.at() < due) {
+            return;
+        }
+        let mut changes = None;
+        for cached in self.cache.values_mut().chain(self.child_cache.values_mut()) {
+            let Some((at, label, _)) = cached.stamp.as_mut() else {
+                continue;
+            };
+            if let Some(time) = crate::ui_controls::timestamp_ms(*at) {
+                let recent = calendar.recent(time);
+                *label = recent.text;
+                changes = sooner(changes, recent.changes);
+            }
+        }
+        if let Some(stamp) = self.finished_stamp.as_mut()
+            && let Some(time) = crate::ui_controls::timestamp_ms(stamp.at)
+        {
+            let recent = calendar.recent(time);
+            stamp.when = recent.in_sentence();
+            changes = sooner(changes, recent.changes);
+        }
+        self.stamps_change_at = changes;
+    }
+
     fn prepare_transcript_cache(&mut self, snapshot: &Snapshot) -> preparation::MetadataRetirement {
         self.preparation.take_deferred();
         self.prepare_transcript_cache_from(snapshot, None)
@@ -7879,7 +7933,8 @@ impl Runtime {
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;
         }
-        let today = chat::now_ms().and_then(|now| chat::local_time((now / 1000) as i64));
+        let calendar = crate::ui_controls::Calendar::now();
+        let mut changes = self.stamps_change_at;
         for position in returning.iter().copied().chain(start..end) {
             let index = newest - position;
             let item = &items[index];
@@ -7887,11 +7942,12 @@ impl Runtime {
             if let Some(cached) = cache.get_mut(key)
                 && cached.stamp.as_ref().map(|stamp| stamp.0) != item.at
             {
-                cached.stamp = item
-                    .at
-                    .and_then(|at| recorded_message_stamp(at, today.as_ref()));
+                let stamp = item.at.and_then(|at| recorded_message_stamp(at, &calendar));
+                changes = sooner(changes, stamp.as_ref().and_then(|(_, changes)| *changes));
+                cached.stamp = stamp.map(|(stamp, _)| stamp);
             }
         }
+        self.stamps_change_at = changes;
         if resume.is_some() && !stopped && end < items.len() {
             self.preparation.defer(end);
             self.preparation.reschedule();
@@ -8147,18 +8203,13 @@ impl Runtime {
         }
         if self.finished_stamp.as_ref().map(|stamp| stamp.at) != snapshot.finished_at {
             let outcome = view::turn_outcome(&snapshot);
+            let calendar = crate::ui_controls::Calendar::now();
             self.finished_stamp = snapshot.finished_at.and_then(|at| {
-                let time = chat::local_time(i64::try_from(at / 1000).ok()?)?;
-                let full = format!(
-                    "{:04}-{:02}-{:02} {}",
-                    time.year + 1900,
-                    time.month + 1,
-                    time.day,
-                    time.clock()
-                );
+                let (when, full, changes) = FinishedStamp::read(at, &calendar)?;
+                self.stamps_change_at = sooner(self.stamps_change_at, changes);
                 Some(FinishedStamp {
                     at,
-                    clock: time.clock(),
+                    when,
                     full,
                     outcome,
                 })
@@ -8416,16 +8467,19 @@ impl Runtime {
             // Parent payload preparation stays lazy while a child is selected,
             // but accepted recorded-time metadata also belongs to retained
             // parent footers. Updating a stamp never examines the body.
-            let today = chat::now_ms().and_then(|now| chat::local_time((now / 1000) as i64));
+            let calendar = crate::ui_controls::Calendar::now();
             for item in &snapshot.items {
                 if let Some(cached) = self
                     .cache
                     .get_mut(row_cache_key(&self.parent_cache_keys, item))
                     && cached.stamp.as_ref().map(|stamp| stamp.0) != item.at
                 {
-                    cached.stamp = item
-                        .at
-                        .and_then(|at| recorded_message_stamp(at, today.as_ref()));
+                    let stamp = item.at.and_then(|at| recorded_message_stamp(at, &calendar));
+                    self.stamps_change_at = sooner(
+                        self.stamps_change_at,
+                        stamp.as_ref().and_then(|(_, changes)| *changes),
+                    );
+                    cached.stamp = stamp.map(|(stamp, _)| stamp);
                 }
             }
         }
@@ -8734,6 +8788,8 @@ impl Runtime {
         let result = self.present();
         if visible {
             if changed {
+                // Times read while it was hidden may have moved on.
+                self.relabel_times(&crate::ui_controls::Calendar::now());
                 self.refresh();
                 if self.presentation_evicted
                     && (self.snapshot.error.is_some() || self.error.is_some())
@@ -13416,6 +13472,13 @@ impl Cagents {
             matches!(card, CardRuntime::Chat(runtime) if runtime.visible.load(Ordering::Relaxed) && runtime.preparation.waiting())
         }) {
             subscriptions.push(preparation::availability());
+        }
+        // Shown times read relative to now ("5 min ago"), so they are read
+        // again as they come due. The check between is a comparison.
+        if visible().any(|runtime| runtime.stamps_change_at.is_some()) {
+            subscriptions.push(
+                iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
+            );
         }
         // A turn's time counts while it runs, and an agent's while it works
         // or waits on its own work after the turn that started it ended.
@@ -23092,6 +23155,16 @@ impl Cagents {
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::Tick => {}
+            Action::RelabelTimes => {
+                let calendar = crate::ui_controls::Calendar::now();
+                for card in self.cards.values_mut() {
+                    if let CardRuntime::Chat(runtime) = card
+                        && runtime.visible.load(Ordering::Relaxed)
+                    {
+                        runtime.relabel_times(&calendar);
+                    }
+                }
+            }
             Action::DropHover(target, hovering) => self.set_chat_drop_hover(target, hovering),
             Action::ClearCopied(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)

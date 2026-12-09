@@ -3843,7 +3843,7 @@ fn changes_attention_scope(message: &Message) -> bool {
 /// Their handlers change nothing a workspace projection reads.
 fn repaint_tick(message: &Message) -> bool {
     match message {
-        Message::ChatUi(chat_ui::Action::Tick) => true,
+        Message::ChatUi(chat_ui::Action::Tick | chat_ui::Action::RelabelTimes) => true,
         #[cfg(feature = "integrated-browser")]
         Message::BrowserProgressTick => true,
         _ => false,

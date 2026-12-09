@@ -3655,6 +3655,64 @@ impl Runtime {
                 .any(|pending| pending.sent.is_some() || !pending.sent_attachments.is_empty())
     }
 
+    /// The caption that closes a settled transcript, as "Finished 5 min
+    /// ago", and the full time for its tooltip.
+    pub(super) fn closing_caption(&self) -> Option<(String, String)> {
+        let snapshot = &self.snapshot;
+        if snapshot.has_later
+            || snapshot.activity() != crate::agent::ActivityState::Idle
+            || !snapshot.queued_messages.is_empty()
+            || self.queued.is_some()
+            || !self.followups.is_empty()
+            || self.sending()
+        {
+            return None;
+        }
+        let stamp = self.finished_stamp.as_ref()?;
+        Some((stamp.caption(self.finished_label()), stamp.full.clone()))
+    }
+
+    /// The answer the transcript ends on, when it is the agent's own text
+    /// and is shown with its footer, so the closing caption can stand in
+    /// that footer instead of on a line of its own.
+    pub(super) fn closing_answer(&self) -> Option<&str> {
+        if self.selected_subagent.is_some() {
+            return None;
+        }
+        // The last row drawn, not the last item: an answer stopped before
+        // its first word draws nothing, and nor does empty reasoning.
+        let last = self
+            .snapshot
+            .items
+            .iter()
+            .rev()
+            .find(|item| turn::renders(&item.content))?;
+        // A notice about the last turn is drawn after it, and the close
+        // follows that notice on a line of its own.
+        let noticed = self
+            .turns
+            .iter()
+            .last()
+            .is_some_and(|turn| self.turn_notices(turn).next().is_some());
+        (!noticed
+            && last.role == chat::Role::Assistant
+            && matches!(
+                last.content,
+                ItemContent::Text {
+                    thinking: false,
+                    ..
+                }
+            ))
+        .then_some(last.id.as_str())
+    }
+
+    /// The closing caption, when it stands in `item`'s footer.
+    fn closing_footer(&self, item: &chat::Item) -> Option<(String, String)> {
+        (self.closing_answer() == Some(item.id.as_str()))
+            .then(|| self.closing_caption())
+            .flatten()
+    }
+
     /// How the last turn ended, for the stamp that closes a settled
     /// transcript. The turn's own outcome is kept from when it finished, so a
     /// later notice does not rewrite it; an error standing now is still said,
@@ -4523,19 +4581,16 @@ impl Runtime {
                     reset_controls.as_ref(),
                 );
             }
-            if !snapshot.has_later
-                && snapshot.activity() == crate::agent::ActivityState::Idle
-                && snapshot.queued_messages.is_empty()
-                && self.queued.is_none()
-                && self.followups.is_empty()
-                && !self.sending()
-                && let Some(stamp) = &self.finished_stamp
+            // An answer that closes the transcript carries this in its own
+            // footer, so the time is said once.
+            if let Some((caption, full)) = self.closing_caption()
+                && self.closing_answer().is_none()
             {
                 transcript.push(
                     widget::tooltip(
-                        design::caption(format!("{} at {}", self.finished_label(), stamp.clock))
+                        design::caption(caption)
                             .class(cosmic::theme::Text::Custom(design::muted_text)),
-                        design::caption(stamp.full.clone()),
+                        design::caption(full),
                         widget::tooltip::Position::Top,
                     )
                     .into(),
@@ -8027,6 +8082,8 @@ impl Runtime {
         self.row_copy_feedback(item)
             .map(|feedback| (&feedback.key, feedback.refusal.as_deref()))
             .hash(hasher);
+        // The answer that closes a settled transcript says when it finished.
+        self.closing_footer(item).hash(hasher);
         cached
             .map(|cached| {
                 (
@@ -8781,6 +8838,15 @@ impl Runtime {
         // the timestamp until it lapses.
         if let Some(said) = state.said() {
             controls.push(said);
+        } else if let Some((caption, full)) = self.closing_footer(item) {
+            controls.push(
+                widget::tooltip(
+                    design::caption(caption).class(cosmic::theme::Text::Custom(design::muted_text)),
+                    design::caption(full),
+                    widget::tooltip::Position::Top,
+                )
+                .into(),
+            );
         } else if let Some((at, stamp, full)) = self
             .presentation_cache()
             .get(self.cache_key(item))
@@ -9556,11 +9622,13 @@ impl Runtime {
             } else {
                 (body, Alignment::Start)
             };
+            // The answer a settled transcript ends on keeps its footer in
+            // view, since that footer says how and when the turn finished.
             message_actions(
                 body,
                 self.message_copy(item),
                 alignment,
-                self.row_copy_note_shown(item),
+                self.row_copy_note_shown(item) || self.closing_footer(item).is_some(),
             )
         };
         if slot == turn::Slot::Commentary {

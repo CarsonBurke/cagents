@@ -1058,28 +1058,20 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
 }
 
 #[test]
-fn recorded_message_timestamp_format_uses_message_metadata() {
-    let at = 1_700_000_000_000;
-    let local = chat::local_time((at / 1000) as i64).unwrap();
-    let same_day = chat::local_time((at / 1000 + 60) as i64).unwrap();
-    let full = format!(
-        "{:04}-{:02}-{:02} {}",
-        local.year + 1900,
-        local.month + 1,
-        local.day,
-        local.clock()
-    );
-    let stamp = recorded_message_stamp(at, Some(&same_day)).unwrap();
-    assert_eq!(stamp, (at, local.clock(), full.clone()));
-    let other_day = chat::local_time((at / 1000 + 172_800) as i64).unwrap();
-    assert_eq!(
-        recorded_message_stamp(at, Some(&other_day)),
-        Some((at, full.clone(), full.clone()))
-    );
-    assert_eq!(
-        recorded_message_stamp(at, None),
-        Some((at, full.clone(), full))
-    );
+fn recorded_message_timestamp_reads_relative_to_now_and_says_when_it_changes() {
+    let calendar = |now: &str| {
+        crate::ui_controls::Calendar::new(now.parse().unwrap(), jiff::tz::TimeZone::UTC)
+    };
+    // 2026-12-09T14:00:00Z.
+    let at = 1_796_824_800_000;
+    let ((stamped, label, full), changes) =
+        recorded_message_stamp(at, &calendar("2026-12-09T14:05:30Z")).unwrap();
+    assert_eq!(stamped, at);
+    assert_eq!(label, "5 min ago");
+    assert_eq!(full, "Wednesday, December 9, 2026 at 14:00");
+    assert_eq!(changes, Some("2026-12-09T14:06:00Z".parse().unwrap()));
+    let ((_, label, _), _) = recorded_message_stamp(at, &calendar("2026-12-10T09:00:00Z")).unwrap();
+    assert_eq!(label, "Yesterday at 14:00");
 }
 
 #[test]
@@ -1182,7 +1174,8 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
 #[test]
 fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() {
     use iced::advanced::{layout, widget::Tree};
-    let at = 1_700_000_000_000;
+    // Days back, on a minute, so a changed minute changes the label itself.
+    let at = (chat::now_ms().unwrap() - 3 * 86_400_000) / 60_000 * 60_000;
     let item = chat::Item {
         id: "dated-retained-answer".into(),
         role: chat::Role::Assistant,
@@ -1275,7 +1268,9 @@ fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() 
 #[test]
 fn recorded_timestamps_reach_parent_child_and_rebuilt_message_copy_footers() {
     use iced::advanced::{Layout, layout};
-    let at = 1_700_000_000_000;
+    // Three days back, on a minute, so each recorded minute reads as its own
+    // label ("Saturday at 14:05"); a time in another year reads by date alone.
+    let at = (chat::now_ms().unwrap() - 3 * 86_400_000) / 60_000 * 60_000;
     let parent = chat::Item {
         id: "dated-prompt".into(),
         role: chat::Role::User,
@@ -2674,13 +2669,47 @@ fn timeline_activity_follows_real_work_and_settles_into_the_finished_stamp() {
     // and errors that are not about it.
     runtime.finished_stamp = Some(FinishedStamp {
         at: 42,
-        clock: "12:00".into(),
-        full: "2026-11-05 12:00".into(),
+        when: "5 min ago".into(),
+        full: "Thursday, November 5, 2026 at 12:00".into(),
         outcome: "Stopped",
     });
     Arc::make_mut(&mut runtime.snapshot).detail = "Reconnected".into();
     runtime.error = Some("Could not change the model".into());
     assert_eq!(runtime.finished_label(), "Stopped");
+    // The caption says when, once: in the footer of an answer the
+    // transcript ends on, and on a line of its own after anything else.
+    assert_eq!(
+        runtime.closing_caption(),
+        Some((
+            "Stopped 5 min ago".into(),
+            "Thursday, November 5, 2026 at 12:00".into()
+        ))
+    );
+    Arc::make_mut(&mut runtime.snapshot).items = vec![
+        super::super::tests::item("ask", chat::Role::User, super::super::tests::text("Why?")),
+        super::super::tests::presentation_text("answer", "Because."),
+    ];
+    assert_eq!(runtime.closing_answer(), Some("answer"));
+    // An answer stopped before its first word draws nothing, so the close
+    // stands in the footer of the last row that is drawn.
+    Arc::make_mut(&mut runtime.snapshot)
+        .items
+        .push(super::super::tests::presentation_text("unstarted", ""));
+    assert_eq!(runtime.closing_answer(), Some("answer"));
+    Arc::make_mut(&mut runtime.snapshot).items.pop();
+    Arc::make_mut(&mut runtime.snapshot)
+        .items
+        .push(super::super::tests::item(
+            "thought",
+            chat::Role::Assistant,
+            ItemContent::Text {
+                text: "Hmm".into(),
+                thinking: true,
+                phase: Default::default(),
+            },
+        ));
+    assert_eq!(runtime.closing_answer(), None);
+    Arc::make_mut(&mut runtime.snapshot).items.clear();
     // Choosing a model is not a message on its way: it neither reads as
     // sending nor takes the stamp away. A message does.
     runtime.error = None;
