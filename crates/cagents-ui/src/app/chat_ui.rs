@@ -725,7 +725,10 @@ pub enum Action {
     ChangedFileResolved(Target, u64, PathBuf, Result<PathBuf, String>),
     OpenImage(Target, RowTarget),
     LoadImage(Target, RowTarget),
-    ImageLoaded(Target, Arc<chat::Item>, u64, images::Loaded),
+    ImageLoaded(Target, Arc<chat::Item>, u64, images::Viewed),
+    /// A picture whose preview couldn't be drawn, from the app's stored
+    /// copy, opened in another app.
+    OpenImageExternally(Target, RowTarget),
     /// A Markdown image came near the viewport and may need loading.
     LoadFigure(Target, u64),
     FigureLoaded(Target, u64, u64, images::figure::Outcome),
@@ -1331,6 +1334,7 @@ impl Action {
             Self::OpenImage(..) => "OpenImage",
             Self::LoadImage(..) => "LoadImage",
             Self::ImageLoaded(..) => "ImageLoaded",
+            Self::OpenImageExternally(..) => "OpenImageExternally",
             Self::LoadFigure(..) => "LoadFigure",
             Self::FigureLoaded(..) => "FigureLoaded",
             Self::ProbeFigures(..) => "ProbeFigures",
@@ -2828,6 +2832,10 @@ struct CachedItem {
     image_source: Option<Arc<chat::Item>>,
     image_item: Option<Arc<chat::Item>>,
     image_unavailable: bool,
+    /// The app's stored copy of the picture couldn't be read, so no other
+    /// app could be given it either; otherwise its bytes were read and only
+    /// drawing them here failed.
+    image_unreadable: bool,
     image_error: Option<String>,
     image_attempt: u64,
     image_wait: Option<images::Pressure>,
@@ -3035,6 +3043,7 @@ impl CachedItem {
             cached.image = previous.image.clone();
             cached.image_source = previous.image_source.clone();
             cached.image_unavailable = previous.image_unavailable;
+            cached.image_unreadable = previous.image_unreadable;
             cached.image_error = previous.image_error.clone();
             cached.image_attempt = previous.image_attempt;
             cached.image_wait = previous.image_wait.clone();
@@ -3205,6 +3214,7 @@ impl CachedItem {
             image_source,
             image_item,
             image_unavailable,
+            image_unreadable,
             image_error,
             image_attempt,
             image_wait,
@@ -3221,6 +3231,7 @@ impl CachedItem {
                     cached.image_source.clone(),
                     cached.image_item.clone(),
                     cached.image_unavailable,
+                    cached.image_unreadable,
                     cached.image_error.clone(),
                     cached.image_attempt,
                     cached.image_wait.clone(),
@@ -3367,6 +3378,7 @@ impl CachedItem {
             image_source,
             image_item,
             image_unavailable,
+            image_unreadable,
             image_error,
             image_attempt,
             image_wait,
@@ -22847,6 +22859,24 @@ impl Cagents {
                             }
                         }
                     }
+                }
+            }
+            Action::OpenImageExternally(target, row) => {
+                let stored = self
+                    .chat_runtime(target)
+                    .and_then(|runtime| runtime.action_item(&row))
+                    .and_then(|item| match &item.content {
+                        ItemContent::Image {
+                            reference: Some(reference),
+                            ..
+                        } => Some(reference.clone()),
+                        _ => None,
+                    });
+                if let Some(reference) = stored {
+                    return self.open_image_externally(images::External::Stored {
+                        reference,
+                        remote: crate::device::is_remote(),
+                    });
                 }
             }
             Action::OpenImage(..)

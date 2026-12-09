@@ -491,3 +491,103 @@ fn an_image_attachment_is_named_by_its_reference_and_its_source() {
         ["Image 243, notes.txt"]
     );
 }
+
+/// Press the control drawn with `text` in the actual prompt widget.
+fn press_text(
+    renderer: &cosmic::Renderer,
+    runtime: &Runtime,
+    item: &chat::Item,
+    text: &str,
+) -> Vec<Message> {
+    let Clicked { labels, .. } = click_prompt(renderer, runtime, item);
+    let point = labels
+        .iter()
+        .find(|(label, _)| label == text)
+        .unwrap_or_else(|| panic!("no {text:?} among {labels:?}"))
+        .1
+        .center();
+    let item = runtime.active_item(&item.id).unwrap();
+    let mut element = runtime.prompt_view(item);
+    let mut tree = Tree::new(element.as_widget());
+    let viewport = Rectangle::with_size(Size::new(600.0, 600.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let mut messages = Vec::new();
+    for event in [
+        mouse::Event::CursorMoved { position: point },
+        mouse::Event::ButtonPressed(mouse::Button::Left),
+        mouse::Event::ButtonReleased(mouse::Button::Left),
+    ] {
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(event),
+            Layout::new(&node),
+            mouse::Cursor::Available(point),
+            renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &viewport,
+        );
+    }
+    messages
+}
+
+/// A stored picture whose bytes were read but couldn't be drawn here opens
+/// in another app from its preview; one whose stored copy couldn't be read
+/// offers nothing another app could be given.
+#[test]
+fn an_undrawable_stored_image_opens_in_another_app_but_an_unreadable_one_does_not() {
+    let item = image("undrawable-image", 29);
+    let ItemContent::Image {
+        reference: Some(reference),
+        ..
+    } = &item.content
+    else {
+        unreachable!()
+    };
+    let digest = reference.sha256.clone();
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    cached.image = None;
+    cached.image_source = None;
+    cached.image_unavailable = true;
+    cached.image_error = Some(
+        "Cannot preview Image 29: unsupported, damaged, or larger than the 16 MiB preview limit."
+            .into(),
+    );
+    let renderer = crate::app::tests::headless_renderer();
+    let messages = press_text(&renderer, &runtime, &item, "Open in another app");
+    assert!(
+        matches!(messages.as_slice(),
+            [Message::ChatUi(Action::OpenImageExternally(target, row))]
+                if *target == runtime.target && row.id == item.id),
+        "{messages:?}"
+    );
+
+    // Its stored copy couldn't be read: nothing to hand another app.
+    let cached = runtime.cache.get_mut(&item.id).unwrap();
+    cached.image_unreadable = true;
+    cached.image_error = Some("Can't show Image 29. Its stored copy is missing.".into());
+    let Clicked { texts, .. } = click_prompt(&renderer, &runtime, &item);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("stored copy is missing"))
+    );
+    assert!(!texts.iter().any(|text| text == "Open in another app"));
+
+    // Pressed, it reads the stored copy for another app.
+    runtime.cache.get_mut(&item.id).unwrap().image_unreadable = false;
+    let Message::ChatUi(open) = messages.into_iter().next().unwrap() else {
+        unreachable!()
+    };
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+    drop(app.handle_chat_ui(open));
+    assert!(app.stored_image_opens.contains_key(&digest));
+}

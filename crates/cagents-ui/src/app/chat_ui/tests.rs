@@ -769,7 +769,7 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
         target,
         old,
         0,
-        images::Loaded::Ready(handle()),
+        images::Loaded::Ready(handle()).into(),
     )));
     assert!(chat_runtime(&app, card).cache["image"].image.is_none());
     let retired = Target {
@@ -780,14 +780,14 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
         retired,
         current.clone(),
         0,
-        images::Loaded::Ready(handle()),
+        images::Loaded::Ready(handle()).into(),
     )));
     assert!(chat_runtime(&app, card).cache["image"].image.is_none());
     drop(app.handle_chat_ui(Action::ImageLoaded(
         target,
         current,
         0,
-        images::Loaded::Ready(handle()),
+        images::Loaded::Ready(handle()).into(),
     )));
     assert!(chat_runtime(&app, card).cache["image"].image.is_some());
     assert!(
@@ -796,8 +796,13 @@ fn image_loads_ignore_replaced_items_and_retired_runtime_generations() {
             .is_none()
     );
     assert!(
-        Action::ImageLoaded(target, image("/unused"), 0, images::Loaded::Unavailable)
-            .allowed_while_modal()
+        Action::ImageLoaded(
+            target,
+            image("/unused"),
+            0,
+            images::Loaded::Unavailable.into()
+        )
+        .allowed_while_modal()
     );
 }
 #[test]
@@ -842,7 +847,7 @@ fn image_refresh_invalidates_tail_token_collisions_and_accepts_equal_content_rep
         target,
         old,
         0,
-        images::Loaded::Ready(iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4])),
+        images::Loaded::Ready(iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4])).into(),
     )));
     assert!(chat_runtime(&app, card).cache["image"].image.is_none());
     // A new Arc with identical content must not cancel/restart the worker.
@@ -855,7 +860,7 @@ fn image_refresh_invalidates_tail_token_collisions_and_accepts_equal_content_rep
         target,
         changed.clone(),
         0,
-        images::Loaded::Ready(iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4])),
+        images::Loaded::Ready(iced::widget::image::Handle::from_rgba(1, 1, vec![0; 4])).into(),
     )));
     assert!(chat_runtime(&app, card).cache["image"].image.is_some());
     publish(&mut app, image("new"), 13);
@@ -880,7 +885,7 @@ fn image_refresh_invalidates_tail_token_collisions_and_accepts_equal_content_rep
         target,
         failed_source,
         attempt,
-        images::Loaded::Failed(error.into()),
+        images::Loaded::Failed(error.into()).into(),
     )));
     assert!(chat_runtime(&app, card).cache["image"].image_unavailable);
     publish(&mut app, image("old"), 15);
@@ -1173,7 +1178,7 @@ fn preview_hide_and_subagent_switch_release_owners_and_fence_late_attempts() {
         target,
         child.clone(),
         child_attempt,
-        images::bounded_handle(bytes.clone(), &budget),
+        images::bounded_handle(bytes.clone(), &budget).into(),
     )));
     assert!(
         chat_runtime(&app, card).child_cache[&child.id]
@@ -1184,7 +1189,7 @@ fn preview_hide_and_subagent_switch_release_owners_and_fence_late_attempts() {
         target,
         parent.clone(),
         parent_attempt,
-        images::bounded_handle(bytes.clone(), &budget),
+        images::bounded_handle(bytes.clone(), &budget).into(),
     )));
     assert!(chat_runtime(&app, card).cache[&parent.id].image.is_none());
     let runtime = app.chat_runtime_mut(target).unwrap();
@@ -1217,7 +1222,7 @@ fn explicit_preview_pressure_can_retire_automatic_owners_in_other_panes() {
         target,
         requested.clone(),
         attempt,
-        images::bounded_handle(bytes.clone(), &budget),
+        images::bounded_handle(bytes.clone(), &budget).into(),
     )));
     assert!(chat_runtime(&app, owner).cache[&old.id].image.is_none());
     assert!(chat_runtime(&app, owner).cache[&old.id].image_evicted);

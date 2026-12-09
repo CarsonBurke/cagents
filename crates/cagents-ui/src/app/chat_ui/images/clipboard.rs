@@ -125,14 +125,22 @@ fn copy_whole(item: Arc<chat::Item>, origin: Origin) -> Task<Message> {
     let current = intent.clone();
     cosmic::task::future(async move {
         let result =
-            match worker(move || load(&item, &origin, Fit::Full, DecodeAdmission::Wait)).await {
-                Loaded::Ready(_) if !current.is_current() => Ok(None),
-                Loaded::Ready(handle) => encode_admitted(handle, current).await,
-                Loaded::Failed(error) => Err(error),
-                Loaded::Deferred(_) => {
-                    Err("Image memory is busy. Close other images and copy this one again.".into())
-                }
-                Loaded::Unavailable => Err("The image could not be read again to copy it.".into()),
+            match run_worker(move || load(&item, &origin, Fit::Full, DecodeAdmission::Wait))
+                .await
+                .unwrap_or(Viewed::Loaded(Loaded::Unavailable))
+            {
+                Viewed::Unreadable(unreadable) => Err(unreadable.preview()),
+                Viewed::Loaded(loaded) => match loaded {
+                    Loaded::Ready(_) if !current.is_current() => Ok(None),
+                    Loaded::Ready(handle) => encode_admitted(handle, current).await,
+                    Loaded::Failed(error) => Err(error),
+                    Loaded::Deferred(_) => Err(
+                        "Image memory is busy. Close other images and copy this one again.".into(),
+                    ),
+                    Loaded::Unavailable => {
+                        Err("The image could not be read again to copy it.".into())
+                    }
+                },
             };
         action(Action::ImageCopied(intent, result))
     })

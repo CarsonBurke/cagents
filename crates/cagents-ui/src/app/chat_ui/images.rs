@@ -212,7 +212,9 @@ impl Origin {
         }
     }
 }
-fn load(item: &chat::Item, origin: &Origin, fit: Fit, admission: DecodeAdmission) -> Loaded {
+/// A transcript preview: its pixels, why they couldn't be drawn, or why
+/// the app's stored copy of them couldn't be read at all.
+fn load(item: &chat::Item, origin: &Origin, fit: Fit, admission: DecodeAdmission) -> Viewed {
     load_fit_with_request(
         item,
         origin,
@@ -232,14 +234,17 @@ fn load_with_request(
 ) -> Loaded {
     // These fixtures assert the result after decoding, as the viewer does.
     // Other tests in this process can temporarily hold the shared decoder.
-    load_fit_with_request(
+    match load_fit_with_request(
         item,
         origin,
         Fit::Full,
         DecodeAdmission::Wait,
         request,
         |_| panic!("a file image must not be read as a stored one"),
-    )
+    ) {
+        Viewed::Loaded(loaded) => loaded,
+        Viewed::Unreadable(_) => unreachable!("a file image has no stored copy"),
+    }
 }
 /// [`load_with_request`] for a stored image, read from the device through
 /// `read_device`.
@@ -248,7 +253,7 @@ fn load_stored_with(
     item: &chat::Item,
     origin: &Origin,
     read_device: impl FnOnce(&chat::ImageReference) -> Result<Vec<u8>, DeviceFailure>,
-) -> Loaded {
+) -> Viewed {
     load_fit_with_request(
         item,
         origin,
@@ -267,21 +272,22 @@ fn load_fit_with_request(
         crate::device_service::Operation,
     ) -> Result<crate::device_service::Reply, String>,
     read_device: impl FnOnce(&chat::ImageReference) -> Result<Vec<u8>, DeviceFailure>,
-) -> Loaded {
+) -> Viewed {
     let ItemContent::Image {
         path, reference, ..
     } = &item.content
     else {
-        return Loaded::Unavailable;
+        return Loaded::Unavailable.into();
     };
     if let Some(reference) = reference {
-        return managed_with_request(
+        return managed_read(
             reference,
             origin.device.is_some(),
             fit.bound(),
             admission,
             read_device,
-        );
+        )
+        .map_or_else(Viewed::Unreadable, Viewed::Loaded);
     }
     if path.starts_with("data:image/") {
         let bytes = (path.len() <= chat::MAX_INLINE_IMAGE_URL_BYTES)
@@ -292,7 +298,7 @@ fn load_fit_with_request(
                     .decode(encoded)
                     .ok()
             });
-        return bytes.map_or(Loaded::Unavailable, |bytes| {
+        return bytes.map_or(Loaded::Unavailable.into(), |bytes| {
             decode_handle(
                 &bytes,
                 budget(),
@@ -300,9 +306,10 @@ fn load_fit_with_request(
                 chat::MAX_INLINE_IMAGE_BYTES,
                 admission,
             )
+            .into()
         });
     }
-    load_file_with_request(Path::new(path), origin, fit, admission, request)
+    load_file_with_request(Path::new(path), origin, fit, admission, request).into()
 }
 fn load_file_with_request(
     path: &Path,
@@ -728,7 +735,9 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = Message> 
         }
         let item = source.item.clone();
         let loaded =
-            worker(move || load(&item, &source.origin, source.fit, DecodeAdmission::Defer)).await;
+            run_worker(move || load(&item, &source.origin, source.fit, DecodeAdmission::Defer))
+                .await
+                .unwrap_or(Viewed::Loaded(Loaded::Unavailable));
         action(Action::ImageLoaded(
             source.target,
             source.item,
@@ -991,6 +1000,7 @@ pub(super) fn request(runtime: &mut Runtime, id: &str) {
         cached.image_wait = None;
         cached.image_evicted = false;
         cached.image_unavailable = false;
+        cached.image_unreadable = false;
         cached.image_error = None;
     }
     sync(runtime);
@@ -1031,8 +1041,12 @@ pub(super) fn complete(
     runtime: &mut Runtime,
     item: &Arc<chat::Item>,
     attempt: u64,
-    loaded: Loaded,
+    loaded: impl Into<Viewed>,
 ) -> Option<usize> {
+    let (loaded, unreadable) = match loaded.into() {
+        Viewed::Loaded(loaded) => (loaded, false),
+        Viewed::Unreadable(unreadable) => (Loaded::Failed(unreadable.preview()), true),
+    };
     let interested = interest(runtime);
     if !interested
         .iter()
@@ -1126,6 +1140,7 @@ pub(super) fn complete(
     cached.image_source = None;
     cached.image_wait = None;
     cached.image_unavailable = matches!(loaded, Loaded::Unavailable | Loaded::Failed(_));
+    cached.image_unreadable = unreadable;
     cached.image_error = match &loaded {
         Loaded::Failed(error) => Some(error.clone()),
         _ => None,
@@ -1265,41 +1280,28 @@ enum ViewerSource {
 
 impl ViewerSource {
     fn read(&self) -> Viewed {
-        let stored = match self {
-            Self::Transcript(item, origin) => match &item.content {
-                ItemContent::Image {
-                    reference: Some(reference),
-                    ..
-                } => Some((reference, origin.device.is_some())),
-                _ => None,
-            },
-            Self::Attachment(attachment) => attachment
-                .reference
-                .as_ref()
-                .map(|reference| (reference, crate::device::is_remote())),
-            Self::File(..) => None,
-        };
-        if let Some((reference, remote)) = stored {
-            return managed_read(
-                reference,
-                remote,
-                Fit::Full.bound(),
-                DecodeAdmission::Wait,
-                crate::device_service::stored_image::read,
-            )
-            .map_or_else(Viewed::Unreadable, Viewed::Loaded);
-        }
-        Viewed::Loaded(match self {
+        match self {
             Self::Transcript(item, origin) => load(item, origin, Fit::Full, DecodeAdmission::Wait),
-            Self::Attachment(attachment) => attachment_preview(attachment),
+            Self::Attachment(attachment) => match &attachment.reference {
+                Some(reference) => managed_read(
+                    reference,
+                    crate::device::is_remote(),
+                    Fit::Full.bound(),
+                    DecodeAdmission::Wait,
+                    crate::device_service::stored_image::read,
+                )
+                .map_or_else(Viewed::Unreadable, Viewed::Loaded),
+                None => attachment_preview(attachment).into(),
+            },
             Self::File(path, origin) => load_file_with_request(
                 path,
                 origin,
                 Fit::Full,
                 DecodeAdmission::Wait,
                 crate::device_service::request,
-            ),
-        })
+            )
+            .into(),
+        }
     }
 }
 
@@ -2441,6 +2443,21 @@ impl Cagents {
     }
 }
 
+/// Whether the picture `item` shows, whose preview couldn't be drawn, can
+/// be opened in another app: the app stores it, and its stored copy was
+/// read, so only drawing it here failed.
+pub(super) fn openable(item: &chat::Item, cached: &CachedItem) -> bool {
+    cached.image_unavailable
+        && !cached.image_unreadable
+        && matches!(
+            item.content,
+            ItemContent::Image {
+                reference: Some(_),
+                ..
+            }
+        )
+}
+
 impl Runtime {
     pub(super) fn image_preview(
         &self,
@@ -2471,12 +2488,30 @@ impl Runtime {
                 }
             };
             return if cached.image_unavailable {
-                design::caption(
+                let caption = design::caption(
                     cached
                         .image_error
                         .clone()
                         .unwrap_or_else(|| format!("{label} · Preview unavailable")),
-                )
+                );
+                if !openable(item, cached) {
+                    return caption.into();
+                }
+                // Its stored copy was read; only drawing it here failed, so
+                // another app may still show it.
+                widget::column::with_children(vec![
+                    caption.into(),
+                    crate::ui_controls::owned(
+                        self.row_target(item),
+                        crate::ui_controls::button::secondary("Open in another app").on_press(
+                            action(Action::OpenImageExternally(
+                                self.target,
+                                self.row_target(item),
+                            )),
+                        ),
+                    ),
+                ])
+                .spacing(step::GAP_XS)
                 .into()
             } else if cached.image_wait.is_some() {
                 room("Waiting for preview memory…")
@@ -2600,7 +2635,9 @@ mod tests {
                 assert_eq!(sent, reference);
                 read_device(sent)
             });
-            let Loaded::Ready(iced::widget::image::Handle::Rgba { pixels, .. }) = loaded else {
+            let Viewed::Loaded(Loaded::Ready(iced::widget::image::Handle::Rgba { pixels, .. })) =
+                loaded
+            else {
                 panic!("valid backend receipt bytes must decode");
             };
             assert_eq!(pixels.as_ref(), expected.as_slice());
@@ -2615,7 +2652,7 @@ mod tests {
             // The device's store says why, as this computer's would.
             let loaded = load_stored_with(&item, &origin, read_device);
             assert!(
-                matches!(&loaded, Loaded::Failed(error) if error.contains("it's stored on another computer"))
+                matches!(&loaded, Viewed::Unreadable(unreadable) if unreadable.preview().contains("It's stored on another computer, not the device"))
             );
             assert_eq!(
                 std::fs::read(ui_hint).unwrap(),
@@ -2769,7 +2806,7 @@ mod tests {
                 Fit::Full,
                 DecodeAdmission::Wait
             ),
-            Loaded::Ready(_)
+            Viewed::Loaded(Loaded::Ready(_))
         ));
         for path in ["docs/image-*.png", "docs/image-{a,b}.png"] {
             assert!(matches!(
@@ -2779,7 +2816,7 @@ mod tests {
                     Fit::Full,
                     DecodeAdmission::Wait
                 ),
-                Loaded::Failed(_)
+                Viewed::Loaded(Loaded::Failed(_))
             ));
         }
     }
