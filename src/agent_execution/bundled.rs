@@ -60,7 +60,7 @@ const PLUGIN_HOOKS_BUNDLED: &[&str] =
     &["8a1ba88dc5145132f580f6b050484a9664634d09ecf1d3979fbc6f9c75d22143"];
 const PLUGIN_DELIVER: &str = include_str!("../../assets/antigravity-plugin/cagents/deliver");
 const PLUGIN_DELIVER_BUNDLED: &[&str] =
-    &["51a19e301e8c0705f50a706054ccf78a7e585f4f0a5a56c840038e0f42c3ccca"];
+    &["0ef6c8cd380885e7e03e3793f84643f9cefb929e7c356cfdb6516e155723c4a6"];
 /// The plugin's files, its manifest last: Antigravity loads a plugin
 /// directory with a manifest, so it never loads one only partly installed.
 const PLUGIN: &[BundledFile] = &[
