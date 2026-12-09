@@ -4477,10 +4477,10 @@ pub(super) struct Runtime {
     branch_picker: bool,
     /// Whether what the provider has scheduled is shown over the footer.
     schedule_details: bool,
-    /// What the reader asked the agent to stop, and the schedule as it was
-    /// then: the rows say they are stopping until the schedule changes or
-    /// the turn that was to stop them ends.
-    schedule_stops: Option<(chat::Schedule, Vec<view::ScheduleStop>)>,
+    /// The scheduled work the reader asked the agent to stop, each a job or
+    /// the wakeup: its row says it is stopping while it is still scheduled
+    /// and the turn that is to stop it has yet to end.
+    schedule_stops: Vec<view::ScheduleStop>,
     changes: changes::State,
     /// Joins the parts of a long message back into one before presentation.
     logical_prose: logical_prose::State,
@@ -6222,7 +6222,7 @@ impl Runtime {
             mode_to_remember: None,
             branch_picker: false,
             schedule_details: false,
-            schedule_stops: None,
+            schedule_stops: Vec::new(),
             changes: changes::State::default(),
             logical_prose: logical_prose::State::default(),
             prose_layout: Arc::default(),
@@ -8147,12 +8147,17 @@ impl Runtime {
         self.child_ordinals.observe(&snapshot.subagents);
         // What was scheduled has run its course or been stopped: its details
         // close with the footer's mark rather than reopen with the next.
-        if !snapshot
-            .schedule
-            .pending(chat::now_ms().unwrap_or_default())
-        {
+        let now = chat::now_ms().unwrap_or_default();
+        if !self.snapshot.schedule.pending(now) || !snapshot.schedule.pending(now) {
             self.schedule_details = false;
-            self.schedule_stops = None;
+        }
+        if self.snapshot.busy && !snapshot.busy {
+            // The turn that was to stop them has ended; what it left
+            // scheduled can be stopped again.
+            self.schedule_stops.clear();
+        } else {
+            self.schedule_stops
+                .retain(|stop| stop.scheduled(&snapshot.schedule, now));
         }
         if !self.presents() {
             self.release_transcript_presentation();
@@ -9086,7 +9091,26 @@ impl Runtime {
             || self.account_picker
             || self.composer_actions
             || self.branch_picker
-            || self.schedule_details
+            || self.schedule_details_open()
+    }
+
+    /// Whether what is scheduled is shown over the footer: it closes with
+    /// the footer's mark once nothing is pending, even before a publication
+    /// says so.
+    pub(super) fn schedule_details_open(&self) -> bool {
+        self.schedule_details
+            && self
+                .snapshot
+                .schedule
+                .pending(chat::now_ms().unwrap_or_default())
+    }
+
+    /// Closes the composer footer's menus, for another to open in their
+    /// place.
+    pub(super) fn close_footer_menus(&mut self) {
+        self.composer_actions = false;
+        self.branch_picker = false;
+        self.schedule_details = false;
     }
 
     /// How a picker opened from its own `control` closes: Escape returns
@@ -13024,7 +13048,7 @@ impl Cagents {
                     || runtime.account_picker
                     || runtime.composer_actions
                     || runtime.branch_picker
-                    || runtime.schedule_details)
+                    || runtime.schedule_details_open())
             })
     }
 
@@ -13040,12 +13064,10 @@ impl Cagents {
             || runtime.account_picker
             || runtime.composer_actions
             || runtime.branch_picker
-            || runtime.schedule_details;
+            || runtime.schedule_details_open();
         runtime.permission_picker = false;
         runtime.close_account_picker();
-        runtime.composer_actions = false;
-        runtime.branch_picker = false;
-        runtime.schedule_details = false;
+        runtime.close_footer_menus();
         runtime.picker_keyboard = false;
         open
     }
@@ -18923,8 +18945,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                runtime.composer_actions = false;
-                runtime.branch_picker = false;
+                runtime.close_footer_menus();
                 runtime.picker_keyboard = false;
                 runtime.picker_opener = None;
                 runtime.account_picker = listed.is_some() && runtime.choosing();
@@ -21695,7 +21716,7 @@ impl Cagents {
                 let open = runtime.account_picker
                     || runtime.permission_picker
                     || runtime.model_picker.is_some()
-                    || runtime.schedule_details;
+                    || runtime.schedule_details_open();
                 runtime.close_account_picker();
                 runtime.permission_picker = false;
                 runtime.model_picker = None;
@@ -21709,8 +21730,7 @@ impl Cagents {
             }
             Action::PermissionPicker(target, open) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.composer_actions = false;
-                    runtime.branch_picker = false;
+                    runtime.close_footer_menus();
                     runtime.picker_keyboard = false;
                     runtime.picker_opener = None;
                     runtime.permission_picker = open;
@@ -21887,8 +21907,7 @@ impl Cagents {
                 if matches!(command, Command::Compact | Command::Branch { .. })
                     && let Some(runtime) = self.chat_runtime_mut(target)
                 {
-                    runtime.composer_actions = false;
-                    runtime.branch_picker = false;
+                    runtime.close_footer_menus();
                 }
                 if command == Command::LoadEarlier
                     && let Some(runtime) = self.chat_runtime_mut(target)
@@ -22031,8 +22050,7 @@ impl Cagents {
                     return Task::none();
                 };
                 if open {
-                    runtime.composer_actions = false;
-                    runtime.branch_picker = false;
+                    runtime.close_footer_menus();
                     runtime.changes.show();
                 } else {
                     runtime.changes.close();
@@ -22250,8 +22268,7 @@ impl Cagents {
                 let Some(kind) = offered else {
                     return Task::none();
                 };
-                runtime.composer_actions = false;
-                runtime.branch_picker = false;
+                runtime.close_footer_menus();
                 runtime.name_in_draft(&insertion, kind);
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
@@ -22305,9 +22322,10 @@ impl Cagents {
                 } else {
                     PromptMode::Queue
                 };
-                match &mut runtime.schedule_stops {
-                    Some((asked, stops)) if *asked == schedule => stops.push(stop),
-                    stops => *stops = Some((schedule, vec![stop])),
+                for stop in stop.items(&schedule, now) {
+                    if !runtime.schedule_stops.contains(&stop) {
+                        runtime.schedule_stops.push(stop);
+                    }
                 }
                 return self.chat_send(
                     target,
@@ -24229,8 +24247,7 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                runtime.composer_actions = false;
-                runtime.branch_picker = false;
+                runtime.close_footer_menus();
                 runtime.picker_keyboard = false;
                 runtime.picker_opener = None;
                 // A reopened search starts empty: the query a reader typed

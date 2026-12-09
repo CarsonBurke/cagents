@@ -21,6 +21,42 @@ pub enum ScheduleStop {
     All,
 }
 
+impl ScheduleStop {
+    /// Whether this is still scheduled at `now`.
+    pub(in crate::app::chat_ui) fn scheduled(&self, schedule: &Schedule, now: u64) -> bool {
+        match self {
+            Self::Job(id) => schedule.pending_jobs(now).any(|job| &job.id == id),
+            Self::Wakeup => schedule.pending_wakeup(now).is_some(),
+            Self::All => schedule.pending(now),
+        }
+    }
+
+    /// The jobs and wakeup this names, as they are scheduled at `now`.
+    pub(in crate::app::chat_ui) fn items(&self, schedule: &Schedule, now: u64) -> Vec<Self> {
+        match self {
+            Self::All => schedule
+                .pending_jobs(now)
+                .map(|job| Self::Job(job.id.clone()))
+                .chain(schedule.pending_wakeup(now).map(|_| Self::Wakeup))
+                .collect(),
+            stop => stop
+                .scheduled(schedule, now)
+                .then(|| stop.clone())
+                .into_iter()
+                .collect(),
+        }
+    }
+}
+
+/// How long past its time a run reads as coming up rather than late: a fire
+/// starts a little after its time, and the clock only shows minutes.
+const ON_TIME_MS: u64 = 60_000;
+
+/// Whether something set for `at` should have run by `now`.
+fn overdue(at: u64, now: u64) -> bool {
+    at.saturating_add(ON_TIME_MS) < now
+}
+
 /// A time on the reader's clock, with its day when it is not today's.
 fn when(at: u64, now: u64) -> String {
     const MONTHS: [&str; 12] = [
@@ -56,7 +92,34 @@ fn cadence(job: &ScheduledJob, now: u64) -> String {
 }
 
 fn wakes(wakeup: &Wakeup, now: u64) -> String {
-    format!("Wakes at {}", when(wakeup.at, now))
+    if overdue(wakeup.at, now) {
+        format!("Wakeup due since {}", when(wakeup.at, now))
+    } else {
+        format!("Wakes at {}", when(wakeup.at, now))
+    }
+}
+
+/// When a recurring job runs next, as "next 01:30", or "due since 01:30"
+/// once that time has passed without word of its run.
+fn next(at: u64, now: u64) -> String {
+    if overdue(at, now) {
+        format!("due since {}", when(at, now))
+    } else {
+        format!("next {}", when(at, now))
+    }
+}
+
+/// What follows a settled transcript's "Finished 5 min ago" while the
+/// provider will run the chat again by itself, so it does not read as done:
+/// "runs again at 01:30". `None` with nothing pending.
+pub(in crate::app::chat_ui) fn again(schedule: &Schedule, now: u64) -> Option<String> {
+    if !schedule.pending(now) {
+        return None;
+    }
+    Some(match schedule.next_run(now) {
+        Some(at) if !overdue(at, now) => format!("runs again at {}", when(at, now)),
+        _ => "runs again by itself".into(),
+    })
 }
 
 /// The footer mark's words: the one thing scheduled and when it next runs,
@@ -66,56 +129,73 @@ pub(in crate::app::chat_ui) fn headline(schedule: &Schedule, now: u64) -> Option
     let jobs = schedule.pending_jobs(now).collect::<Vec<_>>();
     let wakeup = schedule.pending_wakeup(now);
     let count = jobs.len() + usize::from(wakeup.is_some());
-    let next = schedule.next_run(now).map(|next| when(next, now));
+    let next_at = schedule.next_run(now);
     Some(match (count, jobs.as_slice(), wakeup) {
         (0, ..) => return None,
         (1, [], Some(wakeup)) => wakes(wakeup, now),
         (1, [job], None) if !job.recurring => cadence(job, now),
         (1, [job], None) => match job.next_run(now) {
-            Some(next) => format!("{} · next {}", cadence(job, now), when(next, now)),
+            Some(at) => format!("{} · {}", cadence(job, now), next(at, now)),
             None => cadence(job, now),
         },
-        (count, ..) => match next {
-            Some(next) => format!("{count} scheduled · next {next}"),
+        (count, ..) => match next_at {
+            Some(at) => format!("{count} scheduled · {}", next(at, now)),
             None => format!("{count} scheduled"),
         },
     })
 }
 
-/// What a Stop asks the agent, in words it acts on: there is no way to
-/// cancel a provider's job but to ask the agent to.
+/// What a Stop asks the agent: there is no way to cancel a provider's job
+/// but to ask the agent to. It reads as the reader's request, which it is
+/// in the transcript, and names the tool call that does it, so the agent
+/// cancels exactly what was chosen.
 pub(in crate::app::chat_ui) fn stop_prompt(
     schedule: &Schedule,
     stop: &ScheduleStop,
     now: u64,
 ) -> Option<String> {
     let job = |job: &ScheduledJob| {
-        format!(
-            "Cancel the scheduled job {} ({}) with CronDelete.",
-            job.id,
-            cadence(job, now).to_lowercase()
-        )
+        let runs = if job.recurring && !job.description.is_empty() {
+            format!("that runs {}", lower_first(&job.description))
+        } else if job.recurring {
+            format!("that runs on `{}`", job.cron)
+        } else {
+            match job.next_at {
+                Some(at) => format!("set to run once at {}", when(at, now)),
+                None => "set to run once".into(),
+            }
+        };
+        format!("the job {runs} (CronDelete {})", job.id)
     };
-    const WAKEUP: &str = "End the loop: call ScheduleWakeup with stop: true.";
-    let steps = match stop {
-        ScheduleStop::Job(id) => vec![job(schedule.pending_jobs(now).find(|job| &job.id == id)?)],
-        ScheduleStop::Wakeup => {
-            schedule.pending_wakeup(now)?;
-            vec![WAKEUP.to_owned()]
-        }
-        ScheduleStop::All => schedule
-            .pending_jobs(now)
-            .map(job)
-            .chain(schedule.pending_wakeup(now).map(|_| WAKEUP.to_owned()))
-            .collect(),
-    };
-    if steps.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "Stop what you scheduled: {} Don't schedule it again.",
-        steps.join(" ")
-    ))
+    const WAKEUP: &str = "the loop's next wakeup (ScheduleWakeup with stop: true)";
+    let items = stop
+        .items(schedule, now)
+        .iter()
+        .filter_map(|item| match item {
+            ScheduleStop::Job(id) => schedule
+                .pending_jobs(now)
+                .find(|known| &known.id == id)
+                .map(job),
+            ScheduleStop::Wakeup => Some(WAKEUP.to_owned()),
+            ScheduleStop::All => None,
+        })
+        .collect::<Vec<_>>();
+    Some(match items.as_slice() {
+        [] => return None,
+        [one] => format!("Stop {one}, and don't schedule it again."),
+        [rest @ .., last] => format!(
+            "Stop everything you scheduled, and don't schedule it again: {} and {last}.",
+            rest.join(", ")
+        ),
+    })
+}
+
+fn lower_first(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_lowercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 impl Runtime {
@@ -165,17 +245,17 @@ impl Runtime {
 
     fn schedule_details<'a>(&'a self, schedule: &'a Schedule, now: u64) -> Element<'a, Message> {
         let target = self.target;
-        // A stop asked of the schedule as it still is, while the turn that
-        // is to carry it out has yet to end: once it ends with the work
-        // still scheduled, Stop is offered again.
-        let asked = self
-            .schedule_stops
-            .as_ref()
-            .filter(|(asked, _)| asked == schedule && self.turn_under_way())
-            .map(|(_, stops)| stops.as_slice())
-            .unwrap_or_default();
-        let stopping =
-            |stop: &ScheduleStop| asked.contains(stop) || asked.contains(&ScheduleStop::All);
+        // A stop asked while the turn that is to carry it out has yet to
+        // end: once it ends with the work still scheduled, Stop is offered
+        // again.
+        let under_way = self.turn_under_way();
+        let stopping = |stop: &ScheduleStop| {
+            under_way
+                && stop
+                    .items(schedule, now)
+                    .iter()
+                    .all(|item| self.schedule_stops.contains(item))
+        };
         let row = |title: String, lines: Vec<String>, stop: ScheduleStop| -> Element<'a, Message> {
             let mut text = vec![design::body(title).into()];
             text.extend(
@@ -211,8 +291,14 @@ impl Runtime {
             .align_y(Alignment::Start)
             .into()
         };
+        // The prompt in the agent's words, quoted; an autonomous loop's
+        // placeholder is said in other words, which are not quoted.
         let prompt = |prompt: &str| -> String {
-            let prompt = chat::schedule::prompt_summary(prompt).replace(['\n', '\r'], " ");
+            let summary = chat::schedule::prompt_summary(prompt);
+            if summary != prompt.trim() {
+                return summary.to_owned();
+            }
+            let prompt = summary.replace(['\n', '\r'], " ");
             if prompt.chars().count() > PROMPT_CHARS {
                 let cut: String = prompt.chars().take(PROMPT_CHARS - 1).collect();
                 format!("“{}…”", cut.trim_end())
@@ -226,9 +312,9 @@ impl Runtime {
         for job in schedule.pending_jobs(now) {
             let mut detail = Vec::new();
             if job.recurring
-                && let Some(next) = job.next_run(now)
+                && let Some(at) = job.next_run(now)
             {
-                detail.push(format!("Next {}", when(next, now)));
+                detail.push(next(at, now));
             }
             if let Some(expires) = job.expires_at.filter(|_| job.recurring) {
                 detail.push(format!("ends {}", when(expires, now)));
@@ -370,7 +456,10 @@ mod tests {
         let schedule = Schedule {
             jobs: vec![
                 job("4cdd16d5", true, Some(now + MINUTE)),
-                job("x", true, None),
+                ScheduledJob {
+                    description: String::new(),
+                    ..job("x", true, None)
+                },
             ],
             wakeup: Some(Wakeup {
                 at: now + MINUTE,
@@ -380,14 +469,71 @@ mod tests {
         let one = stop_prompt(&schedule, &ScheduleStop::Job("4cdd16d5".into()), now).unwrap();
         assert_eq!(
             one,
-            "Stop what you scheduled: Cancel the scheduled job 4cdd16d5 (every 10 minutes) with \
-             CronDelete. Don't schedule it again."
+            "Stop the job that runs every 10 minutes (CronDelete 4cdd16d5), and don't schedule \
+             it again."
         );
-        let all = stop_prompt(&schedule, &ScheduleStop::All, now).unwrap();
-        assert!(all.contains("4cdd16d5") && all.contains(" x ") && all.contains("stop: true"));
+        assert_eq!(
+            stop_prompt(&schedule, &ScheduleStop::Wakeup, now).unwrap(),
+            "Stop the loop's next wakeup (ScheduleWakeup with stop: true), and don't schedule \
+             it again."
+        );
+        assert_eq!(
+            stop_prompt(&schedule, &ScheduleStop::All, now).unwrap(),
+            "Stop everything you scheduled, and don't schedule it again: the job that runs \
+             every 10 minutes (CronDelete 4cdd16d5), the job that runs on `*/10 * * * *` \
+             (CronDelete x) and the loop's next wakeup (ScheduleWakeup with stop: true)."
+        );
         assert_eq!(
             stop_prompt(&schedule, &ScheduleStop::Job("gone".into()), now),
             None
         );
+    }
+
+    /// Stop all asks for each thing scheduled when it was pressed, so each
+    /// row goes on saying it is stopping while the others are cancelled.
+    #[test]
+    fn stop_all_names_each_thing_scheduled() {
+        let now = chat::now_ms().unwrap();
+        let mut schedule = Schedule {
+            jobs: vec![job("a", true, Some(now + MINUTE))],
+            wakeup: Some(Wakeup {
+                at: now + MINUTE,
+                ..Default::default()
+            }),
+        };
+        let asked = ScheduleStop::All.items(&schedule, now);
+        assert_eq!(asked, [ScheduleStop::Job("a".into()), ScheduleStop::Wakeup]);
+        schedule.jobs.clear();
+        assert!(!asked[0].scheduled(&schedule, now));
+        assert!(asked[1].scheduled(&schedule, now));
+        assert_eq!(
+            ScheduleStop::All.items(&schedule, now),
+            [ScheduleStop::Wakeup]
+        );
+    }
+
+    /// A time that passed without word of its run is not "next".
+    #[test]
+    fn a_time_gone_by_reads_as_due() {
+        let now = chat::now_ms().unwrap();
+        let late = Schedule {
+            jobs: vec![job("a", true, Some(now - 5 * MINUTE))],
+            wakeup: None,
+        };
+        let label = headline(&late, now).unwrap();
+        assert!(
+            label.starts_with("Every 10 minutes · due since "),
+            "{label}"
+        );
+        assert_eq!(again(&late, now).as_deref(), Some("runs again by itself"));
+        let soon = Schedule {
+            jobs: vec![job("a", true, Some(now + 5 * MINUTE))],
+            wakeup: None,
+        };
+        assert_eq!(
+            again(&soon, now),
+            Some(format!("runs again at {}", when(now + 5 * MINUTE, now)))
+        );
+        assert_eq!(again(&Schedule::default(), now), None);
     }
 }
