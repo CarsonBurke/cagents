@@ -3158,10 +3158,20 @@ mod tests {
 
     /// A repository at `first` with linked worktrees `linked` and `other`.
     fn repository(directory: &Path) -> (PathBuf, Vec<WorktreeRecord>) {
+        repository_with_format(directory, "sha1")
+    }
+
+    fn repository_with_format(
+        directory: &Path,
+        object_format: &str,
+    ) -> (PathBuf, Vec<WorktreeRecord>) {
         let first = directory.join("first");
         std::fs::create_dir_all(first.join("src")).unwrap();
         std::fs::write(first.join("src/main.rs"), "").unwrap();
-        git(&first, &["init", "-q"]);
+        git(
+            &first,
+            &["init", "-q", &format!("--object-format={object_format}")],
+        );
         git(&first, &["add", "."]);
         git(&first, &["commit", "-qm", "init"]);
         git(&first, &["worktree", "add", "-q", "../linked"]);
@@ -3337,6 +3347,78 @@ mod tests {
             ],
         );
         check_fallback(&compressed);
+    }
+
+    #[test]
+    fn extended_and_sha256_indexes_keep_their_census_unless_conflicted() {
+        for object_format in ["sha1", "sha256"] {
+            let directory = tempfile::tempdir().unwrap();
+            let directory = directory.path().canonicalize().unwrap();
+            let (common, records) = repository_with_format(&directory, object_format);
+            let linked = directory.join("linked");
+            let recording = Arc::new(Recording::default());
+            let service = RepositoryService::new("git", recording.clone());
+            let read = reader(&service, magic::EXT4, &common, &records);
+            let initial = read(None).unwrap();
+            recording.take();
+            let replan = |before: &Project, git_reads: &[&str]| {
+                let after = read(Some(before)).unwrap();
+                assert_eq!(recording.take(), git_reads, "{object_format}");
+                for (now, old) in after.worktrees.iter().zip(&before.worktrees) {
+                    assert!(Arc::ptr_eq(&now.census, &old.census), "{object_format}");
+                }
+                after
+            };
+            let index_path =
+                PathBuf::from(git(&linked, &["rev-parse", "--git-path", "index"]).trim());
+            let index_version = || {
+                let index_path = linked.join(&index_path);
+                u32::from_be_bytes(std::fs::read(index_path).unwrap()[4..8].try_into().unwrap())
+            };
+
+            std::fs::write(linked.join("src/main.rs"), "edited").unwrap();
+            git(&linked, &["add", "src/main.rs"]);
+            let edited = replan(&initial, &[]);
+
+            // Skip-worktree and intent-to-add entries carry extended flags,
+            // which make Git write a version 3 index.
+            git(&linked, &["update-index", "--skip-worktree", "src/main.rs"]);
+            assert_eq!(index_version(), 3);
+            let skipped = replan(&edited, &[]);
+            std::fs::write(linked.join("new.rs"), "").unwrap();
+            git(&linked, &["add", "-N", "new.rs"]);
+            let intended = read(Some(&skipped)).unwrap();
+            assert_eq!(recording.take(), ["ls-files"], "{object_format}");
+            std::fs::write(linked.join("new.rs"), "added").unwrap();
+            git(&linked, &["add", "new.rs"]);
+            assert_eq!(index_version(), 3);
+            let added = replan(&intended, &[]);
+
+            // Conflict stages name the same paths, but only Git collapses them.
+            let blob = git(&linked, &["hash-object", "-w", "new.rs"]);
+            let blob = blob.trim();
+            let removed = "0".repeat(blob.len());
+            let mut update = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&linked)
+                .args(["update-index", "--index-info"])
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::io::Write::write_all(
+                update.stdin.as_mut().unwrap(),
+                format!("0 {removed}\tnew.rs\n100644 {blob} 2\tnew.rs\n100644 {blob} 3\tnew.rs\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+            assert!(update.wait().unwrap().success());
+            replan(&added, &["ls-files"]);
+        }
     }
 
     #[test]
