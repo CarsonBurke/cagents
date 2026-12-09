@@ -20,6 +20,7 @@ use super::{
     DEFAULT_BUSY_TIMEOUT, Result, StoreError, configure_connection, enforce_private_database,
     enforce_sqlite_sidecars, prepare_private_database, sqlite_sidecar_path,
 };
+use crate::instance::{OwnedLock, owned_file_lock};
 use crate::model::TerminalId;
 use crate::secure_file::open_private_append_file;
 
@@ -176,18 +177,7 @@ impl PullRequestMemoryStore {
         work: impl Fn(&mut Connection) -> Result<T>,
     ) -> Result<T> {
         let path = &self.path;
-        let lock = open_private_append_file(&sqlite_sidecar_path(path, ".lock"))?;
-        // Use the same wait policy for the file lock and SQLite locks.
-        let deadline = Instant::now() + busy_timeout;
-        loop {
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-                Err(error) => return Err(io::Error::from(error).into()),
-            }
-        }
+        let _lock = lock(path, busy_timeout)?;
         let recovered = sqlite_sidecar_path(path, ".recovered");
         let using_recovered = recovered.try_exists()?;
         let run = |path: &Path| work(&mut open(path, busy_timeout)?);
@@ -211,6 +201,26 @@ impl PullRequestMemoryStore {
                 run(&recovered)
             }
             result => result,
+        }
+    }
+}
+
+/// Takes the store's file lock, waiting as long as SQLite would for its own.
+/// The lock unlocks as the request ends, even if a concurrent fork copied the
+/// descriptor before exec; closing the file alone would not, and a flush,
+/// which never waits, would then skip its save.
+fn lock(path: &Path, busy_timeout: Duration) -> Result<OwnedLock> {
+    let file = open_private_append_file(&sqlite_sidecar_path(path, ".lock"))?;
+    let deadline = Instant::now() + busy_timeout;
+    loop {
+        match owned_file_lock(file.try_clone()?, libc::LOCK_EX | libc::LOCK_NB) {
+            Ok(lock) => return Ok(lock),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error.into()),
         }
     }
 }
@@ -335,6 +345,25 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         drop(lock);
         assert_eq!(store.load().unwrap(), [original]);
+    }
+
+    #[test]
+    fn flush_saves_after_a_request_whose_lock_a_fork_copied() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("memory.sqlite3");
+        let store = PullRequestMemoryStore::at(&path);
+        let original = list(TerminalId::new(), 10, "original");
+        store.save(std::slice::from_ref(&original)).unwrap();
+        // Model a child another thread forked during a request, paused
+        // before exec: it shares the lock's open file description.
+        let request = lock(&path, Duration::ZERO).unwrap();
+        let fork = request.try_clone().unwrap();
+        drop(request);
+        let refreshed = list(original.conversation, 20, "new read times");
+
+        store.flush(&[], &[(refreshed.clone(), 10)]).unwrap();
+        drop(fork);
+        assert_eq!(store.load().unwrap(), [refreshed]);
     }
 
     #[test]
