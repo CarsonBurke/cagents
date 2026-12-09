@@ -72,9 +72,10 @@ pub(super) struct State {
     queued_draft_check: Option<u64>,
     kept_draft_recovery: Option<KeptDraftRecovery>,
     transcript_check: Option<TranscriptCheck>,
-    /// Whether this opening removed a listed conversation whose transcript
-    /// was gone, so an empty list does not read as a failed listing.
-    withdrew: bool,
+    /// The transcript of the listed conversation this opening removed
+    /// because the file was gone, so the reader can see which file to
+    /// restore and an empty list does not read as a failed listing.
+    pub(super) withdrawn: Option<PathBuf>,
     held_completions: Vec<(uuid::Uuid, ResumeCompletion)>,
     ask_agents_when_writable: bool,
     /// Panes put in place for conversations still being prepared to resume.
@@ -1333,7 +1334,7 @@ impl Cagents {
         state.replace = None;
         state.asked_from = None;
         state.error = None;
-        state.withdrew = false;
+        state.withdrawn = None;
         state.indexing = Some((0, 0));
         state.scroll = 0.0;
         state.selected = None;
@@ -1663,11 +1664,11 @@ impl Cagents {
         if !missing || has_attachment {
             return self.resume_picked_row(check.card);
         }
-        let error = missing_transcript_withdrawn(&row.title, &check.path);
+        let error = missing_transcript_withdrawn(&row.title);
         let state = &mut self.resume_ui;
         let selected = state.selection_to_keep();
         state.rows.retain(|row| row.card != check.card);
-        state.withdrew = true;
+        state.withdrawn = Some(check.path);
         state.preview = None;
         self.resume_rows_changed(selected);
         self.resume_error(&error);
@@ -3683,13 +3684,10 @@ impl Cagents {
     }
 }
 
-/// Why a listed conversation left the list, naming it and the file to put
-/// back, since its row is no longer there to point at.
-fn missing_transcript_withdrawn(title: &str, path: &Path) -> String {
-    format!(
-        "“{title}” can't be resumed because its saved Claude transcript is missing. Restore {}, then open Resume again.",
-        path.display()
-    )
+/// Why a listed conversation left the list, naming it, since its row is no
+/// longer there to point at. The header says which file to restore.
+fn missing_transcript_withdrawn(title: &str) -> String {
+    format!("“{title}” can't be resumed because its saved Claude transcript is missing.")
 }
 
 /// Indices of the rows matching `query` within `scope`.
@@ -3896,7 +3894,7 @@ mod tests {
         ));
         drop(app.update_resume(reply));
         assert!(app.resume_ui.transcript_check.is_none());
-        assert!(!app.resume_ui.withdrew);
+        assert!(app.resume_ui.withdrawn.is_none());
         assert!(
             app.resume_ui.rows.iter().any(|row| row.card == discovered),
             "a present transcript keeps its row"
@@ -3928,9 +3926,9 @@ mod tests {
         assert_eq!(app.resume_ui.rows[0].card, retained);
         assert_eq!(
             app.resume_ui.error.as_deref(),
-            Some(missing_transcript_withdrawn("Discovered conversation", &path).as_str())
+            Some(missing_transcript_withdrawn("Discovered conversation").as_str())
         );
-        assert!(app.resume_ui.withdrew);
+        assert_eq!(app.resume_ui.withdrawn.as_ref(), Some(&path));
         assert!(app.card_state(discovered).is_none());
 
         drop(app.update_resume(Action::Close));
