@@ -23,6 +23,14 @@
 #               cagents reply 6e21b0c4 ... Replied 9b73d2e1 to session 3f0e2a17;
 #                                          ...
 #             so one row names a titled session and the other an untitled one.
+#   terminal-send
+#             shoots terminal-send-rows: a Claude conversation in the channel
+#             "Terminal messages" whose turn replays
+#             raw-id-scene/terminal-send.jsonl, two `cagents send` calls to
+#             sessions in terminals and the receipts printed for them: one to
+#             an agent whose provider runs cagents' hook, one to an agent that
+#             reads its inbox. A build from before the hook reads only the
+#             second receipt.
 #   approval  shoots approval-dialog: a Claude conversation in the channel
 #             "Releases" runs `cagents automation propose` as a real Bash call
 #             (fixture-run-once, with the conversation's agent authority), for
@@ -32,8 +40,8 @@
 # The approval scene needs SIDE (before or after), to run that side's CLI.
 set -euo pipefail
 
-scene=${1:?usage: raw-id-scene.sh cli-send|approval}
-case "$scene" in cli-send | approval) ;; *) exit 2 ;; esac
+scene=${1:?usage: raw-id-scene.sh cli-send|terminal-send|approval}
+case "$scene" in cli-send | terminal-send | approval) ;; *) exit 2 ;; esac
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
 : "${CAGENTS_EVIDENCE_TASK:?name a ready native-evidence task}"
@@ -136,6 +144,20 @@ if [ "$scene" = cli-send ]; then
     await 'Repl' 10
     shot cli-send-rows
     # Later conversations in this fixture replay nothing.
+    rm -f "$config/fixture-frames.jsonl"
+    exit 0
+fi
+
+if [ "$scene" = terminal-send ]; then
+    cp "$here/raw-id-scene/terminal-send.jsonl" "$config/fixture-frames.jsonl.next"
+    mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+    printf '%s\n' 'Both of them have the news.' >"$config/fixture-reply.md"
+    id=$(channel 'Terminal messages')
+    converse "$id" 'Tell the lead and the reviewer about the failing check.' \
+        'Terminal messages'
+    await 'have the news|Both of them' 120
+    await 'reviewer|Reviewer' 10
+    shot terminal-send-rows
     rm -f "$config/fixture-frames.jsonl"
     exit 0
 fi
