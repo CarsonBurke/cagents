@@ -2842,8 +2842,7 @@ impl Cagents {
                             {
                                 self.device_ui.linked_file = None;
                                 self.device_ui.linked_fragment = None;
-                                self.device_ui.file_list.reset_view();
-                                return scroll_file_list(0.0);
+                                return scroll_file_list(self.device_ui.file_list.offset);
                             }
                             return Task::batch([
                                 scroll_file_list(self.device_ui.file_list.offset),
