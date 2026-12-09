@@ -1257,6 +1257,70 @@ impl Cagents {
         }
         self.refresh_ui.projects.remove(&project_id);
         self.device_project_reread(project_id);
+        let task = self.device_project_read_settled(project_id, result);
+        // Whatever this read found, its row says what it waits for, or
+        // stops saying so.
+        let awaiting = self
+            .awaited_device()
+            .filter(|_| self.device_ui.disconnected.contains(&project_id));
+        if let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter()
+            .position(|project| project.id == project_id)
+            && self.sidebar_model.projects[project].awaiting != awaiting
+        {
+            self.sidebar_model.projects[project].awaiting = awaiting;
+        }
+        task
+    }
+
+    /// The device a lost read waits for, by name, while the window's banner
+    /// says it cannot be reached.
+    fn awaited_device(&self) -> Option<String> {
+        self.sidebar_model
+            .device
+            .clone()
+            .filter(|_| self.daemon_out_of_reach())
+    }
+
+    /// Shows each project whose read lost its connection as waiting on the
+    /// device, once the window's banner says it cannot be reached.
+    ///
+    /// A loss while the device answers is the project's own failure, with its
+    /// reason and Try again, as one that loses the connection again and again
+    /// while others read is. During the outage the row keeps what it last
+    /// listed, or says it loads once the device is back, as the window's
+    /// chats and terminals wait. The probe reads it by itself the moment the
+    /// device answers (see [`LostProbe::answered`]), and only that read's
+    /// answer ends the wait, so a row the probe has not come to yet doesn't
+    /// flash a failure between the banner going and its listing returning.
+    pub(super) fn show_projects_awaiting_device(&mut self) {
+        let Some(device) = self.awaited_device() else {
+            return;
+        };
+        let disconnected = &self.device_ui.disconnected;
+        let newly = |project: &SidebarProject| {
+            disconnected.contains(&project.id) && project.awaiting.as_ref() != Some(&device)
+        };
+        // Only a row that changes is touched, so the sidebar's revision moves
+        // only for one.
+        if !self.sidebar_model.projects.iter().any(newly) {
+            return;
+        }
+        for project in self.sidebar_model.projects.iter_mut() {
+            if newly(project) {
+                project.awaiting = Some(device.clone());
+            }
+        }
+    }
+
+    fn device_project_read_settled(
+        &mut self,
+        project_id: ProjectId,
+        result: Result<crate::device_service::Navigation, ReadFailure>,
+    ) -> Task<Message> {
+        let out_of_reach = self.daemon_out_of_reach();
         let Some(project) = self
             .sidebar_model
             .projects
@@ -1321,7 +1385,9 @@ impl Cagents {
                                 "a device project is still out of reach"
                             );
                         }
-                        (newly || project.reloading).then(|| {
+                        // The window's banner already names an outage,
+                        // which the row then waits on quietly.
+                        ((newly && !out_of_reach) || project.reloading).then(|| {
                             TransientNotice::warning(format!(
                                 "Couldn’t read project {}: {reason}",
                                 project.name
@@ -10489,6 +10555,98 @@ mod tests {
         )));
         assert!(app.device_ui.probe.due_at().unwrap() <= Instant::now());
         assert_eq!(probed(&mut app, Instant::now()), Some(ids[0]));
+    }
+
+    /// A project whose read lost its connection during the outage the
+    /// window's banner names waits on it quietly, rather than offering a Try
+    /// again that could only fail the same way (#7245). It keeps waiting
+    /// once the device answers until its own read settles, so it never
+    /// flashes a failure on the way back, and recovers by itself. Losing the
+    /// connection while the device answers, or a read the device refused, is
+    /// the project's own failure, with its reason.
+    #[test]
+    fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
+        use sidebar::StandIn;
+        let (mut app, ids) = device_projects(&["website", "notes"]);
+        let [website, notes] = ids[..] else {
+            unreachable!()
+        };
+        let stand_in = |app: &Cagents, id| {
+            let project = app.sidebar_model.project(id).unwrap();
+            match project.stand_in() {
+                Some(StandIn::Unreadable(reason)) => Some(format!("failed: {reason}")),
+                Some(StandIn::Waiting(device)) => Some(format!("waiting: {device}")),
+                None => None,
+            }
+        };
+        let away = || {
+            Message::DaemonHealth(crate::daemon_health::State::Unreachable {
+                since: std::time::SystemTime::now(),
+            })
+        };
+        let lose = |app: &mut Cagents, id, generation| {
+            app.repository_generations.insert(id, generation);
+            app.device_ui.probe.reading(id, Instant::now());
+            drop(app.device_project_loaded(id, generation, Err(disconnected("reset"))));
+        };
+
+        // A local window has no device to wait for.
+        drop(app.update(away()));
+        lose(&mut app, website, 2);
+        assert_eq!(
+            stand_in(&app, website).as_deref(),
+            Some("failed: lost the connection to amd")
+        );
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+
+        app.sidebar_model.device = Some("studio".into());
+        // Lost while the device still answers, as far as the window knows.
+        lose(&mut app, website, 3);
+        assert_eq!(
+            stand_in(&app, website).as_deref(),
+            Some("failed: lost the connection to amd")
+        );
+        // The banner names the outage: the row waits on it instead.
+        drop(app.update(away()));
+        assert_eq!(stand_in(&app, website).as_deref(), Some("waiting: studio"));
+        // A read lost during the outage waits from the start, and raises no
+        // notice beside the banner.
+        app.status = None;
+        lose(&mut app, notes, 3);
+        assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        // The probe losing it again changes nothing.
+        lose(&mut app, notes, 4);
+        assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
+
+        // The device answers: both are read at once, and each waits until
+        // its own read settles rather than flashing a failure meanwhile.
+        drop(app.update(Message::DaemonHealth(
+            crate::daemon_health::State::Responsive,
+        )));
+        assert_eq!(stand_in(&app, website).as_deref(), Some("waiting: studio"));
+        assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
+        let first = probed(&mut app, Instant::now()).unwrap();
+        finish(&mut app, first, Ok(()));
+        assert_eq!(stand_in(&app, first), None);
+        let second = probed(&mut app, Instant::now()).unwrap();
+        assert_ne!(first, second);
+        // The device answers, but cannot read this one: that failure is the
+        // project's own, with its reason and Try again.
+        app.device_ui.probe.reading(second, Instant::now());
+        drop(app.device_project_loaded(
+            second,
+            app.repository_generations[&second],
+            Err(ReadFailure::Failed(
+                "Project directory is unavailable".into(),
+            )),
+        ));
+        assert_eq!(
+            stand_in(&app, second).as_deref(),
+            Some("failed: Project directory is unavailable")
+        );
     }
 
     /// Another project answering means the device is back, so a lost one is
