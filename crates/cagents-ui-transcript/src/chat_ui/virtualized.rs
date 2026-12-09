@@ -122,11 +122,17 @@ pub struct Row<'a, Message> {
 enum Source<'a, Message> {
     /// A builder that can run again after the row's tree is evicted.
     Rebuild(Box<dyn Fn() -> Element<'a, Message> + 'a>),
+    /// A builder the rows of one column share, given this row's index and
+    /// revision, so describing a row allocates nothing of its own.
+    Shared(Shared<'a, Message>, usize),
     /// A builder that runs once; the row keeps the element it built.
     Once(Option<Box<dyn FnOnce() -> Element<'a, Message> + 'a>>),
     /// Empty space of this height, which needs no builder of its own.
     Space(f32),
 }
+/// What builds a row of a column from its index and revision: see
+/// [`Row::shared`].
+pub type Shared<'a, Message> = Rc<dyn Fn(usize, u64) -> Element<'a, Message> + 'a>;
 impl<'a, Message: 'a> Row<'a, Message> {
     pub fn once(
         key: u64,
@@ -167,6 +173,29 @@ impl<'a, Message: 'a> Row<'a, Message> {
         }
     }
     /// A row of empty space, such as the gap between two other rows.
+    /// A row that `build` makes, as often as it is mounted, from `index` and
+    /// the row's revision. A long column's rows share one builder, so the
+    /// rows it never mounts cost no allocation and no copy of what the
+    /// builder captures.
+    pub fn shared(
+        key: u64,
+        revision: u64,
+        estimate: f32,
+        build: &Shared<'a, Message>,
+        index: usize,
+    ) -> Self {
+        Self {
+            key,
+            revision,
+            estimate,
+            aliases: Vec::new(),
+            anchor: false,
+            logical: None,
+            descendants: LogicalRanges::default(),
+            source: Source::Shared(build.clone(), index),
+            content: None,
+        }
+    }
     pub fn space(key: u64, revision: u64, height: f32) -> Self {
         Self {
             key,
@@ -186,6 +215,7 @@ impl<'a, Message: 'a> Row<'a, Message> {
             CONSTRUCTED.with(|count| count.set(count.get() + 1));
             self.content = Some(match &mut self.source {
                 Source::Rebuild(build) => build(),
+                Source::Shared(build, index) => build(*index, self.revision),
                 Source::Once(build) => build.take().expect("a static row is built once")(),
                 Source::Space(height) => widget::Space::new().height(*height).into(),
             });
