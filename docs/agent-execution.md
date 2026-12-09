@@ -280,7 +280,9 @@ for the full report contract.
 
 ## Finding other sessions
 
-`cagents sessions` (alias `ls`) lists the live provider conversations in the current project, whoever started them. That includes native chats, provider CLIs running in terminals, delegated agents, and automations. `--project PATH` selects another open project; `--all` lists every project; `--channel` lists the caller's channel (see [Reading your channel](#reading-your-channel)). A directory outside every open project lists everything, and the reply's `scope` says so.
+`cagents sessions` (alias `ls`) lists the live provider conversations in the current project, whoever started them. That includes native chats, provider CLIs running in terminals, delegated agents, and automations. `--project PATH` selects another open project; `--all` lists every project; `--channel` lists the caller's channel (see [Reading your channel](#reading-your-channel)). A directory outside every open project lists every project, and the listing and the reply's `scope` say so.
+
+The listing is a page that fits an agent's context: at most 20 sessions, each on one line. The caller comes first, then its parent and agents, then live sessions held up (limited, waiting on the user, failed, or running an agent that needs attention), working sessions, peers in the caller's channel or checkout, and the rest, the most recently active first within each. A line below the rows counts the sessions left out by state and, where they span projects, by project, and the hint names `--limit 0`, which lists them all, and `--project NAME`. `--limit N` shows N. A line is as wide as the terminal, or 120 columns when standard output is not one: a row's title is cut first, then its directory, view, activity and cold cache are left out in that order, then its title is cut further, and only then its project. A limited row says when its limit resets before what the limit is, so a row cut short keeps it. `--json` and `--fields` list every session unless given `--limit`, which ranks and cuts them in the same way and adds `data.omitted`.
 
 ```sh
 cagents ls
@@ -289,20 +291,20 @@ cagents whoami
 ```
 
 ```text
+$ cagents ls --limit 3
 SESSION   PROVIDER  STATE    ACCOUNT   CONTEXT
 9f005968  claude    working  system    me
 7c0fba49  claude    idle     work      .worktrees/fix; "Fix flaky login test"; my agent 51c3e8a2, run succeeded
 3e81d0aa  codex     working  09f8da2b
++14 more sessions (idle 12, exited 2)
 (project cagents at ~/src/cagents)
 
-ACCOUNT   LEFT           RESETS
-system    73% of Weekly  in 2 days
-work      6% of Weekly   in 3 days
-09f8da2b  11% of Weekly  in 4 days
-hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` messages one; `cagents ls --all` lists every project
+ACCOUNT   LEFT          RESETS
+work      6% of Weekly  in 3 days
+hint: `cagents ls --limit 0` lists them all; `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` messages one; `cagents ls --all` lists every project; `cagents account list` shows what is left of every account
 ```
 
-A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix. A plain shell's ID is shown in full, because only the `terminal` commands take it and they need the whole ID. A shell, a terminal where no agent has been observed, has no state, so its STATE reads `-` unless it has exited. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. Each account is listed once, below the rows, with what is left of it. An account is named by its label, without characters that show nothing and cut to 24 columns, or else by its key, shortened as IDs are. A label that would read as another account's name keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.
+A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix. A plain shell's ID is shown in full, because only the `terminal` commands take it and they need the whole ID. A shell, a terminal where no agent has been observed, has no state, so its STATE reads `-` unless it has exited. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. An account that needs attention is listed once, below the rows, with what is left of it: one a listed row is limited on, or whose reading says it is limited, running low or signed out. A stale reading alone lists none; `cagents account list` shows every account. An account is named by its label, without characters that show nothing and cut to 24 columns, or else by its key, shortened as IDs are. A label that would read as another account's name keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.
 
 `--json` reports the same listing as compact rows in `data.sessions`, the caller first with `relation` `me`, beside `data.scope`, and every ID in full. A row leaves out what it lacks or what is the default: a peer has no `relation`, a chat no `surface`, a session in its checkout's root no `worktree`, an agent the caller owns no `owner`, and `lineage` appears only where it is not the session's own ID. `state` is the one the text shows, including `exited` and `limited`, and `waiting` for any wait on the user, and a live shell has none; `unknown` means an agent's provider has not reported what it is doing; `project` is the open project's name; `account` names an entry of `data.accounts`, which describes each account once, with each usage window's whole `left_percent` and `resets_at`. Enumerations are lowercase words, and times are Unix seconds. `--fields id,state` prints only the rows, each with every field named and nothing else: a field a row has nothing for reads `null`, `false` or `0`, and one the listing would leave out as the default is stated, so a peer's `relation` is `peer` and a chat's `surface` is `chat`. It implies `--json`; `ls`, `whoami`, `transcript`, `work` and `agent list` take it, and refuse an unknown field with the list of valid ones.
 

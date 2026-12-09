@@ -2654,6 +2654,12 @@ flag:
 - Say nothing on success beyond the result; keep progress, banners and
   repeated status lines off the success path.
 - List only what needs attention, such as failed checks, and count the rest.
+- Bound a listing's default text to a page: at most `budget::DEFAULT_ROWS`
+  rows, those that need attention first, each on one line of
+  `budget::line_width()` columns, then a `budget::more` line counting what
+  was left out and a hint naming the flag that shows it (`--limit 0`, a
+  cursor or a narrower scope). Pin the default output of a large fixture in
+  a test, as `cagents ls` does.
 - Show an ID by a prefix that is unique where it is shown, and a path relative
   to the checkout, unless the caller passes it on to something that needs it
   whole.

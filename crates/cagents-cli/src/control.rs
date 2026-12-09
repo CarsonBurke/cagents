@@ -23,6 +23,7 @@ mod agent_start_authority_tests;
 mod agents;
 mod boot;
 mod browsers;
+mod budget;
 
 #[cfg(test)]
 mod automation_work_authority_tests;

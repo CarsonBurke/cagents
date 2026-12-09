@@ -21,7 +21,15 @@ pub(super) fn whoami(arguments: FieldsArgs) -> Result<CommandOutput, AppError> {
         "whoami",
         &directory,
         super::human_output(),
-        |directory| whoami_human(directory, &peers, &super::format::program(), now),
+        |directory| {
+            whoami_human(
+                directory,
+                &peers,
+                &super::format::program(),
+                Bounds::new(None),
+                now,
+            )
+        },
         |directory| {
             listing_json(
                 json!({ "scope": fields::word(&directory.scope) }),
@@ -52,26 +60,44 @@ fn related(directory: &Sessions) -> Vec<&Member> {
         .collect()
 }
 
-/// The caller first, then `peers`, in one listing, then what to run next.
-/// `program` names this CLI in those commands.
-fn whoami_human(directory: &Sessions, peers: &[&Member], program: &str, now: u64) -> String {
+/// The caller first, then `peers`, in one listing cut to `bounds`, then
+/// what to run next. `program` names this CLI in those commands.
+fn whoami_human(
+    directory: &Sessions,
+    peers: &[&Member],
+    program: &str,
+    bounds: Bounds,
+    now: u64,
+) -> String {
     let channel = directory.caller.as_ref().and_then(|me| me.session.channel);
+    let (shown, omitted) = ranked(
+        directory.caller.iter().chain(peers.iter().copied()),
+        beside(directory),
+        bounds.rows,
+    );
+    let more = omitted_line(&omitted);
+    let left_out = more.is_some();
     let listed = list_human(
-        directory
-            .caller
-            .iter()
-            .chain(peers.iter().copied())
-            .map(Row::from),
+        shown.into_iter().map(Row::from),
         channel,
         None,
+        more,
+        bounds,
         now,
     );
     let human = match &directory.caller {
-        Some(_) => listed,
+        Some(_) => listed.text,
         None if peers.is_empty() => "Not running inside a cagents session".to_owned(),
-        None => format!("Not running inside a cagents session\n\n{listed}"),
+        None => format!("Not running inside a cagents session\n\n{}", listed.text),
     };
-    let mut steps = conversing(program, peers.iter().copied());
+    let mut steps = Vec::new();
+    if left_out {
+        steps.push((
+            format!("{program} ls --limit 0"),
+            "lists every session here",
+        ));
+    }
+    steps.extend(conversing(program, peers.iter().copied()));
     if channel.is_some() {
         steps.push((
             format!("{program} ls --channel"),
@@ -106,7 +132,26 @@ fn with_hint(mut human: String, steps: &[(String, &str)]) -> String {
     human
 }
 
+/// How much of a listing its human text shows: how many rows, and how many
+/// columns each takes.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Bounds {
+    pub rows: usize,
+    pub width: usize,
+}
+
+impl Bounds {
+    /// `limit` rows, as `--limit` gives them, as wide as standard output.
+    fn new(limit: Option<usize>) -> Self {
+        Self {
+            rows: super::budget::rows(limit),
+            width: super::budget::line_width(),
+        }
+    }
+}
+
 pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
+    let limit = arguments.limit;
     if let Some(channel) = arguments.channel {
         let channel =
             if channel.is_empty() {
@@ -116,14 +161,19 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                     AppError::new("target", format!("{channel} is not a channel UUID"))
                 })?)
             };
-        return members(channel, &arguments.fields.fields);
+        return members(channel, limit, &arguments.fields.fields);
     }
-    let scope = if arguments.all {
-        Scope::All
+    let containing = !arguments.all && arguments.project.is_none();
+    let (scope, again) = if arguments.all {
+        (Scope::All, "ls --all".to_owned())
     } else if let Some(project) = arguments.project {
-        Scope::Project(super::project_argument(project)?)
+        let again = format!(
+            "ls --project {}",
+            super::format::shell_word(&project.to_string_lossy())
+        );
+        (Scope::Project(super::project_argument(project)?), again)
     } else {
-        Scope::Containing(current_directory()?)
+        (Scope::Containing(current_directory()?), "ls".to_owned())
     };
     let selected = &arguments.fields.fields;
     let (directory, placement) = if selected.is_empty() {
@@ -138,21 +188,45 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     } else {
         (read(scope)?, BTreeMap::new())
     };
+    // The daemon widens a directory outside every open project to all of them.
+    let widened = containing && directory.scope == Scope::All;
     let now = now_ms();
     Ok(listing_output(
         "sessions",
         &directory,
         super::human_output(),
-        |directory| sessions_human(directory, &placement, &super::format::program(), now),
         |directory| {
+            let program = super::format::program();
+            sessions_human(
+                directory,
+                &placement,
+                &Listing {
+                    program: &program,
+                    again: &format!("{program} {again}"),
+                    widened,
+                },
+                Bounds::new(limit),
+                now,
+            )
+        },
+        |directory| {
+            let everyone = directory.caller.iter().chain(&directory.sessions);
+            // Scripts get every row unless they ask for fewer.
+            let (rows, omitted) = match limit {
+                Some(_) => ranked(everyone, beside(directory), super::budget::rows(limit)),
+                None => (everyone.collect(), Vec::new()),
+            };
             let mut data = listing_json(
                 json!({ "scope": fields::word(&directory.scope) }),
-                directory.caller.iter().chain(&directory.sessions),
+                rows,
                 None,
                 selected,
                 now,
             );
             annotate_placement(&mut data, &placement);
+            if limit.is_some() {
+                data["omitted"] = json!(omitted.len());
+            }
             data
         },
     ))
@@ -177,40 +251,68 @@ fn annotate_placement(data: &mut Value, placement: &BTreeMap<TerminalId, PanePla
     }
 }
 
-/// The caller and every session in scope, then what to run next.
+/// How a listing's hints name commands: `program` is this CLI, and `again`
+/// the command that lists the same sessions. `widened` says the caller is
+/// outside every open project, so the daemon listed all of them.
+struct Listing<'a> {
+    program: &'a str,
+    again: &'a str,
+    widened: bool,
+}
+
+/// The sessions in scope that `bounds` has room for, those that need
+/// attention first; what it left out; then what to run next.
 fn sessions_human(
     directory: &Sessions,
     placement: &BTreeMap<TerminalId, PanePlacement>,
-    program: &str,
+    listing: &Listing,
+    bounds: Bounds,
     now: u64,
 ) -> String {
+    let program = listing.program;
     let channel = directory.caller.as_ref().and_then(|me| me.session.channel);
-    let human = list_human(
-        directory
-            .caller
-            .iter()
-            .chain(directory.sessions.iter())
-            .map(|member| Row {
-                placement: placement.get(&member.session.id).copied(),
-                ..Row::from(member)
-            }),
+    let (shown, omitted) = ranked(
+        directory.caller.iter().chain(directory.sessions.iter()),
+        beside(directory),
+        bounds.rows,
+    );
+    let listed = list_human(
+        shown.iter().map(|member| Row {
+            placement: placement.get(&member.session.id).copied(),
+            ..Row::from(*member)
+        }),
         channel,
-        None,
+        listing
+            .widened
+            .then_some("not run in an open project, so listing all of them"),
+        omitted_line(&omitted),
+        bounds,
         now,
     );
-    let mut steps = conversing(program, directory.sessions.iter());
-    if placement
-        .values()
-        .any(|placement| *placement == PanePlacement::Unshown)
+    let human = listed.text;
+    let mut steps = Vec::new();
+    if !omitted.is_empty() {
+        steps.push((format!("{} --limit 0", listing.again), "lists them all"));
+        if !matches!(directory.scope, Scope::Project(_)) && projects(&omitted).len() > 1 {
+            steps.push((
+                format!("{program} ls --project NAME"),
+                "lists one project's",
+            ));
+        }
+    }
+    steps.extend(conversing(program, directory.sessions.iter()));
+    if shown
+        .iter()
+        .any(|member| placement.get(&member.session.id) == Some(&PanePlacement::Unshown))
     {
         steps.push((
             format!("{program} channel move SESSION --to CHANNEL"),
             "shows one with no pane in a channel",
         ));
     }
-    if placement
-        .values()
-        .any(|placement| *placement == PanePlacement::Ambiguous)
+    if shown
+        .iter()
+        .any(|member| placement.get(&member.session.id) == Some(&PanePlacement::Ambiguous))
     {
         steps.push((
             format!("{program} channel move PANE --to CHANNEL"),
@@ -220,7 +322,104 @@ fn sessions_human(
     if matches!(directory.scope, Scope::Project(_)) {
         steps.push((format!("{program} ls --all"), "lists every project"));
     }
+    if listed.accounts_left_out {
+        steps.push((
+            format!("{program} account list"),
+            "shows what is left of every account",
+        ));
+    }
     with_hint(human, &steps)
+}
+
+/// Whether a peer works beside the caller: in its channel or its checkout.
+fn beside(directory: &Sessions) -> impl Fn(&Entry) -> bool + '_ {
+    let channel = directory.caller.as_ref().and_then(|me| me.session.channel);
+    move |entry| channel.is_some() && entry.channel == channel || shares_checkout(directory, entry)
+}
+
+/// How soon a listing shows `member`, and so whether a limit keeps it,
+/// lowest first: the caller; its parent and agents; live sessions held up,
+/// being limited, waiting on the user, failed or running an agent that
+/// needs attention; working ones; peers `beside` the caller; then the rest.
+/// A session that has exited is held up by nothing, however it ended.
+fn urgency(member: &Member, beside: &impl Fn(&Entry) -> bool) -> u8 {
+    use cagents::agent_execution::State;
+    let entry = &member.session;
+    let live = !member.exited;
+    let held = live
+        && (member.limit.is_some()
+            || member.failure.is_some()
+            || entry.state.waits_on_user()
+            || entry.delegation.as_ref().is_some_and(|delegation| {
+                matches!(delegation.run_state, Some(State::Waiting | State::Failed))
+            }));
+    match entry.relation {
+        Relation::Myself => 0,
+        Relation::Parent | Relation::Child => 1,
+        Relation::Peer if held => 2,
+        Relation::Peer if live && entry.state == cagents::agent::ActivityState::Working => 3,
+        Relation::Peer if beside(entry) => 4,
+        Relation::Peer => 5,
+    }
+}
+
+/// `members` in the order a listing shows them, by [`urgency`] and then the
+/// most recently active first: the first `rows`, and the rest.
+pub(super) fn ranked<'a>(
+    members: impl IntoIterator<Item = &'a Member>,
+    beside: impl Fn(&Entry) -> bool,
+    rows: usize,
+) -> (Vec<&'a Member>, Vec<&'a Member>) {
+    let mut members: Vec<&Member> = members.into_iter().collect();
+    members.sort_by_key(|member| {
+        (
+            urgency(member, &beside),
+            std::cmp::Reverse(member.active_at),
+        )
+    });
+    let omitted = members.split_off(rows.min(members.len()));
+    (members, omitted)
+}
+
+/// The projects `members` are in, each with how many are; a session in
+/// none is in "no project".
+fn projects(members: &[&Member]) -> BTreeMap<String, usize> {
+    let mut projects = BTreeMap::new();
+    for member in members {
+        let name = member
+            .session
+            .project_name
+            .as_deref()
+            .map_or_else(|| "no project".to_owned(), super::format::plain);
+        *projects.entry(name).or_default() += 1;
+    }
+    projects
+}
+
+/// The line that says what a listing left out: how many sessions, in which
+/// states, and, where they span projects, in which projects.
+fn omitted_line(omitted: &[&Member]) -> Option<String> {
+    let mut states: BTreeMap<String, usize> = BTreeMap::new();
+    for member in omitted {
+        let state = member
+            .state_label()
+            .unwrap_or(if member.session.provider.is_none() {
+                "shell"
+            } else {
+                "unknown"
+            });
+        *states.entry(state.to_owned()).or_default() += 1;
+    }
+    let mut detail = super::budget::tally(states.into_iter().collect(), "states");
+    let projects = projects(omitted);
+    if projects.len() > 1 {
+        detail.push_str("; ");
+        detail.push_str(&super::budget::tally(
+            projects.into_iter().collect(),
+            "projects",
+        ));
+    }
+    super::budget::more(omitted.len(), ["session", "sessions"], &detail)
 }
 
 /// A listed session as `--json` reports it: its directory entry, with its
@@ -484,6 +683,24 @@ pub(super) fn limit_phrase(limit: &UsageLimit, now: u64) -> String {
     phrase
 }
 
+/// A limited row's word on its limit, with when it resets first, so that a
+/// row cut short still says when it can work again: "stopped, resets in 2 hr:
+/// Claude weekly limit reached".
+fn stopped_phrase(limit: &UsageLimit, now: u64) -> String {
+    let reset = match (limit.resets_at.filter(|at| *at >= 0), &limit.reset) {
+        (Some(at), _) => Some(format!(
+            "resets {}",
+            super::format::relative_time((at as u64).saturating_mul(1000), now)
+        )),
+        (None, Some(reset)) => Some(format!("resets {reset}")),
+        (None, None) => None,
+    };
+    match reset {
+        Some(reset) => format!("stopped, {reset}: {}", limit.summary),
+        None => format!("stopped: {}", limit.summary),
+    }
+}
+
 /// An account and what is left of it, in a phrase:
 /// "claude me@example.com: 17% of Weekly left, resets in 3 days". The
 /// account is named by its provider and its label or email, which
@@ -563,35 +780,69 @@ pub(super) fn allowance(
 }
 
 /// Everyone in a channel, with how recently each worked and how it ended.
-fn members(channel: Option<ChannelId>, selected: &[String]) -> Result<CommandOutput, AppError> {
+fn members(
+    channel: Option<ChannelId>,
+    limit: Option<usize>,
+    selected: &[String],
+) -> Result<CommandOutput, AppError> {
     let members = request(Operation::Members(channel), |reply| match reply {
         Reply::Members(members) => Some(members),
         _ => None,
     })?;
     let now = now_ms();
+    let again = match channel {
+        Some(channel) => format!("ls --channel {channel}"),
+        None => "ls --channel".to_owned(),
+    };
     Ok(listing_output(
         "sessions",
         &members,
         super::human_output(),
-        |members| members_human(members, &super::format::program(), now),
+        |members| {
+            let program = super::format::program();
+            members_human(
+                members,
+                &program,
+                &format!("{program} {again}"),
+                Bounds::new(limit),
+                now,
+            )
+        },
         |members| {
             let Members {
                 channel,
                 caller,
                 sessions,
             } = members;
-            listing_json(
+            let everyone = caller.iter().chain(sessions);
+            let (rows, omitted) = match limit {
+                Some(_) => ranked(everyone, |_| false, super::budget::rows(limit)),
+                None => (everyone.collect(), Vec::new()),
+            };
+            let mut data = listing_json(
                 json!({ "channel": channel }),
-                caller.iter().chain(sessions),
+                rows,
                 Some(*channel),
                 selected,
                 now,
-            )
+            );
+            if limit.is_some() {
+                data["omitted"] = json!(omitted.len());
+            }
+            data
         },
     ))
 }
 
-fn members_human(members: &Members, program: &str, now: u64) -> String {
+/// A channel's members that `bounds` has room for, those that need
+/// attention first, and what it left out. `again` lists the same channel.
+fn members_human(
+    members: &Members,
+    program: &str,
+    again: &str,
+    bounds: Bounds,
+    now: u64,
+) -> String {
     let Members {
         channel,
         caller,
@@ -606,23 +857,35 @@ fn members_human(members: &Members, program: &str, now: u64) -> String {
         "channel"
     };
     // Every row shares the channel the listing names, so none is marked.
-    let human = list_human(
-        caller.iter().chain(sessions).map(Row::from),
+    let (shown, omitted) = ranked(caller.iter().chain(sessions), |_| false, bounds.rows);
+    let listed = list_human(
+        shown.into_iter().map(Row::from),
         None,
         Some(&format!("{whose} {channel}")),
+        omitted_line(&omitted),
+        bounds,
         now,
     );
+    let human = listed.text;
+    let mut steps = Vec::new();
+    if !omitted.is_empty() {
+        steps.push((format!("{again} --limit 0"), "lists them all"));
+    }
     // Exited members can still be read, but not messaged.
-    let readable = caller
+    if caller
         .iter()
         .chain(sessions)
-        .any(|member| member.session.provider.is_some());
-    let steps: &[(String, &str)] = if readable {
-        &[(format!("{program} transcript SESSION"), "reads one")]
-    } else {
-        &[]
-    };
-    with_hint(human, steps)
+        .any(|member| member.session.provider.is_some())
+    {
+        steps.push((format!("{program} transcript SESSION"), "reads one"));
+    }
+    if listed.accounts_left_out {
+        steps.push((
+            format!("{program} account list"),
+            "shows what is left of every account",
+        ));
+    }
+    with_hint(human, &steps)
 }
 
 /// One listed session, with what a member view adds to it.
@@ -658,23 +921,36 @@ pub(super) fn now_ms() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
-/// Session rows, then each account they run on and what is left of it,
+/// A listing's human text, and whether its account table left out an
+/// account its rows name.
+pub(super) struct Listed {
+    pub text: String,
+    pub accounts_left_out: bool,
+}
+
+/// Session rows, each on one line of at most `bounds.width` columns, then
+/// each account they run on that needs attention and what is left of it,
 /// once however many rows share it. Session and agent IDs are the shortest
 /// prefixes that tell them apart; a plain shell's is whole, since only
 /// `terminal` commands take it and they need all of it. A project every
 /// row shares is named once, with where it is, rather than on each row, and
 /// directories are shown relative to it. `channel` is the caller's, so a
 /// session sharing it is marked. `scope` names what else every row shares,
-/// beside the project.
+/// beside the project. Callers choose and order the rows.
 pub(super) fn list_human<'a>(
     rows: impl IntoIterator<Item = Row<'a>>,
     channel: Option<cagents::model::ChannelId>,
     scope: Option<&str>,
+    more: Option<String>,
+    bounds: Bounds,
     now: u64,
-) -> String {
+) -> Listed {
     let rows: Vec<Row<'a>> = rows.into_iter().collect();
     let Some(first) = rows.first() else {
-        return "No live sessions".into();
+        return Listed {
+            text: "No live sessions".into(),
+            accounts_left_out: false,
+        };
     };
     let ids: Vec<String> = rows
         .iter()
@@ -703,30 +979,59 @@ pub(super) fn list_human<'a>(
         }
     }
     let names = AccountNames::of(&accounts);
-    let mut human = super::format::sparse_table(
-        ["SESSION", "PROVIDER", "STATE", "ACCOUNT", "CONTEXT"],
-        rows.iter()
-            .map(|row| {
-                let id = row.entry.id.to_string();
-                [
-                    match row.entry.provider {
-                        Some(_) => super::format::prefix(&id, length).to_owned(),
-                        None => id,
-                    },
-                    row.entry
-                        .provider
-                        .map_or("shell", |p| p.executable())
-                        .into(),
-                    row.state.unwrap_or("-").into(),
-                    row.account
-                        .map(|account| names.name(&account.id))
-                        .unwrap_or_default(),
-                    context(row, length, shared.is_none(), channel, now),
-                ]
-            })
-            .collect(),
-        "No live sessions",
-    );
+    let mut cells: Vec<[String; 5]> = rows
+        .iter()
+        .map(|row| {
+            let id = row.entry.id.to_string();
+            [
+                match row.entry.provider {
+                    Some(_) => super::format::prefix(&id, length).to_owned(),
+                    None => id,
+                },
+                row.entry
+                    .provider
+                    .map_or("shell", |p| p.executable())
+                    .into(),
+                row.state.unwrap_or("-").into(),
+                row.account
+                    .map(|account| names.name(&account.id))
+                    .unwrap_or_default(),
+                String::new(),
+            ]
+        })
+        .collect();
+    // Each row keeps to one line: its context gets what the columns before
+    // it leave.
+    const HEADERS: [&str; 5] = ["SESSION", "PROVIDER", "STATE", "ACCOUNT", "CONTEXT"];
+    let parts: Vec<Vec<Part>> = rows
+        .iter()
+        .map(|row| context_parts(row, length, shared.is_none(), channel, now))
+        .collect();
+    for (cells, parts) in cells.iter_mut().zip(&parts) {
+        cells[4] = joined(parts, TITLE_WIDTH);
+    }
+    let kept = super::format::columns_in_use(&cells);
+    let before: usize = (0..4)
+        .filter(|&index| kept[index])
+        .map(|index| {
+            cells
+                .iter()
+                .map(|row| unicode_width::UnicodeWidthStr::width(row[index].as_str()))
+                .chain(std::iter::once(HEADERS[index].len()))
+                .max()
+                .unwrap_or(0)
+                + 2
+        })
+        .sum();
+    let room = bounds.width.saturating_sub(before).max(MIN_CONTEXT_WIDTH);
+    for (cells, parts) in cells.iter_mut().zip(parts) {
+        cells[4] = fitted(parts, room);
+    }
+    let mut human = super::format::table_of(HEADERS, cells, kept, "No live sessions");
+    if let Some(more) = more {
+        human.push('\n');
+        human.push_str(&more);
+    }
     let project = shared.map(|project| {
         let name = super::format::plain(first.entry.project_name.as_deref().unwrap_or_default());
         format!(
@@ -741,11 +1046,16 @@ pub(super) fn list_human<'a>(
     if !shares.is_empty() {
         human.push_str(&format!("\n({})", shares.join("; ")));
     }
-    if !accounts.is_empty() {
+    let pressing: Vec<&SessionAccount> = accounts
+        .iter()
+        .copied()
+        .filter(|account| pressing(account, &rows))
+        .collect();
+    if !pressing.is_empty() {
         human.push_str("\n\n");
         human.push_str(&super::format::sparse_table(
             ["ACCOUNT", "LEFT", "RESETS"],
-            accounts
+            pressing
                 .iter()
                 .map(|account| {
                     let (mut left, resets) = allowance(&account.remaining, account.status, now);
@@ -762,8 +1072,37 @@ pub(super) fn list_human<'a>(
             "",
         ));
     }
-    human
+    Listed {
+        text: human,
+        accounts_left_out: pressing.len() < accounts.len(),
+    }
 }
+
+/// Whether a listing's account table names `account`: a listed row on it
+/// is limited, or its reading says it is limited or running low, or that it
+/// needs sign-in. A stale reading is no basis for saying it runs low. What
+/// is left of every account is in `cagents account list`.
+fn pressing(account: &SessionAccount, rows: &[Row<'_>]) -> bool {
+    use cagents::account::UsageStatus;
+    rows.iter()
+        .any(|row| row.limit.is_some() && row.account.is_some_and(|other| other.id == account.id))
+        || match account.status {
+            Some(UsageStatus::NeedsLogin) => true,
+            Some(UsageStatus::Limited | UsageStatus::Warning) => !account.stale,
+            _ => false,
+        }
+}
+
+/// The fewest columns a row's context is cut to, however wide the columns
+/// before it, so that a narrow terminal still shows what a row is.
+const MIN_CONTEXT_WIDTH: usize = 40;
+
+/// The fewest columns a title is cut to before a row's optional facts give
+/// way, as much as reads as what the session is about.
+const READABLE_TITLE_WIDTH: usize = 32;
+
+/// The fewest columns a title is ever cut to.
+const MIN_TITLE_WIDTH: usize = 16;
 
 /// A token count in a few characters, such as `120k` or `1.2M`.
 pub(super) fn token_count(tokens: u64) -> String {
@@ -784,16 +1123,94 @@ pub(super) fn cold_wake(whose: &str, tokens: u64) -> String {
     )
 }
 
-/// What a row adds beyond its ID, provider, state and account, most
-/// pressing first. `projects` says whether rows span projects, so each
-/// names its own and shows its directory in full.
-fn context(
+/// One fact in a row's context, and how readily it gives way when the row
+/// has no room for all of them.
+enum Part {
+    /// Shown whatever room there is, though the context may still be cut.
+    Kept(String),
+    /// The row's title, which is cut before anything gives way.
+    Title(String),
+    /// Left out where there is no room for it, the lowest rank first. Each
+    /// of these is in `--json`.
+    Optional(Rank, String),
+}
+
+/// The order in which a row's optional facts give way, first to last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Directory,
+    View,
+    // The listing is ordered by activity, so when a row last worked says
+    // less than that waking it would read its whole context again.
+    Active,
+    Cache,
+    Project,
+}
+
+/// `parts` in one phrase, with the title cut to `title_width` columns.
+fn joined(parts: &[Part], title_width: usize) -> String {
+    parts
+        .iter()
+        .map(|part| match part {
+            Part::Kept(text) | Part::Optional(_, text) => text.clone(),
+            Part::Title(title) => format!("\"{}\"", super::format::clip(title, title_width)),
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// `parts` in at most `room` columns: the title cut first, down to
+/// [`READABLE_TITLE_WIDTH`], then optional facts left out by rank, then the
+/// title cut down to [`MIN_TITLE_WIDTH`], then the project left out, and what
+/// still does not fit cut.
+fn fitted(mut parts: Vec<Part>, room: usize) -> String {
+    let width = |text: &str| unicode_width::UnicodeWidthStr::width(text);
+    let over =
+        |parts: &[Part], title_width| width(&joined(parts, title_width)).saturating_sub(room);
+    let title = parts
+        .iter()
+        .find_map(|part| match part {
+            Part::Title(title) => Some(width(title).min(TITLE_WIDTH)),
+            _ => None,
+        })
+        .unwrap_or(0);
+    // The widest the title can be with `parts` in the room, but no narrower
+    // than it may be cut to. A title cut at a space loses that space too,
+    // so a first guess can be a column too wide.
+    let title_width = |parts: &[Part]| {
+        let mut width = title
+            .saturating_sub(over(parts, title))
+            .max(MIN_TITLE_WIDTH);
+        while width > MIN_TITLE_WIDTH && over(parts, width) > 0 {
+            width -= 1;
+        }
+        width
+    };
+    // Facts give way before a title is cut below a readable width.
+    let readable = title.min(READABLE_TITLE_WIDTH);
+    // A row's project gives way last, and only once its title is as short
+    // as it may be: across projects it says where the row is.
+    let give_way = |parts: &mut Vec<Part>, rank: Rank, title_width: usize| {
+        if over(parts, title_width) > 0 {
+            parts.retain(|part| !matches!(part, Part::Optional(given, _) if *given == rank));
+        }
+    };
+    for rank in [Rank::Directory, Rank::View, Rank::Active, Rank::Cache] {
+        give_way(&mut parts, rank, readable);
+    }
+    give_way(&mut parts, Rank::Project, MIN_TITLE_WIDTH);
+    super::format::clip(&joined(&parts, title_width(&parts)), room)
+}
+
+/// The facts a row's context joins. `projects` says whether rows span projects,
+/// so each names its own and shows its directory in full.
+fn context_parts(
     row: &Row<'_>,
     length: usize,
     projects: bool,
     channel: Option<cagents::model::ChannelId>,
     now: u64,
-) -> String {
+) -> Vec<Part> {
     use cagents::agent_execution::{State, directory::Owner};
     let entry = row.entry;
     let checkout = entry.project.as_deref().map(primary_checkout);
@@ -804,32 +1221,41 @@ fn context(
     };
     let mut context = Vec::new();
     if let Some(limit) = row.limit {
-        context.push(format!("stopped: {}", limit_phrase(limit, now)));
+        context.push(Part::Kept(stopped_phrase(limit, now)));
     }
     if let Some(tokens) = row.member.cold_context(now) {
-        context.push(format!("cache cold ({} tokens)", token_count(tokens)));
+        context.push(Part::Optional(
+            Rank::Cache,
+            format!("cache cold ({} tokens)", token_count(tokens)),
+        ));
     }
     if projects && let Some(project) = &entry.project_name {
-        context.push(format!("[{}]", super::format::plain(project)));
+        context.push(Part::Optional(
+            Rank::Project,
+            format!("[{}]", super::format::plain(project)),
+        ));
     }
     if let Some(directory) = entry.directory.as_deref().and_then(shown) {
-        context.push(directory);
+        context.push(Part::Optional(Rank::Directory, directory));
     }
     if let Some(title) = entry.title.as_deref().filter(|title| !title.is_empty()) {
-        context.push(format!("\"{}\"", super::format::clip(title, TITLE_WIDTH)));
+        context.push(Part::Title(super::format::plain(title)));
     }
     if let Some(cagents::agent_execution::Placement::Worktree { path, .. }) = &entry.view_scope
         && entry.directory.as_ref() != Some(path)
     {
-        context.push(format!("view {}", super::format::location(path, root)));
+        context.push(Part::Optional(
+            Rank::View,
+            format!("view {}", super::format::location(path, root)),
+        ));
     }
     match row.placement {
-        Some(PanePlacement::Unshown) => context.push("no pane".into()),
-        Some(PanePlacement::Ambiguous) => context.push("multiple panes".into()),
+        Some(PanePlacement::Unshown) => context.push(Part::Kept("no pane".into())),
+        Some(PanePlacement::Ambiguous) => context.push(Part::Kept("multiple panes".into())),
         None => {}
     }
     if entry.relation != Relation::Myself && channel.is_some() && entry.channel == channel {
-        context.push("my channel".into());
+        context.push(Part::Kept("my channel".into()));
     }
     let run = |delegation: &cagents::agent_execution::directory::Delegation| {
         delegation
@@ -851,27 +1277,34 @@ fn context(
         .as_ref()
         .filter(|delegation| matches!(delegation.run_state, Some(State::Waiting | State::Failed)))
         .and_then(run);
-    match (entry.relation, entry.delegation.as_ref()) {
-        (Relation::Myself, _) => context.push("me".into()),
-        (Relation::Parent, _) => context.push(match attention {
+    let relation = match (entry.relation, entry.delegation.as_ref()) {
+        (Relation::Myself, _) => Some("me".into()),
+        (Relation::Parent, _) => Some(match attention {
             Some(run) => format!("my parent, {run}"),
             None => "my parent".into(),
         }),
         (Relation::Child, Some(delegation)) if delegation.owner == Owner::User => {
-            context.push(owned("user agent", delegation));
+            Some(owned("user agent", delegation))
         }
-        (Relation::Child, Some(delegation)) => context.push(owned("my agent", delegation)),
-        (Relation::Child, None) => context.push("my agent".into()),
-        (Relation::Peer, _) => context.extend(attention.map(|run| format!("agent {run}"))),
-    }
+        (Relation::Child, Some(delegation)) => Some(owned("my agent", delegation)),
+        (Relation::Child, None) => Some("my agent".into()),
+        (Relation::Peer, _) => attention.map(|run| format!("agent {run}")),
+    };
+    context.extend(relation.map(Part::Kept));
     if let Some(at) = row.active_at {
-        context.push(format!("active {}", super::format::relative_time(at, now)));
+        context.push(Part::Optional(
+            Rank::Active,
+            format!("active {}", super::format::relative_time(at, now)),
+        ));
     }
     // A limit already says what failed.
     if let Some(failure) = row.failure.filter(|_| row.limit.is_none()) {
-        context.push(format!("failed: {}", super::format::plain(failure)));
+        context.push(Part::Kept(format!(
+            "failed: {}",
+            super::format::plain(failure)
+        )));
     }
-    context.join("; ")
+    context
 }
 
 /// How many columns of a title a row shows; the whole title is in `--json`.
@@ -1071,6 +1504,47 @@ pub(super) mod tests {
         directory::{Delegation, Owner, Surface},
     };
 
+    /// What a row adds beyond its ID, provider, state and account, most
+    /// pressing first, with its title cut to [`TITLE_WIDTH`].
+    fn context(
+        row: &Row<'_>,
+        length: usize,
+        projects: bool,
+        channel: Option<cagents::model::ChannelId>,
+        now: u64,
+    ) -> String {
+        joined(
+            &context_parts(row, length, projects, channel, now),
+            TITLE_WIDTH,
+        )
+    }
+
+    /// Bounds that cut nothing, for tests of what a row says.
+    const WIDE: Bounds = Bounds {
+        rows: usize::MAX,
+        width: usize::MAX,
+    };
+
+    /// [`list_human`]'s text for `rows`, uncut.
+    fn list_wide<'a>(rows: impl IntoIterator<Item = Row<'a>>, now: u64) -> String {
+        list_human(rows, None, None, None, WIDE, now).text
+    }
+
+    /// [`sessions_human`], uncut, as `program ls` prints it.
+    fn sessions_wide(
+        directory: &Sessions,
+        placement: &BTreeMap<TerminalId, PanePlacement>,
+        program: &str,
+        now: u64,
+    ) -> String {
+        let listing = Listing {
+            program,
+            again: &format!("{program} ls"),
+            widened: false,
+        };
+        sessions_human(directory, placement, &listing, WIDE, now)
+    }
+
     pub(in crate::control) fn entry() -> Entry {
         let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
         Entry {
@@ -1101,6 +1575,326 @@ pub(super) mod tests {
         }
     }
 
+    /// What a busy machine's daemon reports outside every open project: 150
+    /// sessions across six projects, most of them idle chats whose prompt
+    /// caches went cold, each titled by a long first prompt; a few working,
+    /// waiting, limited, failed or exited; on eight accounts whose readings
+    /// are mostly stale, one of them limited. The caller is a plain shell.
+    /// `now` is an hour past the newest activity.
+    pub(in crate::control) fn large_directory(now: u64) -> Sessions {
+        use cagents::agent_execution::directory::{PromptCache, TtlBasis};
+        const HOUR: u64 = 3600 * 1000;
+        let projects = [
+            "repositories",
+            "trading_bot_0",
+            "bitlearn",
+            "redact",
+            "dotfiles",
+            "notes",
+        ];
+        let accounts: Vec<SessionAccount> = (0..8)
+            .map(|index| {
+                let mut account = SessionAccount {
+                    id: format!("claude/a84362d7-c93d-4130-af49-34e6fd23b5{index:02}")
+                        .parse()
+                        .unwrap(),
+                    label: Some(format!("person{index}@example.com")),
+                    status: Some(if index == 0 {
+                        cagents::account::UsageStatus::Limited
+                    } else {
+                        cagents::account::UsageStatus::Warning
+                    }),
+                    ..account(if index == 0 { 0.0 } else { 0.5 }, index != 0)
+                };
+                account.remaining[0].window.resets_at = Some((now / 1000 + 3 * 86_400) as i64);
+                account
+            })
+            .collect();
+        let caller = live(Entry {
+            directory: Some("/home/person".into()),
+            ..shell("ffffffff-0000-4000-8000-000000000000", Relation::Myself)
+        });
+        let sessions = (0..150u64)
+            .map(|index| {
+                let project = projects[index as usize % projects.len()];
+                let mut session = entry();
+                session.id = format!("{index:08x}-0000-4000-8000-000000000001")
+                    .parse()
+                    .unwrap();
+                session.lineage = Lineage(session.id);
+                session.relation = Relation::Peer;
+                session.delegation = None;
+                session.view_scope = None;
+                session.provider = Some(if index % 3 == 0 {
+                    cagents::agent::Provider::Antigravity
+                } else {
+                    cagents::agent::Provider::Claude
+                });
+                session.project = Some(format!("/home/person/{project}/.git").into());
+                session.project_name = Some(project.into());
+                session.directory =
+                    Some(format!("/home/person/{project}/.worktrees/task-{index}").into());
+                session.worktree = session.directory.clone();
+                session.title = Some(format!(
+                    "first prompt {index}: please look into why the nightly job keeps                      failing on the integration lane and fix whatever is wrong with it"
+                ));
+                session.state = match index {
+                    0..4 => ActivityState::Working,
+                    4..6 => ActivityState::Question,
+                    _ => ActivityState::Idle,
+                };
+                let mut member = live(session);
+                member.active_at = Some(now - HOUR - index * 7 * 60 * 1000);
+                member.account = Some(accounts[index as usize % accounts.len()].clone());
+                member.cache = Some(PromptCache {
+                    requested_at: now - 2 * HOUR - index * 60 * 1000,
+                    ttl_ms: HOUR,
+                    basis: TtlBasis::Assumed,
+                    context_tokens: 553_000,
+                });
+                match index {
+                    6 => {
+                        member.limit = Some(UsageLimit {
+                            summary: "Claude weekly limit reached".into(),
+                            reset: None,
+                            resets_at: Some((now / 1000 + 5 * 3600) as i64),
+                        });
+                        member.account = Some(accounts[0].clone());
+                    }
+                    7 => member.failure = Some("provider exited with status 1".into()),
+                    8 | 9 => member.exited = true,
+                    // Long gone, however it ended, it needs no attention.
+                    149 => {
+                        member.exited = true;
+                        member.failure = Some("provider exited with status 1".into());
+                    }
+                    _ => {}
+                }
+                member
+            })
+            .collect();
+        Sessions {
+            caller: Some(caller),
+            scope: Scope::All,
+            sessions,
+        }
+    }
+
+    /// The size of `text`: its lines and bytes.
+    pub(in crate::control) fn size(text: &str) -> (usize, usize) {
+        (text.lines().count(), text.len())
+    }
+
+    /// The default listing of a busy machine fits a page: the sessions
+    /// that need attention, then the most recently active, each on one line,
+    /// and a line saying what it left out and how to list it.
+    #[test]
+    fn a_large_state_lists_in_a_bounded_page() {
+        let now = 1_800_000_000_000;
+        let directory = large_directory(now);
+        let bounds = Bounds {
+            rows: super::super::budget::DEFAULT_ROWS,
+            width: super::super::budget::LINE_WIDTH,
+        };
+        let listing = Listing {
+            program: "cagents",
+            again: "cagents ls",
+            widened: true,
+        };
+        let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
+        let (lines, bytes) = size(&human);
+        assert!(
+            lines <= 28 && bytes <= 3_200,
+            "{lines} lines, {bytes} bytes:\n{human}"
+        );
+        for line in human.lines().take(1 + bounds.rows) {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line) <= bounds.width,
+                "{line}"
+            );
+        }
+        let rows: Vec<&str> = human.lines().skip(1).take(bounds.rows).collect();
+        assert!(rows[0].ends_with("; me"), "{human}");
+        // Working, waiting, limited and failed sessions come first.
+        for (row, state) in rows[1..].iter().zip([
+            "waiting", "waiting", "limited", "idle", "working", "working", "working", "working",
+        ]) {
+            assert!(row.contains(&format!(" {state} ")), "{row}\n{human}");
+        }
+        // Each says what it is about, but for one whose limit takes its room.
+        assert!(
+            rows[1..]
+                .iter()
+                .all(|row| row.contains("\"first prompt") || row.contains("stopped, ")),
+            "{human}"
+        );
+        // A limited row cut short still says when it can work again.
+        assert!(
+            rows.iter()
+                .any(|row| row.contains(" limited ") && row.contains("stopped, resets in 5 hr")),
+            "{human}"
+        );
+        assert!(!human.contains("00000095"), "{human}");
+        assert!(
+            human.contains(
+                "\n+131 more sessions (idle 130, exited 1; bitlearn 22, dotfiles 22, notes 22, \
+                 redact 22 and 2 more projects)\n\
+                 (not run in an open project, so listing all of them)\n\n\
+                 ACCOUNT              LEFT          RESETS\n\
+                 person0@example.com  0% of Weekly  in 3 days\n"
+            ),
+            "{human}"
+        );
+        assert!(!human.contains("(stale)"), "{human}");
+        assert!(
+            human.ends_with(
+                "\nhint: `cagents ls --limit 0` lists them all; \
+                 `cagents ls --project NAME` lists one project's; \
+                 `cagents transcript SESSION` reads one; \
+                 `cagents send SESSION MESSAGE` messages one; \
+                 `cagents account list` shows what is left of every account"
+            ),
+            "{human}"
+        );
+
+        // Asked for all of them, every row is listed, each still on one line.
+        let all = sessions_human(
+            &directory,
+            &BTreeMap::new(),
+            &listing,
+            Bounds {
+                rows: usize::MAX,
+                ..bounds
+            },
+            now,
+        );
+        let listed = all
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.starts_with('('))
+            .count();
+        assert_eq!(listed, 151, "{all}");
+        assert!(!all.contains(" more session"), "{all}");
+        assert!(
+            all.lines().all(
+                |line| unicode_width::UnicodeWidthStr::width(line) <= bounds.width
+                    || line.starts_with("hint: ")
+            ),
+            "{all}"
+        );
+    }
+
+    /// `whoami` outside cagents and a channel's members are cut to the same
+    /// page.
+    #[test]
+    fn whoami_and_a_channel_list_in_a_bounded_page() {
+        let now = 1_800_000_000_000;
+        let mut directory = large_directory(now);
+        let bounds = Bounds {
+            rows: super::super::budget::DEFAULT_ROWS,
+            width: super::super::budget::LINE_WIDTH,
+        };
+        directory.caller = None;
+        let peers = related(&directory);
+        let who = whoami_human(&directory, &peers, "cagents", bounds, now);
+        let (lines, bytes) = size(&who);
+        assert!(
+            lines <= 28 && bytes <= 3_200,
+            "{lines} lines, {bytes} bytes:\n{who}"
+        );
+        assert!(
+            who.contains("\n+130 more sessions (idle 129, exited 1; "),
+            "{who}"
+        );
+        assert!(
+            who.contains("hint: `cagents ls --limit 0` lists every session here; "),
+            "{who}"
+        );
+
+        let channel = "00000000-0000-4000-8000-0000000000c1".parse().unwrap();
+        let members = Members {
+            channel,
+            caller: None,
+            sessions: directory.sessions,
+        };
+        let human = members_human(&members, "cagents", "cagents ls --channel", bounds, now);
+        let (lines, bytes) = size(&human);
+        assert!(
+            lines <= 28 && bytes <= 3_200,
+            "{lines} lines, {bytes} bytes:\n{human}"
+        );
+        assert!(
+            human.contains("hint: `cagents ls --channel --limit 0` lists them all; "),
+            "{human}"
+        );
+    }
+
+    /// A row with more to say than its line has room for keeps what matters
+    /// most: its title is cut while it still reads, then its directory,
+    /// activity and cache give way, in that order, then the title is cut
+    /// further, and only then its project.
+    #[test]
+    fn a_crowded_row_gives_way_by_what_matters_least() {
+        let parts = || {
+            vec![
+                Part::Kept("stopped: limit".into()),
+                Part::Optional(Rank::Cache, "cache cold (553k tokens)".into()),
+                Part::Optional(Rank::Project, "[notes]".into()),
+                Part::Optional(Rank::Directory, "/a/long/directory".into()),
+                Part::Title("a title that goes on and on and on".into()),
+                Part::Optional(Rank::Active, "active 1 hr ago".into()),
+            ]
+        };
+        let full = joined(&parts(), TITLE_WIDTH);
+        assert_eq!(fitted(parts(), 200), full);
+        assert_eq!(
+            fitted(parts(), full.len() - 1),
+            "stopped: limit; cache cold (553k tokens); [notes]; /a/long/directory; \
+             \"a title that goes on and on and…\"; active 1 hr ago"
+        );
+        assert_eq!(
+            fitted(parts(), full.len() - 4),
+            "stopped: limit; cache cold (553k tokens); [notes]; \
+             \"a title that goes on and on and on\"; active 1 hr ago"
+        );
+        let crowded = fitted(parts(), 86);
+        assert!(
+            crowded.contains("cache cold") && !crowded.contains("active"),
+            "{crowded}"
+        );
+        assert_eq!(
+            fitted(parts(), 46),
+            "stopped: limit; [notes]; \"a title that goes…\""
+        );
+        assert_eq!(
+            fitted(parts(), 70),
+            "stopped: limit; [notes]; \"a title that goes on and on and on\""
+        );
+        assert_eq!(
+            fitted(parts(), 40),
+            "stopped: limit; \"a title that goes on…\""
+        );
+        assert!(unicode_width::UnicodeWidthStr::width(fitted(parts(), 10).as_str()) <= 10);
+    }
+
+    /// A session that has exited waits on nothing, however it ended; a peer
+    /// in the caller's checkout comes before others idle elsewhere.
+    #[test]
+    fn only_live_sessions_are_held_up_and_neighbours_come_first() {
+        let mut peer = live(Entry {
+            relation: Relation::Peer,
+            delegation: None,
+            state: ActivityState::Idle,
+            ..entry()
+        });
+        assert_eq!(urgency(&peer, &|_| false), 5);
+        assert_eq!(urgency(&peer, &|_| true), 4);
+        peer.failure = Some("provider exited with status 1".into());
+        assert_eq!(urgency(&peer, &|_| false), 2);
+        peer.exited = true;
+        assert_eq!(urgency(&peer, &|_| false), 5);
+    }
+
     /// #2073: a conversation no pane shows says so in both listings.
     #[test]
     fn a_session_no_pane_shows_says_so_and_how_to_show_it() {
@@ -1115,7 +1909,7 @@ pub(super) mod tests {
             sessions: vec![live(entry)],
         };
         let unshown = BTreeMap::from([(id, PanePlacement::Unshown)]);
-        let listed = sessions_human(&directory, &unshown, "cagents", 0);
+        let listed = sessions_wide(&directory, &unshown, "cagents", 0);
         assert!(listed.contains("no pane"), "{listed}");
         assert!(
             listed.contains(
@@ -1123,7 +1917,7 @@ pub(super) mod tests {
             ),
             "{listed}"
         );
-        assert!(!sessions_human(&directory, &BTreeMap::new(), "cagents", 0).contains("no pane"));
+        assert!(!sessions_wide(&directory, &BTreeMap::new(), "cagents", 0).contains("no pane"));
 
         let mut data = listing_json(json!({}), &directory.sessions, None, &[], 0);
         annotate_placement(&mut data, &unshown);
@@ -1133,7 +1927,7 @@ pub(super) mod tests {
         assert!(data["sessions"][0].get("no_pane").is_none());
 
         let ambiguous = BTreeMap::from([(id, PanePlacement::Ambiguous)]);
-        let listed = sessions_human(&directory, &ambiguous, "cagents", 0);
+        let listed = sessions_wide(&directory, &ambiguous, "cagents", 0);
         assert!(listed.contains("multiple panes"), "{listed}");
         assert!(!listed.contains("no pane"), "{listed}");
         assert!(
@@ -1415,7 +2209,7 @@ pub(super) mod tests {
             resets_at: Some(3 * 3600),
         });
         member.account = Some(account(0.0, false));
-        let human = list_human(std::iter::once(Row::from(&member)), None, None, 3600 * 1000);
+        let human = list_wide(std::iter::once(Row::from(&member)), 3600 * 1000);
         let lines: Vec<&str> = human.lines().collect();
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
@@ -1424,7 +2218,7 @@ pub(super) mod tests {
         let row = lines[1];
         assert!(row.contains(" limited  work "), "{row}");
         assert!(
-            row.contains("stopped: Claude weekly limit reached, resets in 2 hr"),
+            row.contains("stopped, resets in 2 hr: Claude weekly limit reached"),
             "{row}"
         );
         assert!(
@@ -1502,6 +2296,51 @@ pub(super) mod tests {
         );
     }
 
+    /// The account table names only accounts that need attention, and
+    /// none on a stale reading alone; `cagents account list` has the rest.
+    #[test]
+    fn only_accounts_that_need_attention_are_tabled() {
+        use cagents::account::UsageStatus;
+        let listed = |account: SessionAccount, limited: bool| {
+            let mut member = live(entry());
+            member.account = Some(account);
+            if limited {
+                member.limit = Some(UsageLimit {
+                    summary: "Claude usage limit reached".into(),
+                    reset: None,
+                    resets_at: None,
+                });
+            }
+            let listed = list_human(
+                std::iter::once(Row::from(&member)),
+                None,
+                None,
+                None,
+                WIDE,
+                0,
+            );
+            (listed.text.contains("\nACCOUNT "), listed.accounts_left_out)
+        };
+        let with = |status, stale| SessionAccount {
+            status: Some(status),
+            ..account(0.5, stale)
+        };
+        assert_eq!(
+            listed(with(UsageStatus::Warning, false), false),
+            (true, false)
+        );
+        assert_eq!(
+            listed(with(UsageStatus::Warning, true), false),
+            (false, true)
+        );
+        assert_eq!(listed(with(UsageStatus::Ok, false), false), (false, true));
+        assert_eq!(
+            listed(with(UsageStatus::NeedsLogin, true), false),
+            (true, false)
+        );
+        assert_eq!(listed(with(UsageStatus::Ok, true), true), (true, false));
+    }
+
     #[test]
     fn each_account_is_listed_once_after_the_rows_that_run_on_it() {
         let opaque = "claude/a84362d7-c93d-4130-af49-34e6fd23b531";
@@ -1518,14 +2357,14 @@ pub(super) mod tests {
                 session.title = None;
                 let mut member = live(session);
                 member.account = Some(if index == 2 {
-                    account(0.73, true)
+                    account(0.73, false)
                 } else {
                     shared.clone()
                 });
                 member
             })
             .collect();
-        let human = list_human(rows.iter().map(Row::from), None, None, 3600 * 1000);
+        let human = list_wide(rows.iter().map(Row::from), 3600 * 1000);
         let lines: Vec<&str> = human.lines().collect();
         assert!(
             lines[1].starts_with("10000000  claude    waiting  a84362d7  "),
@@ -1541,9 +2380,9 @@ pub(super) mod tests {
             [
                 "(project Fixture at /fixture)",
                 "",
-                "ACCOUNT   LEFT                   RESETS",
-                "a84362d7  6% of Weekly           in 2 hr",
-                "work      73% of Weekly (stale)  in 2 hr",
+                "ACCOUNT   LEFT           RESETS",
+                "a84362d7  6% of Weekly   in 2 hr",
+                "work      73% of Weekly  in 2 hr",
             ],
             "{human}"
         );
@@ -1684,7 +2523,13 @@ pub(super) mod tests {
             caller: None,
             sessions: vec![exited],
         };
-        let human = members_human(&members, "cagents", 12 * 60_000);
+        let human = members_human(
+            &members,
+            "cagents",
+            "cagents ls --channel",
+            WIDE,
+            12 * 60_000,
+        );
         let row = human.lines().nth(1).unwrap();
         assert!(row.contains(" exited "), "{row}");
         assert!(row.contains("; active 12 min ago"), "{row}");
@@ -1705,13 +2550,14 @@ pub(super) mod tests {
         me.session.relation = Relation::Myself;
         members.caller = Some(me);
         assert!(
-            members_human(&members, "cagents", 0).contains(&format!("; your channel {channel})\n"))
+            members_human(&members, "cagents", "cagents ls --channel", WIDE, 0)
+                .contains(&format!("; your channel {channel})\n"))
         );
 
         members.caller = None;
         members.sessions.clear();
         assert_eq!(
-            members_human(&members, "cagents", 0),
+            members_human(&members, "cagents", "cagents ls --channel", WIDE, 0),
             format!("No sessions in channel {channel}")
         );
     }
@@ -1721,7 +2567,7 @@ pub(super) mod tests {
         let entry = entry();
         let before = serde_json::to_value(&entry).unwrap();
         let member = live(entry.clone());
-        let human = list_human(std::iter::once(Row::from(&member)), None, None, 0);
+        let human = list_wide(std::iter::once(Row::from(&member)), 0);
         let lines: Vec<&str> = human.lines().collect();
         assert_eq!(
             lines[0].split_whitespace().collect::<Vec<_>>(),
@@ -1764,7 +2610,7 @@ pub(super) mod tests {
             path: "/other/.worktrees/view".into(),
         });
         let rows = [live(primary), live(other)];
-        let human = list_human(rows.iter().map(Row::from), None, None, 0);
+        let human = list_wide(rows.iter().map(Row::from), 0);
         let lines: Vec<&str> = human.lines().collect();
         assert_eq!(
             lines[1],
@@ -1795,7 +2641,7 @@ pub(super) mod tests {
             scope: Scope::Project("/fixture/.git".into()),
             sessions: vec![peer],
         };
-        let listed = sessions_human(&directory, &BTreeMap::new(), "cagents", 0);
+        let listed = sessions_wide(&directory, &BTreeMap::new(), "cagents", 0);
         assert!(
             listed.ends_with(
                 "\nhint: `cagents transcript SESSION` reads one; \
@@ -1806,7 +2652,7 @@ pub(super) mod tests {
         );
 
         let peers: Vec<&Member> = directory.sessions.iter().collect();
-        let who = whoami_human(&directory, &peers, "cagents --device fw16", 0);
+        let who = whoami_human(&directory, &peers, "cagents --device fw16", WIDE, 0);
         let rows: Vec<&str> = who.lines().skip(1).take(2).collect();
         assert!(rows[0].contains("; me"), "{who}");
         assert!(rows[1].starts_with("10000000"), "{who}");
@@ -1827,7 +2673,7 @@ pub(super) mod tests {
             caller: None,
             scope: Scope::All,
         };
-        assert!(!sessions_human(&shells, &BTreeMap::new(), "cagents", 0).contains("hint:"));
+        assert!(!sessions_wide(&shells, &BTreeMap::new(), "cagents", 0).contains("hint:"));
 
         let outside = Sessions {
             caller: None,
@@ -1836,11 +2682,11 @@ pub(super) mod tests {
         };
         // With no one else listed, nothing follows but a wider listing.
         assert_eq!(
-            whoami_human(&outside, &[], "cagents", 0),
+            whoami_human(&outside, &[], "cagents", WIDE, 0),
             "Not running inside a cagents session"
         );
         assert_eq!(
-            sessions_human(&outside, &BTreeMap::new(), "cagents", 0),
+            sessions_wide(&outside, &BTreeMap::new(), "cagents", 0),
             "No live sessions"
         );
         let alone = Sessions {
@@ -1848,7 +2694,7 @@ pub(super) mod tests {
             ..outside
         };
         assert_eq!(
-            sessions_human(&alone, &BTreeMap::new(), "cagents", 0),
+            sessions_wide(&alone, &BTreeMap::new(), "cagents", 0),
             "No live sessions\nhint: `cagents ls --all` lists every project"
         );
     }
@@ -1877,10 +2723,7 @@ pub(super) mod tests {
 
     #[test]
     fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
-        assert_eq!(
-            list_human(std::iter::empty(), None, None, 0),
-            "No live sessions"
-        );
+        assert_eq!(list_wide(std::iter::empty(), 0), "No live sessions");
         // #5706: a terminal with no observed agent has no state, so a
         // listing of only the calling shell has no STATE column.
         let caller = live(shell(
@@ -1888,7 +2731,7 @@ pub(super) mod tests {
             Relation::Myself,
         ));
         assert_eq!(
-            list_human(std::iter::once(Row::from(&caller)), None, None, 0),
+            list_wide(std::iter::once(Row::from(&caller)), 0),
             "SESSION                               PROVIDER  CONTEXT\n\
              00000000-0000-4000-8000-000000000001  shell     me"
         );
@@ -1926,14 +2769,8 @@ pub(super) mod tests {
     #[test]
     fn a_shells_state_is_blank_beside_agents() {
         let [caller, mut parent, agent] = shell_and_agent();
-        let rows = |parent: &Member| {
-            list_human(
-                [&caller, parent, &agent].into_iter().map(Row::from),
-                None,
-                None,
-                0,
-            )
-        };
+        let rows =
+            |parent: &Member| list_wide([&caller, parent, &agent].into_iter().map(Row::from), 0);
         assert_eq!(
             rows(&parent),
             "SESSION                               PROVIDER  STATE    CONTEXT\n\
