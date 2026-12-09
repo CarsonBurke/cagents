@@ -5205,7 +5205,14 @@ impl Runtime {
         if changed {
             self.sync_thumbnails();
         }
-        self.reconcile_references(inline, TrayPlace::Saved);
+        // Undo returns an image the undone edit took out, to the place it
+        // left; Redo replays an edit made by hand, which placed it by the text.
+        let place = if redo {
+            TrayPlace::BesideReferences
+        } else {
+            TrayPlace::Saved
+        };
+        self.reconcile_references(inline, place);
         self.completion.restart(true);
         self.revision = self.revision.wrapping_add(1);
         self.end_history_walk();

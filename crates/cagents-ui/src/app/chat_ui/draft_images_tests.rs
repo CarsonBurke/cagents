@@ -621,6 +621,32 @@ fn pasting_image_references_back_out_of_removal_order_places_them_by_text() {
 }
 
 #[test]
+fn undo_puts_an_image_back_in_a_tray_that_does_not_follow_the_text() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|first| {
+        let second = chat::attachment_assets::test_image("second.png");
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let target = draft_with_images(&mut app, "Compare ", std::slice::from_ref(&first));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        // A new image pasted before the first one's reference joins the end
+        // of the tray, so the tray no longer follows the text.
+        caret_after(runtime, "Compare ");
+        let ticket = runtime.begin_attachment_insert();
+        assert!(runtime.finish_attachment_insert(&ticket, "", vec![second.clone()]));
+        let draft = runtime.composer.text();
+        assert!(draft.find(&token(&second)) < draft.find(&token(&first)));
+        let tray = [first.clone(), second.clone()];
+        assert_eq!(runtime.attachments, tray);
+
+        caret_after(runtime, &token(&first));
+        edit(runtime, text_editor::Edit::Backspace);
+        assert_eq!(runtime.attachments, [second]);
+        assert!(runtime.undo_composer(false));
+        assert_eq!(runtime.attachments, tray);
+    });
+}
+
+#[test]
 fn take_back_and_history_walks_keep_the_mapping() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|queued| {
