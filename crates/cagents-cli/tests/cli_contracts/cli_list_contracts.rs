@@ -36,6 +36,8 @@ enum Listing {
     Sessions,
     /// Sessions on accounts with and without labels, some alike.
     AccountSessions,
+    /// A busy machine's sessions, read outside every open project.
+    LargeSessions,
     Compact,
     Work,
 }
@@ -50,7 +52,7 @@ impl Listing {
             Self::History => &["automation", "history"],
             Self::Terminals => &["terminal", "list"],
             Self::TerminalShow => &["terminal", "show", "00000000-0000-4000-8000-000000000001"],
-            Self::Sessions | Self::AccountSessions => &["sessions"],
+            Self::Sessions | Self::AccountSessions | Self::LargeSessions => &["sessions"],
             Self::Compact => &["compact", "fixture", "--wait"],
             // The noun alone lists, as `work ls` does.
             Self::Work => &["work"],
@@ -81,7 +83,10 @@ impl Listing {
                     },
                 }))
             }
-            (Self::Sessions | Self::AccountSessions, ClientRequest::Agent { operation, .. }) => {
+            (
+                Self::Sessions | Self::AccountSessions | Self::LargeSessions,
+                ClientRequest::Agent { operation, .. },
+            ) => {
                 let (scope, annotated) = match operation {
                     Operation::SessionsWithPlacement(scope) => (scope, true),
                     Operation::Context {
@@ -95,6 +100,8 @@ impl Listing {
                 );
                 let sessions = if matches!(self, Self::AccountSessions) {
                     account_sessions()
+                } else if matches!(self, Self::LargeSessions) {
+                    large_sessions()
                 } else if populated {
                     let id = "00000000-0000-4000-8000-000000000001".parse().unwrap();
                     vec![agent_execution::directory::Member {
@@ -141,10 +148,13 @@ impl Listing {
                     lineage_channel: None,
                 };
                 if annotated {
+                    // A busy machine shows its sessions in panes.
+                    let unshown = !matches!(self, Self::LargeSessions);
                     let placement = context
                         .sessions
                         .sessions
                         .iter()
+                        .filter(|_| unshown)
                         .map(|member| {
                             (
                                 member.session.id,
@@ -535,7 +545,7 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                             ..
                         }
                     ),
-                    Listing::Sessions | Listing::AccountSessions => {
+                    Listing::Sessions | Listing::AccountSessions | Listing::LargeSessions => {
                         populated
                             && !selected_fields
                             && matches!(
@@ -1305,7 +1315,8 @@ fn account_sessions() -> Vec<agent_execution::directory::Member> {
             account: Some(agent_execution::directory::SessionAccount {
                 id: account.parse().unwrap(),
                 label: label.map(str::to_owned),
-                status: Some(UsageStatus::Ok),
+                // Running low, so the listing tables each.
+                status: Some(UsageStatus::Warning),
                 remaining: vec![RemainingWindow {
                     window: UsageWindow {
                         key: "weekly".into(),
@@ -1331,6 +1342,184 @@ fn account_sessions() -> Vec<agent_execution::directory::Member> {
     .collect()
 }
 
+/// What a busy machine's daemon reports outside every open project: 150
+/// sessions across six projects, most of them idle chats whose prompt caches
+/// went cold, each titled by a long first prompt; a few working, waiting,
+/// limited, failed or exited; on eight accounts whose readings are stale but
+/// for one that is limited.
+fn large_sessions() -> Vec<agent_execution::directory::Member> {
+    use agent_execution::directory::{
+        Entry, Member, PromptCache, Relation, SessionAccount, TtlBasis, UsageLimit,
+    };
+    use cagents::account::{UsageStatus, UsageWindow, WindowKind, info::RemainingWindow};
+    const HOUR: u64 = 3600 * 1000;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let projects = [
+        "repositories",
+        "trading_bot_0",
+        "bitlearn",
+        "redact",
+        "dotfiles",
+        "notes",
+    ];
+    let account = |index: usize| SessionAccount {
+        id: format!("claude/a84362d7-c93d-4130-af49-34e6fd23b5{index:02}")
+            .parse()
+            .unwrap(),
+        label: Some(format!("person{index}@example.com")),
+        status: Some(if index == 0 {
+            UsageStatus::Limited
+        } else {
+            UsageStatus::Warning
+        }),
+        remaining: vec![RemainingWindow {
+            window: UsageWindow {
+                key: "weekly".into(),
+                kind: WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: if index == 0 { 1.0 } else { 0.5 },
+                resets_at: Some((now / 1000 + 3 * 86_400) as i64),
+                span_secs: None,
+                binding: true,
+            },
+            remaining_fraction: if index == 0 { 0.0 } else { 0.5 },
+            reset_elapsed: false,
+        }],
+        stale: index != 0,
+        observed_at: None,
+        ordinary_usage_allowed: None,
+    };
+    (0..150u64)
+        .map(|index| {
+            let project = projects[index as usize % projects.len()];
+            let id = format!("{index:08x}-0000-4000-8000-000000000001")
+                .parse()
+                .unwrap();
+            let directory = format!("/home/person/{project}/.worktrees/task-{index}");
+            Member {
+                session: Entry {
+                    id,
+                    surface: agent_execution::directory::Surface::Chat,
+                    provider: Some(if index % 3 == 0 {
+                        Provider::Antigravity
+                    } else {
+                        Provider::Claude
+                    }),
+                    title: Some(format!(
+                        "first prompt {index}: please look into why the nightly job keeps \
+                         failing on the integration lane and fix whatever is wrong with it"
+                    )),
+                    channel: None,
+                    view_scope: None,
+                    channel_repository: None,
+                    lineage_channel: None,
+                    state: match index {
+                        0..4 => cagents::agent::ActivityState::Working,
+                        4..6 => cagents::agent::ActivityState::Question,
+                        _ => cagents::agent::ActivityState::Idle,
+                    },
+                    directory: Some(directory.clone().into()),
+                    worktree: Some(directory.into()),
+                    project: Some(format!("/home/person/{project}/.git").into()),
+                    project_name: Some(project.into()),
+                    delegation: None,
+                    relation: Relation::Peer,
+                    lineage: agent_execution::Lineage(id),
+                },
+                exited: matches!(index, 8 | 9),
+                failure: (index == 7).then(|| "provider exited with status 1".into()),
+                active_at: Some(now - HOUR - index * 7 * 60 * 1000),
+                limit: (index == 6).then(|| UsageLimit {
+                    summary: "Claude weekly limit reached".into(),
+                    reset: None,
+                    resets_at: Some((now / 1000 + 5 * 3600) as i64),
+                }),
+                account: Some(account(if index == 6 { 0 } else { index as usize % 8 })),
+                cache: Some(PromptCache {
+                    requested_at: now - 2 * HOUR - index * 60 * 1000,
+                    ttl_ms: HOUR,
+                    basis: TtlBasis::Assumed,
+                    context_tokens: 553_000,
+                }),
+                context: None,
+                request: None,
+            }
+        })
+        .collect()
+}
+
+/// #7377: listed outside every open project, a busy machine's sessions fit
+/// a page an agent can afford to read: the ones that need attention first,
+/// each on one line, the rest counted with how to list them. Scripts still
+/// get every row, or as many as they ask for.
+#[test]
+fn a_busy_machines_sessions_list_in_a_bounded_page() {
+    let human = output(Listing::LargeSessions, true, false);
+    let lines: Vec<&str> = human.lines().collect();
+    assert!(
+        lines.len() <= 28 && human.len() <= 3_200,
+        "{} lines, {} bytes:\n{human}",
+        lines.len(),
+        human.len()
+    );
+    for line in &lines {
+        assert!(
+            line.starts_with("hint: ") || unicode_width::UnicodeWidthStr::width(*line) <= 120,
+            "{line}"
+        );
+    }
+    assert!(
+        human.contains("not run in an open project, so listing all of them"),
+        "{human}"
+    );
+    assert!(
+        human.contains("\n+130 more sessions (idle 130; "),
+        "{human}"
+    );
+    assert!(!human.contains("(stale)"), "{human}");
+    assert!(
+        human.contains("`cagents --device local ls --limit 0` lists them all"),
+        "{human}"
+    );
+
+    let all = output_with(Listing::LargeSessions, true, false, &["--limit", "0"]);
+    let rows = all
+        .lines()
+        .filter(|line| {
+            line.get(..10).is_some_and(|id| {
+                id[..8].bytes().all(|byte| byte.is_ascii_hexdigit()) && id.ends_with("  ")
+            })
+        })
+        .count();
+    assert_eq!(rows, 150, "{all}");
+    assert!(!all.contains(" more session"), "{all}");
+
+    let ids: serde_json::Value = serde_json::from_str(&output_with(
+        Listing::LargeSessions,
+        true,
+        false,
+        &["--fields", "id"],
+    ))
+    .unwrap();
+    assert_eq!(ids["data"]["sessions"].as_array().unwrap().len(), 150);
+    assert!(ids["data"].get("omitted").is_none());
+
+    let page: serde_json::Value = serde_json::from_str(&output_with(
+        Listing::LargeSessions,
+        true,
+        true,
+        &["--limit", "5"],
+    ))
+    .unwrap();
+    let rows = page["data"]["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["state"], "waiting");
+    assert_eq!(page["data"]["omitted"], 145);
+}
+
 /// A labelled account is named by its label, cut short when long; labels
 /// that read alike keep their provider, or within one provider their key,
 /// beside them. `--json` still names each
@@ -1348,7 +1537,7 @@ fn session_listings_name_accounts_by_their_labels() {
             "30000000  claude    idle   personal (claude)         no pane",
             "40000000  codex     idle   personal (codex)          no pane",
             "50000000  codex     idle   Team plan shared with t…  no pane",
-            "(project Fixture at /fixture)",
+            "(project Fixture at /fixture; not run in an open project, so listing all of them)",
             "",
             "ACCOUNT                   LEFT           RESETS",
             "b31315e3                  88% of Weekly  in 2 days",

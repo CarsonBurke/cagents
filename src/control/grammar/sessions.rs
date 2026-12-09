@@ -13,6 +13,10 @@ pub struct SessionsArgs {
     /// with how recently each was active. Includes chats whose provider exited.
     #[arg(long, value_name = "CHANNEL", num_args = 0..=1, default_missing_value = "")]
     pub channel: Option<String>,
+    /// Show at most this many sessions, those that need attention first, or
+    /// 0 for all of them. [default: 20; with --json or --fields, all]
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
     #[command(flatten)]
     pub fields: FieldsArgs,
 }
