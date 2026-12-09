@@ -58,9 +58,10 @@ pub fn save(directory: &Path, page: Page<'_>) -> Result<Shown, String> {
     let (pages, bytes) = usage(&store)?;
     if pages >= MAX_STORE_PAGES || bytes.saturating_add(size) > MAX_STORE_BYTES {
         return Err(format!(
-            "Artifact storage is full ({} pages, {}). No page was removed to make room.",
+            "Artifact storage is full ({} pages, {}). No page was removed to make room; pages no conversation needs can be deleted from {}.",
             MAX_STORE_PAGES,
-            super::size_label(MAX_STORE_BYTES)
+            super::size_label(MAX_STORE_BYTES),
+            directory.display()
         ));
     }
     let id = Uuid::new_v4();
@@ -251,7 +252,7 @@ mod tests {
         assert!(
             save(&directory, page(&large))
                 .unwrap_err()
-                .contains("at most 1024 KB")
+                .contains("at most 1 MB")
         );
         let untitled = Page {
             title: " \n ",

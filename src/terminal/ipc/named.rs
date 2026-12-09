@@ -172,6 +172,9 @@ impl Operation for PrepareTerminalTranscript {
 /// A page the calling session shows in its own conversation, which the
 /// daemon keeps a copy of ([`crate::artifact`]). Only an agent session may
 /// send it: an authority naming no live session is refused.
+///
+/// Its frames are positional, so a field added to it or to its reply, such as
+/// a kind other than HTML, comes as a `.v2` capability beside this one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactShow {
     /// The calling session's. Serialized as its `Option<String>`.

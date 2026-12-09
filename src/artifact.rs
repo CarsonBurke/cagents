@@ -44,6 +44,9 @@ pub struct Shown {
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Html,
+    /// A kind a newer cagents kept, read by an older one.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The record kept beside a page. Later fields must default, so the records
@@ -135,7 +138,11 @@ fn decode_entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         decoded.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // `;` is ASCII, so the bytes before it end at a character.
+        let Some(end) = rest.as_bytes()[..rest.len().min(12)]
+            .iter()
+            .position(|&byte| byte == b';')
+        else {
             decoded.push('&');
             rest = &rest[1..];
             continue;
@@ -212,25 +219,37 @@ pub fn read_shown(output: &str) -> Option<Shown> {
     })
 }
 
-/// A page's size as the CLI and the card say it: bytes, else whole KiB, as
-/// `840 bytes` or `24 KB`.
+/// A size as the CLI and the card say it: bytes, else whole KiB rounded up,
+/// else MiB to a tenth, as `840 bytes`, `24 KB` or `1 MB`.
 pub fn size_label(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
     if bytes < 1024 {
         format!("{bytes} bytes")
-    } else {
+    } else if bytes < MIB {
         format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        let tenths = (bytes * 10).div_ceil(MIB);
+        match tenths % 10 {
+            0 => format!("{} MB", tenths / 10),
+            tenth => format!("{}.{tenth} MB", tenths / 10),
+        }
     }
 }
 
 fn read_size_label(label: &str) -> Option<u64> {
     if let Some(bytes) = label.strip_suffix(" bytes") {
         bytes.parse().ok()
+    } else if let Some(kib) = label.strip_suffix(" KB") {
+        kib.parse::<u64>().ok()?.checked_mul(1024)
     } else {
-        label
-            .strip_suffix(" KB")?
+        let mib = label.strip_suffix(" MB")?;
+        let (whole, tenth) = mib.split_once('.').unwrap_or((mib, "0"));
+        let tenths = whole
             .parse::<u64>()
             .ok()?
-            .checked_mul(1024)
+            .checked_mul(10)?
+            .checked_add(tenth.parse::<u64>().ok().filter(|tenth| *tenth < 10)?)?;
+        Some(tenths.checked_mul(1024 * 1024)? / 10)
     }
 }
 
@@ -264,6 +283,12 @@ mod tests {
         assert_eq!(html_title(b"<title>  </title>"), None);
         assert_eq!(html_title(b"<h1>No title</h1>"), None);
         assert_eq!(html_title(b"<title>unterminated"), None);
+        // An ampersand no reference follows, before text of several bytes a
+        // character.
+        assert_eq!(
+            html_title("<title>A & B \u{2014} C \u{2014} D</title>".as_bytes()).as_deref(),
+            Some("A & B \u{2014} C \u{2014} D")
+        );
     }
 
     #[test]
@@ -294,6 +319,31 @@ mod tests {
             ..shown
         };
         assert_eq!(read_shown(&shown_lines(&small)).unwrap().bytes, 840);
+    }
+
+    #[test]
+    fn sizes_read_back_from_their_labels() {
+        for (bytes, label, read) in [
+            (840, "840 bytes", 840),
+            (1024, "1 KB", 1024),
+            (24 * 1024 + 1, "25 KB", 25 * 1024),
+            (1024 * 1024, "1 MB", 1024 * 1024),
+            (1024 * 1024 * 3 / 2, "1.5 MB", 1024 * 1024 * 3 / 2),
+            (256 * 1024 * 1024, "256 MB", 256 * 1024 * 1024),
+        ] {
+            assert_eq!(size_label(bytes), label);
+            assert_eq!(read_size_label(label), Some(read), "{label}");
+        }
+        assert_eq!(read_size_label("1.25 MB"), None);
+    }
+
+    #[test]
+    fn a_kind_from_a_newer_cagents_still_reads() {
+        assert_eq!(
+            serde_json::from_str::<Kind>("\"snapshot\"").unwrap(),
+            Kind::Unknown
+        );
+        assert_eq!(serde_json::to_string(&Kind::Html).unwrap(), "\"html\"");
     }
 
     #[test]

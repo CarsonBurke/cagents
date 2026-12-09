@@ -5,6 +5,7 @@
 use super::*;
 use cagents::artifact::{self, MAX_PAGE_BYTES};
 use cagents::terminal_ipc::named::ArtifactShow;
+use std::os::unix::fs::OpenOptionsExt;
 
 pub(super) fn execute(command: ArtifactCommand) -> Result<CommandOutput, AppError> {
     match command {
@@ -76,7 +77,13 @@ fn read_page(file: &Path) -> Result<Vec<u8>, AppError> {
             format!("Can't read {}: {error}", file.display()),
         )
     };
-    let opened = std::fs::File::open(file).map_err(unreadable)?;
+    // Without O_NONBLOCK, opening a FIFO would wait for a writer before the
+    // check below could refuse it; a regular file reads the same either way.
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(file)
+        .map_err(unreadable)?;
     let metadata = opened.metadata().map_err(unreadable)?;
     if !metadata.is_file() {
         return Err(AppError::new(
