@@ -22001,8 +22001,11 @@ impl Cagents {
                 // A device that answers again has its lost projects read now,
                 // rather than at the probe's next turn.
                 if answered_again {
-                    self.device_ui.probe.answered(Instant::now());
+                    self.device_ui.probe.returned(Instant::now());
                 }
+                // A project that lost its connection waits on the outage the
+                // banner now names, rather than offering Try again.
+                self.show_projects_awaiting_device();
                 // A daemon that answers again is asked for the conversations
                 // that could not reach it while it was away.
                 let reattach = self.chat_daemon_health_changed(Instant::now());

@@ -583,6 +583,13 @@ pub struct SidebarProject {
     /// than an unreadable pane, so the reason travels on the project's own row
     /// and every other project stays listed beside it.
     pub unreachable: Option<String>,
+    /// What this project's read waits for, by the name the window's banner
+    /// gives it, while that banner says it cannot be reached. Set by the
+    /// application only for a read that lost its connection during such an
+    /// outage: the failure is the outage's rather than the project's, so the
+    /// row keeps what it last listed, or says it loads once the device is
+    /// back, and offers no Try again that could only fail the same way.
+    pub awaiting: Option<String>,
     /// Whether a read of this project is in flight. An unreadable project's
     /// retry is the one control whose effect is invisible until it finishes,
     /// and the reads that fail are the slow ones, so the row has to say that
@@ -593,6 +600,17 @@ pub struct SidebarProject {
     /// [`Self::pull_requests_revision`].
     pull_requests_revision: Revision,
     chrome: ProjectChrome,
+}
+
+/// What a project row says in place of the contents it cannot list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandIn<'a> {
+    /// The project's own read failed, for this reason, and Try again may
+    /// read it.
+    Unreadable(&'a str),
+    /// The window cannot reach this device, named so, and the row lists the
+    /// project by itself once it answers.
+    Waiting(&'a str),
 }
 
 /// One project-level channel row.
@@ -907,6 +925,21 @@ impl SidebarCard {
 }
 
 impl SidebarProject {
+    /// What the row says in place of the project's contents, if anything.
+    ///
+    /// A project waiting on an outage that still has what it last listed
+    /// shows that, as any other project does: the window's banner names the
+    /// outage once, and the listing comes up to date by itself once the
+    /// device answers. Only one with nothing to show says it waits.
+    pub fn stand_in(&self) -> Option<StandIn<'_>> {
+        if let Some(device) = self.awaiting.as_deref() {
+            let listed =
+                !self.worktrees.is_empty() || !self.channels.is_empty() || !self.panes.is_empty();
+            return (!listed).then_some(StandIn::Waiting(device));
+        }
+        self.unreachable.as_deref().map(StandIn::Unreadable)
+    }
+
     pub fn new(
         id: ProjectId,
         repository_id: RepositoryId,
@@ -941,6 +974,7 @@ impl SidebarProject {
             operations: Vec::new(),
             avatar: None,
             unreachable: None,
+            awaiting: None,
             reloading: false,
             pull_requests_revision: Revision::next(),
             chrome,
@@ -8330,7 +8364,7 @@ fn operation_accessible_name(operation: &WorktreeOperationRow) -> String {
     }
 }
 
-/// A project whose checkout could not be read.
+/// A project whose checkout could not be read, or that waits on its device.
 ///
 /// The row keeps the project's name, because the reader's first question is
 /// which project is unreadable, states the reason under it, and offers a
@@ -8340,10 +8374,15 @@ fn operation_accessible_name(operation: &WorktreeOperationRow) -> String {
 /// structure the project cannot currently be shown to have. Worktree
 /// operations are drawn, because a `git worktree add` this application is
 /// running is still running, and its cancel is the only way to stop it.
+///
+/// A project waiting on its device has nothing listed yet. Its row says,
+/// quietly and as the window's chats and terminals do, that it loads once
+/// the device is back, with no warning and no Try again: the window's banner
+/// already names the outage, and a read now could only fail the same way.
 fn unreachable_project<'a>(
     project: &'a SidebarProject,
     state: &SidebarState,
-    reason: &'a str,
+    stand_in: StandIn<'a>,
     compact: bool,
     modal_open: bool,
     sticky_viewport: row_interaction::StickyViewport,
@@ -8353,28 +8392,48 @@ fn unreachable_project<'a>(
     let reload = project_heading_action(project).and_then(|action| gated(action, modal_open));
     // A colon rather than a full stop, because the reason comes from git or
     // the filesystem and those messages begin in lower case.
-    let description = if project.reloading {
-        format!(
-            "Couldn’t read project {}: {reason}. Trying again",
-            project.name
-        )
-    } else {
-        format!(
-            "Couldn’t read project {}: {reason}. Try again",
-            project.name
-        )
+    let (description, caption) = match stand_in {
+        StandIn::Unreadable(reason) => (
+            if project.reloading {
+                format!(
+                    "Couldn’t read project {}: {reason}. Trying again",
+                    project.name
+                )
+            } else {
+                format!(
+                    "Couldn’t read project {}: {reason}. Try again",
+                    project.name
+                )
+            },
+            format!("Couldn’t read this project: {reason}"),
+        ),
+        StandIn::Waiting(device) => (
+            format!("Project {} loads once {device} is back", project.name),
+            format!("This project loads once {device} is back."),
+        ),
     };
+    let waiting = matches!(stand_in, StandIn::Waiting(_));
     // The rail keeps the project's own chip, because which project could not
-    // be read is the first thing to know, and marks it with the warning.
+    // be read is the first thing to know, and marks a failure with the
+    // warning. One that waits is only muted, as a project nobody can open
+    // yet.
     let content = if compact {
         let (initials, color) = project_identity(&project.name);
         grid.rail(
             rail::project_chip(project.avatar.as_ref(), initials, color, true),
-            rail::Badges::warning(),
+            if waiting {
+                rail::Badges::default()
+            } else {
+                rail::Badges::warning()
+            },
         )
     } else {
         grid.content(
-            toned_icon(Icon::Warning, BadgeTone::Warning),
+            if waiting {
+                project_icon(project, ROW_ICON_SIZE)
+            } else {
+                toned_icon(Icon::Warning, BadgeTone::Warning)
+            },
             Some(project_name_label(project, &state.query)),
             None,
         )
@@ -8404,21 +8463,20 @@ fn unreachable_project<'a>(
     }
     let mut details = widget::column::with_capacity(project.operations.len() + 2)
         .spacing(space::XS)
-        .push(
-            design::caption(format!("Couldn’t read this project: {reason}"))
-                .wrapping(cosmic::iced::widget::text::Wrapping::Word),
-        );
+        .push(design::caption(caption).wrapping(cosmic::iced::widget::text::Wrapping::Word));
     for row in operation_rows(project, modal_open) {
         details = details.push(row);
     }
     // The retry is named after its project, because two unreadable projects
     // would otherwise offer a reader two controls announced identically.
-    details = details.push(
-        crate::ui_controls::button::secondary("Try again")
-            .id(chrome.retry_id.clone())
-            .name(description)
-            .on_press_maybe(reload),
-    );
+    if !waiting {
+        details = details.push(
+            crate::ui_controls::button::secondary("Try again")
+                .id(chrome.retry_id.clone())
+                .name(description)
+                .on_press_maybe(reload),
+        );
+    }
     // Grouped like every other project row, because the enclosing list
     // hit-tests each row's header through `sticky_header_bounds` whether the
     // row pins its header or not, and an ungrouped row would put the drag
@@ -8632,11 +8690,11 @@ fn project_view<'a>(
     let entity = project.project;
     let chrome = &entity.chrome;
     let project_id = entity.id;
-    if let Some(reason) = entity.unreachable.as_deref() {
+    if let Some(stand_in) = entity.stand_in() {
         return unreachable_project(
             entity,
             project.state,
-            reason,
+            stand_in,
             compact,
             modal_open,
             sticky_viewport,
@@ -15245,14 +15303,15 @@ fn filtered_projects<'a>(
         .iter()
         .filter_map(|project| {
             let project_matches = query.is_empty() || project.matches(query.as_ref());
-            // An unreachable project draws none of its children, so it must
+            // A project that stands in for its contents (see
+            // `SidebarProject::stand_in`) draws none of its children, so it must
             // not be matched or counted through them either: the attention
             // filter asks which worktrees need looking at, and
             // rows from a read that has since failed cannot answer that. The
             // project itself survives every filter, because a project that
             // cannot be read is exactly something needing attention, and
             // hiding it is the complaint this row exists to answer.
-            if project.unreachable.is_some() {
+            if project.stand_in().is_some() {
                 return (project_matches || !project.operations.is_empty()).then_some(
                     FilteredProject {
                         project,
@@ -15537,7 +15596,7 @@ impl ListHold {
         model
             .projects
             .iter()
-            .filter(|project| project.unreachable.is_none())
+            .filter(|project| project.stand_in().is_none())
             .flat_map(move |project| {
                 let channels = project
                     .channels
@@ -15654,7 +15713,7 @@ fn in_progress_rows<'a>(
     let reachable = model
         .projects
         .iter()
-        .filter(|project| project.unreachable.is_none());
+        .filter(|project| project.stand_in().is_none());
     for project in reachable.clone() {
         let project_matches = query.is_empty() || project.matches(query.as_ref());
         let matches =
