@@ -11542,7 +11542,7 @@ impl Cagents {
 
     /// Why Enter or Send can't send what this composer holds now, or `None`
     /// when it can go.
-    fn chat_send_refusal(&self, target: Target) -> Option<(SendRefusal, String)> {
+    pub(super) fn chat_send_refusal(&self, target: Target) -> Option<(SendRefusal, String)> {
         let runtime = self.chat_runtime(target)?;
         if self.chat_closed_elsewhere(target.card) {
             return Some((

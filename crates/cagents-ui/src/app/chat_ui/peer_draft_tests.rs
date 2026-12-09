@@ -2429,7 +2429,7 @@ fn sending_a_draft_whose_pane_moves_says_so() {
 
     drop(peer.app.update(Message::ChatUi(Action::PastedText(
         paste,
-        Some(" with pasted text".into()),
+        Ok(Some(" with pasted text".into())),
     ))));
     let runtime = draft_runtime(&peer.app, peer.card);
     assert_eq!(
@@ -2604,11 +2604,9 @@ fn draft_account_selection_distinguishes_a_pending_start_and_a_provider_mismatch
                 .phases
                 .insert(peer.card, Phase::SavingDraft { target });
         }
-        let (reason, note) = peer
-            .app
-            .select_chat_draft_account(target, &account, true)
-            .err()
-            .expect("the account change is refused");
+        let Err((reason, note)) = peer.app.select_chat_draft_account(target, &account, true) else {
+            panic!("the account change is refused");
+        };
         assert_eq!(reason, expected);
         assert_send_refusal(target, expected, "Keep the draft while routing", || {
             drop(peer.app.decline_send(target, reason, &note));
