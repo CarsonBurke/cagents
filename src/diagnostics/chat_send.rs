@@ -49,7 +49,7 @@ impl ChatSendRefusal {
             Self::DraftAlreadyStarted => "draft already started",
             Self::PaneClosed => "pane closed",
             Self::CardStateMissing => "no card state",
-            Self::StaleComposer => "composer changed",
+            Self::StaleComposer => "draft changed",
             Self::WaitingForWorkspace => "waiting for the workspace",
             Self::WorkspaceReopening => "reopening the workspace",
             Self::WorkspaceRemoving => "project or worktree being removed",
