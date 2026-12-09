@@ -387,6 +387,7 @@ impl From<String> for RequestError {
 }
 
 /// Ends a [`ControlClient`]'s connection from another thread.
+#[derive(Debug)]
 pub struct Hangup(UnixStream);
 
 impl Hangup {

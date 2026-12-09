@@ -416,11 +416,19 @@ fn reopen_observed_project(
         super::super::account_lifecycle::admit(host, &ordinary)?;
         super::super::worktree_removal::admit(host, &ordinary)
     })?;
+    #[cfg(debug_assertions)]
+    super::super::fixture_hold::hold_project_open();
     if request_abandoned(stream, false) {
         return Err(WireFailure::Abandoned.reply());
     }
     let receipt = super::super::workspace::reopen_observed_project(
-        host, client, repository, name, kind, observed,
+        host,
+        client,
+        repository,
+        name,
+        kind,
+        observed,
+        || request_abandoned(stream, false),
     )?;
     crate::daemon::wake();
     Ok(receipt)

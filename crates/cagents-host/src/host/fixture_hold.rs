@@ -11,6 +11,10 @@
 //! ordinary admission, or exclusive admission when the marker reads
 //! `exclusive`, until the marker is removed, at most [`LIMIT`], then proceeds
 //! as usual. Any other home, or a home without the marker, is unaffected.
+//!
+//! [`PROJECT_OPEN_MARKER`] likewise holds a project open that the daemon has
+//! already admitted, before the registry applies it, so evidence can withdraw
+//! an open that is already on its way.
 use super::control_gate::ControlGate;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -20,6 +24,8 @@ pub(super) const MARKER: &str = ".cagents-fixture-hold-preflight";
 /// The longest a preflight holds the gate, so a forgotten marker cannot
 /// wedge the fixture daemon.
 const LIMIT: Duration = Duration::from_secs(120);
+/// Created in the fixture's `HOME` to hold each admitted project open.
+pub(super) const PROJECT_OPEN_MARKER: &str = ".cagents-fixture-hold-project-open";
 const POLL: Duration = Duration::from_millis(100);
 
 /// Holds admission at `gate` while the fixture in this daemon's `HOME` asks.
@@ -29,8 +35,21 @@ pub(super) fn hold_preflight(gate: &ControlGate) {
     }
 }
 
+/// Holds an admitted project open, without holding the gate, while the
+/// fixture in this daemon's `HOME` asks.
+pub(super) fn hold_project_open() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let Some(marker) = marker(Path::new(&home), PROJECT_OPEN_MARKER) else {
+        return;
+    };
+    tracing::warn!(path = %marker.display(), "native-evidence fixture is holding an admitted project open");
+    wait_while(&marker, Instant::now() + LIMIT);
+}
+
 fn hold_preflight_in(gate: &ControlGate, home: &Path) {
-    let Some(marker) = marker(home) else {
+    let Some(marker) = marker(home, MARKER) else {
         return;
     };
     tracing::warn!(path = %marker.display(), "native-evidence fixture is holding a shutdown preflight in the control gate");
@@ -40,12 +59,7 @@ fn hold_preflight_in(gate: &ControlGate, home: &Path) {
 /// Holds admission at `gate` while `marker` exists, until `until`:
 /// exclusive when the marker reads `exclusive`, otherwise ordinary.
 fn hold(gate: &ControlGate, marker: &Path, until: Instant) {
-    let wait = || {
-        while marker.is_file() && Instant::now() < until && !crate::daemon::termination_requested()
-        {
-            std::thread::sleep(POLL);
-        }
-    };
+    let wait = || wait_while(marker, until);
     if std::fs::read_to_string(marker).is_ok_and(|mode| mode.trim() == "exclusive") {
         let _exclusive = gate.exclusive_until(until);
         wait();
@@ -55,11 +69,17 @@ fn hold(gate: &ControlGate, marker: &Path, until: Instant) {
     }
 }
 
-/// The marker that asks `home`'s daemon to hold, when `home` is inside a
-/// native-evidence task and the marker is present.
-fn marker(home: &Path) -> Option<PathBuf> {
+fn wait_while(marker: &Path, until: Instant) {
+    while marker.is_file() && Instant::now() < until && !crate::daemon::termination_requested() {
+        std::thread::sleep(POLL);
+    }
+}
+
+/// The marker `name` that asks `home`'s daemon to hold, when `home` is inside
+/// a native-evidence task and the marker is present.
+fn marker(home: &Path, name: &str) -> Option<PathBuf> {
     let home = home.canonicalize().ok()?;
-    let marker = home.join(MARKER);
+    let marker = home.join(name);
     (marker.is_file()
         && home
             .ancestors()
@@ -152,18 +172,18 @@ mod tests {
         let home = task.path().join("fixture/home");
         std::fs::create_dir_all(&home).unwrap();
         // Neither the task marker nor the hold marker.
-        assert_eq!(marker(&home), None);
+        assert_eq!(marker(&home, MARKER), None);
         // A home that asks to hold, outside any native-evidence task.
         std::fs::write(home.join(MARKER), "").unwrap();
-        assert_eq!(marker(&home), None);
+        assert_eq!(marker(&home, MARKER), None);
         // A native-evidence task whose home has not asked.
         std::fs::write(task.path().join(".native-evidence"), "").unwrap();
         std::fs::remove_file(home.join(MARKER)).unwrap();
-        assert_eq!(marker(&home), None);
+        assert_eq!(marker(&home, MARKER), None);
         // Both.
         std::fs::write(home.join(MARKER), "").unwrap();
         assert_eq!(
-            marker(&home),
+            marker(&home, MARKER),
             Some(home.canonicalize().unwrap().join(MARKER))
         );
     }
