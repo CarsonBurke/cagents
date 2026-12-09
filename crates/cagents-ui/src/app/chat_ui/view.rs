@@ -308,15 +308,21 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
             .into();
     };
     let style = |hovered: bool| {
-        move |_focused: bool, _theme: &cosmic::Theme| widget::button::Style {
-            background: Some(iced::Background::Color(iced::Color {
-                a: if hovered { 0.9 } else { 0.7 },
-                ..iced::Color::BLACK
-            })),
-            icon_color: Some(iced::Color::WHITE),
-            text_color: Some(iced::Color::WHITE),
-            border_radius: (ATTACHMENT_CLOSE / 2.0).into(),
-            ..design::button_style()
+        move |focused: bool, theme: &cosmic::Theme| {
+            crate::ui_controls::focus_ring(
+                widget::button::Style {
+                    background: Some(iced::Background::Color(iced::Color {
+                        a: if hovered { 0.9 } else { 0.7 },
+                        ..iced::Color::BLACK
+                    })),
+                    icon_color: Some(iced::Color::WHITE),
+                    text_color: Some(iced::Color::WHITE),
+                    border_radius: (ATTACHMENT_CLOSE / 2.0).into(),
+                    ..design::button_style()
+                },
+                focused,
+                theme,
+            )
         }
     };
     let control = widget::button::custom(

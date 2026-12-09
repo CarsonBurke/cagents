@@ -3291,10 +3291,11 @@ impl Cagents {
     /// shell's traversal once the popup is gone or a dialog has taken over.
     pub(super) fn sync_popup_keyboard_nav(&mut self) {
         // Recording a shortcut owns every key, Tab included: the recorder
-        // moves focus itself, or the key is the chord being recorded.
+        // moves focus itself, or the key is the chord being recorded. The
+        // palette's results answer Tab by stepping their selection.
         let owned = (self.chrome_ui.is_open()
             || self.chat_picker_owns_keyboard()
-            || self.palette_records_keys())
+            || self.palette_owns_keyboard())
             && !self.modal_is_open();
         match (owned, self.chrome_ui.restore_keyboard_nav) {
             (true, None) => {

@@ -419,21 +419,34 @@ pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
     })
 }
 
+/// A result row: filled when it is the selection, more faintly under the
+/// pointer, and ringed if it ever holds keyboard focus, as an assistive
+/// technology can give it. Tab keeps to the search field (see
+/// `palette_owns_keyboard`), so the fill is the one current row.
 fn palette_row_style(selected: bool) -> cosmic::theme::Button {
-    fn appearance(selected: bool, hover: bool, theme: &cosmic::Theme) -> widget::button::Style {
+    fn appearance(
+        selected: bool,
+        hover: bool,
+        focused: bool,
+        theme: &cosmic::Theme,
+    ) -> widget::button::Style {
         let mut accent = design::accent_color(theme);
         accent.a = if selected { 0.18 } else { 0.08 };
-        widget::button::Style {
-            background: (selected || hover).then_some(iced::Background::Color(accent)),
-            border_radius: design::RADIUS_S.into(),
-            ..design::button_style()
-        }
+        crate::ui_controls::focus_ring(
+            widget::button::Style {
+                background: (selected || hover).then_some(iced::Background::Color(accent)),
+                border_radius: design::RADIUS_S.into(),
+                ..design::button_style()
+            },
+            focused,
+            theme,
+        )
     }
     cosmic::theme::Button::Custom {
-        active: Box::new(move |_, theme| appearance(selected, false, theme)),
-        disabled: Box::new(move |theme| appearance(selected, false, theme)),
-        hovered: Box::new(move |_, theme| appearance(selected, true, theme)),
-        pressed: Box::new(move |_, theme| appearance(true, true, theme)),
+        active: Box::new(move |focused, theme| appearance(selected, false, focused, theme)),
+        disabled: Box::new(move |theme| appearance(selected, false, false, theme)),
+        hovered: Box::new(move |focused, theme| appearance(selected, true, focused, theme)),
+        pressed: Box::new(move |focused, theme| appearance(true, true, focused, theme)),
     }
 }
 
@@ -807,6 +820,18 @@ impl Cagents {
         self.palette.recording.is_some() || self.palette.filtering_key
     }
 
+    /// Whether the palette answers Tab itself rather than the shell's
+    /// focus traversal: while recording, and on the results, where Tab
+    /// steps the selection as Down does and keyboard focus stays in the
+    /// search field. Traversal would otherwise put focus on a row apart
+    /// from the selection, so Enter and the key hints would describe
+    /// different rows. A saved command's run page is a form, whose fields
+    /// and buttons Tab moves between.
+    pub(super) fn palette_owns_keyboard(&self) -> bool {
+        self.palette_records_keys()
+            || (self.palette.query.is_some() && self.palette.command_run.is_none())
+    }
+
     /// Answers a key the palette or its shortcut recorder owns, with the
     /// projection the answer needs: one that moves only the palette's own
     /// selection or focus, or changes nothing, projects nothing. `None`
@@ -944,6 +969,22 @@ impl Cagents {
         if is_escape_press(event) {
             return Some((self.update_palette(Action::Close), Projection::Full));
         }
+        // Tab and Shift+Tab step the selection, as Down and Up do; focus
+        // stays in the search field.
+        if let keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        } = event
+            && !modifiers.control()
+            && !modifiers.alt()
+            && !modifiers.logo()
+        {
+            return Some((
+                self.step_palette_selection(modifiers.shift()),
+                Projection::Unchanged,
+            ));
+        }
         // A focused row answered this Enter by running its own entry, which
         // may have left the palette open, as a refused one does: choosing
         // the selection too would take a second action on one press.
@@ -989,24 +1030,12 @@ impl Cagents {
         } = event
             && modifiers.is_empty()
         {
-            let count = self.palette.matches.len();
-            let selected = self.selected_palette_index();
-            let identity = |palette: &State, index: usize| {
-                palette
-                    .results()
-                    .nth(index)
-                    .and_then(|entry| entry.identity.clone())
-            };
             match key {
-                keyboard::key::Named::ArrowDown if count > 0 => {
-                    let next = selected.map_or(0, |index| (index + 1) % count);
-                    self.palette.selected = identity(&self.palette, next);
-                    return Some((self.reveal_palette_selection(), Projection::Unchanged));
+                keyboard::key::Named::ArrowDown => {
+                    return Some((self.step_palette_selection(false), Projection::Unchanged));
                 }
-                keyboard::key::Named::ArrowUp if count > 0 => {
-                    let next = selected.map_or(count - 1, |index| (index + count - 1) % count);
-                    self.palette.selected = identity(&self.palette, next);
-                    return Some((self.reveal_palette_selection(), Projection::Unchanged));
+                keyboard::key::Named::ArrowUp => {
+                    return Some((self.step_palette_selection(true), Projection::Unchanged));
                 }
                 keyboard::key::Named::Enter => {
                     return Some((self.update_palette(Action::Submit), Projection::Full));
@@ -1015,6 +1044,28 @@ impl Cagents {
             }
         }
         Some((Task::none(), Projection::Unchanged))
+    }
+
+    /// Moves the selection to the next result, or the previous one,
+    /// wrapping around, and scrolls it into view.
+    fn step_palette_selection(&mut self, backwards: bool) -> Task<Message> {
+        let count = self.palette.matches.len();
+        if count == 0 {
+            return Task::none();
+        }
+        let next = match (self.selected_palette_index(), backwards) {
+            (None, false) => 0,
+            (None, true) => count - 1,
+            (Some(index), false) => (index + 1) % count,
+            (Some(index), true) => (index + count - 1) % count,
+        };
+        let selected = self
+            .palette
+            .results()
+            .nth(next)
+            .and_then(|entry| entry.identity.clone());
+        self.palette.selected = selected;
+        self.reveal_palette_selection()
     }
 
     fn record_shortcut(&mut self, field: SettingsField, chord: String) -> Task<Message> {
@@ -2166,6 +2217,28 @@ mod tests {
             event,
             captured: statuses == [iced::event::Status::Captured],
         }));
+    }
+
+    #[test]
+    fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
+        let theme = cosmic::Theme::dark();
+        for selected in [false, true] {
+            let cosmic::theme::Button::Custom {
+                active, hovered, ..
+            } = palette_row_style(selected)
+            else {
+                unreachable!("palette rows are custom styled");
+            };
+            let resting = active(false, &theme);
+            let focused = active(true, &theme);
+            assert_eq!(resting.outline_width, 0.0, "selected: {selected}");
+            assert!(focused.outline_width > 0.0, "selected: {selected}");
+            assert!(hovered(true, &theme).outline_width > 0.0);
+            assert_eq!(
+                focused.background, resting.background,
+                "focus is a ring, not the selection's fill"
+            );
+        }
     }
 
     #[test]

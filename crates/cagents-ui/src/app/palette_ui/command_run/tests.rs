@@ -507,3 +507,41 @@ fn a_captured_enter_the_field_did_not_answer_chooses_nothing() {
         assert!(app.palette_shows_commands(), "the commands stay open");
     }
 }
+
+#[test]
+fn tab_steps_the_selection_that_enter_answers_and_keeps_focus_in_the_field() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let triage = summary("Triage", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone(), triage.clone()]);
+    app.core.set_keyboard_nav(true);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    // The shell's traversal would move focus off the field onto a row
+    // apart from the selection; the results answer Tab themselves.
+    assert!(!app.core.keyboard_nav(), "the results own Tab");
+    let tab = |shift| {
+        crate::app::tests::KeyPress::named(keyboard::key::Named::Tab)
+            .code(keyboard::key::Code::Tab)
+            .shift(shift)
+            .event()
+    };
+    let field = || widget::Id::new("palette.query");
+    press_in_palette(&mut app, field(), tab(false));
+    assert_eq!(app.selected_saved_command(), Some(triage.id), "Tab is Down");
+    press_in_palette(&mut app, field(), tab(true));
+    assert_eq!(
+        app.selected_saved_command(),
+        Some(tidy.id),
+        "Shift+Tab is Up"
+    );
+    press_in_palette(&mut app, field(), tab(true));
+    assert_eq!(app.selected_saved_command(), Some(triage.id), "it wraps");
+    press_in_palette(&mut app, field(), enter_press(keyboard::Modifiers::empty()));
+    assert_eq!(flow(&app).command.id, triage.id, "Enter runs the selection");
+    assert!(
+        app.core.keyboard_nav(),
+        "the run page is a form, whose controls Tab moves between"
+    );
+    drop(app.update(Message::Palette(super::super::Action::Close)));
+    assert!(app.core.keyboard_nav(), "the reader's choice is restored");
+}
