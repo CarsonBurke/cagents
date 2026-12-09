@@ -493,15 +493,13 @@ fn managed_bytes(
         ));
     }
     if remote {
-        let device = || {
-            crate::device::selected()
-                .map_or_else(|| "The device".to_owned(), |device| device.name.clone())
-        };
+        let device = || crate::device::selected().map(|device| device.name.clone());
         match read_device(reference) {
-            Ok(bytes) if bytes.len() <= crate::device_service::MAX_DEVICE_IMAGE_BYTES => Ok(bytes),
+            Ok(bytes) if bytes.len() <= MAX_STORED_IMAGE_BYTES => Ok(bytes),
             Ok(_) | Err(DeviceFailure::Unexpected) => Err(unreadable(
                 Cause::Unexpected(device()),
-                "The selected device did not return this image in a form this version reads. If it runs another cagents version, update it from the device banner or with `cagents device update`.".into(),
+                "The selected device did not return this image in a form this version reads."
+                    .into(),
             )),
             Err(DeviceFailure::Store(error)) => Err(unreadable(
                 Cause::Store(error.kind, Some(device())),
@@ -537,15 +535,25 @@ pub struct Unreadable {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Cause {
-    /// A store, for the reason it gave: this computer's, or the named
-    /// device's.
-    Store(ReadErrorKind, Option<String>),
-    /// The named device didn't send it, and said why only in words, if at
-    /// all.
-    Device(String),
-    /// The named device sent something other than an image this version
-    /// can take.
-    Unexpected(String),
+    /// A store, for the reason it gave: this computer's, or a device's.
+    Store(ReadErrorKind, Option<Device>),
+    /// The device didn't send it, and said why only in words, if at all.
+    Device(Device),
+    /// The device sent something other than an image this version can take.
+    Unexpected(Device),
+}
+
+/// The device a window works on, by its name when it has one.
+type Device = Option<String>;
+
+/// `device` as a sentence's subject.
+fn subject(device: &Device) -> &str {
+    device.as_deref().unwrap_or("The device")
+}
+
+/// `device` within a sentence.
+fn object(device: &Device) -> &str {
+    device.as_deref().unwrap_or("the device")
 }
 
 impl Unreadable {
@@ -558,28 +566,25 @@ impl Unreadable {
             }
             Cause::Store(ReadErrorKind::Foreign, None) => "It's stored on another computer".into(),
             Cause::Store(ReadErrorKind::Foreign, Some(device)) => {
-                format!("{device} doesn't keep it: it's stored on another computer")
+                format!("It's stored on another computer, not {}", object(device))
             }
             Cause::Store(ReadErrorKind::Missing, _) => {
                 "Its stored copy is missing or has changed".into()
             }
-            Cause::Store(ReadErrorKind::TooLarge { limit }, device) => {
-                let limit = limit.div_ceil(1024 * 1024);
-                match device {
-                    None => format!("It's larger than the {limit} MiB an image may be"),
-                    Some(device) => {
-                        format!("{device} can send at most {limit} MiB, and it's larger")
-                    }
-                }
-            }
+            Cause::Store(ReadErrorKind::TooLarge { limit }, _) => format!(
+                "It's larger than the {} MiB an image may be",
+                limit.div_ceil(1024 * 1024)
+            ),
             Cause::Store(ReadErrorKind::Storage, None) => {
                 "This computer's image storage couldn't be read".into()
             }
             Cause::Store(ReadErrorKind::Storage, Some(device)) => {
-                format!("{device}'s image storage couldn't be read")
+                format!("{}'s image storage couldn't be read", subject(device))
             }
-            Cause::Device(device) => format!("{device} didn't send it"),
-            Cause::Unexpected(device) => format!("{device} sent a reply this version can't use"),
+            Cause::Device(device) => format!("{} didn't send it", subject(device)),
+            Cause::Unexpected(device) => {
+                format!("{} sent a reply this version can't use", subject(device))
+            }
         }
     }
     /// What the person can do about it, as a sentence with no full stop.
@@ -593,6 +598,9 @@ impl Unreadable {
             }
             // A device window attaches it on the device.
             Cause::Store(ReadErrorKind::Foreign, Some(_)) => Some("Attach the image again"),
+            Cause::Unexpected(_) => {
+                Some("Update cagents on the device from its banner or with `cagents device update`")
+            }
             _ => None,
         }
     }
@@ -601,10 +609,8 @@ impl Unreadable {
     /// words for its other refusals only restate them.
     pub(in crate::app) fn detail(&self) -> Option<&str> {
         match self.cause {
-            Cause::Store(ReadErrorKind::Storage, _) | Cause::Device(_) | Cause::Unexpected(_) => {
-                Some(&self.detail)
-            }
-            Cause::Store(..) => None,
+            Cause::Store(ReadErrorKind::Storage, _) | Cause::Device(_) => Some(&self.detail),
+            Cause::Store(..) | Cause::Unexpected(_) => None,
         }
     }
     /// The store's answer for a stored copy that is gone or changed.
@@ -2956,7 +2962,7 @@ mod tests {
             reference,
             Err(StoredCopyFailure::Unreadable(Unreadable {
                 label: "Image 3".into(),
-                cause: Cause::Device("studio".into()),
+                cause: Cause::Device(Some("studio".into())),
                 detail: device_words.into(),
             })),
         ));
@@ -3317,21 +3323,24 @@ mod tests {
                 "Full-size copy unavailable. Its stored copy is missing or has changed. Attach the image again."
             );
             let large = refused(ReadErrorKind::TooLarge {
-                limit: 2 * 1024 * 1024,
+                limit: 32 * 1024 * 1024,
             });
-            assert!(
-                large
-                    .reason()
-                    .ends_with("can send at most 2 MiB, and it's larger")
+            assert_eq!(
+                large.reason(),
+                "It's larger than the 32 MiB an image may be"
             );
+            // No device is selected here, so the window names none.
             let storage = refused(ReadErrorKind::Storage);
-            assert!(
-                storage
-                    .reason()
-                    .ends_with("'s image storage couldn't be read")
+            assert_eq!(
+                storage.reason(),
+                "The device's image storage couldn't be read"
             );
-            assert!(storage.detail().is_some());
+            assert_eq!(storage.detail(), Some("The store said so."));
             let foreign = refused(ReadErrorKind::Foreign);
+            assert_eq!(
+                foreign.reason(),
+                "It's stored on another computer, not the device"
+            );
             assert_eq!(foreign.recovery(), Some("Attach the image again"));
 
             // An older device, or one that wasn't reached, says why only in
@@ -3340,19 +3349,15 @@ mod tests {
                 Err(DeviceFailure::Failed("connection reset".into()))
             })
             .unwrap_err();
-            assert!(unreached.reason().ends_with(" didn't send it"));
-            assert_eq!(unreached.detail(), Some("connection reset"));
-            assert!(
-                unreached
-                    .preview()
-                    .ends_with(" didn't send it: connection reset.")
+            assert_eq!(
+                unreached.preview(),
+                format!("Can't show {label}. The device didn't send it: connection reset.")
             );
             let unexpected =
                 managed_bytes(&reference, true, |_| Err(DeviceFailure::Unexpected)).unwrap_err();
-            assert!(
-                unexpected
-                    .reason()
-                    .ends_with(" sent a reply this version can't use")
+            assert_eq!(
+                unexpected.full_size(),
+                "Full-size copy unavailable. The device sent a reply this version can't use. Update cagents on the device from its banner or with `cagents device update`."
             );
         });
     }
@@ -3370,7 +3375,17 @@ mod tests {
             full: None,
             error: None,
             unreadable: None,
-            source: None,
+            source: Some(Arc::new(chat::Item {
+                id: "a".into(),
+                role: chat::Role::Assistant,
+                content: ItemContent::Image {
+                    path: "/fixture/a.png".into(),
+                    description: String::new(),
+                    reference: None,
+                },
+                started_at: None,
+                at: None,
+            })),
         };
         let mut gallery = Gallery {
             entries: vec![entry(Some(pixels()))],
@@ -3380,7 +3395,11 @@ mod tests {
             geometry: Default::default(),
             transcript: None,
             from_transcript: false,
-            origin: None,
+            origin: Some(Origin {
+                root: "/fixture".into(),
+                child: false,
+                device: None,
+            }),
             serial: 0,
             reading: None,
             reload: None,

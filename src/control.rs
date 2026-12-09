@@ -3387,13 +3387,15 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
-    /// The device's stored image, or why its store has none; `None` from a
-    /// daemon that predates the question.
+    /// A part of the device's stored image, or why its store has none;
+    /// `None` from a daemon that predates the question.
     pub fn read_image_asset(
         &mut self,
         request: crate::device_service::stored_image::Request,
-    ) -> Result<Option<Result<Vec<u8>, crate::chat::attachment_assets::ReadError>>, ControlError>
-    {
+    ) -> Result<
+        Option<<crate::device_service::stored_image::Request as crate::terminal_ipc::named::Operation>::Reply>,
+        ControlError,
+    >{
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 

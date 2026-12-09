@@ -643,7 +643,7 @@ pub fn remove(
 fn storage_error(error: impl std::fmt::Display) -> String {
     format!("Image storage: {error}")
 }
-fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 

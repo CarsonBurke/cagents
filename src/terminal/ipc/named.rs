@@ -897,15 +897,16 @@ mod tests {
                 sha256: "ab".into(),
                 extension: "png".into(),
             },
+            offset: 300,
         };
-        // Its refusal names which, in the order `ReadErrorKind` declares.
+        // A refusal names which, in the order `ReadErrorKind` declares; a
+        // part of the image is `Ok`, before it.
         let refusal: ReadError = serde_json::from_value(serde_json::json!({
             "kind": ReadErrorKind::TooLarge { limit: 300 },
             "message": "Image 3 is too large.",
         }))
         .unwrap();
-        let replies: [(&str, Result<Vec<u8>, ReadError>); 2] =
-            [("response", Ok(vec![1, 2, 3])), ("refusal", Err(refusal))];
+        let replies: [(&str, <Request as Operation>::Reply); 1] = [("response", Err(refusal))];
         let mut exchange = vec![(
             "request",
             NamedEnvelope::new(version, 41, proof.clone(), feature, &request).unwrap(),
