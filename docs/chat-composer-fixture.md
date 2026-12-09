@@ -380,7 +380,9 @@ question, stays open until the app answers it or the turn settles. To hold
 the replay while the request is open, follow it with `_sleep` or `_await`.
 A Stop withdraws each request still waiting in the active turn with a
 `control_cancel_request` before answering the interrupt, as Claude Code
-2.1.296 does.
+2.1.296 does. Send now with a queued message also withdraws waiting
+requests before replying `stopped`, as observed in Claude Code 2.1.325.
+A `nothing_waiting` reply leaves the requests open.
 
 A Stop on an agent the frames started answers as Claude Code 2.1.296 does
 for an agent that already sent its notice and is waiting on its own

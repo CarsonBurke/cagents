@@ -925,8 +925,16 @@ handle_control() {
         [ "$(printf '%s' "$frame" | jq -r '.request.send_now // false')" = true ]; then
         subtype=send_now
         answer=$send_now_answer
-        if [ "$compacting" = 1 ]; then answer=delivering; fi
-        if [ "$busy" = false ] || [ "${#queued_frames[@]}" -eq 0 ]; then answer=nothing_waiting; fi
+        if [ "$busy" = false ] || [ "${#queued_frames[@]}" -eq 0 ]; then
+            answer=nothing_waiting
+        elif [ "$compacting" = 1 ]; then
+            answer=delivering
+        elif [ "$answer" != nothing_waiting ] && [ "${#open_controls[@]}" -gt 0 ]; then
+            # Claude Code 2.1.325 stops a turn blocked on a host permission
+            # or question, withdrawing its request before the Send now receipt.
+            cancel_open_controls
+            answer=stopped
+        fi
         metadata=$(printf '%s\n' "${queued_frames[@]}" | jq -sc --arg answer "$answer" \
             '{still_queued: map(select(type == "object") | .uuid), send_now: $answer}')
     elif [ "$subtype" = interrupt ]; then
