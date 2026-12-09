@@ -112,7 +112,6 @@ fn refusal(used: usize, starting: usize, limit: usize) -> String {
 struct Spare {
     id: TerminalId,
     handle: Handle,
-    generation: u64,
     /// A window keeps it in a background tab.
     open: bool,
     finished_at: u64,
@@ -122,14 +121,12 @@ struct Spare {
 
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle;
-    let generation = handle.resident_generation();
     if !can_stop(state, id, record) || record.subscribers.values().any(|&visible| visible) {
         return None;
     }
     Some(Spare {
         id,
         handle: handle.clone(),
-        generation,
         open: !record.subscribers.is_empty(),
         finished_at: handle.finished_at()?,
         agent: None,
