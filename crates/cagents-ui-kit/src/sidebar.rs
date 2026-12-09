@@ -219,6 +219,8 @@ pub struct SidebarModel {
     /// Revisioned so the navigation list can see in one comparison, on every
     /// frame, that no project changed; see [`NavigationCache`].
     pub projects: Revisioned<Vec<SidebarProject>>,
+    /// Model projects waiting for their first successful local checkout read.
+    pub unavailable_projects: Revisioned<Vec<UnavailableProject>>,
     /// Source-control data for the active worktree, and only for it. The panel
     /// shows exactly one worktree, so loading a snapshot per project would read
     /// Git for surfaces nobody is looking at.
@@ -226,6 +228,10 @@ pub struct SidebarModel {
 }
 
 impl SidebarModel {
+    pub fn has_project_rows(&self) -> bool {
+        !self.projects.is_empty() || !self.unavailable_projects.is_empty()
+    }
+
     /// Apply timestamps from successful, persisted worktree creation journals.
     /// Never substitute a commit time or a discovery time for creation.
     pub fn apply_worktree_creation_times<P: AsRef<Path>>(
@@ -320,6 +326,7 @@ impl SidebarModel {
             mode,
             data_state: SidebarDataState::Ready,
             projects: projects.into(),
+            unavailable_projects: Revisioned::default(),
             source_control: None,
             external_editors: Vec::new(),
             file_management: false,
@@ -339,6 +346,7 @@ impl SidebarModel {
             mode,
             data_state: SidebarDataState::Error(message.into()),
             projects: Revisioned::default(),
+            unavailable_projects: Revisioned::default(),
             source_control: None,
             external_editors: Vec::new(),
             file_management: false,
@@ -504,6 +512,13 @@ impl SidebarModel {
             .map(|panel| &panel.key)
             .filter(|key| key.canonical_path == worktree)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableProject {
+    pub name: String,
+    pub repository: PathBuf,
+    pub reason: String,
 }
 
 /// A worktree that is being created, or whose creation ended without one.
@@ -6437,7 +6452,7 @@ pub enum SidebarAction {
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
 pub fn search_is_reachable(model: &SidebarModel, _mode: SidebarMode) -> bool {
-    !model.projects.is_empty()
+    model.has_project_rows()
 }
 
 pub fn search_focus_id() -> Id {
@@ -6533,6 +6548,7 @@ struct NavigationSnapshot {
     /// project is most of what a frame that changes nothing costs in a large
     /// workspace, so an unchanged revision stands in for it.
     projects_revision: u64,
+    unavailable_projects_revision: u64,
     editors: Vec<SidebarEditor>,
     device: Option<String>,
     rows: selection::Selection,
@@ -6566,7 +6582,9 @@ impl NavigationSnapshot {
             #[cfg(test)]
             PROJECT_COMPARISONS.with(|count| count.set(count.get() + 1));
             self.projects == *model.projects
-        }) && self.editors == model.external_editors
+        }) && self.unavailable_projects_revision
+            == Revisioned::revision(&model.unavailable_projects)
+            && self.editors == model.external_editors
             && self.device == model.device
             && self.rows == state.rows
             && self.query == state.query
@@ -6597,6 +6615,7 @@ impl NavigationSnapshot {
         Self {
             projects: (*model.projects).clone(),
             projects_revision: Revisioned::revision(&model.projects),
+            unavailable_projects_revision: Revisioned::revision(&model.unavailable_projects),
             editors: model.external_editors.clone(),
             device: model.device.clone(),
             rows: state.rows.clone(),
@@ -7161,7 +7180,7 @@ fn view_inner<'a>(
     let compact = mode == SidebarMode::Compact;
     let width = effective_width(mode, persisted_width);
     let loading = matches!(&model.data_state, SidebarDataState::Loading);
-    let header_loading = loading && !model.projects.is_empty();
+    let header_loading = loading && model.has_project_rows();
     let mut content = widget::column::with_capacity(7)
         .push(
             widget::container(utilities(
@@ -7206,7 +7225,7 @@ fn view_inner<'a>(
     content = content.push(crate::interaction::hover_region(
         widget::container(
             if let Some(cache) = cache
-                && !model.projects.is_empty()
+                && model.has_project_rows()
                 && !matches!(model.data_state, SidebarDataState::Error(_))
             {
                 cached_projects::view(
@@ -7291,6 +7310,8 @@ fn header<'a>(
             .into(),
         );
         actions.push(checkouts_toggle(state, modal_open, shortcuts));
+    }
+    if model.has_project_rows() {
         let selected = search_toggle_lit(state);
         let search_button: Element<'a, SidebarAction> = crate::ui_controls::icon_button(
             Icon::Search,
@@ -7638,7 +7659,7 @@ fn body<'a>(
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
     match &model.data_state {
-        SidebarDataState::Loading if !model.projects.is_empty() => {
+        SidebarDataState::Loading if model.has_project_rows() => {
             project_list(model, state, compact, modal_open)
         }
         SidebarDataState::Loading => loading(),
@@ -7657,11 +7678,22 @@ fn project_list<'a>(
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
     let projects = filtered_projects(model, state, compact);
+    let query = project_filter_query(state, compact);
+    let unavailable = model
+        .unavailable_projects
+        .iter()
+        .filter(|project| {
+            query.is_empty()
+                || search_score(&fold(&project.name), query.as_ref()).is_some()
+                || search_score(&fold(&project.repository.to_string_lossy()), query.as_ref())
+                    .is_some()
+        })
+        .collect::<Vec<_>>();
     let in_progress = in_progress_rows(model, state, compact);
     let in_progress = (!in_progress.is_empty())
         .then(|| in_progress_section(&in_progress, state, compact, modal_open));
     let sticky_viewport = row_interaction::StickyViewport::default();
-    if projects.is_empty() {
+    if projects.is_empty() && unavailable.is_empty() {
         let searching = (!compact || state.controls_expanded) && !state.query.trim().is_empty();
         return project_scroll(
             match in_progress {
@@ -7717,6 +7749,19 @@ fn project_list<'a>(
         !modal_open && !compact,
         sticky_viewport.clone(),
     );
+    if !unavailable.is_empty() {
+        column = widget::column::with_children(
+            std::iter::once(column)
+                .chain(
+                    unavailable
+                        .into_iter()
+                        .map(|project| unavailable_project(project, compact)),
+                )
+                .collect::<Vec<_>>(),
+        )
+        .spacing(if compact { space::XS } else { space::S })
+        .into();
+    }
     // Under the pointer, the control neither comes nor goes: it would move
     // the In progress rows below it.
     if state
@@ -8482,6 +8527,43 @@ fn unreachable_project<'a>(
     // row pins its header or not, and an ungrouped row would put the drag
     // origin over the reason and the retry once it scrolled past the top.
     RowInteraction::group(header, details.into(), sticky_viewport)
+}
+
+fn unavailable_project(
+    project: &UnavailableProject,
+    compact: bool,
+) -> Element<'static, SidebarAction> {
+    let grid = RowGrid::project(compact);
+    let description = format!("{} is unavailable. {}", project.name, project.reason);
+    let content = if compact {
+        let (initials, color) = project_identity(&project.name);
+        grid.rail(
+            rail::project_chip(None, initials, color, true),
+            rail::Badges::warning(),
+        )
+    } else {
+        let label = crate::ui_controls::fade_text(project.name.clone())
+            .class(theme::Text::Custom(design::muted_text))
+            .width(Length::Fill);
+        grid.content(
+            toned_icon(Icon::Warning, BadgeTone::Neutral),
+            Some(label.into()),
+            None,
+        )
+    };
+    let row = grid.control(content, false).name(description.clone());
+    let row = grid.mount(crate::interaction::tooltip(row, description));
+    if compact {
+        return row;
+    }
+    widget::column::with_children(vec![
+        row,
+        design::caption(project.reason.clone())
+            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+    ])
+    .width(Length::Fill)
+    .into()
 }
 
 fn worktree_group_focus_id(project: ProjectId) -> widget::Id {
@@ -15288,16 +15370,20 @@ pub fn visible_selection_rows(
 /// A compact query applies only while its search popover is available.
 /// Closing the controls clears the query anyway; this keeps a query restored
 /// from an older saved view from filtering the rail invisibly.
+fn project_filter_query(state: &SidebarState, compact: bool) -> Box<str> {
+    if compact && !state.controls_expanded {
+        fold("")
+    } else {
+        fold(state.query.trim())
+    }
+}
+
 fn filtered_projects<'a>(
     model: &'a SidebarModel,
     state: &'a SidebarState,
     compact: bool,
 ) -> Vec<FilteredProject<'a>> {
-    let query = if compact && !state.controls_expanded {
-        fold("")
-    } else {
-        fold(state.query.trim())
-    };
+    let query = project_filter_query(state, compact);
     let mut filtered: Vec<_> = model
         .projects
         .iter()

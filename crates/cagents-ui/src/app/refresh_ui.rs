@@ -630,6 +630,7 @@ impl Cagents {
         }
 
         include(self.refresh_ui.git.fallback_refresh_deadline(now));
+        include(self.shared_project_recovery.retry_deadline());
 
         include(self.project_refresh_deadline(now, false));
         deadline
@@ -852,10 +853,8 @@ impl Cagents {
                     self.project_load_task(repository, Some(id), false, Some(kind))
                 });
         }
-        let mut tasks = Vec::new();
-        if regained_focus && !self.shared_repository_retries.is_empty() {
-            tasks.push(self.reconcile_workspace_model());
-        }
+        let now = Instant::now();
+        let mut tasks = vec![self.retry_shared_checkouts(now, regained_focus)];
         tasks.push(self.git_fallback_tick());
         tasks.push(self.commit_terminal_handoffs());
         for (&card, runtime) in &mut self.cards {
@@ -876,7 +875,6 @@ impl Cagents {
         {
             tasks.push(self.reload_source_control(&key));
         }
-        let now = Instant::now();
         let browsers = self
             .cards
             .iter()
@@ -977,26 +975,43 @@ impl Cagents {
                 )
                 .collect::<Vec<_>>()
         });
+        let shared = self
+            .shared_project_recovery
+            .reserve_read(project_id)
+            .map(|request| (path.clone(), request));
+        // Shared adoption publishes the local checkout even when GitHub is
+        // slow. The ordinary focused refresh reads its pull requests later.
+        let read_github = shared.is_none();
         cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                load_project(&path, Some(project_id), cancellation, |canonical| {
-                    kind.or_else(|| {
+            let read_cancel = cancellation.clone();
+            let read = move || {
+                load_project(
+                    &path,
+                    Some(project_id),
+                    read_cancel,
+                    read_github,
+                    kind,
+                    |canonical| {
                         known?.into_iter().find_map(|(id, repository, kind)| {
                             (id == Some(project_id) || repository.as_path() == canonical)
                                 .then_some(kind)
                         })
-                    })
-                })
-            })
-            .await
-            .map_err(|error| format!("repository loader join failed: {error}"))
-            .and_then(|result| result)
-            .map(Box::new);
+                    },
+                )
+            };
+            let result = if let Some((path, request)) = shared {
+                request.run(path, kind, cancellation, read).await
+            } else {
+                tokio::task::spawn_blocking(read)
+                    .await
+                    .map_err(|error| format!("repository loader join failed: {error}"))
+                    .and_then(|result| result)
+            };
             Message::RepositoryLoaded {
                 open_cards,
                 project_id,
                 generation,
-                result,
+                result: result.map(Box::new),
             }
         })
     }

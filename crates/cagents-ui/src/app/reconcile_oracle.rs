@@ -48,8 +48,8 @@ struct Snapshot {
 impl Snapshot {
     fn capture(app: &Cagents) -> Self {
         let mut opens = app
-            .shared_repositories_in_flight
-            .iter()
+            .shared_project_recovery
+            .loading_paths()
             .chain(&app.device_ui.repositories_read)
             .cloned()
             .collect::<Vec<_>>();

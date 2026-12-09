@@ -921,12 +921,12 @@ impl Cagents {
         repository: &Path,
         removed: &[ChannelId],
     ) -> Task<Message> {
+        self.forget_shared_checkout(repository);
         if self.project_ui.is_reopening(repository) {
             return Task::none();
         }
         self.project_ui.removing.remove(repository);
         self.project_ui.remove_requests.remove(repository);
-        self.shared_repository_retries.remove(repository);
         let confirmed_here = self.project_ui.confirmed_local_channels.remove(repository);
         let started = self.project_ui.closed.insert(repository.to_path_buf());
         let Some(project) = self
@@ -4114,7 +4114,9 @@ pub(in crate::app) mod tests {
                 directory.path(),
                 Some(project),
                 CancellationToken::new(),
-                |_| Some(ProjectKind::Folder),
+                true,
+                Some(ProjectKind::Folder),
+                |_| None,
             )
             .unwrap();
             loaded.github = avatar_availability("octocat", "repo");

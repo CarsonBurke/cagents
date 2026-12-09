@@ -2180,9 +2180,14 @@ fn passive_folder_loads_rebind_cached_attention_without_navigation_or_losing_exp
     };
 
     fn passive_load(app: &mut Cagents, directory: &Path) -> ProjectId {
-        let loaded = load_project(directory, None, CancellationToken::default(), |_| {
-            Some(ProjectKind::Folder)
-        })
+        let loaded = load_project(
+            directory,
+            None,
+            CancellationToken::default(),
+            true,
+            None,
+            |_| Some(ProjectKind::Folder),
+        )
         .unwrap();
         assert!(loaded.worktrees.is_empty());
         let project = loaded.project.id;
