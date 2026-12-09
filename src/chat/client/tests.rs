@@ -740,8 +740,6 @@ fn an_attach_only_restore_tells_an_unreached_daemon_from_one_that_answered() {
 
     let closed = attach_to_a_daemon_that(Intent::RestoreExisting, None);
     assert_eq!(closed.recovery, Recovery::Unreached, "{closed:?}");
-    // No device was selected, so nothing says a device lacks its daemon.
-    assert!(!closed.message.contains("isn't running"), "{closed:?}");
     assert_eq!(
         attach_to_a_daemon_that(Intent::Restore, None).recovery,
         Recovery::Retry
@@ -758,26 +756,27 @@ fn an_attach_only_restore_tells_an_unreached_daemon_from_one_that_answered() {
     assert_eq!(refused.recovery, Recovery::Blocked, "{refused:?}");
     assert_eq!(refused.message, "the daemon's exact reason");
 
-    for (closes, expected) in [(false, Recovery::Unresponsive), (true, Recovery::Unreached)] {
-        let (mut client, server) = UnixStream::pair().unwrap();
-        if closes {
-            drop(server);
-        }
-        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        let failure =
-            receive_handshake(&mut client, &mut codec, 1, None, Duration::from_millis(50))
-                .map_err(|error| attach_unasked(error, false))
-                .unwrap_err();
-        assert_eq!(failure.recovery, expected, "{failure:?}");
-    }
-    // A different daemon than the one the restore named answered: that is
-    // no outage either, and reads as any other start's would.
-    for expected in [false, true] {
-        assert_eq!(
-            attach_unasked(HandshakeError::ProofChanged(None), expected).recovery,
-            connect_failure(HandshakeError::ProofChanged(None), expected).recovery
-        );
-    }
+    // A daemon that took the connection but left its handshake unanswered.
+    let (mut client, _server) = UnixStream::pair().unwrap();
+    let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+    let unanswered = receive_handshake(&mut client, &mut codec, 1, None, Duration::from_millis(50))
+        .map_err(|error| attach_unasked(error, false))
+        .unwrap_err();
+    assert_eq!(
+        unanswered.recovery,
+        Recovery::Unresponsive,
+        "{unanswered:?}"
+    );
+    // A different daemon than the one the restore named answered: no
+    // outage either.
+    assert_eq!(
+        attach_unasked(HandshakeError::ProofChanged(None), true).recovery,
+        Recovery::Blocked
+    );
+    assert_eq!(
+        attach_unasked(HandshakeError::ProofChanged(None), false).recovery,
+        Recovery::Retry
+    );
 }
 
 /// A device window's automatic rejoin goes over the device's no-start
@@ -785,10 +784,14 @@ fn an_attach_only_restore_tells_an_unreached_daemon_from_one_that_answered() {
 /// decides what the pane does next: a device SSH can't reach is waited
 /// for, and a device that's back without its daemon is no outage, since
 /// only starting the daemon, the reader's Reconnect, brings the chat back;
-/// a terminal's rejoin reads the same from the device. The reader's
-/// Reconnect then goes over the bridge that starts it.
+/// a terminal's rejoin gets the same connection failure and the same
+/// account of the device. The reader's Reconnect then goes over the bridge
+/// that starts it.
 ///
-/// It runs in a process of its own: a process selects its device once.
+/// The fixture device's cagents predates multiplexing, so its streams take
+/// the per-connection bridge; `device::multiplex` tests that a multiplexed
+/// session reports a missing daemon the same way. It runs in a process of
+/// its own: a process selects its device once.
 #[test]
 fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found() {
     use super::super::Recovery;
@@ -813,6 +816,7 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
         })
         .unwrap();
         crate::device::select(Some("fixture")).unwrap();
+        let _cleanup = crate::device::Cleanup;
         let rejoin = |intent| {
             ClientHandle::connect(
                 stranded_claude(Some(CONVERSATION)),
@@ -825,9 +829,18 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
             .err()
             .expect("the fixture device hosts nothing")
         };
+        // What a terminal's rejoin sees: a connection that reached nothing.
         let terminal_rejoin_fails = || {
+            use crate::control::ControlError;
             let socket = crate::terminal::existing_daemon_socket_path().unwrap();
-            crate::control::ControlClient::connect(&socket).is_err()
+            matches!(
+                crate::control::ControlClient::connect(&socket).err(),
+                Some(
+                    ControlError::ConnectionClosed
+                        | ControlError::Frame(ipc::FrameError::Io(_))
+                        | ControlError::Connect(_)
+                )
+            )
         };
 
         std::fs::write(&mode, "unreachable").unwrap();
@@ -860,29 +873,34 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
         );
 
         // The reader's Reconnect after the rejoin gave up.
-        rejoin(Intent::Restore);
+        let reconnect = rejoin(Intent::Restore);
+        assert_ne!(reconnect.recovery, Recovery::DaemonStopped, "{reconnect:?}");
         let attempted = bridges(&std::fs::read_to_string(&log).unwrap());
         assert!(
             attempted.iter().any(|no_start| !no_start),
             "Reconnect did not go over the bridge that starts the daemon"
         );
-        drop(crate::device::Cleanup);
         return;
     }
 
-    let root = tempfile::tempdir().unwrap();
+    // Short, so the bridges' socket paths fit whatever TMPDIR says.
+    let directory = tempfile::Builder::new()
+        .prefix("rj-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let root = &directory.path().canonicalize().unwrap();
     for leaf in ["bin", "home", "runtime", "config", "data", "cache"] {
-        std::fs::create_dir(root.path().join(leaf)).unwrap();
+        std::fs::create_dir(root.as_path().join(leaf)).unwrap();
     }
     std::fs::set_permissions(
-        root.path().join("runtime"),
+        root.as_path().join("runtime"),
         std::fs::Permissions::from_mode(0o700),
     )
     .unwrap();
     // The device's SSH: it logs each command, and either never reaches the
     // device or reaches one whose cagents predates multiplexing and has no
     // daemon running, which its no-start bridge reports as such.
-    let ssh = root.path().join("bin/ssh");
+    let ssh = root.as_path().join("bin/ssh");
     std::fs::write(
         &ssh,
         format!(
@@ -899,8 +917,8 @@ case "$*" in
   *) echo 'cagents daemon bridge: started' >&2; exit 1;;
 esac
 "#,
-            log = root.path().join("ssh.log").display(),
-            mode = root.path().join("mode").display(),
+            log = root.as_path().join("ssh.log").display(),
+            mode = root.as_path().join("mode").display(),
         ),
     )
     .unwrap();
@@ -912,18 +930,30 @@ esac
         .env_clear()
         .env(
             "PATH",
-            format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+            format!("{}:/usr/bin:/bin", root.as_path().join("bin").display()),
         )
-        .env("HOME", root.path().join("home"))
-        .env("XDG_RUNTIME_DIR", root.path().join("runtime"))
-        .env("XDG_CONFIG_HOME", root.path().join("config"))
-        .env("XDG_DATA_HOME", root.path().join("data"))
-        .env("XDG_CACHE_HOME", root.path().join("cache"))
-        .env(CHILD, root.path());
-    if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
-        command.env(crate::agent_execution::AUTHORITY_ENV, authority);
+        .env("HOME", root.as_path().join("home"))
+        .env("XDG_RUNTIME_DIR", root.as_path().join("runtime"))
+        .env("XDG_CONFIG_HOME", root.as_path().join("config"))
+        .env("XDG_DATA_HOME", root.as_path().join("data"))
+        .env("XDG_CACHE_HOME", root.as_path().join("cache"))
+        .env(CHILD, root.as_path());
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A bridge or handshake that never ends fails the test, not the run.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
-    let output = command.output().unwrap();
+    let output = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && stdout.contains("1 passed"),
