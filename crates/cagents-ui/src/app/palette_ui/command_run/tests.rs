@@ -554,3 +554,108 @@ fn tab_steps_the_selection_that_enter_answers_instead_of_moving_focus() {
     drop(app.update(Message::Palette(super::super::Action::Close)));
     assert!(app.core.keyboard_nav(), "the reader's choice is restored");
 }
+
+/// The palette's accessibility tree as the window publishes it.
+fn palette_accessibility(app: &Cagents) -> iced_accessibility::A11yTree {
+    use iced::advanced::{Layout, layout, widget::Tree};
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = app.palette_surface().expect("the palette is open");
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, 1600.0)),
+    );
+    element
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable)
+}
+
+/// The search field keeps keyboard focus while the keys move the highlight,
+/// so it names the highlighted result to a screen reader: an editable combo
+/// box over the results' list box, whose active descendant is that result,
+/// the one option marked selected.
+#[test]
+fn the_field_names_the_highlighted_result_to_assistive_technologies() {
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let triage = summary("Triage", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone(), triage.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    let row = |id| NodeId::from(A11yId::from(EntryIdentity::SavedCommand(id).widget_id()));
+    let check = |app: &Cagents, highlighted: Uuid, other: Uuid| {
+        let tree = palette_accessibility(app);
+        let nodes: Vec<_> = tree.root().iter().chain(tree.children()).collect();
+        let by_id = |id: NodeId| {
+            let id = A11yId::from(id);
+            nodes
+                .iter()
+                .find(|node| IdEq::eq(node.id(), &id))
+                .map(|node| node.node())
+                .expect("the node is in the tree")
+        };
+        let field = nodes
+            .iter()
+            .map(|node| node.node())
+            .find(|node| node.role() == Role::EditableComboBox)
+            .expect("the search field reads as a combo box");
+        assert_eq!(field.active_descendant(), Some(row(highlighted)));
+        assert_eq!(field.is_expanded(), Some(true));
+        let [list] = field.controls() else {
+            panic!("the field controls one list: {:?}", field.controls());
+        };
+        let list = by_id(*list);
+        assert_eq!(list.role(), Role::ListBox);
+        assert!(list.children().contains(&row(highlighted)));
+        let highlighted = by_id(row(highlighted));
+        assert_eq!(highlighted.role(), Role::ListBoxOption);
+        assert_eq!(highlighted.is_selected(), Some(true));
+        assert_eq!(by_id(row(other)).is_selected(), Some(false));
+    };
+    assert_eq!(app.selected_saved_command(), Some(tidy.id));
+    // The row's ID, asked for apart from the view, names the node the view
+    // built: every snapshot names the same one, so a rebuild announces
+    // nothing new.
+    check(&app, tidy.id, triage.id);
+    let tab = crate::app::tests::KeyPress::named(keyboard::key::Named::Tab)
+        .code(keyboard::key::Code::Tab)
+        .event();
+    press_in_palette(&mut app, widget::Id::new("palette.query"), tab);
+    assert_eq!(app.selected_saved_command(), Some(triage.id));
+    check(&app, triage.id, tidy.id);
+}
+
+/// A row an assistive technology focused answers Shift+Enter as the field
+/// does: its saved command opens for editing instead of running.
+#[test]
+fn shift_enter_on_a_focused_row_edits_its_command_instead_of_running_it() {
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let triage = summary("Triage", Accepts::Nothing, None);
+    let mut app = app_with(vec![tidy.clone(), triage.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    press_in_palette(
+        &mut app,
+        EntryIdentity::SavedCommand(triage.id).widget_id(),
+        enter_press(keyboard::Modifiers::SHIFT),
+    );
+    assert!(app.palette.command_run.is_none(), "nothing ran");
+    assert!(app.commands.shown(), "the Commands view opens");
+    assert_eq!(
+        app.commands.pane.open_command(),
+        Some(triage.id),
+        "on the focused row's command, not the highlighted one"
+    );
+
+    // Enter alone on the row still runs that row's command.
+    let mut app = app_with(vec![tidy.clone(), triage.clone()]);
+    drop(app.update(Message::Palette(super::super::Action::OpenCommands)));
+    press_in_palette(
+        &mut app,
+        EntryIdentity::SavedCommand(triage.id).widget_id(),
+        enter_press(keyboard::Modifiers::empty()),
+    );
+    assert_eq!(flow(&app).command.id, triage.id);
+}

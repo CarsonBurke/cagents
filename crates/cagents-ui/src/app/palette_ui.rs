@@ -197,8 +197,10 @@ enum EntryIdentity {
 }
 
 impl EntryIdentity {
+    /// The row's button, the same node in every snapshot: the search
+    /// field names the highlighted one as its active descendant.
     fn widget_id(&self) -> widget::Id {
-        widget::Id::new(format!("palette.row.{self:?}"))
+        crate::ui_controls::listbox::option_id(format!("palette.row.{self:?}"))
     }
 
     fn capture(message: &Message) -> Option<Self> {
@@ -272,6 +274,11 @@ const ROW_HEIGHT: f32 = 40.0;
 const PALETTE_WIDTH: f32 = 560.0;
 const RECORDER_WIDTH: f32 = 480.0;
 const ROW_SPACING: f32 = space::XXS;
+
+/// The results' list box, which the search field controls.
+fn results_id() -> widget::Id {
+    crate::ui_controls::listbox::option_id("palette.results")
+}
 const REASSIGN_BUTTON: &str = "palette.recording.reassign";
 
 fn palette_query(query: &str) -> (Option<char>, &str) {
@@ -1658,22 +1665,10 @@ impl Cagents {
             return self.command_run_surface();
         }
         let query = self.palette.query.as_ref()?;
-        let input = crate::ui_controls::field::search(
-            if self.palette.move_pane.is_some() && self.palette.move_elsewhere {
-                "Move pane to another project's channel…"
-            } else if self.palette.move_pane.is_some() {
-                "Move pane to channel…"
-            } else {
-                "Search everything: / commands, > actions, @ panes, # workspaces"
-            },
-            query,
-        )
-        .id(widget::Id::new("palette.query"))
-        .on_input(|query| Message::Palette(Action::Query(query)))
-        .on_submit(|_| Message::Palette(Action::QueryEntered));
         let selected = self.selected_palette_index();
         let moving = self.palette.move_pane.is_some();
         let (_, needle) = palette_mode_query(query, moving);
+        let mut highlighted = None;
         let rows: Vec<Element<'_, Message>> = self
             .palette
             .results()
@@ -1699,14 +1694,19 @@ impl Cagents {
                 ])
                 .spacing(space::M)
                 .align_y(Alignment::Center);
-                let button = widget::button::custom(
+                let id = identity.widget_id();
+                let is_selected = selected == Some(index);
+                if is_selected {
+                    highlighted = Some(id.clone());
+                }
+                let button: Element<'_, Message> = widget::button::custom(
                     widget::container(row)
                         .height(Length::Fill)
                         .align_y(Alignment::Center),
                 )
-                .id(identity.widget_id())
+                .id(id)
                 .name(label)
-                .class(palette_row_style(selected == Some(index)))
+                .class(palette_row_style(is_selected))
                 // A row's highlight spans the search field's width and its
                 // label starts on the field's text column, past the column
                 // the field's glyph takes, while its shortcut ends the row's
@@ -1721,9 +1721,39 @@ impl Cagents {
                     Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
                 }))
                 .into();
-                Some(row::owned(identity, button))
+                // Shift+Enter on a row an assistive technology focused edits
+                // its saved command, as it does from the field.
+                let edit = match &entry.message {
+                    Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
+                        Some(Message::Palette(Action::SavedCommand(
+                            command_run::Action::EditCommand(*id),
+                        )))
+                    }
+                    _ => None,
+                };
+                Some(row::owned(
+                    identity,
+                    crate::ui_controls::listbox::option(button, is_selected),
+                    edit,
+                ))
             })
             .collect();
+        let input = crate::ui_controls::field::search(
+            if self.palette.move_pane.is_some() && self.palette.move_elsewhere {
+                "Move pane to another project's channel…"
+            } else if self.palette.move_pane.is_some() {
+                "Move pane to channel…"
+            } else {
+                "Search everything: / commands, > actions, @ panes, # workspaces"
+            },
+            query,
+        )
+        .id(widget::Id::new("palette.query"))
+        .on_input(|query| Message::Palette(Action::Query(query)))
+        .on_submit(|_| Message::Palette(Action::QueryEntered))
+        // Focus stays in the field while the keys move the highlight, so
+        // the field names the highlighted result to a screen reader.
+        .combobox(results_id(), highlighted);
         let mut rows = rows;
         let caption = |text: String| -> Element<'_, Message> {
             widget::container(design::caption(text))
@@ -1738,7 +1768,13 @@ impl Cagents {
         if let Some(status) = self.command_catalog_caption(query) {
             rows.insert(0, caption(status));
         }
-        let rows = widget::column::with_children(rows);
+        let rows = crate::ui_controls::listbox::listbox(
+            widget::column::with_children(rows)
+                .spacing(ROW_SPACING)
+                .padding(design::list::scroll_padding(0.0)),
+            results_id(),
+            "Results",
+        );
         Some(
             widget::container(
                 // The field and the rows share the list grid: one edge for the
@@ -1749,12 +1785,9 @@ impl Cagents {
                         .padding(design::list::edge_padding(0.0, 0.0))
                         .into(),
                     widget::container(crate::interaction::overflow_fade_y(
-                        widget::scrollable(
-                            rows.spacing(ROW_SPACING)
-                                .padding(design::list::scroll_padding(0.0)),
-                        )
-                        .id(widget::Id::new("palette.commands"))
-                        .height(Length::Shrink),
+                        widget::scrollable(rows)
+                            .id(widget::Id::new("palette.commands"))
+                            .height(Length::Shrink),
                         design::component_base,
                     ))
                     .max_height(360)
@@ -3450,7 +3483,7 @@ mod tests {
                 .chain(tree.children())
                 .find(|node| iced_accessibility::IdEq::eq(node.id(), &expected))
                 .expect("actual result button remains accessible");
-            assert_eq!(node.node().role(), Role::Button);
+            assert_eq!(node.node().role(), Role::ListBoxOption);
             assert!(node.node().supports_action(A11yAction::Click));
             assert!(node.node().supports_action(A11yAction::Focus));
             assert!(

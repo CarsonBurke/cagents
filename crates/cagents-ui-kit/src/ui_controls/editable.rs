@@ -28,6 +28,14 @@ pub struct TextInput<'a, Message> {
     private: bool,
     on_input: Option<Rc<dyn Fn(String) -> Message + 'a>>,
     on_focus: Option<Message>,
+    combobox: Option<Combobox>,
+}
+
+/// What a picker's search field says of the results it filters: see
+/// [`TextInput::combobox`].
+struct Combobox {
+    listbox: Id,
+    active: Option<Id>,
 }
 
 struct State {
@@ -80,7 +88,17 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
             private: false,
             on_input: None,
             on_focus: None,
+            combobox: None,
         }
+    }
+    /// The search field of a picker that keeps keyboard focus while its
+    /// keys move a highlight through the results in `listbox`: it reads as
+    /// an editable combo box whose active descendant is `active`, the
+    /// highlighted result's control, so a screen reader announces each
+    /// result the highlight moves to. See [`super::listbox`].
+    pub fn combobox(mut self, listbox: Id, active: Option<Id>) -> Self {
+        self.combobox = Some(Combobox { listbox, active });
+        self
     }
     pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
         self.name = name.into();
@@ -361,9 +379,18 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
             .downcast_ref::<widget::text_input::State>();
         let mut node = Node::new(if self.secret {
             Role::PasswordInput
+        } else if self.combobox.is_some() {
+            Role::EditableComboBox
         } else {
             Role::TextInput
         });
+        if let Some(Combobox { listbox, active }) = &self.combobox {
+            node.set_expanded(true);
+            node.set_controls(vec![A11yId::from(listbox.clone()).into()]);
+            if let Some(active) = active {
+                node.set_active_descendant(A11yId::from(active.clone()).into());
+            }
+        }
         node.set_label(self.name.as_ref());
         node.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
         if self.on_input.is_none() {

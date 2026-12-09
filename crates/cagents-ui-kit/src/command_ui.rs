@@ -484,6 +484,15 @@ impl State {
         }
     }
 
+    /// The command whose page is open or being read, if one is.
+    pub fn open_command(&self) -> Option<Uuid> {
+        match &self.open {
+            Open::Reading(id) => Some(*id),
+            Open::Command(command) => Some(command.id),
+            _ => None,
+        }
+    }
+
     pub fn has_draft(&self) -> bool {
         self.draft.as_ref().is_some_and(Draft::dirty)
     }
