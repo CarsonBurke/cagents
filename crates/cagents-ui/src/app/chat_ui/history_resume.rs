@@ -213,7 +213,7 @@ impl Cagents {
                 format!("Could not save Resume in this pane: {error}"),
             );
         } else if still_current {
-            return self.start_chat_with_upgrade(
+            return self.start_chat_with_admission(
                 target.card,
                 checkpoint.source,
                 chat::Intent::Start,
