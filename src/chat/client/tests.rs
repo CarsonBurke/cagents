@@ -5,7 +5,7 @@ fn read_existing_only_request(server: &mut UnixStream) -> ClientEnvelope {
     use ipc::named::{Frame, ResolveExistingChat};
 
     match FrameCodec::new(ipc::MAX_FRAME_BYTES)
-        .read_decoding(server, Frame::decode)
+        .read_decoding(server, Frame::<ClientEnvelope>::decode)
         .unwrap()
         .unwrap()
     {

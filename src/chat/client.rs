@@ -1937,13 +1937,12 @@ fn read_named_chat_reply<R: ipc::named::Operation>(
         Frame::Named(reply)
             if reply.capability() == Some(R::CAPABILITY) && reply.request_id == request_id =>
         {
+            let response = response(reply.decode_payload()?);
             Ok(ServerEnvelope {
                 version: reply.version,
                 request_id: Some(reply.request_id),
                 proof: reply.proof,
-                message: ServerMessage::Response {
-                    response: response(reply.decode_payload()?),
-                },
+                message: ServerMessage::Response { response },
             })
         }
         // The normal attach loop handles early chat updates and a correlated
