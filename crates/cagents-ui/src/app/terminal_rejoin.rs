@@ -125,14 +125,17 @@ impl Cagents {
 
     /// Whether `card`'s pane, in a device window, waits for the device to
     /// come back rather than offering Retry: it lost its connection while
-    /// nothing answers, or is rejoining meanwhile. A fenced pane never
-    /// rejoins, so its pane and tab say it is unavailable instead.
+    /// the window's banner says nothing answers, or is rejoining meanwhile.
+    /// A pane whose own rejoin found nothing to reach before the banner did
+    /// keeps its card until the banner appears, rather than naming an outage
+    /// nothing else on screen confirms. A fenced pane never rejoins, so its
+    /// pane and tab say it is unavailable instead.
     pub(super) fn terminal_waits_to_rejoin(&self, card: CardId) -> bool {
         if !self.terminal_rejoins_on_a_device() || self.shared_views.quarantined.contains(&card) {
             return false;
         }
         let rejoins = &self.rejoining_terminals;
-        let away = self.daemon_out_of_reach() || rejoins.unreached.contains(&card);
+        let away = self.daemon_out_of_reach();
         if rejoins.in_flight.contains(&card) || rejoins.queued.contains(&card) {
             return away;
         }
@@ -739,6 +742,33 @@ mod tests {
         // of the new outage.
         app.forget_terminal_rejoin(card);
         assert!(app.terminal_rejoin_found_no_daemon(card).is_none());
+        assert!(app.terminal_waits_to_rejoin(card));
+    }
+
+    /// A rejoin can find the device unreachable before the window's banner
+    /// says so, as just after a wake (#7245). The pane keeps its card until
+    /// the banner appears, rather than naming an outage nothing else on
+    /// screen confirms, and still looks again later.
+    #[test]
+    fn a_pane_waits_on_the_device_only_once_the_banner_says_it_is_away() {
+        let (mut app, card, peer) = fixture();
+        app.rejoining_terminals.device_window = true;
+        let (session, _) = lose(&mut app, card, &peer);
+        drop(app.update(Message::ComputerWoke(Duration::from_secs(3600))));
+        let due = app.rejoining_terminals.due.expect("a look shortly");
+        drop(app.update(Message::TerminalRejoinDue(due)));
+        assert!(app.rejoining_terminals.in_flight.contains(&card));
+        assert!(!app.terminal_waits_to_rejoin(card), "no banner yet");
+        refuse(
+            &mut app,
+            card,
+            &session,
+            Refused::Unreached("fixture: nothing answered".into()),
+        );
+        assert!(!app.terminal_waits_to_rejoin(card), "no banner yet");
+        assert!(app.rejoining_terminals.due.is_some(), "asked again later");
+
+        unreachable(&mut app);
         assert!(app.terminal_waits_to_rejoin(card));
     }
 

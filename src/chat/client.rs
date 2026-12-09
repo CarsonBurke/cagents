@@ -2166,7 +2166,7 @@ fn restore(
         // Read-only restoration must not start a provider, nor turn a typed
         // permanent refusal into permission to repeat the same request.
         return Err(refusal.unwrap_or_else(|| StartFailure::retry(
-            "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; continue it from this pane when you're ready.",
+            "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; Reconnect continues it.",
         )));
     }
     if matches!(

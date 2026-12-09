@@ -232,41 +232,61 @@ impl Runtime {
         if self.disconnected || !self.connected() {
             // The window is trying the connection again by itself (see
             // `reattach`); the button only saves the wait.
-            let reattaching = self.disconnected && self.reattaching;
-            if reattaching && self.out_of_reach {
+            let rejoin = if self.disconnected {
+                self.rejoin
+            } else {
+                reattach::Rejoin::Left
+            };
+            match rejoin {
                 // The window's banner says once what cannot be reached, and
                 // pressing anything here could only fail the same way. The
                 // pane rejoins by itself once it is back.
-                return Stopped {
-                    guidance: match crate::device::selected() {
-                        Some(device) => format!(
-                            "This chat reconnects once {} is back. {provider} may still be working there, and your draft is kept.",
-                            device.name
+                reattach::Rejoin::OutOfReach => {
+                    return Stopped {
+                        guidance: match crate::device::selected() {
+                            Some(device) => format!(
+                                "This chat reconnects once {} is back. {provider} may still be working there, and your draft is kept.",
+                                device.name
+                            ),
+                            None => {
+                                "This chat reconnects once the cagents daemon answers again. Your draft is kept."
+                                    .to_owned()
+                            }
+                        },
+                        primary: None,
+                        secondary: None,
+                        primary_labels: &[],
+                    };
+                }
+                // What it waited for answers again, and its attempt is
+                // already on its way: a press would only make the same one.
+                reattach::Rejoin::Returning => {
+                    return Stopped {
+                        guidance: format!(
+                            "Reconnecting to this chat. {provider} may still be working, and your draft is kept."
                         ),
-                        None => {
-                            "This chat reconnects once the cagents daemon answers again. Your draft is kept."
-                                .to_owned()
-                        }
-                    },
-                    primary: None,
-                    secondary: None,
-                    primary_labels: &[],
-                };
-            }
-            if self.daemon_stopped {
+                        primary: None,
+                        secondary: None,
+                        primary_labels: &[],
+                    };
+                }
                 // Attaching again would find no daemon either; Reconnect is
                 // the reader's go-ahead to start one there.
-                let device = crate::device::selected()
-                    .map_or_else(|| "The device".to_owned(), |device| device.name.clone());
-                return Stopped {
-                    guidance: format!(
-                        "{device} is back, but cagents isn't running there, so this chat couldn't rejoin. Reconnect starts cagents on {device} and opens this chat again; your draft is kept."
-                    ),
-                    primary: Some(("Reconnect", Press::Reconnect, enabled)),
-                    secondary: None,
-                    primary_labels: &["Reconnect", "Reconnect now"],
-                };
+                reattach::Rejoin::DaemonStopped => {
+                    let device = crate::device::selected()
+                        .map_or_else(|| "The device".to_owned(), |device| device.name.clone());
+                    return Stopped {
+                        guidance: format!(
+                            "{device} is back, but cagents isn't running there, so this chat couldn't rejoin. Reconnect starts cagents on {device} and opens this chat again; your draft is kept."
+                        ),
+                        primary: Some(("Reconnect", Press::Reconnect, enabled)),
+                        secondary: None,
+                        primary_labels: &["Reconnect", "Reconnect now"],
+                    };
+                }
+                reattach::Rejoin::Following | reattach::Rejoin::Left => {}
             }
+            let reattaching = rejoin == reattach::Rejoin::Following;
             return Stopped {
                 guidance: if reattaching {
                     format!(
