@@ -528,16 +528,20 @@ mod tests {
             },
         )
         .unwrap();
-        let response = NamedEnvelope::new(
-            284,
-            41,
-            proof,
-            feature,
-            ChatOpenHistoryReply {
-                session: attached.clone(),
-                snapshot: snapshot.clone(),
-            },
-        )
+        // A named frame carries the layout of the protocol both ends speak;
+        // this one was recorded at 284, so its reply is encoded as then.
+        let response = super::super::peer_encoding::encoding_for(284, || {
+            NamedEnvelope::new(
+                284,
+                41,
+                proof,
+                feature,
+                ChatOpenHistoryReply {
+                    session: attached.clone(),
+                    snapshot: snapshot.clone(),
+                },
+            )
+        })
         .unwrap();
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
@@ -557,7 +561,9 @@ mod tests {
                 let decoded: ChatOpenHistory = decoded.decode_payload().unwrap();
                 assert_eq!(decoded.session, session);
             } else {
-                let decoded: ChatOpenHistoryReply = decoded.decode_payload().unwrap();
+                let decoded: ChatOpenHistoryReply =
+                    super::super::peer_encoding::decoding_from(284, || decoded.decode_payload())
+                        .unwrap();
                 assert_eq!(decoded.session, attached);
                 assert_eq!(decoded.snapshot, snapshot);
             }

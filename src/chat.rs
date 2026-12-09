@@ -24,11 +24,13 @@ pub mod prompt_cache;
 pub mod readable;
 mod request_answer;
 mod request_summary;
+pub mod schedule;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
     CODEX_QUESTION_WAITING, QUESTION_WAITING, RequestReading, RequestSummary, SUMMARY_CHARS,
 };
+pub use schedule::{Schedule, ScheduledJob, Wakeup};
 
 /// Grace periods shared with clients that must wait for confirmed teardown.
 pub const INTERRUPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -2727,6 +2729,10 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_history_extents"
     )]
     pub history: HistoryExtent,
+    /// What the provider will run in this conversation by itself; see
+    /// [`schedule`]. It lasts as long as the provider process.
+    #[serde(default, skip_serializing_if = "crate::terminal_ipc::before_schedules")]
+    pub schedule: Schedule,
 }
 
 impl Serialize for Snapshot {
@@ -2738,17 +2744,20 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, SEND_QUEUED_NOW, WithoutTrailing,
-            decoding_before,
+            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, SCHEDULES, SEND_QUEUED_NOW,
+            WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(HISTORY_EXTENTS) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(SCHEDULES) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -5552,6 +5561,9 @@ pub enum Event {
     /// never serialized.
     #[serde(skip)]
     SideAnswer(SideAnswer),
+    /// What the provider will now run by itself, replacing what it would
+    /// before; see [`Snapshot::schedule`].
+    Schedule(Schedule),
 }
 
 #[cfg(feature = "host")]

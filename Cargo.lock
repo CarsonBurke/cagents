@@ -1350,6 +1350,7 @@ dependencies = [
  "base64 0.22.1",
  "cagents",
  "cagents-fixture-workspace",
+ "croner",
  "crossbeam-channel",
  "jiff",
  "libc",

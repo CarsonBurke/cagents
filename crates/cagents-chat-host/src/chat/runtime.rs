@@ -2705,6 +2705,17 @@ impl LocalHandle {
             .collect()
     }
 
+    /// Until when what the provider scheduled may still start a turn; see
+    /// [`super::Schedule::pending_until`].
+    pub(crate) fn schedule_pending_until(&self) -> Option<u64> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .schedule
+            .pending_until()
+    }
+
     /// See [`super::Snapshot::background_tasks`].
     pub(crate) fn background_tasks(&self) -> usize {
         self.0
@@ -5545,6 +5556,12 @@ impl Actor {
         {
             decline("The provider reports background tasks that closing would end".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
+            && state
+                .schedule
+                .pending(crate::chat::now_ms().unwrap_or_default())
+        {
+            decline("The provider has scheduled work that closing would cancel".into())
+        } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
             && !state.queued_messages.is_empty()
         {
             decline("The provider still has queued messages".into())
@@ -7459,6 +7476,7 @@ fn apply_projected_event(
         Event::RequestResolved { id } => state.requests.retain(|request| request.id != id),
         Event::Waiting(waiting) => state.waiting = waiting,
         Event::BackgroundTasks(live) => state.background_tasks = live,
+        Event::Schedule(schedule) => state.schedule = schedule,
         Event::Status { busy, detail } => {
             if busy {
                 state.prompt_suggestion = None;
@@ -7539,6 +7557,8 @@ fn apply_projected_event(
             state.ready = false;
             state.history_loading = false;
             state.background_tasks = 0;
+            // What the provider scheduled ran in its process.
+            state.schedule = Default::default();
         }
         Event::ReadOnlyHistory { reason } => state.read_only_reason = Some(reason),
         Event::Ready(ready) => {

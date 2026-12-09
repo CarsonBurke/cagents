@@ -1604,8 +1604,7 @@ impl Cagents {
                 };
                 // The chooser answers the `+` menu's choice; the menu has
                 // nothing left to offer while it is open.
-                runtime.composer_actions = false;
-                runtime.branch_picker = false;
+                runtime.close_footer_menus();
                 // A device window's conversation works in a folder on the
                 // device; the chooser shows this computer, whose files the
                 // window sends there.

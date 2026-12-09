@@ -192,6 +192,17 @@ pub fn before_conversation_issues<T>(_: &T) -> bool {
     encoding_before(CONVERSATION_ISSUES)
 }
 
+/// The first protocol whose chat snapshots say what the provider will run in
+/// the conversation by itself: its scheduled jobs and the wakeup a loop set.
+/// A client before it is sent snapshots without, and shows nothing; an update
+/// source before it is read as scheduling nothing.
+pub const SCHEDULES: u16 = 290;
+
+/// Omit the trailing schedule from older snapshot layouts.
+pub fn before_schedules<T>(_: &T) -> bool {
+    encoding_before(SCHEDULES)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
