@@ -18,6 +18,11 @@
 #       review context, file, discussion and checkout reads, and marking its
 #       files viewed or not, which rewrites their viewerViewedState here.
 #       fixtureReviewThreads supplies the review threads, when present.
+#   home/.config/fixture-forge-issues.json  An array of issues, each with
+#       number, url (https://github.com/OWNER/NAME/issues/N), title, state
+#       (OPEN or CLOSED) and updatedAt, and optionally stateReason
+#       (COMPLETED, NOT_PLANNED or DUPLICATE) and author.login. A lookup by
+#       number answers a number no pull request is seeded with as its issue.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -92,6 +97,7 @@ checks_jq='
                 then {workflowRun: {workflow: {name: .workflowName}}} else null end)}
             else . end))};'
 pull_requests=$config/fixture-forge-prs.json
+issues=$config/fixture-forge-issues.json
 
 # Opt-in native polling evidence. Record operation labels, never query bodies.
 trace() {
@@ -305,6 +311,23 @@ check_seed() {
         printf 'gh: %s must be a JSON array of pull requests, each with a number, url, title, state (OPEN, CLOSED or MERGED), headRefName, baseRefName, updatedAt, headRepositoryOwner.login and headRepository.name\n' "$pull_requests" >&2
         exit 1
     fi
+}
+
+# The seeded issues of OWNER/NAME $1, or none.
+seeded_issues() {
+    if [ ! -f "$issues" ]; then
+        printf '[]\n'
+        return
+    fi
+    if ! jq -e 'type == "array" and all(.[]; type == "object"
+            and (.number | type) == "number"
+            and all(.url, .title, .updatedAt; type == "string")
+            and (.state | IN("OPEN", "CLOSED")))' "$issues" >/dev/null 2>&1; then
+        printf 'gh: %s must be a JSON array of issues, each with a number, url, title, state (OPEN or CLOSED) and updatedAt\n' "$issues" >&2
+        exit 1
+    fi
+    jq -c --arg prefix "https://github.com/$1/issues/" '
+        map(select(.url | ascii_downcase | startswith($prefix | ascii_downcase)))' "$issues"
 }
 
 pr_not_found() {
@@ -696,10 +719,46 @@ api() {
                                  else {state: (.statusCheckRollup | aggregate)} end)}}
                             | del(.statusCheckRollup)))}}) | from_entries)}}'
                 ;;
+            'query CagentsNumbered('*)
+                # What a conversation named by number, each under its alias:
+                # a seeded pull request, else a seeded issue, else null with
+                # GitHub's NOT_FOUND error at its alias, and gh then exits 1.
+                check_seed
+                ! "$include" || headers '200 OK' graphql
+                found_issues=$(seeded_issues "$owner/$name")
+                answer=$(seeded "$owner/$name" | jq -c --arg numbers "$numbers" \
+                    --argjson issues "$found_issues" "$checks_jq"'
+                    . as $seeds
+                    | ($numbers | split("\n") | map(select(length > 0) | split("\t"))) as $asked
+                    | ($asked | map(.[1] as $number | [.[0], ($seeds
+                        | map(select((.number | tostring) == $number)) | first
+                        | if . == null then
+                            ($issues | map(select((.number | tostring) == $number)) | first
+                            | if . == null then null else
+                                {__typename: "Issue", number, title, state,
+                                 stateReason: (.stateReason // (if .state == "CLOSED" then "COMPLETED" else null end)),
+                                 url, updatedAt, author: (.author // {login: "octocat"})} end)
+                          else
+                            del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+                            | .__typename = "PullRequest"
+                            | .headRepository.owner = .headRepositoryOwner
+                            | .headRef = {target: {oid: .headRefOid, statusCheckRollup:
+                                (if (.statusCheckRollup // [] | length) == 0 then null
+                                 else {state: (.statusCheckRollup | aggregate)} end)}}
+                            | del(.statusCheckRollup) end)])) as $found
+                    | {data: {rateLimit: {cost: 1}, repository: ($found | map({key: .[0], value: .[1]}) | from_entries)}}
+                    + (($found | map(select(.[1] == null)
+                        | {type: "NOT_FOUND", path: ["repository", .[0]],
+                           message: "Could not resolve to an issue or pull request."})) as $errors
+                       | if ($errors | length) > 0 then {errors: $errors} else {} end)')
+                printf '%s\n' "$answer"
+                case $answer in *'"errors":'*) exit 1 ;; esac
+                ;;
             'query CagentsPullRequestsByNumber('*)
-                # Pull requests a conversation named, each seed under its
-                # alias; a number no seed has is null with GitHub's NOT_FOUND
-                # error at its alias, and gh then exits 1.
+                # As releases before CagentsNumbered ask: pull requests a
+                # conversation named, each seed under its alias; a number no
+                # seed has is null with GitHub's NOT_FOUND error at its alias,
+                # and gh then exits 1.
                 check_seed
                 ! "$include" || headers '200 OK' graphql
                 answer=$(seeded "$owner/$name" | jq -c --arg numbers "$numbers" "$checks_jq"'

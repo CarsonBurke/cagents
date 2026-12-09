@@ -561,7 +561,7 @@ no pull requests and no review requests except those seeded below:
 | `gh pr view N` | a seeded pull request, or gh's error for an unknown number |
 | `gh pr checks N` | gh's `no checks reported` for a seeded pull request; a seed's checks reach the app through `statusCheckRollup` in `gh pr view` and the queries below instead |
 | `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
-| `gh api graphql` | seeded pull requests by number for `CagentsPullRequestsByNumber`, with GitHub's `NOT_FOUND` for a number no seed has, seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
+| `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -640,6 +640,13 @@ with the owner in lower case, and gives it a fresh modification time, so the
 app reads it instead of downloading. Write the seed first, as below. Open
 projects with the same owner share the avatar. After a failed avatar lookup,
 the next successful GitHub refresh at least 30 seconds later retries it.
+
+Issues a chat names by number come from `home/.config/fixture-forge-issues.json`,
+an array of issues each with `number`, `url` (under
+`https://github.com/OWNER/NAME/issues/`), `title`, `state` (`OPEN` or
+`CLOSED`) and `updatedAt`, and optionally `stateReason` (`COMPLETED`,
+`NOT_PLANNED` or `DUPLICATE`) and `author.login`. A number seeded as a pull
+request is answered as that pull request.
 
 For a worktree's pull request, `home/.config/fixture-forge-prs.json` holds an
 array in the shape `gh pr list --json` prints; `PR_VIEW_FIELDS` in
