@@ -1042,6 +1042,123 @@ class Evidence(unittest.TestCase):
         self.run_tool("build", "before", str(other))
         self.assertTrue((self.logs / "cargo").exists())
 
+    def test_rustup_left_off_path_is_found_where_it_installs_itself(self) -> None:
+        # A service's PATH, as the main build sentinel's, may leave it out.
+        cargo_home = self.root / "real-home" / ".cargo" / "bin"
+        cargo_home.mkdir(parents=True)
+        (self.bin / "rustup").rename(cargo_home / "rustup")
+        # Everything else on PATH, which may keep rustup beside coreutils.
+        system = self.root / "system-bin"
+        system.mkdir()
+        for entry in self.env["PATH"].split(os.pathsep):
+            with contextlib.suppress(OSError):
+                for name in os.listdir(entry):
+                    if name != "rustup" and not (system / name).exists():
+                        (system / name).symlink_to(Path(entry) / name)
+        path = os.pathsep.join([str(self.bin), str(self.root / "zig-install"), str(system)])
+        self.assertIn("built after", self.run_tool("build", "after", str(self.checkout()),
+                                                   extra={"PATH": path}).stdout)
+
+    def test_an_unchanged_side_is_not_built_again(self) -> None:
+        checkout = self.built()
+        (self.logs / "cargo").unlink()
+        result = self.run_tool("build", "after", str(checkout))
+        self.assertIn("already built after (browserless)", result.stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+        self.run_tool("start", "after")
+        self.run_tool("stop")
+        # Anything that changes what it would build builds it again.
+        (checkout / "edited").write_text("new")
+        self.assertIn("built after", self.run_tool("build", "after", str(checkout)).stdout)
+        self.assertTrue((self.logs / "cargo").exists())
+        (self.logs / "cargo").unlink()
+        self.run_tool("build", "after", str(checkout),
+                      extra={"CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL": "2"})
+        self.assertTrue((self.logs / "cargo").exists())
+        (self.logs / "cargo").unlink()
+        (self.task / "target-after" / "evidence-arguments").write_text("--other\n")
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((self.logs / "cargo").exists())
+
+    def shared_checkout(self, name: str = "before") -> Path:
+        """A clean checkout that builds through this tool's gate and lane, as
+        a main commit does when the tool is run from a recent branch."""
+        path = self.checkout(name)
+        for script in ("cargo-lane", "cargo-gate"):
+            shutil.copy(REPOSITORY / "scripts" / script, path / "scripts" / script)
+        git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "add", "."], check=True, env=self.env)
+        subprocess.run([*git, "commit", "-qm", "tool"], check=True, env=self.env)
+        return path
+
+    def head(self, checkout: Path) -> str:
+        return subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], check=True,
+                              env=self.env, capture_output=True, text=True).stdout.strip()
+
+    @property
+    def main_builds(self) -> Path:
+        return self.root / "real-home" / ".local" / "state" / "cagents-main-sentinel" / "builds"
+
+    def test_a_clean_before_build_is_kept_for_the_next_task(self) -> None:
+        checkout = self.shared_checkout()
+        result = self.run_tool("build", "before", str(checkout))
+        self.assertIn("built before", result.stdout)
+        self.assertIn("for other tasks", result.stdout)
+        kept = self.main_builds / self.head(checkout)
+        self.assertEqual((kept / "arguments").read_text(),
+                         self.run_tool("__build-arguments", cwd=checkout).stdout)
+        (self.logs / "cargo").unlink()
+        other = {"CAGENTS_EVIDENCE_TASK": str(self.root / "other-task")}
+        result = self.run_tool("build", "before", str(checkout), extra=other)
+        self.assertIn("from main's prebuilt executables", result.stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+        self.run_tool("start", "before", extra=other)
+        self.assertTrue((self.logs / "ui-ran").exists())
+        self.run_tool("stop", extra=other)
+
+    def test_only_a_clean_before_side_built_by_its_own_scripts_is_kept(self) -> None:
+        # The after side is the change under review.
+        self.run_tool("build", "after", str(self.shared_checkout("after")))
+        # A checkout whose gate differs from this tool's would build it otherwise.
+        self.run_tool("build", "before", str(self.checkout("before")))
+        dirty = self.shared_checkout("dirty")
+        (dirty / "edited").write_text("new")
+        self.run_tool("build", "before", str(dirty))
+        self.assertEqual([p for p in self.main_builds.glob("*") if not p.name.startswith(".")]
+                         if self.main_builds.exists() else [], [])
+
+    def test_kept_builds_stay_few(self) -> None:
+        for number in range(3):
+            checkout = self.shared_checkout(f"before-{number}")
+            self.run_tool("build", "before", str(checkout), extra={
+                "CAGENTS_EVIDENCE_TASK": str(self.root / f"task-{number}"),
+                "CAGENTS_EVIDENCE_MAIN_BUILDS_KEPT": "2",
+            })
+            time.sleep(0.02)
+        kept = sorted(p.name for p in self.main_builds.glob("*") if not p.name.startswith("."))
+        self.assertEqual(len(kept), 2)
+        self.assertNotIn(self.head(self.root / "before-0"), kept)
+
+    def test_a_task_waits_for_another_tasks_build_of_the_same_commit(self) -> None:
+        checkout = self.shared_checkout()
+        flight = self.main_builds / ".building" / self.head(checkout)
+        flight.parent.mkdir(parents=True)
+        (self.main_builds / ".lock").touch()
+        with open(flight, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            waiting = subprocess.Popen(
+                [str(SCRIPT), "build", "before", str(checkout)], env=self.env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(waiting.kill)
+            self.wait_for(lambda: self.blocked_on(flight), "the build to wait its turn")
+            # The other task finishes and keeps its build.
+            self.main_build(checkout)
+        stdout, stderr = waiting.communicate(timeout=HANG_GUARD)
+        self.assertEqual(waiting.returncode, 0, stderr)
+        self.assertIn("waiting for another task's build", stdout)
+        self.assertIn("from main's prebuilt executables", stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+
     def test_executables_built_elsewhere_are_moved_into_the_target(self) -> None:
         checkout = self.checkout()
         sent = self.root / "sent"
@@ -3493,7 +3610,8 @@ REMOTE_TOOL = """
                mkdir -p "$task/target-$2"
                revision=$(git -C "$3" rev-parse HEAD)
                [ ! -f "$task/wrong-revision" ] || revision=$(cat "$task/wrong-revision")
-               printf '%s\\n' "$3" zig cargo "$revision" tree > "$task/target-$2/evidence-source"
+               printf '%s\\n' "$3" zig cargo "$revision" tree "lane browserless" > "$task/target-$2/evidence-source"
+               printf -- '--profile dev-runtime --bin %s\\n' cagents cagentsd cagents-ui > "$task/target-$2/evidence-arguments"
                if [ "${4:-}" = --executables ]; then
                    printf '%s\\n' "$5" > "$task/executables-$2"
                    cat "$5"/* > "$task/took-$2"
@@ -4038,6 +4156,8 @@ class RemoteEvidence(unittest.TestCase):
         checkout = self.checkout("after", {"src.rs": "\n"})
         self.run_tool("build", "after", str(checkout))
         first_upload = (self.remote_task / "executables-after").read_text().strip()
+        # Changed, so it is sent again rather than found already built.
+        (checkout / "src.rs").write_text("changed\n")
         (self.remote_task / "build-fails").touch()
         result = self.run_tool("build", "after", str(checkout), check=False)
         self.assertNotEqual(result.returncode, 0)
@@ -4162,6 +4282,30 @@ class RemoteEvidence(unittest.TestCase):
         first = (self.task / "sources.tsv").read_text().split()[3]
         self.run_tool("build", "after", str(checkout))
         self.assertEqual((self.task / "sources.tsv").read_text().split()[3], first)
+
+    def test_a_side_the_host_already_holds_is_neither_built_nor_sent_again(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        (checkout / "new.rs").write_text("fn new() {}\n")
+        self.run_tool("build", "after", str(checkout))
+        (self.logs / "gate").unlink()
+        result = self.run_tool("build", "after", str(checkout))
+        self.assertIn("already built", result.stdout)
+        self.assertFalse((self.logs / "gate").exists())
+        # The host still checks its build, and records the source here.
+        builds = [call for call in self.tool_calls() if call.startswith("build after")]
+        self.assertEqual(builds[-1], "build after " + str(
+            self.remote_repository / ".worktrees" / "cev-mytask-after"))
+        # An edit is built and sent.
+        (checkout / "new.rs").write_text("fn newer() {}\n")
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((self.logs / "gate").exists())
+        (self.logs / "gate").unlink()
+        # So is a build the host made with other arguments.
+        self.run_tool("build", "after", str(checkout))
+        self.assertFalse((self.logs / "gate").exists())
+        (self.remote_task / "target-after" / "evidence-arguments").write_text("--other\n")
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((self.logs / "gate").exists())
 
     def test_a_legacy_session_running_from_the_tool_checkout_is_not_changed_under_it(self) -> None:
         self.run_tool("build", "after", str(self.tool), "--integrated")

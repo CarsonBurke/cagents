@@ -380,6 +380,19 @@ build_environment_changed() {
     return 1
 }
 
+# rustup, which a service's PATH may leave out, as the main build sentinel's
+# did: its native-evidence builds then failed and Before compiled every time.
+rustup_executable() {
+    local rustup
+    if rustup=$(command -v rustup); then
+        printf '%s\n' "$rustup"
+        return
+    fi
+    rustup=${CARGO_HOME:-$real_home/.cargo}/bin/rustup
+    [ -x "$rustup" ] || die "could not find rustup on PATH or in ${rustup%/*}; put it on PATH or set CARGO_HOME"
+    printf '%s\n' "$rustup"
+}
+
 # The directory of main's prebuilt executables for CHECKOUT: a clean checkout
 # of a commit scripts/main-build-sentinel built with these build arguments.
 main_build_of() {
@@ -392,8 +405,15 @@ main_build_of() {
 }
 
 write_build_record() {
-    local target=$1 checkout=$2 zig=$3 cargo_bin=$4 revision=$5 lane=$6 origin=${7:-} record
+    local target=$1 checkout=$2 zig=$3 cargo_bin=$4 revision=$5 lane=$6 origin=${7:-} arguments=${8-} record
     record=$(mktemp -- "$target/.evidence-source.XXXXXXXX") || die "could not stage the build record in $target"
+    # What the executables were built with, so an unchanged checkout is not
+    # built again. Written first: the record completes the build.
+    if [ -n "$arguments" ]; then
+        printf '%s\n' "$arguments" >"$target/evidence-arguments" || die "could not write the build record in $target"
+    else
+        rm -f -- "$target/evidence-arguments"
+    fi
     local provenance="lane $lane"
     [ -z "$origin" ] || provenance+=$'\n'"$origin"
     if ! printf '%s\n' "$checkout" "$zig" "$cargo_bin" "$revision" "$provenance" >"$record" ||
@@ -467,9 +487,16 @@ take_built() {
     fi
     [ "$(source_state "$checkout")" = "$revision" ] ||
         die "$checkout changed while its executables were taken; build it again"
-    local origin=
+    local origin= arguments=
     [ "$how" != copy ] || origin=sentinel
-    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" browserless "$origin"
+    # Copied and moved executables were checked against these arguments; a
+    # reused build carries its producer's record of them, if any.
+    if [ "$how" = reuse ]; then
+        arguments=$(cat -- "$producer/evidence-arguments" 2>/dev/null) || arguments=
+    else
+        arguments=$(build_arguments browserless "$checkout")
+    fi
+    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" browserless "$origin" "$arguments"
     exec 7>&-
 }
 
@@ -541,7 +568,8 @@ cmd_build() {
     # The runner puts Zig's directory first on PATH, ahead of the session's cargo.
     [ ! -e "${zig%/*}/cargo" ] ||
         die "$zig has a cargo beside it, which a session would run while holding the native lock; set CAGENTS_ZIG to a Zig installed apart from Cargo"
-    cargo_path=$(cd -- "$checkout" && rustup which cargo)
+    cargo_path=$(cd -- "$checkout" && "$(rustup_executable)" which cargo) ||
+        die "could not resolve the checkout's cargo with rustup"
     # The other side stays in use while this one builds, even if the guard
     # below starts the pruner.
     mark_used
@@ -559,21 +587,37 @@ cmd_build() {
         printf 'took %s at %s from %s\n' "$side" "$(git -C "$checkout" rev-parse HEAD)" "$executables"
         return
     fi
+    # A retry, or a pair run again after a failed step, finds its side
+    # already built from the same source, tools and arguments.
+    if ! build_environment_changed && built_current "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane"; then
+        printf 'already built %s (%s) at %s\n' "$side" "$lane" "$(git -C "$checkout" rev-parse HEAD)"
+        return
+    fi
     if [ "$reuse_main" = true ] && [ "$lane" = browserless ] && ! build_environment_changed &&
         reuse_main_build "$side" "$checkout" "$zig" "${cargo_path%/*}" "$target"; then
         return
     fi
-    local prebuilt
     if [ "$lane" = browserless ] && ! build_environment_changed &&
-        prebuilt=$(main_build_of "$checkout") && [ -f "$main_builds/.lock" ]; then
-        # The sentinel removes old builds only while nothing reads them. A
-        # copy that fails says why, and the side is compiled instead.
-        if (
-            flock -s 9 || exit 1
-            [ -d "$prebuilt" ] || exit 1
-            take_built "$side" "$checkout" "$prebuilt" copy "$zig" "${cargo_path%/*}"
-        ) 9<"$main_builds/.lock"; then
-            printf 'took %s at %s from main'"'"'s prebuilt executables\n' "$side" "$(git -C "$checkout" rev-parse HEAD)"
+        take_main_build "$side" "$checkout" "$zig" "${cargo_path%/*}"; then
+        return
+    fi
+    # A clean before side is usually a main commit that other tasks want too.
+    # Build it once: a task asking for it meanwhile waits for this build and
+    # copies it, and this build is kept beside the sentinel's for later ones.
+    # Descriptor 5 holds that build's turn until it is kept.
+    local shared=
+    if [ "$side" = before ] && [ "$lane" = browserless ] && ! build_environment_changed &&
+        shared=$(shareable_build "$checkout"); then
+        mkdir -p -- "$main_builds/.building" && touch -- "$main_builds/.lock" ||
+            die "could not prepare $main_builds"
+        exec 5>"$main_builds/.building/$shared"
+        if ! flock -n 5; then
+            printf 'waiting for another task'"'"'s build of %s\n' "$shared"
+            flock 5
+        fi
+        # It may have been kept while this one waited or looked.
+        if take_main_build "$side" "$checkout" "$zig" "${cargo_path%/*}"; then
+            exec 5>&-
             return
         fi
     fi
@@ -589,7 +633,101 @@ cmd_build() {
     # CAGENTS_BUILD_REMOTE=local here. The hold is the checkout's, whose
     # builds alone can use it.
     (cd -- "$checkout" && "$tool_root/scripts/cargo-gate" exec --hold "$self" --task "$task" \
-        __build "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane")
+        __build "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane" 5>&-)
+    if [ -n "$shared" ]; then
+        # Keeping it is a courtesy to later tasks; this one is built either way.
+        publish_main_build "$checkout" "$shared" ||
+            printf 'native-evidence: could not keep this build of %s for other tasks\n' "$shared" >&2
+        exec 5>&-
+    fi
+}
+
+# Whether SIDE's target already holds a complete build of CHECKOUT as it is
+# now, with these tools, in LANE, from the arguments this tool builds.
+built_current() {
+    local side=$1 checkout=$2 zig=$3 cargo_bin=$4 lane=$5 target executable
+    local -a recorded
+    target=$(target_of "$side")
+    [ -f "$target/evidence-source" ] && [ -f "$target/evidence-arguments" ] || return 1
+    mapfile -t recorded <"$target/evidence-source" || return 1
+    [ "${recorded[0]-}" = "$checkout" ] &&
+        [ "${recorded[1]-}" = "$zig" ] &&
+        [ "${recorded[2]-}" = "$cargo_bin" ] &&
+        [ "${recorded[3]-}"$'\n'"${recorded[4]-}" = "$(source_state "$checkout")" ] &&
+        [ "${recorded[5]-}" = "lane $lane" ] &&
+        [ "$(cat -- "$target/evidence-arguments")" = "$(build_arguments "$lane" "$checkout")" ] || return 1
+    while IFS= read -r executable; do
+        [ -f "$target/dev-runtime/$executable" ] && [ -x "$target/dev-runtime/$executable" ] || return 1
+    done < <(build_arguments "$lane" "$checkout" | sed 's/.* //')
+    mark_used
+}
+
+# Copies main's prebuilt executables of CHECKOUT's commit into SIDE, if
+# the sentinel or another task kept them.
+take_main_build() {
+    local side=$1 checkout=$2 zig=$3 cargo_bin=$4 prebuilt
+    prebuilt=$(main_build_of "$checkout") && [ -f "$main_builds/.lock" ] || return 1
+    # The sentinel removes old builds only while nothing reads them. A
+    # copy that fails says why, and the side is compiled instead.
+    (
+        flock -s 9 || exit 1
+        [ -d "$prebuilt" ] || exit 1
+        take_built "$side" "$checkout" "$prebuilt" copy "$zig" "$cargo_bin"
+    ) 9<"$main_builds/.lock" || return 1
+    printf 'took %s at %s from main'"'"'s prebuilt executables\n' "$side" "$(git -C "$checkout" rev-parse HEAD)"
+}
+
+# The commit whose build CHECKOUT would make for every task: a clean checkout,
+# compiled through the same gate and lane as the commit's own. Its build
+# arguments are kept with it, and a task takes it only when they are its own.
+shareable_build() {
+    local checkout=$1 script
+    [ -z "$(cd -- "$checkout" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+        git -c core.excludesFile=/dev/null status --porcelain=v1)" ] || return 1
+    for script in cargo-lane cargo-gate; do
+        cmp -s -- "$tool_root/scripts/$script" "$checkout/scripts/$script" || return 1
+    done
+    git -C "$checkout" rev-parse HEAD
+}
+
+# Keeps the before side's executables of COMMIT among main's builds, where
+# the next task building that commit takes them. Main's builds keep the
+# newest few, as the sentinel keeps its own.
+publish_main_build() {
+    local checkout=$1 commit=$2 target staging executable kept
+    target=$(target_of before)
+    [ ! -d "$main_builds/$commit" ] || return 0
+    built_current before "$checkout" "$(sed -n 2p "$target/evidence-source")" \
+        "$(sed -n 3p "$target/evidence-source")" browserless || return 1
+    staging=$(mktemp -d -- "$main_builds/.incoming-$commit.XXXXXXXX") || return 1
+    while IFS= read -r executable; do
+        cp --reflink=auto -- "$target/dev-runtime/$executable" "$staging/$executable" || {
+            rm -rf -- "$staging"
+            return 1
+        }
+    done < <(built_executables "$checkout")
+    build_arguments browserless "$checkout" >"$staging/arguments" || {
+        rm -rf -- "$staging"
+        return 1
+    }
+    (
+        flock -s 9 || exit 1
+        mv -T -- "$staging" "$main_builds/$commit" 2>/dev/null
+    ) 9<"$main_builds/.lock" || rm -rf -- "$staging"
+    [ -d "$main_builds/$commit" ] || return 1
+    printf 'kept %s'"'"'s executables for other tasks in %s\n' "$commit" "$main_builds"
+    kept=${CAGENTS_EVIDENCE_MAIN_BUILDS_KEPT:-6}
+    # Readers hold the lock shared while they copy. Don't wait long for them.
+    (
+        flock -w 30 9 || exit 0
+        find "$main_builds" -mindepth 1 -maxdepth 1 -type d ! -name '.*' -printf '%T@ %p\n' |
+            sort -rn | tail -n +"$((kept + 1))" | cut -d' ' -f2- |
+            while IFS= read -r directory; do rm -rf -- "$directory"; done
+        # What an interrupted publication left, and finished builds' flight locks.
+        find "$main_builds" -mindepth 1 -maxdepth 1 -type d -name '.incoming-*' -mmin +60 -exec rm -rf -- {} +
+        find "$main_builds/.building" -mindepth 1 -maxdepth 1 -type f -mmin +1440 -delete 2>/dev/null
+        :
+    ) 9<"$main_builds/.lock"
 }
 
 # Whether this build compiles on this host: in its own slots, reached by
@@ -642,7 +780,8 @@ run_build() {
     )
     [ "$(source_state "$checkout")" = "$revision" ] ||
         die "$checkout changed during the build; build it again"
-    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" "$lane"
+    write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" "$lane" '' \
+        "$(build_arguments "$lane" "$checkout")"
     exec 7>&-
     printf 'built %s (%s) at %s\n' "$side" "$lane" "$(head -n1 <<<"$revision")"
 }
