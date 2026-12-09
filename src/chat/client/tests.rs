@@ -4308,6 +4308,54 @@ fn restore_against(
 }
 
 #[test]
+fn exact_existing_attachment_sends_nothing_past_a_mismatched_daemon_handshake() {
+    let published = host_proof("published");
+    let session = omp_card(Some(CONVERSATION), Some(published.clone()));
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let hello = codec.read::<ClientEnvelope>(&mut server).unwrap().unwrap();
+        assert!(matches!(hello.request, ClientRequest::Connect {
+            expected_host: Some(expected), ..
+        } if expected == published));
+        let proof = host_proof("later");
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof,
+                            resumed: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        assert!(codec.read::<ClientEnvelope>(&mut server).unwrap().is_none());
+    });
+    let result = ClientHandle::connect_on(
+        client,
+        session,
+        Intent::RestoreExisting,
+        None,
+        false,
+        None,
+        None,
+        Some(AttachmentTarget::Exact),
+        |_| {},
+    );
+    assert!(result.is_err());
+    peer.join().unwrap();
+}
+
+#[test]
 fn canonical_upgrade_requires_exact_lineage_before_attach_and_never_starts() {
     // 0: exact success; 1: no lineage; 2: different resolved descriptor;
     // 3: changed live daemon; 4: changed attached descriptor;
@@ -4426,7 +4474,7 @@ fn canonical_upgrade_requires_exact_lineage_before_attach_and_never_starts() {
             false,
             None,
             None,
-            Some(expected.clone()),
+            Some(AttachmentTarget::Upgrade(Box::new(expected.clone()))),
             |_| {},
         );
         let requests = worker.join().unwrap();

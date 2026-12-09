@@ -1660,6 +1660,20 @@ struct AutomaticSend {
     cancelled: Option<Cancelled>,
 }
 
+#[derive(Clone)]
+enum SharedChatAttachment {
+    Upgrade(chat::Session),
+    Reissued(chat::Session),
+}
+
+impl SharedChatAttachment {
+    fn session(&self) -> &chat::Session {
+        match self {
+            Self::Upgrade(session) | Self::Reissued(session) => session,
+        }
+    }
+}
+
 struct Attempt {
     target: Target,
     /// Whether this begins the launch or puts a saved conversation back,
@@ -1673,8 +1687,8 @@ struct Attempt {
     /// Whether the daemon-prepared successor of a stranded retained card has
     /// been saved in that card's place.
     resume_committed: bool,
-    /// Exact authoritative target; only authenticated upgrade resolution may bind its draft.
-    upgrade_admission: Option<chat::Session>,
+    /// Exact target from the shared view, checked again when attachment completes.
+    shared_attachment: Option<SharedChatAttachment>,
     /// Scope and observer proof for an attach that does not admit the view.
     reopening_admission: Option<(crate::workspace_model::views::Scope, HostSessionProof)>,
 }
@@ -11186,7 +11200,7 @@ impl Cagents {
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: None,
+                shared_attachment: None,
                 reopening_admission: None,
                 recovery: Some(AccountRecovery {
                     source: source.clone(),
@@ -12762,7 +12776,7 @@ impl Cagents {
             .phases
             .iter()
             .filter_map(|(card, phase)| match phase {
-                Phase::Starting(attempt) if attempt.upgrade_admission.is_some() => {
+                Phase::Starting(attempt) if attempt.shared_attachment.is_some() => {
                     Some((*card, (&attempt.session, true)))
                 }
                 _ => None,
@@ -15270,7 +15284,7 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.start_chat_with_upgrade(
+        self.start_chat_with_admission(
             card,
             session,
             intent,
@@ -15282,32 +15296,36 @@ impl Cagents {
         )
     }
 
-    pub(in crate::app) fn start_shared_chat_upgrade(
+    fn start_shared_chat_attachment(
         &mut self,
         card: CardId,
         source: chat::Session,
-        canonical: chat::Session,
+        attachment: SharedChatAttachment,
     ) -> Task<Message> {
-        self.start_chat_with_upgrade(
+        let intent = match &attachment {
+            SharedChatAttachment::Upgrade(_) => chat::Intent::Restore,
+            SharedChatAttachment::Reissued(_) => chat::Intent::RestoreExisting,
+        };
+        self.start_chat_with_admission(
             card,
             source,
-            chat::Intent::Restore,
+            intent,
             None,
             false,
-            Some(canonical),
+            Some(attachment),
             None,
             None,
         )
     }
 
-    fn start_chat_with_upgrade(
+    fn start_chat_with_admission(
         &mut self,
         card: CardId,
         session: chat::Session,
         intent: chat::Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
-        upgrade_admission: Option<chat::Session>,
+        shared_attachment: Option<SharedChatAttachment>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
     ) -> Task<Message> {
@@ -15323,9 +15341,9 @@ impl Cagents {
             );
             return Task::none();
         }
-        let initial_session = upgrade_admission
+        let initial_session = shared_attachment
             .as_ref()
-            .map_or(session.id, |canonical| canonical.id);
+            .map_or(session.id, |attachment| attachment.session().id);
         let intent = self
             .startup_gate
             .initial_panes
@@ -15337,7 +15355,7 @@ impl Cagents {
         } else if matches!(intent, chat::Intent::Start | chat::Intent::RetryStart)
             && source.is_none()
             && !terminate_source
-            && upgrade_admission.is_none()
+            && shared_attachment.is_none()
             && session.terminal.is_none()
             && session.launch.session_id.is_some()
             && !session.native_continuity.retains_provider()
@@ -15375,7 +15393,7 @@ impl Cagents {
                 disconnect: None,
                 upgrade_committed: false,
                 resume_committed: false,
-                upgrade_admission: upgrade_admission.clone(),
+                shared_attachment: shared_attachment.clone(),
                 reopening_admission: None,
             })),
         );
@@ -15404,7 +15422,7 @@ impl Cagents {
                             intent,
                             source,
                             terminate_source,
-                            upgrade_admission,
+                            shared_attachment,
                             pane_start,
                             resume_origin,
                             wake,
@@ -15441,13 +15459,20 @@ impl Cagents {
         intent: chat::Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
-        upgrade_admission: Option<chat::Session>,
+        shared_attachment: Option<SharedChatAttachment>,
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
-        if let Some(canonical) = upgrade_admission {
-            ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
+        if let Some(attachment) = shared_attachment {
+            match attachment {
+                SharedChatAttachment::Upgrade(canonical) => {
+                    ClientHandle::connect_upgrade_with_intent(session, canonical, intent, wake)
+                }
+                SharedChatAttachment::Reissued(canonical) => {
+                    ClientHandle::connect_exact_existing(canonical, wake)
+                }
+            }
         } else if let Some(pane) = pane_start {
             ClientHandle::connect_in_pane(pane, session, wake)
         } else if let Some(origin) = resume_origin {
@@ -16625,7 +16650,7 @@ impl Cagents {
                 }
             }
         }
-        self.start_chat_with_upgrade(
+        self.start_chat_with_admission(
             target.card,
             pending.candidate,
             chat::Intent::Start,
@@ -19210,7 +19235,7 @@ impl Cagents {
                     card.existence.is_open()
                         && match &card.kind {
                             CardKind::Chat(session) => {
-                                attempt.upgrade_admission.as_ref().map_or_else(
+                                attempt.shared_attachment.as_ref().map_or_else(
                                     || {
                                         account_source
                                             .as_ref()
@@ -19220,7 +19245,7 @@ impl Cagents {
                                                 session == source
                                             })
                                     },
-                                    |canonical| session == canonical,
+                                    |attachment| session == attachment.session(),
                                 )
                             }
                             CardKind::Terminal(session) => {
@@ -19231,13 +19256,12 @@ impl Cagents {
                             _ => false,
                         }
                 }) {
-                    if attempt.upgrade_admission.is_some() {
-                        // A newer authoritative descriptor cannot inherit
-                        // this old source's Content, even if a receipt landed
-                        // before its UI acknowledgment. Preserve it under a
-                        // fresh inert identity; the late handle only detaches.
+                    if let Some(attachment) = &attempt.shared_attachment {
+                        // A late handle can only detach. The new projection
+                        // must qualify independently before using this draft.
                         drop(result);
-                        let retained = self.retain_shared_upgrade_source(target.card);
+                        let retained =
+                            self.retain_shared_upgrade_source(target.card, attachment.session());
                         self.persist();
                         return retained.0;
                     }
@@ -19281,11 +19305,25 @@ impl Cagents {
                 self.startup_gate.initial_panes.settled(
                     target.card,
                     attempt
-                        .upgrade_admission
+                        .shared_attachment
                         .as_ref()
-                        .map_or(attempt.session.id, |canonical| canonical.id),
+                        .map_or(attempt.session.id, |attachment| attachment.session().id),
                 );
-                if result.is_err() && attempt.upgrade_admission.is_some() {
+                let result = match &attempt.shared_attachment {
+                    Some(SharedChatAttachment::Reissued(canonical)) => result.and_then(|handle| {
+                        if handle.session() != *canonical
+                            || handle.proof() != canonical.proof
+                            || handle.snapshot().session_id != canonical.launch.session_id
+                        {
+                            return Err(
+                                "The daemon did not confirm the reissued conversation.".into()
+                            );
+                        }
+                        Ok(handle)
+                    }),
+                    _ => result,
+                };
+                if result.is_err() && attempt.shared_attachment.is_some() {
                     // Unproved lineage cannot bind the saved Content to the
                     // canonical actor. Keep it as an inert copy and leave
                     // reconnection explicit; no provider restart is authorized.
@@ -19300,7 +19338,7 @@ impl Cagents {
                         .find(|pane| {
                             pane.id == target.card
                                 && matches!(&pane.kind, CardKind::Chat(session)
-                                if Some(session) == attempt.upgrade_admission.as_ref())
+                                if Some(session) == attempt.shared_attachment.as_ref().map(SharedChatAttachment::session))
                         })
                         .cloned()
                     {
@@ -19331,11 +19369,12 @@ impl Cagents {
                     result.map_err(|failure| self.explain_missing_provider(target.card, failure));
                 match result {
                     Ok(handle) => {
-                        if attempt.upgrade_admission.as_ref().is_some_and(|canonical| {
-                            handle.upgrade_recovery().is_none_or(|(source, resolved)| {
+                        if let Some(SharedChatAttachment::Upgrade(canonical)) =
+                            &attempt.shared_attachment
+                            && handle.upgrade_recovery().is_none_or(|(source, resolved)| {
                                 source != &attempt.session || resolved != canonical
                             })
-                        }) {
+                        {
                             self.status = Some(TransientNotice::error(
                                 "The shared conversation did not confirm its saved upgrade lineage.",
                             ));
@@ -19471,7 +19510,7 @@ impl Cagents {
                                 });
                             }
                         }
-                        if attempt.upgrade_admission.is_some() {
+                        if attempt.shared_attachment.is_some() {
                             Arc::make_mut(&mut self.durable)
                                 .pending_chat_admissions
                                 .remove(&target.card);
@@ -19674,7 +19713,7 @@ impl Cagents {
                         self.resolve_notice(NoticeKey::ChatAttach(target.card));
                         if account_source.is_some()
                             || resumed_source.is_some()
-                            || attempt.upgrade_admission.is_some()
+                            || attempt.shared_attachment.is_some()
                         {
                             // Shared projection may already hold the canonical
                             // descriptor. Still save the confirmed draft and
