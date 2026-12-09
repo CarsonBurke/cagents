@@ -615,21 +615,21 @@ class ExtraShares(BuildHostFixture):
         scopes = self.root / "slice"
         scope = scopes / f"cagents-build-{first.name}-42.scope"
         scope.mkdir(parents=True)
-        self.assertEqual(other.outstanding(scopes)[first.name], (4 * self.GiB, 4 * self.GiB))
+        self.assertEqual(other.outstanding(scopes)[first.name], 4 * self.GiB)
         self.assertFalse(abandoned.exists())
         for current, outstanding in ((3, 1), (4, 0), (5, 0)):
             with self.subTest(current=current):
                 self.write(scope / "memory.current", str(current * self.GiB))
                 self.write(scope / "memory.stat", f"anon {current * self.GiB}\n")
-                self.assertEqual(other.outstanding(scopes)[first.name], (outstanding * self.GiB,) * 2)
+                self.assertEqual(other.outstanding(scopes)[first.name], outstanding * self.GiB)
         self.write(scope / "memory.current", str(4 * self.GiB))
         self.write(scope / "memory.stat", f"anon {self.GiB}\nfile {3 * self.GiB}\n")
-        self.assertEqual(other.outstanding(scopes)[first.name], (3 * self.GiB, 0))
+        self.assertEqual(other.outstanding(scopes)[first.name], 3 * self.GiB)
 
     def test_admission_keeps_each_scopes_larger_reservation(self):
         self.memory(available=16 * self.GiB)
-        amount = (4 * self.GiB,) * 2
-        readings = iter(({"a": amount, "b": (0, 0)}, {"a": (0, 0), "b": amount}))
+        amount = 4 * self.GiB
+        readings = iter(({"a": amount, "b": 0}, {"a": 0, "b": amount}))
         with unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB), \
                 unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
             self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), set())
@@ -767,6 +767,21 @@ class ExtraShares(BuildHostFixture):
                     {"memory_unavailable"})
                 self.write(stat, "file 1\n")
                 self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)), {"memory_unavailable"})
+
+    def test_the_build_slice_counts_inactive_cache_only_up_to_the_trimmers_headroom(self):
+        current = self.root / "memory.current"
+        budget = 32 * self.GiB
+        headroom = build_host.RECLAIM_HEADROOM
+        self.write(current, str(budget - 2 * self.GiB))
+        with unittest.mock.patch.object(build_host, "budget", return_value=budget), \
+                unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
+            # Without the credit, 30 GiB charged leaves room for only 2 of
+            # the 4 GiB forecast: 2 GiB of inactive cache past the headroom fit it.
+            for inactive, expected in ((2 * self.GiB + headroom, set()),
+                                       (2 * self.GiB + headroom - 1, {"slice_memory"})):
+                with self.subTest(inactive=inactive):
+                    self.write(self.root / "memory.stat", f"active_file 1\ninactive_file {inactive}\n")
+                    self.assertEqual(build_host.memory_blockers(4 * self.GiB, str(current)), expected)
 
     def test_admission_reports_overlapping_memory_limits(self):
         stat = self.root / "memory.current"
@@ -1366,12 +1381,26 @@ os.execvpe(command[0], command, os.environ)
             clock = iter((0,))
             with unittest.mock.patch.object(build_host, "slice_directory", return_value=str(scope)), \
                     unittest.mock.patch.object(build_host.time, "monotonic", lambda: next(clock, 12)):
-                status = build_host.run(["/bin/sh", "-c", 'printf "93540\\n" > "$TEST_PEAK_FILE"'],
+                # The build's memory rises and falls again before it ends.
+                status = build_host.run(["/bin/sh", "-c", """
+stat=${TEST_PEAK_FILE%/*}/memory.stat
+sleep 0.6
+printf 'anon 8000\\nfile 90000\\nkernel 500\\nslab_reclaimable 200\\nshmem 40\\n' > "$stat.new"
+mv "$stat.new" "$stat"
+echo 60 > "${stat%/*}/memory.swap.current"
+sleep 0.6
+printf 'anon 1000\\nfile 90000\\n' > "$stat.new"
+mv "$stat.new" "$stat"
+echo 0 > "${stat%/*}/memory.swap.current"
+sleep 0.6
+printf '93540\\n' > "$TEST_PEAK_FILE"
+"""],
                                         {"PATH": f"{root}:{os.defpath}"}, scoped=True,
                                         sample_peak=observed.append)
             self.assertEqual(status, 0)
-            # anon + shmem + kernel less its reclaimable slab; the file pages go.
-            self.assertEqual(observed, [3000 + 40 + 500 - 200])
+            # Its highest anon + shmem + kernel less reclaimable slab, with
+            # what it had swapped out then; the file pages go.
+            self.assertEqual(observed, [8000 + 40 + 500 - 200 + 60])
 
     def test_the_build_still_runs_if_the_peak_pipe_cannot_be_inherited(self):
         scope = "/fixture/background-cagents.slice"
