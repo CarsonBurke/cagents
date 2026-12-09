@@ -518,7 +518,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// conversation named; see `CONVERSATION_ISSUES`.
 /// Version 290 appends `Snapshot::schedule`, what the provider will run in a
 /// chat by itself; see `SCHEDULES`.
-pub const PROTOCOL_VERSION: u16 = 290;
+/// Version 291 appends `ServerMessage::ChatSchedule`, which tells every
+/// subscriber of a chat, shown or not, what the provider will run in it by
+/// itself, so its sidebar row can say it is not finished.
+pub const PROTOCOL_VERSION: u16 = 291;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
@@ -1616,6 +1619,17 @@ pub enum ServerMessage {
     /// A browser command needs a person's decision before it can run.
     CommandRunConfirmation {
         run: Box<crate::commands::RunSummary>,
+    },
+    /// What the provider will run in a native chat by itself, as its
+    /// [`crate::chat::Schedule::outline`], so a surface that does not show
+    /// the conversation can still say it is not finished. Delivered to every
+    /// subscriber whatever its visibility, whenever it changes; a subscriber
+    /// starts from its attachment snapshot's. `generation` is the snapshot
+    /// generation it was sampled at, so a receiver keeps the latest.
+    ChatSchedule {
+        chat_id: TerminalId,
+        generation: u64,
+        schedule: crate::chat::Schedule,
     },
 }
 

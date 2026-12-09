@@ -4816,6 +4816,125 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
     reader.join().unwrap();
 }
 
+/// A window holding a chat it does not show still hears what the provider
+/// will run in it by itself, so the chat's row can say it is not finished;
+/// it hears when and how often, not what each job asks.
+#[test]
+fn a_schedule_reaches_a_hidden_subscriber_as_its_outline() {
+    fn scheduled() -> chat::Schedule {
+        chat::Schedule {
+            jobs: vec![chat::ScheduledJob {
+                id: "4cdd16d5".into(),
+                cron: "*/10 * * * *".into(),
+                description: "Every 10 minutes".into(),
+                prompt: "check CI".into(),
+                recurring: true,
+                next_at: Some(600_000),
+                ..Default::default()
+            }],
+            wakeup: None,
+        }
+    }
+    struct Scheduler;
+    impl Adapter for Scheduler {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Schedule(scheduled())],
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("schedules"),
+        boot_id: BootId::new("boot"),
+        host_incarnation: HostIncarnation::new("incarnation"),
+    };
+    let host = Arc::new(crate::host::state::HostLock::new(HostState::new(
+        proof.clone(),
+    )));
+    let chat_id = TerminalId::new();
+    let recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: std::env::temp_dir(),
+        environment: BTreeMap::new(),
+    };
+    let spec = ProcessSpec::from(&recipe);
+    let mut initial = Step::default();
+    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+    let weak = Arc::downgrade(&host);
+    let handle = Handle::start(
+        spec,
+        Box::new(Scheduler),
+        initial,
+        store,
+        None,
+        move |update| changed(&weak, chat_id, update),
+    )
+    .unwrap();
+    let queue = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let queue = state.register_client(1);
+        state.chats.insert(
+            chat_id,
+            Record {
+                execution_instance: uuid::Uuid::nil(),
+                console_recipe: None,
+                paired_terminal: None,
+                session: Session {
+                    native_continuity: Default::default(),
+                    owned_codex_listener: None,
+                    id: chat_id,
+                    launch: chat::Launch {
+                        provider: Provider::Claude,
+                        recipe,
+                        session_id: None,
+                        draft_model: None,
+                    },
+                    proof: Some(proof),
+                    terminal: None,
+                },
+                handle: handle.clone(),
+                source_process: None,
+                subscribers: BTreeMap::from([(1, false)]),
+                observations: BTreeMap::new(),
+                completion_observed: false,
+                returning_terminal: false,
+            },
+        );
+        queue
+    };
+    let (heard, hearing) = crossbeam_channel::unbounded();
+    let reader = thread::spawn({
+        let queue = queue.clone();
+        move || {
+            while let Some(outbound) = queue.pop() {
+                if let ServerMessage::ChatSchedule {
+                    chat_id, schedule, ..
+                } = outbound.into_message()
+                {
+                    let _ = heard.send((chat_id, schedule));
+                }
+            }
+        }
+    });
+    handle.command(Command::Interrupt).unwrap();
+    assert_eq!(
+        hearing.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (chat_id, scheduled().outline())
+    );
+    handle.close().unwrap();
+    queue.close_after_drain();
+    reader.join().unwrap();
+}
+
 #[test]
 fn delayed_producer_callback_after_rearm_is_fenced_without_reads() {
     acknowledgement_race(false);

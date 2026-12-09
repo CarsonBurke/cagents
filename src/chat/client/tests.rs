@@ -1769,6 +1769,32 @@ fn activity_wake_coalesces_until_consumed_and_fences_stale_attach_edges() {
     assert_eq!(activity.take(), ActivityState::Working);
 }
 
+/// A hidden conversation's row learns its schedule from these edges, which
+/// may race its attachment snapshot: the latest generation wins, and an
+/// edge that repeats what is held wakes nothing.
+#[test]
+fn schedule_edges_keep_the_latest_and_wake_only_on_change() {
+    use super::super::{Schedule, Wakeup};
+    let looping = Schedule {
+        wakeup: Some(Wakeup {
+            at: 60_000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut schedule = ScheduleObservation::new(5, looping.clone());
+    assert!(
+        !schedule.observe(4, Schedule::default()),
+        "an edge older than the attachment snapshot is fenced"
+    );
+    assert_eq!(schedule.schedule, looping);
+    assert!(!schedule.observe(6, looping.clone()));
+    assert!(schedule.observe(7, Schedule::default()));
+    assert!(schedule.schedule.is_empty());
+    assert!(!schedule.observe(6, looping));
+    assert!(schedule.schedule.is_empty());
+}
+
 #[test]
 fn pane_first_send_keeps_its_basis_and_candidate_while_publication_is_pending() {
     use ipc::{

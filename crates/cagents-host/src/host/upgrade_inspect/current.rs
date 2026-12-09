@@ -449,7 +449,8 @@ fn chat_event_changed(envelope: &ServerEnvelope, expected: TerminalId) -> Result
         | ServerMessage::ChatAccountUsage { chat_id, .. }
         | ServerMessage::ChatActiveModel { chat_id, .. }
         | ServerMessage::ChatLimit { chat_id, .. }
-        | ServerMessage::ChatAgentAddresses { chat_id, .. } => (Some(chat_id), false),
+        | ServerMessage::ChatAgentAddresses { chat_id, .. }
+        | ServerMessage::ChatSchedule { chat_id, .. } => (Some(chat_id), false),
         _ => (None, false),
     };
     if envelope.request_id.is_some() || event_chat != Some(expected) {

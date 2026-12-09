@@ -264,6 +264,11 @@ pub struct Resident {
     /// none, as does one with nothing scheduled.
     #[serde(default)]
     pub schedule_pending_until: Option<u64>,
+    /// What the provider will run by itself, as its outline (see
+    /// [`chat::Schedule::outline`]), which every subscriber is told of. A
+    /// helper that predates it reports nothing scheduled.
+    #[serde(default)]
+    pub schedule: chat::Schedule,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -780,6 +785,7 @@ impl RemoteActor {
             interrupt_subagents: Vec::new(),
             background_tasks: Some(0),
             schedule_pending_until: None,
+            schedule: Default::default(),
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),
@@ -2082,6 +2088,12 @@ impl RemoteActor {
                 updates.push(Update::Activity {
                     state: resident.activity,
                     generation,
+                });
+            }
+            if resident.schedule != state.schedule {
+                updates.push(Update::Schedule {
+                    generation,
+                    schedule: resident.schedule.clone(),
                 });
             }
             if resident.failure != state.failure {
@@ -4117,6 +4129,7 @@ impl Server {
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
         let schedule_pending_until = state.schedule.pending_until();
+        let schedule = state.schedule.outline();
         let queued_input = !state.queued_messages.is_empty();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
         let compact = state.capabilities.compact;
@@ -4219,6 +4232,7 @@ impl Server {
             interrupt_subagents,
             background_tasks: Some(background_tasks),
             schedule_pending_until,
+            schedule,
             work_hold: Some(work_hold),
             account_reports,
             side_answers,
