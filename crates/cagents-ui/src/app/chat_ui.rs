@@ -17413,18 +17413,21 @@ impl Cagents {
                 None | Some(HistoryNavigation::EarlierEdge)
             ) && !runtime.window_held
                 && !runtime.snapshot.has_later;
-            if holding_live_window && scroll.is_none() {
-                // The acknowledgment itself can install a replacement.
-                // Wait for its layout before interpreting the old position.
-                if runtime.is_visible() {
-                    return Task::none();
-                }
-            } else {
-                runtime.deferred_hold = false;
-                if holding_live_window
-                    && let Some(scroll) = scroll.filter(|scroll| !scroll.at_bottom())
-                {
-                    if let Some(sought) = runtime.history_index(scroll) {
+            // The acknowledgment itself can install a replacement. A visible
+            // pane waits for its layout before interpreting the old position.
+            if holding_live_window && scroll.is_none() && runtime.is_visible() {
+                return Task::none();
+            }
+            runtime.deferred_hold = false;
+            if holding_live_window {
+                // A hidden pane never lays out the replacement, so its last
+                // observation can only say whether the reader left the end.
+                let left_end = scroll.map_or_else(
+                    || !runtime.parent_scroll().at_bottom(),
+                    |scroll| !scroll.at_bottom(),
+                );
+                if left_end {
+                    if let Some(sought) = scroll.and_then(|scroll| runtime.history_index(scroll)) {
                         runtime.deferred_page = None;
                         return self.follow_into_history(target, sought);
                     }
@@ -23667,9 +23670,37 @@ impl Cagents {
                 }
                 if !current_layout {
                     // An old or provisional report can leave the live end.
-                    // Its pixels cannot decide where to seek or fetch next.
+                    // Its pixels cannot decide where to seek or fetch next,
+                    // so keep the gesture for the settled layout to place.
                     if hold_requested {
                         runtime.defer_history_hold();
+                    }
+                    // A page already on its way answers the gesture.
+                    let paging = runtime
+                        .commands
+                        .iter()
+                        .any(|pending| pending.page.is_some());
+                    let page = match direction {
+                        _ if paging => None,
+                        Some(view::Page::Earlier)
+                            if runtime.snapshot.has_earlier
+                                && runtime
+                                    .deferred_page
+                                    .is_none_or(|page| page == HistoryNavigation::EarlierEdge) =>
+                        {
+                            Some(HistoryNavigation::EarlierEdge)
+                        }
+                        Some(view::Page::Newer)
+                            if runtime.snapshot.has_later && runtime.deferred_page.is_none() =>
+                        {
+                            Some(HistoryNavigation::NewerEdge)
+                        }
+                        _ => None,
+                    };
+                    if page.is_some() {
+                        runtime.deferred_page = page;
+                    }
+                    if hold_requested || page.is_some() {
                         return self.resume_history_navigation(target);
                     }
                     return Task::none();
@@ -23768,6 +23799,10 @@ impl Cagents {
                         }
                         return hold;
                     }
+                    // This gesture answers one a stale layout deferred.
+                    if runtime.deferred_page == Some(HistoryNavigation::EarlierEdge) {
+                        runtime.deferred_page = None;
+                    }
                     return self.chat_send(target, Command::LoadEarlier, false);
                 }
                 if direction == Some(view::Page::Newer)
@@ -23780,6 +23815,9 @@ impl Cagents {
                             runtime.deferred_page = Some(HistoryNavigation::NewerEdge);
                         }
                         return hold;
+                    }
+                    if runtime.deferred_page == Some(HistoryNavigation::NewerEdge) {
+                        runtime.deferred_page = None;
                     }
                     return self.chat_send(target, Command::LoadLater, false);
                 }

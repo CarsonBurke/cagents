@@ -4007,6 +4007,67 @@ fn a_deferred_hold_runs_before_an_earlier_edge_fetch() {
 }
 
 #[test]
+fn a_provisional_wheel_toward_earlier_history_pages_once_its_layout_settles() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    let at_top = live_history_scroll(20_100.0).with_kept(Some(view::Kept {
+        older_end: 22_000.0,
+        newer_start: 22_000.0,
+    }));
+    // Restoration reports no layout, so its pixels cannot fetch a page.
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        at_top,
+        Some(view::Page::Earlier),
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.deferred_hold);
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        at_top.with_history_layout(Some(runtime.history_layout())),
+    );
+    drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::Seek { index: 327 }));
+    assert_eq!(runtime.deferred_page, Some(HistoryNavigation::EarlierEdge));
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::LoadEarlier));
+    assert_eq!(runtime.deferred_page, None);
+}
+
+#[test]
+fn a_settled_wheel_answers_the_page_a_provisional_one_deferred() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    drop(app.chat_send(target, Command::Seek { index: 327 }, false));
+    settle(&mut app, card, Ok(()));
+    let at_top = live_history_scroll(20_100.0).with_kept(Some(view::Kept {
+        older_end: 22_000.0,
+        newer_start: 22_000.0,
+    }));
+    drop(app.handle_chat_ui(Action::Scrolled(
+        target,
+        None,
+        at_top,
+        Some(view::Page::Earlier),
+    )));
+    assert_eq!(
+        chat_runtime(&app, card).deferred_page,
+        Some(HistoryNavigation::EarlierEdge)
+    );
+    // The settled layout's first report is the next wheel, which fetches.
+    scrolled(&mut app, target, at_top, Some(view::Page::Earlier));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.repeats(&Command::LoadEarlier));
+    assert_eq!(runtime.deferred_page, None);
+}
+
+#[test]
 fn a_hidden_panes_deferred_hold_does_not_starve_its_requested_page() {
     let (mut app, card, target, handle) = history_app();
     publish_live_history(&mut app, target, &handle);
@@ -4115,6 +4176,13 @@ fn a_reader_resting_at_a_held_windows_end_follows_the_conversation_again() {
             }
         });
         drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        // Its new layout is what places the reader at the end.
+        let runtime = chat_runtime(&app, card);
+        runtime.observed_scroll.borrow_mut().insert(
+            None,
+            scroll(20_600.0).with_history_layout(Some(runtime.history_layout())),
+        );
+        drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
         let runtime = chat_runtime(&app, card);
         assert!(!runtime.window_held, "dropped: {dropped}");
         assert_eq!(
@@ -4491,7 +4559,15 @@ fn a_seek_uses_the_history_extent_after_an_in_flight_provider_page() {
     snapshot.history_loading = false;
     handle.publish_snapshot_for_test(snapshot);
     app.chat_runtime_mut(target).unwrap().refresh();
+    // The seek waits for the viewport laid out over the provider's extent.
     drop(app.resume_history_navigation(target));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    runtime.observed_scroll.borrow_mut().insert(
+        None,
+        scroll.with_history_layout(Some(runtime.history_layout())),
+    );
+    drop(app.handle_chat_ui(Action::HistoryViewportChanged(target)));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.sought, Some(20));
     assert_eq!(runtime.scroll_memory.landing(), Some(20));
