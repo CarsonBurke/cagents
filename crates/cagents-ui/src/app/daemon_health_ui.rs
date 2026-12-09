@@ -138,6 +138,8 @@ impl Cagents {
                     Err(error) => self.daemon_health_ui.error = Some(error),
                 }
                 if self.daemon_health_ui.confirmation {
+                    // An Enter held on Restart does not cancel what failed.
+                    self.held_key.forget();
                     self.daemon_health_ui.focus = 0;
                     self.focus_daemon_health_if_exposed()
                 } else {
@@ -923,7 +925,7 @@ mod tests {
         assert!(app.daemon_health_ui.target.is_none());
         assert_eq!(app.daemon_health_ui.focus, 0);
         // Held on Check again, the Enter does not answer the check it
-        // started.
+        // started. `key` presses every key on the Tab code; so does this.
         let held = crate::app::tests::KeyPress::named(keyboard::key::Named::Enter)
             .code(keyboard::key::Code::Tab)
             .repeat(true)

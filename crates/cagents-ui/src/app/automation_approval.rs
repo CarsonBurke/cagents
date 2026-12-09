@@ -1048,6 +1048,9 @@ impl Cagents {
                         self.close_automation_approval()
                     }
                     Err(error) => {
+                        // An Enter held on the decision does not dismiss
+                        // the failure it reports.
+                        self.held_key.forget();
                         state.error = Some(error.to_string());
                         state.focus = 0;
                         approval_focus(state.generation, 0)

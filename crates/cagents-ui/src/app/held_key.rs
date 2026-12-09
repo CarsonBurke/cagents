@@ -52,6 +52,13 @@ impl HeldKey {
         }
     }
 
+    /// Forgets which surface the key went down on, when that surface moves
+    /// its choice under the key, as a failed answer returning to Cancel
+    /// does: the key's repeats then answer nothing.
+    pub(super) fn forget(&mut self) {
+        self.0 = None;
+    }
+
     /// Whether `surface` may act on the key `event`, which it would act on:
     /// a press, which it then owns, or a repeat of a press it owns.
     pub(super) fn admits(&mut self, event: &keyboard::Event, surface: Surface) -> bool {
@@ -121,6 +128,17 @@ mod tests {
         held.note(&enter(Code::Enter, false));
         held.note(&enter(Code::Enter, true));
         assert!(!held.admits(&enter(Code::Enter, true), surface));
+    }
+
+    #[test]
+    fn a_surface_that_moved_its_choice_refuses_them() {
+        let mut held = HeldKey::default();
+        let surface = Surface::SessionRecovery(1);
+        assert!(held.admits(&enter(Code::Enter, false), surface));
+        // Recovery failed and put the keyboard back on Cancel.
+        held.forget();
+        assert!(!held.admits(&enter(Code::Enter, true), surface));
+        assert!(held.admits(&enter(Code::Enter, false), surface));
     }
 
     #[test]

@@ -269,6 +269,8 @@ impl Cagents {
                 match result {
                     Ok(()) => self.close_session_recovery(),
                     Err(error) => {
+                        // An Enter held on Recover does not cancel what failed.
+                        self.held_key.forget();
                         self.session_recovery.error = Some(error);
                         self.session_recovery.focus = 0;
                         recovery_focus(0)
