@@ -1208,15 +1208,30 @@ impl Operation for ScopeFocus {
     }
 }
 
-/// Whether a held press left any control beneath a [`focus_holding_layer`]
-/// focused, and whether that control is a text field.
+/// Whether any control beneath a [`focus_holding_layer`] is focused, and
+/// which text field, if one is.
 #[derive(Default)]
 struct HeldFocus {
     any: bool,
     /// The last focused control seen; a text field reports itself as
     /// focusable and then as a text input under the same ID.
     focused: Option<Id>,
-    text_field: bool,
+    text_field: Option<Id>,
+}
+
+impl HeldFocus {
+    fn of<Message>(
+        element: &mut Element<'_, Message>,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+    ) -> Self {
+        let mut focus = Self::default();
+        element
+            .as_widget_mut()
+            .operate(tree, layout, renderer, &mut focus);
+        focus
+    }
 }
 
 impl Operation for HeldFocus {
@@ -1239,14 +1254,17 @@ impl Operation for HeldFocus {
         _bounds: Rectangle,
         _state: &mut dyn operation::TextInput,
     ) {
-        self.text_field |= id.is_some() && self.focused.as_ref() == id;
+        if id.is_some() && self.focused.as_ref() == id {
+            self.text_field = id.cloned();
+        }
     }
 }
 
 /// The clipboard as seen beneath a [`focus_holding_layer`] during a press:
-/// writes, such as a finished selection becoming the primary selection,
-/// still land, but every read finds nothing, so a middle click pastes no
-/// primary selection into a field or terminal that keeps no keyboard.
+/// everything but a read passes through, such as a finished selection
+/// becoming the primary selection, but every read finds nothing, so a
+/// middle click pastes no primary selection into a field or terminal that
+/// keeps no keyboard.
 struct Unreadable<'a>(&'a mut dyn Clipboard);
 
 impl Clipboard for Unreadable<'_> {
@@ -1259,6 +1277,42 @@ impl Clipboard for Unreadable<'_> {
     }
     fn write(&mut self, kind: cosmic::iced::advanced::clipboard::Kind, contents: String) {
         self.0.write(kind, contents);
+    }
+    fn write_data(
+        &mut self,
+        kind: cosmic::iced::advanced::clipboard::Kind,
+        contents: cosmic::iced::clipboard::mime::ClipboardStoreData<
+            Box<dyn Send + Sync + 'static + cosmic::iced::clipboard::mime::AsMimeTypes>,
+        >,
+    ) {
+        self.0.write_data(kind, contents);
+    }
+    fn register_dnd_destination(
+        &self,
+        surface: cosmic::iced::clipboard::dnd::DndSurface,
+        rectangles: Vec<cosmic::iced::clipboard::dnd::DndDestinationRectangle>,
+    ) {
+        self.0.register_dnd_destination(surface, rectangles);
+    }
+    fn set_action(&self, action: cosmic::iced::clipboard::dnd::DndAction) {
+        self.0.set_action(action);
+    }
+    fn start_dnd(
+        &mut self,
+        internal: bool,
+        source_surface: Option<cosmic::iced::advanced::clipboard::DndSource>,
+        icon_surface: Option<cosmic::iced::advanced::clipboard::DynIconSurface>,
+        content: Box<dyn cosmic::iced::clipboard::mime::AsMimeTypes + Send + 'static>,
+        actions: cosmic::iced::clipboard::dnd::DndAction,
+    ) {
+        self.0
+            .start_dnd(internal, source_surface, icon_surface, content, actions);
+    }
+    fn end_dnd(&self) {
+        self.0.end_dnd();
+    }
+    fn request_logical_window_size(&self, width: f32, height: f32) {
+        self.0.request_logical_window_size(width, height);
     }
 }
 
@@ -1669,6 +1723,47 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
             let base = layouts.next().expect("layer base");
             (base, layouts.next().expect("layer front"))
         };
+        if self.front_holds_focus
+            && matches!(
+                event,
+                Event::Keyboard(cosmic::iced::keyboard::Event::KeyPressed { .. })
+            )
+        {
+            // Something beneath took the keyboard without a press, such as
+            // a filter its button opened and focused: the key, and the
+            // keyboard, go back to the front.
+            let (base, front) = layouts();
+            if HeldFocus::of(&mut self.children[0], &mut tree.children[0], base, renderer).any {
+                self.children[0].as_widget_mut().operate(
+                    &mut tree.children[0],
+                    base,
+                    renderer,
+                    &mut operation::focusable::unfocus::<()>(),
+                );
+                self.children[1].as_widget_mut().operate(
+                    &mut tree.children[1],
+                    front,
+                    renderer,
+                    &mut FocusNth {
+                        target: 0,
+                        index: 0,
+                    },
+                );
+                shell.request_redraw();
+            }
+        }
+        // The text field focused beneath before a held press, if any, so
+        // that only a field the press itself focused counts as reached.
+        let before = holding
+            .then(|| {
+                HeldFocus::of(
+                    &mut self.children[0],
+                    &mut tree.children[0],
+                    layouts().0,
+                    renderer,
+                )
+            })
+            .unwrap_or_default();
         let front_focus = holding.then(|| {
             let mut place = ScopeFocus::default();
             self.children[1].as_widget_mut().operate(
@@ -1731,13 +1826,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
             return;
         };
         let (base, front) = layouts();
-        let mut base_focus = HeldFocus::default();
-        self.children[0].as_widget_mut().operate(
-            &mut tree.children[0],
-            base,
-            renderer,
-            &mut base_focus,
-        );
+        let base_focus =
+            HeldFocus::of(&mut self.children[0], &mut tree.children[0], base, renderer);
         if let Some(held) = held_shell {
             shell.request_redraw_at(held.redraw_request());
             shell.request_animation(held.animation_request());
@@ -1755,7 +1845,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
         // A text field the press reached gets no keyboard to answer, so
         // nothing it reported, such as its `on_focus`, happened: the app
         // would otherwise remember a focus that it never sees revoked.
-        if !base_focus.text_field {
+        if base_focus.text_field.is_none() || base_focus.text_field == before.text_field {
             for message in held_messages {
                 shell.publish(message);
             }
@@ -1774,8 +1864,13 @@ impl<Message> Widget<Message, Theme, Renderer> for Layers<'_, Message> {
             shell.request_redraw();
         }
         // A press that took focus from the front, wherever it landed but on
-        // another of the front's controls, gives it back.
-        if let (Some(target), None) = (front_focus, now.focused) {
+        // another of the front's controls, gives it back; one beneath that
+        // finds the keyboard already taken from the front returns it.
+        let target = match front_focus {
+            Some(target) => Some(target),
+            None => before.any.then_some(0),
+        };
+        if let (Some(target), None) = (target, now.focused) {
             self.children[1].as_widget_mut().operate(
                 &mut tree.children[1],
                 front,
@@ -6610,6 +6705,55 @@ mod tests {
                 assert_eq!(focused_controls(&mut tips), [Id::new("held.query")]);
             }
         }
+    }
+
+    /// A field beneath a front that holds focus can still take the keyboard
+    /// without a press, as a filter its button opened and focused does.
+    /// A press beneath then still reaches a button there, and the next key
+    /// or press gives the keyboard back to the front (#7397).
+    #[test]
+    fn a_focus_holding_layer_takes_back_a_keyboard_taken_without_a_press() {
+        use cosmic::iced::keyboard::key::Named;
+        const BUTTON: u8 = 3;
+        let view = || {
+            focus_holding_layer(
+                widget::column::with_children(vec![
+                    widget::text_input("", "")
+                        .id(Id::new("taken.field"))
+                        .on_input(|_| 0u8)
+                        .into(),
+                    widget::button::text("Run")
+                        .id(Id::new("taken.button"))
+                        .on_press(BUTTON)
+                        .into(),
+                ])
+                .into(),
+                widget::container(
+                    widget::text_input("", "")
+                        .id(Id::new("taken.query"))
+                        .on_input(|_| 0u8),
+                )
+                .padding([160, 0, 0, 0])
+                .into(),
+                true,
+            )
+        };
+        let mut tips = Tips::new(view());
+        tips.focus("taken.field");
+        tips.point(Point::new(20.0, 50.0));
+        let mut published = tips.send(Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        )));
+        published.extend(tips.send(Event::Mouse(mouse::Event::ButtonReleased(
+            mouse::Button::Left,
+        ))));
+        assert!(published.contains(&BUTTON), "{published:?}");
+        assert_eq!(focused_controls(&mut tips), [Id::new("taken.query")]);
+
+        let mut tips = Tips::new(view());
+        tips.focus("taken.field");
+        tips.key(Named::ArrowLeft);
+        assert_eq!(focused_controls(&mut tips), [Id::new("taken.query")]);
     }
 
     #[test]
