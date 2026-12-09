@@ -516,6 +516,8 @@ impl Cagents {
             && (state.indexing.is_some() || !state.asking.is_empty())
         {
             "Looking for conversations…".to_owned()
+        } else if state.rows.is_empty() && state.withdrew {
+            "No other conversations to resume.".to_owned()
         } else if state.rows.is_empty() && state.error.is_some() {
             // The footer says why; "none yet" would deny what it reports.
             "No conversations could be listed.".to_owned()

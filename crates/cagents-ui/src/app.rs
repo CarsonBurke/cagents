@@ -13086,7 +13086,9 @@ impl Cagents {
                             },
                             design::title(if let Some((title, _)) = self.update_restore_wait(id) {
                                 std::borrow::Cow::Borrowed(title)
-                            } else if self.reopen_failed(id) {
+                            } else if self.reopen_failed(id)
+                                || self.missing_transcript_diagnostic(id).is_some()
+                            {
                                 std::borrow::Cow::Borrowed("Couldn't reopen this conversation")
                             } else if self.terminal_creation_failed(id) {
                                 terminal_failure::creation_title(None)

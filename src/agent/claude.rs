@@ -359,6 +359,7 @@ pub fn transcript_for_start(
     let project = if lookup.hashed() {
         let mut candidate = None;
         let mut dangling_transcript = false;
+        let mut irregular_transcript = false;
         for project in projects {
             let project = project.map_err(|e| Unavailable(e.to_string()))?;
             let path = project.join(&lookup.filename);
@@ -373,7 +374,9 @@ pub fn transcript_for_start(
                         ));
                     }
                 }
-                Ok(_) => {}
+                // Something other than a transcript holds its name, so the
+                // transcript is not simply missing.
+                Ok(_) => irregular_transcript = true,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     match std::fs::symlink_metadata(&path) {
                         Ok(metadata) => dangling_transcript |= metadata.file_type().is_symlink(),
@@ -387,6 +390,12 @@ pub fn transcript_for_start(
         candidate.ok_or_else(|| {
             if dangling_transcript {
                 Invalid("Exact Claude transcript not found for this long project path".into())
+            } else if irregular_transcript {
+                Unavailable(format!(
+                    "{} under {} is not a regular file",
+                    lookup.filename,
+                    root.display()
+                ))
             } else {
                 Missing(format!(
                     "{} was not found under {}",
@@ -753,6 +762,14 @@ mod tests {
             transcript_for_start(&config, &cwd, SESSION),
             Err(TranscriptError::Missing(_))
         ));
+        // A directory under the transcript's name is not a missing transcript.
+        let irregular = config.join("projects").join(format!("{prefix}-irregular"));
+        std::fs::create_dir_all(irregular.join(format!("{SESSION}.jsonl"))).unwrap();
+        assert!(matches!(
+            transcript_for_start(&config, &cwd, SESSION),
+            Err(TranscriptError::Unavailable(message)) if message.contains("not a regular file")
+        ));
+        std::fs::remove_dir_all(&irregular).unwrap();
         let first = config.join("projects").join(format!("{prefix}-first"));
         let second = config.join("projects").join(format!("{prefix}-second"));
         for directory in [&first, &second] {

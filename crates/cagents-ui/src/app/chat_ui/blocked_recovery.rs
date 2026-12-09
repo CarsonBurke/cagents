@@ -364,7 +364,10 @@ impl Cagents {
         (current && shown).then_some(blocked)
     }
 
-    fn missing_transcript_diagnostic(&self, card: CardId) -> Option<(&chat::Session, &str)> {
+    pub(in crate::app) fn missing_transcript_diagnostic(
+        &self,
+        card: CardId,
+    ) -> Option<(&chat::Session, &str)> {
         let CardKind::Chat(current) = &self.card_state(card)?.kind else {
             return None;
         };

@@ -72,6 +72,9 @@ pub(super) struct State {
     queued_draft_check: Option<u64>,
     kept_draft_recovery: Option<KeptDraftRecovery>,
     transcript_check: Option<TranscriptCheck>,
+    /// Whether this opening removed a listed conversation whose transcript
+    /// was gone, so an empty list does not read as a failed listing.
+    withdrew: bool,
     held_completions: Vec<(uuid::Uuid, ResumeCompletion)>,
     ask_agents_when_writable: bool,
     /// Panes put in place for conversations still being prepared to resume.
@@ -1330,6 +1333,7 @@ impl Cagents {
         state.replace = None;
         state.asked_from = None;
         state.error = None;
+        state.withdrew = false;
         state.indexing = Some((0, 0));
         state.scroll = 0.0;
         state.selected = None;
@@ -1638,6 +1642,9 @@ impl Cagents {
         let check = state.transcript_check.take().unwrap();
         state.loading = false;
         if check.device.as_ref() != crate::device::selected() {
+            self.resume_error(
+                "The selected device changed before this conversation opened. Choose it again.",
+            );
             return Task::none();
         }
         let Some(row) = self.resume_ui.rows.iter().find(|row| {
@@ -1656,12 +1663,14 @@ impl Cagents {
         if !missing || has_attachment {
             return self.resume_picked_row(check.card);
         }
+        let error = missing_transcript_withdrawn(&row.title, &check.path);
         let state = &mut self.resume_ui;
         let selected = state.selection_to_keep();
         state.rows.retain(|row| row.card != check.card);
+        state.withdrew = true;
         state.preview = None;
         self.resume_rows_changed(selected);
-        self.resume_error(chat::failure::MISSING_CLAUDE_TRANSCRIPT);
+        self.resume_error(&error);
         self.reveal_resume_selection()
     }
 
@@ -3674,6 +3683,15 @@ impl Cagents {
     }
 }
 
+/// Why a listed conversation left the list, naming it and the file to put
+/// back, since its row is no longer there to point at.
+fn missing_transcript_withdrawn(title: &str, path: &Path) -> String {
+    format!(
+        "“{title}” can't be resumed because its saved Claude transcript is missing. Restore {}, then open Resume again.",
+        path.display()
+    )
+}
+
 /// Indices of the rows matching `query` within `scope`.
 /// The rows `query` matches, best first, among those `scope` admits, and how
 /// many it matches at each reach. Every word is looked for on its own: in
@@ -3820,8 +3838,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_removed_claude_transcript_withdraws_only_its_discovered_row() {
+    /// A picker listing one Claude conversation discovered at a real path and
+    /// one saved conversation, as indexing would leave them.
+    fn discovered_claude_picker() -> (Cagents, tempfile::TempDir, PathBuf, CardId, CardId) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("discovered.jsonl");
         std::fs::write(&path, "fixture transcript").unwrap();
@@ -3850,17 +3869,57 @@ mod tests {
         let retained = saved.card;
         app.resume_ui.rows = vec![row, saved];
         app.refilter_resume();
-        std::fs::remove_file(&path).unwrap();
+        (app, directory, path, discovered, retained)
+    }
 
-        let check = app.update_resume(Action::Resume(discovered));
+    /// Chooses `card` and returns the transcript check's receipt.
+    async fn check_transcript(app: &mut Cagents, card: CardId) -> Action {
+        let check = app.update_resume(Action::Resume(card));
         assert!(app.resume_ui.loading);
         let mut replies = iced::runtime::task::into_stream(check).unwrap();
         let Some(iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(
-            reply @ Action::TranscriptChecked { missing: true, .. },
+            reply @ Action::TranscriptChecked { .. },
         )))) = replies.next().await
         else {
-            panic!("the real check must confirm the missing transcript");
+            panic!("choosing a discovered Claude row checks its transcript");
         };
+        reply
+    }
+
+    #[tokio::test]
+    async fn a_present_claude_transcript_resumes_its_row() {
+        let (mut app, _directory, _path, discovered, _) = discovered_claude_picker();
+        let reply = check_transcript(&mut app, discovered).await;
+        assert!(matches!(
+            reply,
+            Action::TranscriptChecked { missing: false, .. }
+        ));
+        drop(app.update_resume(reply));
+        assert!(app.resume_ui.transcript_check.is_none());
+        assert!(!app.resume_ui.withdrew);
+        assert!(
+            app.resume_ui.rows.iter().any(|row| row.card == discovered),
+            "a present transcript keeps its row"
+        );
+        assert!(
+            app.resume_ui
+                .error
+                .as_deref()
+                .is_none_or(|error| !error.contains("transcript is missing")),
+            "{:?}",
+            app.resume_ui.error
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_claude_transcript_withdraws_only_its_discovered_row() {
+        let (mut app, _directory, path, discovered, retained) = discovered_claude_picker();
+        std::fs::remove_file(&path).unwrap();
+        let reply = check_transcript(&mut app, discovered).await;
+        assert!(matches!(
+            reply,
+            Action::TranscriptChecked { missing: true, .. }
+        ));
         let old = reply.clone();
         drop(app.update_resume(reply));
         assert!(app.resume_ui.open);
@@ -3869,8 +3928,9 @@ mod tests {
         assert_eq!(app.resume_ui.rows[0].card, retained);
         assert_eq!(
             app.resume_ui.error.as_deref(),
-            Some(chat::failure::MISSING_CLAUDE_TRANSCRIPT)
+            Some(missing_transcript_withdrawn("Discovered conversation", &path).as_str())
         );
+        assert!(app.resume_ui.withdrew);
         assert!(app.card_state(discovered).is_none());
 
         drop(app.update_resume(Action::Close));
