@@ -103,7 +103,11 @@ impl Calendar {
     /// 23:42`, `Monday at 14:05`, `Dec 7 at 23:42`, `Dec 7, 2025`. A moment
     /// still to come is named as [`Calendar::moment`] names it.
     pub fn recent(&self, at: Timestamp) -> Recent {
-        let seconds = self.now.as_second() - at.as_second();
+        let mut seconds = self.now.as_second() - at.as_second();
+        // Another device's clock may run a little ahead of this one's.
+        if (-CLOCK_SKEW..0).contains(&seconds) {
+            seconds = 0;
+        }
         if seconds < 0 {
             return Recent {
                 text: self.moment(at),
@@ -146,18 +150,20 @@ impl Calendar {
                     }
                     _ => here.strftime("%b %-d, %Y").to_string(),
                 };
-                // Day names move on at the reader's midnight.
-                let changes = (days <= 6)
-                    .then(|| {
-                        self.now
-                            .to_zoned(self.zone.clone())
-                            .tomorrow()
-                            .ok()?
-                            .start_of_day()
-                            .ok()
-                    })
-                    .flatten()
-                    .map(|midnight| midnight.timestamp());
+                // Day names move on at the reader's midnight, and a date
+                // gains its year when the year turns.
+                let now = self.now.to_zoned(self.zone.clone());
+                let changes = if days <= 6 {
+                    now.tomorrow().ok().and_then(|day| day.start_of_day().ok())
+                } else if here.year() == today.year() {
+                    now.first_of_year()
+                        .ok()
+                        .and_then(|first| first.checked_add(jiff::Span::new().years(1)).ok())
+                        .and_then(|next| next.start_of_day().ok())
+                } else {
+                    None
+                }
+                .map(|midnight| midnight.timestamp());
                 (text, changes)
             }
         };
@@ -172,6 +178,10 @@ impl Calendar {
             .to_string()
     }
 }
+
+/// How far ahead of this computer's clock a recorded time may be and still
+/// read as "Just now", for a device whose clock runs a little fast.
+const CLOCK_SKEW: i64 = 5 * 60;
 
 /// Up to this many seconds ago, a moment reads as hours ago rather than by
 /// its day; past half a day the time of day says more.
@@ -389,7 +399,21 @@ mod tests {
             changes("2026-12-08T22:42:00Z"),
             Some(at("2026-12-09T23:00:00Z"))
         );
-        assert_eq!(changes("2026-12-02T13:05:00Z"), None);
+        // A date in this year gains its year at the next new year.
+        assert_eq!(
+            changes("2026-12-02T13:05:00Z"),
+            Some(at("2026-12-31T23:00:00Z"))
+        );
+        assert_eq!(changes("2025-12-02T13:05:00Z"), None);
+        assert_eq!(
+            changes("2026-12-09T13:59:30Z"),
+            Some(at("2026-12-09T14:00:30Z"))
+        );
+        // "Today at" becomes "Yesterday at" at midnight.
+        assert_eq!(
+            changes("2026-12-09T01:30:00Z"),
+            Some(at("2026-12-09T23:00:00Z"))
+        );
     }
 
     #[test]
@@ -401,6 +425,9 @@ mod tests {
         assert_eq!(phrase("2026-12-08T22:42:00Z"), "yesterday at 23:42");
         assert_eq!(phrase("2026-12-07T13:05:00Z"), "on Monday at 14:05");
         assert_eq!(phrase("2026-12-02T13:05:00Z"), "on Dec 2 at 14:05");
+        assert_eq!(phrase("2025-12-07T13:05:00Z"), "on Dec 7, 2025");
+        // A device clock a minute fast still reads as now.
+        assert_eq!(phrase("2026-12-09T14:01:00Z"), "just now");
         assert_eq!(
             berlin.full(at("2026-12-08T22:42:00Z")),
             "Tuesday, December 8, 2026 at 23:42"

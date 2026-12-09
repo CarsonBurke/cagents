@@ -1174,7 +1174,8 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
 #[test]
 fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() {
     use iced::advanced::{layout, widget::Tree};
-    let at = 1_700_000_000_000;
+    // Days back, on a minute, so a changed minute changes the label itself.
+    let at = (chat::now_ms().unwrap() - 3 * 86_400_000) / 60_000 * 60_000;
     let item = chat::Item {
         id: "dated-retained-answer".into(),
         role: chat::Role::Assistant,
@@ -2689,6 +2690,13 @@ fn timeline_activity_follows_real_work_and_settles_into_the_finished_stamp() {
         super::super::tests::presentation_text("answer", "Because."),
     ];
     assert_eq!(runtime.closing_answer(), Some("answer"));
+    // An answer stopped before its first word draws nothing, so the close
+    // stands in the footer of the last row that is drawn.
+    Arc::make_mut(&mut runtime.snapshot)
+        .items
+        .push(super::super::tests::presentation_text("unstarted", ""));
+    assert_eq!(runtime.closing_answer(), Some("answer"));
+    Arc::make_mut(&mut runtime.snapshot).items.pop();
     Arc::make_mut(&mut runtime.snapshot)
         .items
         .push(super::super::tests::item(

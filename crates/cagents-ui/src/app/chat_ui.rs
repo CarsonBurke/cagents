@@ -7363,32 +7363,31 @@ impl Runtime {
     }
 
     /// Reads every shown time again once the soonest of them reads
-    /// differently, as "5 min ago" becoming "6 min ago". Says whether any
-    /// changed; until one is due this is a comparison.
-    fn relabel_times(&mut self, calendar: &crate::ui_controls::Calendar) -> bool {
+    /// differently, as "5 min ago" becoming "6 min ago". Until one is due
+    /// this is a comparison; the full times in tooltips never change.
+    fn relabel_times(&mut self, calendar: &crate::ui_controls::Calendar) {
         if self.stamps_change_at.is_none_or(|due| calendar.at() < due) {
-            return false;
+            return;
         }
         let mut changes = None;
         for cached in self.cache.values_mut().chain(self.child_cache.values_mut()) {
-            let Some((at, label, full)) = cached.stamp.as_mut() else {
+            let Some((at, label, _)) = cached.stamp.as_mut() else {
                 continue;
             };
-            if let Some(((_, now_label, now_full), next)) = recorded_message_stamp(*at, calendar) {
-                *label = now_label;
-                *full = now_full;
-                changes = sooner(changes, next);
+            if let Some(time) = crate::ui_controls::timestamp_ms(*at) {
+                let recent = calendar.recent(time);
+                *label = recent.text;
+                changes = sooner(changes, recent.changes);
             }
         }
         if let Some(stamp) = self.finished_stamp.as_mut()
-            && let Some((when, full, next)) = FinishedStamp::read(stamp.at, calendar)
+            && let Some(time) = crate::ui_controls::timestamp_ms(stamp.at)
         {
-            stamp.when = when;
-            stamp.full = full;
-            changes = sooner(changes, next);
+            let recent = calendar.recent(time);
+            stamp.when = recent.in_sentence();
+            changes = sooner(changes, recent.changes);
         }
         self.stamps_change_at = changes;
-        true
     }
 
     fn prepare_transcript_cache(&mut self, snapshot: &Snapshot) -> preparation::MetadataRetirement {
@@ -8749,6 +8748,8 @@ impl Runtime {
         let result = self.present();
         if visible {
             if changed {
+                // Times read while it was hidden may have moved on.
+                self.relabel_times(&crate::ui_controls::Calendar::now());
                 self.refresh();
                 if self.presentation_evicted
                     && (self.snapshot.error.is_some() || self.error.is_some())

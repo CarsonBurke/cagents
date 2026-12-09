@@ -3673,8 +3673,23 @@ impl Runtime {
         if self.selected_subagent.is_some() {
             return None;
         }
-        let last = self.snapshot.items.last()?;
-        (last.role == chat::Role::Assistant
+        // The last row drawn, not the last item: an answer stopped before
+        // its first word draws nothing, and nor does empty reasoning.
+        let last = self
+            .snapshot
+            .items
+            .iter()
+            .rev()
+            .find(|item| turn::renders(&item.content))?;
+        // A notice about the last turn is drawn after it, and the close
+        // follows that notice on a line of its own.
+        let noticed = self
+            .turns
+            .iter()
+            .last()
+            .is_some_and(|turn| self.turn_notices(turn).next().is_some());
+        (!noticed
+            && last.role == chat::Role::Assistant
             && matches!(
                 last.content,
                 ItemContent::Text {
