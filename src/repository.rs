@@ -21,6 +21,8 @@ mod operation_store;
 pub use operation_store::{
     PendingOperation, PendingOperationStatus, WorktreeJournalViolation, WorktreeOperationStore,
 };
+mod private_index;
+pub use private_index::{IndexCopy, PrivateIndexes};
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 
@@ -4067,11 +4069,29 @@ pub enum RepositoryError {
 pub struct RepositoryService<E = SystemProcessExecutor> {
     git: PathBuf,
     executor: Arc<E>,
+    /// Where status reads of a local checkout get their index; see
+    /// [`PrivateIndexes`]. Never set for an executor that runs Git
+    /// elsewhere, whose checkouts this process cannot copy.
+    indexes: Option<Arc<PrivateIndexes>>,
 }
 
 impl RepositoryService<SystemProcessExecutor> {
+    /// Git on this machine. Status reads go through this process's private
+    /// index copies once [`PrivateIndexes::enable`] has been called.
     pub fn system(git: impl Into<PathBuf>) -> Self {
-        Self::new(git, Arc::new(SystemProcessExecutor))
+        Self {
+            indexes: PrivateIndexes::enabled(),
+            ..Self::new(git, Arc::new(SystemProcessExecutor))
+        }
+    }
+
+    /// Reads status through `indexes` rather than this process's own.
+    #[doc(hidden)]
+    pub fn with_private_indexes(self, indexes: Arc<PrivateIndexes>) -> Self {
+        Self {
+            indexes: Some(indexes),
+            ..self
+        }
     }
 }
 
@@ -4080,6 +4100,8 @@ impl RepositoryService<SystemProcessExecutor> {
 pub struct GitQuery<'a, E> {
     service: &'a RepositoryService<E>,
     command: CommandSpec,
+    /// The index copy the command reads, kept until it has finished.
+    copy: Option<Arc<IndexCopy>>,
 }
 
 impl<E: ProcessExecutor> GitQuery<'_, E> {
@@ -4089,37 +4111,28 @@ impl<E: ProcessExecutor> GitQuery<'_, E> {
         self
     }
 
-    /// Read through `index`, a private copy of the checkout's index, instead
-    /// of `.git/index`. With `refresh`, Git may also rewrite the copy's stale
-    /// stat data under the copy's own lock, which a read of the real index
-    /// must never do. The copy must keep the real index's mtime, which Git's
-    /// racy-entry check compares file times against.
-    ///
-    /// A refresh writes the copy whole: a split index would otherwise put a
-    /// new shared index file in the checkout's Git directory.
-    pub fn private_index(mut self, index: &Path, refresh: bool) -> Self {
-        self.command = self.command.env("GIT_INDEX_FILE", index);
-        if refresh {
-            let arguments = &mut self.command.arguments;
-            if let Some(at) = arguments
-                .iter()
-                .position(|argument| argument == "--no-optional-locks")
-            {
-                arguments.splice(
-                    at..=at,
-                    [
-                        OsString::from("-c"),
-                        OsString::from("core.splitIndex=false"),
-                    ],
-                );
-            }
-            self.command = self.command.env("GIT_OPTIONAL_LOCKS", "1");
-        }
+    /// Read through this process's private copy of `worktree`'s index, if it
+    /// has one, instead of `.git/index`. With `refresh`, Git may also rewrite
+    /// the copy's stale stat data under the copy's own lock, which a read of
+    /// the real index must never do.
+    pub fn private_index(mut self, worktree: &Path, refresh: bool) -> Self {
+        let (command, copy) = self
+            .service
+            .through_private_index(worktree, self.command, refresh);
+        self.command = command;
+        self.copy = copy;
+        self
+    }
+
+    pub fn output_limits(mut self, stdout: usize, stderr: usize) -> Self {
+        self.command = self.command.output_limits(stdout, stderr);
         self
     }
 
     pub fn run(self, cancellation: &CancellationToken) -> Result<ProcessOutput, ProcessFailure> {
-        self.service.run_checked(&self.command, cancellation)
+        let output = self.service.run_checked(&self.command, cancellation);
+        drop(self.copy);
+        output
     }
 
     /// For Git predicates, exit status 1 means there was no match.
@@ -4128,6 +4141,7 @@ impl<E: ProcessExecutor> GitQuery<'_, E> {
         cancellation: &CancellationToken,
     ) -> Result<Option<ProcessOutput>, ProcessFailure> {
         let output = self.service.run(&self.command, cancellation)?;
+        drop(self.copy);
         match output.exit_code {
             Some(0) => Ok(Some(output)),
             Some(1) => Ok(None),
@@ -4150,6 +4164,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Self {
             git: git.into(),
             executor,
+            indexes: None,
         }
     }
 
@@ -4162,7 +4177,58 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         GitQuery {
             service: self,
             command: self.git_read(repository, arguments),
+            copy: None,
         }
+    }
+
+    /// `command`, a read of `worktree`, pointed at this process's private
+    /// copy of its index, with the copy it must hold until the command
+    /// finishes. Without a copy the command reads the real index unchanged.
+    ///
+    /// With `refresh`, Git may rewrite the copy, so the command gets its
+    /// optional locks back, unless Git would also read submodules' status. It writes the copy whole: a split index would
+    /// otherwise put a new shared index file in the checkout's Git directory.
+    /// The copy keeps the real index's mtime, which Git's racy-entry check
+    /// compares file times against, so the output is the real index's.
+    fn through_private_index(
+        &self,
+        worktree: &Path,
+        mut command: CommandSpec,
+        refresh: bool,
+    ) -> (CommandSpec, Option<Arc<IndexCopy>>) {
+        let Some(copy) = self
+            .indexes
+            .as_ref()
+            .and_then(|indexes| indexes.copy(worktree))
+        else {
+            return (command, None);
+        };
+        command = command.env("GIT_INDEX_FILE", copy.path());
+        // The status Git runs in each populated submodule inherits the
+        // optional locks, but not the index file, and would refresh the
+        // submodule's real index under its lock.
+        let refresh = refresh
+            && (!worktree.join(".gitmodules").exists()
+                || command.arguments.iter().any(|argument| {
+                    argument == "--ignore-submodules=dirty" || argument == "--ignore-submodules=all"
+                }));
+        if refresh {
+            let arguments = &mut command.arguments;
+            if let Some(at) = arguments
+                .iter()
+                .position(|argument| argument == "--no-optional-locks")
+            {
+                arguments.splice(
+                    at..=at,
+                    [
+                        OsString::from("-c"),
+                        OsString::from("core.splitIndex=false"),
+                    ],
+                );
+            }
+            command = command.env("GIT_OPTIONAL_LOCKS", "1");
+        }
+        (command, Some(copy))
     }
 
     /// The queries every repository load starts from, in the order
@@ -4742,22 +4808,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // counts commits against the upstream, and without the counts a
         // fetch changes the digest only when the branch starts or stops
         // matching its upstream.
-        let status_output = self.run_checked(
-            &self
-                .git_read(
-                    worktree,
-                    [
-                        "status",
-                        "--porcelain=v2",
-                        "--branch",
-                        "--no-ahead-behind",
-                        "--untracked-files=all",
-                        "-z",
-                    ],
-                )
-                .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT),
-            cancellation,
-        )?;
+        let status_output = self
+            .query(
+                worktree,
+                [
+                    "status",
+                    "--porcelain=v2",
+                    "--branch",
+                    "--no-ahead-behind",
+                    "--untracked-files=all",
+                    "-z",
+                ],
+            )
+            .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT)
+            .private_index(worktree, true)
+            .run(cancellation)?;
         let digest = file_inventory_digest(&files_output.stdout, &status_output.stdout);
         if previous == Some(digest) {
             return Ok(FileInventoryRead::Unchanged);
@@ -4788,8 +4853,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         untracked: bool,
         cancellation: &CancellationToken,
     ) -> Result<(StatusSnapshot, Vec<u8>), RepositoryError> {
-        let command = self.status_command_with_untracked(worktree, untracked);
-        let output = self.run_checked(&command, cancellation)?;
+        let (command, copy) = self.through_private_index(
+            worktree,
+            self.status_command_with_untracked(worktree, untracked),
+            true,
+        );
+        let output = self.run_checked(&command, cancellation);
+        drop(copy);
+        let output = output?;
         let parsed = parse_status(&output.stdout);
         match parsed {
             Ok(mut status) => {
@@ -4986,7 +5057,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             ..
         } = listing;
         for (staged, area) in [(true, ChangeArea::Staged), (false, ChangeArea::Unstaged)] {
-            let output = self.run_checked(&self.numstat_command(worktree, staged), cancellation)?;
+            // The unstaged diff compares the working tree against the index,
+            // so it hashes racily clean files too unless it reads the copy
+            // the status above refreshed.
+            let (command, copy) =
+                self.through_private_index(worktree, self.numstat_command(worktree, staged), false);
+            let output = self.run_checked(&command, cancellation);
+            drop(copy);
+            let output = output?;
             let parsed = parse_numstat(&output.stdout);
             let records = invalid_output(parsed, output)?;
             merge_numstat(&mut status.entries, area, &records);

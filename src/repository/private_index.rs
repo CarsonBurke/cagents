@@ -1,14 +1,15 @@
-//! Private copies of worktree indexes, so polling status stays cheap.
+//! Private copies of worktree indexes, so reading status stays cheap.
 //!
-//! Status reads never take `.git/index.lock` (see
-//! [`crate::repository::read_options`]), so Git can never write back stat data
-//! it had to verify by reading file contents. Right after a checkout, such as
-//! `git worktree add`, every entry shares the index file's mtime second, Git
-//! treats each one as racily clean, and every status hashes the whole tree
-//! again: 35 MB and 150 ms per read of a cagents worktree, against 12 ms once
-//! refreshed. That lasts until something else rewrites the index.
+//! Status reads never take `.git/index.lock` (see [`super::read_options`]), so
+//! Git can never write back stat data it had to verify by reading file
+//! contents. Right after a checkout, such as `git worktree add`, every entry
+//! shares the index file's mtime second, Git treats each one as racily clean,
+//! and every status hashes the whole tree again: 35 MB and 150 ms per read of
+//! a cagents worktree, against 12 ms once refreshed. That lasts until
+//! something else rewrites the index, and the work board's poll, the
+//! sidebar's status after each edit and the Repository pane all pay it.
 //!
-//! A status instead reads a copy of the index that the daemon owns, and may
+//! A status instead reads a copy of the index that this process owns, and may
 //! refresh and rewrite that copy under the copy's own lock. The copy keeps the
 //! real index's mtime, so Git judges racy entries exactly as it would in the
 //! real index. A changed real index gets a new copy. A superseded copy is
@@ -22,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -30,7 +31,7 @@ use std::{
 /// A copy not read for this long is dropped; reading it again only costs one
 /// copy and, at worst, one full status.
 const UNUSED_FOR: Duration = Duration::from_secs(60 * 60);
-/// Larger than any index this daemon should copy on each change.
+/// Larger than any index worth copying on each change.
 const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,13 +57,13 @@ impl Identity {
 
 /// One copy of one real index. Dropping the last handle deletes it.
 #[derive(Debug)]
-pub(super) struct IndexCopy {
+pub struct IndexCopy {
     path: PathBuf,
     identity: Identity,
 }
 
 impl IndexCopy {
-    pub(super) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -81,7 +82,7 @@ struct Slot {
     used: Instant,
 }
 
-pub(super) struct PrivateIndexes {
+pub struct PrivateIndexes {
     root: PathBuf,
     directory: PathBuf,
     next: AtomicU64,
@@ -90,13 +91,29 @@ pub(super) struct PrivateIndexes {
 
 struct State {
     slots: HashMap<PathBuf, Slot>,
+    /// Indexes read once, through the real file, as they are now: a second
+    /// read of the same index is what earns a copy.
+    seen: HashMap<PathBuf, (Identity, Instant)>,
     swept: Instant,
 }
 
 impl PrivateIndexes {
-    /// The daemon's copies, under its instance's cache directory.
-    pub(super) fn shared() -> Option<&'static Self> {
-        static SHARED: OnceLock<Option<PrivateIndexes>> = OnceLock::new();
+    /// Lets every [`super::RepositoryService::system`] in this process read
+    /// status through copies under the instance's cache directory. Only a
+    /// long-running process that reads status repeatedly, the daemon or a
+    /// window, should: the directory is created on first use, and a test that
+    /// never calls this never writes into the user's cache.
+    pub fn enable() {
+        ENABLED.store(true, Ordering::Relaxed);
+    }
+
+    /// This process's copies, if [`Self::enable`] was called and the cache
+    /// directory is usable.
+    pub(super) fn enabled() -> Option<Arc<Self>> {
+        static SHARED: OnceLock<Option<Arc<PrivateIndexes>>> = OnceLock::new();
+        if !ENABLED.load(Ordering::Relaxed) {
+            return None;
+        }
         SHARED
             .get_or_init(|| {
                 let root = crate::instance::project_dirs()?
@@ -107,14 +124,17 @@ impl PrivateIndexes {
                         tracing::debug!(%error, "Private index copies are unavailable");
                     })
                     .ok()
+                    .map(Arc::new)
             })
-            .as_ref()
+            .clone()
     }
 
     /// Copies in a directory of this process's own under `root`. A daemon
-    /// handing over to its successor keeps reading its copies, so only the
-    /// directories of processes that have exited are removed.
-    pub(super) fn at(root: &Path) -> io::Result<Self> {
+    /// handing over to its successor keeps reading its copies, and windows
+    /// share the root with the daemon, so only the directories of processes
+    /// that have exited are removed.
+    #[doc(hidden)]
+    pub fn at(root: &Path) -> io::Result<Self> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true).mode(0o700);
         builder.create(root)?;
@@ -128,6 +148,7 @@ impl PrivateIndexes {
             next: AtomicU64::new(0),
             state: Mutex::new(State {
                 slots: HashMap::new(),
+                seen: HashMap::new(),
                 swept: Instant::now(),
             }),
         })
@@ -138,9 +159,16 @@ impl PrivateIndexes {
     }
 
     /// A copy of `worktree`'s current index, made when the index has changed
-    /// since the last one. `None` when the index cannot be copied; the caller
-    /// then reads the real index.
-    pub(super) fn copy(&self, worktree: &Path) -> Option<Arc<IndexCopy>> {
+    /// since the last one. `None` when the index cannot be copied, or on the
+    /// first read of an index as it is now; the caller then reads the real
+    /// index.
+    ///
+    /// Only an index read again unchanged is copied. Loading a project reads
+    /// every worktree's status once, and a project can have a thousand
+    /// worktrees with indexes of over half a megabyte each; a refresh pays
+    /// off only for those read repeatedly, as an active worktree's are. An
+    /// index Git has just rewritten is seldom racy anyway.
+    pub fn copy(&self, worktree: &Path) -> Option<Arc<IndexCopy>> {
         let real = crate::project_location::git_directories(worktree)?
             .private
             .join("index");
@@ -156,13 +184,26 @@ impl PrivateIndexes {
             if let Some(slot) = state.slots.get_mut(&real)
                 && slot.copy.identity == identity
             {
-                slot.used = now;
-                let copy = slot.copy.clone();
-                drop(state);
-                release_abandoned_lock(copy.path());
-                return Some(copy);
+                // Git reads a missing index as an empty one, so a copy
+                // something else deleted must never be handed out.
+                if slot.copy.path().is_file() {
+                    slot.used = now;
+                    let copy = slot.copy.clone();
+                    drop(state);
+                    release_abandoned_lock(copy.path());
+                    return Some(copy);
+                }
+                state.slots.remove(&real);
+            } else if state
+                .seen
+                .get(&real)
+                .is_none_or(|(seen, _)| *seen != identity)
+            {
+                state.seen.insert(real, (identity, now));
+                return None;
             }
-            // A predecessor that exited after this daemon started leaves its
+            state.seen.remove(&real);
+            // A predecessor that exited after this process started leaves its
             // copies behind until someone sweeps.
             if now.duration_since(state.swept) >= UNUSED_FOR {
                 state.swept = now;
@@ -176,6 +217,9 @@ impl PrivateIndexes {
                 }
                 keep
             });
+            state
+                .seen
+                .retain(|_, (_, seen)| now.duration_since(*seen) < UNUSED_FOR);
             evicted
         };
         // Deleted outside the lock, like the copy below is written.
@@ -210,7 +254,9 @@ impl PrivateIndexes {
     }
 }
 
-/// Removes the copies of daemons that have exited.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Removes the copies of processes that have exited.
 fn sweep_exited(root: &Path) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
@@ -312,6 +358,10 @@ mod tests {
         let repository = repository();
         let cache = tempfile::tempdir().unwrap();
         let indexes = PrivateIndexes::at(cache.path()).unwrap();
+        assert!(
+            indexes.copy(repository.path()).is_none(),
+            "an index read once is read in place"
+        );
         let first = indexes.copy(repository.path()).unwrap();
         let real = repository.path().join(".git/index");
         assert_eq!(fs::read(first.path()).unwrap(), fs::read(&real).unwrap());
@@ -327,6 +377,7 @@ mod tests {
 
         fs::write(repository.path().join("staged"), "two\n").unwrap();
         git(repository.path(), &["add", "staged"]);
+        assert!(indexes.copy(repository.path()).is_none());
         let second = indexes.copy(repository.path()).unwrap();
         assert_ne!(first.path(), second.path());
         assert!(
@@ -337,6 +388,128 @@ mod tests {
         drop(first);
         assert!(!old.exists(), "the superseded copy goes with its last read");
         assert!(second.path().exists());
+
+        // Git reads a missing index as an empty one.
+        fs::remove_file(second.path()).unwrap();
+        let third = indexes.copy(repository.path()).unwrap();
+        assert!(third.path().is_file());
+    }
+
+    #[test]
+    fn status_reads_refresh_only_the_copy_and_report_what_the_real_index_does() {
+        use crate::{process::CancellationToken, repository::RepositoryService};
+
+        let repository = repository();
+        let root = repository.path();
+        fs::write(root.join("unchanged"), "same\n").unwrap();
+        git(root, &["add", "unchanged"]);
+        git(root, &["commit", "-qm", "second"]);
+        // As after `git worktree add`: the index is no newer than the files
+        // it records, so every entry is racily clean.
+        let real = root.join(".git/index");
+        let checkout = fs::metadata(root.join("unchanged"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&real)
+            .unwrap()
+            .set_modified(checkout)
+            .unwrap();
+        fs::write(root.join("tracked"), "one\ntwo\n").unwrap();
+        fs::write(root.join("untracked"), "new\n").unwrap();
+        let before = fs::read(&real).unwrap();
+
+        let cache = tempfile::tempdir().unwrap();
+        let indexes = Arc::new(PrivateIndexes::at(cache.path()).unwrap());
+        let plain = RepositoryService::system("git");
+        let private = RepositoryService::system("git").with_private_indexes(indexes.clone());
+        let cancellation = CancellationToken::new();
+        for untracked in [false, true] {
+            assert_eq!(
+                private
+                    .status_with_untracked(root, untracked, &cancellation)
+                    .unwrap(),
+                plain
+                    .status_with_untracked(root, untracked, &cancellation)
+                    .unwrap(),
+            );
+        }
+        let copy = indexes.copy(root).unwrap();
+        assert!(
+            fs::metadata(copy.path()).unwrap().modified().unwrap() > checkout,
+            "Git rewrote the racy copy"
+        );
+        drop(copy);
+        assert_eq!(
+            private.snapshot(root, &cancellation).unwrap(),
+            plain.snapshot(root, &cancellation).unwrap(),
+            "line counts read the copy"
+        );
+        assert_eq!(
+            private.file_inventory(root, None, &cancellation).unwrap(),
+            plain.file_inventory(root, None, &cancellation).unwrap(),
+        );
+        assert_eq!(
+            fs::read(&real).unwrap(),
+            before,
+            "the real index is untouched"
+        );
+        assert_eq!(fs::metadata(&real).unwrap().modified().unwrap(), checkout);
+    }
+
+    #[test]
+    fn status_never_refreshes_a_submodules_real_index() {
+        use crate::{process::CancellationToken, repository::RepositoryService};
+
+        let module = repository();
+        let root = repository();
+        git(
+            root.path(),
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                module.path().to_str().unwrap(),
+                "module",
+            ],
+        );
+        git(root.path(), &["commit", "-qm", "module"]);
+        let index = root.path().join(".git/modules/module/index");
+        let checkout = fs::metadata(root.path().join("module/tracked"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&index)
+            .unwrap()
+            .set_modified(checkout)
+            .unwrap();
+        let identity = |path: &Path| {
+            let metadata = fs::metadata(path).unwrap();
+            (
+                metadata.ino(),
+                metadata.modified().unwrap(),
+                fs::read(path).unwrap(),
+            )
+        };
+        let before = identity(&index);
+
+        let cache = tempfile::tempdir().unwrap();
+        let indexes = Arc::new(PrivateIndexes::at(cache.path()).unwrap());
+        let service = RepositoryService::system("git").with_private_indexes(indexes);
+        let cancellation = CancellationToken::new();
+        for _ in 0..2 {
+            let status = service
+                .status_with_untracked(root.path(), true, &cancellation)
+                .unwrap();
+            assert!(status.entries.is_empty(), "{:?}", status.entries);
+        }
+        assert_eq!(identity(&index), before);
     }
 
     #[test]
