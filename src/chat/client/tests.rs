@@ -685,6 +685,253 @@ fn a_switch_handshake_that_times_out_or_closes_is_typed_by_how_it_ended() {
     }
 }
 
+/// Attaches `session` with `intent` over a connection to a daemon fixture
+/// that reads the chat's `Connect` and then either refuses it with
+/// `refusal` or closes, as a bridge does that reached nothing.
+fn attach_to_a_daemon_that(intent: Intent, refusal: Option<ipc::ProtocolError>) -> StartFailure {
+    let (stream, mut peer) = UnixStream::pair().unwrap();
+    let daemon = thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let hello: ClientEnvelope = ipc::read_frame(&mut peer).unwrap().unwrap();
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        let Some(refusal) = refusal else {
+            return;
+        };
+        ipc::write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: host_proof("refusing"),
+                message: ServerMessage::Error(refusal),
+            },
+        )
+        .unwrap();
+        let extra: Option<ClientEnvelope> = ipc::read_frame(&mut peer).unwrap();
+        assert!(extra.is_none(), "a refused handshake asked for more");
+    });
+    let failure = ClientHandle::connect_on(
+        stream,
+        stranded_claude(Some(CONVERSATION)),
+        intent,
+        None,
+        false,
+        None,
+        None,
+        None,
+        |_| {},
+    )
+    .err()
+    .expect("nothing can be attached");
+    daemon.join().unwrap();
+    failure
+}
+
+/// An attach-only restore, which is how a window that may start nothing
+/// rejoins a conversation, tells an outage from the conversation's own
+/// answer: a connection that reached no daemon is waited out, a daemon
+/// that took it but never answered is unresponsive, and a daemon that
+/// answered keeps its own reason. A start that may start the daemon reads
+/// the same closed connection as a plain retry.
+#[test]
+fn an_attach_only_restore_tells_an_unreached_daemon_from_one_that_answered() {
+    use super::super::Recovery;
+    use ipc::{ProtocolError, ProtocolErrorCode};
+
+    let closed = attach_to_a_daemon_that(Intent::RestoreExisting, None);
+    assert_eq!(closed.recovery, Recovery::Unreached, "{closed:?}");
+    // No device was selected, so nothing says a device lacks its daemon.
+    assert!(!closed.message.contains("isn't running"), "{closed:?}");
+    assert_eq!(
+        attach_to_a_daemon_that(Intent::Restore, None).recovery,
+        Recovery::Retry
+    );
+
+    let refused = attach_to_a_daemon_that(
+        Intent::RestoreExisting,
+        Some(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            "the daemon's exact reason",
+            false,
+        )),
+    );
+    assert_eq!(refused.recovery, Recovery::Blocked, "{refused:?}");
+    assert_eq!(refused.message, "the daemon's exact reason");
+
+    for (closes, expected) in [(false, Recovery::Unresponsive), (true, Recovery::Unreached)] {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        if closes {
+            drop(server);
+        }
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let failure =
+            receive_handshake(&mut client, &mut codec, 1, None, Duration::from_millis(50))
+                .map_err(|error| attach_unasked(error, false))
+                .unwrap_err();
+        assert_eq!(failure.recovery, expected, "{failure:?}");
+    }
+    // A different daemon than the one the restore named answered: that is
+    // no outage either, and reads as any other start's would.
+    for expected in [false, true] {
+        assert_eq!(
+            attach_unasked(HandshakeError::ProofChanged(None), expected).recovery,
+            connect_failure(HandshakeError::ProofChanged(None), expected).recovery
+        );
+    }
+}
+
+/// A device window's automatic rejoin goes over the device's no-start
+/// bridge and never the one that starts its daemon. What the bridge found
+/// decides what the pane does next: a device SSH can't reach is waited
+/// for, and a device that's back without its daemon is no outage, since
+/// only starting the daemon, the reader's Reconnect, brings the chat back;
+/// a terminal's rejoin reads the same from the device. The reader's
+/// Reconnect then goes over the bridge that starts it.
+///
+/// It runs in a process of its own: a process selects its device once.
+#[test]
+fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found() {
+    use super::super::Recovery;
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_WINDOW_REJOIN";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = std::path::PathBuf::from(root);
+        let (mode, log) = (root.join("mode"), root.join("ssh.log"));
+        // This computer, with no daemon running: the attempt reaches
+        // nothing and starts nothing.
+        let local = chat_stream(Intent::RestoreExisting)
+            .err()
+            .expect("no daemon runs");
+        assert_eq!(local.recovery, Recovery::Unreached, "{local:?}");
+        let socket = crate::terminal::existing_daemon_socket_path().unwrap();
+        assert!(!socket.exists(), "a rejoin started a daemon");
+
+        crate::device::save(crate::device::Device {
+            name: "fixture".into(),
+            host: "fixture".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("fixture")).unwrap();
+        let rejoin = |intent| {
+            ClientHandle::connect(
+                stranded_claude(Some(CONVERSATION)),
+                intent,
+                None,
+                false,
+                None,
+                |_| {},
+            )
+            .err()
+            .expect("the fixture device hosts nothing")
+        };
+        let terminal_rejoin_fails = || {
+            let socket = crate::terminal::existing_daemon_socket_path().unwrap();
+            crate::control::ControlClient::connect(&socket).is_err()
+        };
+
+        std::fs::write(&mode, "unreachable").unwrap();
+        let away = rejoin(Intent::RestoreExisting);
+        assert_eq!(away.recovery, Recovery::Unreached, "{away:?}");
+        assert!(terminal_rejoin_fails());
+        assert!(!crate::device::existing_daemon_missing());
+
+        std::fs::write(&mode, "absent").unwrap();
+        let stopped = rejoin(Intent::RestoreExisting);
+        assert_eq!(stopped.recovery, Recovery::DaemonStopped, "{stopped:?}");
+        assert!(
+            stopped.message.contains("nothing was started"),
+            "{stopped:?}"
+        );
+        assert!(terminal_rejoin_fails());
+        assert!(crate::device::existing_daemon_missing());
+
+        let bridges = |log: &str| {
+            log.lines()
+                .filter(|line| line.contains("daemon bridge"))
+                .map(|line| line.contains("--no-start"))
+                .collect::<Vec<_>>()
+        };
+        let attempted = bridges(&std::fs::read_to_string(&log).unwrap());
+        assert!(!attempted.is_empty(), "the device was asked");
+        assert!(
+            attempted.iter().all(|no_start| *no_start),
+            "a rejoin ran a bridge that starts the daemon"
+        );
+
+        // The reader's Reconnect after the rejoin gave up.
+        rejoin(Intent::Restore);
+        let attempted = bridges(&std::fs::read_to_string(&log).unwrap());
+        assert!(
+            attempted.iter().any(|no_start| !no_start),
+            "Reconnect did not go over the bridge that starts the daemon"
+        );
+        drop(crate::device::Cleanup);
+        return;
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    for leaf in ["bin", "home", "runtime", "config", "data", "cache"] {
+        std::fs::create_dir(root.path().join(leaf)).unwrap();
+    }
+    std::fs::set_permissions(
+        root.path().join("runtime"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    // The device's SSH: it logs each command, and either never reaches the
+    // device or reaches one whose cagents predates multiplexing and has no
+    // daemon running, which its no-start bridge reports as such.
+    let ssh = root.path().join("bin/ssh");
+    std::fs::write(
+        &ssh,
+        format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{log}'
+case " $* " in *" -O "*) exit 0;; esac
+if [ "$(cat '{mode}')" = unreachable ]; then
+  echo 'ssh: connect to host fixture port 22: Connection refused' >&2
+  exit 255
+fi
+case "$*" in
+  *--multiplex*) echo "error: unexpected argument '--multiplex' found" >&2; exit 2;;
+  *--no-start*) printf 'cagents daemon bridge: started\ncagents daemon bridge: daemon_not_running\n' >&2; exit 69;;
+  *) echo 'cagents daemon bridge: started' >&2; exit 1;;
+esac
+"#,
+            log = root.path().join("ssh.log").display(),
+            mode = root.path().join("mode").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let name = thread::current().name().unwrap().to_owned();
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", &name, "--nocapture"])
+        .env_clear()
+        .env(
+            "PATH",
+            format!("{}:/usr/bin:/bin", root.path().join("bin").display()),
+        )
+        .env("HOME", root.path().join("home"))
+        .env("XDG_RUNTIME_DIR", root.path().join("runtime"))
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("XDG_DATA_HOME", root.path().join("data"))
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env(CHILD, root.path());
+    if let Some(authority) = std::env::var_os(crate::agent_execution::AUTHORITY_ENV) {
+        command.env(crate::agent_execution::AUTHORITY_ENV, authority);
+    }
+    let output = command.output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A daemon fixture for one automatic account switch on `peer`: it answers
 /// the handshake once `proceed` says so, then hands each later frame (or
 /// the end of the client's writing) to `then`.
