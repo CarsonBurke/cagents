@@ -15004,7 +15004,7 @@ fn a_fresh_start_reports_a_start_and_restores_as_an_unstarted_draft() {
 
     let _ = app.update(Message::ChatUi(Action::StartFresh(card)));
     let closing = fresh_close_request(&app, card);
-    let _ = app.update(Message::ChatUi(fresh_close_answer(closing, Ok(()))));
+    finish_fresh_close(&mut app, closing);
     let attempt = chat_runtime_attempt(&app, card);
     let unavailable = "fixture: executable unavailable";
     answer_start(
@@ -20110,7 +20110,7 @@ fn a_draft_moved_to_another_provider_or_account_is_saved_as_its_new_conversation
     app.chat_ui.fresh_offers.insert(card);
     let _ = app.update(Message::ChatUi(Action::StartFresh(card)));
     let closing = fresh_close_request(&app, card);
-    let _ = app.update(Message::ChatUi(fresh_close_answer(closing, Ok(()))));
+    finish_fresh_close(&mut app, closing);
     let attempt = app.chat_ui.attempt(card).unwrap();
     let (target, fresh) = (attempt.target, attempt.session.clone());
     assert_eq!(fresh.launch.session_id, None);
@@ -20208,6 +20208,39 @@ pub(super) fn fresh_close_answer(
     result: Result<(), String>,
 ) -> Action {
     Action::FreshCloseFinished(target, Box::new(source), Box::new(requested), result)
+}
+
+/// Answers a fresh start's close, then, for a private pane, the daemon's
+/// record of its new draft, as a running daemon would.
+pub(super) fn finish_fresh_close(
+    app: &mut Cagents,
+    closing: (Target, chat::Session, chat::Session),
+) {
+    let card = closing.0.card;
+    drop(app.handle_chat_ui(fresh_close_answer(closing, Ok(()))));
+    if app.pane_is_private(card) {
+        answer_local_fresh_record(app, card);
+    }
+}
+
+/// Records a private pane's pending new draft, as the daemon would.
+pub(super) fn answer_local_fresh_record(app: &mut Cagents, card: CardId) {
+    let (target, source, requested) = fresh_close_request(app, card);
+    let Some(Phase::Closing {
+        restart: Some(draft),
+        ..
+    }) = app.chat_ui.phases.get(&card)
+    else {
+        unreachable!();
+    };
+    assert!(draft.is_unstarted());
+    // The daemon names the recorded draft anew.
+    drop(app.handle_chat_ui(Action::LocalFreshRecorded(
+        target,
+        Box::new(source),
+        Box::new(requested),
+        Ok(TerminalId::new()),
+    )));
 }
 
 /// A fresh start gives up the previous conversation before it starts the
@@ -21382,7 +21415,7 @@ fn late_handoff_reply_cannot_consume_a_restart_close() {
         app.chat_ui.phases.get(&card),
         Some(Phase::Closing { .. })
     ));
-    let _ = app.update(Message::ChatUi(fresh_close_answer(closing, Ok(()))));
+    finish_fresh_close(&mut app, closing);
     assert!(app.chat_ui.attempt(card).is_some());
 }
 
@@ -25748,7 +25781,7 @@ fn nonretryable_failed_resume_preserves_an_explicit_fresh_start_offer() {
     );
     assert_eq!(chat_runtime(&app, card).session, source);
     assert_eq!(chat_runtime(&app, card).composer.text(), "keep this draft");
-    drop(app.handle_chat_ui(fresh_close_answer(closing, Ok(()))));
+    finish_fresh_close(&mut app, closing);
     let fresh = app
         .chat_ui
         .attempt(card)
@@ -25905,13 +25938,19 @@ fn an_explicit_fresh_start_drops_retained_actor_and_pair_authority() {
         // The previous operation cannot consume the replacement close.
         drop(app.handle_chat_ui(fresh_close_answer(closing, Ok(()))));
         assert_eq!(fresh_close_request(&app, card).0, replacement_close.0);
-        drop(app.handle_chat_ui(fresh_close_answer(replacement_close, Ok(()))));
+        finish_fresh_close(&mut app, replacement_close);
         let attempt = app
             .chat_ui
             .attempt(card)
             .expect("Close admits the selected fresh start");
         assert_eq!(attempt.intent, chat::Intent::Start);
-        assert_eq!(attempt.session, fresh);
+        assert_eq!(
+            attempt.session,
+            chat::Session {
+                id: attempt.session.id,
+                ..fresh.clone()
+            }
+        );
         assert!(attempt.session.is_unstarted());
         assert_eq!(
             app.chat_ui.drafts.get(&card).map(String::as_str),

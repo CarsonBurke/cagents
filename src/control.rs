@@ -2164,6 +2164,24 @@ impl ControlClient {
         }
     }
 
+    /// Record Start a new conversation in an unpublished pane that shows the
+    /// stopped `source`, and return the ID of the draft that replaces it.
+    pub fn replace_local_chat_draft(
+        &mut self,
+        registry: uuid::Uuid,
+        card: crate::model::CardId,
+        source: crate::chat::Session,
+    ) -> Result<TerminalId, ControlError> {
+        match self.request_strict(ClientRequest::ChatReplaceLocalDraft {
+            registry,
+            card,
+            source,
+        })? {
+            ServerResponse::ChatLocalDraftReplaced(draft) => Ok(draft),
+            response => Err(unexpected_response("the replacement chat draft", &response)),
+        }
+    }
+
     /// A completed native actor's exact held input, without preparing or
     /// launching a successor. An unavailable receipt is distinct from empty.
     pub fn read_exited_chat_queue(
@@ -4177,6 +4195,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::StartupState(_) => "startup_state",
         ServerResponse::DaemonStatus(_) => "daemon_status",
         ServerResponse::Candidates(_) => "candidates",
+        ServerResponse::ChatLocalDraftReplaced(_) => "chat_local_draft_replaced",
         ServerResponse::DeviceOperation { .. } => "device_operation",
         ServerResponse::DeviceTrust(_) => "device_trust",
         ServerResponse::PeerChallenge { .. } => "peer_challenge",

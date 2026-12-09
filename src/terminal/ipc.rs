@@ -518,7 +518,10 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// conversation named; see `CONVERSATION_ISSUES`.
 /// Version 290 appends `Snapshot::schedule`, what the provider will run in a
 /// chat by itself; see `SCHEDULES`.
-pub const PROTOCOL_VERSION: u16 = 290;
+/// Version 291 appends `ChatReplaceLocalDraft`, which records Start a new
+/// conversation in an unpublished pane, and lets `ChatPreparePaneResume`
+/// name such a pane.
+pub const PROTOCOL_VERSION: u16 = 291;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
@@ -1221,12 +1224,20 @@ pub enum ClientRequest {
         authority: crate::agent_execution::Authority,
         operation: crate::permission_review::Request,
     },
-    /// Prepare a resume only while its exact source still owns the shared
-    /// pane. History reopening uses the unscoped requests above.
+    /// Prepare a resume only while its exact source still owns the pane.
+    /// History reopening uses the unscoped requests above.
     ChatPreparePaneResume {
         origin: Box<PaneResumeOrigin>,
         source: crate::chat::Session,
         with_queue: bool,
+    },
+    /// Start a new conversation in an unpublished pane that shows the stopped
+    /// `source`. The reply names the new draft; the source can then reopen
+    /// only from History, outside this pane.
+    ChatReplaceLocalDraft {
+        registry: uuid::Uuid,
+        card: CardId,
+        source: crate::chat::Session,
     },
 }
 
@@ -1829,6 +1840,7 @@ pub enum ServerResponse {
     Command(crate::commands::Response),
     Candidates(Box<crate::candidates::Response>),
     PermissionReviewer(crate::permission_review::Response),
+    ChatLocalDraftReplaced(TerminalId),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.

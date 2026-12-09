@@ -161,6 +161,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatResumeDirect { source, .. } => {
             Access::PrepareResume(source.id)
         }
+        R::ChatReplaceLocalDraft { source, .. } => Access::Close(Some(source.id)),
         R::ChatRecoverAccount {
             source,
             replacement,

@@ -1,6 +1,6 @@
 use super::tests::{
-    KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_attempt, fresh_close_answer,
-    fresh_close_request, live_chat,
+    KNOWN_THREAD, answer_local_fresh_record, answer_start, chat_runtime, chat_runtime_attempt,
+    fresh_close_answer, fresh_close_request, live_chat,
 };
 use super::*;
 use crate::app::chat_ui::test_support::{a11y_nodes, operated};
@@ -376,6 +376,108 @@ fn blocked_fresh_keeps_source_and_draft_until_checked_close_and_rejects_stale_me
             assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
         }
     }
+}
+
+/// A private pane asks the daemon to record its new draft only once the
+/// stopped conversation is closed and every check for a new conversation has
+/// passed, then shows the recorded draft, or says why the daemon refused.
+#[test]
+fn local_fresh_records_its_draft_before_showing_it_and_keeps_the_composer() {
+    for (refused, reopening) in [(false, false), (true, false), (false, true)] {
+        let (mut app, card) = blocked_app(true, true, true);
+        app.retain_local_pane(card);
+        assert!(app.pane_is_private(card));
+        drop(app.begin_fresh_conversation(card));
+        let closed = fresh_close_request(&app, card);
+        drop(app.handle_chat_ui(fresh_close_answer(closed.clone(), Ok(()))));
+        // The stopped conversation stays shown while the daemon records it.
+        let (target, source, requested) = fresh_close_request(&app, card);
+        assert_ne!(target, closed.0);
+        assert_eq!(requested, closed.2);
+        assert!(app.chat_ui.attempt(card).is_none());
+        let draft = chat::Session {
+            id: TerminalId::new(),
+            ..source.fresh_start().unwrap()
+        };
+        let refusal = "This conversation is still starting or running.";
+        let result = if refused {
+            Err(refusal.to_owned())
+        } else {
+            Ok(draft.id)
+        };
+        let recorded = |target| {
+            Action::LocalFreshRecorded(
+                target,
+                Box::new(source.clone()),
+                Box::new(requested.clone()),
+                result.clone(),
+            )
+        };
+        // A late answer to an earlier operation cannot install it.
+        drop(app.handle_chat_ui(recorded(closed.0)));
+        assert_eq!(fresh_close_request(&app, card).0, target);
+        if reopening {
+            app.set_workspace_reopening(Some(
+                crate::app::shared_views::WorkspaceReopening::Unverified,
+            ));
+            drop(app.handle_chat_ui(recorded(target)));
+            assert_eq!(fresh_close_request(&app, card).0, target);
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(requested.clone())
+            );
+            app.set_workspace_reopening(None);
+            drop(app.resume_workspace_chat_transitions());
+        } else {
+            drop(app.handle_chat_ui(recorded(target)));
+        }
+        if refused {
+            assert!(!app.chat_ui.phases.contains_key(&card));
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(requested)
+            );
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "Keep this unsent note.");
+            assert_eq!(runtime.composer_note(), Some(refusal));
+            assert!(app.chat_offers_fresh_conversation(card));
+        } else {
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(draft.clone())
+            );
+            assert_eq!(app.chat_ui.attempt(card).unwrap().session, draft);
+            assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
+        }
+    }
+}
+
+/// Closing a private pane while the daemon records its new draft leaves the
+/// late answer nothing to show.
+#[test]
+fn a_private_pane_closed_while_recording_its_new_draft_ignores_the_answer() {
+    let (mut app, card) = blocked_app(true, true, true);
+    app.retain_local_pane(card);
+    drop(app.begin_fresh_conversation(card));
+    let closed = fresh_close_request(&app, card);
+    drop(app.handle_chat_ui(fresh_close_answer(closed, Ok(()))));
+    let (target, source, requested) = fresh_close_request(&app, card);
+    drop(app.update(Message::CloseCard(card)));
+    let (_, mut discard) = frame(app.chat_close_dialog(), 900.0, Some("Discard"));
+    drop(app.update(discard.pop().unwrap()));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    let draft = source.fresh_start().unwrap();
+    drop(app.handle_chat_ui(Action::LocalFreshRecorded(
+        target,
+        Box::new(source),
+        Box::new(requested),
+        Ok(TerminalId::new()),
+    )));
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert!(!app.card_state(card).is_some_and(|state| {
+        state.existence.is_open()
+            && matches!(&state.kind, CardKind::Chat(shown) if shown.launch == draft.launch)
+    }));
 }
 
 /// A stopped conversation in a shared channel pane, as every window shows it.
@@ -1045,10 +1147,18 @@ fn a_fresh_close_receipt_keeps_the_reader_until_writable_and_replays_once() {
 
         app.set_workspace_reopening(None);
         drop(app.resume_workspace_chat_transitions());
+        answer_local_fresh_record(&mut app, card);
         let attempt = chat_runtime_attempt(&app, card);
+        let Some(CardKind::Chat(shown)) = app.card_state(card).map(|state| state.kind.clone())
+        else {
+            panic!("the recorded draft is shown");
+        };
         assert_eq!(
-            app.card_state(card).unwrap().kind,
-            CardKind::Chat(replacement)
+            shown,
+            chat::Session {
+                id: shown.id,
+                ..replacement
+            }
         );
         assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
         drop(app.resume_workspace_chat_transitions());
