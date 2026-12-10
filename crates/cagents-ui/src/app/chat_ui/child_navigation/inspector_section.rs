@@ -229,7 +229,10 @@ impl Runtime {
                     .map_or_else(|| detail.to_owned(), |failure| failure.summary)
             })
         });
-        if let Some(word) = word {
+        // The row above already says its first line; say more only where
+        // there is more to say.
+        let said = self.child_activity(child, report);
+        if let Some(word) = word.filter(|word| word.trim() != said.trim()) {
             lines.push(
                 design::body(Self::short_description(&word, DETAIL_CHARS))
                     .wrapping(iced::widget::text::Wrapping::Word)
