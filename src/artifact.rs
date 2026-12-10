@@ -253,7 +253,7 @@ fn read_size_label(label: &str) -> Option<u64> {
     }
 }
 
-#[cfg(feature = "host")]
+#[cfg(any(feature = "host", not(feature = "ui")))]
 pub mod store;
 
 #[cfg(test)]
