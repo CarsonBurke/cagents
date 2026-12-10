@@ -14,9 +14,9 @@ use std::{path::Path, sync::Arc};
 use super::device_host;
 pub use super::device_host::DeviceFiles;
 use super::{
-    CommittedChoice, FileListRead, RepositoryFile, ResolvedBasis, load_directory_files,
-    load_directory_listing, read_repository_files, resolve_basis, resolved_branch_basis,
-    search_directory_files,
+    CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis,
+    load_directory_files, load_directory_listing, read_repository_files, resolve_basis,
+    resolved_branch_basis, search_directory_files,
 };
 use crate::{
     device_folders::DeviceSession,
@@ -122,14 +122,14 @@ impl FileHost {
         }
     }
 
-    /// Files under a folder tab whose names contain `query`, and how many
-    /// more matched than are returned.
+    /// Files under a folder tab whose names contain `query`; see
+    /// [`FileMatches`].
     pub(super) fn search_files(
         &self,
         worktree: &Path,
         query: &str,
         token: &CancellationToken,
-    ) -> Result<(Vec<RepositoryFile>, usize), String> {
+    ) -> Result<FileMatches, String> {
         match self {
             Self::Local => search_directory_files(worktree, query, token),
             Self::Device(device) => {
@@ -251,16 +251,17 @@ mod tests {
             panic!("a folder tab lists its top level");
         };
         assert_eq!(top, load_directory_files(worktree.path()).unwrap());
-        let (found, more) = host
+        let found = host
             .search_files(worktree.path(), "plan", &CancellationToken::new())
             .unwrap();
         assert_eq!(
             found
+                .files
                 .iter()
                 .map(|file| file.path.clone())
                 .collect::<Vec<_>>(),
             vec![std::path::PathBuf::from("notes/plan.md")]
         );
-        assert_eq!(more, 0);
+        assert_eq!((found.hidden, found.stopped), (0, None));
     }
 }

@@ -9906,9 +9906,9 @@ fn directory_search_is_on_demand_and_capped_to_visible_rows() {
     std::fs::write(root.path().join("nested/note.md"), "b").unwrap();
     std::fs::write(root.path().join("nested/deeper/note.txt"), "c").unwrap();
     std::fs::write(root.path().join("other.rs"), "d").unwrap();
-    let (matches, hidden) =
-        search_directory_files(root.path(), "note", &CancellationToken::new()).unwrap();
-    let names: Vec<_> = matches
+    let found = search_directory_files(root.path(), "note", &CancellationToken::new()).unwrap();
+    let names: Vec<_> = found
+        .files
         .iter()
         .map(|file| file.path.to_string_lossy().into_owned())
         .collect();
@@ -9917,10 +9917,9 @@ fn directory_search_is_on_demand_and_capped_to_visible_rows() {
         vec!["nested/deeper/note.txt", "nested/note.md"],
         "search must find nested files without listing the whole tree first"
     );
-    assert_eq!(hidden, 0);
-    let (none, _) =
-        search_directory_files(root.path(), "missing", &CancellationToken::new()).unwrap();
-    assert!(none.is_empty());
+    assert_eq!((found.hidden, found.stopped), (0, None));
+    let none = search_directory_files(root.path(), "missing", &CancellationToken::new()).unwrap();
+    assert_eq!(none, FileMatches::default());
 }
 
 #[test]
@@ -9946,18 +9945,92 @@ fn a_listed_search_skips_an_unreadable_folder_but_fails_when_the_listing_does() 
         }
     };
     let token = CancellationToken::new();
-    let (matches, hidden) = search_listed_files("note", &token, 10, tree(None)).unwrap();
-    let names: Vec<_> = matches
+    let found = search_listed_files("note", &token, 10, tree(None)).unwrap();
+    let names: Vec<_> = found
+        .files
         .iter()
         .map(|file| file.path.to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, vec!["notes/deep-note.md", "top-note.md"]);
-    assert_eq!(hidden, 0);
+    assert_eq!((found.hidden, found.stopped), (0, None));
     assert_eq!(
         search_listed_files("note", &token, 10, tree(Some("notes"))),
         Err("Lost the connection.".to_owned()),
         "a search that lost its listing midway must not present the matches found so far as all of them"
     );
+}
+
+/// A walk that runs out of folders before the tree does reports where it
+/// stopped and counts only matches it found: it neither invents a hidden
+/// match nor calls a walk that reached every folder incomplete.
+#[test]
+fn a_listed_search_reports_where_it_stopped_without_inventing_matches() {
+    let entry = |path: String, directory: bool| RepositoryFile {
+        path: PathBuf::from(path),
+        directory,
+        ..RepositoryFile::default()
+    };
+    // A chain of folders, `f0/f1/…`, each holding one file named for it.
+    let chain = |depth: usize| {
+        move |folder: &Path| -> Result<Option<Vec<RepositoryFile>>, String> {
+            let level = folder.components().count();
+            let mut entries = vec![entry(
+                folder.join(format!("file{level}.md")).display().to_string(),
+                false,
+            )];
+            if level + 1 < depth {
+                entries.push(entry(
+                    folder.join(format!("f{level}")).display().to_string(),
+                    true,
+                ));
+            }
+            Ok(Some(entries))
+        }
+    };
+    let token = CancellationToken::new();
+
+    let stopped = search_listed_files("missing", &token, 3, chain(10)).unwrap();
+    assert_eq!(
+        stopped,
+        FileMatches {
+            files: Vec::new(),
+            hidden: 0,
+            stopped: Some(SearchStop::Folders(3)),
+        },
+        "an unsearched folder is not a hidden match"
+    );
+    let partial = search_listed_files("file", &token, 3, chain(10)).unwrap();
+    assert_eq!(partial.files.len(), 3);
+    assert_eq!(
+        (partial.hidden, partial.stopped),
+        (0, Some(SearchStop::Folders(3)))
+    );
+    assert_eq!(
+        search_listed_files("file", &token, 3, chain(3))
+            .unwrap()
+            .stopped,
+        None,
+        "a walk that listed every folder searched them all"
+    );
+}
+
+/// More matches than the panel lists are counted, not dropped: the count is
+/// what a narrower filter would bring into view.
+#[test]
+fn a_listed_search_counts_the_matches_it_does_not_return() {
+    let extra = 7;
+    let files = (0..crate::sidebar::MAX_VISIBLE_FILE_ROWS + extra)
+        .map(|index| RepositoryFile {
+            path: PathBuf::from(format!("note-{index:04}.md")),
+            ..RepositoryFile::default()
+        })
+        .collect::<Vec<_>>();
+    let found = search_listed_files("note", &CancellationToken::new(), 1, |_| {
+        Ok(Some(files.clone()))
+    })
+    .unwrap();
+    assert_eq!(found.files.len(), crate::sidebar::MAX_VISIBLE_FILE_ROWS);
+    assert_eq!((found.hidden, found.stopped), (extra, None));
 }
 
 #[test]

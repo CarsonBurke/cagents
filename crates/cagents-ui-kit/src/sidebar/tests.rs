@@ -15300,6 +15300,64 @@ fn an_unborn_branch_reads_as_a_new_repository() {
     assert!(!source.chrome.subheading.contains("detached"));
 }
 
+/// A folder filter that stopped before reaching every folder says how far it
+/// searched, rather than counting matches it never looked for or offering a
+/// narrower filter, which reaches no further. Matches it did find beyond the
+/// list are still counted, with a narrower filter as their remedy.
+#[test]
+fn a_stopped_folder_search_says_how_far_it_searched() {
+    use crate::repository_widget::{RepositoryFile, SearchStop};
+    let texts = |files: &[&str], hidden: usize, stopped: Option<SearchStop>| {
+        let source = SourceControlModel::directory_listing(
+            main_key(),
+            Arc::new(FolderListing {
+                query: "note".into(),
+                files: files
+                    .iter()
+                    .map(|path| RepositoryFile {
+                        path: (*path).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                hidden,
+                stopped,
+            }),
+        );
+        let model = panel_model().with_source_control(Some(source));
+        let mut state = panel_state(&model);
+        state.files_filter_open = true;
+        state.files_query = "note".into();
+        laid_out_texts(
+            worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
+            Size::new(380.0, 4000.0),
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .filter(|text| text.contains("match") || text.contains("search"))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        texts(&[], 0, Some(SearchStop::Folders(500))),
+        ["No files match this filter in the first 500 folders."]
+    );
+    assert_eq!(
+        texts(&["docs/note.md"], 0, Some(SearchStop::Folders(500))),
+        ["Only the first 500 folders were searched; files beyond them may also match."]
+    );
+    assert_eq!(
+        texts(&["docs/note.md"], 3, Some(SearchStop::Entries(50_000))),
+        [
+            "3 more files not shown — narrow the filter. Only the first 50,000 files and \
+             folders were searched; files beyond them may also match."
+        ]
+    );
+    assert_eq!(
+        texts(&["docs/note.md"], 1, None),
+        ["1 more file not shown — narrow the filter."]
+    );
+    assert_eq!(texts(&[], 0, None), ["No files match this filter."]);
+}
+
 /// A folder project's listing has no checkout behind it, so it has no
 /// branch whose `HEAD` could have failed to read, and its header shows a
 /// folder by its own name and path, from its first frame to a failed read.

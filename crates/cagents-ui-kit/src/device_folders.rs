@@ -9,7 +9,7 @@ use crate::repository_widget::RepositoryFile;
 use std::path::{Path, PathBuf};
 
 /// The most folders a device folder search lists. Each is a request to the
-/// device, so a filter over a large tree reports more matches than it shows
+/// device, so a filter over a large tree says it searched only part of it
 /// rather than walking all of it.
 pub const DEVICE_FOLDER_SEARCH_FOLDERS: usize = 500;
 
@@ -76,8 +76,8 @@ pub trait DeviceSession {
         Ok(device_listing_files(relative, entries, follow_links))
     }
 
-    /// Files under `root` whose names contain `query`, and how many more
-    /// matched than are returned. Links are listed rather than followed, as
+    /// Files under `root` whose names contain `query`; see
+    /// [`FileMatches`](crate::repository_widget::FileMatches). Links are listed rather than followed, as
     /// on this computer, so a link back up the tree is not walked again. A
     /// folder beneath the top that the device cannot read is skipped;
     /// failing to read the top, or losing the device, fails the search.
@@ -86,7 +86,7 @@ pub trait DeviceSession {
         root: &Path,
         query: &str,
         cancellation: &crate::repository::CancellationToken,
-    ) -> Result<(Vec<RepositoryFile>, usize), String> {
+    ) -> Result<crate::repository_widget::FileMatches, String> {
         crate::repository_widget::search_listed_files(
             query,
             cancellation,
