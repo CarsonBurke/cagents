@@ -9,7 +9,10 @@
 //!
 //! Either is reported once it has lasted a window measured from its first
 //! occurrence. A replaced terminal starts that window again, and so does the
-//! daemon saying it is still restoring.
+//! daemon saying it is still restoring. An attempt that found its terminal
+//! missing from a daemon that had finished restoring is reported at once:
+//! the window is for answers that can still change, and that one can't while
+//! nothing but attaching is tried.
 use super::*;
 
 /// Paces retries so a refusal that returns at once does not spin.
@@ -36,11 +39,13 @@ struct Record {
     since: Instant,
     /// The latest occurrence.
     at: Instant,
+    /// The latest occurrence is one waiting can't change.
+    conclusive: bool,
 }
 
 impl Record {
     fn exhausted(&self, terminal: TerminalId) -> bool {
-        self.terminal == terminal && self.since.elapsed() >= RETRY_WINDOW
+        self.terminal == terminal && (self.conclusive || self.since.elapsed() >= RETRY_WINDOW)
     }
 }
 
@@ -50,6 +55,7 @@ fn note(
     card: CardId,
     terminal: TerminalId,
     reason: String,
+    conclusive: bool,
 ) -> bool {
     let now = Instant::now();
     match records.entry(card) {
@@ -60,6 +66,7 @@ fn note(
                 record.since = now;
             }
             record.at = now;
+            record.conclusive = conclusive;
             let changed = record.reason != reason;
             record.reason = reason;
             changed
@@ -70,6 +77,7 @@ fn note(
                 reason,
                 since: now,
                 at: now,
+                conclusive,
             });
             true
         }
@@ -101,11 +109,13 @@ impl Retries {
     }
 
     /// Starts every pane's window again. A daemon still restoring is expected
-    /// to refuse them, so that time does not count against them.
-    pub(super) fn restart_windows(&mut self) {
+    /// to refuse them, so that time does not count against them, and may yet
+    /// host a terminal an earlier daemon was found not to.
+    pub(in crate::app) fn restart_windows(&mut self) {
         let now = Instant::now();
         for record in self.records_mut() {
             record.since = now;
+            record.conclusive = false;
         }
     }
 
@@ -159,12 +169,34 @@ impl Cagents {
         terminal: TerminalId,
         reason: String,
     ) {
+        self.note_startup_attach(card, terminal, reason, false);
+    }
+
+    /// An attach-only attempt for `terminal` found that a daemon which had
+    /// finished restoring doesn't host it. Trying again only asks the same
+    /// question, so the gate reports it without waiting out the window.
+    pub(in crate::app) fn startup_attach_unhosted(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        reason: &str,
+    ) {
+        self.note_startup_attach(card, terminal, reason.to_owned(), true);
+    }
+
+    fn note_startup_attach(
+        &mut self,
+        card: CardId,
+        terminal: TerminalId,
+        reason: String,
+        conclusive: bool,
+    ) {
         if self.startup_gate.opened.is_some() && self.saved_terminal_of(card) == Some(terminal) {
-            tracing::warn!(?card, %terminal, %reason, "startup terminal stays detached");
+            tracing::warn!(?card, %terminal, %reason, conclusive, "startup terminal stays detached");
             self.startup_note_registry_wait(card);
             let retries = &mut self.startup_gate.retries;
             retries.absent.remove(&card);
-            note(&mut retries.attempts, card, terminal, reason);
+            note(&mut retries.attempts, card, terminal, reason, conclusive);
         } else {
             tracing::debug!(?card, %terminal, %reason, "restored terminal stays detached");
         }
@@ -190,6 +222,7 @@ impl Cagents {
                 card,
                 terminal,
                 reason.to_owned(),
+                false,
             )
         {
             tracing::debug!(?card, %terminal, %reason, detail, "startup terminal is not settled");

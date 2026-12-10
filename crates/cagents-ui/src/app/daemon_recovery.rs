@@ -2132,7 +2132,8 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
             );
             // An initial pane's attach at startup.
             assert_eq!(
-                super::super::initial_terminal_from_daemon(&saved, &mut client),
+                super::super::initial_terminal_from_daemon(&saved, &mut client)
+                    .map_err(|failure| failure.into_reason()),
                 Err(expected.into())
             );
             drop(client);

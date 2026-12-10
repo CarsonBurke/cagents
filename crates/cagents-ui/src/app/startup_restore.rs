@@ -437,7 +437,9 @@ mod tests {
             host_incarnation: "replacement".into(),
         };
         let code = |source: &TerminalSession| {
-            let message = initial_terminal_or_missing(source, &[], &proof).unwrap_err();
+            let message = initial_terminal_or_missing(source, &[], &proof)
+                .unwrap_err()
+                .into_reason();
             terminal_failure::runtime_error_code(&message, "runtime_failed")
         };
         source.continuity = TerminalContinuity::Live {
@@ -508,7 +510,7 @@ mod tests {
             ready: restoring.clone(),
             asked_ready: false,
         };
-        let message = attach(&mut daemon).unwrap_err();
+        let message = attach(&mut daemon).unwrap_err().into_reason();
         assert_eq!(
             terminal_failure::runtime_error_code(&message, "runtime_failed"),
             "terminals_restoring"
@@ -520,14 +522,20 @@ mod tests {
             ready: Ok(()),
             asked_ready: false,
         };
-        assert_eq!(attach(&mut daemon), Err("connection reset".into()));
+        assert_eq!(
+            attach(&mut daemon),
+            Err(RestoredAttachError::Retryable("connection reset".into()))
+        );
         assert!(!daemon.asked_ready);
         let mut daemon = Daemon {
             listings: vec![Ok(Vec::new()), Err("connection reset".into())],
             ready: Ok(()),
             asked_ready: false,
         };
-        assert_eq!(attach(&mut daemon), Err("connection reset".into()));
+        assert_eq!(
+            attach(&mut daemon),
+            Err(RestoredAttachError::Retryable("connection reset".into()))
+        );
         assert!(daemon.asked_ready);
 
         // Ready, and the terminal was restored meanwhile: it attaches.
@@ -547,7 +555,9 @@ mod tests {
                 ready: Ok(()),
                 asked_ready: false,
             };
-            let message = attach_source(source, &mut daemon).unwrap_err();
+            let message = attach_source(source, &mut daemon)
+                .unwrap_err()
+                .into_reason();
             terminal_failure::runtime_error_code(&message, "runtime_failed")
         };
         assert_eq!(absent(&source), "terminal_not_hosted");
