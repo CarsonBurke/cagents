@@ -64,15 +64,27 @@ pub enum Action {
     },
 }
 
-/// Whether the checked-out branch is `base` itself, or the branch `base`
-/// tracks for it: what it changed since it left `base` is then either nothing
-/// or only what it hasn't pushed, which the push control already counts.
+/// Whether the checked-out branch is `base` itself, or the local branch of
+/// the same name that tracks it (or tracks nothing): what it changed since it
+/// left `base` is then either nothing or only what it hasn't pushed, which
+/// the push control already counts. A feature branch started from
+/// `origin/main` tracks it too, under its own name, and keeps its view.
 fn is_comparison_base(snapshot: &RepositorySnapshot, base: &ValidatedRefName) -> bool {
-    snapshot
-        .local_refs
-        .iter()
-        .find(|record| record.head)
-        .is_some_and(|head| head.name == *base || head.upstream.as_ref() == Some(base))
+    let Some(head) = snapshot.local_refs.iter().find(|record| record.head) else {
+        return false;
+    };
+    head.name == *base
+        || snapshot
+            .remote_refs
+            .iter()
+            .find(|remote| remote.name == *base)
+            .is_some_and(|remote| {
+                head.name.short_name() == remote.branch
+                    && head
+                        .upstream
+                        .as_ref()
+                        .is_none_or(|upstream| upstream == base)
+            })
 }
 
 fn comparison_identity(
@@ -563,6 +575,24 @@ mod tests {
             comparison_identity(key(), &local, Some("main")),
             Err(BranchChanges::OnBase)
         ));
+
+        // The base's local namesake made before the remote was added.
+        let mut untracked = snapshot.clone();
+        untracked.local_refs.last_mut().unwrap().upstream = None;
+        assert!(matches!(
+            comparison_identity(key(), &untracked, None),
+            Err(BranchChanges::OnBase)
+        ));
+
+        // A feature branch started from origin/main tracks it, as git sets
+        // up by default, and keeps the view.
+        let mut started = snapshot.clone();
+        started.local_refs.last_mut().unwrap().name =
+            ValidatedRefName::parse("refs/heads/fix").unwrap();
+        assert_eq!(
+            comparison_identity(key(), &started, None).unwrap().base_ref,
+            base
+        );
 
         // A feature branch tracking its own remote branch keeps the view.
         let feature = ValidatedRefName::parse("refs/remotes/origin/feature").unwrap();

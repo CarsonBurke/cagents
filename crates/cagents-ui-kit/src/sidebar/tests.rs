@@ -16490,7 +16490,8 @@ fn the_inspector_commit_box_heads_the_uncommitted_view_only() {
 
 /// On the branch the Branch view would compare with, such as `main` beside
 /// `origin/main`, there is no branch of its own to list: the view isn't
-/// offered, and a Branch choice made on another worktree opens Uncommitted.
+/// offered, and a Branch choice made on another worktree opens Uncommitted,
+/// or History when nothing is uncommitted.
 #[test]
 fn the_inspector_offers_no_branch_view_on_the_base_branch() {
     let renderer = headless_renderer();
@@ -16511,6 +16512,15 @@ fn the_inspector_offers_no_branch_view_on_the_base_branch() {
         "{body:?}"
     );
     assert!(body.iter().any(|name| name == "Commit subject"), "{body:?}");
+
+    let mut clean = snapshot();
+    clean.status.entries.clear();
+    let mut source = SourceControlModel::ready(main_key(), &clean);
+    source.branch_changes = BranchChanges::OnBase;
+    assert_eq!(
+        PanelView::Git(ChangesTab::Branch).shown(&source),
+        PanelView::Git(ChangesTab::History)
+    );
 }
 
 /// The push control names its destination as a branch and counts commits,
