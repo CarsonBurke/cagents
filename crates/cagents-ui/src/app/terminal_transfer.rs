@@ -563,7 +563,7 @@ mod tests {
     fn a_terminal_drop_holds_a_key_from_the_same_widget_event_batch() {
         use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
         use cosmic::iced::clipboard::dnd::{DndEvent, OfferEvent};
-        use cosmic::iced::{Event, Rectangle, Size, keyboard::key, mouse, window};
+        use cosmic::iced::{Event, Rectangle, Size, keyboard::key, mouse};
 
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
@@ -609,11 +609,9 @@ mod tests {
         };
         update(Event::Dnd(DndEvent::Offer(
             id,
-            OfferEvent::Enter {
+            OfferEvent::Motion {
                 x: destination.rectangle.x + 1.0,
                 y: destination.rectangle.y + 1.0,
-                mime_types: vec![URI_LIST.into()],
-                surface: window::Id::unique(),
             },
         )));
         update(Event::Dnd(DndEvent::Offer(id, OfferEvent::Drop)));
