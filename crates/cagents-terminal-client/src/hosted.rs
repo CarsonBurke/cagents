@@ -1595,6 +1595,7 @@ enum PendingRequest {
     // type of the original request, rather than classifying an operation label.
     Input(&'static str),
     ClearScrollback(&'static str),
+    CopySelection(uuid::Uuid),
     Hibernate,
     Shutdown(Sender<()>),
 }
@@ -2602,6 +2603,9 @@ fn serve_connection(
                 | ClientCommand::Key(_)
                 | ClientCommand::Mouse(_) => PendingRequest::Input(operation),
                 ClientCommand::ClearScrollback => PendingRequest::ClearScrollback(operation),
+                ClientCommand::CopySelection { request, .. } => {
+                    PendingRequest::CopySelection(*request)
+                }
                 ClientCommand::AcknowledgeConversation(_) => PendingRequest::ConversationRead,
                 ClientCommand::Hibernate => PendingRequest::Hibernate,
                 ClientCommand::ShutdownTerminal(completed) => {
@@ -2852,6 +2856,7 @@ fn serve_connection(
                     (PendingRequest::ConversationRead, ServerResponse::Accepted)
                     | (PendingRequest::Acknowledge, ServerResponse::Accepted)
                     | (PendingRequest::Command(_), ServerResponse::Accepted)
+                    | (PendingRequest::CopySelection(_), ServerResponse::Accepted)
                     | (PendingRequest::Input(_), ServerResponse::Accepted) => {}
                     (PendingRequest::ClearScrollback(_), ServerResponse::Accepted) => {
                         published.publish_scrollback_clear(Ok(()));
@@ -2859,6 +2864,18 @@ fn serve_connection(
                     (PendingRequest::Hibernate, ServerResponse::Accepted) => {}
                     (PendingRequest::Shutdown(completed), ServerResponse::Accepted) => {
                         let _ = completed.try_send(());
+                    }
+                    (PendingRequest::CopySelection(request), unexpected) => {
+                        publish_event(
+                            events,
+                            published,
+                            TerminalEvent::ClipboardText {
+                                request,
+                                result: Err(format!(
+                                    "unexpected cagents daemon response: {unexpected:?}"
+                                )),
+                            },
+                        );
                     }
                     (
                         PendingRequest::Command(operation)
@@ -2949,6 +2966,10 @@ fn serve_connection(
                     }
                     _ => {}
                 }
+                let copy_request = match &request {
+                    Some(PendingRequest::CopySelection(request)) => Some(*request),
+                    _ => None,
+                };
                 let mut attachment_failed = false;
                 let operation = match request {
                     Some(PendingRequest::Attach) => {
@@ -2967,6 +2988,7 @@ fn serve_connection(
                     }
                     Some(PendingRequest::Acknowledge) => "acknowledge hosted terminal redraw",
                     Some(PendingRequest::ConversationRead) => "acknowledge conversation attention",
+                    Some(PendingRequest::CopySelection(_)) => "copy terminal selection",
                     Some(PendingRequest::Hibernate) => "hibernate terminal",
                     Some(PendingRequest::Shutdown(_)) => "shutdown terminal",
                     Some(
@@ -2982,7 +3004,18 @@ fn serve_connection(
                 if fatal {
                     published.fail_attachment(format!("{operation}: {}", error.message));
                 }
-                publish_protocol_error(events, published, operation, error);
+                if let Some(request) = copy_request {
+                    publish_event(
+                        events,
+                        published,
+                        TerminalEvent::ClipboardText {
+                            request,
+                            result: Err(error.message),
+                        },
+                    );
+                } else {
+                    publish_protocol_error(events, published, operation, error);
+                }
                 if fatal {
                     return ConnectionEnd::Stop;
                 }
@@ -3165,6 +3198,7 @@ fn accept_server_event(
                 TerminalEvent::Exited { .. }
                     | TerminalEvent::Completed { .. }
                     | TerminalEvent::Error { .. }
+                    | TerminalEvent::ClipboardText { result: Err(_), .. }
             ) {
                 published.observe_agent_activity(events, None)?;
             }

@@ -1065,22 +1065,44 @@ fn terminal_search_failure_leaves_copy_pending() {
 }
 
 #[test]
-fn an_earlier_copy_failure_cannot_discard_a_newer_copy_request() {
+fn terminal_copy_failure_clears_only_its_own_request() {
     use cagents_ui_transcript::chat_ui::text_copy::isolated_context;
     let _context = isolated_context();
-    let (mut app, card, mut peer) = fixture();
-    peer.reject_next_copy.store(true, Ordering::Relaxed);
-    click_copy_menu(&mut app, card);
-    let earlier = receive_copy_request(&peer);
-    click_copy_menu(&mut app, card);
-    let newer = receive_copy_request(&peer);
-    reset();
-    deliver_control_failure(&mut app, card, &peer, "fixture copy refused");
-    assert!(clipboard_writes(reply_to_copy(&mut app, card, &mut peer, earlier)).is_empty());
-    assert_eq!(
-        clipboard_writes(reply_to_copy(&mut app, card, &mut peer, newer)),
-        ["terminal output"]
-    );
+    for worker_failure in [false, true] {
+        for superseded in [false, true] {
+            let (mut app, card, mut peer) = fixture();
+            peer.reject_next_copy
+                .store(!worker_failure, Ordering::Relaxed);
+            click_copy_menu(&mut app, card);
+            let failed = receive_copy_request(&peer);
+            let newer = superseded.then(|| {
+                click_copy_menu(&mut app, card);
+                receive_copy_request(&peer)
+            });
+            if worker_failure {
+                peer.publish(Some(WireTerminalEvent::ClipboardError {
+                    request: failed,
+                    message: "fixture copy refused".into(),
+                }));
+            }
+            reset();
+            deliver_control_failure(&mut app, card, &peer, "fixture copy refused");
+            assert_eq!(
+                app.terminal_find[&card]
+                    .pending_copy
+                    .as_ref()
+                    .map(|pending| pending.request),
+                newer
+            );
+            assert!(clipboard_writes(reply_to_copy(&mut app, card, &mut peer, failed)).is_empty());
+            if let Some(newer) = newer {
+                assert_eq!(
+                    clipboard_writes(reply_to_copy(&mut app, card, &mut peer, newer)),
+                    ["terminal output"]
+                );
+            }
+        }
+    }
 }
 
 #[test]

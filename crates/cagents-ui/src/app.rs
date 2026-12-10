@@ -12371,12 +12371,22 @@ impl Cagents {
                         metadata_changed = true;
                     }
                 }
-                TerminalEvent::ClipboardText { request, text } => {
-                    if let Some(pending) = self.terminal_find.get_mut(&card).and_then(|find| {
+                TerminalEvent::ClipboardText { request, result } => {
+                    let pending = self.terminal_find.get_mut(&card).and_then(|find| {
                         find.pending_copy.take_if(|pending| pending.request == request)
-                    }) && !text.trim().is_empty()
-                    {
-                        clipboard_task = pending.intent.write_literal(text);
+                    });
+                    match result {
+                        Ok(text) => {
+                            if let Some(pending) = pending
+                                && !text.trim().is_empty()
+                            {
+                                clipboard_task = pending.intent.write_literal(text);
+                            }
+                        }
+                        Err(message) => {
+                            metadata_changed = true;
+                            self.status = Some(TransientNotice::error(message));
+                        }
                     }
                 }
                 TerminalEvent::SearchResults {
@@ -12467,12 +12477,8 @@ impl Cagents {
                         "retain completed terminal history"
                             | "retain completed terminal screen"
                             | "review completed terminal"
-                            | "copy completed terminal selection"
-                            | "copy terminal selection"
                             | "search terminal"
                     ) {
-                        // Control errors carry no clipboard request ID. Even a
-                        // copy error may belong to an earlier selection.
                         self.status = Some(TransientNotice::error(message));
                         continue;
                     }

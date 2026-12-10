@@ -1138,6 +1138,10 @@ impl PublishedState {
                 | Command::Resize(_)
                 | Command::SetTheme(_)
                 | Command::ClearScrollback => return Ok(()),
+                Command::CopySelection { request, .. } => Some(TerminalEvent::ClipboardText {
+                    request,
+                    result: Err(message.clone()),
+                }),
                 _ => Some(TerminalEvent::Error {
                     operation: "review completed terminal",
                     message: message.clone(),
@@ -1173,14 +1177,13 @@ impl PublishedState {
                     Command::CopySelection { request, selection } => {
                         let source = history.source();
                         drop(phase);
-                        let event = match source.copy(selection) {
-                            Ok(text) => TerminalEvent::ClipboardText { request, text },
-                            Err(message) => TerminalEvent::Error {
-                                operation: "copy completed terminal selection",
-                                message,
+                        self.emit_archived(
+                            &events,
+                            TerminalEvent::ClipboardText {
+                                request,
+                                result: source.copy(selection),
                             },
-                        };
-                        self.emit_archived(&events, event);
+                        );
                         return Ok(());
                     }
                     Command::ReadViewport {
@@ -5581,10 +5584,11 @@ impl Worker {
                 self.publish_snapshot(true);
             }
             Command::CopySelection { request, selection } => {
-                match search::selected_text(&self.terminal, selection) {
-                    Ok(text) => self.emit(TerminalEvent::ClipboardText { request, text }),
-                    Err(error) => self.error("copy terminal selection", error),
+                let result = search::selected_text(&self.terminal, selection);
+                if result.is_err() {
+                    self.set_agent_activity(None);
                 }
+                self.emit(TerminalEvent::ClipboardText { request, result });
             }
             Command::Reveal => self.reveal(),
             Command::Hibernate => self.hibernate_visuals(),
