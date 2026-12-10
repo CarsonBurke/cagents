@@ -1168,6 +1168,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 .unwrap_or(Lineage(source.id)),
             channel: None,
             transcript_item: None,
+            identity: None,
         };
         let send = |text: &str| {
             let key = uuid::Uuid::new_v4();

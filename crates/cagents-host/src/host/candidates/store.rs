@@ -1,7 +1,7 @@
 //! Candidate records and their timeline share a transaction. The database is
 //! independent of the workspace registry so older daemons leave it intact.
 
-use std::{path::Path, time::Duration};
+use std::{collections::HashMap, path::Path, time::Duration};
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params, types::Type};
 use serde::{Serialize, de::DeserializeOwned};
@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::{
     candidates::{
-        Candidate, CandidateId, Event, EventKind, FeedbackDelivery, FeedbackReceipt, ListFilter,
-        ListPage, ListState, TimelinePage,
+        AuthorIdentity, Candidate, CandidateId, DiffStat, Event, EventKind, FeedbackDelivery,
+        FeedbackReceipt, ListFilter, ListPage, ListState, TimelinePage,
     },
     model::ChannelId,
 };
@@ -33,6 +33,14 @@ fn commit_change(tx: Transaction<'_>, revision: &mut u64) -> Result<()> {
     tx.commit().map_err(database)?;
     *revision += 1;
     Ok(())
+}
+
+pub(super) struct RowMetadata {
+    pub(super) author_identity: Option<AuthorIdentity>,
+    pub(super) tips: Option<(String, String)>,
+    /// A lookup may have found an uncomputable comparison, recorded as None.
+    pub(super) diff_checked: bool,
+    pub(super) diff_stat: Option<DiffStat>,
 }
 
 fn database(error: impl std::fmt::Display) -> String {
@@ -109,6 +117,22 @@ impl Store {
                  ON candidates(project, sequence) WHERE {ACTIVE};"
         ))
         .map_err(database)?;
+        // These additions are independent of the v1 layout. Older daemons
+        // can still read and edit records. Author identity lives outside the
+        // record JSON so an older writer cannot erase fields it cannot decode.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS candidate_author_identity (
+                 candidate TEXT PRIMARY KEY REFERENCES candidates(id),
+                 identity TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS candidate_diff_stats (
+                 candidate TEXT PRIMARY KEY REFERENCES candidates(id),
+                 head TEXT,
+                 base TEXT,
+                 stat TEXT NOT NULL
+             );",
+        )
+        .map_err(database)?;
         tx.commit().map_err(database)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(database)?;
@@ -177,6 +201,17 @@ impl Store {
             ],
         )
         .map_err(database)?;
+        if let Some(identity) = candidate
+            .author
+            .as_ref()
+            .and_then(|author| author.identity.as_ref())
+        {
+            tx.execute(
+                "INSERT INTO candidate_author_identity(candidate, identity) VALUES (?1, ?2)",
+                params![candidate.id.to_string(), encode(identity)?],
+            )
+            .map_err(database)?;
+        }
         event(&tx, &candidate, &EventKind::Created, None, None)?;
         if let Some(author) = &candidate.author {
             event(
@@ -339,6 +374,54 @@ impl Store {
         Ok(candidate)
     }
 
+    pub(super) fn row_metadata(
+        &self,
+        ids: impl Iterator<Item = CandidateId>,
+    ) -> Result<HashMap<CandidateId, RowMetadata>> {
+        let ids = encode(&ids.collect::<Vec<_>>())?;
+        let mut statement = self
+            .0
+            .prepare_cached(
+                "SELECT c.id, a.identity, c.head, c.base, d.stat
+                 FROM json_each(?1) i JOIN candidates c ON c.id = i.value
+                 LEFT JOIN candidate_author_identity a ON a.candidate = c.id
+                 LEFT JOIN candidate_diff_stats d
+                    ON d.candidate = c.id AND d.head IS c.head AND d.base IS c.base",
+            )
+            .map_err(database)?;
+        statement
+            .query_map([ids], |row| {
+                let id: String = row.get(0)?;
+                let decode_error = |index, error: Box<dyn std::error::Error + Send + Sync>| {
+                    rusqlite::Error::FromSqlConversionFailure(index, Type::Text, error)
+                };
+                let id = id
+                    .parse()
+                    .map_err(|error| decode_error(0, Box::new(error)))?;
+                let identity: Option<String> = row.get(1)?;
+                let stat: Option<String> = row.get(4)?;
+                Ok((
+                    id,
+                    RowMetadata {
+                        author_identity: identity
+                            .map(|json| serde_json::from_str(&json))
+                            .transpose()
+                            .map_err(|error| decode_error(1, Box::new(error)))?,
+                        tips: Option::zip(row.get(2)?, row.get(3)?),
+                        diff_checked: stat.is_some(),
+                        diff_stat: stat
+                            .map(|json| serde_json::from_str(&json))
+                            .transpose()
+                            .map_err(|error| decode_error(4, Box::new(error)))?
+                            .flatten(),
+                    },
+                ))
+            })
+            .map_err(database)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(database)
+    }
+
     pub(super) fn branch_tips(&self, id: CandidateId) -> Result<Option<(String, String)>> {
         self.0
             .query_row(
@@ -354,9 +437,9 @@ impl Store {
         id: CandidateId,
         previous: Option<&(String, String)>,
         observed: Observation,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if self.branch_tips(id)?.as_ref() != previous {
-            return Ok(());
+            return Ok(false);
         }
         let tx = self.0.transaction().map_err(database)?;
         let mut candidate = candidate(&tx, id)?;
@@ -369,12 +452,40 @@ impl Store {
         if changed {
             save(&tx, &candidate)?;
         }
-        tx.execute(
-            "UPDATE candidates SET head=?2, base=?3 WHERE id=?1",
-            params![id.to_string(), observed.head, observed.base],
-        )
-        .map_err(database)?;
-        commit_change(tx, &mut self.1)
+        let tips = (observed.head, observed.base);
+        if previous != Some(&tips) {
+            changed = true;
+            tx.execute(
+                "UPDATE candidates SET head=?2, base=?3 WHERE id=?1",
+                params![id.to_string(), tips.0, tips.1],
+            )
+            .map_err(database)?;
+        }
+        // Active comparisons are retried at the next observation if Git
+        // timed out or an object was temporarily unavailable.
+        if let Some(stat) = observed.diff_stat {
+            changed |= write_diff_stat(&tx, id, Some(&tips), Some(stat))?;
+        }
+        if changed {
+            commit_change(tx, &mut self.1)?;
+        }
+        Ok(changed)
+    }
+
+    pub(super) fn cache_diff_stat(
+        &mut self,
+        id: CandidateId,
+        tips: Option<&(String, String)>,
+        stat: Option<DiffStat>,
+    ) -> Result<bool> {
+        if self.branch_tips(id)?.as_ref() != tips {
+            return Ok(false);
+        }
+        let changed = write_diff_stat(&self.0, id, tips, stat)?;
+        if changed {
+            self.invalidate();
+        }
+        Ok(changed)
     }
 
     pub(super) fn by_channel(&self, channel: ChannelId) -> Result<Option<Candidate>> {
@@ -532,6 +643,23 @@ fn earlier<T>(rows: &mut Vec<T>, limit: usize, cursor: impl FnOnce(&T) -> i64) -
     }
     rows.pop();
     rows.last().map(cursor)
+}
+
+fn write_diff_stat(
+    db: &Connection,
+    id: CandidateId,
+    tips: Option<&(String, String)>,
+    stat: Option<DiffStat>,
+) -> Result<bool> {
+    let (head, base) = tips.map_or((None, None), |(head, base)| (Some(head), Some(base)));
+    db.execute(
+        "INSERT INTO candidate_diff_stats(candidate, head, base, stat) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(candidate) DO UPDATE SET head=excluded.head, base=excluded.base, stat=excluded.stat
+         WHERE head IS NOT excluded.head OR base IS NOT excluded.base OR stat IS NOT excluded.stat",
+        params![id.to_string(), head, base, encode(&stat)?],
+    )
+    .map(|updated| updated > 0)
+    .map_err(database)
 }
 
 fn read_event(row: &Row<'_>) -> rusqlite::Result<Event> {

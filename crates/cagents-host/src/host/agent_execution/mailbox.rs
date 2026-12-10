@@ -4072,6 +4072,7 @@ mod tests {
             lineage: Lineage(fixture.session),
             channel: None,
             transcript_item: None,
+            identity: None,
         };
         let successor = TerminalId::new();
         {

@@ -32,6 +32,7 @@ fn candidate(id: u128, title: &str, created_ms: u64) -> Candidate {
             lineage: Lineage(session(id)),
             channel: None,
             transcript_item: Some("item-1".into()),
+            identity: None,
         }),
         created_ms,
         updated_ms: created_ms,

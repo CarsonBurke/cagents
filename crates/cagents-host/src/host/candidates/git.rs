@@ -1,7 +1,7 @@
 //! Local Git facts for a candidate. A worktree can disappear while its
 //! branch remains observable through the project's common Git directory.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::{
+    candidates::DiffStat,
     project_location::{GitDirectories, git_directories},
     repository::{
         CancellationToken, Oid, ProcessExecutor, ProcessOutput, RepositoryService,
@@ -207,21 +208,19 @@ pub(super) struct Observation {
     /// The newest 1024 commits reachable from head but outside base, returned
     /// oldest first. Only object identities are stored in candidate history.
     pub(super) commits: Vec<String>,
+    pub(super) diff_stat: Option<DiffStat>,
 }
 
-pub(super) fn observe(
+pub(super) fn observe_tips(
     project: &Path,
-    branch: &str,
-    base_branch: &str,
-    previous: Option<(&str, &str)>,
-) -> Result<Option<Observation>, String> {
-    observe_with(
-        &RepositoryService::system("git"),
-        project,
-        branch,
-        base_branch,
-        previous,
-    )
+    tips: (String, String),
+    previous: Option<&(String, String)>,
+) -> Result<Observation, String> {
+    observe_tips_with(&RepositoryService::system("git"), project, tips, previous)
+}
+
+pub(super) fn diff_stat(project: &Path, tips: &(String, String)) -> Option<DiffStat> {
+    diff_stat_with(&RepositoryService::system("git"), project, tips).ok()
 }
 
 /// The branch and base tips of each `(branch, base_branch)` in `project`,
@@ -264,45 +263,87 @@ fn tips_with<E: ProcessExecutor>(
         .collect())
 }
 
-fn observe_with<E: ProcessExecutor>(
+fn observe_tips_with<E: ProcessExecutor>(
     git: &RepositoryService<E>,
     project: &Path,
-    branch: &str,
-    base_branch: &str,
-    previous: Option<(&str, &str)>,
-) -> Result<Option<Observation>, String> {
-    let mut head_ref = OsString::from(HEADS);
-    head_ref.push(branch_name(branch));
-    let base_ref = OsStr::new(base_branch);
-    let tips = ref_tips(git, project, [head_ref.as_os_str(), base_ref])?;
-    let (Some(head), Some(base)) = (tips.get(&head_ref), tips.get(base_ref)) else {
-        return Err("Candidate branch or base branch no longer exists locally".into());
+    tips: (String, String),
+    previous: Option<&(String, String)>,
+) -> Result<Observation, String> {
+    let commits = if previous == Some(&tips) {
+        Vec::new()
+    } else {
+        let (head, base) = &tips;
+        let output = read(
+            git,
+            project,
+            Some(project),
+            [
+                "rev-list",
+                &format!("--max-count={MAX_OBSERVED_COMMITS}"),
+                "--reverse",
+                &format!("{base}..{head}"),
+                "--",
+            ],
+        )?;
+        line(&output.stdout)
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| object_id(line).map(String::from))
+            .collect::<Result<_, _>>()?
     };
-    if previous == Some((head.as_str(), base.as_str())) {
-        return Ok(None);
+    let diff_stat = diff_stat_with(git, project, &tips).ok();
+    let (head, base) = tips;
+    Ok(Observation {
+        head,
+        base,
+        commits,
+        diff_stat,
+    })
+}
+
+fn diff_stat_with<E: ProcessExecutor>(
+    git: &RepositoryService<E>,
+    project: &Path,
+    tips: &(String, String),
+) -> Result<DiffStat, String> {
+    let head = object_id(tips.0.as_bytes())?;
+    let base = object_id(tips.1.as_bytes())?;
+    if head == base {
+        return Ok(DiffStat::default());
     }
     let output = read(
         git,
         project,
         Some(project),
         [
-            "rev-list",
-            &format!("--max-count={MAX_OBSERVED_COMMITS}"),
-            "--reverse",
-            &format!("{}..{}", base.as_str(), head.as_str()),
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--shortstat",
+            &format!("{}...{}", base.as_str(), head.as_str()),
             "--",
         ],
     )?;
-    let commits = line(&output.stdout)
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| object_id(line).map(String::from))
-        .collect::<Result<_, _>>()?;
-    Ok(Some(Observation {
-        head: head.as_str().to_owned(),
-        base: base.as_str().to_owned(),
-        commits,
-    }))
+    let mut stat = DiffStat::default();
+    // LC_ALL=C fixes the shortstat field labels. Git omits zero counts.
+    for part in String::from_utf8_lossy(&output.stdout).split(',') {
+        let mut words = part.split_whitespace();
+        let (Some(count), Some(kind)) = (words.next(), words.next()) else {
+            continue;
+        };
+        let Ok(count) = count.parse() else {
+            continue;
+        };
+        if kind.starts_with("file") {
+            stat.files = count;
+        } else if kind.starts_with("insertion") {
+            stat.additions = count;
+        } else if kind.starts_with("deletion") {
+            stat.deletions = count;
+        }
+    }
+    Ok(stat)
 }
 
 fn ref_tips<'a, E: ProcessExecutor>(
@@ -310,30 +351,46 @@ fn ref_tips<'a, E: ProcessExecutor>(
     project: &Path,
     references: impl IntoIterator<Item = &'a OsStr>,
 ) -> Result<BTreeMap<OsString, Oid>, String> {
-    let references: Vec<_> = references.into_iter().collect();
-    let output = read(
-        git,
-        project,
-        Some(project),
-        [
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00",
-            "--",
-        ]
-        .map(OsStr::new)
-        .into_iter()
-        .chain(references.iter().copied()),
-    )?;
+    let references: BTreeSet<_> = references.into_iter().collect();
+    let mut remaining = references.iter().copied().peekable();
     let mut tips = BTreeMap::new();
-    for record in nul_terminated_lines(&output.stdout) {
-        let mut fields = record.split(|byte| *byte == 0);
-        let (Some(name), Some(oid), None) = (fields.next(), fields.next(), fields.next()) else {
-            return Err("Git reported an invalid branch reference".into());
-        };
-        let name = OsStr::from_bytes(name);
-        // Git's patterns can include descendants of an absent ref.
-        if references.contains(&name) {
-            tips.insert(name.to_owned(), object_id(oid)?);
+    while let Some(first) = remaining.next() {
+        // Budget the ref name, up to a SHA-256 object ID, and delimiters.
+        let cost = |name: &OsStr| name.as_bytes().len() + 67;
+        let mut bytes = cost(first);
+        let mut batch = vec![first];
+        while let Some(&name) = remaining.peek() {
+            let next_bytes = bytes + cost(name);
+            if next_bytes > MAX_READ_BYTES / 2 {
+                break;
+            }
+            bytes = next_bytes;
+            batch.extend(remaining.next());
+        }
+        let output = read(
+            git,
+            project,
+            Some(project),
+            [
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00",
+                "--",
+            ]
+            .map(OsStr::new)
+            .into_iter()
+            .chain(batch),
+        )?;
+        for record in nul_terminated_lines(&output.stdout) {
+            let mut fields = record.split(|byte| *byte == 0);
+            let (Some(name), Some(oid), None) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err("Git reported an invalid branch reference".into());
+            };
+            let name = OsStr::from_bytes(name);
+            // Git's patterns can include descendants of an absent ref.
+            if references.contains(name) {
+                tips.insert(name.to_owned(), object_id(oid)?);
+            }
         }
     }
     Ok(tips)
@@ -361,6 +418,7 @@ fn read<E: ProcessExecutor>(
     }
     let command = command
         .args(args)
+        .env("LC_ALL", "C")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .timeout(READ_TIMEOUT)
@@ -388,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn observes_branch_after_worktree_removal_and_reuses_unchanged_tips() {
+    fn observes_branch_after_worktree_removal_and_skips_known_commits() {
         let directory = crate::fixture_tempdir().unwrap();
         let root = directory.path();
         init(root);
@@ -419,21 +477,24 @@ mod tests {
         std::os::unix::fs::symlink(root, &worktree).unwrap();
         assert!(!worktree_exists(&checkout.project, &worktree));
         let observe = |previous| {
-            observe_with(
+            let tips = tips_with(
                 &service,
                 &checkout.project,
-                &checkout.branch,
-                &checkout.base_branch,
-                previous,
+                &[(&checkout.branch, &checkout.base_branch)],
             )
             .unwrap()
+            .pop()
+            .flatten()
+            .unwrap();
+            observe_tips_with(&service, &checkout.project, tips, previous).unwrap()
         };
-        let observation = observe(None).unwrap();
+        let observation = observe(None);
         assert_eq!(observation.head, second);
         assert_eq!(observation.commits, [first, second]);
-        assert!(observe(Some((&observation.head, &observation.base))).is_none());
+        let known = (observation.head, observation.base);
+        assert!(observe(Some(&known)).commits.is_empty());
         git(root, &["merge", "--ff-only", "topic"]);
-        let observation = observe(Some((&observation.head, &observation.base))).unwrap();
+        let observation = observe(Some(&known));
         assert!(observation.commits.is_empty());
         assert_eq!(observation.head, observation.base);
     }

@@ -45,6 +45,10 @@ pub struct Author {
     pub channel: Option<ChannelId>,
     /// Stable provider item ID as returned by the transcript API, when available.
     pub transcript_item: Option<String>,
+    /// Captured when the candidate is filed. The legacy wire and record layouts
+    /// omit this value; the named list reply carries it separately.
+    #[serde(skip)]
+    pub identity: Option<AuthorIdentity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,7 +207,7 @@ pub struct ListRow {
     pub activity: Option<Activity>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffStat {
     pub files: u64,
     pub additions: u64,

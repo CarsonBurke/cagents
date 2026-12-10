@@ -5,7 +5,7 @@ mod git;
 mod store;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::Write,
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -52,6 +52,13 @@ struct Refresh {
     next: Option<Instant>,
     pull_requests: Vec<PullRequestWorktree>,
     missing_worktrees: HashSet<CandidateId>,
+    roster: Option<Arc<agent_execution::candidates::Roster>>,
+    closed_diffs: BTreeMap<CandidateId, ClosedDiff>,
+}
+
+struct ClosedDiff {
+    project: PathBuf,
+    tips: Option<(String, String)>,
 }
 
 pub(super) fn invalid(error: impl Into<String>) -> ProtocolError {
@@ -88,6 +95,8 @@ impl Handle {
                 next: Some(Instant::now()),
                 pull_requests: Vec::new(),
                 missing_worktrees: HashSet::new(),
+                roster: None,
+                closed_diffs: BTreeMap::new(),
             }),
         })))
     }
@@ -145,7 +154,6 @@ impl Handle {
                 return;
             }
         };
-        self.observe_listed(host, &candidates);
         let mut seen = HashMap::new();
         let missing_worktrees = candidates
             .iter()
@@ -159,13 +167,26 @@ impl Handle {
             })
             .collect();
         let pull_requests = pull_request_worktrees(host, None);
+        let roster = agent_execution::candidates::Roster::read(host);
         let mut refresh = self.0.refresh.lock().unwrap_or_else(|p| p.into_inner());
-        if refresh.pull_requests != pull_requests || refresh.missing_worktrees != missing_worktrees
+        let activity_changed = refresh.roster.as_deref().map_or_else(
+            || roster.differs_for(&Default::default(), &candidates),
+            |previous| roster.differs_for(previous, &candidates),
+        );
+        if refresh.roster.as_deref() != Some(&roster) {
+            refresh.roster = Some(Arc::new(roster));
+        }
+        if activity_changed
+            || refresh.pull_requests != pull_requests
+            || refresh.missing_worktrees != missing_worktrees
         {
             refresh.pull_requests = pull_requests;
             refresh.missing_worktrees = missing_worktrees;
             self.store().invalidate();
         }
+        drop(refresh);
+        self.backfill_closed_stats(host);
+        self.observe_listed(host, &candidates);
     }
 
     pub(super) fn list_filtered(
@@ -184,22 +205,14 @@ impl Handle {
         let pull_requests = filter.has_pull_request.map_or_else(Vec::new, |_| {
             pull_request_worktrees(host, filter.project.as_deref())
         });
-        let mut page = self
+        let page = self
             .store()
             .list_filtered(&filter, before, limit.into(), &pull_requests)
             .map_err(invalid)?;
-        project_status(host, &mut page.candidates);
+        let rows = self.project_list_rows(host, page.candidates)?;
+        self.refresh_if_due(host);
         Ok(ListRowsPage {
-            rows: page
-                .candidates
-                .into_iter()
-                .map(|candidate| ListRow {
-                    candidate,
-                    author_identity: None,
-                    diff_stat: None,
-                    activity: None,
-                })
-                .collect(),
+            rows,
             earlier: page.earlier,
         })
     }
@@ -429,6 +442,15 @@ impl Handle {
             .ok_or_else(ProtocolError::daemon_shutdown_committed)?;
         client::ensure_control_open(host)?;
         let actor = actor(host, &authority)?;
+        let closing = matches!(
+            request,
+            Request::Discard { .. }
+                | Request::Promote { .. }
+                | Request::FinishStewarding {
+                    pull_request: Some(_),
+                    ..
+                }
+        );
         let candidate = match request {
             Request::Update {
                 id,
@@ -555,6 +577,13 @@ impl Handle {
             | Request::Create { .. } => unreachable!("handled above"),
         }
         .map_err(invalid)?;
+        drop(_admitted);
+        let candidate = if closing {
+            self.observe(host, &candidate);
+            self.store().candidate(candidate.id).map_err(invalid)?
+        } else {
+            candidate
+        };
         Ok(read_candidate(host, candidate))
     }
 
@@ -662,9 +691,8 @@ impl Handle {
         self.store().candidate(id).map_err(invalid)
     }
 
-    /// Records the new commits of the open candidates listed whose branch
-    /// or base moved, reading each project's tips in one Git call. Whether
-    /// any moved.
+    /// Record new commits and diff totals for the active candidates listed.
+    /// Unchanged comparisons share the project's batched ref reads and never re-diff.
     fn observe_listed(&self, host: &SharedHost, candidates: &[Candidate]) -> bool {
         let mut by_project: HashMap<&Path, Vec<&Candidate>> = HashMap::new();
         for candidate in candidates {
@@ -675,28 +703,35 @@ impl Handle {
                     .push(candidate);
             }
         }
+        let metadata = self
+            .store()
+            .row_metadata(by_project.values().flatten().map(|candidate| candidate.id));
+        let metadata = match metadata {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                tracing::debug!(%error, "could not read candidate comparison cache");
+                return false;
+            }
+        };
         let mut moved = false;
-        // Keep Git's argv and captured output bounded even with many refs.
         for (project, candidates) in by_project {
-            for candidates in candidates.chunks(usize::from(MAX_LIMIT)) {
-                let branches: Vec<(&str, &str)> = candidates
-                    .iter()
-                    .map(|candidate| (candidate.branch.as_str(), candidate.base_branch.as_str()))
-                    .collect();
-                let tips = match git::tips(project, &branches) {
-                    Ok(tips) => tips,
-                    Err(error) => {
-                        tracing::debug!(project = %project.display(), %error, "could not read candidate tips");
-                        continue;
-                    }
-                };
-                for (candidate, tips) in candidates.iter().copied().zip(tips) {
-                    // A branch that no longer resolves keeps its recorded history.
-                    let Some(tips) = tips else { continue };
-                    if self.store().branch_tips(candidate.id).ok().flatten() != Some(tips) {
-                        self.observe(host, candidate);
-                        moved = true;
-                    }
+            let branches: Vec<(&str, &str)> = candidates
+                .iter()
+                .map(|candidate| (candidate.branch.as_str(), candidate.base_branch.as_str()))
+                .collect();
+            let tips = match git::tips(project, &branches) {
+                Ok(tips) => tips,
+                Err(error) => {
+                    tracing::debug!(project = %project.display(), %error, "could not read candidate tips");
+                    continue;
+                }
+            };
+            for (candidate, tips) in candidates.into_iter().zip(tips) {
+                // A branch that no longer resolves keeps its recorded history.
+                if let Some(tips) = tips
+                    && let Some(metadata) = metadata.get(&candidate.id)
+                {
+                    moved |= self.observe_resolved(host, candidate, tips, metadata);
                 }
             }
         }
@@ -705,29 +740,142 @@ impl Handle {
 
     fn observe(&self, host: &SharedHost, candidate: &Candidate) {
         let result = (|| {
-            let prior = self.store().branch_tips(candidate.id)?;
-            let tips = prior
-                .as_ref()
-                .map(|(head, base)| (head.as_str(), base.as_str()));
-            if let Some(observed) = git::observe(
+            let metadata = self.store().row_metadata(std::iter::once(candidate.id))?;
+            let Some(metadata) = metadata.get(&candidate.id) else {
+                return Ok(());
+            };
+            let comparisons = git::tips(
                 &candidate.project,
-                &candidate.branch,
-                &candidate.base_branch,
-                tips,
-            )? {
-                let gate = client::control_gate(host);
-                let Some(_admitted) = gate.try_shared() else {
-                    return Ok(());
-                };
-                client::ensure_control_open(host).map_err(|error| error.message)?;
-                self.store()
-                    .observe(candidate.id, prior.as_ref(), observed)?;
+                &[(&candidate.branch, &candidate.base_branch)],
+            )?;
+            if let Some(tips) = comparisons.into_iter().next().flatten() {
+                self.observe_resolved(host, candidate, tips, metadata);
             }
             Ok::<(), String>(())
         })();
         if let Err(error) = result {
-            // A deleted branch or a failed Git read must not hide local history.
             tracing::debug!(candidate = %candidate.id, %error, "could not refresh candidate commits");
+        }
+    }
+
+    fn observe_resolved(
+        &self,
+        host: &SharedHost,
+        candidate: &Candidate,
+        tips: (String, String),
+        metadata: &store::RowMetadata,
+    ) -> bool {
+        if metadata.tips.as_ref() == Some(&tips) && metadata.diff_checked {
+            return false;
+        }
+        let result = (|| {
+            let observed = git::observe_tips(&candidate.project, tips, metadata.tips.as_ref())?;
+            let gate = client::control_gate(host);
+            let Some(_admitted) = gate.try_shared() else {
+                return Ok(false);
+            };
+            client::ensure_control_open(host).map_err(|error| error.message)?;
+            self.store()
+                .observe(candidate.id, metadata.tips.as_ref(), observed)
+        })();
+        result.unwrap_or_else(|error| {
+            tracing::debug!(candidate = %candidate.id, %error, "could not refresh candidate commits");
+            false
+        })
+    }
+
+    pub(super) fn project_list_rows(
+        &self,
+        host: &SharedHost,
+        mut candidates: Vec<Candidate>,
+    ) -> Result<Vec<ListRow>, ProtocolError> {
+        let mut metadata = self
+            .store()
+            .row_metadata(candidates.iter().map(|candidate| candidate.id))
+            .map_err(invalid)?;
+        // Reuse one directory projection across the pages of a live list.
+        let cached_roster = self
+            .0
+            .refresh
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .roster
+            .clone();
+        let roster = cached_roster
+            .unwrap_or_else(|| Arc::new(agent_execution::candidates::Roster::read(host)));
+        project_locations(host, &mut candidates);
+        Ok(candidates
+            .into_iter()
+            .map(|candidate| {
+                let metadata = metadata.remove(&candidate.id);
+                let diff_stat = metadata.as_ref().and_then(|metadata| {
+                    if !metadata.diff_checked
+                        && matches!(candidate.state, State::Promoted { .. } | State::Discarded)
+                    {
+                        self.request_closed_diff(&candidate, metadata);
+                    }
+                    metadata.diff_stat
+                });
+                let mut row = ListRow {
+                    author_identity: metadata.and_then(|metadata| metadata.author_identity),
+                    diff_stat,
+                    activity: None,
+                    candidate,
+                };
+                roster.project(&mut row);
+                row
+            })
+            .collect())
+    }
+
+    fn request_closed_diff(&self, candidate: &Candidate, metadata: &store::RowMetadata) {
+        let mut refresh = self.0.refresh.lock().unwrap_or_else(|p| p.into_inner());
+        if refresh.closed_diffs.len() < 4 * usize::from(MAX_LIMIT) {
+            refresh
+                .closed_diffs
+                .entry(candidate.id)
+                .or_insert_with(|| ClosedDiff {
+                    project: candidate.project.clone(),
+                    tips: metadata.tips.clone(),
+                });
+        }
+    }
+
+    /// Older stores tracked the tips of closed candidates but had no line
+    /// counts. Use those pinned objects off the list request's path.
+    fn backfill_closed_stats(&self, host: &SharedHost) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let gate = client::control_gate(host);
+        while Instant::now() < deadline {
+            let Some((id, diff)) = self
+                .0
+                .refresh
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .closed_diffs
+                .pop_first()
+            else {
+                break;
+            };
+            let stat = diff
+                .tips
+                .as_ref()
+                .and_then(|tips| git::diff_stat(&diff.project, tips));
+            let Some(_admitted) = gate.try_shared() else {
+                self.0
+                    .refresh
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .closed_diffs
+                    .insert(id, diff);
+                break;
+            };
+            if client::ensure_control_open(host).is_err() {
+                break;
+            }
+            if let Err(error) = self.store().cache_diff_stat(id, diff.tips.as_ref(), stat) {
+                tracing::debug!(candidate = %id, %error, "could not cache candidate diff stats");
+            }
         }
     }
 
@@ -1048,6 +1196,17 @@ fn read_candidate(host: &SharedHost, mut candidate: Candidate) -> Response {
 }
 
 fn project_status(host: &SharedHost, candidates: &mut [Candidate]) {
+    project_locations(host, candidates);
+    for candidate in candidates {
+        // The author's conversation can continue in a resumed session.
+        candidate.session_ended = candidate
+            .author
+            .as_ref()
+            .is_some_and(|author| agent_execution::candidates::live_author(host, author).is_none());
+    }
+}
+
+fn project_locations(host: &SharedHost, candidates: &mut [Candidate]) {
     // The durable mapping doubles as the reservation. Expose it once
     // workspace creation commits, even after a crash during handoff.
     if candidates
@@ -1069,11 +1228,6 @@ fn project_status(host: &SharedHost, candidates: &mut [Candidate]) {
         candidate.worktree_gone = *worktrees
             .entry((candidate.project.clone(), candidate.worktree.clone()))
             .or_insert_with(|| !git::worktree_exists(&candidate.project, &candidate.worktree));
-        // The author's conversation can continue in a resumed session.
-        candidate.session_ended = candidate
-            .author
-            .as_ref()
-            .is_some_and(|author| agent_execution::candidates::live_author(host, author).is_none());
     }
 }
 
