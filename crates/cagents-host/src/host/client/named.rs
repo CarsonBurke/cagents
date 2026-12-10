@@ -9,7 +9,8 @@ use crate::terminal_ipc::named::{
     ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
     PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, TerminalHookActivity, WorkspaceSequence, WorkspaceSequenceReply,
+    RoutingUsage, TerminalHookActivity, UpdateInterruptionImpact, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -125,6 +126,25 @@ fn dispatch(
     use crate::{device_service, workspace_model::metadata};
 
     match capability {
+        Some(UpdateInterruptionImpact::CAPABILITY) => {
+            let request = payload::<UpdateInterruptionImpact>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::UpgradeImpact {
+                    policy: crate::update::impact::Policy::Interrupt,
+                },
+            )?;
+            ensure_upgrade_cleanup(host, true)?;
+            let impact = super::super::state::update::inspect_interruption(
+                host,
+                request.chat,
+                request.inventory_generation,
+            )?;
+            reply::<UpdateInterruptionImpact>(frame, proof, impact, Vec::new())
+        }
         Some(AccountsHistory::CAPABILITY) => {
             payload::<AccountsHistory>(frame)?;
             {

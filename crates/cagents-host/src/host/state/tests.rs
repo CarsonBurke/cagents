@@ -4249,6 +4249,20 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
                 queued_prompts: crate::update::impact::QueuedPrompts::ContinuesWithQueue
             }
         );
+        if policy == Policy::Interrupt {
+            let row = &impact.sessions[0];
+            let generation = impact.capability.inventory_generation;
+            let scoped = update::inspect_interruption(&host, row.id, generation)
+                .unwrap()
+                .expect("an unchanged inventory can check the exact conversation");
+            assert_eq!(scoped.paired_input_pending, row.paired_input_pending);
+            assert_eq!(&scoped.session, row);
+            assert!(
+                update::inspect_interruption(&host, row.id, generation - 1)
+                    .unwrap()
+                    .is_none()
+            );
+        }
         let reason = impact.sessions[0].review().reason;
         assert!(
             reason.contains("stops this agent’s current turn"),

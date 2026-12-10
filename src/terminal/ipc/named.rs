@@ -45,6 +45,28 @@ impl Operation for RoutingUsage {
     type Reply = String;
 }
 
+/// Recheck one reviewed conversation immediately before an update stops work.
+#[derive(Serialize, Deserialize)]
+pub struct UpdateInterruptionImpact {
+    pub chat: TerminalId,
+    pub inventory_generation: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct UpdateInterruptionImpactReply {
+    pub session: crate::update::impact::SessionImpact,
+    pub paired_input_pending: bool,
+}
+
+impl Operation for UpdateInterruptionImpact {
+    const CAPABILITY: Capability = Capability::UpdateInterruptionImpact;
+    /// No projection was possible within the supplied inventory generation.
+    type Reply = Option<UpdateInterruptionImpactReply>;
+}
+
+/// Earlier update sources always use the frozen lifecycle handshake.
+pub(crate) const INTERRUPTION_IMPACT_HELLO_PROTOCOL: u16 = 298;
+
 #[derive(Serialize, Deserialize)]
 pub struct AccountsHistory;
 
@@ -793,69 +815,6 @@ mod tests {
     }
 
     #[test]
-    fn automation_visibility_frames_match_the_recording() {
-        use crate::automations::{Request, Response, Summary, Visibility};
-
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/wire-formats/capabilities/automation.visibility.v1.json"
-        ))
-        .unwrap();
-        let proof = HostSessionProof {
-            host_session_id: "session".into(),
-            boot_id: "boot".into(),
-            host_incarnation: "incarnation".into(),
-        };
-        let feature = AutomationWithVisibility::CAPABILITY;
-        assert_eq!(fixture["feature"], feature.name());
-        let request = AutomationWithVisibility {
-            authority: crate::agent_execution::Authority::default(),
-            operation: Request::List {
-                after: None,
-                limit: 2,
-            },
-            visibility: None,
-        };
-        let rows = Response::Listed(vec![Summary {
-            id: uuid::Uuid::nil(),
-            revision: 2,
-            name: "Review".into(),
-            provider: crate::agent::Provider::Omp,
-            directory: "/repo".into(),
-            enabled: false,
-            next: None,
-            active_firing: None,
-            last_state: None,
-            blocked: None,
-            visibility: Visibility::Headfull,
-        }]);
-        let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
-        let response = NamedEnvelope::new(
-            298,
-            41,
-            proof,
-            feature,
-            AutomationWithVisibilityReply(rows.clone()),
-        )
-        .unwrap();
-        assert_eq!(
-            response
-                .decode_payload::<AutomationWithVisibilityReply>()
-                .unwrap()
-                .0,
-            rows
-        );
-        for (name, envelope) in [("request", request), ("response", response)] {
-            let mut bytes = Vec::new();
-            write_frame(&mut bytes, &envelope.wire()).unwrap();
-            let mut hex = String::new();
-            for byte in bytes {
-                write!(hex, "{byte:02x}").unwrap();
-            }
-            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
-        }
-    }
-
-    #[test]
     fn automation_open_pane_frames_match_the_recording() {
         use crate::agent_execution::{Authority, HostedSession};
         use crate::model::{AgentId, CardKind, LaunchRecipe, TerminalContinuity};
@@ -988,6 +947,129 @@ mod tests {
             drop(client);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn automation_visibility_frames_match_the_recording() {
+        use crate::automations::{Request, Response, Summary, Visibility};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/automation.visibility.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AutomationWithVisibility::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = AutomationWithVisibility {
+            authority: crate::agent_execution::Authority::default(),
+            operation: Request::List {
+                after: None,
+                limit: 2,
+            },
+            visibility: None,
+        };
+        let rows = Response::Listed(vec![Summary {
+            id: uuid::Uuid::nil(),
+            revision: 2,
+            name: "Review".into(),
+            provider: crate::agent::Provider::Omp,
+            directory: "/repo".into(),
+            enabled: false,
+            next: None,
+            active_firing: None,
+            last_state: None,
+            blocked: None,
+            visibility: Visibility::Headfull,
+        }]);
+        let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
+        let response = NamedEnvelope::new(
+            298,
+            41,
+            proof,
+            feature,
+            AutomationWithVisibilityReply(rows.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            response
+                .decode_payload::<AutomationWithVisibilityReply>()
+                .unwrap()
+                .0,
+            rows
+        );
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn interruption_impact_frames_match_the_recording() {
+        use crate::update::impact::{Disposition, SessionImpact, SessionKind};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/update.interruption_impact.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let chat = TerminalId::from_uuid(uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f));
+        let feature = UpdateInterruptionImpact::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = UpdateInterruptionImpact {
+            chat,
+            inventory_generation: 9,
+        };
+        let session = SessionImpact {
+            id: chat,
+            kind: SessionKind::NativeChat,
+            title: "Chat".into(),
+            identity: "owner".into(),
+            disposition: Disposition::Interrupted,
+            reason: "Stopping work".into(),
+            paired_input_pending: false,
+            input_only_consent: None,
+            interrupted_subagents: vec!["child".into()],
+        };
+        let sent = NamedEnvelope::new(298, 42, proof.clone(), feature, request).unwrap();
+        let answered = NamedEnvelope::new(
+            298,
+            42,
+            proof,
+            feature,
+            Some(UpdateInterruptionImpactReply {
+                session: session.clone(),
+                paired_input_pending: true,
+            }),
+        )
+        .unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        let decoded = answered
+            .decode_payload::<<UpdateInterruptionImpact as Operation>::Reply>()
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded.session, session);
+        assert!(decoded.paired_input_pending);
     }
 
     #[test]

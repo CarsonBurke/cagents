@@ -1937,51 +1937,15 @@ fn process_wire_request(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .ordinary_exit_cleanup_failed());
-    // An update's review refuses too: preparing the update it confirms
-    // would, after the update interrupted every running turn.
-    if (shutdown_admission || matches!(&request, ClientRequest::UpgradeImpact { .. }))
-        && crate::daemon::child_reaper::has_retained_ownership()
-    {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::TerminalUnavailable,
-            super::state::RETAINED_CHILD_CLEANUP_MESSAGE,
-            true,
-        )
-        .into());
-    }
+    let inspect_upgrade = matches!(&request, ClientRequest::UpgradeImpact { .. });
     if shutdown_admission
+        || inspect_upgrade
         || matches!(
             &request,
-            ClientRequest::PrepareUpgrade { .. }
-                | ClientRequest::PrepareConfirmedUpgrade { .. }
-                | ClientRequest::UpgradeImpact { .. }
+            ClientRequest::PrepareUpgrade { .. } | ClientRequest::PrepareConfirmedUpgrade { .. }
         )
     {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.has_local_startup_cleanup() {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::TerminalUnavailable,
-                super::state::LOCAL_STARTUP_CLEANUP_MESSAGE,
-                true,
-            )
-            .into());
-        }
-        if !state.terminal_retirements.is_empty() {
-            let failed = state
-                .terminal_retirements
-                .values()
-                .any(|entry| entry.failure.is_some());
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::TerminalUnavailable,
-                if failed {
-                    "Terminal retirement is unconfirmed; explicitly close the retained result before shutdown or upgrade"
-                } else {
-                    "Terminal retirement is pending; retry shutdown or upgrade after cleanup settles"
-                },
-                true,
-            )
-            .into());
-        }
+        ensure_upgrade_cleanup(host, shutdown_admission || inspect_upgrade)?;
     }
     if matches!(request, ClientRequest::ChatCloseRetained { .. })
         && stream.is_some_and(|stream| request_abandoned(stream, true))
@@ -2018,6 +1982,41 @@ fn process_wire_request(
     let (response, extras, shutdown) =
         process_admitted_request(host, client_id, request, shared, false, stream, transcript)?;
     Ok((response.into(), extras, shutdown))
+}
+
+/// The same outstanding custody refuses a review before it can interrupt work.
+fn ensure_upgrade_cleanup(host: &SharedHost, check_retained: bool) -> Result<(), ProtocolError> {
+    if check_retained && crate::daemon::child_reaper::has_retained_ownership() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            super::state::RETAINED_CHILD_CLEANUP_MESSAGE,
+            true,
+        ));
+    }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.has_local_startup_cleanup() {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            super::state::LOCAL_STARTUP_CLEANUP_MESSAGE,
+            true,
+        ));
+    }
+    if !state.terminal_retirements.is_empty() {
+        let failed = state
+            .terminal_retirements
+            .values()
+            .any(|entry| entry.failure.is_some());
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            if failed {
+                "Terminal retirement is unconfirmed; explicitly close the retained result before shutdown or upgrade"
+            } else {
+                "Terminal retirement is pending; retry shutdown or upgrade after cleanup settles"
+            },
+            true,
+        ));
+    }
+    Ok(())
 }
 
 fn validate_cleanup_source(
