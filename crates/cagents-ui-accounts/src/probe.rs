@@ -114,6 +114,7 @@ impl Reply {
 struct Pending {
     request: Request,
     plan: Option<ExpectedPlan>,
+    login_replaced: bool,
 }
 
 #[derive(Debug)]
@@ -349,7 +350,8 @@ impl ProbeOwner {
             .then_some(self.full_observed_at)
             .flatten();
         let interval = schedule::refresh_interval(provider, snapshot);
-        let admitted = if periodic && self.inventory_invalidated {
+        let invalidated = self.usage_invalidated(now);
+        let admitted = if periodic && invalidated {
             self.schedule
                 .should_probe_full(trigger, now, focused, 0, interval)
         } else if periodic && let Some(at) = full_observed_at {
@@ -359,11 +361,7 @@ impl ProbeOwner {
             self.schedule.should_probe(trigger, now, focused)
         };
         if !admitted {
-            return if periodic
-                && focused
-                && self.inventory_invalidated
-                && self.schedule.in_flight(now)
-            {
+            return if periodic && focused && invalidated && self.schedule.in_flight(now) {
                 Admission::Queue(trigger)
             } else if trigger == Trigger::Limit {
                 Admission::RetryLimit
@@ -376,7 +374,7 @@ impl ProbeOwner {
         }
 
         let threshold = schedule::periodic_threshold(trigger, interval);
-        let full_due = self.inventory_invalidated
+        let full_due = invalidated
             || periodic
                 && full_observed_at.is_some_and(|at| {
                     at > now.saturating_add(schedule::CLOCK_SLACK)
@@ -408,6 +406,7 @@ impl ProbeOwner {
         self.pending = Some(Pending {
             request: request.clone(),
             plan: None,
+            login_replaced: false,
         });
         request
     }
@@ -420,19 +419,33 @@ impl ProbeOwner {
         }
         let pending = self.pending.take()?;
         let read = &reply.request.0;
-        if read
-            .limit_login
-            .as_ref()
-            .is_some_and(|expected| !same_usage_login(Some(expected), self.identity()))
-        {
-            self.schedule.abandon();
-            return None;
-        }
-        if reply.profile_refreshed && read.profile_revision == Some(self.profile_revision) {
-            self.profile_pending = false;
-        }
+        let outcome = if pending.login_replaced {
+            // Auth can precede a login change even when the quota arrived later.
+            // Cached replies already carry a shared observation to reconcile.
+            match reply.outcome {
+                Outcome::Answered { ref snapshot, .. }
+                    if snapshot.source == cagents::account::UsageSource::Cache =>
+                {
+                    reply.outcome
+                }
+                _ => Outcome::Busy,
+            }
+        } else {
+            if read
+                .limit_login
+                .as_ref()
+                .is_some_and(|expected| !same_usage_login(Some(expected), self.identity()))
+            {
+                self.schedule.abandon();
+                return None;
+            }
+            if reply.profile_refreshed && read.profile_revision == Some(self.profile_revision) {
+                self.profile_pending = false;
+            }
+            reply.outcome
+        };
         Some(Reading {
-            outcome: reply.outcome,
+            outcome,
             started_at: read.started_at,
             force: read.force,
             inventory_current: read.inventory_revision == self.inventory_revision,
