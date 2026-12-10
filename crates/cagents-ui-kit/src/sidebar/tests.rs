@@ -9023,7 +9023,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
         names.contains(&format!(
-            "{}, agent waiting for your input",
+            "{}, 2 rows, agent waiting for your input",
             model.projects[0].chrome.open_name
         )),
         "the collapsed project button describes its waiting indicator: {names:?}"
@@ -9401,7 +9401,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     assert!(!draws_work_spinner(&header));
     let names = accessible_names(&headless_renderer(), header);
     assert!(
-        names.contains(&model.projects[0].chrome.open_name.to_string()),
+        names.contains(&format!("{}, 3 rows", model.projects[0].chrome.open_name)),
         "{names:?}"
     );
     state.apply(&SidebarAction::ToggleProject(project));
@@ -11613,7 +11613,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
+            .any(|(name, _)| name == &format!("{plain}, 1 row, agent waiting for your input")),
         "the collapsed header aggregates the child's outstanding wait"
     );
     assert!(
@@ -12151,7 +12151,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
+            .any(|(name, _)| name == &format!("{plain}, 1 row, agent waiting for your input")),
         "collapsed header retains the existing full-project aggregate"
     );
     // The same header policy for Git is unchanged: expanded worktree rows
@@ -12160,7 +12160,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input"))
+            .any(|(name, _)| name == &format!("{plain}, 1 row, agent waiting for your input"))
     );
     sidebar
         .state
