@@ -337,6 +337,7 @@ fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPe
             .clone()
             .map(|model| (model, draft.snapshot.reasoning.clone())),
         device_permission: Some(shown.clone()),
+        automatic_account: true,
     };
     drop(app.check_device_draft_start(checkpoint.clone(), shown.clone(), account.clone()));
     DeviceDraftStartPermission {

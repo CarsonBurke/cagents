@@ -6292,6 +6292,236 @@ fn automatic_send_refreshes_stale_alternates_with_the_window_unfocused() {
     }
 }
 
+fn start_stale_codex_routing(
+    app: &mut Cagents,
+    card: CardId,
+    backup: &AccountId,
+) -> (Target, Arc<()>) {
+    let target = chat_runtime(app, card).target;
+    let old = crate::chat::now_ms().unwrap() - account::schedule::DISPLAY_STALE_AFTER - 1;
+    let request =
+        app.account_ui
+            .begin_probe_for_test(backup, account::schedule::Trigger::Focus, old);
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+            request.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::codex::parse_rate_limits(
+                        &serde_json::json!({"ordinaryUsageAllowed": true}),
+                        old,
+                    )),
+                },
+                false,
+            ),
+        ))),
+    );
+    report_codex_quota(app, &Account::system(Provider::Codex).id(), false);
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    (
+        target,
+        Arc::clone(&app.chat_ui.routing_sends[&target].receipt),
+    )
+}
+
+fn finish_codex_backup_probe(app: &mut Cagents, backup: &AccountId) {
+    let request = app
+        .account_ui
+        .pending_probe_for_test(backup)
+        .expect("backup probe");
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+            request.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::codex::parse_rate_limits(
+                        &serde_json::json!({"ordinaryUsageAllowed": true}),
+                        crate::chat::now_ms().unwrap(),
+                    )),
+                },
+                false,
+            ),
+        ))),
+    );
+}
+
+#[test]
+fn automatic_first_send_can_be_cancelled_after_usage_reply_before_checkpoint_reply() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    write(&mut app, card, "Keep this first message");
+    let source = chat_runtime(&app, card).session.clone();
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+    finish_codex_backup_probe(&mut app, &backup);
+
+    let save = app.handle_chat_ui(Action::RoutingUsageReady(target, receipt));
+    let (target, attempt, result) = super::first_start_checkpoint_tests::checkpoint(save);
+    assert!(result.is_ok());
+    assert!(app.chat_composer_read_only(card));
+    assert!(
+        visible_text(&app, card)
+            .iter()
+            .any(|text| text == "Preparing to send on another account…")
+    );
+    drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+    drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
+        target, attempt, result,
+    ))));
+
+    assert!(!app.chat_start_pending(card));
+    assert!(!app.chat_composer_read_only(card));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, source);
+    assert_eq!(runtime.composer.text().trim(), "Keep this first message");
+    assert!(runtime.queued.is_none());
+    let writer = app.session.as_ref().unwrap();
+    writer.flush(Duration::from_secs(5)).unwrap();
+    let stored = writer
+        .operation_store()
+        .load_card(card, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.kind, CardKind::Chat(source));
+}
+
+#[test]
+fn automatic_usage_reply_cannot_send_through_a_parked_codex_chat() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime
+        .session
+        .launch
+        .recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    runtime.replace_draft(text_editor::Content::with_text(
+        "Keep the draft behind Terminal",
+    ));
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+
+    let runtime = chat_runtime(&app, card);
+    let mut terminal = return_terminal(&runtime.session).unwrap();
+    let proof = runtime.handle().unwrap().proof().unwrap();
+    terminal.continuity = TerminalContinuity::Live {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    drop(app.update(Message::ChatUi(Action::Switch(card))));
+    let returning = app.chat_ui.phases[&card].target();
+    assert!(matches!(app.chat_ui.phases[&card], Phase::Returning { .. }));
+    drop(app.update(Message::ChatUi(Action::HandoffFinished(
+        returning,
+        Ok(terminal),
+    ))));
+    assert!(app.chat_has_parked_runtime(card));
+    finish_codex_backup_probe(&mut app, &backup);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+
+    assert!(!app.chat_ui.routing_sends.contains_key(&target));
+    assert!(!app.chat_start_pending(card));
+    let parked = &app.chat_ui.parked[&card];
+    assert!(parked.commands.is_idle());
+    assert_eq!(
+        parked.composer.text().trim(),
+        "Keep the draft behind Terminal"
+    );
+}
+
+#[test]
+fn automatic_usage_timeout_keeps_the_draft_even_if_the_primary_has_reset() {
+    for reply_after_deadline in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime
+            .session
+            .launch
+            .recipe
+            .environment
+            .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+        runtime.replace_draft(text_editor::Content::with_text(
+            "Retry this after quota resets",
+        ));
+        let target = runtime.target;
+        let (_, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        let source = Account::system(Provider::Codex).id();
+        report_codex_quota(&mut app, &source, true);
+        assert!(
+            app.automatic_chat_source(target, PromptMode::Send)
+                .is_none()
+        );
+
+        if reply_after_deadline {
+            app.chat_ui.routing_sends.get_mut(&target).unwrap().deadline = Instant::now();
+            finish_codex_backup_probe(&mut app, &backup);
+            drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+        } else {
+            drop(app.update(Message::ChatUi(Action::RoutingUsageTimedOut(
+                target, receipt,
+            ))));
+        }
+
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "Retry this after quota resets"
+        );
+        assert_eq!(
+            runtime.composer_note(),
+            Some("The usage check timed out. Your message is kept.")
+        );
+        assert!(!app.chat_ui.routing_sends.contains_key(&target));
+    }
+}
+
+#[test]
+fn automatic_usage_check_always_settles_behind_the_device_picker() {
+    for timeout in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "Keep the draft behind the picker");
+        let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        app.device_ui.open = true;
+        assert!(app.modal_is_open());
+
+        let action = if timeout {
+            Action::RoutingUsageTimedOut(target, receipt)
+        } else {
+            finish_codex_backup_probe(&mut app, &backup);
+            Action::RoutingUsageReady(target, receipt)
+        };
+        drop(app.update(Message::ChatUi(action)));
+        app.device_ui.open = false;
+
+        assert!(!app.chat_composer_read_only(card));
+        assert!(!app.chat_start_pending(card));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "Keep the draft behind the picker"
+        );
+        assert!(runtime.queued.is_none());
+        assert_eq!(
+            runtime.composer_note(),
+            Some(if timeout {
+                "The usage check timed out. Your message is kept."
+            } else {
+                DIALOG_OPEN_REFUSAL
+            })
+        );
+    }
+}
+
 #[test]
 fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
     for (provider, mode, bindable) in [

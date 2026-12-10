@@ -15,6 +15,7 @@ enum ViewTransition<'a> {
     /// A new provider is starting on the conversation of one that stopped.
     Resuming,
     CheckingAccountUsage,
+    PreparingAutomaticDraft,
     /// The conversation is moving to another account, named where known.
     MovingAccount {
         account: Option<&'a str>,
@@ -94,6 +95,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
     let text = match transition {
         ViewTransition::CheckingAccountUsage => "Checking usage on other accounts…".into(),
         ViewTransition::FirstStart => "Starting this conversation…".into(),
+        ViewTransition::PreparingAutomaticDraft => "Preparing to send on another account…".into(),
         ViewTransition::MovingAccount {
             send: Some(PendingSend::Cancelling),
             ..
@@ -114,7 +116,9 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         _ => "Updating this conversation…".into(),
     };
     let send = match transition {
-        ViewTransition::CheckingAccountUsage => PendingSend::Waiting,
+        ViewTransition::CheckingAccountUsage | ViewTransition::PreparingAutomaticDraft => {
+            PendingSend::Waiting
+        }
         ViewTransition::MovingAccount {
             send: Some(send), ..
         } => send,
@@ -2250,6 +2254,21 @@ impl Cagents {
     fn chat_view_transition(&self, card: CardId) -> ViewTransition<'_> {
         let phase = self.chat_ui.phases.get(&card);
         match ViewTransition::from(phase) {
+            ViewTransition::FirstStart
+                if self
+                    .chat_ui
+                    .draft_checkpoints
+                    .get(&card)
+                    .is_some_and(|pending| pending.automatic_account) =>
+            {
+                ViewTransition::PreparingAutomaticDraft
+            }
+            ViewTransition::Idle
+                if matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                    if runtime.draft_permission.checking_start.is_some()) =>
+            {
+                ViewTransition::PreparingAutomaticDraft
+            }
             ViewTransition::MovingAccount { send, .. } => ViewTransition::MovingAccount {
                 account: match phase {
                     Some(Phase::Starting(attempt)) => self.chat_account_name(
@@ -2319,6 +2338,9 @@ impl Cagents {
         };
         let note = match transition {
             ViewTransition::Idle => return None,
+            ViewTransition::PreparingAutomaticDraft => {
+                "Preparing to send on another account. You can still cancel.".into()
+            }
             ViewTransition::CheckingAccountUsage => {
                 "Checking usage on other accounts. Cancel to keep editing your message.".into()
             }
@@ -5720,6 +5742,7 @@ impl Runtime {
             let cancels_send = matches!(
                 transition,
                 ViewTransition::CheckingAccountUsage
+                    | ViewTransition::PreparingAutomaticDraft
                     | ViewTransition::MovingAccount {
                         send: Some(PendingSend::Waiting),
                         ..
