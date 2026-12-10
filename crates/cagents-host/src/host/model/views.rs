@@ -876,7 +876,18 @@ pub(super) fn apply_with_chat_source(
                                 )?;
                             }
                         }
+                        // A corrected source edit still publishes the pane's
+                        // confirmed identity to the writer at a new revision.
                         changed
+                            || matches!(
+                                (&before.kind, &pane.kind, current),
+                                (
+                                    crate::model::CardKind::Chat(before),
+                                    crate::model::CardKind::Chat(proposed),
+                                    Some(crate::model::CardKind::Chat(kept)),
+                                ) if before.launch.session_id.is_some()
+                                    && crate::chat::is_first_stable_identity_update(proposed, kept)
+                            )
                     }
                 }
                 Change::Remove { id } => {
