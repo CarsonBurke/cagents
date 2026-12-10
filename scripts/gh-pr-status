@@ -42,9 +42,7 @@ BUILD_INPUTS = ["src/github*", "src/control/gh.rs", "src/control.rs", "src/modul
                 "crates/cagents-cli/src/main.rs", "crates/cagents-cli/src/control.rs",
                 "crates/cagents-cli/src/control/gh.rs", "build/*.rs",
                 "src/instance*", "crates/cagents-os/Cargo.toml",
-                "crates/cagents-os/src/lib.rs", "crates/cagents-os/src/secure_file.rs",
-                "crates/cagents-os/src/instance_identity.rs",
-                "crates/cagents-os/src/process*",
+                "crates/cagents-os/src/*",
                 "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain*", "mise.toml"]
 
 

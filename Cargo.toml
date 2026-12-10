@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -100,6 +100,8 @@ cagents-mobile-api = { path = "crates/mobile-api" }
 # Descriptors, processes, locks and safe filesystem operations, re-exported
 # under their old module paths.
 cagents-os = { path = "crates/cagents-os" }
+# Record and evidence identifiers, re-exported from `model`.
+cagents-ids = { path = "crates/cagents-ids" }
 yaml-rust = { version = "0.4.5", optional = true }
 unicode-width = "0.2.2"
 arc-swap = "1.7"

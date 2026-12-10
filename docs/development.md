@@ -216,7 +216,9 @@ that name nothing above themselves) is the `cagents-os` package in
 `crates/cagents-os`; the shared library re-exports each module, so
 `crate::fs_safety` still names it everywhere, and every lane builds it with
 the same `host` and `ui` features as the shared library. Editing the shared
-library no longer recompiles that layer. The daemon's native chat
+library no longer recompiles that layer. The record and evidence identifiers
+(`WorkspaceId`, `OperationId`, `BootId` and the rest that `model` re-exports)
+are the `cagents-ids` package in `crates/cagents-ids`, beside it. The daemon's native chat
 (the provider adapters in `chat::protocol`, `chat::runtime` and
 `chat::native_holder`) is the `cagents-chat-host` package in
 `crates/cagents-chat-host`, between the shared library and the daemon; it uses

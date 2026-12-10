@@ -45,9 +45,9 @@ WATCHER_TITLE = "Main Rust build sentinel: watcher error"
 # pane's rendering leaves as the application links them, without the
 # test-support feature its tests enable.
 LANES = {
-    "cli": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client"],
-    "host": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
-    "daemon": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "--features", "cagents/host"],
+    "cli": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client"],
+    "host": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt", "--features", "cagents/host"],
+    "daemon": ["-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "--features", "cagents/host"],
     "ui": ["-p", "cagents", "--features", "ui"],
     "app": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace"],
     "browser": ["-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal", "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace",
@@ -100,12 +100,12 @@ LANE_MANIFESTS["transcript"] = "crates/cagents-ui-transcript/Cargo.toml"
 # lane. When an older commit owns some targets in the shared library, the lane
 # still tests them there.
 TEST_LANES = {
-    "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client"],
-    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt",
+    "cli": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-cli", "-p", "cagents-terminal-client", "-p", "cagents-work-client"],
+    "host": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-chat-host", "-p", "cagents-terminal-host", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "-p", "cagents-host", "-p", "ghostty-vt",
              "--features", "cagents/host"],
-    "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
+    "ui": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
            "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "-p", "cagents-window-store", "--features", "cagents/ui"],
-    "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
+    "browser": ["--no-default-features", "-p", "cagents", "-p", "cagents-os", "-p", "cagents-ids", "-p", "cagents-ui", "-p", "cagents-ui-accounts", "-p", "cagents-ui-composer", "-p", "cagents-ui-kit", "-p", "cagents-terminal-client", "-p", "cagents-work-client", "-p", "cagents-ui-terminal",
                 "-p", "cagents-ui-settings", "-p", "cagents-ui-transcript", "-p", "cagents-git-watch", "-p", "cagents-source-control", "-p", "cagents-conversation-history", "-p", "cagents-fixture-workspace", "--features", "cagents-ui/browser-protocol-fixture"],
     "editor": ["-p", "ceditor"],
     "dictate": ["--no-default-features", "-p", "cagents-dictate", "--features", "engine"],
