@@ -37,7 +37,7 @@ use crate::{
         line_change_counts,
     },
     sidebar::{CheckStatus, FileListMode, WorktreePullRequestState, sidebar_button_style},
-    ui_controls::{Icon, icon_button},
+    ui_controls::{Holds, Icon, icon_button},
 };
 
 type ActionTask = iced::Task<Action>;
@@ -287,6 +287,8 @@ pub enum Action {
     BrowserQuery(String),
     BrowserSearch(String),
     BrowserFocused,
+    /// A displayed pull request's confirmation reached its deadline.
+    BrowserLapsed(u64),
     BrowserFilterIndex(usize),
     ListLoaded {
         generation: u64,
@@ -353,6 +355,7 @@ impl Action {
                 | Self::FilePage(file_pages::PageAction::Loaded { .. })
                 | Self::Loaded { .. }
                 | Self::ListLoaded { .. }
+                | Self::BrowserLapsed(_)
                 | Self::TargetLoaded { .. }
                 | Self::Cached { .. }
                 | Self::CacheSaved { .. }
@@ -405,8 +408,36 @@ struct Row {
 pub enum ListState {
     Idle,
     Loading,
-    Ready(Vec<Arc<PullRequest>>),
+    Ready(Vec<ListedPullRequest>),
     Failed(String),
+}
+
+/// One browser result and the successful request that supplied it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedPullRequest {
+    pull_request: Arc<PullRequest>,
+    read_at: u64,
+    updated_at: Option<jiff::Timestamp>,
+}
+
+impl ListedPullRequest {
+    fn new(pull_request: PullRequest, read_at: u64) -> Self {
+        Self {
+            updated_at: pull_request.updated_at.parse().ok(),
+            pull_request: Arc::new(pull_request),
+            read_at,
+        }
+    }
+
+    fn evidence_order(&self) -> (Option<jiff::Timestamp>, u64) {
+        (self.updated_at, self.read_at)
+    }
+
+    fn lapses_at(&self) -> Option<u64> {
+        let state = WorktreePullRequestState::from_github(&self.pull_request)?;
+        let at = state.holds_until(Some(self.read_at));
+        (at != u64::MAX).then_some(at)
+    }
 }
 
 /// Open pull requests GitHub matched for one browser query. Kept apart from
@@ -414,7 +445,7 @@ pub enum ListState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RepositorySearch {
     query: String,
-    rows: Vec<Arc<PullRequest>>,
+    rows: Vec<ListedPullRequest>,
     cursor: Option<String>,
 }
 
@@ -429,6 +460,8 @@ struct BrowserRequest {
     appending: bool,
     error: Option<String>,
     last_refresh: Option<Instant>,
+    /// The start time of the request that may confirm its returned rows.
+    started_at: u64,
     /// What the in-flight request searches for; empty for the open list.
     query: String,
 }
@@ -443,6 +476,7 @@ impl BrowserRequest {
         self.appending = append;
         self.error = None;
         self.last_refresh = Some(Instant::now());
+        self.started_at = browser_unix_ms();
         self.query = query;
         self.cancellation.clone()
     }
@@ -596,6 +630,8 @@ pub struct State {
     browser_keys: BTreeMap<u64, (String, String)>,
     browser_viewport: (f32, f32),
     browser_filter: BrowserFilter,
+    browser_held_at: u64,
+    browser_lapse: Option<(u64, iced::task::Handle)>,
     requests: request_ui::State,
     target: Option<ReviewTarget>,
     /// Bumped on every `Open` and `Close`: results from another target are
@@ -840,6 +876,8 @@ impl State {
             browser_keys: BTreeMap::new(),
             browser_viewport: (0.0, 480.0),
             browser_filter: BrowserFilter::default(),
+            browser_held_at: 0,
+            browser_lapse: None,
             requests: request_ui::State::default(),
             target: None,
             generation: 0,
@@ -894,6 +932,7 @@ impl State {
         self.browser_keys.clear();
         self.browser_viewport.0 = 0.0;
         self.browser_filter = BrowserFilter::default();
+        self.browser_lapse = None;
         let closed = self.close();
         match self.source {
             Some(_) => ActionTask::batch([closed, self.load_list()]),
@@ -1003,9 +1042,14 @@ impl State {
             _ => &[],
         };
         let searched = self.current_search().map_or(&[][..], |search| &search.rows);
-        open.iter()
-            .chain(searched)
-            .find(|pull_request| pull_request.number == number)
+        // Prefer the newest GitHub lifecycle, with the open list winning
+        // ties. Each row carries only the evidence from its own response.
+        searched
+            .iter()
+            .chain(open)
+            .filter(|row| row.pull_request.number == number)
+            .max_by_key(|row| row.evidence_order())
+            .map(|row| &row.pull_request)
     }
 
     /// Search results for the query now in the browser, if they have loaded.
@@ -1194,8 +1238,20 @@ impl State {
                     iced::widget::operation::AbsoluteOffset { x: 0.0, y: 0.0 },
                 )
             }
+            Action::BrowserLapsed(at) => {
+                if self
+                    .browser_lapse
+                    .as_ref()
+                    .is_some_and(|(due, _)| *due == at)
+                {
+                    self.hold_browser_pull_requests(browser_unix_ms().max(at))
+                } else {
+                    ActionTask::none()
+                }
+            }
             Action::ListLoaded { generation, result } => {
-                if self.list_request.answers(generation) {
+                let succeeded = result.is_ok();
+                let loaded = if self.list_request.answers(generation) {
                     self.list_request.loading = false;
                     self.open_list_loaded(result)
                 } else if self.search_request.answers(generation) {
@@ -1203,7 +1259,12 @@ impl State {
                     self.search_loaded(result);
                     ActionTask::none()
                 } else {
-                    ActionTask::none()
+                    return ActionTask::none();
+                };
+                if succeeded {
+                    ActionTask::batch([loaded, self.hold_browser_pull_requests(browser_unix_ms())])
+                } else {
+                    loaded
                 }
             }
             Action::Select(number) => match self.listed_target(number) {
@@ -1628,15 +1689,10 @@ impl State {
         } else {
             Vec::new()
         };
-        let mut known: BTreeSet<_> = rows.iter().map(|row| row.number).collect();
-        rows.extend(
-            page.pull_requests
-                .into_iter()
-                .filter(|row| known.insert(row.number))
-                .map(Arc::new),
-        );
+        merge_browser_rows(&mut rows, page.pull_requests, self.list_request.started_at);
         self.browser_keys = rows
             .iter()
+            .map(|row| &row.pull_request)
             .map(|row| {
                 (
                     row.number,
@@ -1672,12 +1728,10 @@ impl State {
             Some(search) if self.search_request.appending && search.query == query => search.rows,
             _ => Vec::new(),
         };
-        let mut known: BTreeSet<_> = rows.iter().map(|row| row.number).collect();
-        rows.extend(
-            page.pull_requests
-                .into_iter()
-                .filter(|row| known.insert(row.number))
-                .map(Arc::new),
+        merge_browser_rows(
+            &mut rows,
+            page.pull_requests,
+            self.search_request.started_at,
         );
         self.search = Some(RepositorySearch {
             query,
@@ -1687,6 +1741,42 @@ impl State {
         self.search_request.error = None;
     }
 
+    /// One wake for both lists, even when the window stops polling GitHub.
+    fn hold_browser_pull_requests(&mut self, now: u64) -> ActionTask {
+        self.browser_held_at = now;
+        let open = match &self.list {
+            ListState::Ready(rows) => rows.as_slice(),
+            _ => &[],
+        };
+        let searched = self.search.as_ref().map_or(&[][..], |search| &search.rows);
+        let next = open
+            .iter()
+            .chain(searched)
+            .filter_map(ListedPullRequest::lapses_at)
+            .filter(|&at| at > now)
+            .min();
+        if next == self.browser_lapse.as_ref().map(|(at, _)| *at) {
+            return ActionTask::none();
+        }
+        self.browser_lapse = None;
+        let Some(at) = next else {
+            return ActionTask::none();
+        };
+        let (task, handle) = cosmic::task::future(async move {
+            loop {
+                let left = at.saturating_sub(browser_unix_ms());
+                if left == 0 {
+                    return Action::BrowserLapsed(at);
+                }
+                // Recheck the wall clock across suspend and clock changes.
+                tokio::time::sleep(Duration::from_millis(left.min(60_000))).await;
+            }
+        })
+        .abortable();
+        self.browser_lapse = Some((at, handle.abort_on_drop()));
+        task
+    }
+
     /// Drops fetched ranges for pull requests the list no longer shows as
     /// open, so closed ones stop pinning their objects. Best effort: a failure
     /// costs disk, not correctness, and the next list retries it.
@@ -1694,7 +1784,10 @@ impl State {
         let (Some(source), ListState::Ready(pull_requests)) = (&self.source, &self.list) else {
             return ActionTask::none();
         };
-        let mut retain: Vec<u64> = pull_requests.iter().map(|pr| pr.number).collect();
+        let mut retain: Vec<u64> = pull_requests
+            .iter()
+            .map(|row| row.pull_request.number)
+            .collect();
         retain.extend(
             self.target
                 .as_ref()
@@ -2895,7 +2988,7 @@ impl State {
 
     /// The browser's rows for its query and filter: loaded open pull requests
     /// matching the text, plus the repository search's results for it.
-    fn browser_matches(&self) -> Vec<&Arc<PullRequest>> {
+    fn browser_matches(&self) -> Vec<&ListedPullRequest> {
         let query = self.browser_query.trim().to_lowercase();
         let author_query = query.trim_start_matches('@');
         let number_query = query.trim_start_matches('#');
@@ -2907,38 +3000,43 @@ impl State {
             self.browser_filter
                 .matches(pr, self.requests.requested().get(&pr.number))
         };
-        let mut matches: Vec<&Arc<PullRequest>> = open
+        let search = self.current_search();
+        let searched_numbers: BTreeSet<_> = search
+            .into_iter()
+            .flat_map(|search| &search.rows)
+            .map(|row| row.pull_request.number)
+            .collect();
+        let mut matches: Vec<&ListedPullRequest> = open
             .iter()
-            .filter(|pr| {
-                filtered(pr)
-                    && (query.is_empty()
-                        || pr.number.to_string() == number_query
-                        || match self.browser_keys.get(&pr.number) {
-                            Some((title, author)) => {
-                                title.contains(&query) || author.contains(author_query)
-                            }
-                            None => {
-                                pr.title.to_lowercase().contains(&query)
-                                    || pr.author.as_ref().is_some_and(|author| {
-                                        author.login.to_lowercase().contains(author_query)
-                                    })
-                            }
-                        })
+            .filter(|row| {
+                let pr = &row.pull_request;
+                query.is_empty()
+                    || searched_numbers.contains(&pr.number)
+                    || pr.number.to_string() == number_query
+                    || match self.browser_keys.get(&pr.number) {
+                        Some((title, author)) => {
+                            title.contains(&query) || author.contains(author_query)
+                        }
+                        None => {
+                            pr.title.to_lowercase().contains(&query)
+                                || pr.author.as_ref().is_some_and(|author| {
+                                    author.login.to_lowercase().contains(author_query)
+                                })
+                        }
+                    }
             })
             .collect();
-        // GitHub matches whole words and exact logins, so loaded rows matching
-        // partial text stay beside its results. Its rows already match the
-        // text; only the browser filter applies to them.
-        if let Some(search) = self.current_search() {
-            let mut known: BTreeSet<u64> = matches.iter().map(|pr| pr.number).collect();
-            matches.extend(
-                search
-                    .rows
-                    .iter()
-                    .filter(|pr| filtered(pr) && known.insert(pr.number)),
-            );
-            matches.sort_by_key(|pr| std::cmp::Reverse(pr.number));
+        // Keep partial local matches alongside GitHub's whole-word results.
+        // If both lists returned a number, take the newer GitHub lifecycle
+        // with its own evidence. Stable sorting keeps the open row on a tie.
+        if let Some(search) = search {
+            matches.extend(&search.rows);
+            matches.sort_by_key(|row| {
+                std::cmp::Reverse((row.pull_request.number, row.evidence_order()))
+            });
+            matches.dedup_by_key(|row| row.pull_request.number);
         }
+        matches.retain(|row| filtered(&row.pull_request));
         matches
     }
 
@@ -3018,9 +3116,11 @@ impl State {
                         .height(window.start as f32 * design::PULL_REQUEST_BROWSER_ROW_HEIGHT)
                         .into(),
                 ];
-                rows.extend(matches[window.clone()].iter().map(|pull_request| {
+                rows.extend(matches[window.clone()].iter().map(|row| {
+                    let pull_request = &row.pull_request;
                     let row: Element<'a, Action> = widget::container(browser_row(
                         pull_request,
+                        Holds::at(self.browser_held_at, Some(row.read_at)),
                         self.requests.label(pull_request.number),
                         self.target.as_ref().is_some_and(|target| {
                             target.pull_request.number == pull_request.number
@@ -3266,30 +3366,65 @@ fn fetch_browser_pages(
     )
 }
 
+fn browser_unix_ms() -> u64 {
+    u64::try_from(jiff::Timestamp::now().as_millisecond()).unwrap_or(0)
+}
+
+/// Keep the original positions and timestamps unless a page returned that row.
+fn merge_browser_rows(rows: &mut Vec<ListedPullRequest>, page: Vec<PullRequest>, read_at: u64) {
+    let mut positions: HashMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .map(|(index, row)| (row.pull_request.number, index))
+        .collect();
+    for pull_request in page {
+        let number = pull_request.number;
+        let listed = ListedPullRequest::new(pull_request, read_at);
+        if let Some(&index) = positions.get(&number) {
+            if listed.evidence_order() >= rows[index].evidence_order() {
+                rows[index] = listed;
+            }
+        } else {
+            positions.insert(number, rows.len());
+            rows.push(listed);
+        }
+    }
+}
+
 /// One pull request in the browser: state glyph, title, and number, author
 /// and check status beneath.
-pub fn browser_row<'a>(
+fn browser_row<'a>(
     pull_request: &'a PullRequest,
+    holds: Holds,
     review_request: Option<&str>,
     selected: bool,
     modal_open: bool,
 ) -> Element<'a, Action> {
-    let state = WorktreePullRequestState::from_github(pull_request);
-    let checks = CheckStatus::from_checks(&pull_request.check_summaries());
-    let icon = state
-        .map_or(Icon::PullRequest, WorktreePullRequestState::icon)
-        .handle();
-    // The glyph says the state alone, as it does in every list; the checks
-    // have their own words beneath.
-    let tone = state.map_or(
-        design::muted_icon_color as fn(&cosmic::Theme) -> iced::Color,
-        WorktreePullRequestState::tone,
-    );
+    let last_state = WorktreePullRequestState::from_github(pull_request);
+    let state = holds.shown(last_state);
+    let status = state
+        .map(|state| state.label_in_sentence().to_owned())
+        .or_else(|| last_state.map(|state| holds.lapsed_words_in_sentence(Some(state))));
+    let checks = if state.is_some() {
+        CheckStatus::from_checks(&pull_request.check_summaries())
+    } else {
+        CheckStatus::Unknown
+    };
+    let glyph = crate::ui_controls::pull_request_state_glyph(state, ROW_ICON_SIZE);
+    let glyph = if state.is_none()
+        && let Some(status) = &status
+    {
+        crate::interaction::tooltip(glyph, status.clone())
+    } else {
+        glyph
+    };
     let mut detail = vec![format!("#{}", pull_request.number)];
     if let Some(author) = &pull_request.author {
         detail.push(author.login.clone());
     }
-    if let Some(label) = review_request {
+    if state.is_some()
+        && let Some(label) = review_request
+    {
         detail.push(label.into());
     }
     // The checks keep their tone on their words, now the glyph has the state.
@@ -3300,15 +3435,9 @@ pub fn browser_row<'a>(
         CheckStatus::Unknown => None,
     };
     let content = widget::row::with_children(vec![
-        widget::container(widget::icon::icon(icon).size(ROW_ICON_SIZE).class(
-            cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
-                cosmic::iced::widget::svg::Style {
-                    color: Some(tone(theme)),
-                }
-            })),
-        ))
-        .center_x(Length::Fixed(ROW_ICON_WIDTH))
-        .into(),
+        widget::container(glyph)
+            .center_x(Length::Fixed(ROW_ICON_WIDTH))
+            .into(),
         widget::column::with_children(vec![
             crate::ui_controls::fade_text(pull_request.title.as_str())
                 .width(Length::Fill)
@@ -3338,15 +3467,16 @@ pub fn browser_row<'a>(
         pull_request.number,
         button::custom(content)
             .class(sidebar_button_style(selected))
-            .name(format!(
-                "Review {} pull request #{} {}",
-                state
-                    .unwrap_or(WorktreePullRequestState::Open)
-                    .label()
-                    .to_lowercase(),
-                pull_request.number,
-                pull_request.title
-            ))
+            .name(match status {
+                Some(status) => format!(
+                    "Review pull request #{} {}, {status}",
+                    pull_request.number, pull_request.title
+                ),
+                None => format!(
+                    "Review pull request #{} {}",
+                    pull_request.number, pull_request.title
+                ),
+            })
             .selected(selected)
             .padding([space::XS, space::S])
             .width(Length::Fill)
@@ -4131,6 +4261,18 @@ pub mod test_support {
         }));
     }
 
+    pub fn browser_reply(
+        state: &mut State,
+        read_at: u64,
+        result: Result<PullRequestPage, String>,
+    ) -> Action {
+        state.list_request.started_at = read_at;
+        Action::ListLoaded {
+            generation: state.list_request.generation,
+            result,
+        }
+    }
+
     pub fn ready_due_browser(state: &mut State) {
         drop(state.update(Action::ListLoaded {
             generation: state.list_request.generation,
@@ -4148,6 +4290,10 @@ pub(crate) mod tests {
     use super::test_support::*;
     use super::*;
     use crate::github::RemoteValue;
+
+    fn listed(number: u64) -> ListedPullRequest {
+        ListedPullRequest::new(pull_request(number), browser_unix_ms())
+    }
 
     /// A long title takes the summary's three lines and no more, the last
     /// fading where it runs out, while a short one keeps its own height.
@@ -4848,12 +4994,10 @@ pub(crate) mod tests {
             worktree: "/repo".into(),
         });
         state.browser_query = "needle".into();
-        state.list = ListState::Ready(vec![Arc::new(pull_request(500))]);
+        state.list = ListState::Ready(vec![listed(500)]);
         state.search = Some(RepositorySearch {
             query: "needle".into(),
-            rows: (1..=100)
-                .map(|number| Arc::new(pull_request(number)))
-                .collect(),
+            rows: (1..=100).map(listed).collect(),
             cursor: Some("page-3".into()),
         });
         state.list_request.last_refresh = Some(Instant::now());
@@ -4898,7 +5042,7 @@ pub(crate) mod tests {
         assert!(state.listed_target(1).is_none());
         assert!(state.listed_target(101).is_some());
         assert!(
-            matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].number == 500),
+            matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].pull_request.number == 500),
             "a search refresh leaves the open list alone"
         );
         assert_eq!(state.browser_query, "needle");
@@ -5000,7 +5144,7 @@ pub(crate) mod tests {
             repository: repository.clone(),
             worktree: "/repo".into(),
         });
-        state.list = ListState::Ready(vec![Arc::new(pull_request(1))]);
+        state.list = ListState::Ready(vec![listed(1)]);
         let before = state.browser_generation;
         crate::github::polling::failed(
             &repository.authority(),
@@ -5016,7 +5160,7 @@ pub(crate) mod tests {
         assert_eq!(state.browser_generation, before);
         assert!(!state.search_request.loading);
         assert!(
-            matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].number == 1)
+            matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].pull_request.number == 1)
         );
         assert!(state.search.is_none());
         assert_eq!(
@@ -5181,7 +5325,11 @@ pub(crate) mod tests {
             generation: state.search_request.generation,
             result: Ok(still_open()),
         }));
-        let visible: Vec<_> = state.browser_matches().iter().map(|pr| pr.number).collect();
+        let visible: Vec<_> = state
+            .browser_matches()
+            .iter()
+            .map(|row| row.pull_request.number)
+            .collect();
         assert_eq!(visible, vec![2]);
     }
 
@@ -5360,7 +5508,7 @@ pub(crate) mod tests {
             repository: key.clone(),
             worktree: "/repo".into(),
         });
-        state.list = ListState::Ready(vec![Arc::new(pull_request(1))]);
+        state.list = ListState::Ready(vec![listed(1)]);
         let requested = [(3, History::ReRequested), (2, History::First)]
             .into_iter()
             .map(|(number, history)| {
@@ -5429,7 +5577,7 @@ pub(crate) mod tests {
         assert_eq!(state.request_only_rows()[0].entry.number, 3);
 
         state.browser_query.clear();
-        state.list = ListState::Ready(vec![Arc::new(pull_request(1)), Arc::new(pull_request(2))]);
+        state.list = ListState::Ready(vec![listed(1), listed(2)]);
         assert_eq!(state.request_only_rows().len(), 1);
         assert_eq!(state.request_only_rows()[0].entry.number, 3);
         assert_eq!(state.browser_matches().len(), 1);
@@ -5469,7 +5617,7 @@ pub(crate) mod tests {
             state
                 .browser_matches()
                 .iter()
-                .map(|pr| pr.number)
+                .map(|row| row.pull_request.number)
                 .collect::<Vec<_>>()
         };
         drop(state.update(Action::BrowserQuery("capac".into())));
@@ -5565,13 +5713,228 @@ pub(crate) mod tests {
             panic!("missing rows");
         };
         assert_eq!(
-            rows.iter().map(|row| row.number).collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| row.pull_request.number)
+                .collect::<Vec<_>>(),
             vec![1, 2]
         );
         assert!(state.list_request.error.is_none());
         let completed = state.browser_generation;
         drop(state.update(Action::LoadMore));
         assert_eq!(state.browser_generation, completed);
+    }
+
+    #[test]
+    fn browser_append_renews_only_rows_the_page_returned() {
+        for search in [false, true] {
+            let (mut state, _) = state();
+            drop(state.set_source(Some(ReviewSource {
+                repository: target(1).repository,
+                worktree: "/repo".into(),
+            })));
+            if search {
+                drop(state.update(Action::BrowserQuery("needle".into())));
+                drop(state.update(Action::BrowserSearch("needle".into())));
+            }
+            let complete = |state: &mut State, read_at, result| {
+                let request = if search {
+                    &mut state.search_request
+                } else {
+                    &mut state.list_request
+                };
+                request.started_at = read_at;
+                let generation = request.generation;
+                drop(state.update(Action::ListLoaded { generation, result }));
+            };
+            let first = browser_unix_ms();
+            let next = first + 1_000;
+            complete(
+                &mut state,
+                first,
+                Ok(PullRequestPage {
+                    pull_requests: vec![pull_request(1), pull_request(2)],
+                    next_cursor: Some("page-2".into()),
+                }),
+            );
+            drop(state.update(Action::LoadMore));
+            complete(&mut state, next, Err("offline".into()));
+            drop(state.update(Action::LoadMore));
+            let mut reread = pull_request(2);
+            reread.title = "Updated title".into();
+            complete(
+                &mut state,
+                next,
+                Ok(PullRequestPage {
+                    pull_requests: vec![reread, pull_request(3)],
+                    next_cursor: None,
+                }),
+            );
+
+            use WorktreePullRequestState::Open;
+            let first_lapse = Open.holds_until(Some(first));
+            assert_eq!(
+                state.browser_lapse.as_ref().map(|(at, _)| *at),
+                Some(first_lapse)
+            );
+            drop(state.update(Action::BrowserLapsed(first_lapse)));
+            let rows = if search {
+                &state.current_search().unwrap().rows
+            } else {
+                let ListState::Ready(rows) = &state.list else {
+                    panic!("expected open pull requests");
+                };
+                rows
+            };
+            assert_eq!(
+                rows.iter()
+                    .map(|row| (row.pull_request.number, row.read_at))
+                    .collect::<Vec<_>>(),
+                vec![(1, first), (2, next), (3, next)]
+            );
+            assert_eq!(rows[1].pull_request.title, "Updated title");
+            let shown = |row: &ListedPullRequest| {
+                Holds::at(state.browser_held_at, Some(row.read_at)).shows(Open)
+            };
+            assert!(!shown(&rows[0]));
+            assert!(shown(&rows[1]));
+            assert!(state.listed_target(1).is_some());
+            assert_eq!(
+                state.browser_lapse.as_ref().map(|(at, _)| *at),
+                Some(Open.holds_until(Some(next)))
+            );
+        }
+    }
+
+    #[test]
+    fn browser_search_prefers_its_newer_duplicate_with_its_own_evidence() {
+        let (mut state, _) = state();
+        drop(state.set_source(Some(ReviewSource {
+            repository: target(1).repository,
+            worktree: "/repo".into(),
+        })));
+        let mut old = pull_request(1);
+        old.title = "Needle".into();
+        state.list = ListState::Ready(vec![ListedPullRequest::new(old, 1_000)]);
+        state.browser_query = "needle".into();
+        let fresh = ListedPullRequest::new(pull_request(1), 2_000);
+        state.search = Some(RepositorySearch {
+            query: "needle".into(),
+            rows: vec![fresh.clone()],
+            cursor: None,
+        });
+        assert_eq!(state.browser_matches(), vec![&fresh]);
+        assert_eq!(
+            state.listed_target(1).unwrap().pull_request,
+            fresh.pull_request
+        );
+
+        state.browser_query.clear();
+        assert_eq!(state.browser_matches()[0].read_at, 1_000);
+        assert_eq!(state.listed_target(1).unwrap().pull_request.title, "Needle");
+    }
+
+    #[test]
+    fn browser_search_keeps_the_newer_lifecycle_visible_and_selectable() {
+        let (mut state, _) = state();
+        let mut open = pull_request(1);
+        open.title = "Renamed change".into();
+        open.updated_at = "2026-01-02T00:00:00Z".into();
+        let open = ListedPullRequest::new(open, 1_000);
+        state.list = ListState::Ready(vec![open.clone()]);
+        state.browser_query = "needle".into();
+        state.search = Some(RepositorySearch {
+            query: "needle".into(),
+            rows: vec![ListedPullRequest::new(pull_request(1), 2_000)],
+            cursor: None,
+        });
+
+        assert_eq!(state.browser_matches(), vec![&open]);
+        assert_eq!(state.listed_pull_request(1), Some(&open.pull_request));
+    }
+
+    #[tokio::test]
+    async fn browser_deadline_wakes_without_another_github_read() {
+        use crate::ui_controls::OPEN_HOLDS_FOR_MS;
+        use cosmic::iced::futures::StreamExt;
+
+        let (mut state, _) = state();
+        let deadline = browser_unix_ms() - 1_000;
+        state.list = ListState::Ready(vec![ListedPullRequest::new(
+            pull_request(1),
+            deadline - OPEN_HOLDS_FOR_MS,
+        )]);
+        let wake = state.hold_browser_pull_requests(deadline - 1);
+        let mut stream = iced::runtime::task::into_stream(wake).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("expiry task must wake");
+        let Some(iced::runtime::Action::Output(action @ Action::BrowserLapsed(at))) = event else {
+            panic!("expected browser expiry message");
+        };
+        assert_eq!(at, deadline);
+        drop(state.update(action));
+        assert!(state.browser_held_at >= deadline);
+        assert!(state.browser_lapse.is_none());
+        assert_eq!(state.browser_matches()[0].pull_request.number, 1);
+    }
+
+    #[test]
+    fn browser_rows_keep_the_destination_when_their_indicators_expire() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{
+            Layout, layout,
+            widget::{Id, Operation, Tree},
+        };
+
+        #[derive(Default)]
+        struct Text(Vec<String>);
+        impl Operation for Text {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn text(&mut self, _: Option<&Id>, _: iced::Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut pr = pull_request(20);
+        pr.status_check_rollup = Some(vec![crate::github::PullRequestCheckRollup::StatusContext {
+            context: "CI".into(),
+            state: RemoteValue("SUCCESS".into()),
+            target_url: None,
+            created_at: None,
+        }]);
+        let read_at = 1_000;
+        let at = WorktreePullRequestState::Open.holds_until(Some(read_at));
+        let words = |now| {
+            let mut row = browser_row(
+                &pr,
+                Holds::at(now, Some(read_at)),
+                Some("Needs your review"),
+                false,
+                false,
+            );
+            let mut tree = Tree::new(row.as_widget());
+            let node = row.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(320.0, 140.0)),
+            );
+            let mut text = Text::default();
+            row.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut text);
+            text.0
+        };
+        let current = words(at - 1).join(" ");
+        assert!(current.contains("Checks passing"), "{current}");
+        assert!(current.contains("Needs your review"), "{current}");
+        let lapsed = words(at).join(" ");
+        assert!(lapsed.contains("Change 20"), "{lapsed}");
+        assert!(lapsed.contains("#20"), "{lapsed}");
+        assert!(!lapsed.contains("Checks passing"), "{lapsed}");
+        assert!(!lapsed.contains("Needs your review"), "{lapsed}");
     }
 
     #[test]
@@ -6201,7 +6564,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>();
             let rows = pull_requests
                 .iter()
-                .map(|pull_request| browser_row(pull_request, None, false, false))
+                .map(|pull_request| browser_row(pull_request, Holds::default(), None, false, false))
                 .collect::<Vec<_>>();
             let mut ui = UserInterface::build(
                 widget::column::with_children(rows).width(Length::Fixed(320.0)),

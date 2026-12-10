@@ -65,6 +65,15 @@ impl WorktreePullRequestState {
         }
     }
 
+    pub const fn label_in_sentence(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Draft => "draft",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+
     /// The state's tone, as the function a style resolves from the theme a
     /// widget is drawn with, so a row never reaches for the process-wide
     /// theme.
@@ -272,6 +281,18 @@ impl Holds {
     /// confirmed since`. The date is absolute, so a tooltip built before
     /// midnight still reads true after it.
     pub fn lapsed_words(self, state: Option<WorktreePullRequestState>) -> String {
+        self.format_lapsed_words(state.map(WorktreePullRequestState::label), "Not")
+    }
+
+    /// The same status as a fragment inside an accessible name.
+    pub fn lapsed_words_in_sentence(self, state: Option<WorktreePullRequestState>) -> String {
+        self.format_lapsed_words(
+            state.map(WorktreePullRequestState::label_in_sentence),
+            "not",
+        )
+    }
+
+    fn format_lapsed_words(self, state: Option<&str>, not: &str) -> String {
         let at = self
             .lapsed_read_at
             .and_then(|at| jiff::Timestamp::from_millisecond(i64::try_from(at).ok()?).ok());
@@ -284,14 +305,10 @@ impl Holds {
                 } else {
                     "%b %-d, %Y at %H:%M"
                 };
-                format!(
-                    "{} as of {}, not confirmed since",
-                    state.label(),
-                    at.strftime(format)
-                )
+                format!("{state} as of {}, not confirmed since", at.strftime(format))
             }
-            (Some(state), None) => format!("{}, not yet confirmed by GitHub", state.label()),
-            (None, _) => "Not yet confirmed by GitHub".to_owned(),
+            (Some(state), None) => format!("{state}, not yet confirmed by GitHub"),
+            (None, _) => format!("{not} yet confirmed by GitHub"),
         }
     }
 }
