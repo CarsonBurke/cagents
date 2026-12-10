@@ -621,6 +621,55 @@ fn pasting_image_references_back_out_of_removal_order_places_them_by_text() {
 }
 
 #[test]
+fn a_new_image_pasted_with_a_returning_reference_takes_its_place_by_the_text() {
+    // The new image is either one the paste saves itself or a copied image
+    // the pasted text carries.
+    for copied in [false, true] {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|first| {
+            let second = chat::attachment_assets::test_image("second.png");
+            let new = chat::attachment_assets::test_image("new.png");
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let target = draft_with_images(&mut app, "Compare ", &[first.clone(), second.clone()]);
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            caret_after(runtime, &token(&first));
+            edit(runtime, text_editor::Edit::Backspace);
+            assert_eq!(runtime.attachments, [second.clone()]);
+            caret_after(runtime, "Compare ");
+
+            if copied {
+                let pasted = format!("{} {}", token(&first), token(&new));
+                let source = draft_with_images(&mut app, "", &[first.clone(), new.clone()]);
+                place(&mut app, source, pasted.chars().count(), Some(0));
+                drop(app.handle_chat_ui(Action::ComposerCopied(source)));
+                // This draft's provider takes images of any size, so the
+                // copied image needs no size check and the paste applies at
+                // once.
+                let ticket = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+                drop(app.handle_chat_ui(Action::PastedText(ticket, Ok(Some(pasted)))));
+            } else {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                let ticket = runtime.begin_attachment_insert();
+                let pasted = format!("{} ", token(&first));
+                assert!(runtime.finish_attachment_insert(&ticket, &pasted, vec![new.clone()]));
+            }
+
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let draft = runtime.composer.text();
+            let at = |image: &Attachment| draft.find(&token(image)).unwrap();
+            assert!(at(&first) < at(&new) && at(&new) < at(&second), "{draft}");
+            let placed = [first.clone(), new.clone(), second.clone()];
+            assert_eq!(runtime.attachments, placed, "copied: {copied}");
+            // Undo takes the paste out whole, and Redo places it as it was.
+            assert!(runtime.undo_composer(false));
+            assert_eq!(runtime.attachments, [second.clone()]);
+            assert!(runtime.undo_composer(true));
+            assert_eq!(runtime.attachments, placed);
+        });
+    }
+}
+
+#[test]
 fn undo_puts_an_image_back_in_a_tray_that_does_not_follow_the_text() {
     let _admission = attachment_draft::test_admission();
     chat::attachment_assets::with_test_image(|first| {

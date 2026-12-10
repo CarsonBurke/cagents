@@ -5372,16 +5372,23 @@ impl Runtime {
     }
 
     /// Brings the attachments in line with the text after a bulk edit.
-    fn reconcile_references(&mut self, inline: Option<HashSet<uuid::Uuid>>, place: TrayPlace) {
+    /// Answers whether the edit brought back any image.
+    fn reconcile_references(
+        &mut self,
+        inline: Option<HashSet<uuid::Uuid>>,
+        place: TrayPlace,
+    ) -> bool {
         self.refresh_reference_counts();
-        if let Some(inline) = inline {
-            self.reconcile_named_references(&inline, place);
-        }
+        inline.is_some_and(|inline| self.reconcile_named_references(&inline, place))
     }
 
-    fn reconcile_named_references(&mut self, inline: &HashSet<uuid::Uuid>, place: TrayPlace) {
+    fn reconcile_named_references(
+        &mut self,
+        inline: &HashSet<uuid::Uuid>,
+        place: TrayPlace,
+    ) -> bool {
         let Some(counts) = self.reference_counts.as_ref() else {
-            return;
+            return false;
         };
         // An image a reference brings back counts toward the provider's
         // limit as a new one would, with the pastes still being saved. It is
@@ -5409,6 +5416,7 @@ impl Runtime {
             self.sync_thumbnails();
             self.revision = self.revision.wrapping_add(1);
         }
+        !reconciled.restored.is_empty()
     }
 
     /// The most attachments the draft may hold once the pastes still being
