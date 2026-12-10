@@ -280,10 +280,10 @@ mod tests {
                     )
                     .unwrap();
             }
-            fixture.set_agent_activity(agent.then_some(crate::agent::Activity {
-                provider: Provider::Claude,
-                state: ActivityState::Waiting,
-            }));
+            fixture.set_agent_activity(agent.then_some(crate::agent::Activity::new(
+                Provider::Claude,
+                ActivityState::Waiting,
+            )));
             crate::host::state::record_event(
                 &weak,
                 id,

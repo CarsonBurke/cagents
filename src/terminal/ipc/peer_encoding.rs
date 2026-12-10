@@ -215,6 +215,13 @@ pub fn before_provider_parking<T>(_: &T) -> bool {
     encoding_before(PROVIDER_PARKING)
 }
 
+/// Terminal agent activity can carry the time of its last scheduled turn.
+pub const TERMINAL_SCHEDULED_RUNS: u16 = 295;
+
+pub fn before_terminal_scheduled_runs<T>(_: &T) -> bool {
+    encoding_before(TERMINAL_SCHEDULED_RUNS)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source

@@ -15834,10 +15834,7 @@ impl Cagents {
         let Some(handle) = runtime.handle() else {
             return;
         };
-        let activity = Activity {
-            provider: runtime.session.launch.provider,
-            state: handle.take_activity(),
-        };
+        let activity = Activity::new(runtime.session.launch.provider, handle.take_activity());
         self.observe_agent_activity_for_card(target.card, Some(activity));
     }
     /// The chat runtime the card `target` names shows, never one parked
@@ -19862,10 +19859,8 @@ impl Cagents {
                         };
                         let channel_name = self.observe_channel_name(target, &snapshot);
                         let title = channel_name.as_ref().map(|(title, _)| title.clone());
-                        let activity = Activity {
-                            provider: session.launch.provider,
-                            state: handle.take_activity(),
-                        };
+                        let activity =
+                            Activity::new(session.launch.provider, handle.take_activity());
                         handle.take_observed();
                         let visible = self.workspace.visibility(target.card)
                             == Some(VisibilityClass::Visible);
@@ -21022,10 +21017,8 @@ impl Cagents {
                         } else {
                             None
                         };
-                        let activity = Activity {
-                            provider: runtime.session.launch.provider,
-                            state: handle.take_activity(),
-                        };
+                        let activity =
+                            Activity::new(runtime.session.launch.provider, handle.take_activity());
                         runtime.usage_limit = handle.limit();
                         runtime.agent_addresses = handle.agent_addresses();
                         let limited = runtime.usage_limit.is_some();
@@ -21102,10 +21095,8 @@ impl Cagents {
                         return Task::none();
                     }
                     Wake::Activity => {
-                        let activity = Activity {
-                            provider: runtime.session.launch.provider,
-                            state: handle.take_activity(),
-                        };
+                        let activity =
+                            Activity::new(runtime.session.launch.provider, handle.take_activity());
                         let session = runtime.session.clone();
                         self.commit_chat_session(target.card, session);
                         self.observe_agent_activity_for_card(target.card, Some(activity));

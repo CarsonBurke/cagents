@@ -291,7 +291,12 @@ impl Observer {
                 self.attention
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .read_claude(&file, identity, previously_absent.as_ref() == Some(&path))
+                    .read_claude(
+                        &file,
+                        identity,
+                        previously_absent.as_ref() == Some(&path),
+                        session,
+                    )
                     .ok()
             })
             .unwrap_or_default();
@@ -325,7 +330,8 @@ impl Observer {
             )
         {
             return Ok(Observation {
-                activity: (state != ActivityState::Unknown).then_some(Activity { provider, state }),
+                activity: (state != ActivityState::Unknown)
+                    .then_some(Activity::new(provider, state)),
                 title: None,
                 attention: edges.notice,
                 clear_attention: edges.started.then_some(AttentionClear::TurnStarted),
@@ -408,6 +414,7 @@ impl Observer {
         let (edges, absent_transcript) = session
             .map(|session| self.claude_attention(process, &key.home, session, state))
             .unwrap_or_default();
+        let last_scheduled_at = edges.last_scheduled_at;
         let (previous, clear_attention, attention) = if provider == Provider::Claude {
             // Claude's PID-scoped inventory explicitly distinguishes waiting.
             // A first census is a baseline, including when already waiting.
@@ -448,7 +455,13 @@ impl Observer {
                 kind: crate::notifications::Kind::Waiting,
             });
         Ok(Observation {
-            activity: (state != ActivityState::Unknown).then_some(Activity { provider, state }),
+            activity: (state != ActivityState::Unknown || last_scheduled_at.is_some()).then_some(
+                Activity {
+                    provider,
+                    state,
+                    last_scheduled_at,
+                },
+            ),
             title,
             attention: waiting.or(attention),
             clear_attention,

@@ -332,6 +332,7 @@ fn create_inner(
             prepared_identity: Some(identity),
             session_id: Some(session_id),
             resumed: launch.session_id.is_some(),
+            restore_durable_schedule: identity_resumes_schedule(launch, history_only),
             history_only,
             forced_history,
             turn_unsupported_content: false,
@@ -348,6 +349,25 @@ fn create_inner(
             ..Claude::default()
         }),
     ))
+}
+
+fn identity_resumes_schedule(launch: &Launch, history_only: bool) -> bool {
+    !history_only
+        && launch.session_id.is_some()
+        && (launch
+            .recipe
+            .unset_environment
+            .contains("CLAUDE_CODE_DISABLE_CRON")
+            || launch
+                .recipe
+                .environment
+                .get("CLAUDE_CODE_DISABLE_CRON")
+                .is_none_or(|value| {
+                    !matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                }))
 }
 
 /// The Claude Code configuration directory a launch runs with, which holds
@@ -1385,6 +1405,7 @@ struct Claude {
     published_background_tasks: usize,
     /// What Claude Code will run in this conversation by itself.
     schedule: schedule::Tracker,
+    restore_durable_schedule: bool,
     /// The call each background shell task Claude Code reported belongs to,
     /// oldest first, so the level can settle that call's row.
     command_task_calls: VecDeque<(String, String)>,
@@ -6353,8 +6374,8 @@ impl Adapter for Claude {
 
 impl Claude {
     /// Reads what a live message's schedule calls and their results change;
-    /// see [`schedule`]. A schedule lives in the provider process, so a
-    /// message read from history changes nothing.
+    /// see [`schedule`]. Historical tool results do not establish that their
+    /// jobs still exist.
     fn observe_schedule(&mut self, frame: &Value) {
         let Some(blocks) = frame["message"]["content"].as_array() else {
             return;
@@ -6381,6 +6402,9 @@ impl Claude {
                         structured,
                         &content_text(&block["content"]),
                         now,
+                        self.session_id
+                            .as_deref()
+                            .map(|session| (self.cwd.as_path(), session)),
                     );
                 }
                 _ => {}
@@ -6806,6 +6830,11 @@ impl Claude {
                                 .push(Event::SideAnswer(side_answer(id, &response["response"])));
                         }
                         "initialize" => {
+                            if std::mem::take(&mut self.restore_durable_schedule)
+                                && let Some(session) = &self.session_id
+                            {
+                                self.schedule.restore_durable(&self.cwd, session);
+                            }
                             self.restore_next_setting(&mut step)?;
                             self.metadata(&response["response"], &mut step);
                             self.fast_mode_metadata(&response["response"], &mut step);

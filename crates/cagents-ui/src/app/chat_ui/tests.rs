@@ -20505,10 +20505,7 @@ fn a_restart_under_way_never_starts_its_replacement_in_a_worktree_being_deleted(
         .begin_deleting(PathBuf::from(FIXTURE_DIRECTORY));
     app.sidebar_state.set_card_activity(
         card,
-        crate::agent::Activity {
-            provider: Provider::Codex,
-            state: crate::agent::ActivityState::Working,
-        },
+        crate::agent::Activity::new(Provider::Codex, crate::agent::ActivityState::Working),
     );
 
     let _ = app.update(Message::ChatUi(fresh_close_answer(closing, Ok(()))));
@@ -25144,10 +25141,7 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
     );
     assert!(old_handle.observe_activity_for_test(ActivityState::Waiting));
     drop(app.update(Message::ChatUi(Action::Wake(old_target, Wake::Activity))));
-    let waiting = Activity {
-        provider: Provider::Codex,
-        state: ActivityState::Waiting,
-    };
+    let waiting = Activity::new(Provider::Codex, ActivityState::Waiting);
     assert_eq!(app.sidebar_state.card_activity(card), Some(waiting));
     assert!(app.sidebar_state.has_card_update(card));
     // Metadata on the same UUID must not spend that actor's attention.
@@ -25257,10 +25251,7 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
     assert!(!app.sidebar_state.has_card_update(card));
     assert_eq!(
         app.sidebar_state.card_activity(card),
-        Some(Activity {
-            provider: Provider::Codex,
-            state: ActivityState::Idle,
-        })
+        Some(Activity::new(Provider::Codex, ActivityState::Idle))
     );
     assert!(app.sidebar_state.has_card_update(unrelated));
     assert_eq!(app.workspace.focused(), focused);

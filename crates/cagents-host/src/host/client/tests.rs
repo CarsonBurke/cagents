@@ -3913,10 +3913,10 @@ fn daemon_activity_pushes_without_refresh_and_slow_probe_does_not_block_ipc() {
     stream
         .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
-    let working = Some(crate::agent::Activity {
-        provider: crate::agent::Provider::Claude,
-        state: crate::agent::ActivityState::Working,
-    });
+    let working = Some(crate::agent::Activity::new(
+        crate::agent::Provider::Claude,
+        crate::agent::ActivityState::Working,
+    ));
     let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
     loop {
         let envelope = codec.read::<ServerEnvelope>(&mut stream).unwrap().unwrap();

@@ -7879,10 +7879,10 @@ fn attention_passive_shared_removal_forgets_closed_unread_without_retaining_a_gh
         closed,
         project,
         worktree,
-        crate::agent::Activity {
-            provider: crate::agent::Provider::Codex,
-            state: crate::agent::ActivityState::Waiting,
-        },
+        crate::agent::Activity::new(
+            crate::agent::Provider::Codex,
+            crate::agent::ActivityState::Waiting,
+        ),
     );
     app.shared_views.pending.clear();
     let mut view = View::empty(channel);
@@ -7996,10 +7996,7 @@ fn same_card_session_replacement_retires_old_attention_without_reading_its_notic
         }],
     };
     drop(app.update_notifications(notification_ui::Action::Snapshot(snapshot.clone())));
-    let waiting = Activity {
-        provider: Provider::Codex,
-        state: ActivityState::Waiting,
-    };
+    let waiting = Activity::new(Provider::Codex, ActivityState::Waiting);
     app.observe_agent_activity_for_card(original.id, Some(waiting));
     app.observe_agent_update_for_card(unrelated.id);
     assert_eq!(app.sidebar_state.card_activity(original.id), Some(waiting));

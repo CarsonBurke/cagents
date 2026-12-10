@@ -47,10 +47,10 @@ fn thirty_semantic_streams_share_one_callback_thread_and_preserve_startup_order(
         handle
             .inner
             .published
-            .set_agent_activity(Some(crate::agent::Activity {
-                provider: crate::agent::Provider::Claude,
-                state: crate::agent::ActivityState::Working,
-            }));
+            .set_agent_activity(Some(crate::agent::Activity::new(
+                crate::agent::Provider::Claude,
+                crate::agent::ActivityState::Working,
+            )));
         handle
             .inner
             .published
