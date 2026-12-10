@@ -199,13 +199,24 @@ impl ScriptedDaemon {
                             }
                             Ok(None) => break,
                             Err(_) if stop.load(Ordering::Acquire) => break,
+                            // A client that closes with a reply it never read
+                            // still queued resets the connection rather than
+                            // ending it; either way it has hung up.
+                            Err(crate::terminal_ipc::FrameError::Io(error))
+                                if error.kind() == std::io::ErrorKind::ConnectionReset => break,
                             Err(error) => panic!("scripted client read: {error}"),
                         };
+                        // Any chat this script attaches has its own visibility
+                        // worker, and closing its handle drops that connection.
                         let replaceable_visibility = matches!(
                             &request.request,
                             ClientRequest::ChatVisibility { chat_id, .. }
-                                if upgrade.as_ref().is_some_and(|script| *chat_id == script.canonical.id)
+                                if upgrade.as_ref().is_some_and(|script| {
+                                    *chat_id == script.canonical.id
+                                        || script.attachable.iter().any(|session| session.id == *chat_id)
+                                })
                         );
+                        let requested = format!("{:?}", request.request);
                         let message = match request.request {
                             ClientRequest::Connect { .. } => ServerMessage::Response {
                                 response: ServerResponse::Connected {
@@ -350,12 +361,13 @@ impl ScriptedDaemon {
                             {
                                 // The offscreen attachment queues replaceable visibility
                                 // before Ready. A retired target drops that late handle,
-                                // shutting down its socket without awaiting this reply.
+                                // as a closing window drops every handle, shutting down
+                                // its socket without awaiting this reply.
                                 cancellations.fetch_add(1, Ordering::AcqRel);
                                 let _ = visibility_canceled_tx.send(request.request_id);
                                 break;
                             }
-                            panic!("scripted client write: {error}");
+                            panic!("scripted client write for {requested}: {error}");
                         }
                     }
                 }));
