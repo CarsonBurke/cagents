@@ -178,6 +178,22 @@ if [ "$scene" = terminal-send ]; then
     exit 0
 fi
 
+# A terminal can draw and answer before the PTY observer publishes who is
+# running in it. The mailbox resolves currently observed agents.
+await_terminal_agent() {
+    local terminal=$1 attempt
+    for ((attempt=0; attempt<20; attempt++)); do
+        if evidence cli --json terminal show "$terminal" |
+            jq -e '.data.terminal.agent_activity.provider != null' >/dev/null; then
+            return
+        fi
+        sleep 2
+    done
+    evidence cli terminal show "$terminal" >&2 || :
+    log "agent observation did not become ready"
+    return 1
+}
+
 if [ "$scene" = terminal-hook ]; then
     : "${SIDE:?set SIDE to before or after}"
     flag=$config/fixture-terminal-mailbox
@@ -194,6 +210,7 @@ if [ "$scene" = terminal-hook ]; then
     evidence cli terminal wait "$terminal" --text 'Claude Code' --timeout 20 >/dev/null
     evidence cli terminal write "$terminal" $'Ready for coordination.\r' >/dev/null
     evidence cli terminal wait "$terminal" --text 'Fixture reply: Ready for coordination.' --timeout 10 >/dev/null
+    await_terminal_agent "$terminal"
     message='Hold the release until the integration check passes.'
     receipt=$(evidence cli send "$terminal" "$message")
 
@@ -205,6 +222,7 @@ if [ "$scene" = terminal-hook ]; then
     evidence cli terminal wait "$agy" --text 'Antigravity CLI' --timeout 20 >/dev/null
     evidence cli terminal write "$agy" $'/mailbox-work\r' >/dev/null
     evidence cli terminal wait "$agy" --text 'Fixture turn is working.' --timeout 10 >/dev/null
+    await_terminal_agent "$agy"
     lead_message='The integration check failed.'
     lead_receipt=$(evidence cli send "$agy" "$lead_message")
     if [ "$SIDE" = after ]; then
@@ -235,9 +253,15 @@ if [ "$scene" = terminal-hook ]; then
     shot terminal-hook-message-receipts
 
     evidence cli terminal write "$agy" $'/mailbox-stop\r' >/dev/null
-    evidence cli terminal wait "$agy" --text "$lead_message" --timeout 10 >/dev/null
     evidence cli terminal wait "$agy" --text 'Fixture turn finished.' --timeout 10 >/dev/null
     if [ "$SIDE" = after ]; then
+        # The provider's JSON output can soft-wrap at any terminal column.
+        result=$(evidence cli --json terminal snapshot "$agy" | jq -er '.data.snapshot.text')
+        if ! printf '%s' "$result" | tr -d '[:space:]' | grep -Fq 'Theintegrationcheckfailed.'; then
+            printf '%s\n' "$result" >&2
+            log "Antigravity did not receive the queued message at Stop"
+            exit 1
+        fi
         evidence cli send "$agy" 'Review the next check.' | grep -F 'once it is at work'
     fi
     evidence cli terminal write "$terminal" $'Review the release check.\r' >/dev/null
