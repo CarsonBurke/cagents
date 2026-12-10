@@ -5620,6 +5620,14 @@ pub enum Event {
     UnknownTurnRestored {
         finished_at: u64,
     },
+    /// Append bytes to a running tool's input in the daemon's transcript store.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    ToolInputDelta {
+        id: String,
+        offset: usize,
+        delta: String,
+    },
 }
 
 #[cfg(feature = "host")]

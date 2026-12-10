@@ -2,6 +2,7 @@
 use super::*;
 mod scroll_restore;
 use crate::chat::{FileChangeKey, FileChangeSource, FilePatchCursor};
+use std::{path::PathBuf, rc::Rc};
 
 // Tasks can outlive a Runtime replacement on the same card. A request ID
 // must therefore belong to this process, rather than restart with each State.
@@ -80,6 +81,21 @@ pub(super) struct State {
     loaded_patch: Option<(u64, usize)>,
     files_error: Option<LoadError>,
     edits_error: Option<LoadError>,
+    /// The paths this conversation edited within a worktree, as
+    /// [`Runtime::edited_under`] last read them, with the summary and root
+    /// they were read from.
+    edited: std::cell::RefCell<Option<(EditedFrom, Option<Rc<HashSet<PathBuf>>>)>>,
+}
+
+/// What an edited set was read from: the summary's revision and coverage,
+/// whether it was a page the changes view read, and the worktree root its
+/// paths are relative to.
+#[derive(Clone, PartialEq, Eq)]
+struct EditedFrom {
+    revision: u64,
+    coverage: chat::FileChangesCoverage,
+    listed: bool,
+    root: PathBuf,
 }
 
 impl State {
@@ -358,6 +374,51 @@ fn patch_label(patch: &chat::FileChangePatch, index: usize) -> String {
 }
 
 impl Runtime {
+    /// The files within `root` this conversation itself edited successfully,
+    /// relative to it as the worktree's rows are, as its
+    /// provider reported them, or `None` while that is not known in full: a
+    /// list that is partial, leaves edits unresolved or uncached, or reports
+    /// a path relative to a directory it didn't name. A path missing from a
+    /// partial list is not one the conversation left alone. Edits replayed
+    /// from a conversation this one was forked from are not its own.
+    ///
+    /// Only a path that is a regular file on this computer now is credited:
+    /// an edit made through a link changed the file it names, so a link's
+    /// own change, a path through `..`, and a path since deleted, whose
+    /// last kind is unknown here, are left out. A remote device's files
+    /// aren't this computer's to check, so a device window credits none.
+    /// The set is read again only when the summary it comes from, or the
+    /// root, changes.
+    pub(in crate::app) fn edited_under(&self, root: &Path) -> Option<Rc<HashSet<PathBuf>>> {
+        let snapshot = self.snapshot.file_changes.as_ref();
+        // A page the changes view read is the fuller list once it is newer
+        // than the conversation's own summary, or as new and as complete: an
+        // edit whose contents weren't cached can leave the revision alone.
+        let listed = self.changes.list.as_ref().filter(|list| {
+            list.revision > snapshot.revision
+                || (list.revision == snapshot.revision && list.coverage == snapshot.coverage)
+        });
+        let summary = listed.unwrap_or(snapshot);
+        let from = EditedFrom {
+            revision: summary.revision,
+            coverage: summary.coverage.clone(),
+            listed: listed.is_some(),
+            root: root.to_owned(),
+        };
+        let mut cached = self.changes.edited.borrow_mut();
+        if let Some((read_from, edited)) = cached.as_ref()
+            && *read_from == from
+        {
+            return edited.clone();
+        }
+        let edited = (!crate::device::is_remote())
+            .then(|| edited_in(summary, root))
+            .flatten()
+            .map(Rc::new);
+        *cached = Some((from, edited.clone()));
+        edited
+    }
+
     fn change_source(&self, key: &FileChangeKey) -> String {
         match &key.source {
             FileChangeSource::Conversation => "Main chat".into(),
@@ -1048,9 +1109,133 @@ impl State {
     }
 }
 
+/// The files `summary` says were edited here, in full, or `None`.
+/// The files `summary` says this conversation edited within `root`, relative
+/// to it, or `None` when its list may leave some out.
+fn edited_in(summary: &chat::FileChangesSummary, root: &Path) -> Option<HashSet<PathBuf>> {
+    let coverage = &summary.coverage;
+    if summary.has_more
+        || summary.files.len() < summary.total_files
+        || coverage.has_unloaded_history
+        || coverage.has_incomplete_delegated_history
+        || coverage.has_uncached_changes
+    {
+        return None;
+    }
+    let mut edited = HashSet::new();
+    for file in summary
+        .files
+        .iter()
+        .filter(|file| file.succeeded > file.imported && !file.ownership_unverified)
+    {
+        let path = Path::new(file.resolved_path.as_deref()?);
+        if !path.is_absolute() {
+            return None;
+        }
+        if let Some(path) = lexical_normal(path)
+            && let Ok(within) = path.strip_prefix(root)
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+        {
+            edited.insert(within.to_owned());
+        }
+    }
+    Some(edited)
+}
+
+/// `path` with `.` folded away, as a conversation may report an edit
+/// relative to where it ran, or `None` when it climbs with `..`: through a
+/// link that names a different directory than folding it would, so such an
+/// edit is left unattributed rather than credited to the wrong file.
+fn lexical_normal(path: &Path) -> Option<PathBuf> {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => return None,
+            other => normal.push(other),
+        }
+    }
+    Some(normal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the conversation's own completed edits are credited, and only
+    /// to regular files: none through `..`, a symbolic link, whose own
+    /// change is another diff, or a path since removed.
+    #[test]
+    fn the_edited_set_credits_only_files_edited_here_by_their_own_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/actual"), "text").unwrap();
+        std::os::unix::fs::symlink("src/actual", root.join("alias")).unwrap();
+        let file =
+            |path: &str, succeeded, imported, ownership_unverified| chat::FileChangeSummary {
+                ownership_unverified,
+                resolved_path: Some(path.to_owned()),
+                revision: 1,
+                key: key(path),
+                kind: chat::ChangeKind::Updated,
+                succeeded,
+                pending: 0,
+                failed: 0,
+                additions: None,
+                deletions: None,
+                imported,
+            };
+        let at = |relative: &str| root.join(relative).to_string_lossy().into_owned();
+        let files = vec![
+            file(&at("./src/actual"), 1, 0, false),
+            file(&at("alias"), 1, 0, false),
+            file(&at("src/../src/actual"), 1, 0, false),
+            file(&at("forked"), 1, 1, false),
+            file(&at("unverified"), 1, 0, true),
+            file(&at("removed"), 1, 0, false),
+        ];
+        let summary = chat::FileChangesSummary {
+            total_files: files.len(),
+            files,
+            ..Default::default()
+        };
+        assert_eq!(
+            edited_in(&summary, root),
+            Some(HashSet::from([PathBuf::from("src/actual")])),
+            "paths are given within the worktree, as its rows are"
+        );
+        assert_eq!(
+            edited_in(&summary, &root.join("src")),
+            Some(HashSet::from([PathBuf::from("actual")]))
+        );
+        assert_eq!(
+            edited_in(&summary, Path::new("/elsewhere")),
+            Some(HashSet::new()),
+            "an edit outside the worktree is none of its changes"
+        );
+        let partial = chat::FileChangesSummary {
+            total_files: summary.total_files + 1,
+            ..summary.clone()
+        };
+        assert_eq!(
+            edited_in(&partial, root),
+            None,
+            "a partial list credits nothing"
+        );
+        let relative = chat::FileChangesSummary {
+            files: vec![file("src/actual", 1, 0, false)],
+            total_files: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            edited_in(&relative, root),
+            None,
+            "a relative path names no file"
+        );
+    }
 
     fn key(path: &str) -> FileChangeKey {
         FileChangeKey {

@@ -13469,6 +13469,129 @@ fn opening_entities_updates_only_the_selected_navigation_identity() {
 }
 
 #[test]
+fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
+    use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
+    use FolderGitStatus::{Conflicted, Modified};
+
+    let entries = [
+        ("mixed/new/file", Untracked, ChangeKind::Untracked),
+        ("mixed/staged/new", Untracked, ChangeKind::Untracked),
+        ("mixed/unstaged/new", Untracked, ChangeKind::Untracked),
+        ("mixed/staged/file", Staged, ChangeKind::Added),
+        ("mixed/unstaged/file", Unstaged, ChangeKind::Modified),
+        ("mixed/nested/conflict/file", Conflict, ChangeKind::Unmerged),
+    ];
+    let mut snapshot = snapshot();
+    snapshot.status.entries = entries
+        .iter()
+        .map(|&(path, area, kind)| {
+            let mut entry = changed(repo_path(path), area, kind, None);
+            if area == Conflict {
+                entry.conflict = Some(ConflictKind::BothModified);
+            }
+            entry
+        })
+        .collect();
+    snapshot.files.paths = entries
+        .iter()
+        .map(|(path, _, _)| repo_path(path))
+        .chain([repo_path("mixed-clean/unchanged")])
+        .collect();
+    snapshot.files.paths.sort();
+
+    for _ in 0..2 {
+        let model = SourceControlModel::ready(main_key(), &snapshot);
+        let statuses: Vec<_> = model
+            .files
+            .iter()
+            .filter(|row| row.directory)
+            .map(|row| (row.path.as_path(), row.folder_git_status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                (Path::new("mixed"), Some(Conflicted)),
+                (Path::new("mixed/nested"), Some(Conflicted)),
+                (Path::new("mixed/nested/conflict"), Some(Conflicted)),
+                (Path::new("mixed/new"), Some(FolderGitStatus::Untracked)),
+                (Path::new("mixed/staged"), Some(Modified)),
+                (Path::new("mixed/unstaged"), Some(Modified)),
+                (Path::new("mixed-clean"), None),
+            ],
+        );
+        assert!(
+            model
+                .files
+                .iter()
+                .filter(|row| !row.directory)
+                .all(|row| row.folder_git_status.is_none())
+        );
+        snapshot.status.entries.reverse();
+    }
+}
+
+#[test]
+fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![
+        changed(
+            RepoPath::from_bytes(b"old\xff/deleted").unwrap(),
+            ChangeArea::Staged,
+            ChangeKind::Deleted,
+            None,
+        ),
+        ChangedPath {
+            old_path: Some(repo_path("rename-source/moved")),
+            ..changed(
+                repo_path("dest/moved"),
+                ChangeArea::Staged,
+                ChangeKind::Renamed,
+                None,
+            )
+        },
+        ChangedPath {
+            old_path: Some(repo_path("copy-source/original")),
+            ..changed(
+                repo_path("dest/copied"),
+                ChangeArea::Staged,
+                ChangeKind::Copied,
+                None,
+            )
+        },
+    ];
+    snapshot.files.paths = [
+        b"copy-source/original".as_slice(),
+        b"dest/copied",
+        b"dest/moved",
+        b"old\xfe/kept",
+        b"old\xff/kept",
+        b"rename-source/kept",
+    ]
+    .into_iter()
+    .map(|path| RepoPath::from_bytes(path).unwrap())
+    .collect();
+
+    let model = SourceControlModel::ready(main_key(), &snapshot);
+    let statuses: Vec<_> = model
+        .files
+        .iter()
+        .filter(|row| row.directory)
+        .map(|row| (row.path.as_bytes(), row.folder_git_status))
+        .collect();
+    let modified = Some(FolderGitStatus::Modified);
+    assert_eq!(
+        statuses,
+        [
+            (b"copy-source".as_slice(), None),
+            (b"dest", modified),
+            (b"old\xfe", None),
+            (b"old\xff", modified),
+            (b"rename-source", modified),
+        ],
+    );
+}
+
+#[test]
 fn ignored_files_and_folders_are_muted_without_affecting_change_review() {
     let mut snapshot = snapshot();
     snapshot.files.ignored = vec![repo_path("build/nested/output.log"), repo_path("debug.log")];
@@ -16536,15 +16659,30 @@ fn inspector_panels_split_out_their_title_and_controls() {
         Some("main")
     );
     assert_eq!(git.busy, None);
+    // Push stands apart, for a summary that offers it in words to replace.
+    let upload = git
+        .upload
+        .expect("a branch ahead of its upstream is pushed");
+    assert_eq!(
+        accessible_names(&renderer, upload)
+            .first()
+            .map(String::as_str),
+        Some("Push 2 commits to origin/main")
+    );
     let names = accessible_names(&renderer, widget::row::with_children(git.controls).into());
     assert!(
-        names
-            .iter()
-            .any(|name| name == "Push 2 commits to origin/main"),
+        !names.iter().any(|name| name.starts_with("Push")),
         "{names:?}"
     );
+    // Copy branch belongs to the branch the title names, so it stays in
+    // the header whether or not the list is shown.
+    let copy_branch = git.copy_branch.expect("a branch can be copied");
+    assert_eq!(
+        accessible_names(&renderer, copy_branch),
+        ["Copy branch main"]
+    );
     assert!(
-        names.iter().any(|name| name == "Copy branch main"),
+        !names.iter().any(|name| name == "Copy branch main"),
         "{names:?}"
     );
     assert!(names.iter().any(|name| name == "View as tree"), "{names:?}");
@@ -16569,6 +16707,40 @@ fn inspector_panels_split_out_their_title_and_controls() {
     let unbound_state = SidebarState::default();
     let unbound = git_inspector_panel(&model, &unbound_state, false);
     assert!(unbound.title.is_none());
+}
+
+/// While a summary folds the changes away, the Git panel builds none of its
+/// rows, yet keeps every header control and a notice such as a failed push.
+#[test]
+fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
+    let renderer = headless_renderer();
+    let mut model = panel_model();
+    model.source_control.as_mut().unwrap().error = Some("Push was rejected".into());
+    let state = panel_state(&model);
+    let names = |panel: InspectorPanel<'_>| {
+        let header = panel
+            .upload
+            .into_iter()
+            .chain(panel.copy_branch)
+            .chain(panel.controls)
+            .collect::<Vec<_>>();
+        (
+            accessible_names(&renderer, widget::row::with_children(header).into()),
+            panel
+                .notices
+                .map(|notices| accessible_names(&renderer, notices)),
+            accessible_names(&renderer, panel.body),
+        )
+    };
+    let (shown_header, shown_notices, shown_body) =
+        names(git_inspector_panel(&model, &state, false));
+    let (folded_header, folded_notices, folded_body) =
+        names(folded_git_inspector_panel(&model, &state, false));
+    assert!(!shown_body.is_empty(), "the shown panel lists its changes");
+    assert!(folded_body.is_empty(), "{folded_body:?}");
+    assert_eq!(folded_header, shown_header);
+    assert!(folded_notices.is_some());
+    assert_eq!(folded_notices, shown_notices);
 }
 
 /// More files than a page puts the page controls after the rows they turn,

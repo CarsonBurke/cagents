@@ -207,6 +207,25 @@ impl ActiveMessages {
     }
 }
 
+enum ToolProjection {
+    Command(CommandAction),
+    Changes,
+    Raw,
+}
+
+impl ToolProjection {
+    fn of(name: &str) -> Self {
+        match name {
+            "Bash" => Self::Command(CommandAction::Run),
+            "Read" => Self::Command(CommandAction::Read),
+            "Grep" => Self::Command(CommandAction::Search),
+            "Glob" => Self::Command(CommandAction::List),
+            "Edit" | "MultiEdit" | "Write" => Self::Changes,
+            _ => Self::Raw,
+        }
+    }
+}
+
 /// A streaming tool call as the view is shown it while its input arrives.
 ///
 /// How a call is presented depends on its whole input, which only exists once
@@ -229,18 +248,15 @@ fn streamed(item: &Item, input: &StreamedInput, cwd: &Path) -> Item {
         content,
         at: item.at,
     };
-    let action = match name.as_str() {
-        "Bash" => CommandAction::Run,
-        "Read" => CommandAction::Read,
-        "Grep" => CommandAction::Search,
-        "Glob" => CommandAction::List,
-        "Edit" | "MultiEdit" | "Write" => {
+    let action = match ToolProjection::of(name) {
+        ToolProjection::Command(action) => action,
+        ToolProjection::Changes => {
             return shown(ItemContent::Changes {
                 changes: Vec::new(),
                 status: ToolStatus::Running,
             });
         }
-        _ => return item.clone(),
+        ToolProjection::Raw => return item.clone(),
     };
     let content = match tool_content(name, input.value(), cwd) {
         content @ ItemContent::Command { .. } => content,
@@ -431,17 +447,32 @@ impl Claude {
                             delta: value.into(),
                         });
                     }
-                    (ItemContent::Tool { input, .. }, "input_json_delta") => {
+                    (ItemContent::Tool { name, input, .. }, "input_json_delta") => {
                         let value = string(delta, "partial_json");
                         if input.len().saturating_add(value.len()) > MAX_PAYLOAD {
                             return Err(
                                 "Claude streamed tool input exceeds the 30 MiB item limit".into()
                             );
                         }
+                        let offset = input.len();
                         input.push_str(value);
-                        streamed_input.push(value);
-                        step.events
-                            .push(Event::Item(streamed(item, streamed_input, &self.cwd)));
+                        let projection = ToolProjection::of(name);
+                        if parent.is_empty() && matches!(projection, ToolProjection::Raw) {
+                            step.events.push(Event::ToolInputDelta {
+                                id: item.id.clone(),
+                                offset,
+                                delta: value.into(),
+                            });
+                        } else {
+                            if matches!(projection, ToolProjection::Command(_)) {
+                                streamed_input.push(value);
+                            }
+                            step.events.push(Event::Item(streamed(
+                                item,
+                                streamed_input,
+                                &self.cwd,
+                            )));
+                        }
                     }
                     (_, other) => step.events.push(Event::Error {
                         message: format!("Unsupported Claude stream delta {other}"),
@@ -477,7 +508,17 @@ impl Claude {
                     // had accumulated as a plain tool call. Compare with the
                     // projection the view last saw while the call streamed.
                     let content = tool_content(name, &parsed, &self.cwd);
-                    let shown = streamed(&block.item, &block.input, &self.cwd).content;
+                    // An assistant carrier usually writes the complete input
+                    // before the stop. Without one, seal the appended chunks
+                    // into the same layout that transcript replay produces.
+                    let seal_input = parent.is_empty()
+                        && !input.is_empty()
+                        && matches!(ToolProjection::of(name), ToolProjection::Raw)
+                        && !self
+                            .tools
+                            .contains_key(&ScopedId::new(Some(parent), &item.id));
+                    let publish = seal_input
+                        || streamed(&block.item, &block.input, &self.cwd).content != content;
                     if cacheable_tool_input(&parsed)? {
                         self.remember_tool_input(Some(parent), &item.id, &parsed);
                     }
@@ -486,7 +527,7 @@ impl Claude {
                             .insert(ScopedId::new(Some(parent), &item.id), name.clone());
                     }
                     item.content = content;
-                    if shown != item.content {
+                    if publish {
                         step.events.push(Event::Item(item.clone()));
                     }
                     self.tool(Some(parent), &item);

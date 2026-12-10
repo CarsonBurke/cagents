@@ -14725,6 +14725,39 @@ fn folder_projects_participate_in_workspace_history_alongside_git_and_channels()
     );
 }
 
+/// A folder shows only its files, so a Files section saved closed before the
+/// summary reads closed there even when the saved view is Git, and the first
+/// press opens it.
+#[test]
+fn a_folder_s_section_saved_closed_opens_on_the_first_press() {
+    use context_sections::{Action, Section, Sections, WorkspaceView};
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap().join("directory");
+    std::fs::create_dir(&root).unwrap();
+    let loaded = load_project(
+        &root,
+        None,
+        CancellationToken::default(),
+        true,
+        None,
+        |_| None,
+    )
+    .unwrap();
+    let project = loaded.project.id;
+    let mut app = context_inspector_test_app(false);
+    app.repository_generations.insert(project, 1);
+    drop(app.update(repository_load_result(project, Ok(loaded))));
+    drop(app.select_worktree(root, false));
+    assert_eq!(app.workspace_view(), WorkspaceView::Files);
+    app.context_sections =
+        serde_json::from_str::<Sections>(r#"{"workspace":false,"workspace_view":"SourceControl"}"#)
+            .unwrap();
+    let open = |app: &Cagents| app.context_sections.workspace_open_in(app.workspace_view());
+    assert!(!open(&app), "the folder's tree stays closed");
+    drop(app.update(Message::ContextSection(Action::Toggle(Section::Workspace))));
+    assert!(open(&app), "the first press opens it");
+}
+
 #[test]
 fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
     let directory = tempfile::tempdir().unwrap();

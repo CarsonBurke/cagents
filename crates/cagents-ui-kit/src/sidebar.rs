@@ -11,7 +11,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -43,8 +43,13 @@ use crate::{
 use row_interaction::RowInteraction;
 
 mod attention;
+mod digest;
 pub use attention::{
     Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
+};
+pub use digest::{
+    ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_summary,
+    next_step_control,
 };
 
 mod attention_inputs;
@@ -2469,6 +2474,16 @@ impl PublishDraft {
     }
 }
 
+/// The highest-priority Git change among a folder's descendants.
+/// Variants are ordered from lowest to highest priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FolderGitStatus {
+    Untracked,
+    /// A staged or unstaged change.
+    Modified,
+    Conflicted,
+}
+
 /// One row of the `Files` tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRow {
@@ -2476,6 +2491,8 @@ pub struct FileRow {
     pub depth: usize,
     pub directory: bool,
     pub ignored: bool,
+    /// Present for folder rows with a changed descendant in the snapshot.
+    pub folder_git_status: Option<FolderGitStatus>,
     chrome: FileRowChrome,
 }
 
@@ -2939,6 +2956,11 @@ pub struct SourceControlModel {
     /// states it; `None` for a clean worktree. A path both staged and
     /// unstaged is one changed file, not two.
     change_count_label: Option<Box<str>>,
+    /// The changes' size, for the inspector's summary.
+    totals: digest::Totals,
+    /// Each changed path's size, built the first time a summary asks which
+    /// of them a chat made.
+    changed: digest::ChangedIndex,
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,
     pub commit_changes: Option<CommitChanges>,
@@ -3029,14 +3051,51 @@ fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>) -> Vec<Fi
                 depth: entry.depth,
                 directory: entry.directory,
                 ignored: false,
+                folder_git_status: None,
                 chrome,
             }
         })
         .collect()
 }
 
-/// The Files tree's rows for one snapshot: tracked and untracked files, plus
-/// the ignored ones a Files read listed, dimmed.
+fn folder_git_statuses(status: &StatusSnapshot) -> HashMap<&Path, FolderGitStatus> {
+    let mut folders = HashMap::new();
+    for entry in &status.entries {
+        let status = match entry.area {
+            ChangeArea::Untracked => FolderGitStatus::Untracked,
+            ChangeArea::Staged | ChangeArea::Unstaged => FolderGitStatus::Modified,
+            ChangeArea::Conflict => FolderGitStatus::Conflicted,
+        };
+        // A rename changes the source folder as well as the destination.
+        let rename_source = entry
+            .old_path
+            .as_ref()
+            .filter(|_| entry.kind == ChangeKind::Renamed);
+        for path in std::iter::once(&entry.path).chain(rename_source) {
+            for folder in path
+                .as_path()
+                .ancestors()
+                .skip(1)
+                .take_while(|folder| !folder.as_os_str().is_empty())
+            {
+                match folders.entry(folder) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(status);
+                    }
+                    Entry::Occupied(mut slot) if *slot.get() < status => {
+                        slot.insert(status);
+                    }
+                    // A previous change already propagated at least this far
+                    // and gave every higher ancestor at least this status.
+                    Entry::Occupied(_) => break,
+                }
+            }
+        }
+    }
+    folders
+}
+
+/// The Files tree's rows and folder statuses built together from one snapshot.
 fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> {
     let mut paths;
     let paths = if snapshot.files.ignored.is_empty() {
@@ -3057,6 +3116,7 @@ fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> {
         .iter()
         .map(|path| path.as_path())
         .collect();
+    let folder_statuses = folder_git_statuses(&snapshot.status);
     for row in &mut files {
         row.ignored = ignored.contains(&row.path)
             || row
@@ -3067,6 +3127,9 @@ fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> {
         // A force-added file inside an ignored folder is still tracked.
         if row.ignored && !row.directory && snapshot.files.paths.binary_search(&row.path).is_ok() {
             row.ignored = false;
+        }
+        if row.directory {
+            row.folder_git_status = folder_statuses.get(row.path.as_path()).copied();
         }
     }
 
@@ -3195,6 +3258,8 @@ impl SourceControlModel {
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
             change_count_label: None,
+            totals: digest::Totals::default(),
+            changed: digest::ChangedIndex::default(),
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
@@ -3270,6 +3335,7 @@ impl SourceControlModel {
             .collect::<BTreeSet<_>>()
             .len();
         let change_count_label = (changed_paths > 0).then(|| tab_count_label(changed_paths));
+        let totals = digest::Totals::of(&groups, snapshot.status.untracked_omitted);
         let files = match tree {
             FileTree::Built => snapshot_file_rows(snapshot),
             FileTree::Deferred => Vec::new(),
@@ -3305,6 +3371,8 @@ impl SourceControlModel {
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,
             change_count_label,
+            totals,
+            changed: digest::ChangedIndex::default(),
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
@@ -7987,6 +8055,12 @@ pub fn files_filter_focus_id(key: &ActiveWorktreeKey) -> Id {
     entity_id("panel.files.query", key.worktree_id)
 }
 
+/// The publish form's remote branch field, which takes focus as the form
+/// opens.
+pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
+    entity_id("panel.publish.branch", key.worktree_id)
+}
+
 /// The pane's first row, which on macOS shares the window's top-left corner
 /// with the traffic lights: the expanded row starts after them, and the
 /// rail, too narrow for them, starts below them.
@@ -12615,6 +12689,10 @@ struct HeaderParts<'a> {
     activity: Option<&'static str>,
     title: &'a str,
     tooltip: &'a str,
+    /// Push or publish, which leads the controls where the header draws it.
+    upload: Option<Element<'a, SidebarAction>>,
+    /// Copy branch, which follows it.
+    copy_branch: Option<Element<'a, SidebarAction>>,
     controls: Vec<Element<'a, SidebarAction>>,
 }
 
@@ -12658,22 +12736,19 @@ fn source_control_header_parts<'a>(
     let scale = |button: crate::ui_controls::IconButton<'a, SidebarAction>| {
         if compact { button.compact() } else { button }
     };
-    let mut controls = Vec::with_capacity(3);
+    let mut controls = Vec::with_capacity(1);
     // Pushing belongs to the branch the header names, not to the commit box:
     // committed work is pushed from whichever Git view is open, and the
     // commit box is gone while there is nothing to commit. Files and Pull
     // requests have no place for the publish form it may open.
-    if matches!(view, PanelView::Git(_))
-        && matches!(source.data_state, SidebarDataState::Ready)
-        && let Some(upload) = upload_control(source, modal_open, compact)
-    {
-        controls.push(upload);
-    }
-    if let Some(branch) = worktree
+    let upload = (matches!(view, PanelView::Git(_))
+        && matches!(source.data_state, SidebarDataState::Ready))
+    .then(|| upload_control(source, modal_open, compact))
+    .flatten();
+    let copy_branch = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
-    {
-        controls.push(
+        .map(|branch| {
             scale(crate::ui_controls::icon_button(
                 Icon::CopyPath,
                 format!("Copy branch {branch}"),
@@ -12687,9 +12762,8 @@ fn source_control_header_parts<'a>(
                 modal_open,
             ))
             .id(entity_id("source.copy-branch", key.worktree_id))
-            .into(),
-        );
-    }
+            .into()
+        });
     match view {
         PanelView::Files => {
             controls.push(
@@ -12736,6 +12810,8 @@ fn source_control_header_parts<'a>(
         activity,
         title,
         tooltip,
+        upload,
+        copy_branch,
         controls,
     }
 }
@@ -12772,7 +12848,12 @@ fn source_control_header<'a>(
         .width(Length::Fill)
         .into(),
     ]);
-    for control in parts.controls {
+    for control in parts
+        .upload
+        .into_iter()
+        .chain(parts.copy_branch)
+        .chain(parts.controls)
+    {
         header = header.push(control);
     }
     header
@@ -12828,7 +12909,7 @@ enum PanelContent<'a> {
     /// or the shell renders the view; see `worktree_sidebar_with_body`.
     None,
     Files(FilesParts<'a>),
-    /// A Git view's rows, then the publish form when it is open.
+    /// A Git view's rows, beneath the publish form when it is open.
     Git(Element<'a, SidebarAction>),
 }
 
@@ -12838,6 +12919,7 @@ fn panel_parts<'a>(
     menus: FileMenus<'a>,
     modal_open: bool,
     view: PanelView,
+    rows: bool,
 ) -> PanelParts<'a> {
     let chrome = &source.chrome;
     let key = &source.key;
@@ -12870,7 +12952,9 @@ fn panel_parts<'a>(
                 );
             PanelContent::None
         }
+        // Rows that won't be shown aren't built.
         (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
+        (SidebarDataState::Ready, _) if !rows => PanelContent::None,
         (SidebarDataState::Ready, PanelView::Files) => {
             PanelContent::Files(files_section_parts(state, source, modal_open, menus))
         }
@@ -12883,17 +12967,18 @@ fn panel_parts<'a>(
             // The publish form is several rows tall and grows a wrapping
             // refusal, so it scrolls with the rows: pinned beside the commit
             // box it could push its own Cancel and Publish past the bottom of
-            // a short panel. The header opens it from any view, so every
-            // view shows it.
+            // a short panel. It leads them, so opening it beside a long list
+            // shows it where the list begins. The header opens it from any
+            // view, so every view shows it.
             PanelContent::Git(
                 match state
                     .publish_draft()
                     .filter(|draft| draft.key == source.key)
                 {
                     Some(publish) => widget::column::with_children(vec![
-                        body,
-                        crate::design::horizontal_rule(),
                         publish_picker(source, publish, modal_open),
+                        crate::design::horizontal_rule(),
+                        body,
                     ])
                     .spacing(space::XS)
                     .into(),
@@ -12932,7 +13017,7 @@ fn source_control_panel<'a>(
     let view = PanelView::new(panel, navigation, state).shown(source);
     let header = source_control_header(state, source, worktree, modal_open, view);
     let tabs = panel_navigation(source, modal_open, view, navigation, width);
-    let parts = panel_parts(state, source, menus, modal_open, view);
+    let parts = panel_parts(state, source, menus, modal_open, view, true);
     let notices = parts.notices.into();
     match parts.content {
         PanelContent::None => worktree_panel_chrome(header, tabs, notices, None),
@@ -12990,11 +13075,19 @@ pub struct InspectorPanel<'a> {
     /// worktree, searching files, loading commits, a mutation in progress -
     /// for the app to show as a spinner; `None` at rest.
     pub busy: Option<&'static str>,
-    /// The controls the section's header row ends with, in order: upload or
-    /// publish, copy branch, then the files filter or the tree/flat switch.
-    /// Compact icon buttons, sized for a dense header row.
+    /// Push or publish, which leads the header's controls unless a summary
+    /// beside them offers the branch's next step itself.
+    pub upload: Option<Element<'a, SidebarAction>>,
+    /// Copy branch, which follows it.
+    pub copy_branch: Option<Element<'a, SidebarAction>>,
+    /// The controls that arrange the body, which end the header's row: the
+    /// files filter or the tree/flat switch. Compact icon buttons, sized for
+    /// a dense header row.
     pub controls: Vec<Element<'a, SidebarAction>>,
-    /// Notices, then for Git the Uncommitted / Branch / History pills, the
+    /// What went wrong or needs an answer, such as a failed push, for the
+    /// app to draw above the body; `None` while there is nothing to say.
+    pub notices: Option<Element<'a, SidebarAction>>,
+    /// For Git the Uncommitted / Branch / History pills, the
     /// commit box while the Uncommitted view has something to commit, and the
     /// view's rows (and the publish form when open); for Files the filter,
     /// the file rows and their pager. Arrow keys move between its rows; a
@@ -13011,7 +13104,18 @@ pub fn git_inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, modal_open, WorktreePanel::Changes)
+    inspector_panel(model, state, modal_open, WorktreePanel::Changes, true)
+}
+
+/// The Git section as [`git_inspector_panel`] gives it while a summary folds
+/// its rows away: the header's parts and the notices, with an empty body, so
+/// a frame doesn't lay out every changed file only to hide it.
+pub fn folded_git_inspector_panel<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(model, state, modal_open, WorktreePanel::Changes, false)
 }
 
 /// The Files section of the context inspector's floating card; see
@@ -13021,7 +13125,7 @@ pub fn files_inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
 ) -> InspectorPanel<'a> {
-    inspector_panel(model, state, modal_open, WorktreePanel::Files)
+    inspector_panel(model, state, modal_open, WorktreePanel::Files, true)
 }
 
 fn inspector_panel<'a>(
@@ -13029,6 +13133,7 @@ fn inspector_panel<'a>(
     state: &'a SidebarState,
     modal_open: bool,
     panel: WorktreePanel,
+    rows: bool,
 ) -> InspectorPanel<'a> {
     let Some(source) = bound_source_control(model, state) else {
         let loading = state.active_worktree().is_some();
@@ -13039,7 +13144,10 @@ fn inspector_panel<'a>(
             } else {
                 "Loading worktree…"
             }),
+            upload: None,
+            copy_branch: None,
             controls: Vec::new(),
+            notices: None,
             // The spinner says a read is running; a caption would flash.
             body: if loading {
                 widget::Space::new().into()
@@ -13051,17 +13159,40 @@ fn inspector_panel<'a>(
     let worktree = bound_worktree(model, source);
     let view = PanelView::new(panel, PanelNavigation::GitViews, state).shown(source);
     let header = source_control_header_parts(state, source, worktree, modal_open, view, true);
-    let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view);
-    // Natural height, so nothing absent may leave a gap: the notices take
-    // room only when they say something. Each child stays in its slot, so
-    // the rows' state survives a notice coming and going.
-    let notices = parts.notices;
-    let mut body = widget::column::with_capacity(4).push(slot(parts.has_notices.then(|| {
-        widget::container(notices)
+    let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view, rows);
+    // The notices stand apart from the body, so a summary that folds the
+    // body away still shows a failed push or a refused read.
+    let notices = parts.has_notices.then(|| {
+        widget::container(parts.notices)
             .padding([0.0, 0.0, space::XS, 0.0])
             .width(Length::Fill)
             .into()
-    })));
+    });
+    let body = if rows {
+        inspector_body(source, parts.content, parts.footer, modal_open, view)
+    } else {
+        widget::Space::new().into()
+    };
+    InspectorPanel {
+        title: Some((header.title.to_owned(), header.tooltip.to_owned())),
+        busy: header.activity,
+        upload: header.upload,
+        copy_branch: header.copy_branch,
+        controls: header.controls,
+        notices,
+        body,
+    }
+}
+
+/// The inspector panel's tabs, commit box and rows.
+fn inspector_body<'a>(
+    source: &'a SourceControlModel,
+    content: PanelContent<'a>,
+    footer: Option<Element<'a, SidebarAction>>,
+    modal_open: bool,
+    view: PanelView,
+) -> Element<'a, SidebarAction> {
+    let mut body = widget::column::with_capacity(3);
     if let PanelView::Git(_) = view {
         body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
             source, modal_open, view,
@@ -13069,13 +13200,13 @@ fn inspector_panel<'a>(
     }
     // The commit box heads what it commits, so a long list of changes never
     // puts it out of reach, and it goes wherever that list goes.
-    body = body.push(slot(parts.footer.map(|commit| {
+    body = body.push(slot(footer.map(|commit| {
         widget::container(commit)
             .padding([space::XS, 0.0])
             .width(Length::Fill)
             .into()
     })));
-    body = match parts.content {
+    body = match content {
         PanelContent::None => body,
         PanelContent::Files(files) => body.push(
             widget::container(files.natural())
@@ -13084,12 +13215,7 @@ fn inspector_panel<'a>(
         ),
         PanelContent::Git(content) => body.push(content),
     };
-    InspectorPanel {
-        title: Some((header.title.to_owned(), header.tooltip.to_owned())),
-        busy: header.activity,
-        controls: header.controls,
-        body: crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open),
-    }
+    crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open)
 }
 
 /// The Git panel's Uncommitted, Branch and History views as tabs, each
