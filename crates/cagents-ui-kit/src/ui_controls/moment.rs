@@ -241,7 +241,7 @@ impl Calendar {
                     .checked_add(jiff::Span::new().days(YEAR_IMPLIED_DAYS))
                     .ok()
                     .and_then(|date| date.to_zoned(self.zone.clone()).ok())
-                    .filter(|until| until > &now);
+                    .filter(|until| *until > now);
                 let year_implied = next_year.is_some() || plain_until.is_some();
                 // Day names move on at the reader's midnight, and a date
                 // gains its year once neither keeps it plain.
