@@ -741,6 +741,17 @@ class ExtraShares(BuildHostFixture):
             self.assertTrue(at(2220, 1))
             self.assertFalse(at(2226, 1))
 
+    def test_extras_wait_while_another_host_judges_the_swap_rate(self):
+        self.write(self.proc / "vmstat", "pswpin 1\n")
+        path = self.env["CAGENTS_BUILD_JOBSERVER"] + ".memory-calm.json.lock"
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(build_host.unsettled(str(self.proc), False), "swap_unknown")
+            with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}), \
+                    unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB):
+                self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), {"swap_unknown"})
+
     def test_a_trip_holds_even_when_it_cannot_be_kept(self):
         vmstat = self.proc / "vmstat"
         self.write(vmstat, "pswpin 1\n")

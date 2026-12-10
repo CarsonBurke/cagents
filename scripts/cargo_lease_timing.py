@@ -22,8 +22,8 @@ SUMMARY_BYTES = 8 * 1024
 MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 DURATIONS = {"sync_ms", "prepare_ms", "build_ms", "probe_ms", "share_wait_ms", "combined_ms"}
 REPEATED = {"build_ms", "combined_ms", "probe_ms", "share_wait_ms", "conditional_shares"}
-CONDITIONAL_BLOCKERS = {"host_memory", "slice_memory", "pressure", "settling", "memory_unavailable",
-                        "reservation"}
+CONDITIONAL_BLOCKERS = {"host_memory", "slice_memory", "pressure", "settling", "swap_unknown",
+                        "memory_unavailable", "reservation"}
 # A build's memory forecast and the peak it reached; a hold reports its largest.
 BYTES = {"forecast_bytes", "peak_bytes"}
 RUN_MARKERS = {"run_started_ns", "run_finished_ns"}

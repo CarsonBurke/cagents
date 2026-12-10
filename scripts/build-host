@@ -395,13 +395,15 @@ def memory_blockers(peak, slice_memory, outstanding=None):
                           for name in before.keys() | after.keys())
     pressed = pressure > EXTRA_PRESSURE
     # Read on every check, so that a trip is seen while it lasts.
-    calm = not unsettled(proc, pressed)
+    held = unsettled(proc, pressed)
     return {name for name, fits in (
         ("host_memory", available >= reserved + EXTRA_FLOOR),
         ("slice_memory", current + reserved <= limit),
         ("pressure", not pressed),
-        # Pressure now is reported as itself.
-        ("settling", pressed or calm),
+        # Pressure now is reported as itself, and a host still waiting for a
+        # swap-in rate apart from one that tripped.
+        ("settling", pressed or held != "settling"),
+        ("swap_unknown", held != "swap_unknown"),
     ) if not fits}
 
 
@@ -824,9 +826,9 @@ def settle_seconds():
 
 
 def unsettled(proc, pressed):
-    """Whether extras are held off: memory pressure (`pressed`) or fast
-    swap-in now, or either within the settling time, or no recent swap-in
-    rate to judge by. Build hosts share one record, beside the jobserver's,
+    """Why extras are held off, if they are: `settling` after memory
+    pressure (`pressed`) or fast swap-in, now or within the settling time,
+    and `swap_unknown` while no recent swap-in rate can be judged; else None. Build hosts share one record, beside the jobserver's,
     of the last swap-in reading and the last trip, on the host's monotonic
     clock. A rate is judged over at least SWAP_WINDOW seconds and at most
     SWAP_STALE: a reading older than that would average a burst away, so it
@@ -837,20 +839,20 @@ def unsettled(proc, pressed):
             swapped = next(int(line.split()[1]) for line in file if line.startswith("pswpin "))
     except (OSError, StopIteration, ValueError, IndexError):
         # Without a swap reading, pressure alone decides, as before.
-        return pressed
+        return "settling" if pressed else None
     path = f"{jobserver_directory()}.memory-calm.json"
     try:
         lock = open_lock(path + ".lock", missing_ok=True)
     except (OSError, LockUnavailable):
         lock = None
     if lock is None:
-        return pressed
+        return "settling" if pressed else None
     with lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             # Another host is judging; this check waits for the next.
-            return True
+            return "swap_unknown"
         record = {}
         with contextlib.suppress(OSError, ValueError, RecursionError):
             with open(path) as source:
@@ -871,7 +873,8 @@ def unsettled(proc, pressed):
         if pressed:
             tripped = now
         record = {"at": at, "pswpin": before, "judged": judged, "tripped": tripped}
-        held = not judged or tripped is not None and now - tripped < settle_seconds()
+        held = ("settling" if pressed or tripped is not None and now - tripped < settle_seconds()
+                else None if judged else "swap_unknown")
         # A trip judged here holds whether or not it can be kept.
         with contextlib.suppress(OSError):
             with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path),
@@ -883,7 +886,7 @@ def unsettled(proc, pressed):
                 finally:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(output.name)
-        return pressed or held
+        return held
 
 
 def pending(descriptor):

@@ -883,9 +883,9 @@ reservations for other admitted builds must fit in `MemAvailable` less
 8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
 over 10 seconds) must be at most 1%. Pressure past that, or swap-in faster
 than 256 pages a second over 5 to 30 seconds, also holds extras off until
-neither has been seen for 3 minutes (`settling`), as does a swap-in reading
-older than 30 seconds, until a new one spans 5. Both memory limits leave out reclaimable
-cache: `MemAvailable` already counts it as available, and the slice's charge
+neither has been seen for 3 minutes (`settling`). A swap-in reading older
+than 30 seconds holds them too, until a new one spans 5 (`swap_unknown`).
+Both memory limits leave out reclaimable cache: `MemAvailable` already counts it as available, and the slice's charge
 counts its inactive page cache only up to what the cache trimmer below
 keeps, 3 GiB, since the trimmer drops the rest as builds need it. So
 each admitted build is credited only with the memory reclaim cannot free,
