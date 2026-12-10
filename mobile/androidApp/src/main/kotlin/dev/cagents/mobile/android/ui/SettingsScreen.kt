@@ -106,27 +106,16 @@ fun SettingsScreen(
     val keySection = remember { BringIntoViewRequester() }
     LaunchedEffect(vm) { vm.newPhoneKeys.collect { keySection.bringIntoView() } }
     val pinned by vm.pinnedFingerprints.collectAsStateWithLifecycle()
-    var host by rememberSaveable { mutableStateOf(saved.hosts.joinToString(", ")) }
-    var port by rememberSaveable { mutableStateOf(saved.port.toString()) }
-    var user by rememberSaveable { mutableStateOf(saved.user) }
-    var command by rememberSaveable { mutableStateOf(saved.command) }
-    var advanced by rememberSaveable { mutableStateOf(saved.command != ConnectionSettings.DEFAULT_COMMAND) }
+    var edited by rememberSaveable(stateSaver = ConnectionForm.Saver) { mutableStateOf(ConnectionForm.of(saved)) }
+    // Settings stays beneath pairing, so what it shows follows the computer pairing saved.
+    val form = edited.following(saved)
     val firstRun = !saved.isComplete
     val manualSetup by vm.manualSetup.collectAsStateWithLifecycle()
     // A first run leads with pairing, and a paired computer needs no fields;
     // they are for setting a computer up by hand.
     val paired = !firstRun && saved.name.isNotEmpty()
     val manual = (!firstRun && !paired) || manualSetup
-    val hosts = ConnectionSettings.parseHosts(host)
-    val draft = ConnectionSettings(
-        hosts = hosts,
-        port = port.toIntOrNull() ?: 0,
-        user = user.trim(),
-        command = command,
-        // The paired computer's name goes with its addresses.
-        name = if (hosts == saved.hosts) saved.name else "",
-    )
-    val changed = draft.copy(command = draft.command.trim()) != saved
+    val draft = form.draft
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -211,11 +200,11 @@ fun SettingsScreen(
                     }
                 }
                 OutlinedTextField(
-                    value = host,
-                    onValueChange = { host = it },
+                    value = form.host,
+                    onValueChange = { edited = form.copy(host = it) },
                     label = { Text("Address") },
                     placeholder = { Text("192.168.1.20 or workstation.local") },
-                    supportingText = if (hosts.size > 1 || saved.hosts.size > 1) {
+                    supportingText = if (draft.hosts.size > 1 || saved.hosts.size > 1) {
                         { Text("Tried in order. Separate addresses with commas.") }
                     } else {
                         null
@@ -226,27 +215,27 @@ fun SettingsScreen(
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     OutlinedTextField(
-                        value = user,
-                        onValueChange = { user = it },
+                        value = form.user,
+                        onValueChange = { edited = form.copy(user = it) },
                         label = { Text("User") },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii, imeAction = ImeAction.Next),
                         modifier = Modifier.weight(2f),
                     )
                     OutlinedTextField(
-                        value = port,
-                        onValueChange = { value -> port = value.filter(Char::isDigit).take(5) },
+                        value = form.port,
+                        onValueChange = { value -> edited = form.copy(port = value.filter(Char::isDigit).take(5)) },
                         label = { Text("Port") },
                         singleLine = true,
-                        isError = port.toIntOrNull()?.let { it !in 1..65535 } ?: true,
+                        isError = form.port.toIntOrNull()?.let { it !in 1..65535 } ?: true,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Done),
                         modifier = Modifier.weight(1f),
                     )
                 }
-                if (advanced) {
+                if (form.advanced) {
                     OutlinedTextField(
-                        value = command,
-                        onValueChange = { command = it },
+                        value = form.command,
+                        onValueChange = { edited = form.copy(command = it) },
                         label = { Text("Remote command") },
                         supportingText = { Text("Ignored when authorized_keys sets command= for this key, as recommended.") },
                         singleLine = true,
@@ -254,7 +243,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                 } else {
-                    TextButton(onClick = { advanced = true }) { Text("Advanced") }
+                    TextButton(onClick = { edited = form.copy(advanced = true) }) { Text("Advanced") }
                 }
 
                 Button(
@@ -262,13 +251,13 @@ fun SettingsScreen(
                         vm.saveSettings(draft)
                         onConnected(firstRun)
                     },
-                    enabled = draft.isComplete && (changed || firstRun),
+                    enabled = draft.isComplete && (form.changed || firstRun),
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) { Text(if (firstRun) "Connect" else "Save and reconnect") }
 
                 HorizontalDivider(Modifier.padding(vertical = 8.dp))
                 Column(Modifier.bringIntoViewRequester(keySection), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    PhoneKeySection(phoneKey, user.trim(), snackbar)
+                    PhoneKeySection(phoneKey, draft.user, snackbar)
                 }
             }
 
