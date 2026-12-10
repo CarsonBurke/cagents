@@ -30,6 +30,9 @@
 #       fails with exhausted primary quota until then; REST still answers.
 #   home/.config/fixture-forge-listing-error  What gh says on stderr as the
 #       Work board's authored listing fails; every other read still answers.
+#   home/.config/fixture-forge-browser-first-page-error  What gh says on
+#       stderr when the PR browser reads its first open or search page.
+#       Reads with a cursor still succeed.
 #   home/.config/fixture-forge-daemon-error  What gh says on stderr as every
 #       read by the daemon fails; the windows' reads still answer.
 #   home/.config/fixture-forge-discussion-error  What gh says on stderr
@@ -96,6 +99,18 @@ checks_jq='
             then del(.workflowName) + {checkSuite: (if .workflowName
                 then {workflowRun: {workflow: {name: .workflowName}}} else null end)}
             else . end))};'
+browser_jq="$checks_jq"'
+    def browser_row:
+        del(.fixtureReviewRequests, .fixtureReviewFiles, .fixtureReviewThreads)
+        | .headRepository.owner = .headRepositoryOwner
+        | .commits = {nodes: [{commit: {statusCheckRollup:
+            (if (.statusCheckRollup // [] | length) == 0 then null
+             else {state: (.statusCheckRollup | aggregate)} end)}}]}
+        | del(.statusCheckRollup);
+    def pull_request_page($from; row):
+        {nodes: (.[$from:$from + 50] | map(row)),
+         pageInfo: {hasNextPage: (length > $from + 50),
+             endCursor: (if length > $from + 50 then ($from + 50 | tostring) else null end)}};'
 pull_requests=$config/fixture-forge-prs.json
 issues=$config/fixture-forge-issues.json
 
@@ -111,6 +126,14 @@ need() {
         printf 'flag needs an argument: %s\n' "$2" >&2
         exit 1
     }
+}
+
+require_browser_first_page() {
+    browser_error=$config/fixture-forge-browser-first-page-error
+    if [ -z "$cursor" ] && [ -f "$browser_error" ]; then
+        cat -- "$browser_error" >&2
+        exit 1
+    fi
 }
 
 unsupported() {
@@ -590,7 +613,7 @@ review_not_found() {
 api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
     node= review_path= branches= numbers=
-    search_open= search_all= open_cursor= open_limit=50 all_limit=100 if_none_match=
+    search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
     while [ "$#" -gt 0 ]; do
         case $1 in
             -i | --include) include=true ;;
@@ -615,6 +638,7 @@ api() {
                     limit=*) limit=${1#limit=} ;;
                     open=*) search_open=${1#open=} ;;
                     all=*) search_all=${1#all=} ;;
+                    searchText=*) search_text=${1#searchText=} ;;
                     openLimit=*) open_limit=${1#openLimit=} ;;
                     openCursor=*) open_cursor=${1#openCursor=} ;;
                     allLimit=*) all_limit=${1#allLimit=} ;;
@@ -794,11 +818,12 @@ api() {
                 esac
                 poll=false
                 case $query in 'query CagentsReviewRequests('*) poll=true ;; esac
+                "$poll" || require_browser_first_page
                 ! "$include" || headers '200 OK' graphql
                 page=$(seeded "$owner/$name" | jq -c --argjson from "${cursor:-0}" \
-                    --argjson poll "$poll" --arg reviewer "$viewer_id" "$checks_jq"'
-                    map(select(.state == "OPEN")) as $open
-                    | {nodes: ($open[$from:$from + 50] | map(
+                    --argjson poll "$poll" --arg reviewer "$viewer_id" "$browser_jq"'
+                    map(select(.state == "OPEN"))
+                    | pull_request_page($from;
                         if $poll then
                             {number, title, url, viewerLatestReviewRequest:
                                 (if (.fixtureReviewRequests // 0) > 0 then
@@ -806,16 +831,8 @@ api() {
                                      requestedReviewer: {__typename: "User", id: $reviewer}}
                                  else null end)}
                         else
-                            del(.fixtureReviewRequests)
-                            | .headRepository.owner = .headRepositoryOwner
-                            | .commits = {nodes: [{commit: {statusCheckRollup:
-                                (if (.statusCheckRollup // [] | length) == 0 then null
-                                 else {state: (.statusCheckRollup | aggregate)} end)}}]}
-                            | del(.statusCheckRollup)
-                        end)),
-                       pageInfo: {hasNextPage: (($open | length) > $from + 50),
-                           endCursor: (if ($open | length) > $from + 50
-                               then ($from + 50 | tostring) else null end)}}')
+                            browser_row
+                        end)')
                 printf '{"data":{%s"repository":{"pullRequests":%s}}}\n' "$viewer" "$page"
                 ;;
             'query CagentsReviewRequestHistory('*)
@@ -839,9 +856,39 @@ api() {
                                  requestedReviewer: {__typename: "User", id: $reviewer}}],
                                 pageInfo: {hasPreviousPage: false, startCursor: null}}}}}}'
                 ;;
-            *'search(type:ISSUE'*)
+            *'search(type:ISSUE,query:$searchText,'*)
+                # The PR browser sends the repository and one title phrase or
+                # author as a variable. Keep the same page order as the open list.
+                require_browser_first_page
+                scope=${search_text%% *}
+                slug=${scope#repo:}
+                terms=${search_text#"$scope is:pr is:open sort:created-desc "}
+                author= title=
+                case $terms in
+                    author:*) author=${terms#author:} ;;
+                    \"*\"' in:title')
+                        title=${terms#\"}
+                        title=${title%\" in:title}
+                        ;;
+                    *) unsupported api graphql 'pull request browser search' ;;
+                esac
+                check_seed
                 ! "$include" || headers '200 OK' graphql
-                printf '%s\n' '{"data":{"search":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}'
+                seeded "$slug" | jq -c --argjson from "${cursor:-0}" --arg author "$author" \
+                    --arg title "$title" "$browser_jq"'
+                    map(select(.state == "OPEN")
+                        | select(if $author != "" then
+                            ((.author.login // "") | ascii_downcase) == ($author | ascii_downcase)
+                          else (.title | ascii_downcase | contains($title | ascii_downcase)) end))
+                    | {data: {search: pull_request_page($from; browser_row)}}'
+                ;;
+            *'pullRequest(number:$number){id number title state isDraft headRefName'*)
+                require_browser_first_page
+                check_seed
+                ! "$include" || headers '200 OK' graphql
+                seeded "$owner/$name" | jq -c --argjson number "${number:-0}" "$browser_jq"'
+                    {data: {repository: {pullRequest:
+                        (map(select(.number == $number) | browser_row) | first // null)}}}'
                 ;;
             'query CagentsPullRequestChecks('*)
                 # The Work board's further pages of a seeded rollup.

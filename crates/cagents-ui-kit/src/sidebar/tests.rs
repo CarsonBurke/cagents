@@ -4564,7 +4564,14 @@ fn navigation_rows_share_one_content_grid() {
     // the group hands it.
     let header = |compact: bool, width: f32| {
         laid_out(
-            &mut project_identity_row(&model.projects[0], false, false, compact, "", None, None),
+            &mut project_identity_row(
+                &model.projects[0],
+                false,
+                false,
+                compact,
+                "",
+                ProjectIdentityDetails::default(),
+            ),
             width,
         )
     };
@@ -4700,7 +4707,14 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
     let width = design::NAVIGATION_DEFAULT_WIDTH;
     let limits = layout::Limits::new(Size::ZERO, Size::new(width, PROJECT_HEADER_HEIGHT));
     let mut element = project_header_row(
-        project_identity_row(&model.projects[0], false, false, false, "", None, None),
+        project_identity_row(
+            &model.projects[0],
+            false,
+            false,
+            false,
+            "",
+            ProjectIdentityDetails::default(),
+        ),
         vec![
             icon_action(
                 Icon::ChannelAdd,
@@ -5122,8 +5136,8 @@ fn an_unread_count_is_one_badge_beside_any_more_urgent_mark() {
                 ..AttentionSummary::default()
             };
             urgent(&mut summary);
-            let status: RowStatus<SidebarAction> =
-                attention_status(summary).expect("unread news has an indicator");
+            let status: RowStatus<SidebarAction> = attention_status(summary, StatusTooltip::Mark)
+                .expect("unread news has an indicator");
             let width_bound = status.width_bound;
             let mut element = status.element;
             let mut tree = Tree::new(&element);
@@ -5159,6 +5173,25 @@ fn an_unread_count_is_one_badge_beside_any_more_urgent_mark() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn attention_mark_keeps_its_tooltip_only_when_the_row_does_not_describe_it() {
+    for unread in [0, 2] {
+        let summary = AttentionSummary {
+            unread,
+            waiting: 1,
+            approval: 1,
+            ..AttentionSummary::default()
+        };
+        let status = channel_status(summary, 1, None).expect("channel has an attention mark");
+        assert!(!crate::interaction::has_tooltip(&Tree::new(
+            &status.element
+        )));
+
+        let standalone = attention_indicator::<SidebarAction>(summary).expect("attention mark");
+        assert!(crate::interaction::has_tooltip(&Tree::new(&standalone)));
     }
 }
 
@@ -5198,6 +5231,9 @@ fn a_scheduled_channel_shows_its_loop_mark_below_attention() {
     let status = channel_status(quiet.attention, quiet.chats, Some(scheduled))
         .expect("a scheduled channel shows its mark");
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
+    assert!(!crate::interaction::has_tooltip(&Tree::new(
+        &status.element
+    )));
     assert!(
         channel_row_layout(&quiet, 280.0, false).badge().is_none(),
         "the loop mark takes the count's place"
@@ -5242,11 +5278,14 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
     );
     let status = worktree_status(&quiet).expect("a scheduled worktree shows its mark");
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
+    assert!(!crate::interaction::has_tooltip(&Tree::new(
+        &status.element
+    )));
     assert!(worktree_status(&WorktreeRowState::default()).is_none());
 
     assert_eq!(
         worktree_indicator(&quiet),
-        Some(WorktreeIndicator::Scheduled(scheduled))
+        Some(WorktreeIndicator::Scheduled)
     );
     let states: [(&str, fn(&mut AttentionSummary)); 7] = [
         ("unread", |summary| summary.unread = 120),
@@ -5266,7 +5305,8 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
     for (state, set) in states {
         let mut news = quiet.clone();
         set(&mut news.attention);
-        assert!(news.attention.state().is_some(), "{state}");
+        let status = worktree_status(&news).expect("worktree attention has a mark");
+        assert!(crate::interaction::has_tooltip(&Tree::new(&status.element)));
         assert_eq!(
             worktree_indicator(&news),
             Some(WorktreeIndicator::Attention(news.attention)),
@@ -5373,7 +5413,7 @@ fn a_merged_worktrees_wide_status_hides_under_its_delete() {
     let mut row_state = WorktreeRowState::default();
     row_state.attention.unread = 120;
     row_state.attention.waiting = 1;
-    let bound = attention_status::<SidebarAction>(row_state.attention)
+    let bound = worktree_status(&row_state)
         .expect("the worktree has news")
         .width_bound;
     for width in (200..=360).step_by(40) {
@@ -8981,12 +9021,10 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
         collapsed_tree.find(&selection_row_focus_id(row)).is_none(),
         "the wait must be exposed by the header while its child is unmounted"
     );
+    let collapsed_name = format!("{}, 2 worktrees", model.projects[0].chrome.open_name);
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
-        names.contains(&format!(
-            "{}, agent waiting for your input",
-            model.projects[0].chrome.open_name
-        )),
+        names.contains(&format!("{collapsed_name}, agent waiting for your input")),
         "the collapsed project button describes its waiting indicator: {names:?}"
     );
     // The working pane's own row, under In progress, draws a spinner;
@@ -9006,7 +9044,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
             &headless_renderer(),
             project_section(&model, &all, project, false)
         )
-        .contains(&model.projects[0].chrome.open_name.to_string())
+        .contains(&collapsed_name)
     );
     state.apply(&SidebarAction::ToggleProject(project));
     for compact in [false, true] {
@@ -9362,7 +9400,10 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     assert!(!draws_work_spinner(&header));
     let names = accessible_names(&headless_renderer(), header);
     assert!(
-        names.contains(&model.projects[0].chrome.open_name.to_string()),
+        names.contains(&format!(
+            "{}, 1 channel, 2 worktrees",
+            model.projects[0].chrome.open_name
+        )),
         "{names:?}"
     );
     state.apply(&SidebarAction::ToggleProject(project));
@@ -11574,7 +11615,7 @@ fn folder_root_panes_list_as_pane_rows_in_attention() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
+            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input")),
         "the collapsed header aggregates the child's outstanding wait"
     );
     assert!(
@@ -12112,7 +12153,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input")),
+            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input")),
         "collapsed header retains the existing full-project aggregate"
     );
     // The same header policy for Git is unchanged: expanded worktree rows
@@ -12121,7 +12162,7 @@ fn folder_root_attention_does_not_duplicate_children_or_change_git_headers() {
     let (rows, _) = sidebar.attention_frame();
     assert!(
         rows.iter()
-            .any(|(name, _)| name == &format!("{plain}, agent waiting for your input"))
+            .any(|(name, _)| name == &format!("{plain}, 1 channel, agent waiting for your input"))
     );
     sidebar
         .state
@@ -17009,4 +17050,18 @@ fn a_history_row_reads_its_time_again_when_it_comes_due() {
     assert_eq!(&*row.chrome.line, format!("{short} · Ada · 5 min ago"));
     row.relabel(&calendar("2026-12-09T14:02:00Z"));
     assert_eq!(&*row.chrome.line, format!("{short} · Ada · 7 min ago"));
+}
+
+#[test]
+fn a_folded_project_names_what_it_holds() {
+    let of = |channels, others| {
+        let contents = super::FoldedContents::of(channels, others, "worktree");
+        (contents.badge, contents.described)
+    };
+    assert_eq!(of(0, 1), ("1 worktree".into(), "1 worktree".into()));
+    assert_eq!(of(3, 0), ("3 channels".into(), "3 channels".into()));
+    assert_eq!(
+        of(1, 2),
+        ("3 items".into(), "1 channel, 2 worktrees".into())
+    );
 }

@@ -2,10 +2,10 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    cell::OnceCell,
     io,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 use super::super::saved;
@@ -46,6 +46,7 @@ impl saved::Fact for PermissionRecord {
     const KIND: &'static str = "antigravity-permission-modes";
     const LABEL: &'static str = "Antigravity permission mode";
     const MAX_BYTES: u64 = 256;
+    const MUTABLE: bool = true;
 
     fn validate_scope(scope: &str) -> Result<(), String> {
         validate_scope(scope)
@@ -68,12 +69,32 @@ fn validate_scope(scope: &str) -> Result<(), String> {
 pub(super) struct Records {
     root: PathBuf,
     home: PathBuf,
-    fingerprint: OnceCell<FingerprintedHome>,
+    fingerprint: AntigravityTranscriptHome,
     #[cfg(test)]
     pub(super) fail_permission_writes: std::cell::Cell<u8>,
 }
 
-#[derive(Clone)]
+/// The physical account directory pinned by an Antigravity chat's records.
+/// The roster can read the pin without touching the filesystem or the actor.
+#[derive(Clone, Default)]
+pub struct AntigravityTranscriptHome(Arc<OnceLock<FingerprintedHome>>);
+
+impl AntigravityTranscriptHome {
+    pub(in crate::chat::protocol) fn scope(&self, session: &str) -> Option<String> {
+        let mut scope = self.0.get()?.digest.clone();
+        scope.update([0]);
+        scope.update(session.as_bytes());
+        Some(format!("{:x}", scope.finalize()))
+    }
+
+    #[cfg(test)]
+    pub(in crate::chat::protocol) fn fixture(home: &Path) -> Self {
+        Self(Arc::new(OnceLock::from(
+            Records::fingerprint(home).unwrap().unwrap(),
+        )))
+    }
+}
+
 struct FingerprintedHome {
     directory: PathBuf,
     inode: u64,
@@ -97,7 +118,7 @@ impl Records {
         Some(Self {
             root,
             home: Provider::Antigravity.session_root(recipe)?,
-            fingerprint: OnceCell::new(),
+            fingerprint: AntigravityTranscriptHome::default(),
             #[cfg(test)]
             fail_permission_writes: std::cell::Cell::new(0),
         })
@@ -125,6 +146,10 @@ impl Records {
             device: metadata.dev(),
             digest: scope,
         }))
+    }
+
+    pub(super) fn pinned_home(&self) -> AntigravityTranscriptHome {
+        self.fingerprint.clone()
     }
 
     pub(super) fn scope(&self, session: &str) -> Option<String> {
@@ -180,17 +205,12 @@ impl Records {
     }
 
     fn permission_scope(&self, session: &str) -> io::Result<Option<String>> {
-        if self.fingerprint.get().is_none()
+        if self.fingerprint.0.get().is_none()
             && let Some(fingerprint) = Self::fingerprint(&self.home)?
         {
-            let _ = self.fingerprint.set(fingerprint);
+            let _ = self.fingerprint.0.set(fingerprint);
         }
-        Ok(self.fingerprint.get().map(|fingerprint| {
-            let mut scope = fingerprint.digest.clone();
-            scope.update([0]);
-            scope.update(session.as_bytes());
-            format!("{:x}", scope.finalize())
-        }))
+        Ok(self.fingerprint.scope(session))
     }
 
     pub fn save(&self, session: &str, call: &str, output: &str) {
@@ -200,7 +220,7 @@ impl Records {
         let source = uuid::Uuid::try_parse(session)
             .ok()
             .filter(|id| id.to_string() == session)
-            .zip(self.fingerprint.get())
+            .zip(self.fingerprint.0.get())
             .map(|(session, home)| saved::Source::Antigravity {
                 home: home.directory.clone(),
                 inode: home.inode,

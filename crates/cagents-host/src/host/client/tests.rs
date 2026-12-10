@@ -6563,7 +6563,10 @@ fn a_pending_answer_requires_a_negotiated_capability() {
 
 #[test]
 fn pending_requests_are_read_as_the_session_listing_is() {
-    use crate::control::{ControlClient, ControlError};
+    use crate::{
+        control::{ControlClient, ControlError},
+        terminal_ipc::{MobileWatch, read_frame},
+    };
 
     let (_, host) = panic_test_host("named-pending-requests");
     let directory = crate::fixture_tempdir().unwrap();
@@ -6573,21 +6576,35 @@ fn pending_requests_are_read_as_the_session_listing_is() {
     host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
     let connect = |client_id| {
         let (stream, peer) = UnixStream::pair().unwrap();
+        let wire = stream.try_clone().unwrap();
         let daemon_host = Arc::clone(&host);
         let daemon = thread::spawn(move || serve_fixture_user(peer, client_id, daemon_host));
         let client = ControlClient::from_stream(stream).unwrap();
         assert!(client.answers_pending());
-        (client, daemon)
+        (client, wire, daemon)
     };
 
-    // No session waits on anything.
-    let (mut client, daemon) = connect(1);
+    // Each combined read rearms the watch even when the listing is empty.
+    let (mut client, mut wire, daemon) = connect(1);
+    let topic = MobileWatch::Sessions;
+    client.watch_mobile(topic).unwrap();
+    for _ in 0..2 {
+        host.lock().unwrap().mobile_sessions_changed();
+        wire.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+        let changed: ServerEnvelope = read_frame(&mut wire).unwrap().unwrap();
+        assert_eq!(changed.request_id, None);
+        assert_eq!(changed.message, ServerMessage::MobileChanged { topic });
+        assert_eq!(
+            client.mobile_sessions_with_requests().unwrap(),
+            Some(Vec::new())
+        );
+    }
     assert_eq!(client.pending_requests().unwrap(), Some(Vec::new()));
-    drop(client);
+    drop((client, wire));
     daemon.join().unwrap();
 
     // Refused while the daemon shuts down, as the listing is.
-    let (mut client, daemon) = connect(2);
+    let (mut client, wire, daemon) = connect(2);
     host.lock().unwrap().shutting_down = true;
     let code = |result: Result<_, ControlError>| match result {
         Err(ControlError::Remote { code, .. }) => code,
@@ -6595,7 +6612,11 @@ fn pending_requests_are_read_as_the_session_listing_is() {
     };
     let refused = code(client.pending_requests().map(|_| ()));
     assert_eq!(refused, code(client.mobile_sessions().map(|_| ())));
-    drop(client);
+    assert_eq!(
+        refused,
+        code(client.mobile_sessions_with_requests().map(|_| ()))
+    );
+    drop((client, wire));
     daemon.join().unwrap();
 }
 

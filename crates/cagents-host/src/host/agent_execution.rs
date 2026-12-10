@@ -8,8 +8,8 @@ use super::{
 };
 use crate::{
     agent_execution::{
-        Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Run, Start, State,
-        Submit, Surface, Update,
+        AcceptanceError, Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin,
+        Run, Spec, Start, State, Submit, Surface, Update,
     },
     chat::{self, Command, PromptMode},
     model::{AgentId, RunId, TerminalId},
@@ -183,8 +183,139 @@ pub(super) fn submit(
     authority: &Authority,
     request: Submit,
 ) -> Result<Accepted, crate::agent_execution::AcceptanceError> {
+    if let Destination::New(spec) = &request.destination {
+        return spawn(host, authority, &request, spec, |refresh| {
+            refresh.run().map_err(AcceptanceError::from)
+        });
+    }
     // An older caller learns of a failed start from the run, as before.
     accept(host, authority, request, false).map(|(accepted, _)| accepted)
+}
+
+fn ensure_spawn_open(host: &SharedHost) -> Result<(), AcceptanceError> {
+    if mailbox::refuses_for_update(host) || mailbox::defers_for_update(host) {
+        return Err(AcceptanceError::UpdateInProgress);
+    }
+    Ok(())
+}
+
+fn spawn_spec(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    authority: &Authority,
+    spec: &Spec,
+) -> Result<(Spec, Arc<std::fs::File>), String> {
+    let mut selected = spec.clone();
+    let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
+    selected.target.repository =
+        crate::project_location::resolve(&spec.target.repository, Some(&model))?.key;
+    selected.target.directory =
+        std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
+    if !selected.target.directory.is_dir() {
+        return Err("The agent working directory is not a directory".into());
+    }
+    // Hold the directory the provider will use, after checking it belongs to
+    // this project. An agent never gives its child more permission than it has.
+    let directory = working_directory::admit(
+        &selected.target.directory,
+        &selected.target.repository,
+        &model.projects,
+    )?;
+    if let Some(ceiling) = caller_ceiling(host, authority)? {
+        selected.permission_mode =
+            Some(ceiling.child(spec.provider, spec.permission_mode.as_deref())?);
+    }
+    if let Some(crate::agent_execution::Placement::Worktree { repository, .. }) =
+        &mut selected.target.placement
+    {
+        *repository = selected.target.repository.clone();
+    }
+    Ok((selected, directory))
+}
+
+fn previous_spawn(
+    registry: &SharedRegistry,
+    origin: &Origin,
+    request: &Submit,
+) -> Result<Option<Accepted>, AcceptanceError> {
+    Ok(registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .previous_agent_acceptance(origin, request)?)
+}
+
+/// The supplied callback can release control admission for the provider read.
+/// It must return with admission held again before the request can commit.
+pub(super) fn spawn<E: From<AcceptanceError>>(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+    spec: &Spec,
+    refresh_usage: impl FnOnce(account_selection::RoutingRefresh) -> Result<(), E>,
+) -> Result<Accepted, E> {
+    let invalid = |message| E::from(AcceptanceError::Invalid(message));
+    request.validate_client().map_err(invalid)?;
+    let owner = origin(host, authority).map_err(invalid)?;
+    ensure_spawn_open(host)?;
+    let mut execution_registry = registry(host).map_err(invalid)?;
+    if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
+        return Ok(previous);
+    }
+
+    let (mut selected, directory) =
+        spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+    let recorded = working_directory::identity(&directory).map_err(invalid)?;
+    let accounts = account_selection::AccountSelection::installation().map_err(invalid)?;
+    let account = accounts.select(&selected).map_err(invalid)?;
+    let account = if let Some(refresh) = accounts.prepare_routing_refresh(host, &selected, &account)
+    {
+        refresh_usage(refresh)?;
+        // The same key may have been accepted during the read. Use its receipt
+        // before recomputing launch settings, and keep the original directory.
+        if origin(host, authority).map_err(invalid)? != owner {
+            return Err(invalid(
+                "The issuing agent changed during the usage check".into(),
+            ));
+        }
+        ensure_spawn_open(host)?;
+        execution_registry = registry(host).map_err(invalid)?;
+        if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
+            return Ok(previous);
+        }
+        let (current, current_directory) =
+            spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+        if current.target.repository != selected.target.repository
+            || current.target.directory != selected.target.directory
+            || working_directory::identity(&current_directory).map_err(invalid)? != recorded
+        {
+            return Err(invalid(
+                "The agent working directory changed during the usage check".into(),
+            ));
+        }
+        if current.permission_mode != selected.permission_mode {
+            return Err(invalid("The issuing agent's permission mode changed during the usage check. Try starting the agent again.".into()));
+        }
+        selected_account(&selected).map_err(invalid)?
+    } else {
+        account
+    };
+    selected.account = Some(account.id());
+    let accepted = execution_registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .submit_agent_with_spec(
+            &owner,
+            request,
+            Some(&selected),
+            Some(recorded),
+            None,
+            now(),
+        )?;
+    if accepted.created {
+        announce(host, &execution_registry);
+        dispatch_accepted_in_directory(host, accepted.clone(), directory).map_err(invalid)?;
+    }
+    Ok(accepted)
 }
 
 /// Gives an existing agent `request` as its next run: now, when its provider
@@ -239,15 +370,14 @@ fn accept_with_acknowledgment(
     login_retry: Option<&resume::InitialLoginRetry>,
 ) -> Result<(Accepted, Result<StartDecision, String>), crate::agent_execution::AcceptanceError> {
     request.validate_client()?;
+    let Destination::Existing(agent) = request.destination else {
+        return Err("Only an existing agent takes a follow-up prompt".into());
+    };
     let origin = origin(host, authority)?;
-    // While a confirmed update holds new turns, a prompt for an agent that
-    // exists waits for it like any queued prompt. A new agent would hold the
-    // update itself until its provider started, so it is refused, as it is
-    // once the update installs.
-    if mailbox::refuses_for_update(host)
-        || (matches!(request.destination, Destination::New(_)) && mailbox::defers_for_update(host))
-    {
-        return Err(crate::agent_execution::AcceptanceError::UpdateInProgress);
+    // While a confirmed update holds new turns, a prompt for an existing
+    // agent waits for it like any queued prompt. Once it installs, refuse it.
+    if mailbox::refuses_for_update(host) {
+        return Err(AcceptanceError::UpdateInProgress);
     }
     let registry = registry(host)?;
     let previous = {
@@ -256,9 +386,7 @@ fn accept_with_acknowledgment(
             Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
             None => store.previous_agent_acceptance(&origin, &request)?,
         };
-        if previous.is_none()
-            && let Destination::Existing(agent) = request.destination
-        {
+        if previous.is_none() {
             // Report the interruption before examining the usage limit or
             // handing pending messages to the provider.
             store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
@@ -268,86 +396,29 @@ fn accept_with_acknowledgment(
     if let Some(previous) = previous {
         // A retry can start its waiting run, but the original request alone
         // can grant a stop. Work may have advanced in the meantime.
-        let start = match &request.destination {
-            Destination::Existing(_) => start_with_interrupt(host, &previous, false),
-            Destination::New(_) => Ok((Start::Sent { resumed: false }, None)),
-        };
+        let start = start_with_interrupt(host, &previous, false);
         return Ok((previous, start));
     }
     // One reading of the agent's usage limit both refuses the follow-up and
     // decides how the messages sent before it go.
-    let limit = match &request.destination {
-        Destination::Existing(agent) => usage_limit(host, &registry, *agent)?,
-        Destination::New(_) => None,
-    };
+    let limit = usage_limit(host, &registry, agent)?;
     refuse_limited(limit.as_ref())?;
     // Earlier messages are held exactly when the follow-up is refused: a
     // limit of unknown end lets both through, in order, to test it.
     let limited = limit.is_some_and(|limit| limit.resets_at.is_some());
-    // A new agent's directory, held open from here until its provider starts
-    // in it, so the directory checked is the directory used.
-    let mut directory = None;
-    let selected = if let Destination::New(spec) = &request.destination {
-        let mut selected = spec.clone();
-        let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
-        selected.target.repository =
-            crate::project_location::resolve(&spec.target.repository, Some(&model))?.key;
-        selected.target.directory =
-            std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
-        if !selected.target.directory.is_dir() {
-            return Err("The agent working directory is not a directory".into());
-        }
-        // The working directory bounds what the provider approves and lets
-        // the child write on its own, so it must lie in the project the agent
-        // is for. The registry refuses a project that is not open; the rule
-        // says that first, rather than that the directory is outside it.
-        directory = Some(working_directory::admit(
-            &selected.target.directory,
-            &selected.target.repository,
-            &model.projects,
-        )?);
-        // An agent never gives its child more than it has itself.
-        if let Some(ceiling) = caller_ceiling(host, authority)? {
-            selected.permission_mode =
-                Some(ceiling.child(spec.provider, spec.permission_mode.as_deref())?);
-        }
-        selected.account = Some(selected_account(&selected)?.id());
-        // The registry starts an agent placed in a worktree, by this CLI or an
-        // older one, in its checkout's channel, and checks the checkout is
-        // the project's. The project is named here by its key, however the
-        // caller named it.
-        let key = selected.target.repository.clone();
-        if let Some(crate::agent_execution::Placement::Worktree { repository, .. }) =
-            &mut selected.target.placement
-        {
-            *repository = key;
-        }
-        Some(selected)
-    } else {
-        None
-    };
-    let recorded = directory
-        .as_deref()
-        .map(working_directory::identity)
-        .transpose()?;
     // Messages sent to the agent earlier go first, so its runs keep the
     // order they were accepted in. One sent meanwhile is handed over too.
     let mut attempts = 0;
     let accepted = loop {
-        if acknowledge_interrupted.is_none()
-            && let Destination::Existing(agent) = request.destination
-        {
+        if acknowledge_interrupted.is_none() {
             mailbox::hand_earlier(host, &registry, &origin, agent, limited)?;
         }
         // A conditional close holds the same gate from checking the
         // interruption through teardown. Release it before calling start.
         let accepted = {
-            let gate = match request.destination {
-                Destination::Existing(agent) if acknowledge_interrupted.is_some() => {
-                    Some(agent_gate(host, agent))
-                }
-                _ => None,
-            };
+            let gate = acknowledge_interrupted
+                .is_some()
+                .then(|| agent_gate(host, agent));
             let _guard = gate
                 .as_ref()
                 .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
@@ -362,8 +433,8 @@ fn accept_with_acknowledgment(
             store.submit_agent_with_spec(
                 &origin,
                 &request,
-                selected.as_ref(),
-                recorded,
+                None,
+                None,
                 acknowledge_interrupted,
                 now(),
             )
@@ -378,20 +449,7 @@ fn accept_with_acknowledgment(
         }
     };
     announce(host, &registry);
-    let start = match &request.destination {
-        Destination::Existing(_) => {
-            start_with_interrupt(host, &accepted, interrupt && accepted.created)
-        }
-        Destination::New(_) => {
-            match directory {
-                Some(directory) => {
-                    dispatch_accepted_in_directory(host, accepted.clone(), directory)?
-                }
-                None => dispatch_accepted(host, accepted.clone())?,
-            }
-            Ok((Start::Sent { resumed: false }, None))
-        }
-    };
+    let start = start_with_interrupt(host, &accepted, interrupt && accepted.created);
     Ok((accepted, start))
 }
 

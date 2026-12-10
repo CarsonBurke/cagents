@@ -325,6 +325,7 @@ impl Listing {
                         active_firing: None,
                         last_state: None,
                         blocked: None,
+                        visibility: automations::Visibility::Headless,
                     }]
                 } else {
                     vec![]

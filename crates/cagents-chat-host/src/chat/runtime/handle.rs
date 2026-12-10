@@ -924,6 +924,14 @@ impl Handle {
             Owner::Remote(remote) => remote.try_session_id(),
         }
     }
+    pub fn antigravity_transcript_home(
+        &self,
+    ) -> Option<&chat::protocol::AntigravityTranscriptHome> {
+        match &self.0 {
+            Owner::Local(local) => local.0.antigravity_transcript_home.as_ref(),
+            Owner::Remote(_) => None,
+        }
+    }
     pub fn is_ready(&self) -> bool {
         match &self.0 {
             Owner::Local(local) => local.is_ready(),

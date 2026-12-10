@@ -44,6 +44,7 @@ pub mod antigravity;
 mod config;
 use super::elicitation;
 mod antigravity_records;
+pub use antigravity_records::AntigravityTranscriptHome;
 mod history;
 pub mod muse;
 mod prompt;
@@ -3675,6 +3676,12 @@ impl Adapter for Acp {
                 .as_u64()
                 .and_then(|id| self.pending.get(&id))
                 .is_some_and(|request| matches!(request, Pending::ListTitle { .. }))
+    }
+
+    fn antigravity_transcript_home(&self) -> Option<AntigravityTranscriptHome> {
+        self.antigravity_records
+            .as_ref()
+            .map(|records| records.pinned_home())
     }
 
     fn antigravity_startup_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {

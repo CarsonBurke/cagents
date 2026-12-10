@@ -1,7 +1,11 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
 use super::{Command, Event, Launch};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    time::Instant,
+};
 
 pub mod acp;
 pub mod claude;
@@ -16,23 +20,44 @@ mod protobuf;
 mod saved;
 mod terminal_output;
 
+pub use acp::AntigravityTranscriptHome;
+
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
-    pub claude: std::collections::HashSet<String>,
-    pub antigravity: std::collections::HashSet<uuid::Uuid>,
-    antigravity_hosted: bool,
+    pub claude: HashSet<String>,
+    pub antigravity: HashSet<uuid::Uuid>,
+    antigravity_scope_unknown: bool,
+    antigravity_legacy_scopes: HashSet<String>,
 }
 
 impl HostedTranscriptSessions {
     pub fn include(&mut self, provider: crate::agent::Provider, id: Option<&str>) {
         match provider {
             crate::agent::Provider::Claude => self.claude.extend(id.map(str::to_owned)),
-            crate::agent::Provider::Antigravity => {
-                self.antigravity_hosted = true;
-                self.antigravity
-                    .extend(id.and_then(|id| uuid::Uuid::try_parse(id).ok()));
-            }
+            crate::agent::Provider::Antigravity => self.include_antigravity(id, None, None),
             _ => {}
+        }
+    }
+
+    pub fn include_antigravity(
+        &mut self,
+        launch: Option<&str>,
+        current: Option<&str>,
+        home: Option<&AntigravityTranscriptHome>,
+    ) {
+        // A new chat may have pinned its home before publishing a session ID.
+        self.antigravity_scope_unknown |= launch.is_none() && current.is_none();
+        for id in launch
+            .into_iter()
+            .chain(current.filter(|_| current != launch))
+        {
+            self.antigravity.extend(uuid::Uuid::try_parse(id).ok());
+            match home.and_then(|home| home.scope(id)) {
+                Some(scope) => {
+                    self.antigravity_legacy_scopes.insert(scope);
+                }
+                None => self.antigravity_scope_unknown = true,
+            }
         }
     }
 }
@@ -725,6 +750,11 @@ pub trait Adapter: Send {
     /// An enforced launch restriction the provider's mode does not report.
     /// A conversation with one cannot give a child a mode above Ask.
     fn delegation_restriction(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// A read-only view of the account directory pinned by saved transcript facts.
+    fn antigravity_transcript_home(&self) -> Option<AntigravityTranscriptHome> {
         None
     }
 

@@ -652,6 +652,7 @@ impl Cagents {
             }
         });
         if let Some(panel) = panel {
+            let inspector_width = self.pane_inspector_width(card);
             if let Some((branch, about)) = panel.title {
                 spoken = Some(format!("{title}, {branch}"));
                 title = branch.into();
@@ -676,8 +677,13 @@ impl Cagents {
             // stays, with why a branch can't be pushed. Copy branch belongs to
             // the branch the header names.
             let summary_uploads = digest.is_some()
-                && sidebar::next_step_control(&self.sidebar_model, &self.sidebar_state, false)
-                    .is_some();
+                && sidebar::next_step_control(
+                    &self.sidebar_model,
+                    &self.sidebar_state,
+                    false,
+                    inspector_width,
+                )
+                .is_some();
             let upload = panel.upload.filter(|_| !summary_uploads);
             leading.extend(
                 upload
@@ -710,7 +716,7 @@ impl Cagents {
             let inner: Element<'_, Message> = match &digest {
                 Some(digest) => widget::column::with_capacity(3)
                     .spacing(space::XS)
-                    .push(self.changes_summary(digest))
+                    .push(self.changes_summary(digest, inspector_width))
                     .push(notices)
                     .push(list)
                     .width(Length::Fill)
@@ -786,7 +792,11 @@ impl Cagents {
     /// The summary heading a chat's workspace section: pressing it shows the
     /// file list beneath, Review opens the first change in an editor pane,
     /// and the branch's push or publish follows once nothing is uncommitted.
-    fn changes_summary(&self, digest: &sidebar::ChangesDigest) -> Element<'_, Message> {
+    fn changes_summary(
+        &self,
+        digest: &sidebar::ChangesDigest,
+        inspector_width: f32,
+    ) -> Element<'_, Message> {
         let enabled = !self.modal_is_open();
         let review = digest.first.as_ref().map(|(area, path)| {
             (
@@ -800,6 +810,7 @@ impl Cagents {
         });
         sidebar::changes_summary(
             digest,
+            inspector_width,
             sidebar::SummaryActions {
                 disclosure: Some((
                     self.context_sections.changes_shown,
@@ -810,6 +821,7 @@ impl Cagents {
                     &self.sidebar_model,
                     &self.sidebar_state,
                     !enabled,
+                    inspector_width,
                 )
                 .map(|control| control.map(Message::Sidebar)),
                 enabled,

@@ -5,10 +5,10 @@ use crate::terminal_ipc::named::{
     AccountsHistory, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply,
     AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList, CandidateRevision,
     ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply,
-    ChatPendingRequests, ChatPendingRequestsReply, NamedEnvelope, Operation, PendingRequestLine,
-    PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, TerminalHookActivity,
-    WorkspaceSequence, WorkspaceSequenceReply,
+    ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    RoutingUsage, TerminalHookActivity, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -148,6 +148,57 @@ fn dispatch(
             })?;
             let history = cache.history(crate::chat::now_ms().unwrap_or_default());
             reply::<AccountsHistory>(frame, proof, history, Vec::new())
+        }
+        Some(RoutingUsage::CAPABILITY) => {
+            use crate::account::{cache::Cache, home::Homes, probe, registry::Store};
+
+            let request = payload::<RoutingUsage>(frame)?;
+            let gate = control_gate(host);
+            let shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::DeviceOperation {
+                    operation: device_service::Operation::AccountsRead,
+                },
+            )?;
+            let invalid =
+                |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+            let registry = Store::installation()
+                .ok_or_else(|| invalid("The account registry is unavailable".into()))?
+                .load()
+                .map_err(|error| invalid(error.to_string()))?;
+            if registry.is_newer() {
+                return Err(invalid(
+                    "The account registry needs a newer cagents version".into(),
+                ));
+            }
+            let account = registry
+                .accounts(Homes::installation().as_ref())
+                .into_iter()
+                .find(|account| !account.is_brokered() && account.id() == request.id)
+                .ok_or_else(|| invalid("The alternate account is no longer available".into()))?;
+            let home = account.resolved_home();
+            if (request.home.is_some() || !account.is_system()) && request.home != home {
+                return Err(invalid(
+                    "The alternate account's home changed. Refresh Accounts and try again.".into(),
+                ));
+            }
+            super::super::account_lifecycle::ensure_paths(host, home)?;
+            // The probe has its own account-home lock and launch admission.
+            // After validating the request, let shutdown and other control
+            // operations proceed while the provider reads usage.
+            drop(shared);
+            let cache = Cache::installation()
+                .ok_or_else(|| invalid("The account cache is unavailable".into()))?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| invalid(error.to_string()))?;
+            let outcome = runtime.block_on(probe::run_for_routing(account, cache));
+            let encoded =
+                serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
+            reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
         }
         Some(CandidateRevision::CAPABILITY) => {
             payload::<CandidateRevision>(frame)?;
@@ -529,32 +580,29 @@ fn dispatch(
             answered?;
             reply::<ChatAnswerPending>(frame, proof, ChatAnswerPendingReply, Vec::new())
         }
+        Some(MobileSessions::CAPABILITY) => {
+            payload::<MobileSessions>(frame)?;
+            let members = mobile_members(host, client_id, stream, Default::default())?;
+            let sessions = Some(members.into_iter().map(Into::into).collect());
+            // Check the body before the named envelope allocates its encoded
+            // payload. Check the full frame again to include its headers.
+            if !postcard::experimental::serialized_size(&sessions)
+                .is_ok_and(|size| size <= MAX_FRAME_BYTES)
+            {
+                return reply::<MobileSessions>(frame, proof, None, Vec::new());
+            }
+            let combined = reply::<MobileSessions>(frame, proof, sessions, Vec::new())?;
+            if postcard::experimental::serialized_size(&combined.0.wire())
+                .is_ok_and(|size| size <= MAX_FRAME_BYTES)
+            {
+                Ok(combined)
+            } else {
+                reply::<MobileSessions>(frame, proof, None, Vec::new())
+            }
+        }
         Some(ChatPendingRequests::CAPABILITY) => {
             let request = payload::<ChatPendingRequests>(frame)?;
-            // Read and admitted as the baseline session listing is, whose
-            // summaries keep in the daemon what the listing doesn't send.
-            let listing = ClientRequest::Agent {
-                authority: request.authority,
-                operation: crate::agent_execution::Operation::Context {
-                    scope: crate::agent_execution::directory::Scope::All,
-                    standing: false,
-                },
-            };
-            let (listed, _, _) = process_wire_request(host, client_id, listing, Some(stream), None)
-                .map_err(WireFailure::reply)?;
-            let crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Agent(
-                crate::agent_execution::Reply::Context(context),
-            )) = listed
-            else {
-                return Err(ProtocolError::new(
-                    ProtocolErrorCode::Internal,
-                    "the session listing returned an unexpected reply",
-                    false,
-                ));
-            };
-            let requests = context
-                .sessions
-                .sessions
+            let requests = mobile_members(host, client_id, stream, request.authority)?
                 .into_iter()
                 .filter_map(|member| {
                     let id = member.session.id;
@@ -668,6 +716,34 @@ fn payload<R: Operation>(frame: &NamedEnvelope) -> Result<R, ProtocolError> {
             false,
         )
     })
+}
+
+/// Use the baseline listing's admission and rearm the watch before reading.
+fn mobile_members(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    authority: crate::agent_execution::Authority,
+) -> Result<Vec<crate::agent_execution::directory::Member>, ProtocolError> {
+    let listing = ClientRequest::Agent {
+        authority,
+        operation: crate::agent_execution::Operation::Context {
+            scope: crate::agent_execution::directory::Scope::All,
+            standing: false,
+        },
+    };
+    let (listed, _, _) = process_wire_request(host, client_id, listing, Some(stream), None)
+        .map_err(WireFailure::reply)?;
+    match listed {
+        crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Agent(
+            crate::agent_execution::Reply::Context(context),
+        )) => Ok(context.sessions.sessions),
+        _ => Err(ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            "the session listing returned an unexpected reply",
+            false,
+        )),
+    }
 }
 
 fn reply<R: Operation>(

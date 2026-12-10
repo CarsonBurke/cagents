@@ -6193,6 +6193,632 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
 }
 
 #[test]
+fn automatic_send_refreshes_stale_alternates_with_the_window_unfocused() {
+    use account::schedule::{DISPLAY_STALE_AFTER, Trigger};
+
+    for (healthy, cancel) in [(true, false), (true, true), (false, false)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        let now = crate::chat::now_ms().unwrap();
+        let usage = |at| account::probe::Outcome::Answered {
+            identity: Some(account::Identity {
+                email: Some(format!("{}@example.com", uuid::Uuid::from_u128(105))),
+                ..Default::default()
+            }),
+            catalog: None,
+            snapshot: Box::new(account::codex::parse_rate_limits(
+                &serde_json::json!({"ordinaryUsageAllowed": true}),
+                at,
+            )),
+        };
+        let source = Account::system(Provider::Codex).id();
+        let old = now - DISPLAY_STALE_AFTER - 1;
+        let request = app
+            .account_ui
+            .begin_probe_for_test(&alternate, Trigger::Focus, old);
+        drop(
+            app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                request.answered(usage(old), false),
+            ))),
+        );
+        app.refresh_ui.focused = false;
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime
+            .session
+            .launch
+            .recipe
+            .environment
+            .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+        let handle = runtime.handle().unwrap().clone();
+        handle.judge_limit_for_test(Some(crate::agent_execution::directory::UsageLimit {
+            summary: "Codex usage limit reached".into(),
+            reset: None,
+            resets_at: None,
+        }));
+        Arc::make_mut(&mut runtime.snapshot).finished_at = Some(now);
+        let original = runtime.session.clone();
+        runtime.replace_draft(text_editor::Content::with_text("Keep this message"));
+        assert!(
+            app.automatic_chat_account(target, PromptMode::Send)
+                .is_none()
+        );
+
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Limit)));
+        let request = app.account_ui.pending_probe_for_test(&alternate).unwrap();
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert_eq!(request.trigger(), Trigger::Fallback);
+        assert!(app.account_ui.pending_probe_for_test(&source).is_none());
+        let receipt = Arc::clone(&app.chat_ui.routing_sends[&target].receipt);
+        assert!(
+            visible_text(&app, card)
+                .iter()
+                .any(|text| text == "Checking usage on other accounts…")
+        );
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(request.same(&app.account_ui.pending_probe_for_test(&alternate).unwrap()));
+
+        if cancel {
+            drop(app.handle_chat_ui(Action::CancelAutomaticSend(card)));
+        }
+        let outcome = if healthy {
+            usage(now)
+        } else {
+            account::probe::Outcome::Failed("Account usage did not refresh in time".into())
+        };
+        drop(
+            app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                request.answered(outcome, false),
+            ))),
+        );
+        drop(app.handle_chat_ui(Action::RoutingUsageReady(target, receipt)));
+        assert!(!app.chat_ui.routing_sends.contains_key(&target));
+        if healthy && !cancel {
+            assert!(app.chat_account_move_pending(card));
+        } else {
+            if !healthy {
+                drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+                assert!(app.account_ui.pending_probe_for_test(&alternate).is_none());
+            }
+            assert_eq!(chat_runtime(&app, card).session, original);
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim(),
+                "Keep this message"
+            );
+            assert!(!app.chat_start_pending(card));
+            assert!(chat_runtime(&app, card).commands.is_idle());
+        }
+    }
+}
+
+fn start_stale_codex_routing(
+    app: &mut Cagents,
+    card: CardId,
+    backup: &AccountId,
+) -> (Target, Arc<()>) {
+    let target = chat_runtime(app, card).target;
+    let old = crate::chat::now_ms().unwrap() - account::schedule::DISPLAY_STALE_AFTER - 1;
+    let request =
+        app.account_ui
+            .begin_probe_for_test(backup, account::schedule::Trigger::Focus, old);
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+            request.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::codex::parse_rate_limits(
+                        &serde_json::json!({"ordinaryUsageAllowed": true}),
+                        old,
+                    )),
+                },
+                false,
+            ),
+        ))),
+    );
+    report_codex_quota(app, &Account::system(Provider::Codex).id(), false);
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    (
+        target,
+        Arc::clone(&app.chat_ui.routing_sends[&target].receipt),
+    )
+}
+
+fn finish_codex_backup_probe(app: &mut Cagents, backup: &AccountId) {
+    let request = app
+        .account_ui
+        .pending_probe_for_test(backup)
+        .expect("backup probe");
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+            request.answered(
+                account::probe::Outcome::Answered {
+                    identity: None,
+                    catalog: None,
+                    snapshot: Box::new(account::codex::parse_rate_limits(
+                        &serde_json::json!({"ordinaryUsageAllowed": true}),
+                        crate::chat::now_ms().unwrap(),
+                    )),
+                },
+                false,
+            ),
+        ))),
+    );
+}
+
+#[test]
+fn automatic_usage_check_refuses_a_draft_permission_refresh_after_send() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let provider = Provider::Antigravity;
+    let backup = app.account_ui.add_managed_fixture(provider, 105);
+    let card = draft_chat_for_provider(&mut app, provider);
+    let target = chat_runtime(&app, card).target;
+    write(&mut app, card, "Send with the permission mode shown");
+    let attachment = Attachment::file("retained.png");
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime.attachments.push(attachment.clone());
+    let read = 77;
+    runtime.draft_permission.select(
+        provider,
+        &runtime.session.launch.recipe,
+        Some(ANTIGRAVITY_ASK.into()),
+    );
+    runtime.draft_permission.pending = Some(read);
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(ANTIGRAVITY_ASK.into());
+    let source = runtime.session.clone();
+    let revision = runtime.revision;
+    let now = crate::chat::now_ms().unwrap();
+    let outcome = |status, at| {
+        let mut snapshot = account::UsageSnapshot::state(status, "", at);
+        snapshot.ordinary_usage_allowed = Some(status == account::UsageStatus::Ok);
+        account::probe::Outcome::Answered {
+            identity: None,
+            catalog: None,
+            snapshot: Box::new(snapshot),
+        }
+    };
+    for (id, status, at) in [
+        (
+            Account::system(provider).id(),
+            account::UsageStatus::NeedsLogin,
+            now,
+        ),
+        (
+            backup.clone(),
+            account::UsageStatus::Ok,
+            now - account::schedule::DISPLAY_STALE_AFTER - 1,
+        ),
+    ] {
+        let ticket =
+            app.account_ui
+                .begin_probe_for_test(&id, account::schedule::Trigger::Focus, at);
+        drop(
+            app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                ticket.answered(outcome(status, at), false),
+            ))),
+        );
+    }
+    drop(
+        app.update(Message::ChatUi(Action::SubmitDraftWithPermission(
+            target,
+            PromptMode::Send,
+            ANTIGRAVITY_ASK.into(),
+            false,
+        ))),
+    );
+    let receipt = Arc::clone(&app.chat_ui.routing_sends[&target].receipt);
+
+    drop(app.update(Message::ChatUi(Action::DraftPermissionResolved(
+        target,
+        read,
+        Some(chat::ANTIGRAVITY_BYPASS.into()).into(),
+    ))));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.chosen_permission_mode(),
+        Some(chat::ANTIGRAVITY_BYPASS)
+    );
+    assert_eq!(runtime.revision, revision);
+    let ticket = app.account_ui.pending_probe_for_test(&backup).unwrap();
+    drop(
+        app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+            ticket.answered(outcome(account::UsageStatus::Ok, now), false),
+        ))),
+    );
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.session, source);
+    assert_eq!(
+        runtime.composer.text().trim(),
+        "Send with the permission mode shown"
+    );
+    assert_eq!(runtime.attachments, [attachment]);
+    assert!(
+        runtime
+            .composer_note()
+            .is_some_and(|note| note.contains("permission mode changed"))
+    );
+}
+
+#[test]
+fn automatic_usage_check_starts_on_the_first_healthy_backup_while_a_later_probe_stalls() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let first = app.account_ui.add_managed_fixture(Provider::Codex, 106);
+    let later = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    write(&mut app, card, "Send on the first available account");
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &first);
+    assert!(app.account_ui.pending_probe_for_test(&later).is_some());
+    finish_codex_backup_probe(&mut app, &first);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(
+        target,
+        receipt.clone(),
+    ))));
+
+    let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+    assert_eq!(
+        app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
+        Some(first)
+    );
+    let attempt = checkpoint.attempt;
+    finish_codex_backup_probe(&mut app, &later);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+    assert_eq!(app.chat_ui.draft_checkpoints[&card].attempt, attempt);
+}
+
+#[test]
+fn automatic_usage_check_refuses_model_or_effort_changes_after_send() {
+    for changed_model in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "Keep this draft with its launch choices");
+        let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        let runtime = chat_runtime_mut(&mut app, card);
+        let refreshed = Arc::make_mut(&mut runtime.snapshot);
+        if changed_model {
+            refreshed.selected_model = Some("refreshed-model".into());
+        } else {
+            refreshed.reasoning = Some("refreshed-effort".into());
+        }
+        finish_codex_backup_probe(&mut app, &backup);
+        drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+
+        assert!(!app.chat_start_pending(card));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "Keep this draft with its launch choices"
+        );
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.contains("launch settings changed"))
+        );
+    }
+}
+
+#[test]
+fn automatic_usage_check_gives_earlier_backups_one_brief_chance() {
+    for first_stalls in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        let first = app.account_ui.add_managed_fixture(Provider::Codex, 106);
+        let later = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "Send on a healthy backup");
+        let (target, receipt) = start_stale_codex_routing(&mut app, card, &first);
+
+        finish_codex_backup_probe(&mut app, &later);
+        drop(app.update(Message::ChatUi(Action::RoutingUsageReady(
+            target,
+            receipt.clone(),
+        ))));
+        assert!(!app.chat_start_pending(card));
+        let send = app.chat_ui.routing_sends.get_mut(&target).unwrap();
+        assert!(send.priority_deadline.is_some());
+        let expected = if first_stalls {
+            send.priority_deadline = Some(Instant::now());
+            later
+        } else {
+            finish_codex_backup_probe(&mut app, &first);
+            first
+        };
+        drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+        let checkpoint = &app.chat_ui.draft_checkpoints[&card];
+        assert_eq!(
+            app.chat_account(Provider::Codex, &checkpoint.candidate.launch.recipe),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn automatic_usage_check_explains_how_to_send_after_the_primary_refills() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    write(&mut app, card, "Keep this draft on the original account");
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+    report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
+    finish_codex_backup_probe(&mut app, &backup);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+
+    assert!(!app.chat_start_pending(card));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(
+        runtime.composer.text().trim(),
+        "Keep this draft on the original account"
+    );
+    assert_eq!(
+        runtime.composer_note(),
+        Some(
+            "The original account has usage available again. Your message is kept. Press Send to use that account."
+        ),
+    );
+}
+
+#[test]
+fn automatic_first_send_refuses_a_different_inherited_permission_mode_on_the_backup() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let card = draft_chat(&mut app);
+    write(&mut app, card, "Use the permission mode I saw");
+    let runtime = chat_runtime_mut(&mut app, card);
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("readOnly".into());
+    assert!(matches!(
+        recipe_permission_mode(&runtime.session.launch.recipe, Provider::Codex),
+        PermissionPreview::ReadConfig
+    ));
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+    finish_codex_backup_probe(&mut app, &backup);
+    let save = app.handle_chat_ui(Action::RoutingUsageReady(target, receipt));
+    let (target, attempt, result) = super::first_start_checkpoint_tests::checkpoint(save);
+    assert!(result.is_ok());
+    drop(app.update(Message::ChatUi(Action::DraftStartCheckpointed(
+        target, attempt, result,
+    ))));
+    let start = chat_runtime_attempt(&app, card);
+    let handle = fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot {
+        ready: true,
+        permission_mode: Some("yolo".into()),
+        ..Snapshot::default()
+    });
+    answer_start(&mut app, start, Ok(handle));
+    let current = chat_runtime(&app, card).target;
+    drop(app.dispatch_queued(current));
+
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.is_draft());
+    assert!(runtime.commands.is_idle());
+    assert_eq!(
+        runtime.composer.text().trim(),
+        "Use the permission mode I saw"
+    );
+    assert!(
+        runtime
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("different permission mode"))
+    );
+}
+
+#[test]
+fn automatic_first_send_can_be_cancelled_on_either_side_of_the_checkpoint_reply() {
+    for (checkpoint_answered, provider_started) in [(false, false), (true, false), (true, true)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "Keep this first message");
+        let source = chat_runtime(&app, card).session.clone();
+        let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        finish_codex_backup_probe(&mut app, &backup);
+
+        let save = app.handle_chat_ui(Action::RoutingUsageReady(target, receipt));
+        let (target, attempt, result) = super::first_start_checkpoint_tests::checkpoint(save);
+        assert!(result.is_ok());
+        assert!(app.chat_composer_read_only(card));
+        assert!(
+            visible_text(&app, card)
+                .iter()
+                .any(|text| text == "Preparing to send on another account…")
+        );
+        let checkpoint = Message::ChatUi(Action::DraftStartCheckpointed(target, attempt, result));
+        if checkpoint_answered {
+            drop(app.update(checkpoint));
+            assert!(chat_runtime(&app, card).queued.is_some());
+            if provider_started {
+                let started = app.chat_ui.phases[&card].target();
+                let handle = fixture_handle(&app, card, None);
+                handle.replace_snapshot_for_test(Snapshot::default());
+                answer_start(&mut app, started, Ok(handle));
+                assert!(!chat_runtime(&app, card).is_draft());
+            }
+            drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+        } else {
+            drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
+            drop(app.update(checkpoint));
+        }
+
+        assert!(!app.chat_start_pending(card));
+        assert!(!app.chat_composer_read_only(card));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim(), "Keep this first message");
+        assert!(runtime.queued.is_none());
+        assert!(runtime.commands.is_idle());
+        if checkpoint_answered {
+            assert_eq!(
+                app.chat_account(Provider::Codex, &runtime.session.launch.recipe),
+                Some(backup),
+            );
+            assert!(runtime.composer_note().is_some_and(|note| {
+                note.starts_with("Your message wasn’t sent. This conversation already moved to ")
+            }));
+        } else {
+            assert_eq!(runtime.session, source);
+            let writer = app.session.as_ref().unwrap();
+            writer.flush(Duration::from_secs(5)).unwrap();
+            let stored = writer
+                .operation_store()
+                .load_card(card, None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.kind, CardKind::Chat(source));
+        }
+    }
+}
+
+#[test]
+fn automatic_usage_reply_cannot_send_through_a_parked_codex_chat() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    let runtime = chat_runtime_mut(&mut app, card);
+    runtime
+        .session
+        .launch
+        .recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    runtime.replace_draft(text_editor::Content::with_text(
+        "Keep the draft behind Terminal",
+    ));
+    let source = runtime.session.clone();
+    app.replace_chat_conversation(card, source);
+    let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+
+    let runtime = chat_runtime(&app, card);
+    let mut terminal = return_terminal(&runtime.session).unwrap();
+    let proof = runtime.handle().unwrap().proof().unwrap();
+    terminal.continuity = TerminalContinuity::Live {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    drop(app.update(Message::ChatUi(Action::Switch(card))));
+    let returning = app.chat_ui.phases[&card].target();
+    assert!(matches!(app.chat_ui.phases[&card], Phase::Returning { .. }));
+    drop(app.update(Message::ChatUi(Action::HandoffFinished(
+        returning,
+        Ok(terminal),
+    ))));
+    assert!(app.chat_has_parked_runtime(card));
+    finish_codex_backup_probe(&mut app, &backup);
+    drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+
+    assert!(!app.chat_ui.routing_sends.contains_key(&target));
+    assert!(!app.chat_start_pending(card));
+    let parked = &app.chat_ui.parked[&card];
+    assert!(parked.commands.is_idle());
+    assert_eq!(
+        parked.composer.text().trim(),
+        "Keep the draft behind Terminal"
+    );
+}
+
+#[test]
+fn automatic_usage_timeout_keeps_the_draft_even_if_the_primary_has_reset() {
+    for reply_after_deadline in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime
+            .session
+            .launch
+            .recipe
+            .environment
+            .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+        runtime.replace_draft(text_editor::Content::with_text(
+            "Retry this after quota resets",
+        ));
+        let target = runtime.target;
+        let (_, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        let source = Account::system(Provider::Codex).id();
+        report_codex_quota(&mut app, &source, true);
+        assert!(
+            app.automatic_chat_source(target, PromptMode::Send)
+                .is_none()
+        );
+
+        if reply_after_deadline {
+            app.chat_ui.routing_sends.get_mut(&target).unwrap().deadline = Instant::now();
+            finish_codex_backup_probe(&mut app, &backup);
+            drop(app.update(Message::ChatUi(Action::RoutingUsageReady(target, receipt))));
+        } else {
+            drop(app.update(Message::ChatUi(Action::RoutingUsageTimedOut(
+                target, receipt,
+            ))));
+        }
+
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "Retry this after quota resets"
+        );
+        assert_eq!(
+            runtime.composer_note(),
+            Some("The usage check timed out. Your message is kept.")
+        );
+        assert!(!app.chat_ui.routing_sends.contains_key(&target));
+    }
+}
+
+#[test]
+fn automatic_usage_check_always_settles_behind_the_device_picker() {
+    for timeout in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let backup = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "Keep the draft behind the picker");
+        let (target, receipt) = start_stale_codex_routing(&mut app, card, &backup);
+        app.device_ui.open = true;
+        assert!(app.modal_is_open());
+
+        let action = if timeout {
+            Action::RoutingUsageTimedOut(target, receipt)
+        } else {
+            finish_codex_backup_probe(&mut app, &backup);
+            Action::RoutingUsageReady(target, receipt)
+        };
+        drop(app.update(Message::ChatUi(action)));
+        app.device_ui.open = false;
+
+        assert!(!app.chat_composer_read_only(card));
+        assert!(!app.chat_start_pending(card));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "Keep the draft behind the picker"
+        );
+        assert!(runtime.queued.is_none());
+        assert_eq!(
+            runtime.composer_note(),
+            Some(if timeout {
+                "The usage check timed out. Your message is kept."
+            } else {
+                DIALOG_OPEN_REFUSAL
+            })
+        );
+    }
+}
+
+#[test]
 fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
     for (provider, mode, bindable) in [
         (Provider::Antigravity, "plan", true),
@@ -7040,6 +7666,65 @@ fn a_failed_automatic_switch_that_was_not_busy_still_offers_account_recovery() {
     retired(&mut app, card);
 }
 
+#[test]
+fn automatic_live_switch_keeps_the_message_if_the_backup_reports_different_settings() {
+    for (permissions, model, reasoning, notice) in [
+        ("yolo", "gpt-a", "high", "Review the permission mode"),
+        (
+            "readOnly",
+            "gpt-b",
+            "high",
+            "Review the model and reasoning effort",
+        ),
+        (
+            "readOnly",
+            "gpt-a",
+            "low",
+            "Review the model and reasoning effort",
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        open_session(&mut app, directory.path());
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        let runtime = chat_runtime_mut(&mut app, card);
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.permission_mode = Some("readOnly".into());
+        snapshot.selected_model = Some("gpt-a".into());
+        snapshot.reasoning = Some("high".into());
+        app.persist();
+        flush_session(&app);
+
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let switch = chat_runtime_attempt(&app, card);
+        let handle = fixture_handle(&app, card, Some(KNOWN_THREAD));
+        let replacement = handle.session();
+        handle.replace_snapshot_for_test(Snapshot {
+            session_id: Some(KNOWN_THREAD.into()),
+            ready: true,
+            permission_mode: Some(permissions.into()),
+            selected_model: Some(model.into()),
+            reasoning: Some(reasoning.into()),
+            ..Snapshot::default()
+        });
+        let task = app.update(Message::ChatUi(Action::Ready(
+            switch,
+            Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+        )));
+        drop(app.update(account_commit_reply(task)));
+
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.session, replacement);
+        assert_eq!(runtime.composer.text().trim(), "Keep this message");
+        assert!(runtime.commands.is_idle());
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.starts_with(notice))
+        );
+    }
+}
+
 /// The cancel of the send waiting at `card` for its automatic account
 /// switch.
 fn automatic_send_cancel(app: &Cagents, card: CardId) -> chat::client::SwitchCancel {
@@ -7270,10 +7955,8 @@ fn a_send_cancelled_after_its_switch_went_ahead_keeps_the_move_and_the_message()
         assert_eq!(
             runtime.composer_note(),
             Some(
-                format!(
-                    "Your message wasn’t sent, but this conversation had already moved to {moved_to}."
-                )
-                .as_str()
+                format!("Your message wasn’t sent. This conversation already moved to {moved_to}.")
+                    .as_str()
             )
         );
         assert_eq!(runtime.composer.text().trim(), "Keep this message");

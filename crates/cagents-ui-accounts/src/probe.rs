@@ -401,7 +401,8 @@ impl ProbeOwner {
             } else {
                 None
             },
-            record_finished_login: std::mem::take(&mut self.record_finished_login),
+            record_finished_login: trigger != Trigger::Fallback
+                && std::mem::take(&mut self.record_finished_login),
         }));
         self.schedule.start(trigger, now);
         self.pending = Some(Pending {

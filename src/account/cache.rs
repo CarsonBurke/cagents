@@ -84,6 +84,10 @@ pub struct RoutingEntry {
 }
 
 impl RoutingEntry {
+    pub fn snapshot(&self) -> &super::UsageSnapshot {
+        &self.entry.snapshot
+    }
+
     pub(super) fn antigravity_quota(
         &self,
         account: &super::Account,
@@ -591,7 +595,60 @@ pub struct Cache {
 /// Keeps the logical account and its provider home reserved until publication.
 pub(super) struct ProbeLock {
     _account: crate::instance::OwnedLock,
-    _home: Option<crate::instance::OwnedLock>,
+    home: Option<crate::instance::OwnedLock>,
+}
+
+impl ProbeLock {
+    /// Record admission before launching, under the lock shared by all readers.
+    /// A timed-out reader still spends its attempt, including across windows.
+    pub(super) fn admit_routing_read(&self, now: u64) -> io::Result<bool> {
+        use std::os::unix::fs::FileExt;
+
+        // Routing probes require the physical-home lock even if the logical
+        // account has never had another registration.
+        let file = self.routing_state()?;
+        let mut bytes = [0; 12];
+        let failures = match file.read_exact_at(&mut bytes, 0) {
+            Ok(()) => {
+                let deadline = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                if deadline > now
+                    && deadline <= now.saturating_add(super::schedule::BACKOFF_MAX + CLOCK_SLACK)
+                {
+                    return Ok(false);
+                }
+                if deadline <= now && now - deadline <= super::schedule::BACKOFF_MAX {
+                    u32::from_le_bytes(bytes[8..].try_into().unwrap())
+                } else {
+                    0
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => 0,
+            Err(error) => return Err(error),
+        };
+        // Incomplete reads, including cancellations, spend the attempt.
+        self.write_routing_retry(now, failures.saturating_add(1))?;
+        Ok(true)
+    }
+
+    pub(super) fn routing_answered(&self, now: u64) -> io::Result<()> {
+        self.write_routing_retry(now, 0)
+    }
+
+    fn routing_state(&self) -> io::Result<&crate::instance::OwnedLock> {
+        self.home
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Account home lock is unavailable"))
+    }
+
+    fn write_routing_retry(&self, now: u64, failures: u32) -> io::Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        let mut bytes = [0; 12];
+        let deadline = now.saturating_add(super::schedule::backoff(failures.max(1)));
+        bytes[..8].copy_from_slice(&deadline.to_le_bytes());
+        bytes[8..].copy_from_slice(&failures.to_le_bytes());
+        self.routing_state()?.write_all_at(&bytes, 0)
+    }
 }
 
 impl Cache {
@@ -1217,7 +1274,7 @@ impl Cache {
         };
         Ok(Some(ProbeLock {
             _account: account,
-            _home: home,
+            home,
         }))
     }
 

@@ -3,9 +3,10 @@ use crate::fs_safety::{self, ResolveError, Root};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::{CString, OsStr},
-    fs::Metadata,
-    io::{self, Read, Write},
+    collections::HashMap,
+    ffi::{CString, OsStr, OsString},
+    fs::{File, Metadata},
+    io::{self, Read, Seek, Write},
     os::{
         fd::{AsFd, AsRawFd},
         unix::fs::MetadataExt,
@@ -31,6 +32,7 @@ pub(super) trait Fact: Serialize + DeserializeOwned {
     const KIND: &'static str;
     const LABEL: &'static str;
     const MAX_BYTES: u64 = 16 * 1024;
+    const MUTABLE: bool = false;
     fn validate_scope(scope: &str) -> Result<(), String>;
     fn identity(&self) -> String;
 }
@@ -154,9 +156,12 @@ fn lock_name(session: &str) -> String {
     format!("{:02x}", Sha256::digest(session.as_bytes())[0] % 64)
 }
 
+type AbandonedLinks = HashMap<(u64, u64), OsString>;
+
 struct Scope {
     directory: Root,
     lock: Option<crate::instance::OwnedLock>,
+    abandoned_links: Option<AbandonedLinks>,
 }
 
 impl Scope {
@@ -189,7 +194,30 @@ impl Scope {
         }
         .map_err(io_error)?;
         require_owned(&directory)?;
-        Ok(Self { directory, lock })
+        Ok(Self {
+            directory,
+            lock,
+            abandoned_links: None,
+        })
+    }
+
+    fn read<T: Fact>(&mut self, name: &OsStr) -> io::Result<T> {
+        let (file, repaired) =
+            open_fact_record::<T>(&self.directory, name, &mut self.abandoned_links, || {
+                let lock = self.lock.take().ok_or_else(unsafe_record)?;
+                // flock conversion is not atomic. Drop the shared lock
+                // before waiting, and re-open the record under the new lock.
+                lock.unlock()?;
+                self.lock = Some(crate::instance::owned_file_lock(
+                    lock.into_file(),
+                    libc::LOCK_EX,
+                )?);
+                Ok(())
+            })?;
+        if repaired {
+            fs_safety::sync_directory(&self.directory)?;
+        }
+        read_fact(name, file)
     }
 }
 
@@ -198,10 +226,19 @@ fn same_inode(left: &Metadata, right: &Metadata) -> bool {
 }
 
 fn private_file(metadata: &Metadata) -> bool {
+    metadata.nlink() == 1 && owned_private_file(metadata)
+}
+
+fn owned_private_file(metadata: &Metadata) -> bool {
     metadata.is_file()
         && metadata.uid() == crate::daemon::current_uid()
-        && metadata.nlink() == 1
         && metadata.mode() & 0o077 == 0
+}
+
+fn legacy_temp_name(name: &OsStr) -> bool {
+    name.as_encoded_bytes()
+        .strip_prefix(b".tmp")
+        .is_some_and(|suffix| suffix.len() == 6 && suffix.iter().all(u8::is_ascii_alphanumeric))
 }
 
 fn oversized<T: Fact>() -> io::Error {
@@ -297,9 +334,9 @@ fn save_with_sync<T: Fact>(
         Err(error) => return Err(io_error(error)),
     };
     let mut sync_publication = |directory: &Root| {
-        // Reject anything that replay could not open, including the two-link
-        // state an older writer can leave during publication.
-        open_private_record(directory, name)?;
+        // The session lock is exclusive and this callback flushes the
+        // directory whether publication succeeded or needed link recovery.
+        open_fact_record::<T>(directory, name, &mut None, || Ok(()))?;
         sync(directory)
     };
     if existing || !publish_with_time(directory, name, &bytes, false, None, &mut sync_publication)?
@@ -539,7 +576,7 @@ fn link_new(directory: &Root, temporary: &OsStr, name: &OsStr) -> io::Result<()>
 
 pub(super) fn load<T: Fact>(root: &Path, session: &str) -> io::Result<Vec<T>> {
     T::validate_scope(session).map_err(io::Error::other)?;
-    let scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_SH) {
+    let mut scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_SH) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         result => result?,
     };
@@ -555,7 +592,7 @@ pub(super) fn load<T: Fact>(root: &Path, session: &str) -> io::Result<Vec<T>> {
         if Path::new(&name).extension() != Some(OsStr::new("json")) {
             continue;
         }
-        match read::<T>(directory, &name) {
+        match scope.read::<T>(&name) {
             Ok(fact) => facts.push(fact),
             Err(error) => tracing::warn!(%error, "Cannot read a saved {}", T::LABEL),
         }
@@ -568,11 +605,11 @@ pub(super) fn load<T: Fact>(root: &Path, session: &str) -> io::Result<Vec<T>> {
 
 pub(super) fn find<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<Option<T>> {
     T::validate_scope(session).map_err(io::Error::other)?;
-    let scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_SH) {
+    let mut scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_SH) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    match read(&scope.directory, OsStr::new(&file_name(identity))) {
+    match scope.read(OsStr::new(&file_name(identity))) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Ok(fact) => {
             renew_loaded::<T>(&scope);
@@ -582,8 +619,8 @@ pub(super) fn find<T: Fact>(root: &Path, session: &str, identity: &str) -> io::R
     }
 }
 
-fn read<T: Fact>(directory: &Root, name: &OsStr) -> io::Result<T> {
-    let bytes = read_bytes(directory, name, T::MAX_BYTES)?;
+fn read_fact<T: Fact>(name: &OsStr, file: impl Read) -> io::Result<T> {
+    let bytes = bounded_bytes(file, T::MAX_BYTES)?;
     if bytes.len() as u64 > T::MAX_BYTES {
         return Err(oversized::<T>());
     }
@@ -597,22 +634,97 @@ fn read<T: Fact>(directory: &Root, name: &OsStr) -> io::Result<T> {
     Ok(fact)
 }
 
-fn open_private_record(directory: &Root, name: &OsStr) -> io::Result<std::fs::File> {
+fn unsafe_record() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Expected a singly linked private file",
+    )
+}
+
+fn open_fact_record<T: Fact>(
+    directory: &Root,
+    name: &OsStr,
+    abandoned_links: &mut Option<AbandonedLinks>,
+    lock_for_repair: impl FnOnce() -> io::Result<()>,
+) -> io::Result<(File, bool)> {
+    let open = || fs_safety::open_beneath(directory, Path::new(name)).map_err(io_error);
+    let file = open()?;
+    let metadata = file.metadata()?;
+    if private_file(&metadata) {
+        return Ok((file, false));
+    }
+    if T::MUTABLE || metadata.nlink() != 2 || !owned_private_file(&metadata) {
+        return Err(unsafe_record());
+    }
+
+    if abandoned_links.is_none() {
+        lock_for_repair()?;
+        *abandoned_links = Some(find_abandoned_links(directory)?);
+    }
+    let mut file = open()?;
+    let metadata = file.metadata()?;
+    if private_file(&metadata) {
+        // Another reader or saver repaired the record while we waited.
+        return Ok((file, false));
+    }
+    if metadata.nlink() != 2 || !owned_private_file(&metadata) {
+        return Err(unsafe_record());
+    }
+
+    let is_alias = |entry: &OsStr| {
+        fs_safety::metadata_beneath(directory, Path::new(entry))
+            .is_ok_and(|named| named.nlink() == 2 && same_inode(&metadata, &named))
+    };
+    let temporary = abandoned_links
+        .as_ref()
+        .and_then(|links| links.get(&(metadata.dev(), metadata.ino())))
+        .ok_or_else(unsafe_record)?;
+
+    // A recognized name is only evidence of an interrupted publication if
+    // the inode contains a valid fact for the final name.
+    read_fact::<T>(name, &mut file)?;
+    file.rewind()?;
+    if !is_alias(name) || !is_alias(temporary) {
+        return Err(unsafe_record());
+    }
+    fs_safety::unlink_within(directory, temporary).map_err(io_error)?;
+    if !private_file(&file.metadata()?) {
+        return Err(unsafe_record());
+    }
+    Ok((file, true))
+}
+
+fn find_abandoned_links(directory: &Root) -> io::Result<AbandonedLinks> {
+    // Use the same entry budget as replay. Index temporary names once while
+    // we hold the exclusive session lock, even if several facts need repair.
+    let (entries, _) =
+        fs_safety::first_entries_within(directory, 2 * MAX_FACTS).map_err(io_error)?;
+    Ok(entries
+        .into_iter()
+        .filter(|name| fs_safety::is_temporary_name(name) || legacy_temp_name(name))
+        .filter_map(|name| {
+            let metadata = fs_safety::metadata_beneath(directory, Path::new(&name)).ok()?;
+            (metadata.nlink() == 2 && owned_private_file(&metadata))
+                .then(|| ((metadata.dev(), metadata.ino()), name))
+        })
+        .collect())
+}
+
+fn open_private_record(directory: &Root, name: &OsStr) -> io::Result<File> {
     let file = fs_safety::open_beneath(directory, Path::new(name)).map_err(io_error)?;
     if !private_file(&file.metadata()?) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Expected a singly linked private file",
-        ));
+        return Err(unsafe_record());
     }
     Ok(file)
 }
 
 fn read_bytes(directory: &Root, name: &OsStr, limit: u64) -> io::Result<Vec<u8>> {
+    bounded_bytes(open_private_record(directory, name)?, limit)
+}
+
+fn bounded_bytes(file: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_private_record(directory, name)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -771,7 +883,11 @@ mod tests {
         for value in [1, 2] {
             let error = save_with_sync(&root, "session", &Record(value), None, |directory| {
                 assert_eq!(directory.path(), leaf);
-                assert_eq!(read::<Record>(directory, OsStr::new(&name))?, Record(1));
+                let name = OsStr::new(&name);
+                assert_eq!(
+                    read_fact::<Record>(name, open_private_record(directory, name)?)?,
+                    Record(1)
+                );
                 Err(io::Error::other("publication sync failed"))
             })
             .unwrap_err();
@@ -782,22 +898,130 @@ mod tests {
         assert_eq!(load::<Record>(&root, "session").unwrap(), [Record(1)]);
     }
 
+    fn interrupted_publication(root: &Path) -> (PathBuf, PathBuf) {
+        let scope = Scope::open(root, Record::KIND, "session", true, libc::LOCK_EX).unwrap();
+        let (mut file, temporary) =
+            fs_safety::create_temporary_in(&scope.directory, 0o600).unwrap();
+        file.write_all(&fact_bytes(&Record(1)).unwrap()).unwrap();
+        file.sync_all().unwrap();
+        let name = file_name("record");
+        link_new(&scope.directory, &temporary, OsStr::new(&name)).unwrap();
+        (
+            scope.directory.path().join(name),
+            scope.directory.path().join(temporary),
+        )
+    }
+
+    #[test]
+    fn replay_repairs_interrupted_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fact, abandoned) = interrupted_publication(temp.path());
+        let decoy = fact.with_file_name(".tmpAbc123");
+        fs::copy(&abandoned, &decoy).unwrap();
+
+        assert_eq!(load::<Record>(temp.path(), "session").unwrap(), [Record(1)]);
+        assert_eq!(fs::metadata(&fact).unwrap().nlink(), 1);
+        assert!(!abandoned.exists());
+        assert!(decoy.exists());
+    }
+
+    #[test]
+    fn lookup_repairs_interrupted_legacy_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fact, abandoned) = interrupted_publication(temp.path());
+        let legacy = fact.with_file_name(".tmpAbc123");
+        fs::rename(abandoned, &legacy).unwrap();
+
+        assert_eq!(
+            find::<Record>(temp.path(), "session", "record").unwrap(),
+            Some(Record(1))
+        );
+        assert_eq!(fs::metadata(&fact).unwrap().nlink(), 1);
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn duplicate_repairs_interrupted_publication_before_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fact, abandoned) = interrupted_publication(temp.path());
+
+        let error = save_with_sync(temp.path(), "session", &Record(2), None, |directory| {
+            assert!(!abandoned.exists());
+            let name = fact.file_name().unwrap();
+            assert_eq!(
+                read_fact::<Record>(name, open_private_record(directory, name)?)?,
+                Record(1)
+            );
+            Err(io::Error::other("publication sync failed"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "publication sync failed");
+
+        save(temp.path(), "session", &Record(2), None).unwrap();
+        assert_eq!(load::<Record>(temp.path(), "session").unwrap(), [Record(1)]);
+    }
+
+    #[test]
+    fn recovery_refuses_an_additional_link_outside_the_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fact, abandoned) = interrupted_publication(temp.path());
+        let outside = temp.path().join("outside");
+        fs::hard_link(&fact, &outside).unwrap();
+
+        assert!(load::<Record>(temp.path(), "session").unwrap().is_empty());
+        assert_eq!(
+            save(temp.path(), "session", &Record(2), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(fs::metadata(fact).unwrap().nlink(), 3);
+        assert!(abandoned.exists());
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn recovery_refuses_a_record_with_the_wrong_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let (fact, abandoned) = interrupted_publication(temp.path());
+        fs::rename(&fact, fact.with_file_name(file_name("different record"))).unwrap();
+
+        let error = find::<Record>(temp.path(), "session", "different record").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "test record identity does not match its file"
+        );
+        assert_eq!(fs::metadata(abandoned).unwrap().nlink(), 2);
+    }
+
     #[test]
     fn duplicate_cannot_acknowledge_a_publication_with_two_links() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         save(root, "session", &Record(1), None).unwrap();
         let directory = root.join(Record::KIND).join("session");
-        let temporary = directory.join(".temporary");
-        fs::hard_link(directory.join(file_name("record")), &temporary).unwrap();
+        for name in [
+            ".temporary",
+            ".cagents-tmp-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        ] {
+            let temporary = directory.join(name);
+            fs::hard_link(directory.join(file_name("record")), &temporary).unwrap();
 
-        let error = save_with_sync(root, "session", &Record(2), None, |_| {
-            panic!("synced a fact that replay cannot read")
-        })
-        .unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            let error = save_with_sync(root, "session", &Record(2), None, |_| {
+                panic!("synced a fact that replay cannot read")
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(load::<Record>(root, "session").unwrap().is_empty());
+            assert_eq!(
+                find::<Record>(root, "session", "record")
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
 
-        fs::remove_file(temporary).unwrap();
+            fs::remove_file(temporary).unwrap();
+        }
         save(root, "session", &Record(2), None).unwrap();
         assert_eq!(load::<Record>(root, "session").unwrap(), [Record(1)]);
     }
