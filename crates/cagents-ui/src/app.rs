@@ -16066,27 +16066,23 @@ impl Cagents {
         self.modal_is_open() || self.focused_repository_is_saving()
     }
 
+    /// Releases what waited in the queue once the check that held it clears,
+    /// and on nothing wider: a gate that outlasts its cause would move the
+    /// window long after, and after other navigation.
     fn release_deferred_navigation_if_unblocked(&mut self) -> Task<Message> {
-        let repository_blocks = self.workspace.focused().is_some_and(|card| {
-            matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
-        });
-        let navigation_blocked = self.modal_is_open() || repository_blocks;
         let completion_blocked = self.navigation_completion_blocked();
         let covered = self.pull_request_restore_covered();
         // This runs after every update: leave a queue nothing can leave alone.
-        if self.deferred_navigation.is_empty()
-            || (navigation_blocked && completion_blocked && covered)
-        {
+        if self.deferred_navigation.is_empty() || (completion_blocked && covered) {
             return Task::none();
         }
         let mut ready = Vec::new();
         for message in std::mem::take(&mut self.deferred_navigation) {
             let blocked = match &message {
                 Message::RestorePullRequestDialog { .. } => covered,
-                // Its handler waits on the same gate, so it is released on
-                // exactly that.
-                Message::EnterDeviceProject => completion_blocked,
-                _ => navigation_blocked,
+                // A completion that moves the window, local or a device
+                // project entry, waits on this gate, so it is released on it.
+                _ => completion_blocked,
             };
             if blocked {
                 self.deferred_navigation.push_back(message);

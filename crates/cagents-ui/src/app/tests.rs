@@ -4740,6 +4740,111 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
     assert!(!completion_navigates(&Message::ExternalLinkOpened(Ok(()))));
 }
 
+/// The application messages `task` has ready at once, as the runtime
+/// delivers them on its next turn.
+pub(super) fn ready_app_messages(task: Task<Message>) -> Vec<Message> {
+    use cosmic::iced::futures::FutureExt;
+
+    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+        return Vec::new();
+    };
+    std::iter::from_fn(|| stream.next().now_or_never().flatten())
+        .filter_map(|action| match action {
+            iced::runtime::Action::Output(cosmic::Action::App(message)) => Some(message),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A local open that completes while a dialog is open or the focused pane
+/// is saving waits for exactly that, as a device project entry does. The
+/// pane's unsaved edits or its durability warning don't hold it longer:
+/// the window would then jump to the project much later, after other
+/// navigation.
+#[test]
+fn a_deferred_local_open_waits_only_for_a_dialog_or_a_save() {
+    let repository = PathBuf::from("/srv/demo/.git");
+    let project_id = ProjectId::new();
+    // The focused pane is a repository whose runtime `runtime` makes.
+    let app_with = |runtime: fn(CardId) -> RepositoryRuntime| {
+        let mut app = context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime(card))));
+        *app.sidebar_model.projects = vec![SidebarProject::new(
+            project_id,
+            RepositoryId(project_id.as_uuid()),
+            "demo".into(),
+            repository.clone(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        (app, card)
+    };
+    let created = |path: &Path| Message::WorktreeCreated {
+        project_id,
+        repository: repository.clone(),
+        worktree: WorktreeRecord {
+            id: crate::repository::stable_worktree_id(path),
+            path: path.to_path_buf(),
+            branch: Some("refs/heads/feature".into()),
+            head_oid: None,
+            detached: false,
+            bare: false,
+            lock: Default::default(),
+            prunable_reason: None,
+            created_at_unix_ms: None,
+        },
+        warnings: Vec::new(),
+    };
+    // The one open `task` releases.
+    let released = |task: Task<Message>| {
+        let opens = ready_app_messages(task)
+            .into_iter()
+            .filter(completion_navigates)
+            .collect::<Vec<_>>();
+        <[Message; 1]>::try_from(opens).expect("the open is released once")
+    };
+    let feature = PathBuf::from("/srv/demo-feature");
+
+    // Under a dialog the open waits, and the window stays where it is.
+    let (mut app, card) = app_with(RepositoryRuntime::dirty_fixture);
+    let workspace_before = app.active_workspace.clone();
+    app.resume_ui.open = true;
+    drop(app.update(created(&feature)));
+    assert_eq!(app.active_workspace, workspace_before);
+    assert_eq!(app.deferred_navigation.len(), 1);
+    // Closing the dialog releases it, though the pane is still unsaved, and
+    // the window moves to the new checkout then.
+    let [open] = released(app.update(Message::CancelDialog));
+    assert!(
+        matches!(&app.cards[&card], CardRuntime::Repository(runtime) if runtime.blocks_navigation())
+    );
+    assert!(app.deferred_navigation.is_empty());
+    drop(app.update(open));
+    assert_eq!(app.active_workspace.as_deref(), Some(feature.as_path()));
+
+    // A save in flight holds it, with no dialog, until the save settles,
+    // which reloads the pane's diff on the runtime.
+    let executor = current_thread_runtime();
+    let _entered = executor.enter();
+    // The save leaves a durability warning, which still guards the pane but
+    // not the open.
+    let (mut app, card) = app_with(|card| RepositoryRuntime::post_persist_failure_fixture(card).0);
+    let saved = RepositoryRuntime::post_persist_failure_fixture(card).1;
+    let workspace_before = app.active_workspace.clone();
+    drop(app.update(created(&feature)));
+    assert_eq!(app.active_workspace, workspace_before);
+    assert_eq!(app.deferred_navigation.len(), 1);
+    let [open] = released(app.update(Message::Repository(saved)));
+    assert!(matches!(
+        &app.cards[&card],
+        CardRuntime::Repository(runtime) if !runtime.is_saving() && runtime.blocks_navigation()
+    ));
+    drop(app.update(open));
+    assert_eq!(app.active_workspace.as_deref(), Some(feature.as_path()));
+}
+
 /// Both ways a pull request creation fails: `gh` reports it, or the
 /// creator itself errors.
 fn pull_request_failures() -> [Result<PullRequestCreationOutcome, String>; 2] {
