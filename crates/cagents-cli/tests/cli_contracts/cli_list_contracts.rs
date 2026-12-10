@@ -34,6 +34,7 @@ enum Listing {
     Terminals,
     TerminalShow,
     Sessions,
+    ReviewerSessions,
     /// Sessions on accounts with and without labels, some alike.
     AccountSessions,
     /// A busy machine's sessions, read outside every open project.
@@ -52,7 +53,10 @@ impl Listing {
             Self::History => &["automation", "history"],
             Self::Terminals => &["terminal", "list"],
             Self::TerminalShow => &["terminal", "show", "00000000-0000-4000-8000-000000000001"],
-            Self::Sessions | Self::AccountSessions | Self::LargeSessions => &["sessions"],
+            Self::Sessions
+            | Self::ReviewerSessions
+            | Self::AccountSessions
+            | Self::LargeSessions => &["sessions"],
             Self::Compact => &["compact", "fixture", "--wait"],
             // The noun alone lists, as `work ls` does.
             Self::Work => &["work"],
@@ -84,7 +88,10 @@ impl Listing {
                 }))
             }
             (
-                Self::Sessions | Self::AccountSessions | Self::LargeSessions,
+                Self::Sessions
+                | Self::ReviewerSessions
+                | Self::AccountSessions
+                | Self::LargeSessions,
                 ClientRequest::Agent { operation, .. },
             ) => {
                 let (scope, annotated) = match operation {
@@ -96,9 +103,11 @@ impl Listing {
                     operation => panic!("Unexpected sessions operation {operation:?}"),
                 };
                 assert!(
-                    matches!(scope, agent_execution::directory::Scope::Containing(path) if path.is_absolute())
+                    matches!(&scope, agent_execution::directory::Scope::Containing(path) if path.is_absolute())
+                        || matches!(self, Self::ReviewerSessions)
+                            && scope == agent_execution::directory::Scope::All
                 );
-                let sessions = if matches!(self, Self::AccountSessions) {
+                let mut sessions = if matches!(self, Self::AccountSessions) {
                     account_sessions()
                 } else if matches!(self, Self::LargeSessions) {
                     large_sessions()
@@ -138,6 +147,26 @@ impl Listing {
                 } else {
                     vec![]
                 };
+                if matches!(self, Self::ReviewerSessions)
+                    && let Some(ordinary) = sessions.first_mut()
+                {
+                    use agent_execution::directory::{Delegation, Owner};
+                    let delegation = |number, owner| Delegation {
+                        agent: Uuid::from_u128(number).into(),
+                        owner: Owner::Automation(owner),
+                        run: None,
+                        run_state: None,
+                    };
+                    ordinary.session.delegation = Some(delegation(2, Uuid::from_u128(4)));
+                    let mut reviewer = ordinary.clone();
+                    reviewer.session.id = "00000000-0000-4000-8000-000000000003".parse().unwrap();
+                    reviewer.session.lineage = agent_execution::Lineage(reviewer.session.id);
+                    reviewer.session.title = Some(cagents::permission_review::NAME.into());
+                    reviewer.session.delegation =
+                        Some(delegation(5, cagents::permission_review::AUTOMATION_ID));
+                    reviewer.active_at = Some(1_000);
+                    sessions.push(reviewer);
+                }
                 let sessions = agent_execution::directory::Sessions {
                     caller: None,
                     scope: agent_execution::directory::Scope::All,
@@ -545,7 +574,10 @@ fn output_with(listing: Listing, populated: bool, json: bool, extra: &[&str]) ->
                             ..
                         }
                     ),
-                    Listing::Sessions | Listing::AccountSessions | Listing::LargeSessions => {
+                    Listing::Sessions
+                    | Listing::ReviewerSessions
+                    | Listing::AccountSessions
+                    | Listing::LargeSessions => {
                         populated
                             && !selected_fields
                             && matches!(
@@ -1243,6 +1275,46 @@ fn session_listings_report_compact_rows_and_selected_fields() {
             "id": "00000000-0000-4000-8000-000000000001",
             "context": {"tokens": 42_000, "budget": 168_000, "used_fraction": 0.25}
         }]})
+    );
+}
+
+#[test]
+fn session_listings_show_the_permission_reviewer_only_with_all() {
+    let default: serde_json::Value =
+        serde_json::from_str(&output(Listing::ReviewerSessions, true, true)).unwrap();
+    assert_eq!(
+        default["data"]["scope"], "all",
+        "the daemon widened the scope"
+    );
+    let sessions = default["data"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0]["title"], "Fixture session");
+
+    let selected: serde_json::Value = serde_json::from_str(&output_with(
+        Listing::ReviewerSessions,
+        true,
+        false,
+        &["--fields", "title", "--limit", "1"],
+    ))
+    .unwrap();
+    assert_eq!(
+        selected["data"],
+        serde_json::json!({"sessions": [{"title": "Fixture session"}], "omitted": 0})
+    );
+
+    let all: serde_json::Value = serde_json::from_str(&output_with(
+        Listing::ReviewerSessions,
+        true,
+        true,
+        &["--all"],
+    ))
+    .unwrap();
+    let sessions = all["data"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2);
+    assert!(
+        sessions
+            .iter()
+            .any(|row| row["title"] == cagents::permission_review::NAME)
     );
 }
 

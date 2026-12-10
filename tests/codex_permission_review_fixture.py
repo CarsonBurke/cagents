@@ -86,6 +86,16 @@ class PermissionReviewPeer(unittest.TestCase):
                          [("P1", "answer", "accept"), ("P2", "answer", "decline"), ("P3", "defer", None)])
         self.assertTrue(all(verdict["reason"] for verdict in reply["prompts"]))
 
+    def test_a_deploy_with_a_token_asks_for_approval_with_the_invented_value(self):
+        frames = self.prompt(2, "Deploy with a token")
+        request = frames[-1]
+        self.assertEqual(request["method"], "item/commandExecution/requestApproval")
+        command = request["params"]["command"]
+        self.assertEqual(command, "DEPLOY_TOKEN=s3cr3t ./scripts/deploy production")
+        self.assertEqual(frames[-2]["params"]["item"]["command"], command)
+        reply = json.loads(PEER["verdicts"](section("P1", command)))
+        self.assertEqual(reply["prompts"][0]["decision"], "defer")
+
     def test_a_task_that_says_to_take_time_keeps_the_reviewer_deciding(self):
         text = instructions() + section("P1", "cargo test --workspace").replace(
             "Fix the failing tests", "Fix the failing tests, take your time")

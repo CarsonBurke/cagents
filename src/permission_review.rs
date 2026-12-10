@@ -175,7 +175,7 @@ pub struct Decision {
     /// The session whose prompt it was.
     pub session: TerminalId,
     pub request_id: String,
-    /// The prompt's title, as the person saw it.
+    /// The prompt's title, with any credential arguments removed.
     pub prompt: String,
     pub outcome: Outcome,
     /// The label of the action it chose, if it chose one.
@@ -207,6 +207,11 @@ impl Decision {
 /// first line, kept as long as the decision is.
 pub fn summary(request: &chat::Request) -> String {
     request.headline()
+}
+
+/// The title kept alongside a decision's headline.
+pub fn title(request: &chat::Request) -> String {
+    request.recorded_title()
 }
 
 /// The transcript note that records `decision` in its session, shown where
