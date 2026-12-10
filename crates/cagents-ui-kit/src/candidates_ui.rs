@@ -12,6 +12,7 @@
 
 pub mod git;
 pub mod page;
+pub mod selection;
 #[cfg(test)]
 mod tests;
 
@@ -28,10 +29,11 @@ use cosmic::{
 };
 
 pub use page::{COMPOSER_ID, Destination, Draft, Outgoing, Page, PageTab, TIMELINE_PAGE};
+pub use selection::Selection;
 
 use crate::{
     agent::{ActivityState, Provider},
-    candidates::{Candidate, CandidateId, State as CandidateState},
+    candidates::{Candidate, CandidateId, State as CandidateState, StewardMode},
     design::{self, Tone, space},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
@@ -56,6 +58,7 @@ pub const LIST_ID: &str = "candidates.list";
 const PROJECT_CONTROL_ID: &str = "candidates.project";
 const SORT_CONTROL_ID: &str = "candidates.sort";
 const PULL_REQUESTS_CONTROL_ID: &str = "candidates.pull-requests";
+const STEWARD_CONTROL_ID: &str = "candidates.steward";
 const MENU_WIDTH: f32 = 300.0;
 /// A row's height before it has been measured: title, then what names it.
 const ROW_ESTIMATE: f32 = 56.0;
@@ -221,6 +224,18 @@ pub struct Listed {
     pub truncated: bool,
 }
 
+/// What the person asked to happen to every selected candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bulk {
+    /// Queue each open candidate for the steward automation.
+    Steward(StewardMode),
+    /// Dismiss each open candidate, deleting its worktree too when asked.
+    Dismiss { delete_worktrees: bool },
+}
+
+/// Each candidate a bulk action reached, and how it came out.
+pub type BulkResults = Vec<(CandidateId, Result<Box<Candidate>, String>)>;
+
 #[derive(Debug, Clone)]
 pub enum Action {
     /// The filter; [`SearchEvent::Open`] is also Find in pane.
@@ -247,6 +262,29 @@ pub enum Action {
     /// Opens the candidate under the keyboard.
     OpenCurrent,
     Open(CandidateId),
+    /// A row was clicked: it opens, or with Ctrl or Shift held, selects.
+    Click(CandidateId),
+    /// A row's checkbox: adds the row to the selection or takes it out.
+    Check(CandidateId),
+    /// Selects the row under the keyboard, or takes it out.
+    ToggleCurrent,
+    /// Moves the keyboard by this many rows, selecting as it goes.
+    Extend(isize),
+    /// Selects every candidate the list shows.
+    SelectAll,
+    ClearSelection,
+    StewardMenu(bool),
+    /// Queues the selected open candidates for stewarding.
+    Steward(StewardMode),
+    /// Asks to dismiss the selected open candidates.
+    DismissSelected,
+    /// The person confirmed dismissing these candidates.
+    DismissConfirmed {
+        ids: Vec<CandidateId>,
+        delete_worktrees: bool,
+    },
+    /// The daemon's answers to a bulk action.
+    Changed(Bulk, BulkResults),
     /// Back to the list from a candidate's page.
     Back,
     /// What only a candidate's page does.
@@ -266,6 +304,7 @@ impl Action {
             Self::ProjectMenu(false)
                 | Self::SortMenu(false)
                 | Self::PullRequestMenu(false)
+                | Self::StewardMenu(false)
                 | Self::Dismiss(_)
         ) || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
@@ -273,8 +312,10 @@ impl Action {
     /// Whether this is a reply from work the application carried out, which
     /// a dialog never blocks.
     pub fn is_reply(&self) -> bool {
-        matches!(self, Self::Listed(..) | Self::Stats(_) | Self::Answer(..))
-            || matches!(self, Self::Page(action) if action.is_reply())
+        matches!(
+            self,
+            Self::Listed(..) | Self::Stats(_) | Self::Answer(..) | Self::Changed(..)
+        ) || matches!(self, Self::Page(action) if action.is_reply())
     }
 }
 
@@ -297,6 +338,32 @@ pub enum Effect {
     Stats(Vec<git::StatRequest>),
     /// What only a candidate's page asks for.
     Page(page::Effect),
+    /// Queue each candidate for stewarding, answering [`Action::Changed`].
+    Queue {
+        ids: Vec<CandidateId>,
+        mode: StewardMode,
+    },
+    /// Ask the person to confirm dismissing these, with what goes with them,
+    /// answering [`Action::DismissConfirmed`].
+    ConfirmDismiss(Vec<Candidate>),
+    /// Dismiss each candidate, answering [`Action::Changed`].
+    Discard {
+        ids: Vec<CandidateId>,
+        delete_worktrees: bool,
+    },
+    /// Delete the worktrees the confirmation named for these candidates,
+    /// now dismissed, then say how the dismissal went: `text`, and whatever
+    /// the deletions add to it.
+    DeleteWorktrees {
+        dismissed: Vec<CandidateId>,
+        text: String,
+        warning: bool,
+    },
+    /// Say how a bulk action went.
+    Notice {
+        text: String,
+        warning: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -337,8 +404,17 @@ pub struct State {
     rows: Vec<usize>,
     /// How many candidates each tab holds under the other filters.
     counts: [usize; 2],
+    /// The shown rows' candidates, in order, for ranges and select all.
+    row_ids: Vec<CandidateId>,
     /// The row the keyboard is on.
     cursor: Option<CandidateId>,
+    /// The candidates picked to act on together.
+    selection: Selection,
+    /// The bulk action the daemon is carrying out, if any; another waits.
+    bulk: Option<Bulk>,
+    /// The keyboard's modifiers as a row is clicked, which the application
+    /// tracks for the window.
+    modifiers: iced::keyboard::Modifiers,
     page: Option<Page>,
     /// Counts the pages opened, naming the one shown for its answers.
     visit: u64,
@@ -592,6 +668,71 @@ impl State {
                 None => Vec::new(),
             },
             Action::Open(id) => self.open(id),
+            Action::Click(id) => self.click(id),
+            Action::Check(id) => {
+                // The keyboard carries on from the row checked, so a later
+                // Shift+j extends from where the mouse left off.
+                self.cursor = Some(id);
+                self.selection.toggle(id);
+                Vec::new()
+            }
+            Action::ToggleCurrent => {
+                if self.page.is_some() {
+                    return Vec::new();
+                }
+                let Some(id) = self.cursor.or_else(|| self.first()) else {
+                    return Vec::new();
+                };
+                self.cursor = Some(id);
+                self.selection.toggle(id);
+                vec![Effect::Reveal(row_id(id))]
+            }
+            Action::Extend(step) => self.extend(step),
+            Action::SelectAll => {
+                self.selection.all(&self.row_ids);
+                Vec::new()
+            }
+            Action::ClearSelection => {
+                self.selection.clear();
+                self.menu = None;
+                Vec::new()
+            }
+            Action::StewardMenu(open) => self.toggle(STEWARD_CONTROL_ID, open),
+            Action::Steward(mode) => {
+                self.menu = None;
+                let ids = self.steward_targets();
+                if self.bulk.is_some() || ids.is_empty() {
+                    return Vec::new();
+                }
+                self.bulk = Some(Bulk::Steward(mode));
+                vec![Effect::Queue { ids, mode }]
+            }
+            Action::DismissSelected => {
+                self.menu = None;
+                let targets: Vec<_> = self
+                    .dismiss_targets()
+                    .into_iter()
+                    .filter_map(|id| self.candidate(id).cloned())
+                    .collect();
+                if self.bulk.is_some() || targets.is_empty() {
+                    return Vec::new();
+                }
+                vec![Effect::ConfirmDismiss(targets)]
+            }
+            Action::DismissConfirmed {
+                ids,
+                delete_worktrees,
+            } => {
+                if self.bulk.is_some() || ids.is_empty() {
+                    return Vec::new();
+                }
+                self.bulk = Some(Bulk::Dismiss { delete_worktrees });
+                vec![Effect::Discard {
+                    ids,
+                    delete_worktrees,
+                }]
+            }
+            Action::Changed(bulk, results) => self.changed(bulk, results),
             Action::Back | Action::Page(page::Action::Back) => {
                 let Some(page) = self.leave_page() else {
                     return Vec::new();
@@ -660,6 +801,7 @@ impl State {
         self.leave_page();
         self.menu = None;
         self.cursor = Some(id);
+        self.selection.anchor_at(id);
         let candidate = self.candidates.iter().find(|candidate| candidate.id == id);
         let mut page = Page::new(id, candidate.cloned(), self.sessions.clone());
         if let Some(unsent) = self.unsent.remove(&id) {
@@ -696,6 +838,178 @@ impl State {
 
     fn first(&self) -> Option<CandidateId> {
         self.rows.first().map(|index| self.candidates[*index].id)
+    }
+
+    fn candidate(&self, id: CandidateId) -> Option<&Candidate> {
+        self.candidates.iter().find(|candidate| candidate.id == id)
+    }
+
+    /// The keyboard's modifiers, which decide what a click on a row does.
+    pub fn set_modifiers(&mut self, modifiers: iced::keyboard::Modifiers) {
+        self.modifiers = modifiers;
+    }
+
+    /// A plain click opens the row; Ctrl adds or removes it, and Shift
+    /// selects from the last row toggled or opened, as a file list does.
+    fn click(&mut self, id: CandidateId) -> Vec<Effect> {
+        let additive = self.modifiers.control() || self.modifiers.logo();
+        if self.modifiers.shift() {
+            self.selection.range(id, &self.row_ids, additive);
+            self.cursor = Some(id);
+            Vec::new()
+        } else if additive {
+            self.selection.toggle(id);
+            self.cursor = Some(id);
+            Vec::new()
+        } else {
+            self.open(id)
+        }
+    }
+
+    /// Shift with j or k: the row the keyboard is on joins the selection,
+    /// and so does each row it moves to.
+    fn extend(&mut self, step: isize) -> Vec<Effect> {
+        if self.page.is_some() || self.rows.is_empty() {
+            return Vec::new();
+        }
+        let from = self.cursor.or_else(|| self.first());
+        if let Some(from) = from {
+            self.selection.insert(from);
+        }
+        let effects = if self.cursor.is_some() {
+            self.step(step)
+        } else {
+            self.cursor = from;
+            from.map(|id| vec![Effect::Reveal(row_id(id))])
+                .unwrap_or_default()
+        };
+        if let Some(to) = self.cursor {
+            self.selection.insert(to);
+        }
+        effects
+    }
+
+    /// The selection, in the list's order.
+    pub fn selected(&self) -> Vec<CandidateId> {
+        self.selection.ordered(&self.row_ids)
+    }
+
+    /// The selected candidates a steward can take: those open and not
+    /// already queued.
+    fn steward_targets(&self) -> Vec<CandidateId> {
+        self.selected()
+            .into_iter()
+            .filter(|id| {
+                self.candidate(*id)
+                    .is_some_and(|candidate| candidate.state == CandidateState::Open)
+            })
+            .collect()
+    }
+
+    /// The selected candidates that can be dismissed: the open ones.
+    fn dismiss_targets(&self) -> Vec<CandidateId> {
+        self.selected()
+            .into_iter()
+            .filter(|id| {
+                self.candidate(*id)
+                    .is_some_and(|candidate| Tab::Open.admits(&candidate.state))
+            })
+            .collect()
+    }
+
+    /// Takes the daemon's answers to a bulk action: the candidates it
+    /// changed leave the selection, and those it refused stay, so the
+    /// person can try them again.
+    fn changed(&mut self, bulk: Bulk, results: BulkResults) -> Vec<Effect> {
+        self.bulk = None;
+        let total = results.len();
+        let mut dismissed = Vec::new();
+        let mut refused = Vec::new();
+        for (id, result) in results {
+            match result {
+                Ok(candidate) => {
+                    self.selection.remove(id);
+                    if matches!(
+                        bulk,
+                        Bulk::Dismiss {
+                            delete_worktrees: true
+                        }
+                    ) && !candidate.worktree_gone
+                    {
+                        dismissed.push(id);
+                    }
+                    if let Some(listed) = self
+                        .candidates
+                        .iter_mut()
+                        .find(|listed| listed.id == candidate.id)
+                    {
+                        *listed = *candidate;
+                    }
+                }
+                Err(error) => {
+                    let title = self
+                        .candidate(id)
+                        .map_or_else(|| "A candidate".to_owned(), |c| format!("“{}”", c.title));
+                    refused.push(format!("{title}: {error}"));
+                }
+            }
+        }
+        self.relist();
+        let done = total - refused.len();
+        let text = match bulk {
+            Bulk::Steward(mode) => {
+                let how = match mode {
+                    StewardMode::Soft => "for stewarding",
+                    StewardMode::Merge => "for stewarding to merge",
+                };
+                if refused.is_empty() {
+                    format!("Queued {} {how}", candidates(done))
+                } else {
+                    format!("Queued {done} of {} {how}", candidates(total))
+                }
+            }
+            Bulk::Dismiss { delete_worktrees } => {
+                let and = if delete_worktrees && !dismissed.is_empty() {
+                    ", deleting their worktrees"
+                } else {
+                    ""
+                };
+                if refused.is_empty() {
+                    format!("Dismissed {}{and}", candidates(done))
+                } else {
+                    format!("Dismissed {done} of {}{and}", candidates(total))
+                }
+            }
+        };
+        let warning = !refused.is_empty();
+        // One reason is enough to act on; a whole list of them would bury
+        // the notice, and the refused rows stay selected to look at.
+        let text = if let Some(first) = refused.first() {
+            match refused.len() {
+                1 => format!("{text}. The other stays selected. {first}"),
+                others => format!(
+                    "{text}. The rest stay selected. {first}, and {} more",
+                    others - 1
+                ),
+            }
+        } else {
+            text
+        };
+        let mut effects = vec![if dismissed.is_empty() {
+            Effect::Notice { text, warning }
+        } else {
+            Effect::DeleteWorktrees {
+                dismissed,
+                text,
+                warning,
+            }
+        }];
+        // A list read that started before the batch finished would bring
+        // back rows as they were; a new one supersedes it, and shows what
+        // the daemon made of every row, including any whose answer was lost.
+        self.reading = None;
+        effects.extend(self.read());
+        effects
     }
 
     fn step(&mut self, step: isize) -> Vec<Effect> {
@@ -811,8 +1125,19 @@ impl State {
                 rows.sort_by_key(|index| std::cmp::Reverse(candidates[*index].updated_ms))
             }
         }
+        self.row_ids = rows.iter().map(|index| candidates[*index].id).collect();
         self.rows = rows;
         self.counts = counts;
+        if !self.selection.is_empty() {
+            let shown: HashSet<_> = self.row_ids.iter().copied().collect();
+            self.selection.retain(&shown);
+        }
+        // The Steward menu is the selection bar's; with nothing left
+        // selected, the bar is gone, and an open menu would only hold the
+        // list's keys.
+        if self.selection.is_empty() && self.menu == Some(STEWARD_CONTROL_ID) {
+            self.menu = None;
+        }
         if self.cursor.is_some_and(|id| {
             !self
                 .rows
@@ -851,17 +1176,27 @@ impl State {
     }
 
     /// The key the view answers while it has the keyboard and nothing in it
-    /// took the key: `j` and `k` walk the list, Enter opens, Escape goes
-    /// back, and `c` writes feedback on a candidate's page.
+    /// took the key: `j` and `k` walk the list, Enter opens, `x` selects,
+    /// Shift with `j` or `k` selects as it walks, Ctrl+A selects every row
+    /// shown and Escape clears the selection. On a candidate's page, Escape
+    /// goes back and `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
         let Event::KeyPressed { key, modifiers, .. } = event else {
             return None;
         };
-        if modifiers.control() || modifiers.alt() || modifiers.logo() {
+        if self.menu.is_some() {
             return None;
         }
-        if self.menu.is_some() {
+        if self.page.is_none()
+            && (modifiers.control() || modifiers.logo())
+            && !modifiers.alt()
+            && !modifiers.shift()
+            && matches!(key.as_ref(), Key::Character(c) if c.eq_ignore_ascii_case("a"))
+        {
+            return (!self.row_ids.is_empty()).then_some(Action::SelectAll);
+        }
+        if modifiers.control() || modifiers.alt() || modifiers.logo() {
             return None;
         }
         if let Some(page) = &self.page {
@@ -879,10 +1214,25 @@ impl State {
                 _ => None,
             };
         }
+        let down = match key.as_ref() {
+            Key::Character(c) if c.eq_ignore_ascii_case("j") => Some(true),
+            Key::Character(c) if c.eq_ignore_ascii_case("k") => Some(false),
+            Key::Named(Named::ArrowDown) => Some(true),
+            Key::Named(Named::ArrowUp) => Some(false),
+            _ => None,
+        };
+        if let Some(down) = down {
+            let step = if down { 1 } else { -1 };
+            return Some(if modifiers.shift() {
+                Action::Extend(step)
+            } else {
+                Action::Step(step)
+            });
+        }
         match key.as_ref() {
-            Key::Character("j") | Key::Named(Named::ArrowDown) => Some(Action::Step(1)),
-            Key::Character("k") | Key::Named(Named::ArrowUp) => Some(Action::Step(-1)),
+            Key::Character(c) if c.eq_ignore_ascii_case("x") => Some(Action::ToggleCurrent),
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
+            Key::Named(Named::Escape) if !self.selection.is_empty() => Some(Action::ClearSelection),
             _ => None,
         }
     }
@@ -1191,11 +1541,18 @@ impl<'a> View<'a> {
                 .collect(),
             true,
         );
-        let options = widget::row::with_children(vec![
-            widget::container(tabs).width(Length::Fill).into(),
-            self.pull_request_picker(),
-            self.sort_picker(),
-        ])
+        // While anything is selected, what can be done to it takes the
+        // filters' place, as a forge's list does.
+        let options = if state.selection.is_empty() {
+            widget::row::with_children(vec![
+                self.select_all_box(),
+                widget::container(tabs).width(Length::Fill).into(),
+                self.pull_request_picker(),
+                self.sort_picker(),
+            ])
+        } else {
+            self.selection_bar()
+        }
         .spacing(space::S)
         .align_y(Alignment::Center);
         let mut header =
@@ -1264,6 +1621,157 @@ impl<'a> View<'a> {
             widget::popover::Position::Bottom,
             Close::new(toggle(false), widget::Id::new(id), Action::Dismiss),
         )
+    }
+
+    /// The box that selects every row shown, or clears the selection: mixed
+    /// while only some are selected.
+    fn select_all_box(&self) -> Element<'a, Action> {
+        let state = self.state;
+        let all = state.selection.covers(&state.row_ids);
+        let (icon, label, action) = if all {
+            (
+                Icon::CheckboxChecked,
+                "Clear selection".to_owned(),
+                Action::ClearSelection,
+            )
+        } else if state.selection.is_empty() {
+            (
+                Icon::Checkbox,
+                format!("Select all {}", candidates(state.row_ids.len())),
+                Action::SelectAll,
+            )
+        } else {
+            (
+                Icon::CheckboxMixed,
+                format!("Select all {}", candidates(state.row_ids.len())),
+                Action::SelectAll,
+            )
+        };
+        let control = icon_button(icon, label)
+            .chord(Some(if all { "Escape" } else { "Ctrl+A" }))
+            .on_press_maybe(
+                (state.loaded && !state.row_ids.is_empty())
+                    .then_some(action)
+                    .and_then(|action| self.gated(action)),
+            );
+        if state.selection.is_empty() {
+            control.into()
+        } else {
+            control.tone(Tone::Themed(design::accent_color)).into()
+        }
+    }
+
+    /// What can be done to the selection: how many are selected, stewarding
+    /// and dismissing them, and clearing it.
+    fn selection_bar(&self) -> widget::Row<'a, Action, cosmic::Theme> {
+        let state = self.state;
+        let count = state.selection.len();
+        let mut parts = vec![
+            self.select_all_box(),
+            design::body(format!("{count} selected"))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        ];
+        if !state.selection.covers(&state.row_ids) {
+            parts.push(
+                widget::button::custom(
+                    design::caption(format!("Select all {}", state.row_ids.len()))
+                        .class(cosmic::theme::Text::Custom(design::accent_text))
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .padding([space::XXS, space::XS])
+                .class(cosmic::theme::Button::Text)
+                .on_press_maybe(self.gated(Action::SelectAll))
+                .into(),
+            );
+        }
+        parts.push(iced::widget::Space::new().width(Length::Fill).into());
+        match state.bulk {
+            Some(bulk) => parts.push(
+                widget::row::with_children(vec![
+                    crate::ui_controls::activity_spinner(14.0, design::muted_color),
+                    design::caption(match bulk {
+                        Bulk::Steward(_) => "Queuing…",
+                        Bulk::Dismiss { .. } => "Dismissing…",
+                    })
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+                ])
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .into(),
+            ),
+            None => {
+                parts.push(self.steward_picker());
+                let dismissable = state.dismiss_targets().len();
+                let dismiss = crate::ui_controls::button::secondary("Dismiss…")
+                    .icon(Icon::ClosedPullRequest.handle())
+                    .on_press_maybe(
+                        (dismissable > 0)
+                            .then_some(Action::DismissSelected)
+                            .and_then(|action| self.gated(action)),
+                    );
+                parts.push(if dismissable == 0 {
+                    crate::interaction::tooltip(dismiss, "Only open candidates can be dismissed")
+                } else {
+                    dismiss.into()
+                });
+            }
+        }
+        parts.push(
+            icon_button(Icon::Close, "Clear selection")
+                .chord(Some("Escape"))
+                .on_press_maybe(self.gated(Action::ClearSelection))
+                .into(),
+        );
+        widget::row::with_children(parts)
+    }
+
+    fn steward_picker(&self) -> Element<'a, Action> {
+        let state = self.state;
+        let eligible = state.steward_targets().len();
+        let selected = state.selection.len();
+        let picker = self.picker(
+            STEWARD_CONTROL_ID,
+            "Steward".to_owned(),
+            "Queue the selection for your steward automation",
+            Some(Icon::CheckRunning),
+            move || {
+                let scope = if eligible == selected {
+                    String::new()
+                } else {
+                    format!(" {eligible} of the {selected} selected are open and not queued.")
+                };
+                widget::column::with_children(vec![
+                    popover_item(
+                        Icon::CheckRunning.handle(),
+                        "Steward",
+                        format!("Your steward automation keeps it moving, without merging.{scope}"),
+                        Action::Steward(StewardMode::Soft),
+                    )
+                    .into(),
+                    popover_item(
+                        Icon::MergedPullRequest.handle(),
+                        "Steward to merge",
+                        format!("Your steward automation takes it through to merge.{scope}"),
+                        Action::Steward(StewardMode::Merge),
+                    )
+                    .into(),
+                ])
+                .width(MENU_WIDTH)
+                .into()
+            },
+            Action::StewardMenu,
+            eligible > 0,
+        );
+        if eligible == 0 {
+            crate::interaction::tooltip(
+                picker,
+                "Only open candidates not yet queued can be stewarded",
+            )
+        } else {
+            picker
+        }
     }
 
     fn project_picker(&self) -> Element<'a, Action> {
@@ -1482,6 +1990,7 @@ impl<'a> View<'a> {
     /// project, branches, author and age, and how much it changes.
     fn row(&self, candidate: &'a Candidate, index: usize, count: usize) -> Element<'a, Action> {
         let state = self.state;
+        let checked = state.selection.contains(candidate.id);
         let mut title = vec![
             state_glyph(&candidate.state, design::ROW_ICON_SIZE),
             crate::ui_controls::FadeText::heading(candidate.title.as_str())
@@ -1543,16 +2052,36 @@ impl<'a> View<'a> {
             .into(),
         ])
         .spacing(space::XXS);
-        let selected = state.cursor == Some(candidate.id);
-        let button = widget::button::custom(lines)
-            .name(row_name(candidate, state))
-            .id(row_id(candidate.id))
-            .class(crate::work_ui::card_style(selected))
-            .padding([space::XS + space::XXS, space::S])
-            .width(Length::Fill)
-            .on_press_maybe(self.gated(Action::Open(candidate.id)));
-        // Selected when it is the row the keyboard is on.
-        crate::ui_controls::listbox::option_of(owned(candidate.id, button), selected, index, count)
+        let check = icon_button(
+            if checked {
+                Icon::CheckboxChecked
+            } else {
+                Icon::Checkbox
+            },
+            if checked { "Deselect" } else { "Select" },
+        )
+        .chord(Some("x"))
+        .on_press_maybe(self.gated(Action::Check(candidate.id)));
+        let check: Element<'a, Action> = if checked {
+            check.tone(Tone::Themed(design::accent_color)).into()
+        } else {
+            check.into()
+        };
+        let current = state.cursor == Some(candidate.id);
+        let button = widget::button::custom(
+            widget::row::with_children(vec![check, lines.width(Length::Fill).into()])
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+        )
+        .name(row_name(candidate, state))
+        .id(row_id(candidate.id))
+        .class(row_style(current, checked))
+        .padding([space::XS + space::XXS, space::S])
+        .width(Length::Fill)
+        .on_press_maybe(self.gated(Action::Click(candidate.id)));
+        // Selected, to a screen reader, when it is the row the keyboard is
+        // on; the checkbox says whether it is checked.
+        crate::ui_controls::listbox::option_of(owned(candidate.id, button), current, index, count)
     }
 
     /// What may need the user about a candidate: an agent waiting or
@@ -1621,6 +2150,9 @@ impl<'a> View<'a> {
 fn row_name(candidate: &Candidate, state: &State) -> String {
     let (_, _, look) = state_look(&candidate.state);
     let mut name = format!("Open {}, {}", candidate.title, look.to_lowercase());
+    if state.selection.contains(candidate.id) {
+        name.push_str(", selected");
+    }
     match state.activity.get(&candidate.id) {
         Some(Activity::Waiting) => name.push_str(", an agent waits for you"),
         Some(Activity::Working) => name.push_str(", an agent is working"),
@@ -1633,6 +2165,56 @@ fn row_name(candidate: &Candidate, state: &State) -> String {
     }
     name.push_str(&format!(", {}", branches(candidate)));
     name
+}
+
+/// A row's look: the keyboard's row outlined, as other cards are, and a
+/// selected row tinted, so the two read apart.
+fn row_style(current: bool, checked: bool) -> cosmic::theme::Button {
+    if !checked {
+        return crate::work_ui::card_style(current);
+    }
+    fn appearance(
+        theme: &cosmic::Theme,
+        focused: bool,
+        lifted: bool,
+        current: bool,
+    ) -> widget::button::Style {
+        let accent = design::accent_color(theme);
+        let mut fill = design::mix(design::raised(theme), accent, 0.10);
+        if lifted {
+            let on: iced::Color = theme.current_container().on.into();
+            fill = design::mix(fill, on, 0.04);
+        }
+        crate::ui_controls::focus_ring(
+            widget::button::Style {
+                background: Some(iced::Background::Color(fill)),
+                border_radius: design::RADIUS_S.into(),
+                border_width: design::BORDER_WIDTH,
+                border_color: if current {
+                    accent
+                } else {
+                    design::mix(design::hairline(theme), accent, 0.4)
+                },
+                text_color: Some(theme.current_container().on.into()),
+                ..design::button_style()
+            },
+            focused,
+            theme,
+        )
+    }
+    fn class<const CURRENT: bool>() -> cosmic::theme::Button {
+        cosmic::theme::Button::Custom {
+            active: Box::new(|focused, theme| appearance(theme, focused, false, CURRENT)),
+            disabled: Box::new(|theme| appearance(theme, false, false, CURRENT)),
+            hovered: Box::new(|focused, theme| appearance(theme, focused, true, CURRENT)),
+            pressed: Box::new(|focused, theme| appearance(theme, focused, true, CURRENT)),
+        }
+    }
+    if current {
+        class::<true>()
+    } else {
+        class::<false>()
+    }
 }
 
 fn key(id: CandidateId) -> u64 {

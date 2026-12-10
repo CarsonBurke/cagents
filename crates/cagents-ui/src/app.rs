@@ -96,6 +96,7 @@ pub use cagents_ui_settings::{SettingsCategory, SettingsField};
 use cagents_ui_settings::{
     SettingsDecision, SettingsDraft, SettingsFeedback, refusal, settings_update,
 };
+mod candidates_selection_ui;
 mod shared_views;
 mod sidebar_selection_ui;
 mod sidebar_ui;
@@ -3786,6 +3787,7 @@ fn user_workspace_message_blocked_while_modal(message: &Message) -> bool {
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
+        Message::CandidatesSelection(_) => false,
         Message::AccountUi(action) => action.blocked_while_modal(),
         Message::AutomationUi(action) => !action.background() && !action.answers_draft_dialog(),
         Message::Commands(action) => action.is_from_reader(),
@@ -3939,6 +3941,7 @@ fn user_message_blocked_during_update(message: &Message) -> bool {
                         | channel_ui::Action::Dismiss
                 )
                 | Message::SidebarSelection(_)
+                | Message::CandidatesSelection(_)
         )
 }
 
@@ -4723,6 +4726,7 @@ pub enum Message {
     ChromeUi(chrome_ui::Action),
     ChannelUi(channel_ui::Action),
     SidebarSelection(sidebar_selection_ui::Action),
+    CandidatesSelection(candidates_selection_ui::Action),
     BranchUi(branch_ui::Action),
     CommitUi(history_ui::Action),
     RefreshUi(refresh_ui::Action),
@@ -5566,6 +5570,7 @@ pub struct Cagents {
     worktree_protections: crate::worktree_cleanup::WindowProtections,
     channel_ui: channel_ui::State,
     sidebar_selection_ui: sidebar_selection_ui::State,
+    candidates_selection_ui: candidates_selection_ui::State,
     chat_ui: chat_ui::State,
     resume_ui: resume_ui::State,
     update_ui: update_ui::State,
@@ -11353,6 +11358,12 @@ impl Cagents {
                     Projection::Full,
                 );
             }
+            if self.candidates_selection_ui.dialog.is_some() {
+                return (
+                    self.update_candidates_selection(candidates_selection_ui::Action::Dismiss),
+                    Projection::Full,
+                );
+            }
             if self.dirty_repository_close.is_some() {
                 if self.dirty_repository_close.as_ref().is_some_and(|close| {
                     matches!(self.cards.get(&close.card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving())
@@ -15926,6 +15937,7 @@ impl Cagents {
             || self.project_ui.modal_open()
             || self.channel_ui.modal_open()
             || self.sidebar_selection_ui.dialog.is_some()
+            || self.candidates_selection_ui.dialog.is_some()
             // Mounted by `dialog` from the sidebar's own state, so nothing
             // beneath it can learn about it any other way. Leaving it out is
             // how the one dialog that is on screen *because* it is about to
@@ -16726,6 +16738,8 @@ impl Cagents {
             return Some(resume_ui::focus_id());
         }
         if let Some(dialog) = &self.sidebar_selection_ui.dialog {
+            Some(dialog.focus_target())
+        } else if let Some(dialog) = &self.candidates_selection_ui.dialog {
             Some(dialog.focus_target())
         } else if self.sidebar_state.pending_discard().is_some() {
             Some(
@@ -17971,6 +17985,15 @@ impl Cagents {
                 1.0,
             ));
         }
+        if let Some(surface) = self.candidates_selection_dialog() {
+            return Some(dialog_ui::overlay(
+                surface,
+                Some(Message::CandidatesSelection(
+                    candidates_selection_ui::Action::Dismiss,
+                )),
+                1.0,
+            ));
+        }
         if let Some(surface) = self.project_dialog_view() {
             return Some(dialog_ui::overlay(
                 surface,
@@ -18400,6 +18423,7 @@ impl Application for Cagents {
             worktree_protections: Default::default(),
             channel_ui: channel_ui::State::with_saved_worktrees(&worktrees),
             sidebar_selection_ui: sidebar_selection_ui::State::default(),
+            candidates_selection_ui: candidates_selection_ui::State::default(),
             chat_ui,
             resume_ui: resume_ui::State::default(),
             update_ui: update_ui::State::new(),
@@ -21898,6 +21922,7 @@ impl Cagents {
                 Task::batch([task, self.release_admitted_first_sends()])
             }
             Message::SidebarSelection(action) => self.update_sidebar_selection(action),
+            Message::CandidatesSelection(action) => self.update_candidates_selection(action),
             Message::BranchUi(action) => self.update_branch_ui(action),
             Message::AccountUi(action) => self.update_account_ui(action),
             Message::ResumeConversation(action) => {

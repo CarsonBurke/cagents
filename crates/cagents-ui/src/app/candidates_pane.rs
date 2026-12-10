@@ -8,7 +8,7 @@ use super::*;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
 use crate::candidates::{self as wire, CandidateId, Request, Response};
 use crate::candidates_ui::{
-    Action, Effect, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
+    Action, Bulk, BulkResults, Effect, Listed, MAX_LISTED, Session, TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 
@@ -28,6 +28,8 @@ impl Cagents {
         let mut effects = self
             .candidates_ui
             .set_theme(self.settings.editor_syntax_theme);
+        // A click with Ctrl or Shift held selects rather than opens.
+        self.candidates_ui.set_modifiers(self.keyboard_modifiers);
         effects.extend(self.candidates_ui.update(action));
         if answered {
             self.sync_worktree_candidates();
@@ -160,6 +162,43 @@ impl Cagents {
                 Action::Stats(Vec::new()),
             ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
+            Effect::Queue { ids, mode } => {
+                let bulk = Bulk::Steward(mode);
+                candidates_bulk(bulk, ids, move |client, authority, id| {
+                    candidate(client.candidates(
+                        authority,
+                        Request::Queue {
+                            id,
+                            mode,
+                            attempt: uuid::Uuid::new_v4(),
+                        },
+                    )?)
+                })
+            }
+            Effect::ConfirmDismiss(targets) => self.ask_candidates_dismissal(targets),
+            Effect::Discard {
+                ids,
+                delete_worktrees,
+            } => candidates_bulk(
+                Bulk::Dismiss { delete_worktrees },
+                ids,
+                |client, authority, id| {
+                    candidate(client.candidates(authority, Request::Discard { id })?)
+                },
+            ),
+            Effect::DeleteWorktrees {
+                dismissed,
+                text,
+                warning,
+            } => self.delete_dismissed_worktrees(dismissed, text, warning),
+            Effect::Notice { text, warning } => {
+                self.status = Some(if warning {
+                    TransientNotice::warning(text)
+                } else {
+                    TransientNotice::success(text)
+                });
+                Task::none()
+            }
         }
     }
 
@@ -499,6 +538,75 @@ fn unexpected(response: &Response) -> crate::control::ControlError {
             Response::ByChannel(_) => "a channel's candidate",
         },
     }
+}
+
+/// Carries out one change on each candidate in turn over one connection,
+/// off the update thread, answering how each came out. A refusal for one
+/// candidate does not stop the rest; losing the daemon fails those left.
+fn candidates_bulk(
+    bulk: Bulk,
+    ids: Vec<CandidateId>,
+    change: impl Fn(
+        &mut crate::control::ControlClient,
+        crate::agent_execution::Authority,
+        CandidateId,
+    ) -> Result<Box<wire::Candidate>, crate::control::ControlError>
+    + Send
+    + 'static,
+) -> Task<Message> {
+    let activity = super::request_failure::Activity::ChangeCandidates;
+    let context = transport::Context::capture();
+    let scoped = context.is_scoped();
+    cosmic::task::future(async move {
+        let fallback = ids.clone();
+        let results = tokio::task::spawn_blocking(move || -> BulkResults {
+            let mut client = match context.connect_for(true, transport::Purpose::Mutation, activity)
+            {
+                Ok(client) => client,
+                Err(error) => {
+                    return ids.into_iter().map(|id| (id, Err(error.clone()))).collect();
+                }
+            };
+            let mut results = Vec::with_capacity(ids.len());
+            let mut ids = ids.into_iter();
+            while let Some(id) = ids.next() {
+                match change(&mut client, context.authority(), id) {
+                    Ok(candidate) => results.push((id, Ok(candidate))),
+                    Err(error) => {
+                        // The daemon's answer refusing this one: the next
+                        // can go on the same connection.
+                        let answered = matches!(
+                            error,
+                            crate::control::ControlError::Remote { .. }
+                                | crate::control::ControlError::UnexpectedResponse { .. }
+                        );
+                        let message = super::request_failure::message(error, activity, scoped);
+                        results.push((id, Err(message.clone())));
+                        if !answered {
+                            // No answer, or a broken connection: a late
+                            // reply to this request would be taken for the
+                            // next one's, and every row would wait out its
+                            // own timeout. The rest are left untried; the
+                            // list read after the batch shows what became
+                            // of this one.
+                            let untried = format!("Not tried. {message}");
+                            results.extend(ids.map(|id| (id, Err(untried.clone()))));
+                            break;
+                        }
+                    }
+                }
+            }
+            results
+        })
+        .await
+        .unwrap_or_else(|error| {
+            fallback
+                .into_iter()
+                .map(|id| (id, Err(error.to_string())))
+                .collect()
+        });
+        Message::CandidatesUi(Action::Changed(bulk, results))
+    })
 }
 
 /// Runs one blocking daemon read off the update thread. A read never starts

@@ -2303,14 +2303,20 @@ impl Cagents {
                     // The window may have moved anywhere while Git worked, a
                     // channel included, so the scope it is on is re-selected
                     // to drop the retired cards rather than replaced.
-                    let select = match self.durable.active_channel {
-                        Some(channel) => self.select_channel(channel),
-                        None => {
-                            let scope = self
-                                .active_workspace
-                                .clone()
-                                .filter(|active| !active.starts_with(&target.path))
-                                .unwrap_or_else(|| target.repository.clone());
+                    // A window on no worktree shows none of this one's cards,
+                    // so it stays where it is: deleting a worktree from a
+                    // list, such as the candidates list, never moves the
+                    // window into the project.
+                    let select = match (self.durable.active_channel, self.active_workspace.clone())
+                    {
+                        (Some(channel), _) => self.select_channel(channel),
+                        (None, None) => Task::none(),
+                        (None, Some(active)) => {
+                            let scope = if active.starts_with(&target.path) {
+                                target.repository.clone()
+                            } else {
+                                active
+                            };
                             self.select_worktree(scope, false)
                         }
                     };
@@ -3864,7 +3870,7 @@ fn delete_device_worktree(target: &Target, main: &Path) -> Result<(), String> {
 /// Asks the device whether it would remove its worktree `name` of the
 /// project whose main checkout is `main`, changing nothing. The refusal is
 /// the device's, worded for the person deleting.
-fn device_worktree_removable(main: &Path, name: &str) -> DeviceRemoval {
+pub(super) fn device_worktree_removable(main: &Path, name: &str) -> DeviceRemoval {
     use crate::device_service::{GitOperation, Operation, Reply, request_for_reader};
     match request_for_reader(Operation::Git {
         root: main.to_path_buf(),
@@ -3880,13 +3886,13 @@ fn device_worktree_removable(main: &Path, name: &str) -> DeviceRemoval {
 }
 
 /// The device a device window shows, by name.
-fn device_label() -> &'static str {
+pub(super) fn device_label() -> &'static str {
     crate::device::selected().map_or("the device", |device| device.name.as_str())
 }
 
 /// `reason` as a sentence of its own: refusals are worded to follow
 /// "Could not delete …:".
-fn sentence(reason: &str) -> String {
+pub(super) fn sentence(reason: &str) -> String {
     let mut characters = reason.chars();
     characters.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(characters).collect()
@@ -5048,6 +5054,30 @@ pub(in crate::app) mod tests {
             &"buffer\n".into(),
         ));
         card
+    }
+
+    /// A window on no worktree, as when the candidates list is open before
+    /// any project is chosen, stays there when a worktree it isn't showing
+    /// is deleted: the deletion has nothing of the window's to retire.
+    #[test]
+    fn deleting_a_worktree_leaves_a_window_on_no_worktree_where_it_is() {
+        let (mut app, _root, target) = removal_lsp_app();
+        assert_eq!(app.active_workspace, None);
+        drop(app.open_candidates(None));
+        let list = app.workspace.focused();
+        let capture = app.capture_worktree_removal(&target);
+        std::fs::remove_dir(&target.path).unwrap();
+        drop(app.handle_project_action(Action::Deleted {
+            target,
+            capture,
+            result: Ok(()),
+        }));
+        assert_eq!(
+            app.active_workspace, None,
+            "the window stays on no worktree"
+        );
+        assert!(list.is_some() && app.workspace.focused() == list);
+        assert!(app.work_ui.shows_candidates());
     }
 
     #[test]

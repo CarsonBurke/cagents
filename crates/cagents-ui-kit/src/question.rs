@@ -89,6 +89,9 @@ questions! {
     ConfirmGitCommand,
     /// Deleting several sidebar rows at once.
     DeleteSidebarSelection,
+    /// Dismissing the selected candidates, and deleting their worktrees
+    /// when asked.
+    DismissCandidates,
     /// Removing a project, its channels and their sessions.
     RemoveProject,
     /// Deleting a worktree from disk.
@@ -158,6 +161,7 @@ impl Question {
             | Self::DiscardChanges
             | Self::ConfirmGitCommand
             | Self::DeleteSidebarSelection
+            | Self::DismissCandidates
             | Self::RemoveProject
             | Self::DeleteWorktree
             | Self::DeleteChannel
@@ -197,6 +201,7 @@ impl Question {
             | Self::DiscardChanges
             | Self::ConfirmGitCommand
             | Self::DeleteSidebarSelection
+            | Self::DismissCandidates
             | Self::RemoveProject
             | Self::DeleteWorktree
             | Self::DeleteChannel

@@ -13225,6 +13225,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         worktree_protections: Default::default(),
         channel_ui: channel_ui::State::default(),
         sidebar_selection_ui: sidebar_selection_ui::State::default(),
+        candidates_selection_ui: super::candidates_selection_ui::State::default(),
         chat_ui: chat_ui::State::default(),
         resume_ui: resume_ui::State::default(),
         update_ui: update_ui::State::default(),
@@ -16586,6 +16587,105 @@ fn deleting_a_worktree_mounts_its_confirmation_and_confirming_starts_the_deletio
         .find(|worktree| worktree.id == worktree_id)
         .unwrap();
     assert_eq!(row.deletion, Some(sidebar::RowDeletion::Deleting));
+}
+
+/// Dismissing candidates and deleting their worktrees from the candidates
+/// list can delete the worktree the window is in. The window then moves to
+/// the project, and the list the person was triaging from comes with it
+/// rather than closing with the worktree's tabs.
+#[test]
+fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_list() {
+    let (mut app, _directory, project, worktree) = deletable_worktree_app();
+    let _ = app.select_worktree("/repo/feature".into(), false);
+    assert_eq!(
+        app.active_workspace.as_deref(),
+        Some(Path::new("/repo/feature"))
+    );
+    let _ = app.open_candidates(None);
+    let candidate = crate::candidates::CandidateId::new_v4();
+    app.candidates_selection_ui
+        .confirmed
+        .insert(candidate, (project, worktree, "/repo/feature".into()));
+
+    let _ = app.delete_dismissed_worktrees(vec![candidate], "Dismissed 1 candidate".into(), false);
+
+    assert!(
+        app.project_ui
+            .deleting_directory(Path::new("/repo/feature")),
+        "the worktree goes through the checked deletion"
+    );
+    assert_eq!(
+        app.active_workspace.as_deref(),
+        Some(Path::new("/repo")),
+        "the window leaves the worktree being deleted"
+    );
+    let focused = app
+        .workspace
+        .focused()
+        .and_then(|card| app.cards.get(&card));
+    assert!(
+        matches!(focused, Some(CardRuntime::Work)) && app.work_ui.shows_candidates(),
+        "the candidates list is shown where the window lands"
+    );
+}
+
+/// A dismissal deletes only the worktrees its confirmation named, and only
+/// while the window lists them as it did then.
+#[test]
+fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
+    let (mut app, _directory, project, worktree) = deletable_worktree_app();
+    let named = crate::candidates::CandidateId::new_v4();
+    let unnamed = crate::candidates::CandidateId::new_v4();
+
+    // A candidate whose worktree the dialog never showed keeps it.
+    let _ = app.delete_dismissed_worktrees(vec![unnamed], "Dismissed 1 candidate".into(), false);
+    assert!(
+        !app.project_ui
+            .deleting_directory(Path::new("/repo/feature"))
+    );
+
+    // One confirmed under another identity is kept, and the notice says so
+    // after the dismissal's own summary.
+    app.candidates_selection_ui
+        .confirmed
+        .insert(named, (project, WorktreeId::new(), "/repo/feature".into()));
+    let _ = app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), false);
+    assert!(
+        !app.project_ui
+            .deleting_directory(Path::new("/repo/feature"))
+    );
+    let notice = app.status.as_ref().map(|notice| notice.message.clone());
+    assert!(
+        notice
+            .as_deref()
+            .is_some_and(|text| text.starts_with("Dismissed 1 candidate. Kept 1 worktree.")),
+        "{notice:?}"
+    );
+
+    // Two candidates confirmed with the same checkout delete it once.
+    for id in [named, unnamed] {
+        app.candidates_selection_ui
+            .confirmed
+            .insert(id, (project, worktree, "/repo/feature".into()));
+    }
+    let _ = app.delete_dismissed_worktrees(
+        vec![named, unnamed],
+        "Dismissed 2 candidates".into(),
+        false,
+    );
+    assert!(
+        app.project_ui
+            .deleting_directory(Path::new("/repo/feature"))
+    );
+    assert!(app.candidates_selection_ui.confirmed.is_empty());
+
+    // Another batch's completion leaves this one's confirmation alone.
+    let pending = crate::candidates::CandidateId::new_v4();
+    app.candidates_selection_ui
+        .confirmed
+        .insert(pending, (project, worktree, "/repo/feature".into()));
+    let _ = app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), false);
+    assert!(app.candidates_selection_ui.confirmed.contains_key(&pending));
 }
 
 /// Both rails speak for one worktree. The context rail's Changes and Pull
