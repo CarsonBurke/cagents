@@ -500,9 +500,13 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
             };
             for effect in run(app.update(message)) {
                 if let iced::runtime::Action::Clipboard(
-                    iced::runtime::clipboard::Action::WriteData(data, _),
+                    iced::runtime::clipboard::Action::WriteDataIf {
+                        contents: data,
+                        is_current,
+                    },
                 ) = effect
                 {
+                    assert!(is_current());
                     let png = data.as_bytes("image/png").expect("PNG is offered");
                     let decoded = image::load_from_memory(&png).unwrap().into_rgba8();
                     assert_eq!(decoded.into_raw(), [9, 8, 7, 255]);
@@ -29187,9 +29191,24 @@ pub(super) fn assert_chat_copy_task_has_no_effects(task: Task<Message>, reason: 
     );
 }
 
-fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
+// Apply the same guard as the windowing shell when inspecting a text write.
+pub(super) fn clipboard_text(
+    effect: iced::runtime::Action<cosmic::Action<Message>>,
+) -> Option<String> {
+    use iced::runtime::{Action, clipboard};
+    match effect {
+        Action::Clipboard(clipboard::Action::Write { contents, .. }) => Some(contents),
+        Action::Clipboard(clipboard::Action::WriteIf {
+            contents,
+            is_current,
+        }) => is_current().then_some(contents),
+        _ => None,
+    }
+}
+
+fn chat_copy_clipboard_action(task: Task<Message>) -> iced::runtime::clipboard::Action {
     use iced::futures::StreamExt;
-    let copied = tokio::runtime::Builder::new_current_thread()
+    tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap()
@@ -29198,19 +29217,22 @@ fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
                 .expect("valid completion must produce clipboard work");
             tokio::time::timeout(Duration::from_secs(1), async {
                 while let Some(effect) = effects.next().await {
-                    if let iced::runtime::Action::Clipboard(
-                        iced::runtime::clipboard::Action::Write { contents, .. },
-                    ) = effect
-                    {
-                        return contents;
+                    if let iced::runtime::Action::Clipboard(action) = effect {
+                        return action;
                     }
                 }
                 panic!("valid completion must emit a real clipboard write");
             })
             .await
             .expect("valid completion clipboard deadline")
-        });
-    assert_eq!(copied, expected);
+        })
+}
+
+fn assert_chat_copy_task_writes(task: Task<Message>, expected: &str) {
+    let contents = clipboard_text(iced::runtime::Action::Clipboard(
+        chat_copy_clipboard_action(task),
+    ));
+    assert_eq!(contents.as_deref(), Some(expected));
 }
 
 fn assert_chat_copy_task_has_no_clipboard_write(task: Task<Message>, reason: &str) {
@@ -29230,10 +29252,9 @@ fn assert_chat_copy_task_has_no_clipboard_write(task: Task<Message>, reason: &st
             .expect("deferred copy and its acknowledgement timer must settle")
         });
     assert!(
-        effects.iter().all(|effect| !matches!(
-            effect,
-            iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write { .. })
-        )),
+        effects
+            .into_iter()
+            .all(|effect| clipboard_text(effect).is_none()),
         "{reason}"
     );
 }
@@ -29974,9 +29995,9 @@ fn logical_message_copy_deferred_write_reads_again_after_destructive_publication
         let mut bounced = None;
         for effect in effects {
             match effect {
-                iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write {
-                    ..
-                }) => panic!("{change}: a stale read reached the clipboard"),
+                iced::runtime::Action::Clipboard(_) => {
+                    panic!("{change}: a stale read reached the clipboard")
+                }
                 iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
                     Action::MessageCopied(target, id, request, result),
                 ))) => bounced = Some((target, id, request, result)),
@@ -30156,7 +30177,7 @@ fn newer_chat_copy_blocks_delayed_full_message_clipboard_write() {
 }
 
 #[test]
-fn copying_in_a_native_field_supersedes_async_message_copy() {
+fn copying_in_a_native_field_supersedes_a_queued_message_write() {
     use cosmic::app::native_clipboard::{Clipboard, set_widget_clipboard_write_observer};
     use iced::advanced::widget::operation;
     use iced::runtime::{UserInterface, user_interface::Cache};
@@ -30165,6 +30186,12 @@ fn copying_in_a_native_field_supersedes_async_message_copy() {
     let _context = text_copy::isolated_context();
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (_, target, request, body) = valid_message_copy_completion(&mut app);
+    let pending = chat_copy_clipboard_action(app.handle_chat_ui(Action::MessageCopied(
+        target,
+        "last-part".into(),
+        request,
+        Ok(body),
+    )));
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let id = widget::Id::new("copy-test-field");
     let mut ui = UserInterface::build(
@@ -30202,16 +30229,10 @@ fn copying_in_a_native_field_supersedes_async_message_copy() {
     );
     set_widget_clipboard_write_observer(None);
     assert_eq!(statuses.last(), Some(&iced::event::Status::Captured));
-    assert_chat_copy_task_has_no_effects(
-        app.handle_chat_ui(Action::MessageCopied(
-            target,
-            "last-part".into(),
-            request,
-            Ok(body),
-        )),
-        "the native clipboard write supersedes the outstanding read",
-    );
-    assert!(!shows_copied(app.chat_runtime_mut(target).unwrap()));
+    let iced::runtime::clipboard::Action::WriteIf { is_current, .. } = pending else {
+        panic!("the message copy must queue a guarded clipboard action");
+    };
+    assert!(!is_current(), "the native write supersedes the queued copy");
 }
 
 #[test]

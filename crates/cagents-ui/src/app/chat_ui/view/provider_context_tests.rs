@@ -120,10 +120,7 @@ fn clipboard(task: Task<Message>, expected: Option<&str>) {
         tokio::time::timeout(Duration::from_secs(3), async {
             if let Some(mut effects) = iced::runtime::task::into_stream(task) {
                 while let Some(effect) = effects.next().await {
-                    if let iced::runtime::Action::Clipboard(
-                        iced::runtime::clipboard::Action::Write { contents, .. },
-                    ) = effect
-                    {
+                    if let Some(contents) = super::super::tests::clipboard_text(effect) {
                         assert_eq!(Some(contents.as_str()), expected);
                         return;
                     }

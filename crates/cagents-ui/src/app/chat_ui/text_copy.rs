@@ -601,10 +601,9 @@ impl Cagents {
     }
 }
 
-/// Writes the text `request` read for item `id`, checked like
-/// [`Intent::write_text`] when the effect is polled. A source that changed after
-/// the read was accepted is read again, as if the change had come first,
-/// rather than dropping the copy without a word.
+/// Checks the source when the task is polled and the copy order again when the
+/// shell writes. A source that changed after the read was accepted is read
+/// again as if the change had come first.
 fn message_clipboard_write(
     target: Target,
     row: RowTarget,
@@ -632,13 +631,15 @@ fn message_clipboard_write(
             prefix if text.is_empty() => prefix.to_owned(),
             prefix => format!("{prefix}\n\n{text}"),
         };
-        iced::clipboard::write(text).map(cosmic::Action::App)
+        request.intent.write_literal(text)
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{assert_chat_copy_task_has_no_effects, copy_refusal, shows_copied};
+    use super::super::tests::{
+        assert_chat_copy_task_has_no_effects, clipboard_text, copy_refusal, shows_copied,
+    };
     use super::*;
 
     const CHILD: &str = "child";
@@ -781,10 +782,7 @@ mod tests {
             .block_on(async {
                 let mut effects = iced::runtime::task::into_stream(task)?;
                 while let Some(effect) = effects.next().await {
-                    if let iced::runtime::Action::Clipboard(
-                        iced::runtime::clipboard::Action::Write { contents, .. },
-                    ) = effect
-                    {
+                    if let Some(contents) = clipboard_text(effect) {
                         return Some(contents);
                     }
                 }

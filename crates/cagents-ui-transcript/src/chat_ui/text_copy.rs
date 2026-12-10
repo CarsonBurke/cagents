@@ -3,8 +3,7 @@
 //!
 //! Every surface's copy takes a turn in one process-wide order: starting a
 //! copy supersedes older ones, including reads still in flight, and a copy
-//! checks it is still the newest when its clipboard effect is polled, not
-//! only when its read is handled.
+//! checks it is still the newest when the shell writes to the clipboard.
 use crate::design;
 use cagents::chat;
 use cagents_ui_kit::interaction;
@@ -84,8 +83,8 @@ pub fn compatible(captured: &chat::TextCopySource, current: &chat::TextCopySourc
 }
 
 /// All production UI surfaces share one clipboard intent context. An
-/// [`Intent`] owns its context, so polling its task never depends on
-/// thread-local state.
+/// [`Intent`] owns its context, so its task and clipboard action never depend
+/// on thread-local state.
 #[derive(Clone, Debug, Default)]
 struct Context(Arc<AtomicU64>);
 
@@ -141,38 +140,30 @@ impl Intent {
         iced::runtime::clipboard::write_if(text, move || self.is_current()).map(cosmic::Action::App)
     }
 
-    /// Writes `contents`, if this is still the newest copy when the effect is
-    /// polled.
+    /// Writes `contents` if this is still the newest copy when the windowing
+    /// shell writes to the clipboard.
     pub fn write_data<Message: Send + 'static>(
         self,
         contents: impl iced::clipboard::mime::AsMimeTypes + Send + Sync + 'static,
     ) -> Task<Message> {
-        let mut contents = Some(contents);
-        iced::Task::done(()).then(move |_| match contents.take() {
-            Some(contents) if self.is_current() => {
-                iced::clipboard::write_data(contents).map(cosmic::Action::App)
-            }
-            _ => Task::none(),
-        })
+        iced::runtime::clipboard::write_data_if(contents, move || self.is_current())
+            .map(cosmic::Action::App)
     }
 
-    /// Writes `text`, checked like [`Self::write_data`]. The effect retains
-    /// the shared text and makes its string only when it writes.
+    /// Defers making a string from `text` until the task is polled.
     fn write_shared<Message: Send + 'static>(self, text: Arc<str>) -> Task<Message> {
         iced::Task::done(()).then(move |_| {
             if self.is_current() {
-                iced::clipboard::write(text.to_string()).map(cosmic::Action::App)
+                self.clone().write_literal(text.to_string())
             } else {
                 Task::none()
             }
         })
     }
 
-    /// Writes `text` read from a source, checked when the effect is polled
-    /// as well as when the read was handled: a newer copy or a change to the
-    /// source may come while the effect is pending. A source that changed
-    /// hands the text to `stale`, whose message handles the read as if the
-    /// change had come first, rather than dropping the copy without a word.
+    /// Checks the source when the task is polled and the copy order again when
+    /// the shell writes. If the source changed, `stale` handles the read as if
+    /// the change had come first.
     pub fn write_text<Message: Send + 'static>(
         self,
         text: String,
@@ -187,7 +178,7 @@ impl Intent {
             if !self.is_current() {
                 Task::none()
             } else if authority_is_current() {
-                iced::clipboard::write(text).map(cosmic::Action::App)
+                self.clone().write_literal(text)
             } else {
                 cosmic::task::message(stale(text))
             }
@@ -197,7 +188,7 @@ impl Intent {
 
 /// Writes `text` as a new copy, superseding older ones. The caller retains
 /// immutable shared text, never a view-time `String`, and the string is made
-/// only when the write happens.
+/// only when the copy task is polled.
 pub fn write_shared_literal<Message: Send + 'static>(text: Arc<str>) -> Task<Message> {
     Intent::begin().write_shared(text)
 }
@@ -301,8 +292,11 @@ mod tests {
                 let mut effects = iced::runtime::task::into_stream(task).unwrap();
                 match effects.next().await {
                     Some(iced::runtime::Action::Clipboard(
-                        iced::runtime::clipboard::Action::Write { contents, .. },
-                    )) => Some(contents),
+                        iced::runtime::clipboard::Action::WriteIf {
+                            contents,
+                            is_current,
+                        },
+                    )) => is_current().then_some(contents),
                     _ => None,
                 }
             })
@@ -318,26 +312,30 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_copy_cancels_a_write_already_scheduled() {
+    fn a_newer_copy_cancels_text_already_queued_for_the_clipboard() {
         use iced::futures::StreamExt;
+        use iced::runtime::{Action, clipboard};
         let _scope = isolated_context();
         let shared: Task<()> = write_shared_literal("older".into());
+        let poll = |task| {
+            iced::futures::executor::block_on(
+                iced::runtime::task::into_stream(task).unwrap().next(),
+            )
+        };
+        let shared = poll(shared);
         let read: Task<()> = Intent::begin().write_text(
             "older read".into(),
             || true,
             |_| unreachable!("the source is current"),
         );
+        let read = poll(read);
         invalidate();
-        for task in [shared, read] {
-            let effects = iced::futures::executor::block_on(
-                iced::runtime::task::into_stream(task)
-                    .unwrap()
-                    .collect::<Vec<_>>(),
-            );
-            assert!(
-                effects.is_empty(),
-                "the gate must run when the clipboard task is polled"
-            );
+        for effect in [shared, read] {
+            let Some(Action::Clipboard(clipboard::Action::WriteIf { is_current, .. })) = effect
+            else {
+                panic!("the task must queue a guarded clipboard action");
+            };
+            assert!(!is_current());
         }
     }
 

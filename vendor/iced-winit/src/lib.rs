@@ -2431,6 +2431,14 @@ where
             clipboard::Action::WriteData(contents, kind) => {
                 clipboard.write_data(kind, ClipboardStoreData(contents))
             }
+            clipboard::Action::WriteDataIf { contents, is_current } => {
+                if is_current() {
+                    clipboard.write_data(
+                        core::clipboard::Kind::Standard,
+                        ClipboardStoreData(contents),
+                    );
+                }
+            }
             clipboard::Action::ReadData(allowed, tx, kind) => {
                 clipboard.read_data(kind, allowed, move |result| {
                     let _ = tx.send(result);
