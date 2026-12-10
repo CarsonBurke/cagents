@@ -162,13 +162,15 @@ fn cached_usage_cannot_cross_a_newer_codex_login_change() {
             .refresh
     );
 
-    owner.restore(true, Some(reading(NOW - 1_000, "old@example.invalid")), NOW);
-    assert_eq!(
-        owner.snapshot().unwrap().observed_at,
-        original.snapshot.observed_at
-    );
-    assert!(owner.usage_invalidated(NOW));
-    assert!(!owner.has_fresh_cached_usage(NOW));
+    for at in [NOW - 1_000, NOW] {
+        owner.restore(true, Some(reading(at, "old@example.invalid")), NOW);
+        assert_eq!(
+            owner.snapshot().unwrap().observed_at,
+            original.snapshot.observed_at
+        );
+        assert!(owner.usage_invalidated(NOW));
+        assert!(!owner.has_fresh_cached_usage(NOW));
+    }
 
     let signed_in = reading(NOW + 1, "new@example.invalid");
     owner.restore(true, Some(signed_in.clone()), NOW + 1);

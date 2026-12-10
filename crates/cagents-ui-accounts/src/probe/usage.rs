@@ -216,7 +216,7 @@ impl ProbeOwner {
         let current = self.snapshot();
         let blocks = |seen| seen == at || observed_after(seen, at, now);
         if at > now.saturating_add(schedule::CLOCK_SLACK)
-            || self.usage.codex_login_changed_after(at, now)
+            || self.usage.codex_login_changed_at.is_some_and(blocks)
             || self.usage.live_usage_received_at.is_some_and(blocks)
             || current.is_some_and(|current| {
                 blocks(current.observed_at)
