@@ -325,6 +325,7 @@ mod tests {
         let _lease = lease(&host);
         let _notifications = notifications(&host);
         let root = path.parent().unwrap();
+        std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
         let home = root.join("home/.codex");
         let alternate = root.join("home/alternate-codex");
         std::fs::create_dir(&alternate).unwrap();
@@ -362,7 +363,12 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         spec.provider = Provider::Codex;
         let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
         let run = settled(&host, accepted.run.id);
-        assert_eq!(run.state, State::Succeeded, "{run:?}");
+        assert_eq!(
+            run.state,
+            State::Succeeded,
+            "{run:?}\n{}",
+            std::fs::read_to_string(root.join("codex.stderr")).unwrap_or_default()
+        );
         let agent = agent_execution::registry(&host)
             .unwrap()
             .lock()
