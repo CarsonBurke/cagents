@@ -798,6 +798,20 @@ impl ResumePane {
         Err("This pane moved on before the conversation could reopen. Nothing was started.".into())
     }
 
+    pub(super) fn captured_open(
+        db: &Connection,
+        origin: &PaneResumeOrigin,
+    ) -> Result<Self, String> {
+        let pane = Self::captured(db, origin)?;
+        if let Some(pane) = pane
+            && views::store::saved_chat_pane(db, origin.source.id)?
+                .is_some_and(|saved| saved.id == origin.card)
+        {
+            return Ok(pane);
+        }
+        Err("The pane closed before its conversation could reopen.".into())
+    }
+
     pub(super) fn find(db: &Connection, source: &Session) -> Result<Option<Self>, String> {
         if let Some(pane) = resume_source_pane(db, source)? {
             return Self::for_card(db, pane).map(Some);
@@ -954,6 +968,72 @@ mod tests {
         let mut registry = Registry::at(&path).unwrap();
         assert!(registry.bind_pane_chat_start(card, None, &source).unwrap());
         (directory, registry, card, source)
+    }
+
+    #[test]
+    fn automatic_successor_cannot_start_when_its_pane_closes_during_preparation() {
+        use crate::workspace_model::{
+            ModelEdit,
+            views::{Change, Pane, Scope},
+        };
+
+        let (directory, mut registry, card, mut source) = fixture();
+        source.launch.session_id = Some("fixture-conversation".into());
+        let path = directory.path().to_path_buf();
+        let scope = Scope::Worktree {
+            repository: path.clone(),
+            path: path.clone(),
+        };
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: path.clone(),
+                name: "Fixture".into(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: vec![Pane {
+                    id: card,
+                    title: "Idle pane".into(),
+                    user_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 0.5,
+                    kind: CardKind::Chat(source.clone()),
+                    scope: None,
+                }],
+                closed: vec![],
+            })
+            .unwrap();
+        let model = registry.model().unwrap();
+        let origin = PaneResumeOrigin {
+            registry: model.identity,
+            card,
+            source: source.clone(),
+        };
+        let view = model.views.iter().find(|view| view.scope == scope).unwrap();
+        let mut other = Registry::at(&path.join("model.sqlite3")).unwrap();
+        let successor = TerminalId::new();
+        let mut removed = false;
+        let result = registry.prepare_open_pane_chat_successor(successor, &source, &origin, |_| {
+            if !removed {
+                other
+                    .apply(&ModelEdit::ChangeView {
+                        scope: scope.clone(),
+                        expected_revision: view.revision,
+                        operation: uuid::Uuid::new_v4(),
+                        change: Change::Remove { id: card },
+                    })
+                    .unwrap();
+                removed = true;
+            }
+            false
+        });
+        assert!(removed);
+        assert!(result.is_err());
+        assert!(registry.chat_pane_descriptor(source.id).unwrap().is_none());
+        assert!(registry.session_lineage(successor).unwrap().is_none());
     }
 
     #[test]

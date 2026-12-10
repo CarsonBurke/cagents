@@ -1030,20 +1030,21 @@ fn reopen_at(
     let prepare = source.native_continuity.retains_provider()
         || chat::is_unstarted_resume_successor(source)
         || original.is_some()
-        || codex_pair;
+        || codex_pair
+        || pane_origin.is_some();
     let mut start = if prepare {
-        let ServerResponse::ChatResumePrepared { session: prepared } = request(match pane_origin {
-            Some(origin) => ClientRequest::ChatPreparePaneResume {
-                origin: Box::new(origin),
-                source: saved.clone(),
-                with_queue: false,
-            },
-            None => ClientRequest::ChatPrepareResume {
-                source: saved.clone(),
-            },
-        })?
-        else {
-            return Err("The daemon answered the resume with something else".into());
+        let prepared = if let Some(origin) = &pane_origin {
+            super::super::chat::prepare_ordinary_pane_resume(host, saved.clone(), origin)
+                .map_err(|error| error.message)?
+        } else {
+            let ServerResponse::ChatResumePrepared { session } =
+                request(ClientRequest::ChatPrepareResume {
+                    source: saved.clone(),
+                })?
+            else {
+                return Err("The daemon answered the resume with something else".into());
+            };
+            session
         };
         start_prepared(saved, prepared)?
     } else {
