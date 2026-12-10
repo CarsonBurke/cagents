@@ -391,7 +391,7 @@ fn current_agent_process(
 /// Publish the exact bound surface with the shared view's ordinary insertion
 /// rules. An existing owner, alias or retired card already settled placement.
 pub(super) fn publish_automation_pane(
-    transaction: &Transaction<'_>,
+    transaction: &rusqlite::Transaction<'_>,
     agent: &crate::agent_execution::Agent,
     title: &str,
 ) -> Result<bool, String> {

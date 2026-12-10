@@ -8117,7 +8117,10 @@ pub(super) fn settle_visible_automation(
     retained_actor::finish_close(host, handle, &target.source)?;
     super::agent_execution::stopped(host, &target.source)?;
     let Some((terminal, worker, _)) = paired else {
-        return Ok(());
+        return host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .mark_automation_chat_stopped(source.id, target.instance);
     };
     let exit = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -8168,6 +8171,7 @@ pub(super) fn settle_visible_automation(
     if let Some(record) = state.chats.get_mut(&source.id) {
         record.paired_terminal = None;
     }
+    state.mark_automation_chat_stopped(source.id, target.instance)?;
     drop(state);
     if changed {
         super::agent_execution::announce(host, &registry);

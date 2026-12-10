@@ -18,13 +18,17 @@ pub(in crate::host) struct CloseRemoval {
 /// a transcript page, refuse a chat that would run. Nor does a writer whose
 /// provider has ended and left nothing unsettled: its pane resumes through
 /// an ordinary admission.
-fn holds_slot(record: &Record) -> bool {
+fn holds_slot(state: &HostState, record: &Record) -> bool {
     !record.handle.is_read_only_history()
-        && (record.handle.owns_work() || !record.handle.is_completed())
+        && (!record.handle.is_completed()
+            || (record.handle.owns_work() && !state.automation_chat_stopped(record)))
 }
 
 pub(super) fn holding(state: &HostState, id: &TerminalId) -> bool {
-    state.chats.get(id).is_some_and(holds_slot)
+    state
+        .chats
+        .get(id)
+        .is_some_and(|record| holds_slot(state, record))
 }
 
 /// Residents that hold a slot.
@@ -32,7 +36,7 @@ fn holders(state: &HostState) -> usize {
     state
         .chats
         .values()
-        .filter(|record| holds_slot(record))
+        .filter(|record| holds_slot(state, record))
         .count()
 }
 
@@ -142,7 +146,7 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
 fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
     let handle = &record.handle;
     let settled = !handle.is_close_only()
-        && holds_slot(record)
+        && holds_slot(state, record)
         && !handle.is_completed()
         && handle.takes_courier()
         && handle.update_activity() == (false, true)
@@ -612,14 +616,16 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
                     "starting".into()
                 } else if record.handle.is_read_only_history() {
                     "saved history only (no slot)".into()
-                } else if !holds_slot(record) {
+                } else if !holds_slot(state, record) {
                     "stopped (no slot)".into()
                 } else if record.handle.is_completed() {
                     "closed".into()
                 } else {
                     format!("{:?}", record.handle.activity())
                 },
-                release_blocked: if record.handle.owns_work() {
+                release_blocked: if record.handle.owns_work()
+                    && !state.automation_chat_stopped(record)
+                {
                     Some("Actor owns live or unconfirmed provider work".into())
                 } else if !record.subscribers.is_empty() {
                     Some("A client is attached".into())
@@ -1591,6 +1597,74 @@ mod tests {
         }
         assert_eq!(admitted, 1);
         assert_eq!(usage(&host.lock().unwrap()), 0);
+    }
+
+    #[test]
+    fn proved_automation_stop_releases_capacity_without_erasing_failure() {
+        let host = host();
+        let mut state = host.lock().unwrap();
+        state.native_chat_capacity = 1;
+        let source = session();
+        let handle = Handle::fixture_failed_remote();
+        let diagnostic = handle
+            .failure()
+            .expect("failure fixture must retain its diagnostic");
+        let instance = uuid::Uuid::new_v4();
+        state.chats.insert(
+            source.id,
+            Record {
+                session: source.clone(),
+                handle,
+                execution_instance: instance,
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                subscribers: BTreeMap::new(),
+                observations: BTreeMap::new(),
+                completion_observed: true,
+                returning_terminal: false,
+            },
+        );
+        assert_eq!(usage(&state), 1);
+        assert!(
+            state
+                .mark_automation_chat_stopped(source.id, uuid::Uuid::new_v4())
+                .is_err()
+        );
+        assert_eq!(usage(&state), 1);
+
+        state
+            .mark_automation_chat_stopped(source.id, instance)
+            .unwrap();
+        assert_eq!(usage(&state), 0);
+        assert_eq!(
+            state.chats[&source.id].handle.failure().as_deref(),
+            Some(diagnostic.as_str())
+        );
+        assert_eq!(
+            status_from_state(&state).residents[0].status,
+            "stopped (no slot)"
+        );
+
+        state.chats.get_mut(&source.id).unwrap().execution_instance = uuid::Uuid::new_v4();
+        state.chat_added(source.id);
+        assert_eq!(
+            usage(&state),
+            1,
+            "a replacement requires its own exact stop"
+        );
+        state.chats.get_mut(&source.id).unwrap().execution_instance = instance;
+        assert_eq!(
+            usage(&state),
+            1,
+            "publishing the replacement prunes the old stop"
+        );
+        state
+            .mark_automation_chat_stopped(source.id, instance)
+            .unwrap();
+        let removed = state.remove_chat(source.id).unwrap();
+        state.chats.insert(source.id, removed);
+        assert_eq!(usage(&state), 1, "removing the attachment prunes its stop");
     }
 
     #[test]
