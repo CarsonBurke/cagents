@@ -953,7 +953,7 @@ follow_job() {
     if pid=$(job_process); then
         # Each ends with the job, or when SECONDS pass.
         local -a until=()
-        [ -z "$seconds" ] || until=(timeout "$seconds")
+        [ -z "$seconds" ] || until=(timeout --foreground "$seconds")
         "${until[@]}" tail -s 0.5 -n "$lines" --pid="$pid" -f -- "$job/out" &
         out=$!
         "${until[@]}" tail -s 0.5 -n "$lines" --pid="$pid" -f -- "$job/err" >&2 &
@@ -972,7 +972,7 @@ follow_job() {
     local status
     status=$(cat -- "$job/status" 2>/dev/null) ||
         die "the pair stopped without a status; its output is in $job"
-    [ ! -e "$job/cancelled" ] || printf 'native-evidence-remote: the pair was cancelled\n' >&2
+    [ "$status" = 0 ] || [ ! -e "$job/cancelled" ] || printf 'native-evidence-remote: the pair was cancelled\n' >&2
     exit "$status"
 }
 
@@ -987,13 +987,7 @@ cmd_pair_job() {
     for argument in "$@"; do
         case $previous in
             --steps) steps=$argument ;;
-            --before | --after)
-                if [ -d "$argument" ]; then
-                    identity+=("$(snapshot "$(cd -- "$argument" && pwd -P)")")
-                else
-                    identity+=("$(git rev-parse --verify --quiet "$argument^{commit}")")
-                fi
-                ;;
+            --before | --after) identity+=("$(resolve_source "$argument" && printf %s "$source_commit")") ;;
         esac
         previous=$argument
     done
