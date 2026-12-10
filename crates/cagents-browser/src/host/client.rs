@@ -48,7 +48,8 @@ wrap_app! {
             if browser && crate::devtools::take_pipe() {
                 command_line.append_switch(Some(&CefString::from(crate::devtools::SWITCH)));
             }
-            for (name, value) in SWITCHES {
+            let switches = if crate::snapshot::role() { crate::snapshot::SWITCHES } else { SWITCHES };
+            for (name, value) in switches {
                 let name = CefString::from(*name);
                 match value {
                     Some(value) => command_line.append_switch_with_value(Some(&name), Some(&CefString::from(*value))),
@@ -57,8 +58,17 @@ wrap_app! {
             }
         }
 
+        // The snapshot host's pages have no clipboard to bridge.
         fn render_process_handler(&self) -> Option<RenderProcessHandler> {
-            Some(render::handler())
+            (!crate::snapshot::role()).then(render::handler)
+        }
+
+        fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
+            if let Some(registrar) = registrar
+                && crate::snapshot::role()
+            {
+                crate::snapshot::register_scheme(registrar);
+            }
         }
     }
 }

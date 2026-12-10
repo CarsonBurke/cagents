@@ -12,6 +12,7 @@ mod devtools;
 mod host;
 mod profiles;
 mod render;
+mod snapshot;
 mod vk;
 
 use std::{
@@ -77,14 +78,22 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
         .map_err(|error| format!("create the profile {}: {error}", profile.display()))?;
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let path = |path: &Path| CefString::from(path.to_string_lossy().as_ref());
+    // The snapshot host draws untrusted pages unasked, so it runs them in
+    // Chromium's sandbox and keeps no profile on disk; without a sandbox
+    // it doesn't start.
+    let snapshots = snapshot::role();
     let settings = Settings {
-        no_sandbox: 1,
+        no_sandbox: i32::from(!snapshots),
         windowless_rendering_enabled: 1,
         browser_subprocess_path: path(&executable),
         resources_dir_path: path(&runtime),
         locales_dir_path: path(&runtime.join("locales")),
         root_cache_path: path(&profile),
-        cache_path: path(&profile.join("Default")),
+        cache_path: if snapshots {
+            CefString::default()
+        } else {
+            path(&profile.join("Default"))
+        },
         log_file: path(&profile.join("cef.log")),
         log_severity: LogSeverity::WARNING,
         background_color: 0xffff_ffff,
@@ -99,11 +108,20 @@ fn run(args: &Args, app: &mut App, channel: &Arc<Channel>) -> Result<(), String>
     {
         return Err("CEF failed to initialize; see cef.log in the profile".into());
     }
+    if snapshots {
+        snapshot::start()?;
+    }
     let writer = host::start(channel.clone());
     let requests = channel.clone();
     let reader = std::thread::Builder::new()
         .name("cagents-browser-requests".into())
-        .spawn(move || read_requests(&requests))
+        .spawn(move || {
+            if snapshots {
+                read_snapshot_requests(&requests);
+            } else {
+                read_requests(&requests);
+            }
+        })
         .map_err(|error| error.to_string())?;
     run_message_loop();
     host::stop();
@@ -201,4 +219,35 @@ fn read_requests(channel: &Channel) {
         }
     }
     host::post(None);
+}
+
+/// Hands each request to the snapshot host's loop, with the page a
+/// snapshot carries.
+fn read_snapshot_requests(channel: &Channel) {
+    loop {
+        match channel.recv::<Request>() {
+            Ok(Some(Received { message, fds })) => {
+                let page = match (&message, fds.first()) {
+                    (Request::Snapshot { .. }, Some(fd)) => {
+                        transport::attached_bytes(fd, wire::MAX_SNAPSHOT_PAGE)
+                            .inspect_err(|error| {
+                                eprintln!("cagents-browser: could not read a page: {error}");
+                            })
+                            .ok()
+                    }
+                    _ => None,
+                };
+                snapshot::post(Some(message), page);
+            }
+            Ok(None) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                eprintln!("cagents-browser: ignored a malformed request: {error}");
+            }
+            Err(error) => {
+                eprintln!("cagents-browser: the UI's socket failed: {error}");
+                break;
+            }
+        }
+    }
+    snapshot::post(None, None);
 }

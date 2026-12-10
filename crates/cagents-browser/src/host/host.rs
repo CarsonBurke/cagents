@@ -29,7 +29,7 @@ use crate::{client, vk};
 
 /// The CEF and Chromium versions, for the UI's diagnostics. The executable
 /// links exactly the distribution these headers came from.
-fn engine_version() -> String {
+pub fn engine_version() -> String {
     let version = sys::CEF_VERSION
         .strip_suffix(b"\0")
         .unwrap_or(sys::CEF_VERSION);
@@ -684,6 +684,16 @@ pub fn handle(request: Option<Request>) {
                 dismiss_dialog(pane);
             }
         }
+        // Only the snapshot host draws pages offscreen; see `snapshot`.
+        Request::Snapshot { job, .. } => send(
+            Event::Snapshot {
+                job,
+                outcome: wire::SnapshotOutcome::Failed {
+                    reason: "This browser host draws no snapshots".into(),
+                },
+            },
+            Vec::new(),
+        ),
     }
 }
 
