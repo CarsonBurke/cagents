@@ -368,3 +368,86 @@ fn an_older_client_keeps_legacy_reads_and_edits_but_receives_no_delta_notificati
     delivery.close_after_drain();
     assert!(delivery.pop().is_none());
 }
+
+#[test]
+fn move_request_does_not_replay_or_create_a_channel_after_its_source_was_retired() {
+    use crate::workspace_model::{ChannelIncarnation, PaneDestination};
+
+    let (directory, host, _) = fixture();
+    let (source, destination) = seeded_scopes(&host, directory.path());
+    let (Scope::Channel(from), Scope::Channel(to)) = (&source, &destination) else {
+        unreachable!();
+    };
+    let from = *from;
+    let to = *to;
+    let model = snapshot(&host, None).unwrap();
+    let pane = model
+        .views
+        .iter()
+        .find(|view| view.scope == source)
+        .unwrap()
+        .panes[0]
+        .id;
+    let move_request = |destination, operation| {
+        process_request(
+            &host,
+            1,
+            ClientRequest::MovePane {
+                pane: Some(pane),
+                destination,
+                operation,
+            },
+        )
+    };
+    let operation = uuid::Uuid::new_v4();
+    assert!(matches!(
+        move_request(PaneDestination::Channel(to), operation)
+            .unwrap()
+            .0,
+        ServerResponse::PaneMoved(_)
+    ));
+    let model = snapshot(&host, None).unwrap();
+    let expected_view_revision = model
+        .views
+        .iter()
+        .find(|view| view.scope == source)
+        .unwrap()
+        .revision;
+    apply(
+        &host,
+        ModelEdit::RetireEmptyChannel {
+            home: ChannelIncarnation {
+                registry: model.identity,
+                channel: from,
+                creation_ordinal: model.channel(from).unwrap().ordinal,
+            },
+            expected_view_revision,
+        },
+    );
+    assert!(snapshot(&host, None).unwrap().channel(from).is_none());
+    apply(
+        &host,
+        ModelEdit::CreateChannel {
+            id: from,
+            repository: directory.path().to_owned(),
+            title: "Recreated".into(),
+            title_source: Default::default(),
+            checkout: None,
+        },
+    );
+
+    let before = snapshot(&host, None).unwrap();
+    for destination in [
+        PaneDestination::Channel(to),
+        PaneDestination::NewChannel {
+            id: ChannelId::new(),
+            title: "Stale retry".into(),
+        },
+    ] {
+        let replay = move_request(destination, operation).unwrap_err();
+        assert_eq!(replay.code, ProtocolErrorCode::InvalidRequest);
+        assert!(!replay.retryable);
+        assert!(replay.message.contains("already recorded"), "{replay:?}");
+        assert_eq!(snapshot(&host, None).unwrap(), before);
+    }
+}

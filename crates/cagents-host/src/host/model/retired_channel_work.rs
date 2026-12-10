@@ -332,6 +332,7 @@ mod tests {
         }
         rows.remove("project_close_sequences").unwrap();
         rows.remove("scope_retired_panes").unwrap();
+        rows.remove("detached_view_operations").unwrap();
         for table in [
             "local_pane_chat_drafts",
             "local_pane_chat_replacements",
@@ -373,6 +374,7 @@ mod tests {
         schema::require_current(&registry.db).unwrap();
         let migrated = rows(&registry.db);
         assert!(migrated["scope_retired_panes"].is_empty());
+        assert!(migrated["detached_view_operations"].is_empty());
         assert_eq!(
             migrated["project_close_sequences"],
             vec![vec![

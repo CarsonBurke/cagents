@@ -667,6 +667,33 @@ pub(super) fn apply_with_chat_source(
         }
         return Ok(false);
     }
+    if let ModelEdit::ChangeView {
+        operation, change, ..
+    } = edit
+    {
+        if let Change::RemoveSource {
+            registry,
+            repository,
+            ..
+        } = change
+        {
+            let identity: String = transaction
+                .query_row("SELECT identity FROM metadata WHERE key=0", [], |row| {
+                    row.get(0)
+                })
+                .map_err(|error| error.to_string())?;
+            if *registry == crate::workspace_model::NO_REGISTRY
+                || identity != registry.to_string()
+                || project(transaction, scope)? != *repository
+            {
+                return Err(EditError::RemovalConflict);
+            }
+        }
+        // A replay against a recreated channel must not register a view.
+        if operation_seen(transaction, *operation)? {
+            return Ok(false);
+        }
+    }
     // Even an empty seed creates an authoritative view, so another client sees
     // emptiness rather than an uninitialized migration.
     let existed = store::scope_id(transaction, scope)?.is_some();
@@ -711,27 +738,6 @@ pub(super) fn apply_with_chat_source(
             change,
             ..
         } => {
-            if let Change::RemoveSource {
-                registry,
-                repository,
-                ..
-            } = change
-            {
-                let identity: String = transaction
-                    .query_row("SELECT identity FROM metadata WHERE key=0", [], |row| {
-                        row.get(0)
-                    })
-                    .map_err(|error| error.to_string())?;
-                if *registry == crate::workspace_model::NO_REGISTRY
-                    || identity != registry.to_string()
-                    || project(transaction, scope)? != *repository
-                {
-                    return Err(EditError::RemovalConflict);
-                }
-            }
-            if operation_seen(transaction, *operation)? {
-                return Ok(false);
-            }
             if view.revision != *expected_revision {
                 return Err(EditError::RevisionConflict);
             }
@@ -1121,26 +1127,23 @@ impl Registry {
         operation_seen(&self.db, operation)
     }
 
-    /// Forgets one batch of view operations applied more than
-    /// [`store::OPERATION_RETENTION`] ago. Returns how many it forgot. One
-    /// bounded batch per call keeps the writer lock short; the collector's
-    /// interval drains a backlog well inside the retention period.
-    pub(crate) fn collect_view_operations(&self) -> Result<usize, String> {
-        self.collect_view_operations_before(
-            store::now_unix_ms().saturating_sub(store::OPERATION_RETENTION.as_millis() as i64),
-        )
+    pub(in crate::host) fn reject_detached_view_operation(
+        &self,
+        operation: Uuid,
+    ) -> Result<(), EditError> {
+        Self::guard_detached_view_operation(&self.db, operation)
     }
 
-    fn collect_view_operations_before(&self, horizon_unix_ms: i64) -> Result<usize, String> {
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.db,
-            rusqlite::TransactionBehavior::Immediate,
-        )
-        .map_err(|error| error.to_string())?;
-        schema::require_current(&tx)?;
-        let forgotten = store::prune_operations(&tx, horizon_unix_ms)?;
-        tx.commit().map_err(|error| error.to_string())?;
-        Ok(forgotten)
+    pub(in crate::host) fn guard_detached_view_operation(
+        db: &rusqlite::Connection,
+        operation: Uuid,
+    ) -> Result<(), EditError> {
+        if store::detached_operation_seen(db, operation)? {
+            return Err(EditError::ChangeRefused(
+                "This pane move was already recorded before its view closed. Run a new move to change its placement.".into(),
+            ));
+        }
+        Ok(())
     }
 }
 

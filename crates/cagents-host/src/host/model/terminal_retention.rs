@@ -819,6 +819,7 @@ mod tests {
                 "agent_run_update_resumptions",
                 "agent_run_update_forgone",
                 "scope_retired_panes",
+                "detached_view_operations",
                 "project_close_sequences",
             ]
             .into_iter()

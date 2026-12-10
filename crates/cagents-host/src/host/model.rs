@@ -91,7 +91,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 53;
+const SCHEMA_VERSION: u32 = 54;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -1842,6 +1842,10 @@ fn migrate_through(
     if version < SCOPE_RETIREMENTS_SCHEMA && target >= SCOPE_RETIREMENTS_SCHEMA {
         views::store::migrate_scope_retirements(tx)?;
         schema::migration_checkpoint(SCOPE_RETIREMENTS_SCHEMA)?;
+    }
+    if version < 54 && target >= 54 {
+        views::store::migrate_operation_tombstones(tx)?;
+        schema::migration_checkpoint(54)?;
     }
     Ok(())
 }
