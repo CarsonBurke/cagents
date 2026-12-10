@@ -1481,10 +1481,10 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
         pid
     }
 
-    /// #2365: a process Cagents can't read lasts as long as the login, so the
-    /// refusal names it and says what changes the answer, not "in a moment".
+    /// #7017: an ambiguous process may be from another login. Keep Retry
+    /// conservative and explain the Close option without naming the process.
     #[test]
-    fn retry_names_the_process_it_cannot_read() {
+    fn retry_offers_close_without_naming_an_unreadable_process() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("daemon.sock");
         let original = session(directory.path(), &proof("old"));
@@ -1497,11 +1497,13 @@ os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
             .unwrap();
         server.join().unwrap();
         assert!(is_retry_refusal(&error), "{error}");
-        assert!(error.contains(&format!("ssh-agent (PID {pid})")), "{error}");
-        assert!(!error.contains("in a moment"), "{error}");
-        assert!(error.contains("Retry works once it exits"), "{error}");
-        assert!(error.contains("use Close"), "{error}");
-        assert_eq!(error.matches("ssh-agent").count(), 1, "named once: {error}");
+        assert!(!error.contains("ssh-agent"), "{error}");
+        assert!(!error.contains(&pid.to_string()), "{error}");
+        assert!(error.contains("Use Close"), "{error}");
+        assert!(
+            error.contains("leave any remaining processes running"),
+            "{error}"
+        );
     }
 
     /// Close names what it couldn't read, and closes beside exactly those once
