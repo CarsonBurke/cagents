@@ -12,6 +12,7 @@ use std::{
 
 use thiserror::Error;
 
+use crate::control::{ControlError, is_timeout_error};
 use crate::upgrade::handoff::{STARTUP_BASE, StartupInventory};
 
 #[cfg(any(
@@ -69,8 +70,8 @@ pub enum HostedTerminalStartError {
         #[source]
         source: io::Error,
     },
-    /// Connecting to a daemon whose readiness this process does not prove,
-    /// such as a remote device's, failed. Its own words are the caller's.
+    /// A direct connection to a remote daemon failed, including transport
+    /// loss during an existing-only handshake. Its own words are the caller's.
     #[error(transparent)]
     Connect(crate::control::ControlError),
 }
@@ -139,7 +140,8 @@ fn prove_daemon_ready(
     {
         // Background readers and model publishers share this boundary. A
         // recovery window cannot turn an ordinary reconnect into a new daemon.
-        let client = verify_daemon_protocol(crate::control::ControlClient::connect(&socket))?;
+        let client = crate::control::ControlClient::connect(&socket)
+            .map_err(|error| existing_daemon_error(error, crate::device::is_remote()))?;
         return Ok((socket, Some(client)));
     }
     if crate::device::is_remote() {
@@ -491,7 +493,8 @@ fn verify_startup_stream(
         // An update's listener that doesn't answer yet is still restoring
         // the daemon the update is installing, as one that isn't listening
         // yet would be, so the caller hears that cagents is updating.
-        return verify_daemon_protocol(crate::control::ControlClient::from_stream(stream))
+        return crate::control::ControlClient::from_stream(stream)
+            .map_err(daemon_protocol_error)
             .map_err(updating_listener_error);
     } else {
         #[cfg(feature = "ui")]
@@ -505,7 +508,7 @@ fn verify_startup_stream(
         crate::daemon_health::connection(socket, &client, health_request);
         client
     };
-    verify_daemon_protocol(client)
+    client.map_err(daemon_protocol_error)
 }
 
 /// An update's listener that took the connection and did not answer it is
@@ -519,15 +522,26 @@ fn updating_listener_error(error: HostedTerminalStartError) -> HostedTerminalSta
     }
 }
 
-fn verify_daemon_protocol(
-    client: Result<crate::control::ControlClient, crate::control::ControlError>,
-) -> Result<crate::control::ControlClient, HostedTerminalStartError> {
-    client.map_err(|error| match error {
-        crate::control::ControlError::UnsupportedVersion { actual } => {
+fn existing_daemon_error(error: ControlError, remote: bool) -> HostedTerminalStartError {
+    // A device's bridge can close or stop answering before any daemon reply.
+    if remote
+        && (matches!(error, ControlError::Connect(_))
+            || error.is_connection_closed()
+            || is_timeout_error(&error))
+    {
+        HostedTerminalStartError::Connect(error)
+    } else {
+        daemon_protocol_error(error)
+    }
+}
+
+fn daemon_protocol_error(error: ControlError) -> HostedTerminalStartError {
+    match error {
+        ControlError::UnsupportedVersion { actual } => {
             HostedTerminalStartError::HostIncompatible { actual }
         }
         error => HostedTerminalStartError::HostProtocol(error),
-    })
+    }
 }
 
 fn reserve_daemon_reaper() -> io::Result<mpsc::SyncSender<Child>> {
