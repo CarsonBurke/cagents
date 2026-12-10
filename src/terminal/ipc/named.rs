@@ -30,6 +30,15 @@ impl Operation for WorkspaceSequence {
     type Reply = WorkspaceSequenceReply;
 }
 
+/// Reads the selected device's recorded account usage as of its own clock.
+#[derive(Serialize, Deserialize)]
+pub struct AccountsHistory;
+
+impl Operation for AccountsHistory {
+    const CAPABILITY: Capability = Capability::DeviceAccountsHistory;
+    type Reply = crate::account::history::UsageHistory;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -543,6 +552,50 @@ mod tests {
     use super::*;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
     use std::fmt::Write as _;
+
+    #[test]
+    fn accounts_history_frames_match_the_recording() {
+        use crate::account::history::UsageHistory;
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.accounts.history.v1.json"
+        ))
+        .unwrap();
+        let history: UsageHistory = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "accounts": { "codex:/device": {
+                "login": null,
+                "windows": { "weekly": {
+                    "kind": "Weekly", "label": "Weekly", "span_secs": 604_800,
+                    "points": [
+                        { "from": 1_000, "until": 1_600, "used": 2_500, "resets_at": 19_000 },
+                        { "from": 1_700, "until": 1_700, "used": 3_500, "resets_at": null }
+                    ]
+                } }
+            } }
+        }))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = AccountsHistory::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        // Fixed at the baseline this capability was introduced beside.
+        let request = NamedEnvelope::new(296, 41, proof.clone(), feature, AccountsHistory).unwrap();
+        let reply = NamedEnvelope::new(296, 41, proof, feature, &history).unwrap();
+        assert_eq!(reply.decode_payload::<UsageHistory>().unwrap(), history);
+        for (name, envelope) in [("request", request), ("response", reply)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+    }
 
     #[test]
     fn candidate_read_frames_match_the_recordings() {

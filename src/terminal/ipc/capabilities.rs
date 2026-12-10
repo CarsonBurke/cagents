@@ -31,6 +31,7 @@ pub enum Capability {
     TerminalHookActivity,
     CandidateRevision,
     CandidateList,
+    DeviceAccountsHistory,
 }
 
 impl Capability {
@@ -54,6 +55,7 @@ impl Capability {
         Self::TerminalHookActivity,
         Self::CandidateRevision,
         Self::CandidateList,
+        Self::DeviceAccountsHistory,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -77,6 +79,7 @@ impl Capability {
             Self::TerminalHookActivity => "terminal.hook_activity.v1",
             Self::CandidateRevision => "candidate.revision.v1",
             Self::CandidateList => "candidate.list.v1",
+            Self::DeviceAccountsHistory => "device.accounts.history.v1",
         }
     }
 

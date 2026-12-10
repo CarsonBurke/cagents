@@ -3430,6 +3430,17 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
+    /// Reads recorded usage from the selected daemon. `None` means the daemon
+    /// did not negotiate this operation. An empty history is still a reply.
+    pub fn device_accounts_history(
+        &mut self,
+    ) -> Result<Option<crate::account::history::UsageHistory>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::AccountsHistory,
+            Instant::now() + DEVICE_OPERATION_DEADLINE,
+        )
+    }
+
     /// Shows a page in the conversation `request`'s authority belongs to;
     /// `None` from a daemon that predates artifacts.
     pub fn show_artifact(

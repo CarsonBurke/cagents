@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, CandidateList,
-    CandidateRevision, ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory,
+    AccountsHistory, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply,
+    CandidateList, CandidateRevision, ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory,
     ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, NamedEnvelope, Operation,
     PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
@@ -123,6 +123,31 @@ fn dispatch(
     use crate::{device_service, workspace_model::metadata};
 
     match capability {
+        Some(AccountsHistory::CAPABILITY) => {
+            payload::<AccountsHistory>(frame)?;
+            {
+                let gate = control_gate(host);
+                let _shared = gate.shared();
+                admit_shared_request(
+                    host,
+                    client_id,
+                    &ClientRequest::DeviceOperation {
+                        operation: device_service::Operation::AccountsRead,
+                    },
+                )?;
+            }
+            // The connection already runs on a blocking thread. The cache
+            // replaces history atomically, so reading needs no admission lock.
+            let cache = crate::account::cache::Cache::installation().ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "The device account cache is unavailable",
+                    false,
+                )
+            })?;
+            let history = cache.history(crate::chat::now_ms().unwrap_or_default());
+            reply::<AccountsHistory>(frame, proof, history, Vec::new())
+        }
         Some(CandidateRevision::CAPABILITY) => {
             payload::<CandidateRevision>(frame)?;
             let candidates = candidate_reader(host, client_id)?;
