@@ -87,7 +87,7 @@ pub use pull_request_state::{
     pull_request_state_glyph, reference_state_glyph, review_label, review_look, uncommitted_glyph,
     uncommitted_label, unpulled_glyph, unpushed_glyph,
 };
-pub use reserved::reserved;
+pub use reserved::{reserved, reserving};
 pub use responsive::responsive;
 pub use shrinkable::shrinkable;
 pub use tabs::{

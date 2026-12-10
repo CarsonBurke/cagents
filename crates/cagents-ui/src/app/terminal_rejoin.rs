@@ -223,11 +223,51 @@ impl Cagents {
     }
 
     /// What a pane that rejoins by itself says, in place of its failure.
+    /// Its card keeps the footprint of the larger state, so it doesn't jump
+    /// or resize as the device goes away and comes back.
     pub(super) fn terminal_rejoin_view(
         &self,
         card: CardId,
         state: TerminalRejoin,
     ) -> Element<'_, Message> {
+        widget::container(self.terminal_rejoin_card(card, state))
+            .center(Length::Fill)
+            .padding(space::XL)
+            .into()
+    }
+
+    /// The card a rejoining pane centers. Its words keep the room of the
+    /// longer state's, so the card holds its width as its device goes away
+    /// and comes back; its button comes and goes with the reader's choice.
+    fn terminal_rejoin_card(&self, card: CardId, state: TerminalRejoin) -> Element<'_, Message> {
+        let states = [
+            TerminalRejoin::Waiting,
+            TerminalRejoin::Reconnecting { attempting: false },
+        ]
+        .map(|state| self.terminal_rejoin_words(state));
+        let mut rows = vec![crate::ui_controls::reserving(
+            self.terminal_rejoin_words(state),
+            states,
+            cosmic::iced::alignment::Vertical::Top,
+        )];
+        // Between looks, the reader may look now; while one is out, a press
+        // could only make the same one.
+        if let TerminalRejoin::Reconnecting { attempting } = state {
+            rows.push(
+                crate::ui_controls::button::secondary("Reconnect now")
+                    .on_press_maybe((!attempting).then_some(Message::TerminalRejoinNow(card)))
+                    .into(),
+            );
+        }
+        widget::container(widget::column::with_children(rows).spacing(space::M))
+            .class(cosmic::theme::Container::Card)
+            .max_width(STATUS_SURFACE_MAX_WIDTH)
+            .padding(space::XL)
+            .into()
+    }
+
+    /// What the rejoin card says in `state`.
+    fn terminal_rejoin_words(&self, state: TerminalRejoin) -> Element<'_, Message> {
         let title = self.terminal_rejoin_title(state);
         let caption = match state {
             TerminalRejoin::Waiting => format!(
@@ -239,7 +279,7 @@ impl Cagents {
                     .to_owned()
             }
         };
-        let mut rows = vec![
+        widget::column::with_children(vec![
             widget::row::with_children(vec![
                 crate::ui_controls::activity_spinner(
                     f32::from(design::STATUS_ICON_SIZE),
@@ -253,24 +293,8 @@ impl Cagents {
             design::caption(caption)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                 .into(),
-        ];
-        // Between looks, the reader may look now; while one is out, a press
-        // could only make the same one.
-        if let TerminalRejoin::Reconnecting { attempting } = state {
-            rows.push(
-                crate::ui_controls::button::secondary("Reconnect now")
-                    .on_press_maybe((!attempting).then_some(Message::TerminalRejoinNow(card)))
-                    .into(),
-            );
-        }
-        widget::container(
-            widget::container(widget::column::with_children(rows).spacing(space::M))
-                .class(cosmic::theme::Container::Card)
-                .max_width(STATUS_SURFACE_MAX_WIDTH)
-                .padding(space::XL),
-        )
-        .center(Length::Fill)
-        .padding(space::XL)
+        ])
+        .spacing(space::M)
         .into()
     }
 
@@ -619,6 +643,41 @@ mod tests {
                 since: std::time::SystemTime::now(),
             },
         )));
+    }
+
+    /// The card keeps its width as its device goes away and comes back, so
+    /// it doesn't jump sideways in its pane, and grows only by the button
+    /// the reader may press, leaving no empty room while it waits.
+    #[test]
+    fn the_rejoin_card_keeps_its_width_between_its_states() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{layout, widget::Tree};
+        let (app, card, _peer) = fixture();
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let size = |mut element: Element<'_, Message>| {
+            let mut tree = Tree::new(&element);
+            element
+                .as_widget_mut()
+                .layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, Size::new(1200.0, 900.0)),
+                )
+                .size()
+        };
+        let card_size = |state| size(app.terminal_rejoin_card(card, state));
+        let waiting = card_size(TerminalRejoin::Waiting);
+        let between = card_size(TerminalRejoin::Reconnecting { attempting: false });
+        let asking = card_size(TerminalRejoin::Reconnecting { attempting: true });
+        assert_eq!(between, asking);
+        assert_eq!(waiting.width, between.width);
+        assert!(waiting.height < between.height, "{waiting:?} {between:?}");
+        // Said alone, the shorter words would narrow it.
+        let words = |state| size(app.terminal_rejoin_words(state)).width;
+        assert!(
+            words(TerminalRejoin::Reconnecting { attempting: false })
+                < words(TerminalRejoin::Waiting)
+        );
     }
 
     /// While nothing answers, a lost terminal's pane in a device window
