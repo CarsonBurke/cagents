@@ -1,0 +1,402 @@
+use super::*;
+use crate::{
+    agent::Provider,
+    agent_execution::{
+        Destination, HostedSession, Placement, ResultSummary, Spec, State, Surface, Target, Update,
+    },
+    automations::{Definition, DirectoryIdentity, Occurrence, Schedule, SchedulePattern},
+    model::{ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalContinuity, TerminalSession},
+    workspace_model::ModelEdit,
+};
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    registry: Registry,
+    request: Submit,
+    channel: ChannelId,
+}
+
+fn fixture() -> Fixture {
+    let parent = std::env::temp_dir().canonicalize().unwrap();
+    let directory = tempfile::tempdir_in(parent).unwrap();
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    let repository = directory.path().to_owned();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: repository.clone(),
+            name: "Activity fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let channel = ChannelId::new();
+    registry
+        .apply(&ModelEdit::CreateChannel {
+            id: channel,
+            repository: repository.clone(),
+            title: "Activity".into(),
+            title_source: ChannelTitleSource::Manual,
+            checkout: None,
+        })
+        .unwrap();
+    let request = Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: Provider::Claude,
+            account: None,
+            target: Target {
+                repository: repository.clone(),
+                directory: repository,
+                placement: None,
+            },
+            surface: Surface::Chat,
+            model: Some("haiku".into()),
+            permission_mode: None,
+            reasoning_effort: None,
+        }),
+        prompt: "# Task\n\nReview the race fix.\nThen test it".into(),
+        idempotency_key: "first".into(),
+    };
+    Fixture {
+        _directory: directory,
+        registry,
+        request,
+        channel,
+    }
+}
+
+fn terminal(id: TerminalId, recovery_origin: Option<TerminalId>) -> HostedSession {
+    let launch = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: "/fixture".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    HostedSession::Terminal(TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin,
+        predecessor: None,
+        id,
+        continuity: TerminalContinuity::RelaunchAvailable {
+            recipe: launch.clone(),
+            last_exit: None,
+        },
+        launch,
+        resume_hint: None,
+        transcript_path: None,
+    })
+}
+
+fn child(lineage: TerminalId) -> Origin {
+    Origin::Child {
+        parent: Lineage(lineage),
+    }
+}
+
+#[test]
+fn a_relaunched_chat_lists_every_agent_its_lineage_started_and_no_other() {
+    let Fixture {
+        mut registry,
+        mut request,
+        ..
+    } = fixture();
+    let first = TerminalId::new();
+    registry
+        .fresh_agent_authority(&terminal(first, None))
+        .unwrap();
+    let earlier = registry.submit_agent(&child(first), &request, 1).unwrap();
+    let started = registry
+        .update_agent_run(
+            earlier.run.id,
+            earlier.run.revision,
+            Update::Started {
+                provider_key: "turn".into(),
+            },
+            2,
+        )
+        .unwrap();
+    registry
+        .update_agent_run(
+            started.id,
+            started.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary {
+                    text: "Fixed".into(),
+                    ..Default::default()
+                },
+            },
+            2,
+        )
+        .unwrap();
+    registry
+        .close_agent(&child(first), earlier.agent.id)
+        .unwrap();
+
+    // The chat relaunches; its successor starts another agent.
+    let second = TerminalId::new();
+    let lineage = registry
+        .succeed(second, first, None, |_| false)
+        .unwrap()
+        .lineage;
+    assert_eq!(lineage, Lineage(first));
+    registry
+        .fresh_agent_authority(&terminal(second, Some(first)))
+        .unwrap();
+    request.idempotency_key = "second".into();
+    request.prompt = "Write the changelog".into();
+    let later = registry.submit_agent(&child(first), &request, 3).unwrap();
+
+    // A rival that could not take the lineage over starts its own.
+    let rival = TerminalId::new();
+    assert_eq!(
+        registry
+            .succeed(rival, first, None, |_| true)
+            .unwrap()
+            .lineage,
+        Lineage(rival)
+    );
+    request.idempotency_key = "rival".into();
+    let theirs = registry.submit_agent(&child(rival), &request, 4).unwrap();
+    // A person's own agent is nobody's child.
+    request.idempotency_key = "user".into();
+    registry.submit_agent(&Origin::User, &request, 5).unwrap();
+
+    for session in [first, second] {
+        let lineage = registry.chat_lineage(session).unwrap();
+        assert_eq!(lineage, Lineage(first));
+        let children = registry.chat_children(lineage, 128).unwrap();
+        let ids: Vec<_> = children.iter().map(|child| child.agent.id).collect();
+        assert_eq!(ids, [later.agent.id, earlier.agent.id], "newest first");
+        assert!(children[1].agent.closed);
+        assert_eq!(children[1].run.state, State::Succeeded);
+        assert_eq!(children[1].run.result.text, "Fixed");
+        assert_eq!(
+            children[1].task.as_deref(),
+            Some("# Task\n\nReview the race fix.\nThen test it")
+        );
+        assert_eq!(children[0].task.as_deref(), Some("Write the changelog"));
+        assert_eq!(children[0].run.id, later.run.id);
+    }
+    assert_eq!(registry.chat_children(Lineage(first), 1).unwrap().len(), 1);
+    let rivals = registry
+        .chat_children(registry.chat_lineage(rival).unwrap(), 128)
+        .unwrap();
+    assert_eq!(rivals.len(), 1);
+    assert_eq!(rivals[0].agent.id, theirs.agent.id);
+    // A session no daemon registered is its own lineage, with no children.
+    let stranger = TerminalId::new();
+    assert_eq!(registry.chat_lineage(stranger).unwrap(), Lineage(stranger));
+    assert!(
+        registry
+            .chat_children(Lineage(stranger), 128)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn definition(fixture: &Fixture, name: &str, placement: Option<Placement>) -> Definition {
+    let Destination::New(spec) = &fixture.request.destination else {
+        unreachable!()
+    };
+    let mut agent = spec.clone();
+    agent.target.placement = placement;
+    Definition {
+        name: name.into(),
+        prompt: "Summarize the project".into(),
+        agent,
+        schedule: Schedule {
+            pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+            timezone: "UTC".into(),
+        },
+        session_mode: Default::default(),
+        precheck: None,
+        visibility: None,
+    }
+}
+
+fn identity() -> DirectoryIdentity {
+    DirectoryIdentity {
+        device: 1,
+        inode: 2,
+    }
+}
+
+fn next(due_ms: u64) -> Option<(Occurrence, crate::host::automations::target::Identity)> {
+    Some((
+        Occurrence {
+            due_ms,
+            local: "2026-12-11T09:00".into(),
+        },
+        identity().into(),
+    ))
+}
+
+#[test]
+fn a_chat_lists_the_automations_it_requested_runs_or_shares_a_channel_with() {
+    let mut fixture = fixture();
+    let first = TerminalId::new();
+    fixture
+        .registry
+        .fresh_agent_authority(&terminal(first, None))
+        .unwrap();
+    let second = TerminalId::new();
+    drop(
+        fixture
+            .registry
+            .succeed(second, first, None, |_| false)
+            .unwrap(),
+    );
+
+    // Requested by the chat's first session, approved by the person.
+    let asked = definition(&fixture, "Asked for", None);
+    let proposal = fixture
+        .registry
+        .propose_automation(
+            uuid::Uuid::new_v4(),
+            child(first),
+            asked.clone(),
+            asked,
+            identity(),
+            None,
+            10,
+        )
+        .unwrap();
+    let approved = fixture
+        .registry
+        .resolve_automation_proposal(&proposal, next(2_000), 11)
+        .unwrap();
+    let crate::automations::ProposalState::Approved {
+        automation: requested,
+        ..
+    } = approved.state
+    else {
+        panic!("{approved:?}")
+    };
+    assert_eq!(
+        fixture.registry.automation(requested).unwrap().requested_by,
+        Some(Lineage(first))
+    );
+
+    // Started in the chat's channel.
+    let in_channel = fixture
+        .registry
+        .create_automation(
+            definition(
+                &fixture,
+                "Same channel",
+                Some(Placement::Channel(fixture.channel)),
+            ),
+            12,
+            identity(),
+        )
+        .unwrap();
+    fixture
+        .registry
+        .db
+        .execute(
+            "INSERT INTO session_channels(session, channel) VALUES (?1, ?2)",
+            params![second.to_string(), fixture.channel.to_string()],
+        )
+        .unwrap();
+
+    // Reuses an agent hosted in the chat's current session.
+    let reused = fixture
+        .registry
+        .create_automation(definition(&fixture, "Reused", None), 13, identity())
+        .unwrap();
+    fixture.request.idempotency_key = "hosted".into();
+    let hosted = fixture
+        .registry
+        .submit_agent(&Origin::Automation { id: reused.id }, &fixture.request, 14)
+        .unwrap();
+    fixture
+        .registry
+        .bind_agent(hosted.agent.id, None, terminal(second, Some(first)))
+        .unwrap();
+
+    // Neither requested here, run here nor in its channel.
+    let unrelated = fixture
+        .registry
+        .create_automation(definition(&fixture, "Elsewhere", None), 15, identity())
+        .unwrap();
+    // A person's own automation is requested by nobody.
+    assert_eq!(unrelated.requested_by, None);
+
+    for chat in [first, second] {
+        let lineage = fixture.registry.chat_lineage(chat).unwrap();
+        let related = fixture.registry.chat_automations(lineage, chat).unwrap();
+        let rows: Vec<_> = related.iter().map(|row| (row.id, row.relation)).collect();
+        // The approved one runs next; the others have no deadline yet.
+        let mut expected = vec![
+            (in_channel.id, Relation::Channel),
+            (reused.id, Relation::RunsHere),
+        ];
+        expected.sort_by_key(|(id, _)| *id);
+        expected.insert(0, (requested, Relation::Requested));
+        assert_eq!(rows, expected, "{chat}");
+        assert!(related[0].enabled);
+        assert_eq!(related[0].next.as_ref().unwrap().due_ms, 2_000);
+        assert_eq!(related[0].name, "Asked for");
+    }
+
+    // Another lineage relates to none of them.
+    let other = TerminalId::new();
+    assert!(
+        fixture
+            .registry
+            .chat_automations(Lineage(other), other)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_automation_saved_before_requested_by_still_loads() {
+    let fixture = fixture();
+    let mut registry = fixture.registry;
+    let automation = registry
+        .create_automation(
+            {
+                let Destination::New(spec) = &fixture.request.destination else {
+                    unreachable!()
+                };
+                Definition {
+                    name: "Legacy".into(),
+                    prompt: "Summarize".into(),
+                    agent: spec.clone(),
+                    schedule: Schedule {
+                        pattern: SchedulePattern::Hourly { minute: 5 },
+                        timezone: "UTC".into(),
+                    },
+                    session_mode: Default::default(),
+                    precheck: None,
+                    visibility: None,
+                }
+            },
+            1,
+            identity(),
+        )
+        .unwrap();
+    let record: String = registry
+        .db
+        .query_row(
+            "SELECT record FROM automations WHERE id = ?1",
+            [automation.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // Nothing is written for an automation nobody requested, so older
+    // daemons read the same record.
+    assert!(!record.contains("requested_by"), "{record}");
+    let mut legacy: serde_json::Value = serde_json::from_str(&record).unwrap();
+    legacy.as_object_mut().unwrap().remove("requested_by");
+    registry
+        .db
+        .execute(
+            "UPDATE automations SET record = ?2 WHERE id = ?1",
+            params![automation.id.to_string(), legacy.to_string()],
+        )
+        .unwrap();
+    assert_eq!(registry.automation(automation.id).unwrap(), automation);
+}

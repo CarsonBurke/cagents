@@ -1913,7 +1913,7 @@ pub(super) fn status(
 
 /// A live parent turn can be working ahead of the standing run. Preserve
 /// a blocking interruption so an owner can still resolve it.
-fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
+pub(super) fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
     if !agent.closed
         && recorded != State::Interrupted
         && let Some(HostedSession::Chat(session)) = &agent.session

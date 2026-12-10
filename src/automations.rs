@@ -487,6 +487,7 @@ pub struct DirectoryIdentity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Automation {
     pub id: Uuid,
     /// Optimistic edit version, including presentation-only renames.
@@ -504,7 +505,64 @@ pub struct Automation {
     pub reuse_agent: Option<AgentId>,
     pub channel: Option<ChannelId>,
     pub blocked: Option<String>,
+    /// The conversation whose proposal the person approved to create this
+    /// automation; `None` for one the person made, or saved before it was
+    /// recorded. Saved records carry it; the positional IPC layout does not,
+    /// so older peers read the same bytes as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<agent_execution::Lineage>,
 }
+
+/// How an automation relates to the conversation a
+/// [`crate::terminal_ipc::named::ChatAutomations`] read names. The strongest
+/// relation is reported when several hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Relation {
+    /// The conversation proposed it and the person approved.
+    Requested,
+    /// Its runs take place in this conversation: it reuses the
+    /// conversation's agent, or the conversation is one of its runs.
+    RunsHere,
+    /// Its runs start in this conversation's channel.
+    Channel,
+}
+
+/// An automation as a conversation's activity lists it: enough to say when
+/// it runs next, whether it can, how it last went, and to pause or resume it
+/// at [`RelatedAutomation::revision`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedAutomation {
+    pub id: Uuid,
+    pub revision: u64,
+    pub name: String,
+    pub enabled: bool,
+    pub next: Option<Occurrence>,
+    pub active_firing: Option<Uuid>,
+    pub last_state: Option<FiringState>,
+    /// Why it cannot run until the person acts, if so.
+    pub blocked: Option<String>,
+    pub relation: Relation,
+}
+
+impl RelatedAutomation {
+    pub fn new(summary: Summary, relation: Relation) -> Self {
+        Self {
+            id: summary.id,
+            revision: summary.revision,
+            name: summary.name,
+            enabled: summary.enabled,
+            next: summary.next,
+            active_firing: summary.active_firing,
+            last_state: summary.last_state,
+            blocked: summary.blocked,
+            relation,
+        }
+    }
+}
+
+/// The most automations a [`crate::terminal_ipc::named::ChatAutomations`]
+/// read returns.
+pub const MAX_RELATED: usize = MAX_HISTORY_PAGE;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -695,6 +753,82 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<Response>(serde_json::to_value(&response).unwrap()).unwrap(),
             response
+        );
+    }
+
+    #[test]
+    fn requested_by_is_saved_but_leaves_the_ipc_layout_and_older_records_alone() {
+        let automation = Automation {
+            id: Uuid::from_u128(1),
+            revision: 2,
+            execution_revision: 2,
+            definition: Definition {
+                name: "Nightly".into(),
+                prompt: "Review".into(),
+                agent: agent_execution::Spec {
+                    provider: crate::agent::Provider::Codex,
+                    account: None,
+                    target: agent_execution::Target {
+                        repository: "/repo".into(),
+                        directory: "/repo".into(),
+                        placement: None,
+                    },
+                    surface: agent_execution::Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                },
+                schedule: Schedule {
+                    pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+                    timezone: "UTC".into(),
+                },
+                session_mode: SessionMode::Fresh,
+                precheck: None,
+                visibility: Some(Visibility::Headless),
+            },
+            target_identity: DirectoryIdentity {
+                device: 1,
+                inode: 2,
+            },
+            enabled: true,
+            created_ms: 3,
+            updated_ms: 4,
+            next: None,
+            active_firing: None,
+            reuse_agent: None,
+            channel: None,
+            blocked: None,
+            requested_by: None,
+        };
+        let requested = Automation {
+            requested_by: Some(agent_execution::Lineage(crate::model::TerminalId::new())),
+            ..automation.clone()
+        };
+        // The positional IPC layout is the one older peers decode.
+        let unrequested = postcard::to_allocvec(&automation).unwrap();
+        assert_eq!(postcard::to_allocvec(&requested).unwrap(), unrequested);
+        // The baseline layout has no visibility, as before.
+        let mut baseline = automation.clone();
+        baseline.definition.visibility = None;
+        assert_eq!(
+            postcard::from_bytes::<Automation>(&unrequested).unwrap(),
+            baseline
+        );
+        // Saved records keep it, and older records without it still load.
+        let saved = serde_json::to_value(&requested).unwrap();
+        assert_eq!(
+            saved["requested_by"],
+            serde_json::to_value(requested.requested_by).unwrap()
+        );
+        assert_eq!(
+            serde_json::from_value::<Automation>(saved).unwrap(),
+            requested
+        );
+        let legacy = serde_json::to_value(&automation).unwrap();
+        assert!(legacy.get("requested_by").is_none());
+        assert_eq!(
+            serde_json::from_value::<Automation>(legacy).unwrap(),
+            automation
         );
     }
 

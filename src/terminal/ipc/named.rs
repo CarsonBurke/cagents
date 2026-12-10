@@ -166,6 +166,39 @@ mod automation_reply_json {
     }
 }
 
+/// Lists the agents a conversation started through cagents: those whose
+/// origin is its lineage, open or closed, newest first. The person's window
+/// may read any conversation's; an agent session only its own lineage's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatChildren {
+    pub authority: crate::agent_execution::Authority,
+    /// Any session of the conversation, or its lineage.
+    pub chat: TerminalId,
+    /// At most this many, up to [`crate::agent_execution::children::MAX_LISTED`].
+    pub limit: u16,
+}
+
+impl Operation for ChatChildren {
+    const CAPABILITY: Capability = Capability::ChatChildren;
+    type Reply = Vec<crate::agent_execution::children::Child>;
+}
+
+/// Lists the automations related to a conversation: those it requested and
+/// the person approved, those whose runs take place in it, and those whose
+/// runs start in its channel, the soonest to run first. Authorized as
+/// [`ChatChildren`] is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAutomations {
+    pub authority: crate::agent_execution::Authority,
+    /// Any session of the conversation, or its lineage.
+    pub chat: TerminalId,
+}
+
+impl Operation for ChatAutomations {
+    const CAPABILITY: Capability = Capability::ChatAutomations;
+    type Reply = Vec<crate::automations::RelatedAutomation>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -1070,6 +1103,105 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.session, session);
         assert!(decoded.paired_input_pending);
+    }
+
+    #[test]
+    fn chat_activity_frames_match_the_recordings() {
+        use crate::{
+            agent_execution::{
+                Authority, Placement, State, Surface,
+                children::{Child, ChildRun},
+            },
+            automations::{FiringState, Occurrence, RelatedAutomation, Relation},
+            model::{AgentId, ChannelId, RunId},
+        };
+
+        fn check<R: Operation>(fixture: &str, request: R, reply: R::Reply)
+        where
+            R: std::fmt::Debug + PartialEq,
+            R::Reply: std::fmt::Debug + PartialEq,
+        {
+            let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+            let proof = HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            };
+            let feature = R::CAPABILITY;
+            assert_eq!(fixture["feature"], feature.name());
+            let request = NamedEnvelope::new(299, 41, proof.clone(), feature, request).unwrap();
+            let reply = NamedEnvelope::new(299, 41, proof, feature, reply).unwrap();
+            for (name, envelope) in [("request", &request), ("response", &reply)] {
+                let mut bytes = Vec::new();
+                write_frame(&mut bytes, &envelope.wire()).unwrap();
+                let mut hex = String::new();
+                for byte in bytes {
+                    write!(hex, "{byte:02x}").unwrap();
+                }
+                assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+            }
+        }
+
+        let id = |n: u128| uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e00 + n);
+        let chat = TerminalId::from_uuid(id(1));
+        check(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/agent.chat_children.v1.json"
+            ),
+            ChatChildren {
+                authority: Authority::default(),
+                chat,
+                limit: 50,
+            },
+            vec![Child {
+                agent: AgentId::from_uuid(id(2)),
+                name: Some("reviewer".into()),
+                task: Some("Review the race fix".into()),
+                provider: crate::agent::Provider::Claude,
+                model: Some("haiku".into()),
+                reasoning_effort: Some("low".into()),
+                surface: Surface::Chat,
+                placement: Placement::Channel(ChannelId::from_uuid(id(3))),
+                session: Some(TerminalId::from_uuid(id(4))),
+                created_ms: 5,
+                closed: false,
+                run: ChildRun {
+                    id: RunId::from_uuid(id(6)),
+                    state: State::Waiting,
+                    accepted_ms: 7,
+                    started_ms: Some(8),
+                    finished_ms: None,
+                    report: "Found it".into(),
+                    report_truncated: true,
+                    diagnostic: None,
+                    input_tokens: 9,
+                    output_tokens: 10,
+                },
+            }],
+        );
+        check(
+            include_str!(
+                "../../../tests/fixtures/wire-formats/capabilities/automation.chat_related.v1.json"
+            ),
+            ChatAutomations {
+                authority: Authority::session("00000000-0000-0000-0000-000000000000".into()),
+                chat,
+            },
+            vec![RelatedAutomation {
+                id: id(11),
+                revision: 2,
+                name: "Nightly review".into(),
+                enabled: true,
+                next: Some(Occurrence {
+                    due_ms: 12,
+                    local: "2026-12-11T09:00".into(),
+                }),
+                active_firing: None,
+                last_state: Some(FiringState::Succeeded),
+                blocked: None,
+                relation: Relation::Requested,
+            }],
+        );
     }
 
     #[test]

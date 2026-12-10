@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 #[cfg(feature = "host")]
 pub mod bundled;
+pub mod children;
 pub mod concurrency;
 pub mod directory;
 pub mod mailbox;

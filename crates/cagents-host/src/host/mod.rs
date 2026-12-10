@@ -16,6 +16,7 @@ mod automations;
 mod browser_cdp;
 mod candidates;
 mod chat;
+mod chat_activity;
 mod client;
 mod commands;
 mod control_gate;
