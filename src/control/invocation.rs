@@ -86,6 +86,15 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
         TopCommand::Inbox(inbox) => Kind::Act(Act::Inbox { waits: inbox.wait }),
         TopCommand::Sessions(_) => Kind::Act(Act::Sessions),
         TopCommand::Whoami(_) => Kind::Act(Act::Whoami),
+        TopCommand::Artifact {
+            command: ArtifactCommand::Show { file, title },
+        } => Kind::Artifact(crate::chat::coordination::Artifact {
+            file: file.display().to_string(),
+            // As the CLI keeps it, so the card says the same while it saves.
+            title: title
+                .map(|title| crate::artifact::clean_title(&title))
+                .filter(|title| !title.is_empty()),
+        }),
         TopCommand::Linear(linear) => {
             let (verb, subject) = linear.describe();
             Kind::Act(Act::Linear { verb, subject })
@@ -238,12 +247,19 @@ fn json_outcome(kind: &Kind, output: &str) -> Option<Outcome> {
         Kind::Act(Act::Status { .. }) => "agent.status",
         Kind::Act(Act::Wait { .. }) => "agent.wait",
         Kind::Act(Act::Inbox { .. }) => "inbox",
+        Kind::Artifact(_) => "artifact.show",
         _ => return None,
     };
     if envelope["command"].as_str()? != expected {
         return None;
     }
     let data = &envelope["data"];
+    if let Kind::Artifact(_) = kind {
+        return Some(Outcome {
+            artifact: serde_json::from_value(data["artifact"].clone()).ok(),
+            ..Outcome::default()
+        });
+    }
     let run_data = if expected == "agent.wait" {
         if matches!(kind, Kind::Act(Act::Wait { agents }) if agents.len() == 1) {
             data.get("results")
@@ -412,6 +428,10 @@ fn read(kind: &Kind, output: &str) -> Outcome {
         },
         Kind::Act(Act::Inbox { .. }) => Outcome {
             messages: transcript_output::read_messages(output),
+            ..Outcome::default()
+        },
+        Kind::Artifact(_) => Outcome {
+            artifact: crate::artifact::read_shown(output),
             ..Outcome::default()
         },
         Kind::Act(_) | Kind::Plan(_) => Outcome::default(),
@@ -925,5 +945,59 @@ mod tests {
             "cagents: Sent 45d4828a to session 95fcd1b9; it arrives as soon as that conversation is idle\nNo reply within 30 s.",
         );
         assert_eq!(outcome.receipt.unwrap().message, "45d4828a");
+    }
+
+    #[test]
+    fn a_shown_page_reads_its_kept_copy_from_either_output() {
+        use crate::chat::coordination::Artifact;
+        let Some(kind @ Kind::Artifact(_)) =
+            parse("cagents artifact show out/report.html --title Bytes", None)
+        else {
+            panic!("a page");
+        };
+        assert_eq!(
+            kind,
+            Kind::Artifact(Artifact {
+                file: "out/report.html".into(),
+                title: Some("Bytes".into()),
+            })
+        );
+        let shown = crate::artifact::Shown {
+            id: uuid::Uuid::from_u128(5),
+            title: "Bytes".into(),
+            path: "/d/artifacts/x.html".into(),
+            bytes: 2048,
+        };
+        let human = super::outcome(&kind, &crate::artifact::shown_lines(&shown));
+        assert_eq!(human.artifact.as_ref(), Some(&shown));
+        let json = serde_json::json!({
+            "ok": true, "command": "artifact.show", "data": { "artifact": shown },
+        });
+        assert_eq!(
+            super::outcome(&kind, &json.to_string()).artifact,
+            Some(shown)
+        );
+        let refused = super::outcome(&kind, "cagents: The page is empty.");
+        assert_eq!(
+            (refused.artifact, refused.error.as_deref()),
+            (None, Some("The page is empty."))
+        );
+        let Some(Kind::Artifact(untitled)) = parse("cagents artifact show /tmp/a.html", None)
+        else {
+            panic!("a page");
+        };
+        assert_eq!(untitled.given_title(), "a.html");
+        // A title is said as the CLI keeps it: one line, and absent if blank.
+        let titled = |title: &str| {
+            let argv =
+                ["cagents", "artifact", "show", "a.html", "--title", title].map(str::to_owned);
+            match super::coordination(&argv, Text::Unseen) {
+                Some(Kind::Artifact(artifact)) => artifact,
+                other => panic!("a page, not {other:?}"),
+            }
+        };
+        assert_eq!(titled("  Bytes \n   saved ").given_title(), "Bytes saved");
+        let blank = titled(" ");
+        assert_eq!((blank.given_title(), blank.title), ("a.html".into(), None));
     }
 }

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Bundle size after the split</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 52rem; color: #1d1f23; }
+  h1 { font-size: 1.4rem; }
+  .figures { display: flex; gap: 1.5rem; }
+  .figure { flex: 1; border: 1px solid #d8dbe0; border-radius: 8px; padding: 1rem; }
+  .figure b { display: block; font-size: 2rem; }
+  .bar { height: 1.2rem; background: #4a7bd0; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin-top: 1.5rem; }
+  td, th { text-align: left; padding: .3rem .5rem; border-bottom: 1px solid #e4e6ea; }
+</style>
+</head>
+<body>
+<h1>Bundle size after the split</h1>
+<div class="figures">
+  <div class="figure">Before<b>684 KB</b></div>
+  <div class="figure">After<b>472 KB</b></div>
+  <div class="figure">Saved on first load<b>212 KB</b></div>
+</div>
+<table>
+  <tr><th>Chunk</th><th>Before</th><th>After</th><th></th></tr>
+  <tr><td>vendor</td><td>402 KB</td><td>251 KB</td><td><div class="bar" style="width:62%"></div></td></tr>
+  <tr><td>app</td><td>198 KB</td><td>163 KB</td><td><div class="bar" style="width:82%"></div></td></tr>
+  <tr><td>styles</td><td>84 KB</td><td>58 KB</td><td><div class="bar" style="width:69%"></div></td></tr>
+</table>
+</body>
+</html>

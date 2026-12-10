@@ -32,3 +32,8 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - To drive them, point a Chrome DevTools Protocol client at `cagents browser endpoint`, as in `BU_CDP_WS=$(cagents browser endpoint) browser-harness`. Each URL works for one connection within a minute; run it again to reconnect. It's Linux only for now: on macOS it says driving panes isn't available yet.
 - The connection sees only your panes' pages, signed out in a profile of your own. `Target.createTarget` opens a pane and `Target.closeTarget` closes one. File dialogs, permission prompts and the clipboard are refused, and files are reachable only under your working directory.
 - When the user takes a pane over, your sessions on it are detached, and commands sent on them answer "the person took over this page". Leave it to them: check `cagents browser list` and wait until it is yours again, rather than opening another pane for the same page. While it is theirs, or after you end, the list leaves out its address and title. Your panes share your own browser profile, so a person in one you hand over is signed in to your browser profile, with whatever accounts you signed in to there.
+
+## Pages in the conversation
+
+- When a result is about numbers or comparisons, such as a report, a benchmark, a chart or a before/after, make it a self-contained HTML page and run `cagents artifact show report.html --title "…"`. The user sees it as a card in this conversation and opens it in a browser. Prose, lists, short code and small tables read better as Markdown in your reply, so keep those there.
+- Keep the page under 1 MiB with its styles, scripts and data inline: it may be opened without a network. cagents keeps a copy, so show it again after you change it.

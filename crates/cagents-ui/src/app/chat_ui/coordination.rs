@@ -18,8 +18,8 @@ use super::*;
 use crate::agent_execution::State;
 use crate::chat::ToolStatus;
 use crate::chat::coordination::{
-    Act, Arrival, Coordination, Delivery, Kind, Outbound, OutboundKind, Plan, PlanAnswer, Run,
-    Spawn, Text,
+    Act, Arrival, Artifact, Coordination, Delivery, Kind, Outbound, OutboundKind, Plan, PlanAnswer,
+    Run, Spawn, Text,
 };
 
 #[cfg(test)]
@@ -60,7 +60,7 @@ impl Prepared {
                 )
                 .collect(),
             Kind::Plan(plan) => vec![plan.text.as_str()],
-            Kind::Act(_) => Vec::new(),
+            Kind::Artifact(_) | Kind::Act(_) => Vec::new(),
         };
         prompts
             .into_iter()
@@ -112,7 +112,7 @@ impl Prepared {
                 .map(|agent| inline(&agent.prompt))
                 .collect::<Result<Vec<_>, String>>()?,
             Kind::Plan(plan) if !plan.text.trim().is_empty() => vec![Some(parse(&plan.text)?)],
-            Kind::Plan(_) | Kind::Act(_) => Vec::new(),
+            Kind::Plan(_) | Kind::Artifact(_) | Kind::Act(_) => Vec::new(),
         };
         let brief = match &reading.kind {
             Kind::Spawn(spawn) if !spawn.brief.trim().is_empty() => Some(parse(&spawn.brief)?),
@@ -280,6 +280,13 @@ impl Coordinated {
                 (!prompts.is_empty()).then(|| prompts.join("\n\n"))
             }
             Kind::Plan(plan) => (!plan.text.trim().is_empty()).then(|| plan.text.clone()),
+            Kind::Artifact(artifact) => Some(
+                self.reading
+                    .outcome
+                    .artifact
+                    .as_ref()
+                    .map_or_else(|| artifact.given_title(), |shown| shown.title.clone()),
+            ),
             Kind::Act(_) => None,
         }
     }
@@ -290,6 +297,7 @@ impl Coordinated {
             Kind::Message(_) => Icon::Send,
             Kind::Spawn(_) => Icon::Agent,
             Kind::Plan(_) => Icon::List,
+            Kind::Artifact(_) => Icon::Browser,
             Kind::Act(Act::Inbox { .. }) => Icon::Chat,
             Kind::Act(Act::Linear { .. }) => Icon::Comment,
             Kind::Act(Act::Sessions | Act::Whoami | Act::Agents) => Icon::Users,
@@ -320,6 +328,14 @@ impl Coordinated {
             ),
             // The plan's title is the row's name; a summary needs only this.
             Kind::Plan(_) => (PLAN_VERB, String::new()),
+            Kind::Artifact(artifact) => (
+                ARTIFACT_VERB,
+                self.reading
+                    .outcome
+                    .artifact
+                    .as_ref()
+                    .map_or_else(|| artifact.given_title(), |shown| shown.title.clone()),
+            ),
             Kind::Act(act) => match act {
                 Act::Sessions => ("Listed", "live sessions".into()),
                 Act::Whoami => ("Looked up", "this session".into()),
@@ -378,6 +394,9 @@ impl Coordinated {
 }
 
 const PLAN_VERB: &str = "Proposed a plan";
+/// What a page's row says the agent did, before its title.
+const ARTIFACT_VERB: &str = "Shared a page";
+const ARTIFACT_REFUSED_VERB: &str = "Couldn't share";
 
 /// How an answered plan stands, as its row's status, given how its call
 /// `status` was reported with `output`.
@@ -1192,7 +1211,7 @@ impl Plain {
                 // The row names the plan by its title, so what it says
                 // follows it without the title again.
                 Kind::Plan(plan) => vec![plain(&plan.untitled())],
-                Kind::Act(_) => Vec::new(),
+                Kind::Artifact(_) | Kind::Act(_) => Vec::new(),
             },
             answers: reading
                 .outcome
@@ -1769,15 +1788,29 @@ impl Runtime {
         raw: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         let (status, output) = reported(item, coordinated);
-        let row = match &coordinated.reading.kind {
-            Kind::Message(message) => self.message_row(coordinated, message, status, output),
-            Kind::Spawn(spawn) => self.spawn_row(coordinated, spawn, status, output),
-            Kind::Plan(plan) => Self::plan_row(coordinated, plan, status, output),
-            Kind::Act(_) => return widget::Space::new().into(),
+        let head = match (
+            &coordinated.reading.kind,
+            &coordinated.reading.outcome.artifact,
+        ) {
+            (Kind::Artifact(_), Some(shown)) => self.artifact_view(item, shown),
+            (kind, _) => {
+                let row = match kind {
+                    Kind::Message(message) => {
+                        self.message_row(coordinated, message, status, output)
+                    }
+                    Kind::Spawn(spawn) => self.spawn_row(coordinated, spawn, status, output),
+                    Kind::Plan(plan) => Self::plan_row(coordinated, plan, status, output),
+                    Kind::Artifact(artifact) => {
+                        Self::artifact_row(coordinated, artifact, status, output)
+                    }
+                    Kind::Act(_) => return widget::Space::new().into(),
+                };
+                self.row_view(item, row)
+            }
         };
         // The row keeps its place in the widget tree whether or not its tool
         // call is open, so the row pressed to open it keeps keyboard focus.
-        let mut children = vec![self.row_view(item, row)];
+        let mut children = vec![head];
         children.extend(raw.map(|raw| {
             widget::container(raw)
                 .padding(iced::Padding::from([0.0, step::GAP_S]).bottom(step::GAP_S))
@@ -1898,6 +1931,175 @@ impl Runtime {
                 "Copy plan"
             },
         }
+    }
+
+    /// A page before the daemon kept it, or where it didn't: what the agent
+    /// called it, and how the step went.
+    fn artifact_row(
+        coordinated: &Coordinated,
+        artifact: &Artifact,
+        status: ToolStatus,
+        output: &str,
+    ) -> Row {
+        let title = artifact.given_title();
+        let failed = |text| RowStatus {
+            detail: coordinated
+                .reading
+                .outcome
+                .error
+                .clone()
+                .or_else(|| Some(last_line(output).to_owned()))
+                .filter(|line| !line.is_empty()),
+            ..RowStatus::error(text)
+        };
+        // A refused page was never shared, so the row doesn't say it was.
+        let (verb, state) = match status {
+            ToolStatus::Running => ("Sharing a page", RowStatus::live("Saving")),
+            ToolStatus::Failed => (ARTIFACT_REFUSED_VERB, failed("Failed")),
+            ToolStatus::Denied => (
+                ARTIFACT_REFUSED_VERB,
+                RowStatus {
+                    detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
+                    ..RowStatus::plain("Denied").marked(disclosure::Mark::Denied)
+                },
+            ),
+            ToolStatus::Stopped => (ARTIFACT_REFUSED_VERB, RowStatus::plain("Stopped")),
+            // It ran, and likely kept the page, but what it printed doesn't
+            // name the copy, as when its output was cut or piped elsewhere.
+            _ => (
+                ARTIFACT_VERB,
+                RowStatus {
+                    detail: Some("The command's output didn't name the saved copy.".to_owned()),
+                    ..RowStatus::plain("Can't open from here")
+                },
+            ),
+        };
+        // Why a page wasn't shared is the row's one clue, so it leads.
+        let preview = match status {
+            ToolStatus::Failed | ToolStatus::Denied => state
+                .detail
+                .as_deref()
+                .and_then(|detail| detail.lines().map(str::trim).find(|line| !line.is_empty()))
+                .unwrap_or_default()
+                .to_owned(),
+            _ => String::new(),
+        };
+        Row {
+            glyph: Icon::Browser,
+            verb,
+            shown: Self::short_description(&title, LABEL_CHARS),
+            label: title.clone(),
+            tag: String::new(),
+            preview,
+            agent_type: None,
+            full: title,
+            state,
+            elapsed: None,
+            open: None,
+            several: false,
+            copy: "Copy title",
+        }
+    }
+
+    /// A page the agent showed, kept by the daemon: its title, what it is,
+    /// and the one control the card is for, which opens it. The card's menu
+    /// shows the command behind it, as a row's does.
+    fn artifact_view(
+        &self,
+        item: &chat::Item,
+        shown: &crate::artifact::Shown,
+    ) -> Element<'static, Message> {
+        let title = design::transcript_name(shown.title.clone())
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+        let kind = design::caption(format!(
+            "Web page · {}",
+            crate::artifact::size_label(shown.bytes)
+        ))
+        .class(cosmic::theme::Text::Custom(design::muted_text));
+        // The card is the control: anywhere on it opens the page, as a row
+        // opens from anywhere on it, so the pointer and the keyboard meet
+        // one way in. "Open" says so where the eye ends.
+        let affordance = widget::row::with_children(vec![
+            muted_glyph(Icon::Open, design::COMPACT_ICON_SIZE),
+            design::heading("Open").into(),
+        ])
+        .spacing(step::GAP_XS)
+        .align_y(Alignment::Center);
+        let content = widget::row::with_children(vec![
+            muted_glyph(Icon::Browser, design::LEADING_ICON_SIZE),
+            widget::column::with_children(vec![title.into(), kind.into()])
+                .spacing(step::GAP_XS)
+                .width(Length::Fill)
+                .into(),
+            affordance.into(),
+        ])
+        .spacing(step::GAP_M)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        let body = crate::interaction::a11y_target(
+            widget::button::custom(content)
+                .name(format!("Open page {}", shown.title))
+                .description("Opens the page in a browser")
+                .class(crate::ui_controls::control_style(false, None))
+                .padding(step::GAP_M)
+                .width(Length::Fill)
+                .on_press(action(Action::OpenArtifact(self.target, shown.clone()))),
+        );
+        let body = crate::interaction::tooltip(body, "Opens the page in a browser".to_owned());
+        let owner = self.row_target(item);
+        let expanded = self.row_expanded(item);
+        // As a step row's own button does, this reaches the command behind
+        // the card from the keyboard.
+        let details = crate::ui_controls::icon_button(
+            if expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            if expanded {
+                "Hide details"
+            } else {
+                "Show details"
+            },
+        )
+        .on_press(action(Action::Toggle(self.target, owner.clone())));
+        let card = widget::container(
+            widget::row::with_children(vec![body, details.into()])
+                .spacing(step::GAP_XS)
+                .padding(iced::Padding {
+                    right: step::GAP_S,
+                    ..iced::Padding::ZERO
+                })
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
+        .width(Length::Fill);
+        let source = if expanded {
+            "Hide details"
+        } else {
+            "Show details"
+        };
+        let (target, menu_owner) = (self.target, owner.clone());
+        let menu = move || {
+            let command = |copy| RowCommand {
+                target,
+                row: &menu_owner,
+                copy,
+            };
+            widget::menu::items(
+                &HashMap::new(),
+                vec![
+                    widget::menu::Item::Button("Copy title", None, command(true)),
+                    widget::menu::Item::Button(source, None, command(false)),
+                ],
+            )
+        };
+        crate::ui_controls::owned(owner, crate::interaction::context_menu_lazy(card, menu))
     }
 
     fn spawn_row(
@@ -2477,7 +2679,7 @@ impl Runtime {
                     ));
                 }
             }
-            Kind::Act(_) => {}
+            Kind::Artifact(_) | Kind::Act(_) => {}
         }
         rows.extend(self.arrived(item, cached, coordinated, "From", settings));
         if let Some(run) = &coordinated.reading.outcome.run

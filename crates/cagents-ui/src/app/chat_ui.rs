@@ -732,6 +732,8 @@ pub enum Action {
     LocalPromptPrepared(Target, u64, preparation::Ready),
     RetryMarkdown(Target),
     OpenUrl(String),
+    /// Opens the copy the daemon kept of a page an agent showed.
+    OpenArtifact(Target, crate::artifact::Shown),
     OpenDocument(Target, String),
     OpenSharedDocument(Target, markdown::Uri),
     OpenSharedUrl(Target, markdown::Uri),
@@ -1368,6 +1370,7 @@ impl Action {
             Self::LocalPromptPrepared(..) => "LocalPromptPrepared",
             Self::RetryMarkdown(..) => "RetryMarkdown",
             Self::OpenUrl(..) => "OpenUrl",
+            Self::OpenArtifact(..) => "OpenArtifact",
             Self::OpenDocument(..) => "OpenDocument",
             Self::OpenSharedDocument(..) => "OpenSharedDocument",
             Self::OpenSharedUrl(..) => "OpenSharedUrl",
@@ -23516,6 +23519,11 @@ impl Cagents {
             }
             Action::ChangedFileResolved(target, id, reported, result) => {
                 return self.chat_changed_file_resolved(target, id, reported, result);
+            }
+            Action::OpenArtifact(target, shown) => {
+                if self.chat_runtime_mut(target).is_some() {
+                    return self.open_artifact(&shown);
+                }
             }
             Action::OpenDocument(target, raw) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {

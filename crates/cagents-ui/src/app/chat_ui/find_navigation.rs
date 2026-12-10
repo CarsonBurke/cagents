@@ -1264,7 +1264,7 @@ fn raw_scan_inner(
                             texts.push(("feedback".into(), feedback.as_str()));
                         }
                     }
-                    Kind::Act(_) => {}
+                    Kind::Artifact(_) | Kind::Act(_) => {}
                 }
                 texts.extend(
                     reading
