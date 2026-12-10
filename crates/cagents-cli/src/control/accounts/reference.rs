@@ -270,8 +270,8 @@ pub(in crate::control) fn typeable(
 /// What a listing calls `account`: its label or email as it reads, marked
 /// as the provider's system login where it is one, or else its ID, which is
 /// then all that names it. Two of one provider's accounts called alike
-/// among `accounts` keep the start of their keys beside the name, as a
-/// session listing does; `--ids` gives the whole ID.
+/// among `accounts` show the first eight characters of the ID's last
+/// component beside the name. `--ids` gives the whole ID.
 pub(in crate::control) fn called(account: &AccountInfo, accounts: &[AccountInfo]) -> String {
     let base = |account: &AccountInfo| {
         let system = account.id.as_str().ends_with("/system");
@@ -290,7 +290,7 @@ pub(in crate::control) fn called(account: &AccountInfo, accounts: &[AccountInfo]
         let key = account
             .id
             .as_str()
-            .split_once('/')
+            .rsplit_once('/')
             .map_or(account.id.as_str(), |(_, key)| key);
         format!("{name} ({})", key.get(..8).unwrap_or(key))
     } else {
@@ -444,6 +444,32 @@ mod tests {
         assert_eq!(
             mismatched.message,
             "\"claude/plan1\" names a claude account, but this command uses codex accounts"
+        );
+    }
+
+    #[test]
+    fn alike_named_brokered_accounts_show_their_digest_prefixes() {
+        let accounts = [
+            named(
+                "omp/openai-codex/0123456789abcdef",
+                Provider::Omp,
+                Some("shared@example.invalid"),
+            ),
+            named(
+                "omp/openai-codex/fedcba9876543210",
+                Provider::Omp,
+                Some("shared@example.invalid"),
+            ),
+        ];
+        let ambiguous = resolve_in(&accounts, &"shared".parse().unwrap(), None, None).unwrap_err();
+        assert_eq!(ambiguous.kind, "ambiguous_account");
+        assert_eq!(
+            ambiguous.message,
+            concat!(
+                "\"shared\" names more than one account. Name one of these:\n",
+                "  omp  shared@example.invalid (01234567)  as omp/openai-codex/0123456789abcdef\n",
+                "  omp  shared@example.invalid (fedcba98)  as omp/openai-codex/fedcba9876543210",
+            ),
         );
     }
 
