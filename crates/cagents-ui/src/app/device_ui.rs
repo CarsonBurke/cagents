@@ -1526,7 +1526,7 @@ impl Cagents {
     /// Enters the project just chosen on the device once its checkouts are
     /// known, as a local Open repository does: the checkout holding the chosen
     /// folder opens in its channel, with a pane when the channel is new.
-    pub(super) fn enter_chosen_device_project(&mut self) -> Task<Message> {
+    fn enter_chosen_device_project(&mut self) -> Task<Message> {
         if self.workspace_write_held() {
             if let Some(entry) = self.device_ui.entering.as_mut() {
                 entry
@@ -1602,6 +1602,25 @@ impl Cagents {
         }
         self.open_checkout(entry.path, true, DurableChange::Content)
             .1
+    }
+
+    /// Enters the device project held back by a dialog or a save, now that
+    /// the window is free. Its checkouts were listed before it waited, so a
+    /// project no longer open by now takes its entry with it.
+    pub(super) fn replay_device_project_entry(&mut self) -> Task<Message> {
+        let gone = self.device_ui.entering.as_ref().is_some_and(|entry| {
+            self.project_ui.closed.contains(&entry.repository)
+                || !self
+                    .sidebar_model
+                    .projects
+                    .iter()
+                    .any(|project| project.repository == entry.repository)
+        });
+        if gone {
+            self.device_ui.entering = None;
+            return Task::none();
+        }
+        self.enter_chosen_device_project()
     }
 
     pub(super) fn resume_device_workspace_open(&mut self) -> Task<Message> {
@@ -3036,7 +3055,16 @@ impl Cagents {
                         self.device_ui.open = false;
                         self.status =
                             Some(TransientNotice::success("Worktree created on the device."));
-                        if self.sidebar_model.project(source.project_id).is_some() {
+                        if let Some(project) = self
+                            .sidebar_model
+                            .projects
+                            .iter_mut()
+                            .find(|project| project.id == source.project_id)
+                        {
+                            // Its listing predates the new worktree: the
+                            // entry waits for the read below, not for one
+                            // already on its way.
+                            project.reloading = true;
                             self.device_ui.entering = Some(ProjectEntry {
                                 repository: source.repository.clone(),
                                 path,
@@ -9994,16 +10022,22 @@ mod tests {
     /// Closes the open dialog and returns the device project entry its
     /// closing releases.
     fn released_device_entry(app: &mut Cagents) -> Message {
+        let task = app.update(Message::CancelDialog);
+        device_entry_in(task)
+    }
+
+    /// The device project entry `task` releases.
+    fn device_entry_in(task: Task<Message>) -> Message {
         use iced::futures::{FutureExt, StreamExt};
 
-        let mut stream = iced::runtime::task::into_stream(app.update(Message::CancelDialog))
-            .expect("closing the dialog releases the entry");
+        let mut stream =
+            iced::runtime::task::into_stream(task).expect("the window releases the entry");
         loop {
             match stream
                 .next()
                 .now_or_never()
                 .expect("the released entry is ready at once")
-                .expect("closing the dialog releases the entry")
+                .expect("the window releases the entry")
             {
                 iced::runtime::Action::Output(cosmic::Action::App(
                     message @ Message::EnterDeviceProject,
@@ -10011,6 +10045,89 @@ mod tests {
                 _ => continue,
             }
         }
+    }
+
+    /// A listed device project waits only for a dialog or a save, as a local
+    /// open does: unsaved edits in the focused pane don't hold it back, and
+    /// a project gone meanwhile takes its entry with it.
+    #[test]
+    fn a_listed_device_project_waits_only_for_a_dialog() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        super::super::tests::insert_dirty_repository(&mut app, card);
+        let key = PathBuf::from("/srv/device-only/demo/.git");
+        let main = PathBuf::from("/srv/device-only/demo");
+        let project_id = ProjectId::new();
+        let mut project = SidebarProject::new(
+            project_id,
+            RepositoryId(project_id.as_uuid()),
+            "demo".into(),
+            key.clone(),
+            Vec::new(),
+            Vec::new(),
+        );
+        project.device_primary = Some(main.clone());
+        project.worktrees = vec![SidebarWorktree::from_repository(
+            &WorktreeRecord {
+                id: crate::repository::stable_worktree_id(&main),
+                path: main.clone(),
+                branch: Some("refs/heads/main".into()),
+                head_oid: None,
+                detached: false,
+                bare: false,
+                lock: crate::repository::WorktreeLock::default(),
+                prunable_reason: None,
+                created_at_unix_ms: None,
+            },
+            None,
+        )];
+        *app.sidebar_model.projects = vec![project];
+        let choose = |app: &mut Cagents| {
+            app.device_ui.entering = Some(ProjectEntry {
+                repository: key.clone(),
+                path: main.clone(),
+                kind: ProjectEntryKind::Choose,
+                held_registry: None,
+            });
+        };
+        let queued = |app: &Cagents| {
+            app.deferred_navigation
+                .iter()
+                .filter(|message| matches!(message, Message::EnterDeviceProject))
+                .count()
+        };
+
+        // Under a dialog the entry waits, once however often it is tried.
+        choose(&mut app);
+        app.resume_ui.open = true;
+        drop(app.enter_chosen_device_project());
+        drop(app.enter_chosen_device_project());
+        assert!(app.device_ui.entering.is_some());
+        assert_eq!(queued(&app), 1);
+        // The dialog going releases it, though the focused pane is still
+        // unsaved, and the entry goes through.
+        app.resume_ui.open = false;
+        let replay = device_entry_in(app.release_deferred_navigation_if_unblocked());
+        assert_eq!(queued(&app), 0);
+        drop(app.update(replay));
+        assert!(app.device_ui.entering.is_none());
+        assert_eq!(queued(&app), 0);
+
+        // Unsaved edits alone never hold it.
+        choose(&mut app);
+        drop(app.enter_chosen_device_project());
+        assert!(app.device_ui.entering.is_none());
+        assert_eq!(queued(&app), 0);
+
+        // A project removed while its entry waited is not entered later.
+        choose(&mut app);
+        app.resume_ui.open = true;
+        drop(app.enter_chosen_device_project());
+        app.sidebar_model.projects.clear();
+        app.resume_ui.open = false;
+        let replay = device_entry_in(app.release_deferred_navigation_if_unblocked());
+        drop(app.update(replay));
+        assert!(app.device_ui.entering.is_none());
     }
 
     #[test]
@@ -10137,7 +10254,7 @@ mod tests {
         );
         // The chooser is gone, so another dialog can own the window by the
         // time the device lists its checkouts.
-        drop(app.update_device(Action::Configure));
+        app.resume_ui.open = true;
         let workspace_before = app.active_workspace.clone();
         let focused_before = app.durable.focused;
         let main = PathBuf::from("/srv/device-only/demo");
@@ -10171,7 +10288,7 @@ mod tests {
         // Closing the dialog releases the entry. A dialog opened before it
         // runs holds it back again.
         let replay = released_device_entry(&mut app);
-        drop(app.update_device(Action::Configure));
+        app.resume_ui.open = true;
         drop(app.update(replay));
         assert_eq!(app.active_workspace, workspace_before);
         assert!(app.device_ui.entering.is_some());
@@ -10207,6 +10324,36 @@ mod tests {
             }),
         ));
         assert_eq!(app.durable.cards.len(), cards);
+        // Choosing a folder the device already listed enters it at once: the
+        // chooser closing doesn't hold back its own entry.
+        drop(app.update(Message::OpenRepository));
+        let generation = app.device_ui.generation;
+        drop(app.update_device(Action::Loaded {
+            generation,
+            result: Ok(Reply::Directory {
+                path: main.clone(),
+                entries: Vec::new(),
+            }),
+        }));
+        drop(app.update_device(Action::Path(main.display().to_string())));
+        drop(app.update_device(Action::OpenProject));
+        let generation = app.device_ui.generation;
+        drop(app.update_device(Action::Loaded {
+            generation,
+            result: Ok(Reply::Project {
+                path: main.clone(),
+                key: key.clone(),
+                kind: ProjectKind::Git,
+            }),
+        }));
+        accept_device_project_pick(&mut app, requests.try_recv_request().unwrap());
+        assert!(!app.device_ui.open);
+        assert!(app.device_ui.entering.is_none());
+        assert!(
+            !app.deferred_navigation
+                .iter()
+                .any(|message| matches!(message, Message::EnterDeviceProject))
+        );
         // The chooser starts at home again, and Cancel works while it lists.
         drop(app.update(Message::OpenRepository));
         assert!(app.device_ui.choosing && app.device_ui.busy);
