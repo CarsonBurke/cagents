@@ -556,6 +556,7 @@ mod tests {
             active_firing: None,
             last_state: None,
             blocked: Some("Missing account\nrepair required".into()),
+            visibility: Visibility::Headless,
         };
         let human = list_human(std::slice::from_ref(&entry), "cagents automation list", 20);
         assert_eq!(human.lines().count(), 2);
