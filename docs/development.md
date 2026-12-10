@@ -3319,15 +3319,23 @@ scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs clean
 ```
 
 `pair` takes minutes: it builds two sides and may wait up to 30 minutes for
-a native slot while other sessions hold them all. Run it in the background,
-or with a command timeout of at least an hour. A command killed by a short
-tool timeout drops the SSH connection, and that ends the work on the host too.
-TERM, HUP or INT sent to the wrapper alone also ends and reaps its SSH
-connections, Git's and rsync's included, and then the wrapper dies by that
-signal; the host ends the build or comparison they started. A signal its
-caller ignores stays ignored. If the invoking shell exits, the wrapper ends
-the connections it owns. A session detached by an explicit `start` keeps
-running until `stop`.
+a native slot while other sessions hold them all. So it runs as a job of its
+own, with its output and exit status kept in the task's `pair-job/`, and the
+command only follows it. A command that a tool's timeout ends, or that you
+stop, leaves the pair running: `wait` follows it again, from its last lines,
+and exits with its status, and `wait --timeout SECONDS` exits 75 if the pair
+is still running then, so a short tool call can check on it. It runs the
+steps file as it was when the pair started. The same `pair`, with the same
+sources and steps, asked again while one runs follows it; a different one
+refuses until the first finishes or `cancel` ends it, its builds and its
+session.
+
+The other commands end with the command that runs them. TERM, HUP or INT sent
+to the wrapper ends and reaps its SSH connections, Git's and rsync's
+included, and then the wrapper dies by that signal; the host ends the build
+or session they started. A signal its caller ignores stays ignored. If the
+invoking shell exits, the wrapper ends the connections it owns. A session
+detached by an explicit `start` keeps running until `stop`.
 
 `pair` builds both sides, then for each starts a session, runs the steps file
 on the host with `SIDE` set and `evidence` standing for `native-evidence` there,
