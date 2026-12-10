@@ -30,7 +30,8 @@
 # lower priority, in a systemd scope capped at 4 GiB that is emptied when it
 # ends; no window, audio or boot animation; software rendering; and
 # -read-only, which runs a copy of the AVD's disk that is thrown away at exit,
-# so it never changes the AVD. It still uses KVM. It runs on a port outside
+# so it never changes the AVD; the app and its data start out uninstalled
+# from that copy, whatever the AVD held. It still uses KVM. It runs on a port outside
 # the range a default adb server scans, with an adb server of its own that
 # stops with it and looks for no USB, network or other emulated devices, so
 # it never touches a phone or the user's adb server. Stop it as soon as you
@@ -181,6 +182,17 @@ stop_emulator() {
 
 # A fixed clock, full battery, wifi and no notification icons in the status
 # bar. A System UI that restarts, as it can when the guest is busy, forgets it.
+# The run's disk is a copy of the AVD's, and the AVD may already hold the
+# app from a run that wrote to it, along with whichever computer and host
+# keys it knew. Each session starts without it, so the app first opens as on
+# a new phone rather than alarming at another run's host key.
+forget_app() {
+    local package
+    for package in $(device shell pm list packages dev.cagents.mobile | tr -d '\r' | sed -n 's/^package://p'); do
+        device uninstall "$package" >/dev/null
+    done
+}
+
 demo_mode() {
     device shell settings put global sysui_demo_allowed 1
     local entry
@@ -377,6 +389,7 @@ Wait for them, or see who holds them with scripts/lock-holders."
     device shell settings put global animator_duration_scale 0
     device shell svc power stayon true
     demo_mode
+    forget_app
     device shell input keyevent KEYCODE_WAKEUP
     device shell wm dismiss-keyguard 2>/dev/null || :
     echo "$serial ready ($avd) for $owner"
