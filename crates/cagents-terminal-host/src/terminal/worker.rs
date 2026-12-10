@@ -601,6 +601,11 @@ enum ArchivePhase {
     Released,
 }
 
+struct ArchiveViewport {
+    generation: u64,
+    omitted: u64,
+}
+
 struct RetainedHolder {
     holder: holder::Holder,
     natural_cleanup: Option<NaturalCleanup>,
@@ -747,6 +752,7 @@ struct PublishedState {
     conversation_title: Mutex<Option<String>>,
     searches: Mutex<HashMap<Option<u64>, Weak<AtomicU64>>>,
     archive: Mutex<ArchivePhase>,
+    archive_viewport: OnceLock<ArchiveViewport>,
     archive_ready: Condvar,
     archive_observer: OnceLock<Arc<ArchiveObserver>>,
     event_observer: Mutex<Option<Arc<ArchiveObserver>>>,
@@ -910,6 +916,7 @@ impl PublishedState {
             conversation_title: Mutex::new(None),
             searches: Mutex::new(HashMap::new()),
             archive: Mutex::new(ArchivePhase::Live),
+            archive_viewport: OnceLock::new(),
             archive_ready: Condvar::new(),
             archive_observer: OnceLock::new(),
             event_observer: Mutex::new(None),
@@ -1190,7 +1197,7 @@ impl PublishedState {
                         ..
                     } => {
                         let _ = reply.send(Ok(history.snapshot_at(
-                            position.offset(),
+                            position.archived_offset(history.omitted),
                             rows,
                             self.published_generation.load(Ordering::Acquire),
                         )));
@@ -2016,6 +2023,33 @@ impl TerminalHandle {
 
     pub fn snapshot(&self) -> Arc<RenderSnapshot> {
         self.inner.published.snapshot.load_full()
+    }
+
+    /// Builds an anchor and returns the worker generation that bounded it.
+    pub fn scroll_viewport_anchor(
+        &self,
+        previous: Option<&ViewportAnchor>,
+        scroll: crate::terminal::ipc::TerminalScroll,
+        rows: Option<u16>,
+    ) -> (Option<ViewportAnchor>, u64) {
+        let snapshot = self.snapshot();
+        let maximum = snapshot
+            .scroll
+            .total
+            .saturating_sub(u64::from(rows.unwrap_or(snapshot.rows)));
+        // A request based on the last live frame can arrive during archival.
+        // Its bounds and coordinate origin must come from the same snapshot.
+        let archive_omitted = self
+            .inner
+            .published
+            .archive_viewport
+            .get()
+            .filter(|archive| snapshot.generation >= archive.generation)
+            .map(|archive| archive.omitted);
+        (
+            ViewportAnchor::for_scroll(previous, scroll, maximum, archive_omitted),
+            snapshot.generation,
+        )
     }
 
     pub fn activity(&self) -> Option<TerminalOutputActivity> {
@@ -4935,14 +4969,20 @@ impl Worker {
                     self.terminal.active_screen(),
                     Ok(ghostty_vt::screen::Screen::Primary)
                 ) {
-                    self.viewport_anchors.freeze(history.omitted);
+                    self.viewport_anchors.freeze();
                 }
                 let generation = self
                     .published
                     .published_generation
                     .load(Ordering::Acquire)
                     .saturating_add(1);
-                self.published.snapshot.store(history.snapshot(generation));
+                let snapshot = history.snapshot(generation);
+                // Publish the coordinate origin before the first archived frame.
+                let _ = self.published.archive_viewport.set(ArchiveViewport {
+                    generation,
+                    omitted: history.omitted,
+                });
+                self.published.snapshot.store(snapshot);
                 self.published
                     .published_generation
                     .store(generation, Ordering::Release);

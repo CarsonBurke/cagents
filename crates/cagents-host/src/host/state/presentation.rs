@@ -140,22 +140,15 @@ impl HostState {
         id: TerminalId,
         scroll: crate::terminal::ipc::TerminalScroll,
     ) -> Result<(), ProtocolError> {
-        let record = self.attached_terminal(client, id)?;
-        let snapshot = record.handle.snapshot();
+        let handle = self.attached_terminal(client, id)?.handle.clone();
         let view = self.viewport_mut(client, id);
-        let rows = view.size.map_or(snapshot.rows, |size| size.rows);
-        let maximum = snapshot.scroll.total.saturating_sub(u64::from(rows));
-        view.anchor = match scroll {
-            crate::terminal::ipc::TerminalScroll::Bottom => None,
-            crate::terminal::ipc::TerminalScroll::Top => ViewportAnchor::at(0, maximum),
-            crate::terminal::ipc::TerminalScroll::Row(row) => ViewportAnchor::at(row, maximum),
-            crate::terminal::ipc::TerminalScroll::Lines(delta) => match view.scrolled() {
-                Some(anchor) => anchor.scroll_by(delta, maximum),
-                None => ViewportAnchor::at(maximum.saturating_add_signed(delta), maximum),
-            },
-        }
-        .map(Arc::new);
-        self.viewport_changed(client, id, snapshot.generation);
+        let (anchor, generation) = handle.scroll_viewport_anchor(
+            view.scrolled().map(Arc::as_ref),
+            scroll,
+            view.size.map(|size| size.rows),
+        );
+        view.anchor = anchor.map(Arc::new);
+        self.viewport_changed(client, id, generation);
         self.notify_viewport(client, id);
         Ok(())
     }
