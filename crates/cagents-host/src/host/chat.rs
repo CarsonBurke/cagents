@@ -5557,6 +5557,15 @@ pub(super) fn require_reproducible_codex_account(
         &BTreeMap::new(),
         None,
     )?;
+    let original = handle.recovery_environment();
+    if crate::account::credential_overrides(Provider::Codex)
+        .iter()
+        .any(|name| original.get(*name) != launch.recipe.environment.get(*name))
+    {
+        return Err(retryable_unavailable(
+            "The original Codex credentials cannot be recovered from the saved launch.",
+        ));
+    }
     let selected = crate::account::scope::LaunchAccountScope::resolve(
         Provider::Codex,
         &launch.recipe.working_directory,
