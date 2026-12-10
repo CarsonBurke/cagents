@@ -71,6 +71,17 @@ pub(super) fn results_id() -> widget::Id {
     widget::Id::new("conversation-resume.results")
 }
 
+/// The matches' list box, which the search field controls.
+fn listbox_id() -> widget::Id {
+    crate::ui_controls::listbox::option_id("conversation-resume.matches")
+}
+
+/// The button of `card`'s row, the same node in every snapshot: the search
+/// field names the chosen one as its active descendant.
+pub(super) fn row_id(card: CardId) -> widget::Id {
+    crate::ui_controls::listbox::option_id(format!("conversation-resume.row.{card}"))
+}
+
 /// The chosen conversation's last reply, parsed and with its fences
 /// highlighted, for as long as it stays chosen and its transcript unchanged.
 pub(in crate::app) struct Preview {
@@ -225,7 +236,10 @@ impl Cagents {
             chosen
                 .is_some_and(|row| self.resume_row_admitted(row))
                 .then_some(|_| Message::ResumeConversation(Action::Submit)),
-        );
+        )
+        // Focus stays in the field while the keys move the selection, so
+        // the field names the chosen conversation to a screen reader.
+        .combobox(listbox_id(), chosen.map(|row| row_id(row.card)));
         let mut header = widget::column::with_children(vec![
             widget::row::with_children(vec![
                 design::title("Resume conversation")
@@ -347,7 +361,7 @@ impl Cagents {
     fn resume_list(&self, now: i64) -> Element<'_, Message> {
         let state = &self.resume_ui;
         let selected = state.selected_index();
-        let rows = ROWS.column(
+        let rows = ROWS.options(
             state.scroll,
             // Before the list first reports its view, build what the
             // tallest one could show.
@@ -362,6 +376,7 @@ impl Cagents {
                 self.resume_row(index, row, index == selected, now)
             },
         );
+        let rows = crate::ui_controls::listbox::listbox(rows, listbox_id(), "Conversations");
         crate::interaction::overflow_fade_y(
             widget::scrollable(rows)
                 .id(results_id())
@@ -436,6 +451,7 @@ impl Cagents {
         .width(Length::Fill)
         .align_y(Alignment::Center);
         let button = widget::button::custom(content)
+            .id(row_id(row.card))
             .name(format!("Resume {}", row.title))
             .selected(selected)
             .class(sidebar::navigation_row_style(selected))
@@ -448,9 +464,15 @@ impl Cagents {
         // Pointing at a row selects it, so the preview always describes
         // the highlighted row. A row does not hear the pointer leave the
         // list, so a pointer-only preview could outlive the pointer.
-        iced::widget::mouse_area(button)
-            .on_enter(Message::ResumeConversation(Action::Point(index, row.card)))
-            .into()
+        // Only the rows in and near view are built, so each says where it
+        // is among all the matches.
+        crate::ui_controls::listbox::option_of(
+            iced::widget::mouse_area(button)
+                .on_enter(Message::ResumeConversation(Action::Point(index, row.card))),
+            selected,
+            index,
+            self.resume_ui.visible.len(),
+        )
     }
 
     /// What a row says of the conversation's state, in the tone it says it.

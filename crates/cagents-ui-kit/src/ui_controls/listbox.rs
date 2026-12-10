@@ -88,13 +88,43 @@ pub fn option<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Semantics {
         content: content.into(),
-        role: Kind::Option { selected },
+        role: Kind::Option {
+            selected,
+            place: None,
+        },
+    })
+}
+
+/// An [`option`] of a list box that builds only the options in and near
+/// view: it is option `index`, counting from 0, of `count`. A reader takes
+/// an option's place in its list from the options it can see, which in such
+/// a list are only some of them, so this says where it is among them all.
+pub fn option_of<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    selected: bool,
+    index: usize,
+    count: usize,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::Option {
+            selected,
+            place: Some((index, count)),
+        },
     })
 }
 
 enum Kind<'a> {
-    ListBox { id: Id, label: Cow<'a, str> },
-    Option { selected: bool },
+    ListBox {
+        id: Id,
+        label: Cow<'a, str>,
+    },
+    Option {
+        selected: bool,
+        /// Its index among all of the list's options, and how many there
+        /// are, when the list builds only some of them.
+        place: Option<(usize, usize)>,
+    },
 }
 
 struct Semantics<'a, Message> {
@@ -253,7 +283,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
                 ));
                 A11yTree::node_with_child_tree(A11yNode::new(node, id.clone()), accessible)
             }
-            Kind::Option { selected } => {
+            Kind::Option { selected, place } => {
                 // The result's own button: the first one its tree leads with.
                 if let Some(button) = accessible
                     .root_mut()
@@ -263,6 +293,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
                     let node = button.node_mut();
                     node.set_role(Role::ListBoxOption);
                     node.set_selected(*selected);
+                    if let Some((index, count)) = *place {
+                        node.set_position_in_set(index);
+                        node.set_size_of_set(count);
+                    }
                 }
                 accessible
             }
@@ -340,6 +374,29 @@ mod tests {
             assert_eq!(option.label(), Some(format!("Result {index}").as_str()));
             assert!(option.supports_action(iced_accessibility::accesskit::Action::Click));
         }
+    }
+
+    /// An option of a list that builds only some of its options says where
+    /// it is among them all, not among those built.
+    #[test]
+    fn an_option_of_a_partly_built_list_says_where_it_is_among_them_all() {
+        let id = option_id("listbox-test.placed");
+        let tree = accessible(listbox(
+            widget::column::with_children(vec![option_of(
+                widget::button::text("Result 40")
+                    .id(id.clone())
+                    .on_press(()),
+                true,
+                40,
+                120,
+            )]),
+            option_id("listbox-test.placed-list"),
+            "Results",
+        ));
+        let option = node(&tree, &id);
+        assert_eq!(option.role(), Role::ListBoxOption);
+        assert_eq!(option.position_in_set(), Some(40));
+        assert_eq!(option.size_of_set(), Some(120));
     }
 
     /// An option's ID names the same node in every snapshot, so the field's

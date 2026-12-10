@@ -1421,20 +1421,63 @@ fn word_delete(press: &text_editor::KeyPress) -> Option<text_editor::Binding<Mes
 /// command or a skill: a command is the whole
 /// message and a skill is part of one, and a reader deciding where to type
 /// next needs to know which they just added.
+///
+/// It is an option of the list's list box, the selected one when it is
+/// highlighted; `id` is its button's, from [`completion_row_id`].
 fn completion_row<'a>(
     row: completion::Candidate<'a>,
+    id: widget::Id,
     highlighted: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
-    menu_row(
+    let kind = completion_kind(row.kind);
+    // Named as the composer's other lists name a row: a reader moving
+    // through the suggestions hears each one's kind and name, then what it
+    // does.
+    let name = format!("{kind}: {}", row.label());
+    let mut button = menu_row(
         MenuLead::None,
         row.label(),
         row.description,
-        Some(completion_kind(row.kind)),
+        Some(kind),
         highlighted,
     )
-    .on_press_maybe(message)
-    .into()
+    .id(id)
+    .name(name)
+    .on_press_maybe(message);
+    if !row.description.is_empty() {
+        button = button.description(row.description);
+    }
+    crate::ui_controls::listbox::option(button, highlighted)
+}
+
+/// The completion list's list box in `card`'s composer, which the composer
+/// names as what it controls.
+fn completion_listbox_id(card: CardId) -> widget::Id {
+    crate::ui_controls::listbox::option_id(format!("card.{card}.completions"))
+}
+
+/// The buttons of `rows` in `card`'s completion list, each the same node in
+/// every snapshot: the composer names the highlighted one as its active
+/// descendant. A row is known by what it is and inserts; a provider that
+/// lists the same one twice gets a node for each, since one node in two
+/// places is a tree assistive technology refuses.
+fn completion_row_ids(card: CardId, rows: &[completion::Candidate<'_>]) -> Vec<widget::Id> {
+    let mut seen = HashMap::<(completion::Kind, &str), usize>::new();
+    rows.iter()
+        .map(|row| {
+            let repeat = seen.entry((row.kind, &row.insertion)).or_default();
+            let name = match *repeat {
+                0 => format!("card.{card}.completion.{:?}.{}", row.kind, row.insertion),
+                repeat => format!(
+                    "card.{card}.completion.{:?}.{}#{repeat}",
+                    row.kind, row.insertion
+                ),
+            };
+            *repeat += 1;
+            crate::ui_controls::listbox::option_id(name)
+        })
+        .collect()
 }
 
 fn completion_kind(kind: completion::Kind) -> &'static str {
@@ -5169,6 +5212,7 @@ impl Runtime {
         // Enter does too. A list whose rows cannot be chosen, while the chat
         // is changing hands, leaves the keys to the editor.
         let mut open = None;
+        let mut suggestions = None;
         let mut file_failure = None;
         let completion_panel: Option<Element<'_, Message>> = if let Some((token, rows)) =
             self.completion()
@@ -5196,19 +5240,28 @@ impl Runtime {
                 ),
             });
             let (_, viewport, _) = completion_extent(rows.len());
+            // While its keys move the highlight, the composer keeps focus and
+            // names the highlighted row to a screen reader.
+            let ids = completion_row_ids(target.card, &rows);
+            suggestions = source.is_some().then(|| ids[highlighted].clone());
             let rows = rows
                 .into_iter()
+                .zip(ids)
                 .enumerate()
-                .map(|(index, row)| {
+                .map(|(index, (row, id))| {
                     let message = source
                         .as_ref()
                         .map(|source| action(Action::Complete(target, choice(source, &row), None)));
-                    completion_row(row, index == highlighted, message)
+                    completion_row(row, id, index == highlighted, message)
                 })
                 .collect::<Vec<_>>();
             Some(crate::interaction::overflow_fade_y(
-                widget::scrollable(widget::column::with_children(rows).padding(
-                    design::with_vertical_rail(iced::Padding::new(COMPLETION_INSET)),
+                widget::scrollable(crate::ui_controls::listbox::listbox(
+                    widget::column::with_children(rows).padding(design::with_vertical_rail(
+                        iced::Padding::new(COMPLETION_INSET),
+                    )),
+                    completion_listbox_id(target.card),
+                    "Suggestions",
                 ))
                 .id(card_control_id(target.card, COMPLETION_LIST))
                 .on_scroll(move |viewport| {
@@ -5393,6 +5446,11 @@ impl Runtime {
             .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
                 composer_editor_style,
             )));
+        // A composer that takes no typing doesn't move the highlight either.
+        let editor = match suggestions.filter(|_| !read_only) {
+            Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
+            None => editor,
+        };
         let editor: Element<'_, Message> = if read_only && self.composer.is_empty() {
             // An empty box that takes no typing has nothing to select or
             // copy, so it takes no focus either: a caret there would invite
@@ -10931,6 +10989,8 @@ fn picker_choice_row<'a>(
 /// The model picker's scrolling list, which starts at its top whenever what
 /// it lists changes.
 pub(super) const MODEL_LIST: &str = "chat-model-list";
+/// The model picker's list box, which its search controls.
+const MODEL_OPTIONS: &str = "chat-model-options";
 /// How wide a provider's tile on the model picker's rail is, and tall.
 const MODEL_RAIL_TILE: f32 = design::ROW_HEIGHT;
 /// The mark beside the provider the rail shows.
@@ -11191,6 +11251,8 @@ fn model_list<'a>(
         .map(|row| row.choose(target, draft));
     let headed = draft && offers.len() > 1;
     let mut enter = top.is_some();
+    let mut answer = None;
+    let mut seen = HashMap::<String, usize>::new();
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if groups.is_empty() {
         rows.push(
@@ -11260,20 +11322,40 @@ fn model_list<'a>(
             };
             // The row Enter takes shows its key, as the search's answer.
             let submits = std::mem::take(&mut enter);
-            rows.push(picker_choice_row(
-                title,
-                detail,
-                submits,
-                name,
-                card_control_id(
-                    target.card,
-                    &match id {
-                        Some(id) => format!("chat-model-choice-{provider:?}-named-{id}"),
-                        None => format!("chat-model-choice-{provider:?}-default"),
-                    },
+            // The same node in every snapshot: the search names the row
+            // Enter takes as its active descendant.
+            let key = match id {
+                Some(id) => format!("chat-model-choice-{provider:?}-named-{id}"),
+                None => format!("chat-model-choice-{provider:?}-default"),
+            };
+            // A provider that lists a model twice gets a node for each row,
+            // since one node in two places is a tree assistive technology
+            // refuses.
+            let repeat = seen.entry(key.clone()).or_insert(0);
+            let control = card_option_id(
+                target.card,
+                &match *repeat {
+                    0 => key,
+                    repeat => format!("{key}#{repeat}"),
+                },
+            );
+            *repeat += 1;
+            if submits {
+                answer = Some(control.clone());
+            }
+            // An option of the models' list box, selected when it is the
+            // model the conversation is on.
+            rows.push(crate::ui_controls::listbox::option(
+                picker_choice_row(
+                    title,
+                    detail,
+                    submits,
+                    name,
+                    control,
+                    selected,
+                    row.choose(target, draft),
                 ),
                 selected,
-                row.choose(target, draft),
             ));
         }
     }
@@ -11289,6 +11371,9 @@ fn model_list<'a>(
         .id(card_control_id(target.card, "chat-model-search"))
         .width(Length::Fill)
         .on_input(move |query| action(Action::ModelQuery(target, query)))
+        // The keyboard stays in the search while it narrows the models, so
+        // the search names the one Enter takes to a screen reader.
+        .combobox(card_option_id(target.card, MODEL_OPTIONS), answer)
         // Enter takes the top match, which is what makes three keystrokes
         // enough to change model.
         .on_submit_maybe(top.map(|choice| move |_: String| choice.clone()))
@@ -11299,8 +11384,12 @@ fn model_list<'a>(
         // the popover rather than being cut at the inset.
         widget::container(crate::interaction::overflow_fade_y(
             widget::scrollable(crate::interaction::type_to_search(
-                widget::column::with_children(rows)
-                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                crate::ui_controls::listbox::listbox(
+                    widget::column::with_children(rows)
+                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                    card_option_id(target.card, MODEL_OPTIONS),
+                    "Models",
+                ),
                 move |text| action(Action::SearchType(target, super::SearchPicker::Model, text)),
             ))
             .id(card_control_id(target.card, MODEL_LIST))

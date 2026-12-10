@@ -2186,6 +2186,14 @@ fn card_control_id(id: CardId, control: &str) -> widget::Id {
     widget::Id::new(format!("card.{id}.{control}"))
 }
 
+/// [`card_control_id`]'s ID for `control`, the same node in every
+/// accessibility snapshot: for an option a field names as its active
+/// descendant, or the list box it controls. See
+/// [`crate::ui_controls::listbox::option_id`].
+fn card_option_id(id: CardId, control: &str) -> widget::Id {
+    crate::ui_controls::listbox::option_id(format!("card.{id}.{control}"))
+}
+
 fn card_accessible_name(type_label: &str, title: &str, caption: &str, focused: bool) -> String {
     format!(
         "{type_label} pane {title}, {caption}, {}",

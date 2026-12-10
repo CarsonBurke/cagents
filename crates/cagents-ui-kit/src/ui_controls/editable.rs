@@ -31,8 +31,9 @@ pub struct TextInput<'a, Message> {
     combobox: Option<Combobox>,
 }
 
-/// What a picker's search field says of the results it filters: see
-/// [`TextInput::combobox`].
+/// What a field that keeps focus while its keys move a highlight says of
+/// the list it highlights in: see [`TextInput::combobox`] and
+/// [`TextEditor::suggestions`].
 struct Combobox {
     listbox: Id,
     active: Option<Id>,

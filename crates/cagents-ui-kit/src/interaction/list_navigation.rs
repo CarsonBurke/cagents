@@ -82,7 +82,35 @@ impl UniformRows {
         scroll: f32,
         view: f32,
         count: usize,
+        row: impl FnMut(usize) -> Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        self.rows(scroll, view, count, row, true)
+    }
+
+    /// Like [`Self::column`], for a [`listbox`] whose rows are its options:
+    /// the list box is what assistive technologies read the rows as a list
+    /// of, so the column adds no list of its own, and each row says its
+    /// place among them all with [`option_of`].
+    ///
+    /// [`listbox`]: crate::ui_controls::listbox::listbox
+    /// [`option_of`]: crate::ui_controls::listbox::option_of
+    pub fn options<'a, Message: 'a>(
+        self,
+        scroll: f32,
+        view: f32,
+        count: usize,
+        row: impl FnMut(usize) -> Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        self.rows(scroll, view, count, row, false)
+    }
+
+    fn rows<'a, Message: 'a>(
+        self,
+        scroll: f32,
+        view: f32,
+        count: usize,
         mut row: impl FnMut(usize) -> Element<'a, Message>,
+        list: bool,
     ) -> Element<'a, Message> {
         let built = self.built(scroll, view, count);
         let room = |rows: usize| -> Element<'a, Message> {
@@ -96,17 +124,19 @@ impl UniformRows {
         if built.end < count {
             rows.push(room(count - built.end));
         }
+        let column = widget::column::with_children(rows)
+            .spacing(self.gap)
+            .padding(self.column_padding());
+        if !list {
+            return column.into();
+        }
         let positions = (built.start > 0)
             .then_some(None)
             .into_iter()
             .chain(built.clone().map(Some))
             .chain((built.end < count).then_some(None))
             .collect::<Vec<_>>();
-        widget::column::with_children(rows)
-            .spacing(self.gap)
-            .padding(self.column_padding())
-            .a11y_virtual_list(count, positions)
-            .into()
+        column.a11y_virtual_list(count, positions).into()
     }
 
     /// Like [`Self::column`], with widget state kept by row identity as the
