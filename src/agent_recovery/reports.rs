@@ -1,7 +1,7 @@
 //! Conversation lifecycle evidence sent by a provider hook in a managed account.
 use super::{
-    AgentProcessIdentity, ForegroundRequest, ProcessView, SessionIdentity, claude_process_record,
-    exact_id, read_claude_process_record, read_process_launch,
+    AgentProcessIdentity, SessionIdentity, claude_process_record, exact_id,
+    read_claude_process_record,
 };
 use crate::{account::home::Homes, agent::Provider, model::LaunchRecipe};
 use serde::{Deserialize, Serialize};
@@ -331,54 +331,35 @@ fn send_hook(provider: Provider) -> Option<()> {
         return None;
     }
     // SAFETY: getppid has no preconditions.
-    let mut pid = unsafe { libc::getppid() };
-    for _ in 0..8 {
-        if pid <= 1 {
-            break;
-        }
-        let pin = crate::pinned_process::PinnedProcess::open(pid.try_into().ok()?).ok()?;
-        let view = ProcessView::native(pid);
-        let launch = read_process_launch(&view, ForegroundRequest::process_only())?;
-        if let Some(recognized) = launch.recognized {
-            if recognized != provider {
-                return None;
-            }
-            if pin.exited().ok()? {
-                return None;
-            }
-            let account = provider.session_root(&launch.exact?)?.canonicalize().ok()?;
-            let receipt_session = read_claude_process_record(&account, pid, launch.start)
-                .and_then(|record| record.id);
-            let report = Report {
-                token,
-                pid,
-                start: launch.start,
-                provider,
-                account,
-                sent_at,
-                receipt_session,
-                hook,
-            };
-            let bytes = serde_json::to_vec(&report).ok()?;
-            if bytes.len() > MAX_REPORT_BYTES {
-                return None;
-            }
-            let socket = UnixDatagram::unbound().ok()?;
-            socket.set_nonblocking(true).ok()?;
-            crate::descriptor::with_socket_address(&path, |path| socket.send_to(&bytes, path))
-                .ok()?;
-            return Some(());
-        }
-        pid = pin.parent_pid().ok()?.try_into().ok()?;
+    let (pid, _, launch) = super::hook_provider(unsafe { libc::getppid() }, provider)?;
+    let account = provider.session_root(&launch.exact?)?.canonicalize().ok()?;
+    let receipt_session =
+        read_claude_process_record(&account, pid, launch.start).and_then(|record| record.id);
+    let report = Report {
+        token,
+        pid,
+        start: launch.start,
+        provider,
+        account,
+        sent_at,
+        receipt_session,
+        hook,
+    };
+    let bytes = serde_json::to_vec(&report).ok()?;
+    if bytes.len() > MAX_REPORT_BYTES {
+        return None;
     }
-    None
+    let socket = UnixDatagram::unbound().ok()?;
+    socket.set_nonblocking(true).ok()?;
+    crate::descriptor::with_socket_address(&path, |path| socket.send_to(&bytes, path)).ok()?;
+    Some(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::agent_recovery::{
-        recipe_from_hint, recovery_evidence, recovery_observation,
+        ProcessView, recipe_from_hint, recovery_evidence, recovery_observation,
         reopens_unconfirmed_conversation, withholds_original_resume,
     };
 

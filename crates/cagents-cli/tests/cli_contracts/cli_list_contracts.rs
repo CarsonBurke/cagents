@@ -1460,14 +1460,15 @@ fn a_busy_machines_sessions_list_in_a_bounded_page() {
     let human = output(Listing::LargeSessions, true, false);
     let lines: Vec<&str> = human.lines().collect();
     assert!(
-        lines.len() <= 28 && human.len() <= 3_200,
+        lines.len() <= 30 && human.len() <= 3_200,
         "{} lines, {} bytes:\n{human}",
         lines.len(),
         human.len()
     );
+    // Every line keeps to the width, the hint's too (#7395).
     for line in &lines {
         assert!(
-            line.starts_with("hint: ") || unicode_width::UnicodeWidthStr::width(*line) <= 120,
+            unicode_width::UnicodeWidthStr::width(*line) <= 120,
             "{line}"
         );
     }

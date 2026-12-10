@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::LaunchRecipe;
 use crate::agent::Provider;
+pub use crate::process::stat::{process_identity, process_stat_fields};
 
 #[cfg(feature = "host")]
 #[path = "agent_recovery/reports.rs"]
@@ -17,8 +18,10 @@ pub mod reports;
 const MAX_HINT_BYTES: usize = 16 * 1024;
 const MAX_ARGV_BYTES: usize = 8 * 1024;
 #[cfg(feature = "host")]
-const MAX_OBSERVED_ARGV_BYTES: usize =
-    MAX_ARGV_BYTES + crate::agent::claude::attribution::MAX_INLINE_ATTRIBUTION + 16;
+const MAX_OBSERVED_ARGV_BYTES: usize = MAX_ARGV_BYTES
+    + crate::agent::claude::attribution::MAX_INLINE_ATTRIBUTION
+    + crate::agent_execution::terminal_hook::launch::MAX_OPTION_BYTES
+    + 16;
 
 /// Host-only activity evidence, separate from normalized recovery authority.
 #[cfg(feature = "host")]
@@ -81,6 +84,41 @@ impl AgentProcessIdentity {
             crate::pinned_process::exited_since(pid, self.start).unwrap_or(false)
         }
     }
+}
+
+/// The `provider` process that ran hook process `pid`: the nearest of `pid`
+/// and its ancestors that runs a provider, within the few generations a
+/// shell between them adds, when that is `provider` and still runs.
+#[cfg(feature = "host")]
+fn hook_provider(
+    pid: i32,
+    provider: Provider,
+) -> Option<(i32, crate::pinned_process::PinnedProcess, ForegroundLaunch)> {
+    let mut pid = pid;
+    for _ in 0..8 {
+        if pid <= 1 {
+            break;
+        }
+        let pin = crate::pinned_process::PinnedProcess::open(pid.try_into().ok()?).ok()?;
+        let launch =
+            read_process_launch(&ProcessView::native(pid), ForegroundRequest::process_only())?;
+        if let Some(recognized) = launch.recognized {
+            return (recognized == provider && !pin.exited().ok()?).then_some((pid, pin, launch));
+        }
+        pid = pin.parent_pid().ok()?.try_into().ok()?;
+    }
+    None
+}
+
+/// The `provider` process that ran the hook process `pid`, as
+/// [`hook_provider`] finds it.
+#[cfg(feature = "host")]
+pub fn hook_provider_process(pid: u32, provider: Provider) -> Option<AgentProcessIdentity> {
+    let (pid, _, launch) = hook_provider(pid.try_into().ok()?, provider)?;
+    Some(AgentProcessIdentity {
+        pid,
+        start: launch.start,
+    })
 }
 
 /// A hint version: the exact conversation, ready to resume.
@@ -536,23 +574,6 @@ fn bounded_read(path: impl AsRef<Path>, limit: usize) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() <= limit).then_some(bytes)
-}
-
-pub fn process_identity(stat: &[u8]) -> Option<(i32, u64)> {
-    let mut fields = process_stat_fields(stat)?;
-    let group = fields.nth(2)?.parse().ok()?;
-    Some((group, fields.nth(16)?.parse().ok()?))
-}
-
-pub fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace<'_>> {
-    // The command name can contain arbitrary bytes. The fields after it
-    // contain the process identity.
-    let name_end = stat.iter().rposition(|&byte| byte == b')')?;
-    Some(
-        std::str::from_utf8(&stat[name_end + 1..])
-            .ok()?
-            .split_ascii_whitespace(),
-    )
 }
 
 /// Cheap liveness check for a previously discovered process. This is not launch
@@ -1803,6 +1824,7 @@ fn read_process_launch(
         environment: Default::default(),
     };
     if let Some(environ) = &environ {
+        crate::agent_execution::terminal_hook::launch::restore(&mut raw, environ);
         restore_claude_attribution(&mut raw, environ);
     }
     if launch_argv_bytes(&raw) > MAX_ARGV_BYTES {

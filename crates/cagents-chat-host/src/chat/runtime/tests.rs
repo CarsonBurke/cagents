@@ -285,6 +285,98 @@ fn mixed_child_failure_and_background_notice_preserve_real_activity_through_stor
     );
 }
 
+/// Every subscriber is told what the provider will run by itself whenever
+/// it changes, without the prompts, and a frame that leaves it alone tells
+/// nobody.
+#[test]
+fn a_changed_schedule_is_published_as_its_outline() {
+    struct Frames(VecDeque<Vec<Event>>);
+    impl Adapter for Frames {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Default::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step {
+                events: self.0.pop_front().ok_or("frames exhausted")?,
+                ..Default::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let scheduled = crate::chat::Schedule {
+        jobs: vec![crate::chat::ScheduledJob {
+            id: "4cdd16d5".into(),
+            cron: "*/10 * * * *".into(),
+            description: "Every 10 minutes".into(),
+            prompt: "check CI".into(),
+            recurring: true,
+            next_at: Some(600_000),
+            ..Default::default()
+        }],
+        wakeup: None,
+    };
+    let status = |busy| Event::Status {
+        busy,
+        detail: String::new(),
+    };
+    let adapter = Frames(VecDeque::from([
+        vec![Event::Schedule(scheduled.clone())],
+        vec![status(true)],
+        vec![status(false)],
+        vec![Event::Schedule(Default::default())],
+    ]));
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: vec![],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter: Box<dyn Adapter> = Box::new(adapter);
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let observed = updates.clone();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
+        if let Update::Schedule {
+            generation,
+            schedule,
+        } = update
+        {
+            observed.lock().unwrap().push((generation, schedule));
+        }
+    })
+    .unwrap();
+    handle.check_update_readiness().unwrap(); // Actor initialization barrier.
+    for _ in 0..4 {
+        handle.command(Command::Compact).unwrap();
+    }
+    let updates = updates.lock().unwrap().clone();
+    assert_eq!(
+        updates
+            .iter()
+            .map(|(_, schedule)| schedule)
+            .collect::<Vec<_>>(),
+        [&scheduled.outline(), &Default::default()],
+        "one edge each time it changes, and none for unrelated frames"
+    );
+    assert_eq!(updates[0].1.jobs[0].prompt, "");
+    assert!(updates[0].0 < updates[1].0);
+    assert!(handle.snapshot(None).unwrap().generation >= updates[1].0);
+    handle.close().unwrap();
+}
+
 #[test]
 fn parent_prompt_availability_tracks_whole_steps_independently_of_children() {
     struct Frames(VecDeque<Vec<Event>>);
@@ -5279,6 +5371,7 @@ fn real_unix_websocket_preserves_hidden_history_pongs_and_interrupts_before_clos
             | Update::FailureChanged
             | Update::TurnStarted { .. }
             | Update::SideAnswer(_)
+            | Update::Schedule { .. }
             | Update::LoginVerificationFinished { .. }
             | Update::Execution { .. } => None,
         })

@@ -355,7 +355,7 @@ pub fn with_socket_address<T: Send>(
         .open(parent)?;
     let metadata = directory.metadata()?;
     if !metadata.is_dir()
-        || metadata.uid() != crate::daemon::current_uid()
+        || metadata.uid() != crate::user_runtime::current_uid()
         || metadata.mode() & 0o077 != 0
     {
         return Err(io::Error::new(

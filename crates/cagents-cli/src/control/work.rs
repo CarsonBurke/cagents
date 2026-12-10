@@ -391,7 +391,7 @@ fn removed_human(removed: &Removed) -> String {
 }
 
 /// `snapshots` in a table whose lines fit in `width` columns, what each
-/// was taken of cut to fit.
+/// was taken of cut to fit, then their worktrees.
 fn snapshots_human(snapshots: &[SavedSnapshot], width: usize, now_ms: u64) -> String {
     super::budget::fitted_table(
         ["SNAPSHOT", "PROJECT", "TAKEN", "OF", "WORKTREE"],
@@ -410,14 +410,17 @@ fn snapshots_human(snapshots: &[SavedSnapshot], width: usize, now_ms: u64) -> St
                         .strip_prefix("WIP on ")
                         .unwrap_or(&snapshot.subject)
                         .to_owned(),
-                    snapshot
-                        .worktree
-                        .as_ref()
-                        .map_or_else(|| "-".to_owned(), |path| path.display().to_string()),
+                    snapshot.worktree.as_ref().map_or_else(
+                        || "-".to_owned(),
+                        |path| super::format::location(path, None),
+                    ),
                 ]
             })
             .collect(),
-        3,
+        super::budget::Fit {
+            flex: 3,
+            paths: &[4],
+        },
         width,
         "No snapshots",
     )

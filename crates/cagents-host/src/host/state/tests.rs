@@ -91,7 +91,7 @@ fn restore_keeps_the_checkpoint_until_ready_publication_is_finalized() {
     store.save(&checkpoint).unwrap();
     let restore = |store: Store| {
         let saved = store.load_for_restore_with_digest(None).unwrap();
-        restore_upgrade_checkpoint(&host, store, saved, directory.path(), None).unwrap()
+        restore_upgrade_checkpoint(&host, store, saved, directory.path(), None, false).unwrap()
     };
     let interrupted = restore(store);
     let evidence = std::fs::read(&path).unwrap();
@@ -3443,10 +3443,10 @@ fn the_phone_hears_a_terminal_agent_renamed_by_its_title_but_not_each_spinner_fr
     record_event(
         &weak,
         id,
-        TerminalEvent::AgentActivityChanged(Some(crate::agent::Activity {
-            provider: crate::agent::Provider::Claude,
-            state: crate::agent::ActivityState::Working,
-        })),
+        TerminalEvent::AgentActivityChanged(Some(crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Working,
+        ))),
     );
     assert!(told());
     assert!(!title("✳ Claude Code"), "the default title names nothing");

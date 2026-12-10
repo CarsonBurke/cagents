@@ -1,6 +1,6 @@
 use super::tests::{
-    KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_attempt, fresh_close_answer,
-    fresh_close_request, live_chat,
+    KNOWN_THREAD, answer_local_fresh_record, answer_start, chat_runtime, chat_runtime_attempt,
+    fresh_close_answer, fresh_close_request, live_chat,
 };
 use super::*;
 use crate::app::chat_ui::test_support::{a11y_nodes, operated};
@@ -378,12 +378,118 @@ fn blocked_fresh_keeps_source_and_draft_until_checked_close_and_rejects_stale_me
     }
 }
 
+/// A private pane asks the daemon to record its new draft only once the
+/// stopped conversation is closed and every check for a new conversation has
+/// passed, then shows the recorded draft, or says why the daemon refused.
+#[test]
+fn local_fresh_records_its_draft_before_showing_it_and_keeps_the_composer() {
+    for (refused, reopening) in [(false, false), (true, false), (false, true)] {
+        let (mut app, card) = blocked_app(true, true, true);
+        app.retain_local_pane(card);
+        assert!(app.pane_is_private(card));
+        drop(app.begin_fresh_conversation(card));
+        let closed = fresh_close_request(&app, card);
+        drop(app.handle_chat_ui(fresh_close_answer(closed.clone(), Ok(()))));
+        // The stopped conversation stays shown while the daemon records it.
+        let (target, source, requested) = fresh_close_request(&app, card);
+        assert_ne!(target, closed.0);
+        assert_eq!(requested, closed.2);
+        assert!(app.chat_ui.attempt(card).is_none());
+        let draft = chat::Session {
+            id: TerminalId::new(),
+            ..source.fresh_start().unwrap()
+        };
+        let refusal = "This conversation is still starting or running.";
+        let result = if refused {
+            Err(refusal.to_owned())
+        } else {
+            Ok(draft.id)
+        };
+        let recorded = |target| {
+            Action::LocalFreshRecorded(
+                target,
+                Box::new(source.clone()),
+                Box::new(requested.clone()),
+                result.clone(),
+            )
+        };
+        // A late answer to an earlier operation cannot install it.
+        drop(app.handle_chat_ui(recorded(closed.0)));
+        assert_eq!(fresh_close_request(&app, card).0, target);
+        if reopening {
+            app.set_workspace_reopening(Some(
+                crate::app::shared_views::WorkspaceReopening::Unverified,
+            ));
+            drop(app.handle_chat_ui(recorded(target)));
+            assert_eq!(fresh_close_request(&app, card).0, target);
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(requested.clone())
+            );
+            app.set_workspace_reopening(None);
+            drop(app.resume_workspace_chat_transitions());
+        } else {
+            drop(app.handle_chat_ui(recorded(target)));
+        }
+        if refused {
+            assert!(!app.chat_ui.phases.contains_key(&card));
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(requested)
+            );
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "Keep this unsent note.");
+            assert_eq!(runtime.composer_note(), Some(refusal));
+            assert!(app.chat_offers_fresh_conversation(card));
+        } else {
+            assert_eq!(
+                app.card_state(card).unwrap().kind,
+                CardKind::Chat(draft.clone())
+            );
+            assert_eq!(app.chat_ui.attempt(card).unwrap().session, draft);
+            assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
+        }
+    }
+}
+
+/// Closing a private pane while the daemon records its new draft leaves the
+/// late answer nothing to show.
+#[test]
+fn a_private_pane_closed_while_recording_its_new_draft_ignores_the_answer() {
+    let (mut app, card) = blocked_app(true, true, true);
+    app.retain_local_pane(card);
+    drop(app.begin_fresh_conversation(card));
+    let closed = fresh_close_request(&app, card);
+    drop(app.handle_chat_ui(fresh_close_answer(closed, Ok(()))));
+    let (target, source, requested) = fresh_close_request(&app, card);
+    drop(app.update(Message::CloseCard(card)));
+    let (_, mut discard) = frame(app.chat_close_dialog(), 900.0, Some("Discard"));
+    drop(app.update(discard.pop().unwrap()));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    let draft = source.fresh_start().unwrap();
+    drop(app.handle_chat_ui(Action::LocalFreshRecorded(
+        target,
+        Box::new(source),
+        Box::new(requested),
+        Ok(TerminalId::new()),
+    )));
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert!(!app.card_state(card).is_some_and(|state| {
+        state.existence.is_open()
+            && matches!(&state.kind, CardKind::Chat(shown) if shown.launch == draft.launch)
+    }));
+}
+
 /// A stopped conversation in a shared channel pane, as every window shows it.
 fn shared_blocked_app() -> (Cagents, CardId) {
+    shared_blocked_app_with_runtime(true)
+}
+
+fn shared_blocked_app_with_runtime(runtime: bool) -> (Cagents, CardId) {
     use crate::model::{ChannelId, ProjectChannel, ProjectId};
     use crate::workspace_model::views::{Pane, Scope, View};
 
-    let (mut app, card) = blocked_app(true, true, true);
+    let (mut app, card) = blocked_app(true, true, runtime);
     let channel = ChannelId::new();
     Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
         id: channel,
@@ -409,6 +515,102 @@ fn shared_blocked_app() -> (Cagents, CardId) {
     }];
     app.shared_views.initialize(scope, vec![pane]);
     (app, card)
+}
+
+#[test]
+fn failed_pane_explains_why_fresh_waits_for_its_first_registry() {
+    let (mut app, card) = shared_blocked_app_with_runtime(false);
+    let model = std::mem::take(&mut app.workspace_model);
+    app.shared_views = Default::default();
+
+    let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
+    assert!(labels(&tree).contains(&WAITING_FOR_WORKSPACE));
+    for (label, disabled) in [("Start a new conversation", true), ("Close Chat", false)] {
+        assert!(a11y_nodes(&tree).any(|node| {
+            node.node().role() == Role::Button
+                && node.node().label() == Some(label)
+                && node.node().is_disabled() == disabled
+                && !node.node().is_hidden()
+        }));
+    }
+
+    app.workspace_model = model;
+    let (tree, messages) = frame(
+        app.card_view(card, true, false),
+        1200.0,
+        Some("Start a new conversation"),
+    );
+    assert!(!labels(&tree).contains(&WAITING_FOR_WORKSPACE));
+    assert!(
+        matches!(messages.as_slice(), [Message::ChatUi(Action::StartFresh(id))] if *id == card)
+    );
+}
+
+#[test]
+fn fresh_start_waits_for_the_first_registry_in_a_scoped_pane() {
+    for channel in [true, false] {
+        let (mut app, card) = shared_blocked_app();
+        let model = std::mem::take(&mut app.workspace_model);
+        app.shared_views = Default::default();
+        if !channel {
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.channels.clear();
+            durable.active_channel = None;
+            let path = app
+                .card_worktree(app.card_state(card).unwrap())
+                .unwrap()
+                .to_owned();
+            app.sidebar_model
+                .projects
+                .push(crate::sidebar::SidebarProject::new(
+                    crate::model::ProjectId::new(),
+                    crate::repository::RepositoryId::new(),
+                    "Worktree".into(),
+                    path,
+                    vec![],
+                    vec![],
+                ));
+        }
+        assert!(app.draft_start_scope(card).is_some());
+        assert!(!app.pane_is_private(card));
+        assert!(!app.pane_is_shared(card));
+        assert!(!app.workspace_holds_chat_start(card));
+        let source = app.chat_return_session(card).unwrap();
+
+        let (_, mut messages) = frame(
+            app.card_view(card, true, false),
+            1200.0,
+            Some("Start a new conversation"),
+        );
+        drop(app.update(messages.pop().unwrap()));
+        assert!(!app.chat_ui.phases.contains_key(&card));
+        assert_eq!(app.chat_return_session(card), Some(source.clone()));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), Some(WORKSPACE_HOLDS_START));
+        assert_eq!(runtime.composer.text(), "Keep this unsent note.");
+
+        // A second press can proceed after the window has a real registry.
+        // The channel pane is listed there. The worktree pane still has no
+        // view entry, so its draft must be recorded by the daemon first.
+        app.workspace_model = model;
+        if !channel {
+            app.workspace_model.views.clear();
+        }
+        let (publisher, _requests) = crate::app::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        drop(app.handle_chat_ui(Action::StartFresh(card)));
+        let closing = fresh_close_request(&app, card);
+        drop(app.handle_chat_ui(fresh_close_answer(closing.clone(), Ok(()))));
+        assert!(app.chat_ui.attempt(card).is_none());
+        assert_eq!(app.chat_return_session(card), Some(source));
+        if channel {
+            assert!(app.chat_ui.fresh_starts.contains_key(&card));
+        } else {
+            assert_ne!(fresh_close_request(&app, card).0, closing.0);
+            answer_local_fresh_record(&mut app, card);
+            assert!(app.chat_ui.attempt(card).unwrap().session.is_unstarted());
+        }
+    }
 }
 
 fn shared_fresh_app(
@@ -1045,10 +1247,18 @@ fn a_fresh_close_receipt_keeps_the_reader_until_writable_and_replays_once() {
 
         app.set_workspace_reopening(None);
         drop(app.resume_workspace_chat_transitions());
+        answer_local_fresh_record(&mut app, card);
         let attempt = chat_runtime_attempt(&app, card);
+        let Some(CardKind::Chat(shown)) = app.card_state(card).map(|state| state.kind.clone())
+        else {
+            panic!("the recorded draft is shown");
+        };
         assert_eq!(
-            app.card_state(card).unwrap().kind,
-            CardKind::Chat(replacement)
+            shown,
+            chat::Session {
+                id: shown.id,
+                ..replacement
+            }
         );
         assert_eq!(app.chat_ui.drafts[&card], "Keep this unsent note.");
         drop(app.resume_workspace_chat_transitions());

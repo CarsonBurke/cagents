@@ -57,6 +57,14 @@ pub const DEFAULT_ROWS: usize = 20;
 /// Help shared by listings whose text shows a page of rows.
 pub const LIMIT_HELP: &str = "Show at most this many, or 0 for all [default: 20]";
 
+/// The page a paged listing reads under `--json` unless given `--limit`:
+/// more than [`DEFAULT_ROWS`], since a script rather than a reader takes it.
+pub const JSON_PAGE: usize = 50;
+
+/// Help shared by listings the daemon or a service reads a page at a time,
+/// as [`DEFAULT_ROWS`] and [`JSON_PAGE`] say.
+pub const PAGE_HELP: &str = "Maximum page size, 1 through 100 [default: 20, or 50 with --json]";
+
 /// Help shared by listings that support projecting fields.
 pub const FIELDS_HELP: &str =
     "Print only these comma-separated fields of each row as JSON; implies --json";

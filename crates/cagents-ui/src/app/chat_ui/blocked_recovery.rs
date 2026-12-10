@@ -703,8 +703,18 @@ impl Cagents {
         self.retry_card_as(card, Some(intent))
     }
 
+    pub(in crate::app) fn fresh_conversation_waits_for_registry(&self, card: CardId) -> bool {
+        // Before the first snapshot, a scoped pane may already belong to
+        // a shared view. Wait to learn that before retiring its conversation.
+        self.shared_registry_connecting() && !self.pane_is_private(card)
+    }
+
     pub(super) fn begin_fresh_conversation(&mut self, card: CardId) -> Task<Message> {
         if self.workspace_holds_chat_start(card) || !self.chat_offers_fresh_conversation(card) {
+            return Task::none();
+        }
+        if self.fresh_conversation_waits_for_registry(card) {
+            self.say_in_chat(card, WORKSPACE_HOLDS_START);
             return Task::none();
         }
         // The draft Fresh keeps must be complete: its button is disabled
@@ -753,6 +763,121 @@ impl Cagents {
                 result,
             ))
         })
+    }
+
+    fn show_fresh_draft(&mut self, card: CardId, draft: chat::Session) -> Task<Message> {
+        self.chat_forget(card);
+        self.forget_saved_draft_echo(card);
+        self.cards.insert(card, CardRuntime::Loading);
+        self.replace_chat_conversation(card, draft.clone());
+        self.start_chat(card, draft, chat::Intent::Start, None, false)
+    }
+
+    /// An unpublished pane has no shared edit to fence a resume prepared for
+    /// the stopped conversation, so the daemon records its new draft first.
+    /// The stopped conversation stays shown, with its composer, until then.
+    fn record_local_fresh_draft(
+        &mut self,
+        card: CardId,
+        source: chat::Session,
+        requested: chat::Session,
+        replacement: chat::Session,
+    ) -> Task<Message> {
+        let registry = self.workspace_model.identity;
+        let target = self.chat_ui.next_target(card);
+        self.chat_ui.phases.insert(
+            card,
+            Phase::Closing {
+                target,
+                restart: Some(replacement),
+            },
+        );
+        cosmic::task::future(async move {
+            let recorded = source.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                crate::terminal::connect_ready_daemon()
+                    .map_err(|error| error.to_string())?
+                    .client
+                    .replace_local_chat_draft(registry, card, recorded)
+                    .map_err(|error| error.reason())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            action(Action::LocalFreshRecorded(
+                target,
+                Box::new(source),
+                Box::new(requested),
+                result,
+            ))
+        })
+    }
+
+    /// The pane passed every check for a new conversation before the daemon
+    /// recorded it, so show the recorded draft unless the pane moved on.
+    pub(super) fn install_local_fresh_draft(
+        &mut self,
+        target: Target,
+        source: chat::Session,
+        requested: chat::Session,
+        result: Result<TerminalId, String>,
+    ) -> Task<Message> {
+        if self.chat_ui.abandoned.remove(&target).is_some() {
+            return Task::none();
+        }
+        let recording = |phase: &Phase| {
+            matches!(
+                phase,
+                Phase::Closing {
+                    restart: Some(_),
+                    ..
+                }
+            )
+        };
+        let current = self.card_state(target.card).is_some_and(|state| {
+            state.existence.is_open()
+                && matches!(&state.kind, CardKind::Chat(current) if current == &requested)
+        }) && self.chat_return_session(target.card).as_ref() == Some(&source);
+        // A reopening workspace holds the draft, as it holds a fresh close.
+        if current
+            && self
+                .chat_ui
+                .phases
+                .get(&target.card)
+                .is_some_and(|phase| phase.target() == target && recording(phase))
+            && self.workspace_holds_chat_start(target.card)
+            && self.defer_chat_transition_until_writable(
+                target,
+                Action::LocalFreshRecorded(
+                    target,
+                    Box::new(source.clone()),
+                    Box::new(requested.clone()),
+                    result.clone(),
+                ),
+            )
+        {
+            return Task::none();
+        }
+        let Some(Phase::Closing {
+            restart: Some(mut draft),
+            ..
+        }) = self.chat_ui.finish(target, recording)
+        else {
+            return Task::none();
+        };
+        if !current {
+            return Task::none();
+        }
+        match result {
+            Ok(id) => {
+                draft.id = id;
+                self.show_fresh_draft(target.card, draft)
+            }
+            Err(error) => {
+                self.say_in_chat(target.card, error);
+                Task::none()
+            }
+        }
     }
 
     pub(super) fn finish_fresh_conversation(
@@ -844,11 +969,7 @@ impl Cagents {
                 .iter()
                 .any(|view| view.panes.iter().any(|pane| pane.id == target.card));
         if !shared {
-            self.chat_forget(target.card);
-            self.forget_saved_draft_echo(target.card);
-            self.cards.insert(target.card, CardRuntime::Loading);
-            self.replace_chat_conversation(target.card, replacement.clone());
-            return self.start_chat(target.card, replacement, chat::Intent::Start, None, false);
+            return self.record_local_fresh_draft(target.card, source, requested, replacement);
         }
 
         // Keep the stopped pane and unsent composer until the daemon accepts

@@ -22,6 +22,9 @@ pub(in crate::host) struct Live {
     /// nor its channel names.
     pub(in crate::host) terminal_title: Option<String>,
     pub(in crate::host) state: ActivityState,
+    /// When pending mail needs another attention check if its terminal
+    /// has not reported another step or an idle transition.
+    pub(in crate::host) hook_work_expires_at: Option<u64>,
     pub(in crate::host) directory: PathBuf,
     /// A chat whose provider exited; only channel listings include one.
     pub(in crate::host) exited: bool,
@@ -51,6 +54,7 @@ enum Worker {
         /// not named, as its pane does.
         display_title: Option<String>,
         handle: TerminalHandle,
+        hook: Option<super::super::mailbox::TerminalHookProof>,
     },
 }
 
@@ -65,7 +69,7 @@ impl Hosted {
                 worker: Worker::Chat {
                     provider: record.session.launch.provider,
                     handle: record.handle.clone(),
-                    retiring: state.retiring_providers.contains(id),
+                    retiring: state.retiring_providers.contains_key(id),
                 },
             });
         }
@@ -84,13 +88,14 @@ impl Hosted {
                     title: record.conversation_title().map(str::to_owned),
                     display_title: record.display_title().map(str::to_owned),
                     handle: record.handle.clone(),
+                    hook: state.terminal_hooks.get(id).copied(),
                 },
             });
         }
         sessions
     }
 
-    fn project(self, include_stopped: bool) -> Option<Live> {
+    fn project(self, include_stopped: bool, now: u64) -> Option<Live> {
         match self.worker {
             Worker::Chat {
                 provider,
@@ -112,6 +117,7 @@ impl Hosted {
                         Availability::Running => handle.activity(),
                         _ => ActivityState::Idle,
                     },
+                    hook_work_expires_at: None,
                     directory: self.directory,
                     exited,
                     failure: handle.failure(),
@@ -122,11 +128,23 @@ impl Hosted {
                 title,
                 display_title,
                 handle,
+                hook,
             } => {
                 if handle.is_completed() {
                     return None;
                 }
                 let activity = handle.agent_activity();
+                let hook = hook.filter(|proof| proof.current(&handle));
+                let state = hook.and_then(|proof| proof.working(now)).map_or_else(
+                    || activity.map_or(ActivityState::Unknown, |activity| activity.state),
+                    |working| {
+                        if working {
+                            ActivityState::Working
+                        } else {
+                            ActivityState::Idle
+                        }
+                    },
+                );
                 // A plain shell's title is a command or a location, never a
                 // name, so only an agent's stands in for one.
                 let terminal_title = activity.zip(display_title).and_then(|(activity, title)| {
@@ -141,7 +159,10 @@ impl Hosted {
                     provider: activity.map(|activity| activity.provider),
                     title,
                     terminal_title,
-                    state: activity.map_or(ActivityState::Unknown, |activity| activity.state),
+                    state,
+                    hook_work_expires_at: hook
+                        .and_then(super::super::mailbox::TerminalHookProof::work_expires_at)
+                        .filter(|&deadline| deadline > now),
                     directory: self.directory,
                     exited: false,
                     failure: None,
@@ -159,9 +180,10 @@ pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
 }
 
 pub(super) fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<Live> {
+    let now = super::super::now();
     Hosted::capture(host)
         .into_iter()
-        .filter_map(|session| session.project(include_stopped))
+        .filter_map(|session| session.project(include_stopped, now))
         .collect()
 }
 
@@ -229,7 +251,7 @@ mod tests {
             .into_iter()
             .find(|session| session.id == stopped)
             .unwrap()
-            .project(true)
+            .project(true, 0)
             .unwrap();
         assert!(stopped.exited);
         assert_eq!(stopped.state, ActivityState::Idle);
@@ -258,10 +280,10 @@ mod tests {
                     )
                     .unwrap();
             }
-            fixture.set_agent_activity(agent.then_some(crate::agent::Activity {
-                provider: Provider::Claude,
-                state: ActivityState::Waiting,
-            }));
+            fixture.set_agent_activity(agent.then_some(crate::agent::Activity::new(
+                Provider::Claude,
+                ActivityState::Waiting,
+            )));
             crate::host::state::record_event(
                 &weak,
                 id,

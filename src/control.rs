@@ -2164,6 +2164,24 @@ impl ControlClient {
         }
     }
 
+    /// Record Start a new conversation in an unpublished pane that shows the
+    /// stopped `source`, and return the ID of the draft that replaces it.
+    pub fn replace_local_chat_draft(
+        &mut self,
+        registry: uuid::Uuid,
+        card: crate::model::CardId,
+        source: crate::chat::Session,
+    ) -> Result<TerminalId, ControlError> {
+        match self.request_strict(ClientRequest::ChatReplaceLocalDraft {
+            registry,
+            card,
+            source,
+        })? {
+            ServerResponse::ChatLocalDraftReplaced(draft) => Ok(draft),
+            response => Err(unexpected_response("the replacement chat draft", &response)),
+        }
+    }
+
     /// A completed native actor's exact held input, without preparing or
     /// launching a successor. An unavailable receipt is distinct from empty.
     pub fn read_exited_chat_queue(
@@ -2261,14 +2279,11 @@ impl ControlClient {
         }
     }
 
-    pub fn resolve_upgrade_chat(
+    pub fn resolve_existing_chat(
         &mut self,
         source: crate::chat::Session,
-    ) -> Result<crate::chat::Session, ControlError> {
-        match self.request_strict(ClientRequest::ResolveUpgradeChat { source })? {
-            ServerResponse::UpgradeChatResolved { session } => Ok(session),
-            response => Err(unexpected_response("a restored native chat", &response)),
-        }
+    ) -> Result<Option<crate::chat::Session>, ControlError> {
+        self.request_named(terminal::ipc::named::ResolveExistingChat { source })
     }
 
     pub fn reserve_terminal_ids(&mut self) -> Result<Vec<TerminalId>, ControlError> {
@@ -3839,6 +3854,7 @@ impl ControlClient {
             | ServerMessage::ChatAgentAddresses { chat_id, .. }
             | ServerMessage::ChatActiveModel { chat_id, .. }
             | ServerMessage::ChatSideAnswer { chat_id, .. }
+            | ServerMessage::ChatSchedule { chat_id, .. }
                 if self.attached_chats.contains(&chat_id) => {}
             ServerMessage::ChatQueueEnded { source, .. }
                 if self.attached_chats.contains(&source.id) => {}
@@ -4073,6 +4089,7 @@ fn message_targets(message: &ServerMessage, expected: TerminalId) -> bool {
         | ServerMessage::CommandRunConfirmation { .. }
         | ServerMessage::ChatActiveModel { .. }
         | ServerMessage::ChatSideAnswer { .. }
+        | ServerMessage::ChatSchedule { .. }
         | ServerMessage::Error(_) => false,
     }
 }
@@ -4098,6 +4115,7 @@ fn message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::ChatAgentAddresses { .. } => "chat_agent_addresses",
         ServerMessage::ChatActiveModel { .. } => "chat_active_model",
         ServerMessage::ChatSideAnswer { .. } => "chat_side_answer",
+        ServerMessage::ChatSchedule { .. } => "chat_schedule",
         ServerMessage::NotificationsChanged => "notifications_changed",
         ServerMessage::MobileChanged { .. } => "mobile_changed",
         ServerMessage::ChatQueueEnded { .. } => "chat_queue_ended",
@@ -4177,6 +4195,7 @@ fn response_name(response: &ServerResponse) -> &'static str {
         ServerResponse::StartupState(_) => "startup_state",
         ServerResponse::DaemonStatus(_) => "daemon_status",
         ServerResponse::Candidates(_) => "candidates",
+        ServerResponse::ChatLocalDraftReplaced(_) => "chat_local_draft_replaced",
         ServerResponse::DeviceOperation { .. } => "device_operation",
         ServerResponse::DeviceTrust(_) => "device_trust",
         ServerResponse::PeerChallenge { .. } => "peer_challenge",

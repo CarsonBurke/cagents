@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -870,38 +871,45 @@ if Path('warning-' + lane).exists():
         tested = self.with_evidence_tool()
         with self.slow_test_lanes():
             expected = []
-            tip = tested
+            tips = [tested]
+            built = [tested]
             for lane in sentinel.TEST_LANES:
                 if expected:
                     self.assertIsNone(sentinel.read_verdict(self.state, tested))
-                    self.assertFalse(any(call[1] == "evidence" for call in self.recorded()))
-                    tip = self.commit(f"merge while waiting for {lane}")
+                    tips.append(self.commit(f"merge while waiting for {lane}"))
+                    if len(expected) == 2:
+                        self.now += sentinel.EVIDENCE_INTERVAL
+                        built.append(tips[-1])
                 self.tick()
                 expected.append([tested, lane])
                 self.assertEqual(self.recorded_tests(), expected)
                 state = json.loads((self.state / "state.json").read_text())
-                self.assertEqual(state["checked"], tip)
+                self.assertEqual(state["checked"], tips[-1])
+                # A checked tip is kept built without waiting for the pass in
+                # progress, at most one each interval.
+                self.assertEqual(self.evidence_builds(), built)
         verdict = sentinel.read_verdict(self.state, tested)
         self.assertTrue(verdict["passed"])
         self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
-        self.assertIsNone(sentinel.read_verdict(self.state, tip))
+        self.assertIsNone(sentinel.read_verdict(self.state, tips[-1]))
         self.assertNotIn("background_tests", state)
-        self.assertEqual(self.evidence_builds(), [])
-        self.tick()
-        self.assertTrue((self.state / "builds" / tip).is_dir())
 
-    def test_a_due_main_fetch_precedes_evidence_after_an_admission_deferral(self):
+    def test_a_tip_is_kept_built_while_its_tests_wait_for_admission(self):
         tested = self.with_evidence_tool()
         with self.slow_test_lanes(), patch.dict(os.environ, SENTINEL_YIELD_TEST="cli"):
             self.tick()
-        self.assertEqual(self.evidence_builds(), [])
+        self.assertEqual(self.evidence_builds(), [tested])
 
         tip = self.commit("merge during an admission deferral")
         self.tick()
         self.assertEqual(self.recorded_tests(), [[tested, "cli"], *[[tip, lane] for lane in sentinel.TEST_LANES]])
         self.assertIsNone(sentinel.read_verdict(self.state, tested))
         self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
-        self.assertEqual(self.evidence_builds(), [tip])
+        # Within the interval of the deferred pass's own build.
+        self.assertEqual(self.evidence_builds(), [tested])
+        self.now += sentinel.EVIDENCE_INTERVAL
+        self.tick()
+        self.assertEqual(self.evidence_builds(), [tested, tip])
 
     def test_infrastructure_results_yield_and_an_exact_request_retries_them(self):
         root, marker = self.stray_fixture_root()
@@ -1050,7 +1058,7 @@ if Path('warning-' + lane).exists():
                             for entry in self.recorded()))
         self.assertNotIn("tests_pending", json.loads((self.state / "state.json").read_text()))
 
-    def test_a_failing_test_is_reported_before_optional_build_admission(self):
+    def test_a_busy_evidence_build_neither_skips_the_tests_nor_their_report(self):
         self.with_evidence_tool()
         self.tick()
         (self.origin / "failing-host").touch()
@@ -1061,10 +1069,12 @@ if Path('warning-' + lane).exists():
             os.environ.pop("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS", None)
             self.tick()
         calls = self.recorded()
+        evidence = next(index for index, call in enumerate(calls) if call[:2] == [tip, "evidence"])
         report = next(index for index, call in enumerate(calls)
                       if call[:4] == ["issue", "create", "--title", sentinel.TEST_TITLE])
-        evidence = next(index for index, call in enumerate(calls) if call[:2] == [tip, "evidence"])
-        self.assertLess(report, evidence)
+        # The tip's build waits in the queue like any other, before its tests.
+        self.assertLess(evidence, report)
+        self.assertIn([tip, "host"], self.recorded_tests())
         self.assertIsNone(calls[evidence][2]["admission_timeout"])
         self.assertIsNone(calls[evidence][2]["yield"])
         self.assertEqual(calls[evidence][2]["idle"], "queued")
@@ -1076,6 +1086,35 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual(sum(call[:2] == [tip, "evidence"] for call in self.recorded()), 2)
+
+    def test_an_earlier_verdict_is_reported_before_the_next_evidence_build(self):
+        self.with_evidence_tool()
+        self.tick()
+        (self.origin / "failing-cli").touch()
+        (self.origin / "busy-evidence").touch()
+        failed = self.commit("break a test while evidence slots are busy")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        with patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")):
+            with self.assertRaisesRegex(RuntimeError, "rate limit"):
+                self.tick()
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["tests_pending"], failed)
+        self.assertFalse((self.state / "builds" / failed).exists())
+        (self.origin / "busy-evidence").unlink()
+        before = len(self.recorded())
+        self.now += 120
+        self.tick()
+        calls = self.recorded()[before:]
+        report = next(index for index, call in enumerate(calls)
+                      if call[:4] == ["issue", "create", "--title", sentinel.TEST_TITLE])
+        evidence = next(index for index, call in enumerate(calls) if call[:2] == [failed, "evidence"])
+        self.assertLess(report, evidence)
+
+    def test_a_failing_evidence_build_leaves_the_tests_running(self):
+        tested = self.with_evidence_tool()
+        with patch.object(sentinel, "keep_main_build", side_effect=PermissionError("native-evidence")):
+            self.tick()
+        self.assertEqual([lane for sha, lane in self.recorded_tests() if sha == tested], list(sentinel.TEST_LANES))
+        self.assertTrue(sentinel.read_verdict(self.state, tested)["passed"])
 
     def test_a_required_commit_is_tested_once_and_its_verdict_returned(self):
         self.tick()
@@ -1649,15 +1688,15 @@ for name in BINS:
     def evidence_builds(self):
         return [entry[0] for entry in self.recorded() if entry[1] == "evidence"]
 
-    def test_the_newest_passing_commit_is_kept_built_for_evidence(self):
+    def test_the_checked_tip_is_kept_built_for_evidence_before_its_tests(self):
         sha = self.with_evidence_tool()
         keep_build = sentinel.keep_main_build
 
-        def keep_after_tests(repo, directory, state):
-            self.assertTrue(sentinel.read_verdict(directory, sha)["passed"])
+        def keep_before_tests(repo, directory, state):
+            self.assertIsNone(sentinel.read_verdict(directory, sha))
             keep_build(repo, directory, state)
 
-        with patch.object(sentinel, "keep_main_build", side_effect=keep_after_tests):
+        with patch.object(sentinel, "keep_main_build", side_effect=keep_before_tests):
             self.tick()
         build = self.state / "builds" / sha
         self.assertEqual((build / "cagents-ui").read_text(), sha)
@@ -1727,6 +1766,135 @@ for name in BINS:
         (self.state / "builds" / ".abandoned.new").mkdir(parents=True)
         self.tick()
         self.assertFalse((self.state / "builds" / ".abandoned.new").exists())
+
+
+class HandOverTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="sentinel-hand-over-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.origin = self.root / "origin"
+        self.repo = self.root / "repository"
+        self.git("init", "-q", "-b", "main", str(self.origin))
+        self.publish("first")
+        self.git("clone", "-q", str(self.origin), str(self.repo))
+        self.runner = self.repo / ".worktrees/main-build-sentinel-runner"
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture",
+                               *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+    def publish(self, version):
+        script = self.origin / "scripts/main-build-sentinel"
+        script.parent.mkdir(exist_ok=True)
+        lock = "$(dirname \"$0\")/../../.main-build-sentinel-runner.lock"
+        script.write_text(f"#!/bin/sh\nflock -n -x \"{lock}\" true && held=free || held=held\n"
+                          f"echo {version} \"$CAGENTS_SENTINEL_HANDED_OVER\" $held \"$@\"\n")
+        script.chmod(0o755)
+        self.git("add", "-A", cwd=self.origin)
+        self.git("commit", "-qm", version, cwd=self.origin)
+
+    def fetch(self):
+        self.git("fetch", "-q", "origin", "main", cwd=self.repo)
+
+    def watcher(self):
+        found = sentinel.newest_watcher(self.repo)
+        self.assertIsNotNone(found)
+        self.addCleanup(found[1].close)
+        return found
+
+    def test_the_runner_follows_fetched_main(self):
+        script, lock = self.watcher()
+        self.assertEqual(script, self.runner / "scripts/main-build-sentinel")
+        self.assertIn("first", script.read_text())
+        lock.close()
+        self.publish("second")
+        self.fetch()
+        script, _ = self.watcher()
+        self.assertIn("second", script.read_text())
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.runner),
+                         self.git("rev-parse", "origin/main", cwd=self.repo))
+
+    def test_the_watcher_fetches_main_once_an_interval_has_passed(self):
+        _, lock = self.watcher()
+        lock.close()
+        self.publish("second")
+        script, lock = self.watcher()
+        self.assertIn("first", script.read_text())
+        lock.close()
+        stamp = self.repo / ".worktrees/.main-build-sentinel-runner.fetched"
+        past = time.time() - sentinel.MAIN_FETCH_INTERVAL
+        os.utime(stamp, (past, past))
+        script, _ = self.watcher()
+        self.assertIn("second", script.read_text())
+
+    def test_a_removed_runner_is_checked_out_again(self):
+        _, lock = self.watcher()
+        lock.close()
+        subprocess.run(["rm", "-rf", str(self.runner)], check=True)
+        script, _ = self.watcher()
+        self.assertIn("first", script.read_text())
+
+    def test_a_running_watcher_keeps_its_copy_in_place(self):
+        self.watcher()
+        self.publish("second")
+        self.fetch()
+        script, _ = self.watcher()
+        self.assertIn("first", script.read_text())
+
+    def test_main_without_the_watcher_runs_this_one(self):
+        (self.origin / "scripts/main-build-sentinel").unlink()
+        self.git("commit", "-qam", "removed", cwd=self.origin)
+        self.fetch()
+        with patch("sys.stderr"):
+            self.assertIsNone(sentinel.newest_watcher(self.repo))
+
+    def hand_over(self, environment):
+        program = ("import importlib.machinery, importlib.util, sys\n"
+                   f"loader = importlib.machinery.SourceFileLoader('sentinel', {str(SOURCE)!r})\n"
+                   "spec = importlib.util.spec_from_loader(loader.name, loader)\n"
+                   "sentinel = importlib.util.module_from_spec(spec)\n"
+                   "loader.exec_module(sentinel)\n"
+                   "sys.argv = ['main-build-sentinel', '--repository', sys.argv[1]]\n"
+                   f"sentinel.hand_over(sentinel.Path(sys.argv[2]))\n"
+                   "print('not handed over')\n")
+        return subprocess.run([sys.executable, "-c", program, str(self.repo), str(self.repo)],
+                              env=environment, check=True, capture_output=True, text=True).stdout
+
+    def test_a_run_continues_as_mains_watcher_once(self):
+        environment = {name: value for name, value in os.environ.items()
+                       if name != sentinel.HANDED_OVER}
+        # The copy runs with the runner's lock held, so no run moves it meanwhile.
+        self.assertEqual(self.hand_over(environment), f"first 1 held --repository {self.repo}\n")
+        self.assertEqual(self.hand_over(environment | {sentinel.HANDED_OVER: "1"}), "not handed over\n")
+
+
+class ToolchainPathTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="sentinel-path-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+
+    def rustup(self):
+        proxies = self.home / "bin"
+        proxies.mkdir()
+        rustup = proxies / "rustup"
+        rustup.write_text("#!/bin/sh\n")
+        rustup.chmod(0o755)
+        return proxies
+
+    def test_rustup_proxies_come_before_a_system_cargo_once(self):
+        proxies = self.rustup()
+        environment = {"CARGO_HOME": str(self.home),
+                       "PATH": os.pathsep.join(["/shims", "/usr/bin", str(proxies)])}
+        first = sentinel.rustup_first(environment)
+        self.assertEqual(first["PATH"], os.pathsep.join([str(proxies), "/shims", "/usr/bin"]))
+        self.assertEqual(sentinel.rustup_first(first), first)
+        self.assertEqual(environment["PATH"], os.pathsep.join(["/shims", "/usr/bin", str(proxies)]))
+
+    def test_path_is_unchanged_without_rustup(self):
+        environment = {"CARGO_HOME": str(self.home), "PATH": "/usr/bin"}
+        self.assertEqual(sentinel.rustup_first(environment), environment)
 
 
 class DarwinCompilerTests(unittest.TestCase):

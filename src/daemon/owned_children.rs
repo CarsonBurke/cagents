@@ -220,6 +220,18 @@ impl OwnedChildren {
         Ok(())
     }
 
+    /// Add independently identified auxiliaries after choosing the close
+    /// policy. A tool's unexpected exit does not turn a spare into a stop.
+    #[cfg(target_os = "linux")]
+    pub fn spare_with_provider(&mut self, processes: &[Process]) -> io::Result<()> {
+        if self.detached == DetachedWork::Spare && !self.group_signalled {
+            let auxiliary = Pinned::pin(processes)?;
+            self.provider.processes.extend(auxiliary.processes);
+            self.provider.pids.extend(auxiliary.pids);
+        }
+        Ok(())
+    }
+
     /// Set the extra pinned provider peer independently of the eventual
     /// release scope. A wrapper may have started it in another process group.
     #[cfg(target_os = "macos")]
@@ -489,8 +501,13 @@ fn killed_unreaped(pid: i32) -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn direct_children() -> io::Result<std::collections::BTreeSet<i32>> {
+    direct_children_of(std::process::id() as i32)
+}
+
+#[cfg(target_os = "linux")]
+pub fn direct_children_of(pid: i32) -> io::Result<std::collections::BTreeSet<i32>> {
     let mut children = std::collections::BTreeSet::new();
-    for task in std::fs::read_dir("/proc/self/task")? {
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))? {
         let path = task?.path().join("children");
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,

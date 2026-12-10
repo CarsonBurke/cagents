@@ -21,6 +21,12 @@ def sha256(text):
 
 
 class BundledAssetHashes(unittest.TestCase):
+    def setUp(self):
+        # These trees bundle only the skill.
+        bundles = self._bundles = checker.BUNDLES
+        checker.BUNDLES = bundles[:1]
+        self.addCleanup(setattr, checker, "BUNDLES", bundles)
+
     def tree(self, content, hashes, comment="// #1: a revision.\n"):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -94,6 +100,29 @@ class BundledAssetHashes(unittest.TestCase):
                 (root / "crates/cagents-host/tests/other.rs").write_text(f"const OTHER: &str = {source}")
                 (problem,) = checker.problems(root)
                 self.assertIn("names assets/skills/other/SKILL.md", problem)
+
+    def test_each_of_several_assets_in_one_source_is_checked(self):
+        root = self.tree("new", [sha256("new")])
+        (root / "assets/antigravity-plugin/cagents").mkdir(parents=True)
+        (root / "assets/antigravity-plugin/cagents/deliver").write_text("script")
+        source = root / "src/agent_execution/bundled.rs"
+        source.write_text(
+            source.read_text()
+            + 'const PLUGIN_DELIVER: &str = include_str!("../../assets/antigravity-plugin/cagents/deliver");\n'
+            + f'const PLUGIN_DELIVER_BUNDLED: &[&str] =\n    &["{sha256("old")}"];\n'
+        )
+        checker.BUNDLES = (
+            (Path("src/agent_execution/bundled.rs"), "CONTENT", "BUNDLED"),
+            (Path("src/agent_execution/bundled.rs"), "PLUGIN_DELIVER", "PLUGIN_DELIVER_BUNDLED"),
+        )
+        (problem,) = checker.problems(root)
+        self.assertIn(
+            f"assets/antigravity-plugin/cagents/deliver changed. Append {sha256('script')}", problem
+        )
+
+    def test_this_repository_records_every_bundled_hash(self):
+        checker.BUNDLES = self._bundles
+        self.assertEqual(checker.problems(SCRIPT.parent.parent), [])
 
     def test_build_output_is_not_scanned(self):
         root = self.tree("new", [sha256("new")])

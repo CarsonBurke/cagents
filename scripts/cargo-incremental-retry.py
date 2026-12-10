@@ -1,5 +1,7 @@
 #!/usr/bin/python3 -I
-"""Retry one workspace compiler invocation after an undefined-symbol link error."""
+"""Retry one workspace compiler invocation after an undefined-symbol link error,
+or after the compiler crashes: on one thread when the parallel frontend may be
+the cause, and with fresh incremental state when the cache may be."""
 
 from collections import Counter
 import contextlib
@@ -18,9 +20,28 @@ import time
 
 BUILD_DIR = "CAGENTS_BUILD_OFFLOAD_BUILD_DIR"
 WORKSPACE_DIRS = "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"
+FRONTEND_THREADS = "CAGENTS_FRONTEND_THREADS"
+DEFAULT_FRONTEND_THREADS = 8
 UNDEFINED = re.compile(rb"\bundefined (?:hidden symbol|symbol|reference to)\b", re.I)
 COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
+# Rustc exits with 101 only when it panics, never for an error in the code it
+# compiles. A deadlock its query system cannot break aborts the process from a
+# helper thread instead, and a race can also end in a memory fault.
+COMPILER_PANIC = 101
+COMPILER_CRASHES = (-signal.SIGABRT, -signal.SIGSEGV, -signal.SIGBUS)
+# Any of rustc's threads may panic: its workers, or the query cycle handler
+# that reports a deadlock. Newer toolchains print the thread's ID after its name.
+PANIC = re.compile(rb"thread '[^']*'(?: \(\d+\))? panicked at |internal compiler error"
+                   rb"|the compiler unexpectedly panicked|query stack during panic")
+# Rustc's own advice when it fails to load or verify a crate's incremental
+# state, such as a corrupt dep graph or unstable fingerprints.
+CORRUPT_STATE_MARKERS = (b"A clean build may also work around the issue", b"rustc_incremental::persist::load",
+                         b"Run `cargo clean")
+ONE_THREAD = "one thread"
+FRESH_STATE = "fresh incremental state"
+CRASH_JOURNAL = "frontend-crashes.jsonl"
+CRASH_JOURNAL_BYTES = 1024 * 1024
 SHADOW_CRATE = "cagents_git_watch"
 SHADOW_JOURNAL = "metadata-shadow.jsonl"
 SHADOW_JOURNAL_BYTES = 1024 * 1024
@@ -55,10 +76,78 @@ def codegen(arguments, name):
     return value
 
 
-def invocation(arguments):
+def workspace_member():
     manifest = os.environ.get("CARGO_MANIFEST_DIR")
     workspace = os.environ.get(WORKSPACE_DIRS)
-    if not manifest or not workspace or str(Path(manifest).resolve()) not in json.loads(workspace):
+    return bool(manifest and workspace and str(Path(manifest).resolve()) in json.loads(workspace))
+
+
+def parallel_frontend(arguments):
+    """Run a workspace crate's type checking and borrow checking on threads.
+
+    Our largest crates spend most of a check in the single-threaded frontend.
+    Rustc's parallel frontend shares Cargo's jobserver tokens, so it uses
+    cores that would otherwise idle while one large crate compiles. It is an
+    unstable flag on our stable toolchain, so allow no language features
+    alongside it: code must still build on stable without this wrapper.
+    Its known races can crash the compiler; `main` then compiles the crate
+    again on one thread, so a crash costs time rather than the build.
+    Leave invocations that already choose unstable options, or keep their
+    options in an argument file, alone.
+    """
+    setting = os.environ.get(FRONTEND_THREADS) or str(DEFAULT_FRONTEND_THREADS)
+    threads = int(setting) if setting.isdecimal() else 0
+    crate = flag(arguments, "--crate-name")
+    if (threads <= 1 or "RUSTC_BOOTSTRAP" in os.environ or not re.fullmatch(r"\w+", crate)
+            or not workspace_member() or any(word.startswith(("-Z", "@")) for word in arguments[1:])):
+        return arguments
+    # Naming the crate keeps the bootstrap to this compile, should anything
+    # it runs start another compiler.
+    os.environ["RUSTC_BOOTSTRAP"] = crate
+    return [*arguments, f"-Zthreads={threads}", "-Zallow-features="]
+
+
+def serial_frontend(arguments):
+    """The same compile on one thread.
+
+    Rustc doesn't track the thread count, so this reuses the crashed run's
+    incremental state and produces the crate hash dependents may already
+    have read. Dropping `-Zallow-features=` instead would change both.
+    """
+    return [word if not word.startswith("-Zthreads=") else "-Zthreads=1" for word in arguments]
+
+
+def panicked(record):
+    plain = COLOR.sub(b"", record)
+    return PANIC.search(plain) is not None
+
+
+def corrupt_state(records):
+    plain = COLOR.sub(b"", b"".join(records))
+    return any(marker in plain for marker in CORRUPT_STATE_MARKERS)
+
+
+def record_crash(crate, threads, held, retry, status):
+    """Note each crash and the retry that followed it, if any, so their rates
+    stay visible."""
+    slot = os.environ.get("CAGENTS_OFFLOAD_SLOT")
+    if not slot:
+        return
+    journal = Path(slot).parent / CRASH_JOURNAL
+    panic = next((COLOR.sub(b"", line).decode(errors="replace").strip()
+                  for record in held for line in record.splitlines()
+                  if PANIC.search(COLOR.sub(b"", line))), "")
+    entry = json.dumps({"time": int(time.time()), "slot": Path(slot).name, "crate": crate,
+                        "threads": threads, "retry": retry, "retry_status": status, "panic": panic[:400]})
+    with contextlib.suppress(OSError):
+        if journal.exists() and journal.stat().st_size > CRASH_JOURNAL_BYTES:
+            return
+        with journal.open("a") as output:
+            output.write(entry + "\n")
+
+
+def invocation(arguments):
+    if not workspace_member():
         return None
     crate = flag(arguments, "--crate-name")
     incremental = codegen(arguments, "incremental")
@@ -78,17 +167,44 @@ def inode(path):
     return status.st_dev, status.st_ino
 
 
-def crate_cache(arguments, crate, incremental):
+def crashed_session(cache, started):
+    """Whether a compiler that started at `started` and has exited left a
+    session in this cache.
+
+    Rustc locks a new `-working` session before it loads the cache and
+    renames it once it finishes, so a crash leaves it unfinished. A unit of
+    the same name still compiling holds its lock.
+    """
+    for lock in cache.glob("s-*.lock"):
+        try:
+            working = lock.with_name(lock.stem + "-working")
+            if (lock.is_symlink() or lock.stat().st_mtime_ns < started
+                    or not working.is_dir() or working.is_symlink()):
+                continue
+            with lock.open("rb") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def crate_cache(arguments, crate, incremental, started):
     """Find the failed rustc unit's cache inside its incremental root.
 
     Rustc appends its stable crate ID inside the root Cargo named. When the
     profile contains multiple units with that name, Rustc's hard-linked
-    CGU outputs identify which unit failed, without guessing from mtimes.
+    CGU outputs identify which unit failed a link, without guessing from
+    mtimes. A crash before code generation leaves no outputs; the session
+    it left identifies it instead.
     """
     candidates = [path for path in incremental.glob(f"{crate}-*")
                   if path.is_dir() and not path.is_symlink()]
     if len(candidates) <= 1:
         return next(iter(candidates), None)
+    crashed = [cache for cache in candidates if crashed_session(cache, started)]
+    if len(crashed) == 1:
+        return crashed[0]
     out = flag(arguments, "--out-dir")
     extra = codegen(arguments, "extra-filename")
     if not out or not Path(out).resolve().is_relative_to(os.environ[BUILD_DIR]):
@@ -341,7 +457,7 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
                  sorted((key, None if value is None else normalize(value))
                         for key, value in tracked.items())]
     entry = {
-        "version": 1, "crate": SHADOW_CRATE, "kind": "metadata",
+        "version": 2, "crate": SHADOW_CRATE, "kind": "metadata",
         "started_ns": started, "elapsed_ms": elapsed_ms,
         "unproven_candidate": digest(candidate),
         "compiler": digest(compiler_id),
@@ -356,9 +472,63 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
     append_shadow(journal, entry)
 
 
+def crashed(status):
+    return status == COMPILER_PANIC or status in COMPILER_CRASHES
+
+
+def rerun(arguments, forwarded):
+    """Run the compiler again, forwarding only what Cargo hasn't seen yet.
+
+    Returns the status, the held records of a crash or failed link, whether
+    the link failed on an undefined symbol, and when the run started.
+    """
+    held = []
+    undefined = human_link = failed = False
+    seen = forwarded.copy()
+    launched = launch_time()
+    with compiler(arguments) as rustc:
+        for record in diagnostics(rustc.stderr):
+            plain = COLOR.sub(b"", record)
+            human_link = human_link or plain.startswith(b"error: linking with ")
+            undefined = undefined or diagnostic(record) or (human_link and bool(UNDEFINED.search(plain)))
+            failed = failed or panicked(record)
+            if seen[record]:
+                seen[record] -= 1
+            elif human_link or undefined or failed:
+                held.append(record)
+            else:
+                forward(record)
+                forwarded[record] += 1
+        status = rustc.wait()
+    return status, held, undefined, launched
+
+
+def launch_time():
+    # File times come from a coarse clock that can trail this one.
+    return time.time_ns() - 1_000_000_000
+
+
+def fresh_state(arguments, target, started):
+    """Move aside the incremental cache of the compile that began at `started`.
+
+    Return whether it did.
+    """
+    try:
+        cache = crate_cache(arguments, *target, started)
+        if cache is not None:
+            evict(cache)
+            return True
+    except OSError:
+        pass
+    return False
+
+
 def main(arguments):
+    chosen = parallel_frontend(arguments)
+    parallel = chosen is not arguments
+    arguments = chosen
     target = invocation(arguments)
-    if target is None:
+    if target is None and not parallel:
         os.execvp(arguments[0], arguments)
 
     # Normally Cargo reads JSON diagnostics from rustc's stderr. Pass warnings
@@ -367,20 +537,25 @@ def main(arguments):
     forwarded = Counter()
     undefined = False
     human_link = False
-    shadow = metadata_shadow(arguments, target)
+    # A compiler crash prints after everything else it reports. Hold its
+    # report until a retry shows whether this code crashes it at all.
+    failed = False
+    shadow = target is not None and metadata_shadow(arguments, target)
     if shadow:
         from hashlib import sha256
 
         started, monotonic = time.time_ns(), time.monotonic_ns()
-        diagnostic_digest = sha256()
+        diagnostic_records = []
+    launched = launch_time()
     with compiler(arguments) as rustc:
         for record in diagnostics(rustc.stderr):
             if shadow and not artifact_notification(record):
-                diagnostic_digest.update(record)
+                diagnostic_records.append(record)
             plain = COLOR.sub(b"", record)
             human_link = human_link or plain.startswith(b"error: linking with ")
             undefined = undefined or diagnostic(record) or (human_link and bool(UNDEFINED.search(plain)))
-            if human_link or undefined:
+            failed = failed or panicked(record)
+            if human_link or undefined or failed:
                 held.append(record)
             else:
                 forward(record)
@@ -389,32 +564,48 @@ def main(arguments):
     if shadow:
         elapsed_ms = (time.monotonic_ns() - monotonic) // 1_000_000
 
-    if status == 1 and undefined:
-        try:
-            cache = crate_cache(arguments, *target)
-            if cache is not None:
-                evict(cache)
-        except OSError:
-            cache = None
-        if cache is not None:
-            print(f"cargo-gate: retrying {target[0]} after an undefined-symbol link error "
-                  "with fresh incremental state", file=sys.stderr, flush=True)
-            held.clear()
-            # Cargo still holds its build admission. Run the same command once,
-            # preserving new diagnostics as well as the retry's result.
-            with compiler(arguments) as rustc:
-                for record in diagnostics(rustc.stderr):
-                    if forwarded[record]:
-                        forwarded[record] -= 1
-                    else:
-                        forward(record)
-                status = rustc.wait()
+    crate = flag(arguments, "--crate-name")
+    evicted = False
+    # A crash while rustc loads the crate's incremental state recurs on any
+    # thread count, so it goes straight to a fresh cache. Any other crash
+    # first gets one thread, then fresh state if it persists there.
+    while crashed(status):
+        threads = flag(arguments, "-Zthreads")
+        stale = target is not None and not evicted
+        if stale and corrupt_state(held) and fresh_state(arguments, target, launched):
+            retry, evicted = FRESH_STATE, True
+            note = f"the compiler crashed on {crate}; retrying it with fresh incremental state"
+        elif parallel:
+            retry, parallel = ONE_THREAD, False
+            arguments = serial_frontend(arguments)
+            note = f"the parallel frontend crashed the compiler on {crate}; retrying it on one thread"
+        elif stale and fresh_state(arguments, target, launched):
+            retry, evicted = FRESH_STATE, True
+            note = f"the compiler crashed on {crate}; retrying it with fresh incremental state"
+        else:
+            record_crash(crate, threads, held, None, status)
+            break
+        print(f"cargo-gate: {note}", file=sys.stderr, flush=True)
+        crash = held
+        shadow = False
+        status, held, undefined, launched = rerun(arguments, forwarded)
+        record_crash(crate, threads, crash, retry, status)
+
+    if (status == 1 and undefined and target is not None and not evicted
+            and fresh_state(arguments, target, launched)):
+        print(f"cargo-gate: retrying {target[0]} after an undefined-symbol link error "
+              "with fresh incremental state", file=sys.stderr, flush=True)
+        # Cargo still holds its build admission. Run the same command once,
+        # preserving new diagnostics as well as the retry's result.
+        status, held, undefined, _ = rerun(arguments, forwarded)
 
     for line in held:
         forward(line)
     if shadow and status == 0 and not undefined and not human_link:
         with contextlib.suppress(OSError, ValueError, KeyError, IndexError, RuntimeError):
-            record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest.hexdigest())
+            # The parallel frontend may report diagnostics in any order.
+            diagnostic_digest = sha256(b"".join(sorted(diagnostic_records))).hexdigest()
+            record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest)
     if status < 0:
         ctypes.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE
         number = -status

@@ -12611,6 +12611,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_find: HashMap::new(),
         terminal_context: None,
         terminal_paste: None,
+        terminal_paste_input: None,
+        terminal_transfers: HashMap::new(),
         cards: card_id
             .map(|card_id| HashMap::from([(card_id, CardRuntime::Loading)]))
             .unwrap_or_default(),
@@ -12875,12 +12877,7 @@ fn pane_attention_tracks_semantic_events_and_a_hover_never_reads_a_pane() {
     app.workspace = Cagents::rebuild_workspace(&app.durable);
     app.workspace.resize_viewport(1_000.0);
     app.workspace.native_scroll(120.5, 1_000.0);
-    let activity = |state| {
-        Some(Activity {
-            provider: Provider::Omp,
-            state,
-        })
-    };
+    let activity = |state| Some(Activity::new(Provider::Omp, state));
     app.observe_agent_activity_for_card(first, activity(ActivityState::Working));
     app.observe_agent_activity_for_card(first, activity(ActivityState::Idle));
     assert!(!app.sidebar_state.has_card_update(first));
@@ -13847,10 +13844,10 @@ fn folding_in_progress_moves_focus_from_its_rows_to_its_header() {
 }
 
 fn agent_activity(state: crate::agent::ActivityState) -> Option<crate::agent::Activity> {
-    Some(crate::agent::Activity {
-        provider: crate::agent::Provider::Claude,
+    Some(crate::agent::Activity::new(
+        crate::agent::Provider::Claude,
         state,
-    })
+    ))
 }
 
 /// Dealing with a row in the Attention list, by reading it or by
@@ -13991,12 +13988,7 @@ fn an_agent_finishing_its_turn_marks_its_project_for_a_read() {
         )],
         Vec::new(),
     ));
-    let activity = |state| {
-        Some(Activity {
-            provider: Provider::Claude,
-            state,
-        })
-    };
+    let activity = |state| Some(Activity::new(Provider::Claude, state));
     app.observe_agent_activity_for_card(card, activity(ActivityState::Working));
     app.observe_agent_activity_for_card(card, activity(ActivityState::Waiting));
     assert!(!app.refresh_ui.is_stale(project));

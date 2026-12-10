@@ -7,14 +7,11 @@ use cagents::file_read::Reader;
 use cagents::fs_safety::{FileRevision, ResolveError, Root};
 use cagents::repository::editor_file::{
     EditorSource, FILE_PART_BYTES, FileReadReply, FileReadRequest, FileWriteOutcome,
-    FileWriteRequest, SaveExpectation, publish_replacement, resolve_editor_source,
+    FileWriteRequest, MAX_EDITABLE_FILE_BYTES, SaveExpectation, publish_replacement,
+    resolve_editor_source,
 };
 use cagents::repository::{RepoPath, RepositoryError};
 use std::path::Path;
-
-/// The most a file that may be saved over can hold: an editor buffer is at
-/// most this large, so a larger file was never what one was read from.
-const MAX_SAVED_OVER_BYTES: u64 = 8 * 1024 * 1024;
 
 fn failure(message: impl Into<String>) -> RepositoryError {
     RepositoryError::File(message.into())
@@ -134,7 +131,7 @@ fn current_version(root: &Root, path: &Path) -> Result<(FileRevision, [u8; 32]),
                 name(path)
             )));
         }
-        match reader.read_at_versioned(0, MAX_SAVED_OVER_BYTES + 1) {
+        match reader.read_at_versioned(0, MAX_EDITABLE_FILE_BYTES + 1) {
             Ok((bytes, revision)) => return Ok((revision, *blake3::hash(&bytes).as_bytes())),
             // Changed while it was read: the next attempt reads the newer one.
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}

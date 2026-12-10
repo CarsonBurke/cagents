@@ -30,6 +30,20 @@ impl Operation for WorkspaceSequence {
     type Reply = WorkspaceSequenceReply;
 }
 
+/// A root Antigravity hook reports whether the lead has a turn in progress.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct TerminalHookActivity {
+    pub authority: crate::agent_execution::Authority,
+    pub working: bool,
+    pub take: bool,
+    pub deadline_ms: u64,
+}
+
+impl Operation for TerminalHookActivity {
+    const CAPABILITY: Capability = Capability::TerminalHookActivity;
+    type Reply = Option<String>;
+}
+
 /// Mounts an exact saved Claude transcript without starting its provider.
 #[derive(Serialize, Deserialize)]
 pub struct ChatOpenHistory {
@@ -45,6 +59,18 @@ pub struct ChatOpenHistoryReply {
 impl Operation for ChatOpenHistory {
     const CAPABILITY: Capability = Capability::ChatOpenHistory;
     type Reply = ChatOpenHistoryReply;
+}
+
+/// Resolves an authenticated conversation across daemon proofs without
+/// starting a provider. Its result can be attached on the same connection.
+#[derive(Serialize, Deserialize)]
+pub struct ResolveExistingChat {
+    pub source: crate::chat::Session,
+}
+
+impl Operation for ResolveExistingChat {
+    const CAPABILITY: Capability = Capability::ResolveExistingChat;
+    type Reply = crate::chat::Session;
 }
 
 /// Reopen a project only through the close this window observed at selection.
@@ -499,6 +525,84 @@ mod tests {
     use std::fmt::Write as _;
 
     #[test]
+    fn existing_chat_resolution_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.resolve_existing.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "successor".into(),
+        };
+        let source = crate::chat::Session {
+            id: "00010203-0405-0607-0809-0a0b0c0d0e0f".parse().unwrap(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Codex,
+                recipe: crate::model::LaunchRecipe {
+                    program: "codex".into(),
+                    arguments: vec!["--remote".into(), "unix://".into()],
+                    working_directory: "/saved".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some("abcdabcd-abcd-4abc-8abc-abcdabcdabcd".into()),
+                draft_model: None,
+            },
+            proof: Some(HostSessionProof {
+                host_incarnation: "predecessor".into(),
+                ..proof.clone()
+            }),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::Durable {
+                provider_version: "0.166.0".into(),
+            },
+        };
+        let mut resolved = source.clone();
+        resolved.proof = Some(proof.clone());
+        let feature = ResolveExistingChat::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let version = 291;
+        let (request, reply) = super::super::peer_encoding::encoding_for(version, || {
+            let request = NamedEnvelope::new(
+                version,
+                41,
+                proof.clone(),
+                feature,
+                ResolveExistingChat {
+                    source: source.clone(),
+                },
+            )
+            .unwrap();
+            let reply = NamedEnvelope::new(version, 41, proof, feature, &resolved).unwrap();
+            (request, reply)
+        });
+        for (name, envelope) in [("request", &request), ("response", &reply)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        super::super::peer_encoding::decoding_from(version, || {
+            assert_eq!(
+                request
+                    .decode_payload::<ResolveExistingChat>()
+                    .unwrap()
+                    .source,
+                source
+            );
+            assert_eq!(
+                reply.decode_payload::<crate::chat::Session>().unwrap(),
+                resolved
+            );
+        });
+    }
+
+    #[test]
     fn saved_history_named_frames_match_the_recording() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/wire-formats/capabilities/chat.open_history.v1.json"
@@ -590,6 +694,47 @@ mod tests {
                 assert_eq!(decoded.snapshot, snapshot);
             }
         }
+    }
+
+    #[test]
+    fn terminal_hook_activity_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/terminal.hook_activity.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = TerminalHookActivity::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = TerminalHookActivity {
+            authority: Default::default(),
+            working: true,
+            take: true,
+            deadline_ms: 1500,
+        };
+        let response = Some("From lead".to_string());
+        let sent = NamedEnvelope::new(293, 41, proof.clone(), feature, &request).unwrap();
+        let answered = NamedEnvelope::new(293, 41, proof, feature, &response).unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        assert_eq!(
+            sent.decode_payload::<TerminalHookActivity>().unwrap(),
+            request
+        );
+        assert_eq!(
+            answered.decode_payload::<Option<String>>().unwrap(),
+            response
+        );
     }
 
     #[test]
@@ -813,6 +958,40 @@ mod tests {
         )
         .decode_payload::<R::Reply>()
         .unwrap()
+    }
+
+    #[test]
+    fn device_terminal_file_frames_match_the_recording() {
+        use crate::device_service::file_upload::{StagedFile, TerminalFilePart};
+
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let response = StagedFile {
+            received: 1,
+            path: Some("/uploads/note.txt".into()),
+        };
+        assert_eq!(
+            recorded_exchange(
+                include_str!(
+                    "../../../tests/fixtures/wire-formats/capabilities/device.terminal_file.part.v1.json"
+                ),
+                &proof,
+                TerminalFilePart {
+                    upload: uuid::Uuid::nil(),
+                    name: "note.txt".into(),
+                    total: 1,
+                    sha256: "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+                        .into(),
+                    offset: 0,
+                    bytes: b"A".to_vec(),
+                },
+                response.clone(),
+            ),
+            response
+        );
     }
 
     #[test]

@@ -1668,7 +1668,7 @@ fn send_with_mirror(
     updates: &async_channel::Sender<ModelUpdate>,
     mirror: &mut Mirror,
 ) -> Result<(), ControlError> {
-    use crate::workspace_model::views::{Change, Scope};
+    use crate::workspace_model::views::{Change, Scope, View};
     let mut request = publication.edit.clone();
     let reopen = publication.reopen.as_ref();
     // A retained placement removal has no daemon-side source predicate.
@@ -1697,6 +1697,13 @@ fn send_with_mirror(
         }
         *expected_revision = view.map_or(0, |view| view.revision);
     }
+    let source_absent = |change: &Change, view: Option<&View>| {
+        !publication.may_have_been_sent
+            && super::shared_views::peer_transfer_presentation(change).is_some_and(|card| {
+                view.is_none_or(|view| !view.panes.iter().any(|pane| pane.id == card))
+            })
+    };
+    let mut absent_before_write = None;
     let mut conflicts = 0;
     let mut title_busy = 0;
     let receipt = loop {
@@ -1814,6 +1821,7 @@ fn send_with_mirror(
                     *pane = super::shared_views::moved_presentation(before, pane, current);
                     before.clone_from(current);
                 }
+                absent_before_write = source_absent(change, view.as_ref()).then_some(read_sequence);
                 mirror.install_at(scope.clone(), view.clone(), read_sequence);
                 *expected_revision = view.as_ref().map_or(0, |view| view.revision);
             }
@@ -1840,36 +1848,27 @@ fn send_with_mirror(
             _ => {}
         }
     }
-    let moved_presentation = match &request {
-        ModelEdit::ChangeView { scope, change, .. }
-            if !publication.may_have_been_sent && receipt.effects.views.is_empty() =>
-        {
-            super::shared_views::peer_transfer_presentation(change).map(|card| (scope, card))
-        }
-        _ => None,
-    };
-    let mut moved_noop = false;
+    // A scoped read on either side of the write can prove absence only at
+    // the receipt's sequence. Keep the pre-write proof when a later read
+    // observes unrelated workspace changes.
+    let empty_receipt = receipt.effects.views.is_empty();
+    let mut moved_noop = empty_receipt && absent_before_write == Some(receipt.sequence);
     for scope in scopes {
         let (view, read_sequence) = client.read_workspace_view(scope.clone())?;
-        if moved_presentation.is_some_and(|(source, card)| {
-            source == &scope
-                && read_sequence == receipt.sequence
-                && view
-                    .as_ref()
-                    .is_none_or(|view| !view.panes.iter().any(|pane| pane.id == card))
-        }) {
-            // Prove the old owner lacked the pane when the write ran. A
-            // later read could instead reflect a move after a legitimate
-            // no-op. Once proved, a complete read identifies the new owner.
-            let model = client.read_workspace_model()?;
-            let _ = updates.send_blocking(ModelUpdate::Read(model));
-            moved_noop = true;
-        }
+        moved_noop |= empty_receipt
+            && read_sequence == receipt.sequence
+            && matches!(&request, ModelEdit::ChangeView { scope: source, change, .. }
+                if *source == scope && source_absent(change, view.as_ref()));
         let installed = mirror.install_at(scope, view, read_sequence);
         views.observed.extend(installed.observed);
         views.views.extend(installed.views);
         views.removed.extend(installed.removed);
         views.absent.extend(installed.absent);
+    }
+    if moved_noop {
+        // A complete read identifies the new owner.
+        let model = client.read_workspace_model()?;
+        let _ = updates.send_blocking(ModelUpdate::Read(model));
     }
     let project_answer = publication.device_project_pick.as_ref().map(|pick| {
         let opened = receipt
@@ -5101,12 +5100,9 @@ impl Cagents {
             },
             None => None,
         };
-        let fallback: Vec<PathBuf> = self
-            .sidebar_model
-            .projects
-            .iter()
-            .map(|project| project.repository.clone())
-            .collect();
+        // A first arrangement starts from the order drawn, so a project
+        // that cannot be read yet keeps its place rather than falling last.
+        let fallback = self.sidebar_model.listed_repositories();
         if !self.sidebar_model.reorder_project(project, before) {
             return Task::none();
         }
@@ -5133,8 +5129,16 @@ impl Cagents {
                 self.shared_views.project_moves_in_flight += 1;
                 if let Some(order) = order {
                     self.workspace_model.project_order = order;
+                    // Already in this order; this ranks the projects anew,
+                    // so an unavailable one keeps its place among them.
+                    self.order_sidebar_projects();
+                    return Task::none();
                 }
             }
+        }
+        if self.workspace_model.project_order.is_empty() && !crate::device::is_remote() {
+            self.sidebar_model
+                .apply_project_order(&self.durable.project_order);
         }
         Task::none()
     }

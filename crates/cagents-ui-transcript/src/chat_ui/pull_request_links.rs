@@ -59,12 +59,14 @@ use crate::pull_request_signals::scope::{
 };
 pub use crate::pull_request_signals::scope::{Reference, Scope};
 use crate::sidebar::SidebarProject;
-use crate::ui_controls::{ReferenceKind, ReferenceState, WorktreePullRequestState};
+use crate::ui_controls::{Holds, ReferenceKind, ReferenceState, WorktreePullRequestState};
+#[cfg(test)]
+use crate::work::IssueState;
 #[cfg(any(test, feature = "test-support"))]
 use crate::work::PullRequestState;
 use crate::work::{
     Check, CheckState, ConversationIssue, ConversationPullRequest, ConversationPullRequests,
-    DiffStat, IssueState, Relation, Review,
+    DiffStat, Relation, Review,
 };
 use cosmic::iced;
 use std::{
@@ -100,30 +102,11 @@ const NO_BREAK: char = '\u{a0}';
 /// `acme/tools` or a hyphen in a title, without taking any room.
 pub(crate) const WORD_JOINER: char = '\u{2060}';
 
-/// How long after it was last read an open pull request's state still shows.
-/// Longer than the slowest healthy reader waits: fifteen minutes before the
-/// daemon looks again at another author's pull request on a checked-out branch,
-/// ten for an idle project or a pull request only mentioned.
-const OPEN_HOLDS_FOR_MS: u64 = 20 * 60 * 1000;
-/// As above for a closed one, which rarely reopens and which the daemon asks
-/// about every half hour.
-const CLOSED_HOLDS_FOR_MS: u64 = 60 * 60 * 1000;
-
 /// Until when `state`, last read at `read_at`, is shown as a pull request's
-/// or an issue's. A read no one dated confirms nothing.
+/// or an issue's, by the rule every list of pull requests shares (see
+/// [`ReferenceState::holds_until`]).
 fn holds_until(state: impl Into<ReferenceState>, read_at: Option<u64>) -> u64 {
-    let state = state.into();
-    if state.is_final() {
-        return u64::MAX;
-    }
-    let holds_for = match state {
-        ReferenceState::PullRequest(
-            WorktreePullRequestState::Open | WorktreePullRequestState::Draft,
-        )
-        | ReferenceState::Issue(IssueState::Open) => OPEN_HOLDS_FOR_MS,
-        _ => CLOSED_HOLDS_FOR_MS,
-    };
-    read_at.map_or(0, |at| at.saturating_add(holds_for))
+    state.into().holds_until(read_at)
 }
 
 /// What a link's leading glyph says about what it names: a pull request's
@@ -650,31 +633,6 @@ pub fn conversation_read_at(row: &ConversationPullRequest) -> Option<u64> {
     (pull_request.read.map(|read| read.at_unix_ms)).max(row.observed_at_unix_ms)
 }
 
-/// Which of a project's states still hold, all read by one poll.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Holds {
-    open: bool,
-    closed: bool,
-}
-
-impl Holds {
-    fn at(now: u64, polled_at: Option<u64>) -> Self {
-        let holds = |state| holds_until(state, polled_at) > now;
-        Self {
-            open: holds(WorktreePullRequestState::Open),
-            closed: holds(WorktreePullRequestState::Closed),
-        }
-    }
-
-    fn shows(self, state: WorktreePullRequestState) -> bool {
-        match state {
-            WorktreePullRequestState::Merged => true,
-            WorktreePullRequestState::Closed => self.closed,
-            WorktreePullRequestState::Open | WorktreePullRequestState::Draft => self.open,
-        }
-    }
-}
-
 /// The window's index of what its projects list of pull requests, which every
 /// chat labels its links from. A project's part is rebuilt only when its list
 /// or repository changes, which comparing a revision per project detects, so
@@ -724,15 +682,7 @@ impl Board {
         self.observe_polls(projects, &repository, &polled_at);
         self.lapses_at = projects
             .iter()
-            .filter_map(|project| polled_at(project.id))
-            .flat_map(|at| {
-                [
-                    WorktreePullRequestState::Open,
-                    WorktreePullRequestState::Closed,
-                ]
-                .map(|state| holds_until(state, Some(at)))
-            })
-            .filter(|&until| until > now)
+            .filter_map(|project| Holds::next_lapse(now, polled_at(project.id)))
             .min();
         let current = |listed: &Listed, project: &SidebarProject| {
             listed.project == project.id
@@ -1699,6 +1649,35 @@ pub fn named(text: &str) -> Vec<Named> {
     named
 }
 
+/// The names in a growing source whose caller has verified every append.
+#[derive(Default)]
+pub struct NamedLinks {
+    bytes: usize,
+    last_word_has_marker: bool,
+    links: Arc<[Named]>,
+}
+
+impl NamedLinks {
+    /// Reuse the previous names when the append can neither introduce a name
+    /// nor extend one. Appends that can change the message's scope are read
+    /// whole, since a new repository hint can qualify an earlier number.
+    pub fn update(&mut self, text: &str) -> Arc<[Named]> {
+        let suffix = &text[self.bytes..];
+        // A possible reference, URL or repository selector has '#' or '/' in
+        // its token. Keep watching the previous token until whitespace closes
+        // it, since even plain letters can change an unfinished reference.
+        let markers = ['#', '/'];
+        if !suffix.is_empty() && (self.last_word_has_marker || suffix.contains(markers)) {
+            self.links = named(text).into();
+            self.last_word_has_marker = suffix
+                .rsplit_once(char::is_whitespace)
+                .is_none_or(|(_, word)| word.contains(markers));
+        }
+        self.bytes = text.len();
+        self.links.clone()
+    }
+}
+
 /// Where to read again what a growing message names, once `text` has grown
 /// past `scoped` bytes: from the start of the two words before them, which a
 /// name still being written, or `-R` and its value, may span.
@@ -1934,6 +1913,7 @@ mod tests {
         crate::model::TerminalId::from_uuid(uuid::Uuid::from_u128(1));
     use super::fixture::{fixture, fixture_list, repository, row};
     use super::*;
+    use crate::ui_controls::OPEN_HOLDS_FOR_MS;
     use crate::work::TranscriptCoverage;
 
     fn key(url: &str) -> PullRequestKey {
@@ -2070,6 +2050,32 @@ mod tests {
             ]
         );
         assert!(named("no links here").is_empty());
+    }
+
+    #[test]
+    fn append_only_names_match_a_whole_scan_at_every_boundary() {
+        let text = concat!(
+            "See #20 and #21 in the notes. Then acme/my\\_repo#20x, ",
+            "other/tools#20.5 and (https://github.com/acme/widgets/pull/21/files).\n",
+            "Try `gh pr view -R other/tools` or `gh api repos/acme/tools/issues/20`.\u{2003}",
+            "#1 and #2: 長い答え, with https://ghe.example.com/acme/tools/pull/30?state=1",
+        );
+        let mut links = NamedLinks::default();
+        for end in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+            let prefix = &text[..end];
+            assert_eq!(&*links.update(prefix), named(prefix), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn plain_appends_reuse_the_named_links() {
+        let mut links = NamedLinks::default();
+        let mut text = String::from("See https://github.com/acme/tools/pull/20 and #21. ");
+        let first = links.update(&text);
+        for suffix in ["続き", " here", "\n\nAnother paragraph."] {
+            text.push_str(suffix);
+            assert!(Arc::ptr_eq(&links.update(&text), &first));
+        }
     }
 
     #[test]
@@ -2281,6 +2287,66 @@ mod tests {
             )
             .label(&key("https://github.com/acme/widgets/pull/77"));
         assert_eq!((unknown.glyph, unknown.text.as_str()), (None, "#77"));
+    }
+
+    /// The sidebar, Projects and the Work board hold a project's pull
+    /// requests by the rule the chat's links follow, from the same poll, so
+    /// one pull request never reads as open in one place and as unknown in
+    /// another.
+    #[test]
+    fn the_sidebar_shows_a_state_exactly_while_the_chat_links_do() {
+        use WorktreePullRequestState::{Closed, Draft, Merged, Open};
+        let id = ProjectId::new();
+        let mut project = SidebarProject::new(
+            id,
+            crate::repository::RepositoryId(id.as_uuid()),
+            "widgets".into(),
+            "/w/widgets".into(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let states = [(20, Open), (21, Merged), (22, Closed), (23, Draft)];
+        project.replace_pull_requests(listing("widgets", id, &states));
+        let mut projects = [project];
+        let polled_at = Some(1_000);
+        let nothing = Inspected::default();
+        let mut board = Board::default();
+        let open_lapse = Open.holds_until(polled_at);
+        let closed_lapse = Closed.holds_until(polled_at);
+        for now in [
+            2_000,
+            open_lapse - 1,
+            open_lapse,
+            closed_lapse - 1,
+            closed_lapse,
+        ] {
+            projects[0].hold_pull_requests(Holds::at(now, polled_at));
+            board.refresh(&projects, |_| None, |_| polled_at, now);
+            let labels = board.labels(None, &nothing, &Tooled::default(), true);
+            for row in projects[0].display_pull_requests() {
+                let link = labels.label(&key(row.url.as_str())).glyph;
+                assert_eq!(
+                    link,
+                    row.shown_state().map(ReferenceState::PullRequest),
+                    "#{} at {now}",
+                    row.number
+                );
+                assert_eq!(
+                    row.state_lapsed(),
+                    link.is_none(),
+                    "#{} at {now}",
+                    row.number
+                );
+            }
+        }
+        assert_eq!(
+            projects[0]
+                .display_pull_requests()
+                .iter()
+                .map(|row| row.shown_state())
+                .collect::<Vec<_>>(),
+            [None, Some(Merged), None, None]
+        );
     }
 
     #[test]

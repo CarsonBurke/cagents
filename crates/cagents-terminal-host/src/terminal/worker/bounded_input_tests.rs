@@ -369,10 +369,10 @@ os.write(1, b'NEXT_INPUT_OBSERVED\n')
     );
     fs::write(directory.join("output-gate"), b"emit").unwrap();
     observe(&mut worker, b"POST_PASTE_OUTPUT");
-    let activity = Some(crate::agent::Activity {
-        provider: crate::agent::Provider::Claude,
-        state: crate::agent::ActivityState::Working,
-    });
+    let activity = Some(crate::agent::Activity::new(
+        crate::agent::Provider::Claude,
+        crate::agent::ActivityState::Working,
+    ));
     worker.set_agent_activity(activity);
     let mut interrupt = key_input(
         KeyAction::Press,

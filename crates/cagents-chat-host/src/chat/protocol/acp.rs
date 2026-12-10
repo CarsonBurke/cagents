@@ -607,6 +607,7 @@ struct Acp {
     pending: HashMap<u64, Pending>,
     session: Option<String>,
     list_titles: bool,
+    load_session: bool,
     title: Option<String>,
     images: bool,
     /// The version the agent's `initialize` reply named it by.
@@ -706,6 +707,7 @@ impl Acp {
             pending: HashMap::new(),
             session: None,
             list_titles: false,
+            load_session: false,
             title: None,
             images: false,
             agent_version: None,
@@ -2280,11 +2282,12 @@ impl Acp {
         let capabilities = &result["agentCapabilities"];
         self.images = capabilities["promptCapabilities"]["image"].as_bool() == Some(true);
         self.list_titles = capabilities["sessionCapabilities"]["list"].is_object();
+        self.load_session = capabilities["loadSession"].as_bool() == Some(true);
         self.stage = Stage::Opening;
         let cwd = self.cwd.clone();
         match self.resume.clone() {
             Some(id) => {
-                if capabilities["loadSession"].as_bool() != Some(true) {
+                if !self.load_session {
                     return self.fail(
                         format!(
                             "This version of {} cannot resume a conversation in cagents.",
@@ -3828,6 +3831,20 @@ impl Adapter for Acp {
             &mut step,
         );
         Some(step)
+    }
+
+    fn can_reopen_after_idle_retirement(&self) -> bool {
+        self.load_session && self.stopped_antigravity_policy().is_some()
+    }
+
+    fn control_pending(&self) -> bool {
+        self.setting_in_flight
+            || !self.settings.is_empty()
+            || self.restart_to.is_some()
+            || self
+                .pending
+                .values()
+                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
     }
 
     fn outcome_pending(&self) -> bool {

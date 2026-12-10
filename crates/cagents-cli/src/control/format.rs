@@ -206,6 +206,31 @@ pub(super) fn clip(text: &str, width: usize) -> String {
     clipped
 }
 
+/// `path` in at most `width` columns, starting with an ellipsis when cut,
+/// so it keeps its end: "…/repositories/notes". Where it can, the cut falls
+/// at a `/`, so what is left begins with a whole name.
+pub(super) fn clip_start(path: &str, width: usize) -> String {
+    if path.width() <= width {
+        return path.to_owned();
+    }
+    let mut start = path.len();
+    let mut used = 0;
+    for (index, character) in path.char_indices().rev() {
+        let size = character.width().unwrap_or(0);
+        if used + size + 1 > width {
+            break;
+        }
+        used += size;
+        start = index;
+    }
+    let kept = &path[start..];
+    let kept = match kept.find('/') {
+        Some(slash) if slash > 0 && slash + 1 < kept.len() => &kept[slash..],
+        _ => kept,
+    };
+    format!("…{kept}")
+}
+
 /// `path` as a listing scoped to the checkout at `root` shows it: relative
 /// to that root or `.` for the root itself. Absolute local paths may use
 /// `~` so they can be reused in this shell.
@@ -434,6 +459,20 @@ pub(super) fn relative_time(at_ms: u64, now_ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clipped_path_keeps_its_end_from_a_whole_name() {
+        assert_eq!(clip_start("~/src/notes", 20), "~/src/notes");
+        assert_eq!(
+            clip_start("/home/person/repositories/notes", 22),
+            "…/repositories/notes"
+        );
+        // A leaf wider than the room is cut within it.
+        assert_eq!(
+            clip_start("/a/very-long-directory-name", 12),
+            "…ectory-name"
+        );
+    }
 
     /// Characters that show nothing are left out, so two names that look
     /// alike are told apart, and whitespace reads as one space, not a line's

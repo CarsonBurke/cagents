@@ -21,6 +21,11 @@ pub const QUEUE_WITH_AGENT: u16 = 286;
 /// without the mark.
 pub const INTERNAL_CHANNELS: u16 = 287;
 
+/// The first protocol whose message receipts can say that a provider in a
+/// terminal takes the message through cagents' hook (`Reach::Hooked`). An
+/// older client is told it waits in that session's inbox, as it was before.
+pub const TERMINAL_HOOKS: u16 = 292;
+
 /// Earlier clients receive retryable Internal errors for store contention.
 pub(super) const STORE_BUSY_ERROR: u16 = 179;
 
@@ -201,6 +206,20 @@ pub const SCHEDULES: u16 = 290;
 /// Omit the trailing schedule from older snapshot layouts.
 pub fn before_schedules<T>(_: &T) -> bool {
     encoding_before(SCHEDULES)
+}
+
+/// Chat snapshots carry whether the daemon parked the provider while idle.
+pub const PROVIDER_PARKING: u16 = 293;
+
+pub fn before_provider_parking<T>(_: &T) -> bool {
+    encoding_before(PROVIDER_PARKING)
+}
+
+/// Terminal agent activity can carry the time of its last scheduled turn.
+pub const TERMINAL_SCHEDULED_RUNS: u16 = 295;
+
+pub fn before_terminal_scheduled_runs<T>(_: &T) -> bool {
+    encoding_before(TERMINAL_SCHEDULED_RUNS)
 }
 
 /// Reads a struct whose last `omitted` fields a source from before the
@@ -593,6 +612,7 @@ mod tests {
             },
             composer: Some("draft".into()),
             history_loading: true,
+            provider_parked: true,
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -604,6 +624,8 @@ mod tests {
             ACP_REASONING_OBSERVATIONS - 1,
             HISTORY_EXTENTS - 1,
             HISTORY_EXTENTS,
+            PROVIDER_PARKING - 1,
+            PROVIDER_PARKING,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -620,6 +642,9 @@ mod tests {
             }
             if protocol < SEND_QUEUED_NOW {
                 expected.send_now = None;
+            }
+            if protocol < PROVIDER_PARKING {
+                expected.provider_parked = false;
             }
             assert_eq!(following, 42);
             assert_eq!(read, expected, "protocol {protocol}");

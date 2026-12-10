@@ -31,6 +31,7 @@
 //                         docs/chat-composer-fixture.md
 'use strict';
 
+const { spawnSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -98,7 +99,7 @@ let session = null;
 // The prompt Claude Code starts on: its last argument, unless that is a flag's value.
 let initial = null;
 const VALUED = new Set(['--resume', '-r', '--session-id', '--model', '--permission-mode', '--settings',
-    '--add-dir', '--append-system-prompt', '--mcp-config', '--allowedTools', '--disallowedTools']);
+    '--add-dir', '--append-system-prompt', '--mcp-config', '--allowedTools', '--disallowedTools', '--plugin-dir']);
 const argv = process.argv.slice(2);
 for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -125,6 +126,35 @@ for (let index = 0; index < argv.length; index += 1) {
         initial = argument;
     }
 }
+
+const mailboxPlugin = fs.existsSync(path.join(config, 'fixture-terminal-mailbox'))
+    ? argv.find((argument) => argument.startsWith('--plugin-dir=') &&
+        path.basename(argument).startsWith('cagents-terminal-messages-'))
+    : null;
+
+function mailboxHook(event, fields = {}) {
+    if (!mailboxPlugin) return '';
+    const hooksPath = requireFixtureHome('terminal mailbox plugin',
+        path.join(mailboxPlugin.slice('--plugin-dir='.length), 'hooks', 'hooks.json'));
+    const config = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
+    const answers = [];
+    for (const group of config.hooks[event] || []) {
+        for (const hook of group.hooks) {
+            const result = spawnSync('/bin/sh', ['-c', hook.command], {
+                input: JSON.stringify({ hook_event_name: event, session_id: session, cwd, ...fields }),
+                encoding: 'utf8',
+                timeout: hook.timeout * 1000,
+            });
+            if (result.status !== 0) throw new Error(`Fixture hook ${event} failed`);
+            if (result.stdout.trim()) {
+                const answer = JSON.parse(result.stdout);
+                answers.push(answer.hookSpecificOutput?.additionalContext || answer.reason);
+            }
+        }
+    }
+    return answers.filter(Boolean).join('\n\n');
+}
+
 
 const out = (text) => process.stdout.write(text.replace(/\n/g, '\r\n'));
 const dim = (text) => `\x1b[2m${text}\x1b[22m`;
@@ -422,7 +452,8 @@ function submit(text) {
         return;
     }
     if (text) {
-        const reply = `Fixture reply: ${text}`;
+        const context = mailboxHook('UserPromptSubmit');
+        const reply = context ? `Fixture received session message:\n${context}` : `Fixture reply: ${text}`;
         append({ type: 'user', message: { role: 'user', content: text } });
         append({
             type: 'assistant',
@@ -656,6 +687,7 @@ if (picker) {
     drawPicker();
 } else {
     publish();
+    mailboxHook('SessionStart');
     banner();
     if (!(initial && startTurn(initial))) {
         describe();

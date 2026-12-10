@@ -111,6 +111,12 @@ pub enum Arrival {
     Handed,
     /// A session in a terminal reads it with `cagents inbox`.
     Inbox,
+    /// The agent of a session in a terminal, at work, receives it through
+    /// cagents' hook before its next step.
+    Hooked,
+    /// The agent of a session in a terminal receives it through cagents'
+    /// hook before its next step once it is at work again.
+    HookedWhenWorking,
     /// No session of it runs; the next to start receives it.
     NextSession,
     /// The user, outside every session, reads it with `cagents inbox`.
@@ -190,6 +196,10 @@ impl Arrival {
             }
             (_, Reach::Conversation, _) => Arrival::WhenIdle,
             (_, Reach::Inbox, _) => Arrival::Inbox,
+            (_, Reach::Hooked, _) if recipient == Some(crate::agent::ActivityState::Working) => {
+                Arrival::Hooked
+            }
+            (_, Reach::Hooked, _) => Arrival::HookedWhenWorking,
             (_, Reach::Offline, _) => Arrival::NextSession,
         }
     }
@@ -225,6 +235,12 @@ pub fn arrival_phrase(arrival: Arrival) -> &'static str {
             "handed to that conversation, which has yet to confirm it; it is given only once, so there is no need to send it again"
         }
         Arrival::Inbox => "that session runs in a terminal and reads it with `cagents inbox`",
+        Arrival::Hooked => {
+            "that session runs in a terminal; its agent receives it before its next step"
+        }
+        Arrival::HookedWhenWorking => {
+            "that session runs in a terminal; its agent receives it before its next step once it is at work"
+        }
         Arrival::NextSession => "no session of it runs now; the next one to start receives it",
         Arrival::Started => "that agent started a run with it now",
         Arrival::Queued => "that agent takes it as its next run once its current work ends",
@@ -252,6 +268,8 @@ pub fn read_sent_line(line: &str) -> Option<Receipt> {
         Arrival::NextStep,
         Arrival::Handed,
         Arrival::Inbox,
+        Arrival::Hooked,
+        Arrival::HookedWhenWorking,
         Arrival::NextSession,
         Arrival::User,
         Arrival::Started,

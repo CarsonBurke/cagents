@@ -108,6 +108,18 @@ pub(super) fn migrate_local_drafts(tx: &rusqlite::Transaction<'_>) -> Result<(),
     .map_err(|error| error.to_string())
 }
 
+/// Each allocation an unpublished pane held before Start a new conversation
+/// replaced it, with the draft that replaced it.
+pub(super) fn migrate_local_replacements(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "CREATE TABLE local_pane_chat_replacements(
+             allocation TEXT PRIMARY KEY REFERENCES pane_chat_allocations(allocation) ON DELETE CASCADE,
+             draft TEXT NOT NULL REFERENCES pane_chat_allocations(allocation) ON DELETE CASCADE
+         ) STRICT, WITHOUT ROWID;",
+    )
+    .map_err(|error| error.to_string())
+}
+
 pub(super) fn migrate_prepared_resumes(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "CREATE TABLE pane_chat_prepared_resumes(
@@ -309,6 +321,93 @@ impl Registry {
             .map_err(|error| error.to_string())?)
     }
 
+    /// The pane `allocation` was recorded for, if any.
+    pub(in crate::host) fn pane_chat_allocation_pane(
+        &self,
+        allocation: TerminalId,
+    ) -> Result<Option<CardId>, String> {
+        Ok(allocation_binding(&self.db, allocation)?.map(|binding| binding.pane))
+    }
+
+    /// The draft that replaced `source` in an unpublished pane, if any.
+    pub(in crate::host) fn local_chat_replacement(
+        &self,
+        source: TerminalId,
+    ) -> Result<Option<TerminalId>, String> {
+        local_replacement_in(&self.db, source)
+    }
+
+    /// Show `draft` in an unpublished pane instead of the stopped `source`.
+    /// Every allocation the pane held stays recorded but can no longer claim
+    /// it, and an unstarted prepared resume is refused. The caller holds the
+    /// workspace writer and has checked that none of them still runs.
+    pub(in crate::host) fn replace_local_chat_draft(
+        &mut self,
+        pane: CardId,
+        previous: Option<&Binding>,
+        source: TerminalId,
+        draft: &Session,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let pane_id = pane.to_string();
+        let current = draft.id.to_string();
+        let candidate = serde_json::to_string(draft).map_err(|error| error.to_string())?;
+        let changed = match previous {
+            Some(previous) => tx.execute(
+                "UPDATE pane_chat_starts SET candidate=?1,current_allocation=?2
+                 WHERE pane=?3 AND candidate=?4 AND current_allocation=?5",
+                params![
+                    candidate,
+                    current,
+                    pane_id,
+                    serde_json::to_string(&previous.candidate).map_err(|error| error.to_string())?,
+                    previous.current.to_string()
+                ],
+            ),
+            None => tx.execute(
+                "INSERT OR IGNORE INTO pane_chat_starts(pane,candidate,current_allocation) VALUES(?1,?2,?3)",
+                params![pane_id, candidate, current],
+            ),
+        }
+        .map_err(|error| error.to_string())?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        if let Some(previous) = previous
+            && prepared_resume(&tx, previous.current)? == Some(false)
+        {
+            refuse_prepared_resume(&tx, previous.current)?;
+        }
+        record_allocation(&tx, &current, &pane_id)?;
+        // A pane that never recorded its first send still fences its source,
+        // as does one showing a conversation recorded for the pane it left.
+        // The daemon cannot tell whether an unpublished pane is still open,
+        // so the fence holds everywhere; History still reopens the source.
+        tx.execute(
+            "INSERT OR IGNORE INTO pane_chat_allocations(allocation,pane) VALUES(?1,?2)",
+            params![source.to_string(), pane_id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "INSERT OR IGNORE INTO local_pane_chat_replacements(allocation,draft)
+             SELECT allocation,?2 FROM pane_chat_allocations
+             WHERE (pane=?1 AND allocation<>?2) OR allocation=?3",
+            params![pane_id, current, source.to_string()],
+        )
+        .map_err(|error| error.to_string())?;
+        // The draft's own first send may then replace it like any local draft.
+        tx.execute(
+            "INSERT OR IGNORE INTO local_pane_chat_drafts(pane,candidate,draft) VALUES(?1,?2,?2)",
+            params![pane_id, current],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     /// The caller holds the workspace writer while checking the previous
     /// allocation's ownership. An independent writer cannot replace that basis.
     #[cfg(test)]
@@ -388,6 +487,24 @@ impl Registry {
         tx.commit().map_err(|error| error.to_string())?;
         Ok(changed == 1)
     }
+}
+
+fn local_replacement_in(db: &Connection, source: TerminalId) -> Result<Option<TerminalId>, String> {
+    let draft: Option<String> = db
+        .prepare_cached("SELECT draft FROM local_pane_chat_replacements WHERE allocation=?1")
+        .and_then(|mut statement| {
+            statement
+                .query_row([source.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    draft
+        .map(|draft| {
+            draft
+                .parse()
+                .map_err(|_| "Stored local draft allocation is invalid".to_owned())
+        })
+        .transpose()
 }
 
 fn local_candidate_known(
@@ -632,18 +749,51 @@ impl ResumePane {
         Ok(Self { pane, current })
     }
 
-    pub(super) fn captured(db: &Connection, origin: &PaneResumeOrigin) -> Result<Self, String> {
+    /// The pane `origin` names, while it still shows the source. An
+    /// unpublished pane cannot show whether it does, so its source must not
+    /// have been replaced there by Start a new conversation.
+    pub(super) fn captured(
+        db: &Connection,
+        origin: &PaneResumeOrigin,
+    ) -> Result<Option<Self>, String> {
         schema::require_current(db)?;
-        if Registry::identity_in(db)? == origin.registry
-            && is_saved_resume_source(&origin.source)
-            && let Some(pane) = views::store::saved_chat_pane(db, origin.source.id)?
-            && pane.id == origin.card
-            && crate::workspace_model::views::same_source_kind(
-                &pane.kind,
-                &CardKind::Chat(origin.source.clone()),
-            )
-        {
-            return Self::for_card(db, pane.id);
+        let identity = Registry::identity_in(db)?;
+        if is_saved_resume_source(&origin.source) {
+            if identity == origin.registry
+                && let Some(pane) = views::store::saved_chat_pane(db, origin.source.id)?
+                && pane.id == origin.card
+                && crate::workspace_model::views::same_source_kind(
+                    &pane.kind,
+                    &CardKind::Chat(origin.source.clone()),
+                )
+            {
+                return Self::for_card(db, pane.id).map(Some);
+            }
+            if (origin.registry == crate::workspace_model::NO_REGISTRY
+                || identity == origin.registry)
+                && views::store::owner(db, origin.card)?.is_none()
+            {
+                // The window may not have shown the new conversation it
+                // recorded, if its reply was lost or the window closed first.
+                if local_replacement_in(db, origin.source.id)?.is_some() {
+                    return Err(
+                        "This pane moved on to a new conversation. Reopen this one from \
+                         History to continue it. Nothing was started."
+                            .into(),
+                    );
+                }
+                // Only the pane the source is recorded for, while it stays
+                // open, holds the resume in place. Otherwise, as for a
+                // conversation History reopened here, it resumes outside.
+                let claims = !views::store::is_retired(db, origin.card)?
+                    && allocation_binding(db, origin.source.id)?
+                        .is_some_and(|binding| binding.pane == origin.card);
+                return if claims {
+                    Self::for_card(db, origin.card).map(Some)
+                } else {
+                    Ok(None)
+                };
+            }
         }
         Err("This pane moved on before the conversation could reopen. Nothing was started.".into())
     }
@@ -656,7 +806,10 @@ impl ResumePane {
             return Ok(None);
         };
         let presented = if views::store::owner(db, binding.pane)?.is_none() {
+            // After Start a new conversation there, History reopens the
+            // source outside the pane and leaves its new draft in place.
             !views::store::is_retired(db, binding.pane)?
+                && local_replacement_in(db, source.id)?.is_none()
         } else {
             // A retry can name the earlier preparation while the stopped
             // source still shows. A draft with that same ID does not count.

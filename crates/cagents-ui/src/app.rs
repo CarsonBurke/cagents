@@ -497,6 +497,8 @@ enum NoticeKey {
     /// Saving this copy of a device file, open in this computer's app, back
     /// to the device.
     DeviceCopy(uuid::Uuid),
+    /// Watching this copy for new edits to save back to the device.
+    DeviceCopyWatch(uuid::Uuid),
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
@@ -3841,10 +3843,13 @@ fn changes_attention_scope(message: &Message) -> bool {
 }
 
 /// Timers that exist only to repaint elapsed time or a progress animation.
-/// Their handlers change nothing a workspace projection reads.
+/// Their handlers change nothing a workspace projection reads, except that
+/// a loop mark that came due projects the channel rows itself.
 fn repaint_tick(message: &Message) -> bool {
     match message {
-        Message::ChatUi(chat_ui::Action::Tick | chat_ui::Action::RelabelTimes) => true,
+        Message::ChatUi(
+            chat_ui::Action::Tick | chat_ui::Action::RelabelTimes | chat_ui::Action::SchedulesDue,
+        ) => true,
         #[cfg(feature = "integrated-browser")]
         Message::BrowserProgressTick => true,
         _ => false,
@@ -4220,6 +4225,7 @@ pub enum Message {
     TerminalDropped {
         card: CardId,
         payload: crate::file_drop::Payload,
+        input: cagents_terminal_client::PendingInput,
     },
     OpenRepository,
     RepositorySelected(Result<PathBuf, String>),
@@ -4544,7 +4550,10 @@ pub enum Message {
     #[cfg(feature = "integrated-browser")]
     BrowserImport(browser_import_ui::Action),
     #[cfg(feature = "integrated-browser")]
-    BrowserMenu(browser_menu::Action),
+    BrowserMenu {
+        popup: window::Id,
+        action: browser_menu::Action,
+    },
     #[cfg(feature = "integrated-browser")]
     ChromePopup(chrome_popup::Action),
     #[cfg(feature = "integrated-browser")]
@@ -5340,6 +5349,8 @@ pub struct Cagents {
     terminal_review_input: cagents_ui_terminal::ReviewInputBarrier,
     terminal_context: Option<terminal_ui::Context>,
     terminal_paste: Option<(CardId, String)>,
+    terminal_paste_input: Option<cagents_terminal_client::PendingInput>,
+    terminal_transfers: HashMap<uuid::Uuid, terminal_transfer::Transfer>,
     card_chrome: HashMap<CardId, CardChrome>,
     card_indices: card_index::CardIndex,
     navigation_cache: sidebar::NavigationCache,
@@ -10344,6 +10355,9 @@ impl Cagents {
             .is_some_and(|(target, _)| *target == card)
         {
             self.terminal_paste = None;
+            if let Some(input) = self.terminal_paste_input.take() {
+                input.discard();
+            }
         }
         // An end is one fact, recorded by whichever report of it arrives
         // first. A surface attached to a terminal that had already ended
@@ -13110,6 +13124,9 @@ impl Cagents {
             "Retry"
         };
         let waiting_for_chat_start = self.failed_card_retry_waits_for_workspace(id);
+        let fresh_waits_for_registry = matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)))
+            && self.fresh_conversation_waits_for_registry(id)
+            && self.chat_offers_fresh_conversation(id);
         let content: Element<'a, Message> = if let Some(view) = self.saved_terminal_view(id) {
             view
         } else {
@@ -13123,6 +13140,7 @@ impl Cagents {
             Some(CardRuntime::Terminal(handle)) => {
                 let terminal = handle.terminal_id();
                 let find = self.terminal_find.get(&id).filter(|find| find.open);
+                let drop_target = handle.clone();
                 let terminal = crate::file_drop::target(
                     TerminalWidget::new(handle.clone())
                         .review_boundary(
@@ -13164,7 +13182,7 @@ impl Cagents {
                         })
                         // A device's program can't read this computer's
                         // clipboard for an image on Ctrl+V; a local one can.
-                        .on_image_paste(crate::device::is_remote(), move |request| {
+                        .on_clipboard_paste(crate::device::is_remote(), move |request| {
                             Message::TerminalTransfer(terminal_transfer::Action::Requested(
                                 id, request,
                             ))
@@ -13241,7 +13259,19 @@ impl Cagents {
                     self.ended_terminal(id).is_none()
                         && !self.terminal_close_pending(id)
                         && !self.pane_content_inputs_blocked(id),
-                    move |payload| Message::TerminalDropped { card: id, payload },
+                    // The terminal widget sends keys directly, possibly before
+                    // the app handles the messages from this event batch.
+                    move |payload| match drop_target.reserve_input() {
+                        Ok(input) => Message::TerminalDropped {
+                            card: id,
+                            payload,
+                            input,
+                        },
+                        Err(error) => Message::TerminalError {
+                            card: id,
+                            message: error.to_string(),
+                        },
+                    },
                 );
                 let terminal = crate::ui_controls::popover_menu(
                     terminal,
@@ -13514,7 +13544,8 @@ impl Cagents {
                         },
                         self.account_recovery_controls(id)
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
-                        waiting_for_chat_start.then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
+                        (waiting_for_chat_start || fresh_waits_for_registry)
+                            .then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
                             .or_else(|| self.blocked_failure_guidance(id))
                             .filter(|guidance| !guidance.is_empty())
                             .or_else(|| self.chat_capacity_guidance(id).map(str::to_owned))
@@ -13632,10 +13663,11 @@ impl Cagents {
                                     button(&controls, "Start a new conversation")
                                         .id(card_control_id(id, "chat.fresh"))
                                         .name("Start a new conversation")
-                                        // Close owns the card until it settles.
-                                        .on_press_maybe((!closing).then_some(Message::ChatUi(
-                                            chat_ui::Action::StartFresh(id),
-                                        )))
+                                        .on_press_maybe(
+                                            (!closing && !fresh_waits_for_registry).then_some(
+                                                Message::ChatUi(chat_ui::Action::StartFresh(id)),
+                                            ),
+                                        )
                                         .into(),
                                 );
                             }
@@ -13766,6 +13798,21 @@ impl Cagents {
             // Under the final screen, where the reader's eye already is when
             // the output stops: the last lines it printed stay in view.
             rows.push(self.ended_terminal_footer(id, session, pane_offers_actions));
+        } else if !closing_terminal
+            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
+            && let Some(at) = handle
+                .agent_activity()
+                .and_then(|activity| activity.last_scheduled_at)
+        {
+            let when = jiff::Timestamp::from_millisecond(at as i64)
+                .map(|when| when.to_zoned(jiff::tz::TimeZone::system()))
+                .map(|when| when.strftime("%b %-d, %H:%M").to_string())
+                .unwrap_or_else(|_| crate::chat::clock_label(at));
+            rows.push(
+                widget::container(design::caption(format!("Last scheduled run at {when}")))
+                    .padding([space::XXS, space::S])
+                    .into(),
+            );
         }
         let surface: Element<'a, Message> =
             widget::container(widget::column::with_children(rows).height(Length::Fill))
@@ -18186,6 +18233,8 @@ impl Application for Cagents {
             terminal_review_input: cagents_ui_terminal::ReviewInputBarrier::default(),
             terminal_context: None,
             terminal_paste: None,
+            terminal_paste_input: None,
+            terminal_transfers: HashMap::new(),
             card_chrome: HashMap::new(),
             card_indices: card_index::CardIndex::default(),
             navigation_cache: sidebar::NavigationCache::default(),
@@ -18284,10 +18333,8 @@ impl Application for Cagents {
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
-            sidebar_model: SidebarModel {
-                device: crate::device::selected().map(|device| device.name.clone()),
-                ..SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
-            },
+            sidebar_model: SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
+                .on_device(crate::device::selected().map(|device| device.name.clone())),
             sidebar_state: SidebarState::default(),
             project_ui,
             worktree_protections: Default::default(),
@@ -19210,6 +19257,7 @@ impl Application for Cagents {
         } else {
             task
         };
+        self.cancel_stale_terminal_transfers();
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         key_filter::publish(self.key_interest());
@@ -19282,7 +19330,7 @@ impl Cagents {
                     project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
-                Message::ChatUi(chat_ui::Action::Dropped(..)) | Message::TerminalDropped { .. } => {
+                Message::ChatUi(chat_ui::Action::Dropped(..)) => {
                     self.status = Some(TransientNotice::warning(
                         "File attachments require transfer to the selected device; use files already on that device",
                     ));
@@ -19682,41 +19730,8 @@ impl Cagents {
                 self.status = Some(TransientNotice::error(message));
                 Task::none()
             }
-            Message::TerminalDropped { card, payload } => {
-                let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
-                    return Task::none();
-                };
-                if self.ended_terminal(card).is_some()
-                    || self.terminal_close_pending(card)
-                {
-                    return Task::none();
-                }
-                // A device's shell can't open this computer's files, so they
-                // are sent there and pasted by the paths of their copies.
-                let dropped = payload.decode();
-                if crate::device::is_remote()
-                    && let crate::file_drop::Dropped::Items(items) = &dropped
-                    && items
-                        .iter()
-                        .any(|item| matches!(item, crate::file_drop::Item::File(_)))
-                {
-                    return Task::batch([
-                        self.transfer_drop_to_device(card, dropped),
-                        cosmic::task::message(Message::FocusCard(card)),
-                    ]);
-                }
-                let insertion = dropped.insertion(crate::file_drop::Spelling::Shell);
-                if !insertion.text.is_empty()
-                    && let Err(error) =
-                        handle.paste(insertion.text.as_str(), crate::terminal::PasteOrigin::Drop)
-                {
-                    self.status = Some(TransientNotice::error(error.to_string()));
-                } else if let Some(refusal) = insertion.refusal() {
-                    self.status = Some(TransientNotice::warning(refusal));
-                }
-                // A drop is aimed the way a click is, so typing carries on in
-                // the pane the drop landed in.
-                cosmic::task::message(Message::FocusCard(card))
+            Message::TerminalDropped { card, payload, input } => {
+                self.handle_terminal_drop(card, payload, input)
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserError { card, message } => {
@@ -21349,7 +21364,7 @@ impl Cagents {
             #[cfg(feature = "integrated-browser")]
             Message::BrowserImport(action) => self.update_browser_import(action),
             #[cfg(feature = "integrated-browser")]
-            Message::BrowserMenu(action) => self.update_browser_menu(action),
+            Message::BrowserMenu { popup, action } => self.update_browser_menu(popup, action),
             #[cfg(feature = "integrated-browser")]
             Message::ChromePopup(action) => self.update_chrome_popup(action),
             #[cfg(feature = "integrated-browser")]
@@ -21690,7 +21705,14 @@ impl Cagents {
             }
             Message::ToggleContextInspector if self.modal_is_open() => Task::none(),
             Message::TerminalFind(action) => self.handle_terminal_find(action),
-            Message::TerminalTransfer(action) => self.handle_terminal_transfer(action),
+            Message::TerminalTransfer(action) => {
+                if matches!(action, terminal_transfer::Action::Progress { .. })
+                    && !self.update_tail_may_close_or_commit()
+                {
+                    projection = Projection::Unchanged;
+                }
+                self.handle_terminal_transfer(action)
+            }
             Message::ToggleContextInspector => match self.focused_inspector_pane() {
                 // The shortcut that expanded a rail collapses it again, as
                 // Escape does, rather than closing the inspector for good.

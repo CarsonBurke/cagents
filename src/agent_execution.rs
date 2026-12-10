@@ -14,6 +14,7 @@ pub mod directory;
 pub mod mailbox;
 pub mod permission;
 pub mod resume;
+pub mod terminal_hook;
 pub mod transcript;
 
 use serde::{Deserialize, Serialize};
@@ -826,6 +827,12 @@ pub enum Operation {
     SuspendForUpdate {
         chat: TerminalId,
     },
+    /// Take the messages waiting for the caller, a provider in a terminal,
+    /// into its agent's turn: its hook asks before the agent's next step.
+    /// The call proves that the provider runs the hook. Answered with
+    /// [`Reply::Hook`]. Since protocol
+    /// [`crate::terminal_ipc::TERMINAL_HOOKS`].
+    Hook(mailbox::Hook),
 }
 
 /// What became of a prompt accepted for an existing agent.
@@ -920,6 +927,10 @@ pub enum Reply {
     Compact(Compaction),
     TrackedCompaction(TrackedCompaction),
     SessionsWithPlacement(directory::SessionsWithPlacement),
+    /// The framed messages a hook gives its agent, already settled as
+    /// delivered to the caller; `None` when none wait or the caller is not a
+    /// provider in a terminal.
+    Hook(Option<String>),
 }
 
 /// The state of a compaction request for the selected session.

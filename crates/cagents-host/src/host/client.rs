@@ -763,6 +763,7 @@ fn chat_startup_request(request: &ClientRequest) -> bool {
             | ClientRequest::ChatPrepareResume { .. }
             | ClientRequest::ChatPrepareResumeWithQueue { .. }
             | ClientRequest::ChatPreparePaneResume { .. }
+            | ClientRequest::ChatReplaceLocalDraft { .. }
             | ClientRequest::ChatReadExitedQueuePage { .. }
             | ClientRequest::ChatReadExitedQueue { .. }
             | ClientRequest::ChatReadRetiredQueueAttestation { .. }
@@ -877,6 +878,7 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     crate::device_service::image_upload::forget_connection(client_id);
     crate::device_service::file_upload::forget_connection(client_id);
     crate::device_service::file_download::forget_connection(client_id);
+    crate::device_service::editor_save::forget_connection(client_id);
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
@@ -1504,6 +1506,18 @@ fn admission(
     })
 }
 
+fn admit_shared_request(
+    host: &SharedHost,
+    client: ClientId,
+    request: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    ensure_request_open(host, request)?;
+    ensure_startup_recovery_request(host, request)?;
+    super::agent_execution::terminals::admit(host, client, request)?;
+    super::account_lifecycle::admit(host, request)?;
+    super::worktree_removal::admit(host, request)
+}
+
 /// Inspect the connection without consuming a pipelined frame. A full
 /// hangup can accompany readable input. For an automatic switch only, EOF
 /// also withdraws the pending request. Its caller can close the write half
@@ -1823,13 +1837,7 @@ fn process_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    admission(&request, || {
-        ensure_request_open(host, &request)?;
-        ensure_startup_recovery_request(host, &request)?;
-        super::agent_execution::terminals::admit(host, client_id, &request)?;
-        super::account_lifecycle::admit(host, &request)?;
-        super::worktree_removal::admit(host, &request)
-    })?;
+    admission(&request, || admit_shared_request(host, client_id, &request))?;
     if let ClientRequest::Command {
         authority,
         operation: crate::commands::Request::Run(run),
@@ -2215,6 +2223,17 @@ fn process_admitted_request(
                                 stream.map(AsFd::as_fd),
                             )
                         }
+                        Operation::RepositorySave(part) => {
+                            device_service::editor_save::receive(client_id, part, |write| {
+                                cagents_source_control::device::execute_request_for_peer(
+                                    crate::repository::RepositoryRequest::WriteFile(write),
+                                    stream.map(AsFd::as_fd),
+                                )
+                            })
+                            .map(|reply| {
+                                reply.unwrap_or(device_service::Reply::RepositorySavePending)
+                            })
+                        }
                         // A page reads up to hundreds of transcripts, which
                         // must not hold back shutdown or an upgrade, so
                         // reading lets the gate go. Asking an agent starts
@@ -2484,30 +2503,42 @@ fn process_admitted_request(
                     .unwrap_or_else(|p| p.into_inner())
                     .mobile_snapshot_started(client_id, crate::terminal_ipc::MobileWatch::Sessions);
             }
-            let reply = super::agent_execution::process_request(host, authority, operation)
-                .map_err(|error| match error {
-                    crate::agent_execution::AcceptanceError::Invalid(message) => {
-                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
-                    }
-                    crate::agent_execution::AcceptanceError::StoreBusy(message) => {
-                        ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
-                    }
-                    crate::agent_execution::AcceptanceError::UpdateInProgress => {
-                        ProtocolError::new(
-                            ProtocolErrorCode::TerminalUnavailable,
-                            error.to_string(),
-                            true,
-                        )
-                    }
-                    crate::agent_execution::AcceptanceError::MailboxFull(message) => {
-                        ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
-                    }
-                    // Its sentence carries the counts and holders, which the
-                    // CLI reads back out of it.
-                    crate::agent_execution::AcceptanceError::LimitReached(refusal) => {
-                        ProtocolError::new(ProtocolErrorCode::QueueFull, refusal.to_string(), true)
-                    }
-                })?;
+            let peer = matches!(operation, crate::agent_execution::Operation::Hook(_))
+                .then(|| {
+                    host.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .client_peer_pid(client_id)
+                })
+                .flatten();
+            let reply =
+                super::agent_execution::process_request_from_peer(host, authority, operation, peer)
+                    .map_err(|error| match error {
+                        crate::agent_execution::AcceptanceError::Invalid(message) => {
+                            ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                        }
+                        crate::agent_execution::AcceptanceError::StoreBusy(message) => {
+                            ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+                        }
+                        crate::agent_execution::AcceptanceError::UpdateInProgress => {
+                            ProtocolError::new(
+                                ProtocolErrorCode::TerminalUnavailable,
+                                error.to_string(),
+                                true,
+                            )
+                        }
+                        crate::agent_execution::AcceptanceError::MailboxFull(message) => {
+                            ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
+                        }
+                        // Its sentence carries the counts and holders, which the
+                        // CLI reads back out of it.
+                        crate::agent_execution::AcceptanceError::LimitReached(refusal) => {
+                            ProtocolError::new(
+                                ProtocolErrorCode::QueueFull,
+                                refusal.to_string(),
+                                true,
+                            )
+                        }
+                    })?;
             Ok((ServerResponse::Agent(reply), Vec::new(), false))
         }
         ClientRequest::ObserveReviewMonitor { update } => {
@@ -2907,6 +2938,7 @@ fn process_admitted_request(
         | ClientRequest::ChatPrepareResume { .. }
         | ClientRequest::ChatPrepareResumeWithQueue { .. }
         | ClientRequest::ChatPreparePaneResume { .. }
+        | ClientRequest::ChatReplaceLocalDraft { .. }
         | ClientRequest::ChatQueueRecipientScope { .. }
         | ClientRequest::ChatReadExitedQueuePage { .. }
         | ClientRequest::ChatReadExitedQueue { .. }

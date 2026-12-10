@@ -1927,6 +1927,37 @@ pub(super) fn begin_work(
     begin_work_locked(&mut state, chat, handle).unwrap_or_default()
 }
 
+/// Admit new interactive work and exclude an idle close under the same
+/// host lock. A previously admitted delivery never goes through here again.
+pub(super) fn admit_chat_input(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, chat::runtime::Rejection> {
+    use chat::runtime::Rejection;
+    let until = Instant::now() + Duration::from_secs(6);
+    loop {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(completion) = state.retiring_providers.get(&chat).cloned() {
+            drop(state);
+            if completion.wait(until) {
+                continue;
+            }
+            return Err(Rejection::Refused(
+                "The chat is still pausing. Send again when it settles.".into(),
+            ));
+        }
+        if handle.provider_parked() {
+            return Err(Rejection::Refused(
+                chat::failure::PARKED_BEFORE_INPUT.into(),
+            ));
+        }
+        return begin_work_locked(&mut state, chat, handle).ok_or_else(|| {
+            Rejection::Refused("The chat changed before it took this command".into())
+        });
+    }
+}
+
 /// Reserve the attempt before a courier claims messages or admits a compaction.
 /// Retirement checks this count under the same host lock as its close fence.
 pub(super) fn begin_courier_work(
@@ -2663,6 +2694,24 @@ pub(super) fn close_owned(
     Ok(result)
 }
 
+/// [`process_request`] for a connection whose process the kernel named as
+/// `peer`: a provider's hook proves that its provider runs the hook by the
+/// process that asks.
+pub(super) fn process_request_from_peer(
+    host: &SharedHost,
+    authority: Authority,
+    operation: crate::agent_execution::Operation,
+    peer: Option<u32>,
+) -> Result<crate::agent_execution::Reply, crate::agent_execution::AcceptanceError> {
+    match operation {
+        crate::agent_execution::Operation::Hook(hook) => {
+            mailbox::take_for_hook(host, &authority, hook, peer, None)
+                .map(crate::agent_execution::Reply::Hook)
+        }
+        operation => process_request(host, authority, operation),
+    }
+}
+
 /// Preserve typed mailbox capacity, agent concurrency limits and store
 /// contention at the service boundary. Other operations retain their original
 /// validation and String-returning API.
@@ -2800,6 +2849,10 @@ pub(super) fn process(
         Operation::SuspendForUpdate { chat } => {
             suspend_for_update(host, &authority, chat).map(|()| Reply::Requests(Vec::new()))
         }
+        // Only a connection says which process asked; see `process_request_from_peer`.
+        Operation::Hook(hook) => mailbox::take_for_hook(host, &authority, hook, None, None)
+            .map(Reply::Hook)
+            .map_err(|error| error.to_string()),
         Operation::SendMessage(outgoing) => mailbox::send(host, &authority, outgoing)
             .map(Reply::Sent)
             .map_err(|error| error.to_string()),

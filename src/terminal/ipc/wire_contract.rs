@@ -6,10 +6,11 @@ use super::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHOICES_ONLY, CONVERSATION_ISSUES, CONVERSATION_TAKING, ClientEnvelope, DRAFT_MODEL_IN_LAUNCH,
     ENDED_TOOL_STATUS, HISTORY_EXTENTS, INTERNAL_CHANNELS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
-    PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS,
-    QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
-    ServerEnvelope, TERMINAL_LINEAGE_PROTOCOL, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
+    PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
+    PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SCHEDULES,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, ServerEnvelope, TERMINAL_HOOKS, TERMINAL_LINEAGE_PROTOCOL,
+    TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS,
+    WORKTREE_HEAD_COMPARISON,
     failure::{
         ACCOUNT_SWITCH_SOURCE_CLOSED, MANAGED_ACCOUNT_REMOVED, TERMINAL_HANDOFF_SOURCE_CLOSED,
         TYPED_REFUSALS,
@@ -72,6 +73,16 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
     ),
     ("cagents::chat::Snapshot", &["history"], HISTORY_EXTENTS),
     ("cagents::chat::Snapshot", &["schedule"], SCHEDULES),
+    (
+        "cagents::agent::Activity",
+        &["last_scheduled_at"],
+        TERMINAL_SCHEDULED_RUNS,
+    ),
+    (
+        "cagents::chat::Snapshot",
+        &["provider_parked"],
+        PROVIDER_PARKING,
+    ),
     (
         "cagents::chat::Capabilities",
         &["send_queued_now"],
@@ -191,6 +202,16 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
     ("cagents::chat::Snapshot", &["history"], HISTORY_EXTENTS),
     ("cagents::chat::Snapshot", &["schedule"], SCHEDULES),
     (
+        "cagents::agent::Activity",
+        &["last_scheduled_at"],
+        TERMINAL_SCHEDULED_RUNS,
+    ),
+    (
+        "cagents::chat::Snapshot",
+        &["provider_parked"],
+        PROVIDER_PARKING,
+    ),
+    (
         "cagents::chat::Capabilities",
         &["send_queued_now"],
         SEND_QUEUED_NOW,
@@ -219,6 +240,11 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
         "cagents::chat::QueueDelivery",
         "WithAgent",
         QUEUE_WITH_AGENT,
+    ),
+    (
+        "cagents::agent_execution::mailbox::Reach",
+        "Hooked",
+        TERMINAL_HOOKS,
     ),
     ("cagents::agent::ActivityState", "Approval", WAIT_KINDS),
     ("cagents::agent::ActivityState", "Question", WAIT_KINDS),

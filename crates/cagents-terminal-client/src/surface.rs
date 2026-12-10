@@ -1,5 +1,9 @@
+mod input;
+
+pub use input::PendingInput;
+
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -21,6 +25,7 @@ use super::{HostedTerminalHandle, ScrollbackClearUpdates, TerminalCommandRefusal
 #[derive(Clone, Debug)]
 pub struct TerminalSurface {
     handle: HostedTerminalHandle,
+    inputs: Arc<Mutex<input::Queue>>,
     /// Set while a terminal this client just started still has the size it
     /// was spawned with, which nobody chose.
     unsized_spawn: Arc<AtomicBool>,
@@ -124,7 +129,7 @@ impl TerminalSurface {
     }
 
     pub fn input(&self, bytes: impl Into<Vec<u8>>) -> Result<(), TerminalSendError> {
-        self.handle.input(bytes)
+        self.ordered_input(input::Input::Bytes(bytes.into()))
     }
 
     /// Pastes text the way a terminal does: framed as a bracketed paste when
@@ -135,11 +140,11 @@ impl TerminalSurface {
         text: impl Into<String>,
         origin: PasteOrigin,
     ) -> Result<(), TerminalSendError> {
-        self.handle.paste(text, origin)
+        self.ordered_input(input::Input::Paste(text.into(), origin))
     }
 
     pub fn key(&self, key: KeyInput) -> Result<(), TerminalSendError> {
-        self.handle.key(key)
+        self.ordered_input(input::Input::Key(key))
     }
 
     pub fn mouse(&self, mouse: MouseInput) -> Result<(), TerminalSendError> {
@@ -238,6 +243,7 @@ impl From<HostedTerminalHandle> for TerminalSurface {
         Self {
             handle,
             unsized_spawn: Arc::default(),
+            inputs: Arc::default(),
         }
     }
 }

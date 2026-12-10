@@ -6554,10 +6554,7 @@ fn shared_folder_reopen_loads_new_rows_and_keeps_an_adopted_terminal_in_its_fold
         Some(parent.as_path()),
         "adoption files the pane under the Folder that owns it, not the active control"
     );
-    let working = Activity {
-        provider: Provider::Omp,
-        state: ActivityState::Working,
-    };
+    let working = Activity::new(Provider::Omp, ActivityState::Working);
     app.sidebar_state.set_agent_activity(
         card,
         parent_key.project_id,
@@ -6929,6 +6926,103 @@ fn a_model_project_change_resets_only_its_own_backoff() {
         app.sidebar_model.unavailable_projects[0].repository,
         model.projects[0].repository
     );
+}
+
+/// Every window message a task produces that `matches`, in order.
+fn matching_messages(
+    task: Task<Message>,
+    mut matches: impl FnMut(&Message) -> bool,
+) -> Vec<Message> {
+    use cosmic::iced::futures::StreamExt;
+
+    let Some(mut stream) = cosmic::iced::runtime::task::into_stream(task) else {
+        return Vec::new();
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime")
+        .block_on(async move {
+            let mut messages = Vec::new();
+            while let Some(action) = stream.next().await {
+                if let cosmic::iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                    && matches(&message)
+                {
+                    messages.push(message);
+                }
+            }
+            messages
+        })
+}
+
+/// The unavailable row's Try again reads the checkout at once, whatever its
+/// backoff, says so while it does, and the project it loads lands where the
+/// row stood (#6523).
+#[test]
+fn an_unavailable_shared_projects_try_again_reads_it_now_and_keeps_its_place() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let docs = root.join("docs");
+    let web = root.join("web");
+    std::fs::create_dir(&web).unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let mut model = registry(Vec::new());
+    for (ordinal, (repository, name)) in [(&docs, "docs"), (&web, "web")].into_iter().enumerate() {
+        model.projects.push(ModelProject {
+            repository: repository.clone(),
+            name: name.into(),
+            kind: ProjectKind::Folder,
+            ordinal: ordinal as u32 + 1,
+        });
+    }
+    let loads = matching_messages(
+        app.update(Message::WorkspaceModelObserved(connected(model))),
+        |message| matches!(message, Message::RepositoryLoaded { .. }),
+    );
+    assert_eq!(loads.len(), 2);
+    for loaded in loads {
+        drop(app.update(loaded));
+    }
+    let listed = |app: &Cagents| {
+        app.sidebar_model
+            .projects
+            .iter()
+            .map(|project| project.repository.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&app), [web.clone()]);
+    assert_eq!(app.sidebar_model.unavailable_projects[0].repository, docs);
+    assert!(!app.sidebar_model.unavailable_projects[0].reloading);
+
+    std::fs::create_dir(&docs).unwrap();
+    let sequence = app.repository_load_sequence;
+    let retry = app.update(Message::Sidebar(SidebarAction::RetryUnavailableProject(
+        docs.clone(),
+    )));
+    assert_eq!(
+        app.repository_load_sequence,
+        sequence + 1,
+        "Try again does not wait for the backoff"
+    );
+    assert!(app.sidebar_model.unavailable_projects[0].reloading);
+    drop(
+        app.update(Message::Sidebar(SidebarAction::RetryUnavailableProject(
+            docs.clone(),
+        ))),
+    );
+    assert_eq!(
+        app.repository_load_sequence,
+        sequence + 1,
+        "a read in flight is not started twice"
+    );
+    let loaded = first_message(retry).expect("Try again reads the checkout");
+    assert!(matches!(
+        &loaded,
+        Message::RepositoryLoaded { result: Ok(_), .. }
+    ));
+    drop(app.update(loaded));
+    assert!(app.sidebar_model.unavailable_projects.is_empty());
+    assert_eq!(listed(&app), [docs, web], "by path, where the row stood");
 }
 
 #[test]
@@ -10191,6 +10285,38 @@ fn a_partial_project_order_keeps_first_ranks_and_the_settled_sidebar_revision() 
         revision
     );
     assert!(Arc::ptr_eq(&app.durable, &durable));
+}
+
+/// A first move arranges the order the list draws, so an unavailable
+/// project keeps its place in it rather than falling last everywhere (#6523).
+#[test]
+fn a_first_move_keeps_an_unavailable_project_where_it_is_drawn() {
+    let (mut app, ids, model) = app_with_projects(&["alpha", "gamma"]);
+    assert!(app.install_workspace_model_snapshot(model));
+    drop(app.reconcile_workspace_model());
+    app.sidebar_model
+        .unavailable_projects
+        .push(crate::sidebar::UnavailableProject {
+            name: "beta".into(),
+            repository: order_of(&["beta"]).remove(0),
+            reason: "No folder found".into(),
+            reloading: false,
+        });
+    let drawn = app.sidebar_model.listed_repositories();
+    assert!(drawn.contains(&order_of(&["beta"]).remove(0)));
+    let published = intercept_publishes(&mut app);
+    drop(app.update(Message::Sidebar(SidebarAction::ReorderProject {
+        project: ids[1],
+        before: Some(ids[0]),
+    })));
+    assert_eq!(
+        drain(&published),
+        [ModelEdit::ReorderProjects {
+            source: order_of(&["gamma"]).remove(0),
+            before: Some(order_of(&["alpha"]).remove(0)),
+            fallback: drawn,
+        }]
+    );
 }
 
 #[test]

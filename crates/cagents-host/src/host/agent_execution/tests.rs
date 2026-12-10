@@ -213,6 +213,20 @@ while IFS= read -r frame; do
           *) result='{}' ;;
         esac
       fi
+      case "$frame" in
+        # Stay in initialization until the test releases the provider.
+        *'"subtype":"initialize"'*)
+          if [ -e "$HOME/../hold-initialize" ]; then
+            while [ ! -e "$HOME/../initialize-release" ]; do sleep 0.01; done
+          fi
+          ;;
+        # Report the context usage a test supplies.
+        *'"subtype":"get_context_usage"'*)
+          if [ -e "$HOME/../context-usage" ]; then
+            result=$(cat "$HOME/../context-usage")
+          fi
+          ;;
+      esac
       printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$result"
       ;;
     *'"type":"control_response"'*)
@@ -1189,19 +1203,11 @@ fn automatic_cleanup_is_exact_run_fenced_and_confirms_provider_retirement() {
     let (host, request, path) = fixture();
     // Observe consumption of the actual refresh response, not just command
     // admission: pending transport must still refuse an idle close.
-    let provider = path.parent().unwrap().join("bin/claude");
-    let script = std::fs::read_to_string(&provider).unwrap();
-    let original = r#"      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$confirmed""#;
-    let refreshed = r#"      case "$frame" in
-        *'"subtype":"get_context_usage"'*)
-          printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"totalTokens":424242,"maxTokens":1000000}}}\n' "$id"
-          ;;
-        *)
-          printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$confirmed"
-          ;;
-      esac"#;
-    assert_eq!(script.matches(original).count(), 1);
-    std::fs::write(provider, script.replace(original, refreshed)).unwrap();
+    std::fs::write(
+        path.parent().unwrap().join("context-usage"),
+        r#"{"totalTokens":424242,"maxTokens":1000000}"#,
+    )
+    .unwrap();
     let automation = automation_fixture(&host, &request);
     let accepted = claim_fixture(&host, &automation);
     dispatch_accepted(&host, accepted.clone()).unwrap();
@@ -1344,23 +1350,10 @@ done
     );
 }
 
-/// A provider can take seconds to start after its run is accepted. Its owner
-/// interrupting then withdraws the prompt, since the provider has no turn to
-/// interrupt, and the agent stays usable.
-/// Holds the fixture provider in initialization until the test creates
+/// Marks the fixture provider to hold initialization until the test creates
 /// `initialize-release` beside its home.
 fn hold_provider_initialization(root: &Path) {
-    let provider = root.join("bin/claude");
-    let script = std::fs::read_to_string(&provider).unwrap();
-    let original = r#"      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$confirmed""#;
-    let held = r#"      case "$frame" in
-        *'"subtype":"initialize"'*)
-          while [ ! -e "$HOME/../initialize-release" ]; do sleep 0.01; done
-          ;;
-      esac
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$confirmed""#;
-    assert_eq!(script.matches(original).count(), 1);
-    std::fs::write(&provider, script.replace(original, held)).unwrap();
+    std::fs::write(root.join("hold-initialize"), "").unwrap();
 }
 
 /// Waits until the run's dispatcher has bound its provider and released the
@@ -1540,6 +1533,9 @@ fn stopping_a_starting_agent_from_its_chat_withdraws_its_prompt() {
     );
 }
 
+/// A provider can take seconds to start after its run is accepted. Its owner
+/// interrupting then withdraws the prompt, since the provider has no turn to
+/// interrupt, and the agent stays usable.
 #[test]
 fn interrupting_a_run_whose_provider_is_starting_withdraws_its_prompt() {
     if isolated("interrupting_a_run_whose_provider_is_starting_withdraws_its_prompt").is_some() {
@@ -3361,7 +3357,7 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
         let accepted = submit(&host, &Authority::default(), request).unwrap();
         let run = settled(&host, accepted.run.id);
         assert_eq!(run.state, State::Succeeded, "{run:?}");
-        resume::confirmed_conversation(&host, &path, &accepted);
+        resume::show_in_a_channel(&host, &path, &accepted);
         let control_gate = host.lock().unwrap().control_gate.clone();
         let control = control_gate.exclusive();
         let capability = host
@@ -8008,7 +8004,7 @@ fn console_keeps_a_label_that_reads_like_a_part_mark() {
 }
 
 /// Waits for `condition`, failing with `reason` after a few seconds.
-fn eventually(mut condition: impl FnMut() -> bool, reason: &str) {
+pub(in crate::host) fn eventually(mut condition: impl FnMut() -> bool, reason: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !condition() {
         assert!(Instant::now() < deadline, "{reason}");

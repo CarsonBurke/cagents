@@ -156,6 +156,102 @@ pub(super) fn validate_known_allocation(
     Ok(())
 }
 
+const FRESH_CHANGED: &str =
+    "This pane changed before a new conversation could start. Nothing was changed; try again.";
+const FRESH_CLOSED: &str = "This pane was closed in another window, so it cannot start a new \
+     conversation. Its conversation stays in History.";
+const FRESH_RUNNING: &str =
+    "This conversation is still starting or running. Stop it before starting a new one.";
+
+fn fresh_changed() -> ProtocolError {
+    ProtocolError::new(ProtocolErrorCode::ViewConflict, FRESH_CHANGED, true)
+}
+
+/// Record Start a new conversation in an unpublished pane before the window
+/// offers the new draft. A resume that already owns work keeps the pane; one
+/// prepared but not started, or prepared later, can no longer claim it.
+pub(super) fn replace_local_draft(
+    host: &SharedHost,
+    identity: uuid::Uuid,
+    card: CardId,
+    source: &Session,
+) -> Result<TerminalId, ProtocolError> {
+    let mut draft = source.fresh_start().ok_or_else(fresh_changed)?;
+    let writer = crate::host::workspace::writer(host)?;
+    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let target = registry.pane_chat_start_view(card).map_err(unavailable)?;
+    if target.retired {
+        return Err(error(FRESH_CLOSED));
+    }
+    if target.view.is_some()
+        || (identity != crate::workspace_model::NO_REGISTRY && identity != target.identity)
+    {
+        return Err(fresh_changed());
+    }
+    let binding = registry.pane_chat_start(card).map_err(unavailable)?;
+    if let Some(replacement) = registry
+        .local_chat_replacement(source.id)
+        .map_err(unavailable)?
+    {
+        // A lost reply can be replayed while that draft is still current.
+        // A later send or replacement cannot be undone.
+        draft.id = replacement;
+        return if binding.is_some_and(|binding| {
+            binding.current == replacement && binding.candidate.as_ref() == Some(&draft)
+        }) {
+            Ok(replacement)
+        } else {
+            Err(fresh_changed())
+        };
+    }
+    // A conversation History reopened into this pane can still be recorded
+    // for the pane it left, whose binding this pane does not judge.
+    if registry
+        .pane_chat_allocation_pane(source.id)
+        .map_err(unavailable)?
+        == Some(card)
+    {
+        let pane_current = binding
+            .as_ref()
+            .map(|binding| binding.current)
+            .filter(|current| !current.as_uuid().is_nil());
+        // A prepared resume of the source may hold the pane. Anything else
+        // means the pane moved on to an unrelated conversation.
+        if let Some(current) = pane_current.filter(|current| *current != source.id) {
+            use crate::agent_execution::Lineage;
+            let lineage = registry
+                .session_lineage(source.id)
+                .map_err(unavailable)?
+                .unwrap_or(Lineage(source.id));
+            if registry.session_lineage(current).map_err(unavailable)? != Some(lineage) {
+                return Err(fresh_changed());
+            }
+        }
+    }
+    if crate::host::model::in_succession(source.id)
+        || host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_live(&source.id)
+        || has_native_owner(source)?
+        || binding
+            .as_ref()
+            .map(|binding| binding_owns_work(host, &registry, card, binding, None))
+            .transpose()?
+            .unwrap_or(false)
+    {
+        return Err(error(FRESH_RUNNING));
+    }
+    draft.id = TerminalId::new();
+    if !registry
+        .replace_local_chat_draft(card, binding.as_ref(), source.id, &draft)
+        .map_err(unavailable)?
+    {
+        return Err(fresh_changed());
+    }
+    Ok(draft.id)
+}
+
 pub(super) fn reject_stale_prepared_resume(
     host: &SharedHost,
     source: TerminalId,
@@ -2227,6 +2323,242 @@ for line in sys.stdin:
             .unwrap();
             close_omp_fixture(&fixture.host, &resumed);
         }
+    }
+
+    #[test]
+    fn a_local_fresh_draft_fences_a_resume_prepared_before_it() {
+        local_fresh_draft_replay(true);
+    }
+
+    #[test]
+    fn a_local_fresh_draft_refuses_a_resume_prepared_after_it() {
+        local_fresh_draft_replay(false);
+    }
+
+    /// Start a new conversation in an unpublished pane, before or after the
+    /// pane prepares a resume of its stopped conversation (#6413).
+    fn local_fresh_draft_replay(prepare_first: bool) {
+        let fixture = Fixture::new();
+        let mut local = fixture.request.clone();
+        local.card = CardId::new();
+        local.allow_local = true;
+        local.source.launch.recipe.program = omp_fixture(fixture._directory.path());
+        let mut stopped = fixture.candidate();
+        stopped.launch.recipe = local.source.launch.recipe.clone();
+        drop(Reservation::new(&fixture.host, &local, &stopped).unwrap());
+        stopped.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        let mut proof = fixture.host.lock().unwrap().proof().clone();
+        proof.boot_id = BootId::new("previous-boot");
+        stopped.proof = Some(proof);
+        let origin = crate::terminal_ipc::PaneResumeOrigin {
+            registry: local.registry,
+            card: local.card,
+            source: stopped.clone(),
+        };
+        let process = |request| super::super::process(&fixture.host, 2, request);
+        let prepare_in_pane = |with_queue| {
+            process(ClientRequest::ChatPreparePaneResume {
+                origin: Box::new(origin.clone()),
+                source: stopped.clone(),
+                with_queue,
+            })
+        };
+        let replace = ClientRequest::ChatReplaceLocalDraft {
+            registry: local.registry,
+            card: local.card,
+            source: stopped.clone(),
+        };
+
+        let prepared = prepare_first.then(|| {
+            let Ok(ServerResponse::ChatResumePrepared { session }) = prepare_in_pane(false) else {
+                panic!("the pane should prepare its own conversation");
+            };
+            assert_eq!(binding(&fixture.host, local.card).current, session.id);
+            // A resume that already owns capacity keeps the pane.
+            let capacity = capacity::Reservation::new(&fixture.host, &session)
+                .unwrap()
+                .unwrap();
+            assert_eq!(process(replace.clone()).unwrap_err().message, FRESH_RUNNING);
+            drop(capacity);
+            session
+        });
+        let Ok(ServerResponse::ChatLocalDraftReplaced(draft)) = process(replace.clone()) else {
+            panic!("expected a new local draft");
+        };
+        assert_ne!(draft, stopped.id);
+        assert_eq!(binding(&fixture.host, local.card).current, draft);
+        let reopened = Registry::at(&fixture._directory.path().join("model.sqlite3")).unwrap();
+        assert_eq!(
+            reopened.local_chat_replacement(stopped.id).unwrap(),
+            Some(draft)
+        );
+        assert!(
+            matches!(process(replace), Ok(ServerResponse::ChatLocalDraftReplaced(id)) if id == draft),
+            "a lost reply can be replayed"
+        );
+
+        if let Some(prepared) = prepared {
+            assert_eq!(
+                start_omp_fixture(&fixture.host, prepared)
+                    .unwrap_err()
+                    .message,
+                REPLACED
+            );
+        }
+        assert!(
+            prepare_in_pane(false)
+                .unwrap_err()
+                .message
+                .contains("pane moved on")
+        );
+        assert!(matches!(
+            prepare_in_pane(true),
+            Ok(ServerResponse::ChatResumePreparedWithQueue { prepared: Err(ref error), queued: None, .. })
+                if error.message.contains("pane moved on")
+        ));
+        assert_eq!(binding(&fixture.host, local.card).current, draft);
+
+        let first_send = |source: Session| ClientRequest::ChatStartInPane {
+            pane: PaneChatStart {
+                source,
+                ..local.clone()
+            },
+            session: Session {
+                id: TerminalId::new(),
+                ..stopped.fresh_start().unwrap()
+            },
+            execution_environment: Default::default(),
+        };
+        // A copy of the pane's first draft still cannot start there.
+        assert_eq!(
+            process(first_send(local.source.clone()))
+                .unwrap_err()
+                .message,
+            PANE_CHANGED
+        );
+        assert!(!fixture._directory.path().join("launches").exists());
+
+        // History reopens the conversation outside the pane.
+        let history = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+        assert_eq!(binding(&fixture.host, local.card).current, draft);
+        let history = start_omp_fixture(&fixture.host, history).unwrap();
+        let history_launched = omp_fixture_launched(&fixture, &history);
+        let fresh = process(first_send(Session {
+            id: draft,
+            ..stopped.fresh_start().unwrap()
+        }));
+        close_omp_fixture(&fixture.host, &history);
+        let ServerResponse::ChatAttached { session: fresh, .. } = fresh.unwrap() else {
+            panic!("the new draft's first send should attach beside History");
+        };
+        close_omp_fixture(&fixture.host, &fresh);
+        assert!(history_launched);
+        assert_eq!(history.launch.session_id, stopped.launch.session_id);
+        assert_eq!(binding(&fixture.host, local.card).current, fresh.id);
+    }
+
+    /// History can reopen a conversation into a new private pane while it is
+    /// still recorded for the pane it left. That pane resumes it outside, and
+    /// Start a new conversation there fences it as for the pane's own.
+    #[test]
+    fn a_private_pane_showing_a_conversation_recorded_elsewhere_resumes_and_replaces_it() {
+        let fixture = Fixture::new();
+        let mut left = fixture.request.clone();
+        left.card = CardId::new();
+        left.allow_local = true;
+        let mut stopped = fixture.candidate();
+        drop(Reservation::new(&fixture.host, &left, &stopped).unwrap());
+        stopped.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        stopped.launch.recipe.program = omp_fixture(fixture._directory.path());
+        let mut proof = fixture.host.lock().unwrap().proof().clone();
+        proof.boot_id = BootId::new("previous-boot");
+        stopped.proof = Some(proof);
+        let shown = CardId::new();
+        let origin = crate::terminal_ipc::PaneResumeOrigin {
+            registry: left.registry,
+            card: shown,
+            source: stopped.clone(),
+        };
+        let process = |request| super::super::process(&fixture.host, 2, request);
+        let prepare_in_pane = || {
+            process(ClientRequest::ChatPreparePaneResume {
+                origin: Box::new(origin.clone()),
+                source: stopped.clone(),
+                with_queue: false,
+            })
+        };
+
+        let Ok(ServerResponse::ChatResumePrepared { .. }) = prepare_in_pane() else {
+            panic!("the pane showing the conversation should resume it outside");
+        };
+        assert_eq!(binding(&fixture.host, left.card).current, stopped.id);
+        let Ok(ServerResponse::ChatLocalDraftReplaced(draft)) =
+            process(ClientRequest::ChatReplaceLocalDraft {
+                registry: left.registry,
+                card: shown,
+                source: stopped.clone(),
+            })
+        else {
+            panic!("expected a new draft in the pane showing the conversation");
+        };
+        assert_eq!(binding(&fixture.host, shown).current, draft);
+        assert!(
+            prepare_in_pane()
+                .unwrap_err()
+                .message
+                .contains("pane moved on")
+        );
+        // History still reopens it, without claiming either pane.
+        let history = prepare_omp_resume(&fixture.host, &stopped).unwrap();
+        assert_ne!(history.id, stopped.id);
+        assert_eq!(binding(&fixture.host, left.card).current, stopped.id);
+        assert_eq!(binding(&fixture.host, shown).current, draft);
+    }
+
+    /// A pane closed elsewhere and kept in this window has no claim left, so
+    /// its Resume reopens the conversation outside it rather than failing.
+    #[test]
+    fn a_resume_from_a_retired_pane_reopens_outside_it() {
+        let fixture = Fixture::new();
+        let stopped = stopped_omp_pane(&fixture);
+        let model = fixture.model();
+        crate::host::workspace::edit(&fixture.host, 1, remove_saved_pane(&fixture, &model))
+            .unwrap();
+        let origin = crate::terminal_ipc::PaneResumeOrigin {
+            registry: fixture.request.registry,
+            card: fixture.request.card,
+            source: stopped.clone(),
+        };
+        let Ok(ServerResponse::ChatResumePrepared { session }) = super::super::process(
+            &fixture.host,
+            2,
+            ClientRequest::ChatPreparePaneResume {
+                origin: Box::new(origin),
+                source: stopped.clone(),
+                with_queue: false,
+            },
+        ) else {
+            panic!("a retired pane's Resume should reopen the conversation");
+        };
+        assert_eq!(session.launch.session_id, stopped.launch.session_id);
+        let placement = crate::host::workspace::writer(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .chat_placement(session.id);
+        assert!(placement.unwrap().panes.is_empty());
+        // Nor can a window that kept the pane start a new conversation there.
+        let refusal = super::super::process(
+            &fixture.host,
+            2,
+            ClientRequest::ChatReplaceLocalDraft {
+                registry: fixture.request.registry,
+                card: fixture.request.card,
+                source: stopped,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(refusal.message, FRESH_CLOSED);
     }
 
     #[test]

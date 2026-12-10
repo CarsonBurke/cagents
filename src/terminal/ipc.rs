@@ -518,7 +518,18 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// conversation named; see `CONVERSATION_ISSUES`.
 /// Version 290 appends `Snapshot::schedule`, what the provider will run in a
 /// chat by itself; see `SCHEDULES`.
-pub const PROTOCOL_VERSION: u16 = 290;
+/// Version 291 appends `ChatReplaceLocalDraft`, which records Start a new
+/// conversation in an unpublished pane, and lets `ChatPreparePaneResume`
+/// name such a pane.
+/// Version 292 appends `Reach::Hooked`, restated for older clients, and the
+/// `Hook` agent operation a provider's hook in a terminal makes; see
+/// `TERMINAL_HOOKS`.
+/// Version 293 appends whether an idle conversation's provider was parked.
+/// Version 294 appends `ServerMessage::ChatSchedule`, which tells every
+/// subscriber of a chat, shown or not, what the provider will run in it by
+/// itself, so its sidebar row can say it is not finished.
+/// Version 295 appends the terminal agent's last scheduled run time.
+pub const PROTOCOL_VERSION: u16 = 295;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.
@@ -570,14 +581,16 @@ pub use peer_encoding::{
     ACP_REASONING_OBSERVATIONS, ANTIGRAVITY_AND_MUSE, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHOICES_ONLY, CONVERSATION_ISSUES, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH,
     ENDED_TOOL_STATUS, HISTORY_EXTENTS, INTERNAL_CHANNELS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
-    PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PULL_REQUEST_READS,
-    QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
-    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
-    WithoutTrailing, before_acp_reasoning_observations, before_browser_agents, before_choices_only,
+    PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
+    PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SCHEDULES,
+    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT,
+    WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
+    before_acp_reasoning_observations, before_browser_agents, before_choices_only,
     before_conversation_issues, before_conversation_taking, before_history_extents,
-    before_project_order, before_pull_request_reads, before_queue_holds, before_resumed_pane_moves,
-    before_schedules, before_send_queued_now, before_side_questions,
-    before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
+    before_project_order, before_provider_parking, before_pull_request_reads, before_queue_holds,
+    before_resumed_pane_moves, before_schedules, before_send_queued_now, before_side_questions,
+    before_terminal_scheduled_runs, before_worktree_head_comparison, decoding_before,
+    decoding_from, encoding_before, encoding_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -1221,12 +1234,20 @@ pub enum ClientRequest {
         authority: crate::agent_execution::Authority,
         operation: crate::permission_review::Request,
     },
-    /// Prepare a resume only while its exact source still owns the shared
-    /// pane. History reopening uses the unscoped requests above.
+    /// Prepare a resume only while its exact source still owns the pane.
+    /// History reopening uses the unscoped requests above.
     ChatPreparePaneResume {
         origin: Box<PaneResumeOrigin>,
         source: crate::chat::Session,
         with_queue: bool,
+    },
+    /// Start a new conversation in an unpublished pane that shows the stopped
+    /// `source`. The reply names the new draft; the source can then reopen
+    /// only from History, outside this pane.
+    ChatReplaceLocalDraft {
+        registry: uuid::Uuid,
+        card: CardId,
+        source: crate::chat::Session,
     },
 }
 
@@ -1617,6 +1638,17 @@ pub enum ServerMessage {
     CommandRunConfirmation {
         run: Box<crate::commands::RunSummary>,
     },
+    /// What the provider will run in a native chat by itself, as its
+    /// [`crate::chat::Schedule::outline`], so a surface that does not show
+    /// the conversation can still say it is not finished. Delivered to every
+    /// subscriber whatever its visibility, whenever it changes; a subscriber
+    /// starts from its attachment snapshot's. `generation` is the snapshot
+    /// generation it was sampled at, so a receiver keeps the latest.
+    ChatSchedule {
+        chat_id: TerminalId,
+        generation: u64,
+        schedule: crate::chat::Schedule,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1829,6 +1861,7 @@ pub enum ServerResponse {
     Command(crate::commands::Response),
     Candidates(Box<crate::candidates::Response>),
     PermissionReviewer(crate::permission_review::Response),
+    ChatLocalDraftReplaced(TerminalId),
 }
 
 /// Part of the immutable inventory captured by the first ChatList request.

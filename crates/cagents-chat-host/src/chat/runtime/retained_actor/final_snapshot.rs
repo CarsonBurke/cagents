@@ -9,6 +9,13 @@ use crate::{
     model::HostSessionProof,
 };
 use serde::{Deserialize, Serialize};
+mod storage;
+pub use storage::{collect as collect_storage, start as start_storage};
+
+pub fn export_for_downgrade() -> Result<(), String> {
+    let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
+    storage::export(&boot)
+}
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     io::{Read, Write},
@@ -173,17 +180,18 @@ pub(super) fn save(
     } else {
         path.with_extension("final-spared")
     };
-    save_at(&path, &bytes)
+    storage::publish(&path, proof, &bytes)
 }
-/// Publishes a complete receipt by rename, without fsync. Receipts live in the
-/// runtime directory beside the boot-bound holder records that validate them,
-/// so only readers in the same boot exist, and the page cache serves those
-/// across any daemon crash or upgrade. The helper publishes from its single
-/// request loop, where an fsync can take seconds on a disk-backed runtime
-/// directory and expire the `close` or `retire` request (#2180).
-fn save_at(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+
+fn save_at(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    save_with_prefix(path, bytes, ".actor-final-")
+}
+
+/// Atomic within a boot. No reader survives reboot, and fsync on a close or
+/// retire request can outlast its deadline (#2180).
+fn save_with_prefix(path: &Path, bytes: &[u8], prefix: &str) -> Result<(), String> {
     let parent = path.parent().ok_or("Missing final snapshot directory")?;
-    let temporary = parent.join(format!(".actor-final-{}", uuid::Uuid::new_v4()));
+    let temporary = parent.join(format!("{prefix}{}", uuid::Uuid::new_v4()));
     let result = (|| {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
@@ -291,9 +299,16 @@ fn read_receipt(record: &Record) -> Result<Receipt, String> {
         .ok_or_else(|| "The helper has not published its final retained snapshot".into())
 }
 fn read_receipt_if_published(record: &Record) -> Result<Option<Receipt>, String> {
-    let Some((file, _)) = open_publication(&path(record)?, "final-spared")? else {
-        return Ok(None);
-    };
+    storage::open(record)?
+        .map(|(file, _)| read_publication(file))
+        .transpose()
+}
+
+fn read_publication(file: std::fs::File) -> Result<Receipt, String> {
+    serde_json::from_slice(&receipt_bytes(file)?).map_err(|error| error.to_string())
+}
+
+fn receipt_bytes(file: std::fs::File) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     file.take((MAX_FRAME + 1) as u64)
         .read_to_end(&mut bytes)
@@ -301,8 +316,7 @@ fn read_receipt_if_published(record: &Record) -> Result<Option<Receipt>, String>
     if bytes.len() > MAX_FRAME {
         return Err("Final retained snapshot is oversized".into());
     }
-    let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    Ok(Some(receipt))
+    Ok(bytes)
 }
 /// Older helpers and daemons only see the exact receipt filenames.
 fn open_publication(
@@ -670,14 +684,13 @@ fn compact(receipt: &mut Receipt) -> bool {
 /// Shrinks the final receipt of an actor whose retirement is verified to
 /// what its proof readers use, and returns how many bytes that released.
 ///
-/// The receipts live in the RAM-backed runtime directory until reboot because
-/// a resume later in the same boot still authenticates the retirement through
-/// them. The caller must already hold the actor's committed retirement; an
-/// actor that is running, unproved or still pending keeps its full receipt.
-/// The rewrite is an atomic rename, so a concurrent reader sees either the full
-/// or the reduced receipt and both validate identically.
+/// The proof remains available for same-boot resume. The caller must hold
+/// the committed retirement, and the rewrite is atomic for concurrent readers.
 pub(super) fn compact_retired(record: &Record, current: &HostSessionProof) -> Result<u64, String> {
-    if read_receipt(record)?.compacted
+    let Some((file, _)) = storage::open(record)? else {
+        return Ok(0);
+    };
+    if read_publication(file)?.compacted
         || !matches!(
             inspect_retirement(record, current)?,
             RetirementInspection::Verified(_)
@@ -685,18 +698,17 @@ pub(super) fn compact_retired(record: &Record, current: &HostSessionProof) -> Re
     {
         return Ok(0);
     }
-    let Some((_, path)) = open_publication(&path(record)?, "final-spared")? else {
+    let _gate = storage::edit(&path(record)?)?;
+    let Some((file, path)) = storage::open(record)? else {
         return Ok(0);
     };
-    let mut receipt = read_receipt(record)?;
+    let before = file.metadata().map_err(|error| error.to_string())?.len();
+    let mut receipt = read_publication(file)?;
     if !compact(&mut receipt) {
         return Ok(0);
     }
-    let before = std::fs::symlink_metadata(&path)
-        .map_err(|error| error.to_string())?
-        .len();
     let bytes = serde_json::to_vec(&receipt).map_err(|error| error.to_string())?;
-    save_at(&path, &bytes)?;
+    storage::save(&path, &bytes)?;
     Ok(before.saturating_sub(bytes.len() as u64))
 }
 
@@ -708,6 +720,8 @@ pub(super) fn compact_retired(record: &Record, current: &HostSessionProof) -> Re
 /// committed retirement and know that no saved pane names its allocation.
 pub(super) fn remove_retired(record: &Record, current: &HostSessionProof) -> Result<u64, String> {
     let final_receipt = path(record)?;
+    let _gate = storage::edit(&final_receipt)?;
+    let disk = storage::disk_path(record, &final_receipt)?;
     let retirement = retirement_path(record)?;
     let retirements = [
         retirement.clone(),
@@ -736,11 +750,15 @@ pub(super) fn remove_retired(record: &Record, current: &HostSessionProof) -> Res
         return Err("Retained receipts are removed only after the actor ended".into());
     }
     let mut released = 0u64;
-    for candidate in retirements.into_iter().chain([
-        recovery_path(record)?,
-        final_receipt.with_extension("final-spared"),
-        final_receipt,
-    ]) {
+    for candidate in retirements
+        .into_iter()
+        .chain([recovery_path(record)?])
+        .chain(
+            disk.into_iter()
+                .flat_map(|path| [path.with_extension("final-spared"), path]),
+        )
+        .chain([final_receipt.with_extension("final-spared"), final_receipt])
+    {
         if let Some(size) = published_size(&candidate)? {
             match std::fs::remove_file(&candidate) {
                 Ok(()) => released = released.saturating_add(size),
@@ -902,11 +920,26 @@ pub mod fixture {
             assert!(compact_retired(&identity.record, proof).unwrap() > 0);
         }
         Actor {
-            final_receipt: path(&identity.record).unwrap(),
+            final_receipt: storage::open(&identity.record).unwrap().unwrap().1,
             retirement_receipt: retirement_path(&identity.record).unwrap(),
             record: identity.record,
             source,
         }
+    }
+
+    pub fn recover_lost_close(
+        instance: uuid::Uuid,
+        actor: &Actor,
+        proof: &HostSessionProof,
+    ) -> Result<Snapshot, String> {
+        let identity = ActorIdentity {
+            instance,
+            record: actor.record.clone(),
+        };
+        if !close_proved(&identity, proof, &actor.source)? {
+            return Err("Final publication is missing".into());
+        }
+        read(&identity, proof, &actor.source)
     }
 
     /// Whether the final receipt at `path` was compacted.

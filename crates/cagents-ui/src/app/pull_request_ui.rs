@@ -190,6 +190,15 @@ impl State {
         super::projection_oracle::sorted_entries(&self.conversations)
     }
 
+    /// Holds every inspector's pull request states to what their reads still
+    /// vouch for at `now`, and returns when time alone next changes that.
+    pub(super) fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
+        self.conversations
+            .values_mut()
+            .filter_map(|state| state.hold_pull_requests(now))
+            .min()
+    }
+
     fn conversation(&self, card: CardId) -> Option<&conversation::State> {
         self.conversations.get(&card)
     }

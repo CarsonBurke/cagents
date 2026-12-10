@@ -33,6 +33,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "linux")]
+mod codex_helpers;
+
 const ARGUMENT: &str = "--cagents-native-holder";
 const PROTOCOL: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1525,6 +1528,15 @@ impl Residence {
                         self.child
                             .decide_detached(detached, &server)
                             .map_err(|error| error.to_string())?;
+                        #[cfg(target_os = "linux")]
+                        if detached == DetachedWork::Spare
+                            && let Some(server) = self.recovery.server_process.as_ref()
+                        {
+                            let repls = codex_helpers::node_repls(server);
+                            if let Err(error) = self.child.spare_with_provider(&repls) {
+                                tracing::debug!(%error, "could not pin Codex's bundled MCP helpers");
+                            }
+                        }
                     }
                     self.release()
                 })();
@@ -4332,6 +4344,108 @@ exec /bin/sleep 60
         for process in [detached, left] {
             unsafe { libc::kill(process.pid, libc::SIGKILL) };
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sparing_close_reaps_the_bundled_codex_repl_but_spares_a_user_command() {
+        const STAGE: &str = "CAGENTS_NATIVE_HOLDER_REPL_TEST";
+        if std::env::var_os(STAGE).is_none() {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let name = std::thread::current().name().unwrap().to_owned();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"])
+                .env(STAGE, "1")
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env("XDG_DATA_HOME", directory.path().join("data"))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        let workspace = tempfile::tempdir_in("/var/tmp").unwrap();
+        let repl = workspace.path().join("cua_node/bin/node_repl");
+        std::fs::create_dir_all(repl.parent().unwrap()).unwrap();
+        std::fs::copy("/usr/bin/sleep", &repl).unwrap();
+        let mut source = super::super::tests::recovery().source;
+        let boot = crate::daemon::read_boot_id().unwrap();
+        source.proof.as_mut().unwrap().boot_id = boot.clone();
+        let listener = source.owned_codex_listener.as_mut().unwrap();
+        listener.allocator.boot_id = boot;
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            transport: TransportSpec::OwnedUnixWebSocket {
+                socket: listener.socket.clone(),
+            },
+            program: "/usr/bin/python3".into(),
+            arguments: vec![
+                "-c".into(),
+                r#"
+import pathlib, subprocess, time
+program = 'cua_node/bin/node_repl'
+helper = subprocess.Popen([program, '20'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, process_group=0)
+command = subprocess.Popen([program, '20'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+pathlib.Path('children.pending').write_text(f'{helper.pid} {command.pid}')
+pathlib.Path('children.pending').rename('children')
+time.sleep(20)
+"#.into(),
+            ],
+            working_directory: workspace.path().into(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let _lease =
+            crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
+        let mut holder = spawn(spec, source).unwrap();
+        let server = holder.identity.record.root.clone();
+        holder
+            .confirm(
+                uuid::Uuid::new_v4().to_string(),
+                super::super::tests::server_identity(),
+                server.clone(),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let children = loop {
+            if let Ok(children) = std::fs::read_to_string(workspace.path().join("children")) {
+                break children;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the provider did not start its children"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut children = children
+            .split_whitespace()
+            .map(|pid| Process::read(pid.parse().unwrap()).unwrap());
+        let helper = children.next().unwrap();
+        let command = children.next().unwrap();
+        struct EndCommand(crate::pinned_process::PinnedProcess);
+        impl Drop for EndCommand {
+            fn drop(&mut self) {
+                let _ = self.0.signal(libc::SIGKILL);
+            }
+        }
+        let command = EndCommand(pin_provider_process(&command).unwrap());
+        assert_eq!(
+            codex_helpers::node_repls(&server).as_slice(),
+            std::slice::from_ref(&helper)
+        );
+
+        holder.close_inner(false, DetachedWork::Spare).unwrap();
+        assert!(server.reaped());
+        assert!(helper.reaped());
+        assert!(!command.0.exited().unwrap());
     }
 
     #[cfg(target_os = "linux")] // Beneath a private subreaper, which only Linux has.
