@@ -2682,6 +2682,7 @@ fn codex_cost_estimate_keeps_active_turn_tariff_through_model_and_fast_changes()
 
 fn adapter() -> Codex {
     Codex {
+        idle_retirement: IdleRetirement::default(),
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
         usage: None,
@@ -10895,17 +10896,10 @@ fn closing_an_idle_unread_child_does_not_mark_it_stopped() {
 
 #[test]
 fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_settings() {
-    let mut codex = Codex {
-        thread: Some("parent".into()),
-        direct_input: true,
-        queue_available: true,
-        idle_retirement: IdleRetirement {
-            launch_approval: json!("on-request"),
-            launch_sandbox: json!({"type":"readOnly"}),
-            ..IdleRetirement::default()
-        },
-        ..Codex::default()
-    };
+    let mut codex = adapter();
+    codex.thread = Some("parent".into());
+    codex.idle_retirement.launch_approval = json!("on-request");
+    codex.idle_retirement.launch_sandbox = json!({"type":"readOnly"});
     assert!(!codex.can_reopen_after_idle_retirement());
     let inspect = codex.inspect_idle_retirement().unwrap().unwrap();
     let request = &inspect.writes[0];
