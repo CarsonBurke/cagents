@@ -139,11 +139,10 @@ fn strips(db: &rusqlite::Connection) -> Result<Vec<(PathBuf, PathBuf)>, String> 
              UNION
              SELECT json_extract(a.record, '$.placement.Worktree.repository'),
                     json_extract(a.record, '$.placement.Worktree.path')
-               FROM agents a
+               FROM live_agents a
                  JOIN projects p
                    ON p.repository = json_extract(a.record, '$.placement.Worktree.repository')
-              WHERE a.closed = 0
-                AND json_type(a.record, '$.placement.Worktree') = 'object'
+              WHERE json_type(a.record, '$.placement.Worktree') = 'object'
              ORDER BY 1, 2",
         )
         .map_err(|error| error.to_string())?;
@@ -279,9 +278,8 @@ fn place_agents(
     let (repository, path) = (repository_key(repository)?, repository_key(path)?);
     let placed: Vec<String> = transaction
         .prepare(
-            "SELECT id FROM agents
-              WHERE closed = 0
-                AND json_extract(record, '$.placement.Worktree.repository') = ?1
+            "SELECT id FROM live_agents
+              WHERE json_extract(record, '$.placement.Worktree.repository') = ?1
                 AND json_extract(record, '$.placement.Worktree.path') = ?2",
         )
         .and_then(|mut statement| {

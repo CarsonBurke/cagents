@@ -1449,6 +1449,9 @@ fn descriptor_in(
     id: TerminalId,
     agent: Option<&Agent>,
 ) -> Result<Option<Session>, String> {
+    if agent.is_none() && store.archived_automation_session(id)? {
+        return Ok(None);
+    }
     let reader = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         match state.chats.get(&id) {

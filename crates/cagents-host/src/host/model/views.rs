@@ -345,7 +345,7 @@ fn pane_agent(
         _ => return Ok(None),
     };
     db.query_row(
-        "SELECT record FROM agents WHERE closed=0 AND session_id=?1",
+        "SELECT record FROM live_agents WHERE session_id=?1",
         [session.to_string()],
         |row| row.get::<_, String>(0),
     )
@@ -1743,9 +1743,9 @@ fn withdraw_reused_automation_pane(
     }
     let record: Option<String> = db
         .prepare_cached(
-            "SELECT a.record FROM agents a
+            "SELECT a.record FROM live_agents a
              JOIN automations d ON d.id=json_extract(a.origin,'$.Automation.id')
-             WHERE a.id=?1 AND a.closed=0 AND d.deleted_ms IS NULL
+             WHERE a.id=?1 AND d.deleted_ms IS NULL
                AND json_extract(d.record,'$.reuse_agent')=a.id",
         )
         .and_then(|mut query| {

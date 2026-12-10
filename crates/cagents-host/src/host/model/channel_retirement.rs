@@ -77,7 +77,7 @@ fn holds_detached_agent_in(
     closed_panes: &[CardId],
 ) -> Result<bool, String> {
     let mut statement = tx
-        .prepare_cached("SELECT record FROM agents WHERE closed=0 AND instr(record, ?1) > 0")
+        .prepare_cached("SELECT record FROM live_agents WHERE instr(record, ?1) > 0")
         .map_err(|error| error.to_string())?;
     let records = statement
         .query_map([channel.to_string()], |row| row.get::<_, String>(0))

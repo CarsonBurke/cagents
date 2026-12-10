@@ -747,24 +747,25 @@ fn changed_for_instance(
                     let _ = signal.send(());
                 }
             });
-            match registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .agent_for_session(id)
-            {
-                Ok(Some(agent))
-                    if matches!(
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let automation_owns_attention = registry.agent_for_session(id).and_then(|agent| {
+                match agent {
+                    Some(agent) => Ok(matches!(
                         agent.origin,
                         crate::agent_execution::Origin::Automation { .. }
-                    ) =>
-                {
-                    return;
+                    )),
+                    // An observation can arrive just after the saved run
+                    // moves to history. Its attention is still run-scoped.
+                    None => registry.archived_automation_session(id),
                 }
+            });
+            match automation_owns_attention {
+                Ok(true) => return,
                 Err(error) => {
                     tracing::warn!(%error, "cannot resolve native attention ownership");
                     return;
                 }
-                _ => {}
+                Ok(false) => {}
             }
         }
     }

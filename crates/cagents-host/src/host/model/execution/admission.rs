@@ -9,8 +9,8 @@ use super::super::{
 };
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
-    advance_agent_run_in, decode, encode, pin_agent_directory_in, read_agent, require_checkout,
-    require_placement,
+    advance_agent_run_in, decode, encode, is_live_agent, pin_agent_directory_in, read_agent,
+    require_checkout, require_placement,
 };
 use crate::{
     agent_execution::{
@@ -270,7 +270,7 @@ impl Registry {
                 if matches!(origin, Origin::Child { .. } | Origin::Browser) {
                     let children: usize = tx
                         .query_row(
-                            "SELECT count(*) FROM agents WHERE origin = ?1 AND closed = 0",
+                            "SELECT count(*) FROM live_agents WHERE origin = ?1",
                             [&origin_json],
                             |row| row.get(0),
                         )
@@ -283,7 +283,7 @@ impl Registry {
                 }
                 if let Some(name) = &request.name {
                     let used: bool = tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM agents WHERE origin=?1 AND closed=0 AND json_extract(record, '$.name')=?2)",
+                        "SELECT EXISTS(SELECT 1 FROM live_agents WHERE origin=?1 AND json_extract(record, '$.name')=?2)",
                         params![origin_json, name], |row| row.get(0),
                     ).map_err(|error| error.to_string())?;
                     if used {
@@ -471,7 +471,8 @@ fn concurrency_refusal(
                         AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
                     AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id
                         AND {UNACKNOWLEDGED_INTERRUPTION}))
-                OR ({UNACKNOWLEDGED_INTERRUPTION} AND a.closed = 0)
+                OR ({UNACKNOWLEDGED_INTERRUPTION}
+                    AND EXISTS(SELECT 1 FROM live_agents WHERE id=r.agent))
              ORDER BY r.rowid"
         ))
         .map_err(|error| error.to_string())?;
@@ -566,7 +567,7 @@ fn validate_follow_up(
     if &agent.origin != origin {
         return Err("This caller does not own the agent".into());
     }
-    if agent.closed {
+    if !is_live_agent(db, id)? {
         return Err("The agent is closed".into());
     }
     let Some(run) = unacknowledged_interruption(db, id)? else {

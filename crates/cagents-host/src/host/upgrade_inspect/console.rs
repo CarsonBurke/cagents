@@ -68,9 +68,13 @@ fn read_binding(
     let transaction = db
         .unchecked_transaction()
         .map_err(|error| error.to_string())?;
+    let version = transaction
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    let agents = crate::host::model::live_agent_source(version);
     let record: String = transaction
         .query_row(
-            "SELECT substr(record,1,?2) FROM agents WHERE id=?1 AND closed=0",
+            &format!("SELECT substr(record,1,?2) FROM {agents} WHERE id=?1"),
             rusqlite::params![agent.to_string(), EVIDENCE_LIMIT + 1],
             |row| row.get(0),
         )

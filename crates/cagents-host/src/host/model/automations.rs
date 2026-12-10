@@ -276,8 +276,8 @@ impl Registry {
         let predecessors = tx
             .prepare_cached(
                 "SELECT a.record FROM automation_auto_panes p INDEXED BY automation_workspace_panes
-                 CROSS JOIN agents a ON a.id=p.agent
-                 WHERE p.hidden=0 AND a.origin=?1 AND a.closed=0
+                 CROSS JOIN live_agents a ON a.id=p.agent
+                 WHERE p.hidden=0 AND a.origin=?1
                    AND a.rowid<(SELECT rowid FROM agents WHERE id=?2)
                    AND json_extract(a.record,'$.process_end')=a.session_id
                    AND NOT EXISTS(SELECT 1 FROM agent_policies WHERE agent=a.id AND interactive=1)

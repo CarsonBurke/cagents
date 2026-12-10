@@ -22,8 +22,7 @@ pub(super) const UNUSED_WORKTREE: &str = "s.worktree IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM panes WHERE scope = s.id)
     AND NOT EXISTS (SELECT 1 FROM retired_panes WHERE scope = s.id)
     AND s.id NOT IN (SELECT scope FROM view_operations)
-    AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.closed = 0
-        AND json_extract(a.record, '$.placement.Worktree.repository') = s.repository
+    AND NOT EXISTS (SELECT 1 FROM live_agents a WHERE json_extract(a.record, '$.placement.Worktree.repository') = s.repository
         AND json_extract(a.record, '$.placement.Worktree.path') = s.worktree)
     AND NOT EXISTS (SELECT 1 FROM automations a
         WHERE a.deleted_ms IS NULL AND a.repository = s.repository

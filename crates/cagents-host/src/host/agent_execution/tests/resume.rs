@@ -884,6 +884,41 @@ fn after_a_reboot_an_agent_no_pane_shows_resumes_too() {
     assert_eq!(after.proof.as_ref(), Some(host.lock().unwrap().proof()));
 }
 
+#[test]
+fn boot_does_not_resume_an_archived_automation_chat() {
+    if in_child("boot_does_not_resume_an_archived_automation_chat") {
+        return;
+    }
+    opt_in(true);
+    let (host, accepted, _) = run_and_stop(BootId::new("a-later-boot"), false);
+    let before = session_of(&host, accepted.agent.id);
+    let store = registry(&host).unwrap();
+    let path = store.lock().unwrap().path().to_owned();
+    let origin = serde_json::to_string(&Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    })
+    .unwrap();
+    // A completed hidden firing retains its exact stopped session and run.
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute(
+            "UPDATE agents SET workspace_visible=0, origin=?2,
+                 record=json_set(record,'$.origin',json(?2)) WHERE id=?1",
+            rusqlite::params![accepted.agent.id.to_string(), origin],
+        )
+        .unwrap();
+
+    let pass = ran(after_boot(&host));
+    assert!(
+        pass.resumed.is_empty() && pass.failed.is_empty() && pass.left.is_empty(),
+        "{pass:?}"
+    );
+    assert!(!pass.interrupted);
+    assert!(host.lock().unwrap().chats.is_empty());
+    assert_eq!(session_of(&host, accepted.agent.id), before);
+    assert!(stopped_ids(&host).is_empty());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_stopped_console_keeps_its_provider_and_lineage_after_a_reboot() {
