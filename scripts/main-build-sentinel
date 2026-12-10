@@ -592,7 +592,9 @@ def keep_main_build(repository, directory, state):
                 return
             staging = builds / f".{sha}.new"
             try:
-                if built == 0:
+                # A native-evidence that keeps a clean main build for every
+                # task has already put it there.
+                if built == 0 and not (builds / sha).is_dir():
                     shutil.rmtree(staging, ignore_errors=True)
                     staging.mkdir()
                     for line in listed.stdout.splitlines():
