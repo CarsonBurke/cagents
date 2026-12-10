@@ -1941,6 +1941,20 @@ fn omp_card(conversation: Option<&str>, proof: Option<HostSessionProof>) -> Sess
     }
 }
 
+fn durable_owned_codex_card() -> Session {
+    let previous = host_proof("previous");
+    let mut source = omp_card(None, Some(previous.clone()));
+    source.launch.provider = crate::agent::Provider::Codex;
+    source.launch.recipe.program = "codex".into();
+    source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+    assert!(source.claim_owned_codex_listener(std::path::Path::new("/run/test-native"), &previous));
+    source.launch.session_id = Some(CONVERSATION.into());
+    source.native_continuity = super::super::NativeContinuity::Durable {
+        provider_version: "0.100.0".into(),
+    };
+    source
+}
+
 /// Runs the restore negotiation against a daemon that answers the upgrade
 /// lineage question with `answer`, and returns what it was asked.
 fn negotiate(
@@ -3378,9 +3392,11 @@ fn negotiate_with_restore_intent(
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let proof = live.clone();
+    let parked_codex_retry = intent == Intent::RetryStart && is_parked_codex_retry_source(&session);
+    let existing_only = intent == Intent::RestoreExisting || parked_codex_retry;
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        if intent == Intent::RetryStart {
+        if intent == Intent::RetryStart && !parked_codex_retry {
             let inventory: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
             assert!(matches!(inventory.request, ClientRequest::ChatList));
             codec
@@ -3397,18 +3413,12 @@ fn negotiate_with_restore_intent(
                 )
                 .unwrap();
         }
-        let request = if intent == Intent::RestoreExisting {
+        let request = if existing_only {
             read_existing_only_request(&mut server)
         } else {
             codec.read(&mut server).unwrap().unwrap()
         };
-        write_recovery_reply(
-            &mut server,
-            &request,
-            &proof,
-            answer,
-            intent == Intent::RestoreExisting,
-        );
+        write_recovery_reply(&mut server, &request, &proof, answer, existing_only);
         request.request
     });
     let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
@@ -4115,18 +4125,230 @@ fn cold_retained_codex_resolve_refusal_keeps_the_daemons_recovery() {
 }
 
 #[test]
+fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
+    for scoped in [false, true] {
+        let source = durable_owned_codex_card();
+        let live = host_proof("current");
+        let mut reopened = source.clone();
+        reopened.proof = Some(live.clone());
+        let origin = scoped.then(|| ipc::PaneResumeOrigin {
+            registry: uuid::Uuid::new_v4(),
+            card: crate::model::CardId::new(),
+            source: source.clone(),
+        });
+        let expected = source.clone();
+        let prepared = reopened.clone();
+        let requested_origin = origin.clone();
+        let proof = live.clone();
+        let (stream, mut server) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let lookup = read_existing_only_request(&mut server);
+            assert_eq!(lookup.proof.as_ref(), Some(&proof));
+            assert_eq!(
+                lookup.request,
+                ClientRequest::ResolveUpgradeChat {
+                    source: expected.clone()
+                }
+            );
+            write_recovery_reply(
+                &mut server,
+                &lookup,
+                &proof,
+                ServerMessage::Error(ipc::ProtocolError::new(
+                    ipc::ProtocolErrorCode::TerminalNotFound,
+                    "The conversation is paused",
+                    true,
+                )),
+                true,
+            );
+            let prepare: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
+            assert_eq!(prepare.proof.as_ref(), Some(&proof));
+            match (requested_origin, &prepare.request) {
+                (
+                    Some(expected_origin),
+                    ClientRequest::ChatPreparePaneResume {
+                        origin,
+                        source,
+                        with_queue: false,
+                    },
+                ) => {
+                    assert_eq!(origin.as_ref(), &expected_origin);
+                    assert_eq!(source, &expected);
+                }
+                (None, ClientRequest::ChatPrepareResume { source }) => {
+                    assert_eq!(source, &expected)
+                }
+                (_, other) => panic!("expected exact Codex resume preparation, got {other:?}"),
+            }
+            write_recovery_reply(
+                &mut server,
+                &prepare,
+                &proof,
+                ServerMessage::Response {
+                    response: ServerResponse::ChatResumePrepared {
+                        session: prepared.clone(),
+                    },
+                },
+                false,
+            );
+            let attach: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
+            assert_eq!(attach.proof.as_ref(), Some(&proof));
+            assert_eq!(
+                attach.request,
+                ClientRequest::ChatAttach {
+                    session: prepared.clone()
+                }
+            );
+            write_recovery_reply(
+                &mut server,
+                &attach,
+                &proof,
+                ServerMessage::Response {
+                    response: ServerResponse::ChatAttached {
+                        session: prepared,
+                        snapshot: Snapshot {
+                            session_id: Some(CONVERSATION.into()),
+                            ready: true,
+                            ..Snapshot::default()
+                        },
+                    },
+                },
+                false,
+            );
+        });
+        let handle = ClientHandle::connect_on_with_pane(
+            ChatStream::Proven {
+                stream,
+                proof: live,
+                can_open_history: false,
+                can_resolve_existing: true,
+            },
+            source.clone(),
+            Intent::RetryStart,
+            None,
+            false,
+            None,
+            None,
+            None,
+            origin.map(PaneConnection::Resume),
+            |_| {},
+        )
+        .unwrap();
+        let recovery = handle.authenticated_upgrade_recovery().unwrap();
+        assert!(recovery.validate());
+        assert_eq!(recovery.source(), &source);
+        assert_eq!(recovery.replacement(), &reopened);
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn parked_codex_restore_existing_and_older_retry_never_prepare() {
+    for (intent, code, recovery) in [
+        (
+            Intent::RestoreExisting,
+            ipc::ProtocolErrorCode::TerminalNotFound,
+            super::super::Recovery::DaemonLost,
+        ),
+        (
+            Intent::RetryStart,
+            ipc::ProtocolErrorCode::TerminalUnavailable,
+            super::super::Recovery::Retry,
+        ),
+    ] {
+        let source = durable_owned_codex_card();
+        let expected = source.clone();
+        let live = host_proof("current");
+        let proof = live.clone();
+        let (stream, mut server) = UnixStream::pair().unwrap();
+        let worker = thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let lookup = read_existing_only_request(&mut server);
+            assert_eq!(lookup.proof.as_ref(), Some(&proof));
+            assert_eq!(
+                lookup.request,
+                ClientRequest::ResolveUpgradeChat { source: expected }
+            );
+            write_recovery_reply(
+                &mut server,
+                &lookup,
+                &proof,
+                ServerMessage::Error(ipc::ProtocolError::new(code, "Exact Codex lookup", true)),
+                true,
+            );
+            assert!(
+                ipc::read_frame::<ClientEnvelope>(&mut server)
+                    .unwrap()
+                    .is_none()
+            );
+        });
+        let failure = ClientHandle::connect_on(
+            ChatStream::Proven {
+                stream,
+                proof: live,
+                can_open_history: false,
+                can_resolve_existing: true,
+            },
+            source,
+            intent,
+            None,
+            false,
+            None,
+            None,
+            None,
+            |_| {},
+        )
+        .err()
+        .expect("the daemon did not authorize preparation");
+        assert_eq!(failure.recovery, recovery);
+        assert_eq!(failure.message, "Exact Codex lookup");
+        worker.join().unwrap();
+    }
+}
+
+#[test]
+fn parked_codex_retry_reattaches_only_the_exact_reopened_conversation() {
+    let source = durable_owned_codex_card();
+    let proof = host_proof("current");
+    let mut reopened = source.clone();
+    reopened.proof = Some(proof.clone());
+    for changed in [false, true] {
+        let mut answer = reopened.clone();
+        if changed {
+            answer.launch.session_id = Some("other-thread".into());
+        }
+        let (result, request, recovery) = negotiate_with_restore_intent(
+            &proof,
+            source.clone(),
+            ServerMessage::Response {
+                response: ServerResponse::UpgradeChatResolved { session: answer },
+            },
+            Intent::RetryStart,
+        );
+        assert!(
+            matches!(request, ClientRequest::ResolveUpgradeChat { source: asked } if asked == source)
+        );
+        if changed {
+            assert!(result.is_err());
+            assert!(recovery.is_none());
+        } else {
+            assert!(
+                matches!(result, Ok(ClientRequest::ChatAttach { session }) if session == reopened)
+            );
+            assert_eq!(recovery, Some((source.clone(), reopened.clone())));
+        }
+    }
+}
+
+#[test]
 fn same_thread_codex_resume_normalization_requires_explicit_rebind() {
-    let previous = host_proof("previous");
     let live = host_proof("live");
-    let mut source = omp_card(None, Some(previous.clone()));
-    source.launch.provider = crate::agent::Provider::Codex;
-    source.launch.recipe.program = "codex".into();
-    source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
-    assert!(source.claim_owned_codex_listener(std::path::Path::new("/run/test-native"), &previous));
-    source.launch.session_id = Some(CONVERSATION.into());
-    source.native_continuity = super::super::NativeContinuity::Durable {
-        provider_version: "0.100.0".into(),
-    };
+    let source = durable_owned_codex_card();
     let mut replacement = source.clone();
     replacement.proof = Some(live.clone());
     replacement

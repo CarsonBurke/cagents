@@ -489,19 +489,31 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_parked_codex_successor_keeps_its_account_when_the_window_selects_another() {
+        parked_codex_account(
+            "a_parked_codex_successor_keeps_its_account_when_the_window_selects_another",
+            false,
+        );
+    }
+
+    #[test]
+    fn a_parked_codex_reopens_after_explicit_prepare_on_the_replacement_daemon() {
+        parked_codex_account(
+            "a_parked_codex_reopens_after_explicit_prepare_on_the_replacement_daemon",
+            true,
+        );
+    }
+
+    fn parked_codex_account(test_name: &str, replace_daemon: bool) {
         use crate::agent_execution::HostedSession;
         use std::os::unix::fs::PermissionsExt;
 
-        if agent_execution::tests::isolated(
-            "host::chat::capacity::provider_retirement::tests::a_parked_codex_successor_keeps_its_account_when_the_window_selects_another",
-        )
-        .is_some()
-        {
+        let exact = format!("host::chat::capacity::provider_retirement::tests::{test_name}");
+        if agent_execution::tests::isolated(&exact).is_some() {
             return;
         }
-        let (host, mut request, path) = fixture();
-        let _lease = lease(&host);
-        let _notifications = notifications(&host);
+        let (mut host, mut request, path) = fixture();
+        let mut host_lease = lease(&host);
+        let mut broker = notifications(&host);
         let root = path.parent().unwrap();
         std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
         let home = root.join("home/.codex");
@@ -574,21 +586,93 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             "Codex did not park after confirming its goal was absent",
         );
         let client = 17;
-        let execution_environment =
-            crate::terminal_ipc::ChatExecutionEnvironment(BTreeMap::from([
-                ("CODEX_HOME".into(), alternate.to_str().unwrap().into()),
-                ("OPENAI_BASE_URL".into(), "https://example.invalid".into()),
-            ]));
-        let ServerResponse::ChatAttached { session, .. } = crate::host::chat::process(
-            &host,
-            client,
-            ClientRequest::ChatResumeDirect {
-                source: source.clone(),
-                execution_environment,
-            },
-        )
-        .unwrap() else {
-            panic!("Codex did not reopen its parked conversation");
+        if replace_daemon {
+            use crate::{
+                host::state::{HostLock, HostState},
+                model::{HostIncarnation, HostSessionId},
+            };
+            let old_proof = source.proof.clone().unwrap();
+            assert!(source.native_continuity.retains_provider());
+            drop(broker);
+            drop(host_lease);
+            drop(host);
+            let fresh = HostSessionProof {
+                host_session_id: HostSessionId::new("replacement-fixture"),
+                host_incarnation: HostIncarnation::new("replacement-fixture"),
+                boot_id: old_proof.boot_id,
+            };
+            let mut state = HostState::new(fresh.clone());
+            state.install_model(crate::host::model::Registry::at(&path).unwrap());
+            state.register_client(client);
+            host = std::sync::Arc::new(HostLock::new(state));
+            host_lease = lease(&host);
+            broker = notifications(&host);
+
+            let stopped =
+                crate::host::chat::upgrade_resolution::resolve_existing(&host, client, &source)
+                    .unwrap_err();
+            assert_eq!(
+                stopped.code,
+                ProtocolErrorCode::TerminalNotFound,
+                "{stopped:?}"
+            );
+            assert!(!host.lock().unwrap().chats.contains_key(&source.id));
+            assert_eq!(
+                std::fs::read_to_string(home.join("fixture-resume-audit")).unwrap(),
+                ""
+            );
+        }
+        let session = if replace_daemon {
+            let prepare = || -> chat::Session {
+                let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
+                    &host,
+                    client,
+                    ClientRequest::ChatPrepareResume {
+                        source: source.clone(),
+                    },
+                )
+                .unwrap() else {
+                    panic!("Codex did not prepare its parked conversation");
+                };
+                session
+            };
+            let reopened = prepare();
+            assert_ne!(reopened.proof, source.proof);
+            assert_eq!(
+                prepare(),
+                reopened,
+                "retry an already processed explicit prepare"
+            );
+            let ServerResponse::ChatAttached { session, .. } = crate::host::chat::process(
+                &host,
+                client,
+                ClientRequest::ChatAttach {
+                    session: reopened.clone(),
+                },
+            )
+            .unwrap() else {
+                panic!("Codex did not attach its original conversation");
+            };
+            assert_eq!(session, reopened);
+            session
+        } else {
+            let execution_environment =
+                crate::terminal_ipc::ChatExecutionEnvironment(BTreeMap::from([
+                    ("CODEX_HOME".into(), alternate.to_str().unwrap().into()),
+                    ("OPENAI_BASE_URL".into(), "https://example.invalid".into()),
+                ]));
+            let ServerResponse::ChatAttached { session, .. } = crate::host::chat::process(
+                &host,
+                client,
+                ClientRequest::ChatResumeDirect {
+                    source: source.clone(),
+                    execution_environment,
+                },
+            )
+            .unwrap() else {
+                panic!("Codex did not reopen its parked conversation");
+            };
+            session
         };
         assert_eq!(session.id, source.id);
         let successor = host.lock().unwrap().chats[&session.id].handle.clone();
@@ -610,6 +694,8 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         );
         assert!(!alternate.join("fixture-idle-server-pid").exists());
         crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
     }
 
     #[test]

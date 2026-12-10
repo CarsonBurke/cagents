@@ -15576,7 +15576,9 @@ impl Cagents {
             && shared_attachment.is_none()
             && session.terminal.is_none()
             && session.launch.session_id.is_some()
-            && !session.native_continuity.retains_provider()
+            && (!session.native_continuity.retains_provider()
+                || (intent == chat::Intent::RetryStart
+                    && chat::client::is_parked_codex_retry_source(&session)))
         {
             self.chat_ui
                 .explicit_starts

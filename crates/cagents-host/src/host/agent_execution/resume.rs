@@ -954,6 +954,20 @@ fn reopen_at(
         );
     }
     if basis != Basis::Boot
+        && bound.is_some()
+        && let Some(session) =
+            super::super::chat::codex_reconnect::reopen_parked(host, saved, None, true)
+                .map_err(|error| error.message)?
+    {
+        save_pane(host, &registry, expected_pane, &session);
+        return Ok(Reopened {
+            session,
+            note: None,
+            starting: Some(false),
+            boot: None,
+        });
+    }
+    if basis != Basis::Boot
         && (super::super::chat::can_resume_stopped_login(host, source)
             || super::super::chat::can_resume_parked_direct(host, source))
     {

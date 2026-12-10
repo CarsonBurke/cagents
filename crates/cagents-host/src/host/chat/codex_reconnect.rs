@@ -1,11 +1,13 @@
 use super::*;
 use crate::agent_execution::{Agent, HostedSession};
+use crate::chat::native_holder::CodexParkedProof;
 use crate::chat::protocol::{ExecutionContext, LaunchOutcome};
 use crate::host::{
     agent_execution::{self, SharedRegistry},
     model::Registry,
 };
 use crate::model::AgentId;
+use crate::terminal_ipc::PaneResumeOrigin;
 use crate::upgrade::handoff::ChatSource;
 
 pub(super) fn binding(
@@ -83,12 +85,137 @@ pub(super) fn can_reopen_saved_chat(host: &SharedHost, source: &Session) -> bool
         }
         state.proof().clone()
     };
+    if source.native_continuity.retains_provider() {
+        if !matches!(parked_proof(source, &proof), Ok(Some(_))) {
+            return false;
+        }
+        return match binding(host, source.id) {
+            Ok(Some((_, agent))) => matches!(&agent.session, Some(HostedSession::Chat(bound))
+                if !agent.closed && agent.console.is_none() && bound == source),
+            Ok(None) => crate::host::workspace::writer(host).is_ok_and(|store| {
+                store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .chat_pane_descriptor(source.id)
+                    .is_ok_and(|pane| pane.as_ref() == Some(source))
+            }),
+            Err(_) => false,
+        };
+    }
     let Ok(Some((_, agent))) = binding(host, source.id) else {
         return false;
     };
     matches!(&agent.session, Some(HostedSession::Chat(previous))
         if matches_saved_chat(&agent, previous, source, &proof)
             && matches!(has_native_owner(previous), Ok(false)))
+}
+
+fn is_old_durable_codex(source: &Session, live: &HostSessionProof) -> bool {
+    source.launch.provider == Provider::Codex
+        && source.owns_codex_listener()
+        && source.terminal.is_none()
+        && matches!(
+            source.native_continuity,
+            chat::NativeContinuity::Durable { .. }
+        )
+        && source.has_valid_native_continuity()
+        && source
+            .proof
+            .as_ref()
+            .is_some_and(|old| old.is_complete() && old.boot_id == live.boot_id && old != live)
+}
+
+fn parked_proof(
+    source: &Session,
+    live: &HostSessionProof,
+) -> Result<Option<CodexParkedProof>, ProtocolError> {
+    if !is_old_durable_codex(source, live) {
+        return Ok(None);
+    }
+    crate::chat::native_holder::parked_codex_source(source, live).map_err(retryable_unavailable)
+}
+
+/// Open a proved timed retirement only through explicit pane preparation or
+/// a managed prompt. ResolveExisting may offer the action without taking it.
+pub(in crate::host) fn reopen_parked(
+    host: &SharedHost,
+    source: &Session,
+    pane: Option<&PaneResumeOrigin>,
+    under_agent_start_gate: bool,
+) -> Result<Option<Session>, ProtocolError> {
+    let live = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .clone();
+    if !is_old_durable_codex(source, &live) {
+        return Ok(None);
+    }
+    // A prior explicit prepare can have succeeded before its reply was lost.
+    // A live successor blocks receipt discovery, so resolve its issued alias first.
+    if let Ok(current) = super::resolve_upgrade(host, source) {
+        return Ok(Some(current));
+    }
+    let Some(parked) = parked_proof(source, &live)? else {
+        return Ok(None);
+    };
+    if let Some((registry, agent)) = binding(host, source.id)? {
+        let gate = (!under_agent_start_gate).then(|| agent_execution::start_gate(host, agent.id));
+        let _start = gate
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+        restore_managed(
+            host,
+            source,
+            registry,
+            agent.id,
+            Some((parked, pane.cloned())),
+        )?;
+        return super::resolve_upgrade(host, source).map(Some);
+    }
+    let pane = pane.ok_or_else(|| {
+        retryable_unavailable("Reopen the paused Codex conversation from its saved pane.")
+    })?;
+    if &pane.source != source {
+        return Err(retryable_unavailable(
+            "The pane changed before Codex could reopen.",
+        ));
+    }
+    if has_native_owner(source)? {
+        return Err(retryable_unavailable(
+            "A Codex holder still owns this conversation.",
+        ));
+    }
+    let registry = crate::host::workspace::writer(host)?;
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .require_open_pane_resume_origin(pane)
+        .map_err(retryable_unavailable)?;
+    let reconnect = Reconnect {
+        registry,
+        previous: source.clone(),
+        parked: Some(parked),
+        pane: Some(pane.clone()),
+        managed: false,
+    };
+    let (_, published) = start_publishing(
+        host,
+        0,
+        reconnect.launch_source(),
+        None,
+        false,
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+        Some(&reconnect),
+        None,
+    )?
+    .into_response(host)?;
+    drop(published);
+    super::resolve_upgrade(host, source).map(Some)
 }
 
 /// Resolve may reopen the exact registered conversation after a daemon loss.
@@ -111,6 +238,16 @@ pub(in crate::host) fn restore_under_start_gate(
     registry: SharedRegistry,
     agent: AgentId,
 ) -> Result<bool, ProtocolError> {
+    restore_managed(host, source, registry, agent, None)
+}
+
+fn restore_managed(
+    host: &SharedHost,
+    source: &Session,
+    registry: SharedRegistry,
+    agent: AgentId,
+    parked: Option<(CodexParkedProof, Option<PaneResumeOrigin>)>,
+) -> Result<bool, ProtocolError> {
     let gate = agent_execution::agent_gate(host, agent);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let agent = registry
@@ -130,7 +267,12 @@ pub(in crate::host) fn restore_under_start_gate(
     let Some(HostedSession::Chat(previous)) = &agent.session else {
         return Err(unavailable("The agent no longer has this conversation"));
     };
-    if !matches_saved_chat(&agent, previous, source, &proof) {
+    let allowed = if parked.is_some() {
+        !agent.closed && agent.console.is_none() && previous == source
+    } else {
+        matches_saved_chat(&agent, previous, source, &proof)
+    };
+    if !allowed {
         return Err(retryable_unavailable(
             "The agent's exact saved Codex conversation is unavailable for reconnect",
         ));
@@ -148,9 +290,13 @@ pub(in crate::host) fn restore_under_start_gate(
     let mut successor = previous.clone();
     successor.proof = Some(proof);
     let successor = HostedSession::Chat(successor);
-    let reconnect = Managed {
+    let (parked, pane) = parked.map_or((None, None), |(proof, pane)| (Some(proof), pane));
+    let reconnect = Reconnect {
         registry,
         previous: previous.clone(),
+        parked,
+        pane,
+        managed: true,
     };
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -159,7 +305,7 @@ pub(in crate::host) fn restore_under_start_gate(
     let response = start_publishing(
         host,
         agent_execution::EXECUTION_CLIENT,
-        reconnect.previous.clone(),
+        reconnect.launch_source(),
         None,
         false,
         None,
@@ -193,12 +339,27 @@ pub(in crate::host) fn restore_under_start_gate(
     }
 }
 
-pub(super) struct Managed {
+pub(super) struct Reconnect {
     pub(super) registry: SharedRegistry,
     previous: Session,
+    pub(super) parked: Option<CodexParkedProof>,
+    pub(super) pane: Option<PaneResumeOrigin>,
+    managed: bool,
 }
 
-impl Managed {
+impl Reconnect {
+    pub(super) fn parked_previous(&self) -> Option<&Session> {
+        self.parked.as_ref().map(|_| &self.previous)
+    }
+
+    fn launch_source(&self) -> Session {
+        let mut requested = self.previous.clone();
+        if self.parked.is_some() {
+            requested.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        }
+        requested
+    }
+
     pub(super) fn thread(&self) -> &str {
         self.previous
             .launch
@@ -208,6 +369,9 @@ impl Managed {
     }
 
     pub(super) fn stop_previous(&self) -> Result<(), ProtocolError> {
+        if !self.managed {
+            return Ok(());
+        }
         self.registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -226,15 +390,42 @@ impl Managed {
         session: &Session,
         instance: uuid::Uuid,
     ) -> Result<(), String> {
-        if !chat::is_upgrade_recovery(&self.previous, session)
-            || !registry.adopt_successor(&self.previous, session)?
-        {
+        if !chat::is_upgrade_recovery(&self.previous, session) {
             return Err("The restarted Codex conversation could not take over the agent".into());
+        }
+        if self.managed {
+            if !registry.adopt_successor(&self.previous, session)? {
+                return Err(
+                    "The restarted Codex conversation could not take over the agent".into(),
+                );
+            }
+        } else {
+            let pane = self
+                .pane
+                .as_ref()
+                .expect("ordinary reconnect must name its pane");
+            registry.require_open_pane_resume_origin(pane)?;
+            let lineage = registry
+                .session_lineage(self.previous.id)?
+                .unwrap_or(crate::agent_execution::Lineage(self.previous.id));
+            if registry.lineage_agent(lineage)?.is_some() {
+                return Err(
+                    "The pane's Codex conversation acquired a managed owner before reopening"
+                        .into(),
+                );
+            }
+            if !registry.adopt_resumed_chat_pane(&self.previous, session)? {
+                return Err(
+                    "The reopened Codex conversation no longer belongs to the saved pane".into(),
+                );
+            }
         }
         // A pane may have been attached just before the original thread ID
         // was recorded. Both descriptors identify the same prior provider.
         let mut issued = self.previous.clone();
-        issued.launch.session_id = None;
+        if self.parked.is_none() {
+            issued.launch.session_id = None;
+        }
         state
             .upgrade_chats
             .entry(session.id)

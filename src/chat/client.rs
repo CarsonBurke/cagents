@@ -2060,6 +2060,17 @@ fn native_environment(session: &Session, standalone: bool) -> ipc::ChatExecution
     ipc::ChatExecutionEnvironment(environment)
 }
 
+/// The saved descriptor can ask the daemon to prove an intentional Codex park.
+/// Only the daemon can establish that the old writer stopped.
+pub fn is_parked_codex_retry_source(session: &Session) -> bool {
+    session.terminal.is_none()
+        && matches!(
+            session.native_continuity,
+            super::NativeContinuity::Durable { .. }
+        )
+        && session.has_valid_native_continuity()
+}
+
 /// Works out how a saved card rejoins its conversation, and returns the request
 /// that does it.
 ///
@@ -2088,6 +2099,59 @@ fn restore(
     let existing_only = intent == Intent::RestoreExisting;
     if session.proof.as_ref() == Some(proof) && !retry_explicit_start {
         return Ok(ClientRequest::ChatAttach { session });
+    }
+    if retry_explicit_start && is_parked_codex_retry_source(&session) {
+        if !session
+            .proof
+            .as_ref()
+            .is_some_and(|prior| prior != proof && prior.boot_id == proof.boot_id)
+        {
+            return Err(
+                "The background service cannot verify how Codex stopped. Your draft is kept."
+                    .into(),
+            );
+        }
+        let request_id = *attach_request;
+        *attach_request += 1;
+        send_upgrade_chat(
+            stream,
+            codec,
+            request_id,
+            proof,
+            session.clone(),
+            true,
+            can_resolve_existing,
+        )?;
+        let reopened = match receive_upgrade_chat(stream, codec, request_id, proof, true) {
+            Ok(ServerResponse::UpgradeChatResolved { session }) => session,
+            // An older daemon's generic preparation can allocate a different
+            // successor. Ask to reopen only when this daemon proved the stop.
+            Err(failure) if failure.recovery == super::Recovery::DaemonLost => {
+                match startup_request(
+                    stream,
+                    codec,
+                    attach_request,
+                    proof,
+                    prepare_resume_request(session.clone(), resume_origin, false),
+                )? {
+                    ServerResponse::ChatResumePrepared { session } => session,
+                    _ => {
+                        return Err(
+                            "The daemon did not prepare the saved Codex conversation.".into()
+                        );
+                    }
+                }
+            }
+            Err(failure) => return Err(failure),
+            Ok(_) => return Err("The daemon did not resolve the saved Codex conversation.".into()),
+        };
+        let mut expected = session.clone();
+        expected.proof = Some(proof.clone());
+        if reopened != expected {
+            return Err("The daemon changed the saved Codex conversation during reopen.".into());
+        }
+        *upgrade_recovery = Some((session, reopened.clone()));
+        return Ok(ClientRequest::ChatAttach { session: reopened });
     }
     if crate::upgrade::floor::load().is_ok_and(|ledger| {
         ledger
@@ -3318,6 +3382,8 @@ impl ClientHandle {
         {
             return Err("Read-only history must name a saved Claude conversation".into());
         }
+        let parked_codex_retry =
+            intent == Intent::RetryStart && is_parked_codex_retry_source(&session);
         if intent == Intent::RetryStart
             && (source.is_some()
                 || terminate_source
@@ -3326,7 +3392,7 @@ impl ClientHandle {
                 || attachment.is_some()
                 || session.terminal.is_some()
                 || session.launch.session_id.is_none()
-                || session.native_continuity.retains_provider())
+                || (session.native_continuity.retains_provider() && !parked_codex_retry))
         {
             return Err("Only an exact explicit history start can be retried".into());
         }
@@ -3850,6 +3916,13 @@ impl ClientHandle {
         {
             return Err(StartFailure::retry(
                 "The original conversation did not reopen.",
+            ));
+        }
+        if parked_codex_retry
+            && (initial.exited || !initial.ready || initial.read_only_reason.is_some())
+        {
+            return Err(StartFailure::retry(
+                "The original Codex conversation did not reopen.",
             ));
         }
         if let Some((revision, model)) = early_model {
