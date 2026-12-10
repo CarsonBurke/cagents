@@ -830,6 +830,55 @@ fn legacy_ssh_repairing_invalidates_relay_consent_even_with_the_same_key() {
 }
 
 #[test]
+fn a_topic_saved_before_a_failed_authorization_edit_cannot_be_used() {
+    let scene = scene();
+    let key = phone_key();
+    let fingerprint = key.fingerprint();
+    let server = url::Url::parse("https://ntfy.sh").unwrap();
+    scene
+        .keys
+        .add_phone(&key, "Fixture phone", "/x/cagents daemon bridge --mobile")
+        .unwrap();
+    let unmarked = scene.keys.read().unwrap();
+    let old = scene.keys.prepare_notification_phone(&key).unwrap();
+    assert!(
+        scene
+            .keys
+            .notification_topic(&fingerprint, old, &server)
+            .is_ok()
+    );
+
+    // A same-key re-pair by an older version leaves the old topic on disk.
+    fs::write(scene.keys.path(), &unmarked).unwrap();
+    let backup = scene.keys.directory().join(BACKUP_NAME);
+    fs::remove_file(&backup).unwrap();
+    fs::create_dir(&backup).unwrap();
+    let refusal = scene.keys.prepare_notification_phone(&key).unwrap_err();
+    assert!(refusal.starts_with("Couldn't back up "), "{refusal}");
+    let (uncommitted, _) = scene.keys.read_topic(&key).unwrap();
+    assert_ne!(old, uncommitted);
+    assert_eq!(scene.keys.read().unwrap(), unmarked);
+    for generation in [old, uncommitted] {
+        assert_eq!(
+            scene
+                .keys
+                .notification_topic_for_selection(&fingerprint, Some(generation), &server),
+            Err(NotificationTopicError::ConsentOutdated)
+        );
+    }
+
+    fs::remove_dir(&backup).unwrap();
+    let selected = scene.keys.prepare_notification_phone(&key).unwrap();
+    assert_ne!(selected, uncommitted);
+    assert!(
+        scene
+            .keys
+            .notification_topic(&fingerprint, selected, &server)
+            .is_ok()
+    );
+}
+
+#[test]
 fn private_topic_refuses_a_symlink_or_world_readable_file() {
     let scene = scene();
     let key = phone_key();

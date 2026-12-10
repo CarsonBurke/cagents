@@ -417,6 +417,68 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_settings_write_leaves_a_repaired_phone_unselected() {
+        use std::{cell::Cell, fs};
+
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let displaced_config = root.path().join("saved-config");
+        let path = config.join("mobile-notify.json");
+        let keys = AuthorizedKeys::in_home(root.path());
+        let key = PublicKey::ed25519(&[3; 32]);
+        let name = "Fixture phone";
+        let fingerprint = key.fingerprint();
+        keys.add_phone(&key, name, "/fixture/cagents daemon bridge --mobile")
+            .unwrap();
+        let unmarked = keys.read().unwrap();
+        cli(&["set", "--phone", name, "--enabled", "true"], &path, &keys).unwrap();
+        let saved = fs::read(&path).unwrap();
+        let old = Settings::load(&path).unwrap();
+        fs::write(keys.path(), unmarked).unwrap();
+
+        let pending = Cell::new(None);
+        let result = execute_on(
+            MobileCommand::Notify {
+                command: NotifyCommand::Set {
+                    enabled: None,
+                    server: None,
+                    detail: None,
+                    finished: None,
+                    phone: Some(name.into()),
+                },
+            },
+            &path,
+            || {
+                // The second lookup verifies the candidate after the pairing
+                // marker is saved and before the settings file is written.
+                if let Some(generation) = keys.phone_generation(&fingerprint).unwrap() {
+                    pending.set(Some(generation));
+                    fs::rename(&config, &displaced_config).unwrap();
+                    fs::write(&config, b"blocks the settings write").unwrap();
+                }
+                Ok(keys.clone())
+            },
+            true,
+        );
+        fs::remove_file(&config).unwrap();
+        fs::rename(&displaced_config, &config).unwrap();
+        let Err(error) = result else {
+            panic!("the settings write should have failed");
+        };
+        assert_eq!(error.message, "Could not save mobile notification settings");
+        let pending = pending.get().unwrap();
+        assert_ne!(Some(pending), old.phone_generation);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        assert_eq!(keys.phone_generation(&fingerprint), Ok(Some(pending)));
+        assert!(paired_topic(&old, &|| Ok(keys.clone())).is_err());
+
+        cli(&["set", "--phone", name], &path, &keys).unwrap();
+        let current = Settings::load(&path).unwrap();
+        assert_eq!(current.phone_generation, Some(pending));
+        assert!(paired_topic(&current, &|| Ok(keys.clone())).is_ok());
+    }
+
+    #[test]
     fn status_distinguishes_an_unreadable_topic_from_one_reselection_can_recreate() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("mobile-notify.json");
