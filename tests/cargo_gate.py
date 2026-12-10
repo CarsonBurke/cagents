@@ -312,6 +312,87 @@ class ParallelFrontend(unittest.TestCase):
                 self.assertEqual(self.compile(*flags, environment=environment),
                                  ([], environment.get("RUSTC_BOOTSTRAP")))
 
+    def crashing_compile(self, *, abort=False, always=False, environment=None):
+        """Compile with a rustc that crashes on eight threads, or `always`.
+
+        It panics, or aborts as rustc does on a query deadlock it cannot break.
+        """
+        calls = self.root / "calls"
+        slot = self.root / "offload/slot-2"
+        slot.mkdir(parents=True, exist_ok=True)
+        self.rustc.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import ctypes, json, os, signal, sys
+            with open({str(calls)!r}, "a") as calls:
+                calls.write(json.dumps([sys.argv[1:], os.environ.get("RUSTC_BOOTSTRAP")]) + "\\n")
+            print(json.dumps({{"$message_type": "diagnostic", "level": "warning",
+                              "message": "unused variable"}}), file=sys.stderr, flush=True)
+            if {always!r} or "-Zthreads=8" in sys.argv:
+                if {abort!r}:
+                    print("thread 'rustc query cycle handler' panicked at "
+                          "compiler/rustc_query_system/src/query/job.rs:1:1:", file=sys.stderr)
+                    print("deadlock detected as we're unable to find a query cycle to break", file=sys.stderr)
+                    print("internal compiler error: query cycle handler thread panicked, "
+                          "aborting process", file=sys.stderr, flush=True)
+                    ctypes.CDLL(None).prctl(4, 0)  # No core dump.
+                    signal.signal(signal.SIGABRT, signal.SIG_DFL)
+                    os.kill(os.getpid(), signal.SIGABRT)
+                print("thread 'rustc' panicked at compiler/rustc_middle/src/query/plumbing.rs:1:1:",
+                      file=sys.stderr)
+                print(json.dumps({{"$message_type": "diagnostic",
+                                  "level": "error: internal compiler error",
+                                  "message": "unexpected panic"}}), file=sys.stderr)
+                sys.exit(101)
+            """))
+        result = subprocess.run(
+            [str(ROOT / "scripts/cargo-incremental-retry.py"), str(self.rustc), "--crate-name", "fixture"],
+            env=self.env | {"CAGENTS_OFFLOAD_SLOT": str(slot)} | (environment or {}),
+            cwd=self.source, capture_output=True, text=True, timeout=HANG_GUARD,
+        )
+        received = [json.loads(line) for line in calls.read_text().splitlines()]
+        journal = slot.parent / "frontend-crashes.jsonl"
+        crashes = [json.loads(line) for line in journal.read_text().splitlines()] if journal.exists() else []
+        return result, received, crashes
+
+    def test_a_crash_on_threads_compiles_again_on_one_and_shows_only_the_retry(self):
+        for abort in (False, True):
+            with self.subTest(abort=abort):
+                result, received, crashes = self.crashing_compile(abort=abort)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # Only the thread count changes, which rustc does not track.
+                self.assertEqual(received, [
+                    [["--crate-name", "fixture", "-Zthreads=8", "-Zallow-features="], "fixture"],
+                    [["--crate-name", "fixture", "-Zthreads=1", "-Zallow-features="], "fixture"],
+                ])
+                # The warning both compiles report reaches Cargo once; the crash not at all.
+                self.assertEqual(result.stderr.count("unused variable"), 1)
+                self.assertNotIn("panicked at", result.stderr)
+                self.assertNotIn("internal compiler error", result.stderr)
+                self.assertIn("retrying it on one thread", result.stderr)
+                self.assertNotIn("deadlock", result.stderr)
+                self.assertEqual([(crash["slot"], crash["crate"], crash["threads"], crash["retry_status"])
+                                  for crash in crashes], [("slot-2", "fixture", "8", 0)])
+                self.assertIn("rustc_query_system" if abort else "rustc_middle", crashes[0]["panic"])
+                (self.root / "calls").unlink()
+                shutil.rmtree(self.root / "offload")
+
+    def test_a_crash_on_one_thread_too_is_reported(self):
+        result, received, crashes = self.crashing_compile(always=True)
+        self.assertEqual(result.returncode, 101)
+        self.assertEqual(len(received), 2)
+        self.assertEqual(result.stderr.count("thread 'rustc' panicked"), 1)
+        self.assertEqual(result.stderr.count("unused variable"), 1)
+        self.assertEqual([crash["retry_status"] for crash in crashes], [101])
+        self.assertIn("rustc_middle", crashes[0]["panic"])
+
+    def test_a_crash_without_threads_runs_once(self):
+        result, received, crashes = self.crashing_compile(always=True,
+                                                          environment={"CAGENTS_FRONTEND_THREADS": "1"})
+        self.assertEqual(result.returncode, 101)
+        self.assertEqual(received, [[["--crate-name", "fixture"], None]])
+        self.assertIn("thread 'rustc' panicked", result.stderr)
+        self.assertEqual(crashes, [])
+
 
 class MetadataShadow(unittest.TestCase):
     def setUp(self):
