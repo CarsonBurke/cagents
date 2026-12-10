@@ -6280,6 +6280,13 @@ impl Adapter for Claude {
         self.tracked_compaction.is_some()
     }
 
+    /// Claude Code reports a compaction, its own or `/compact`'s, by its
+    /// `compacting` status until it clears it, writes the boundary, says it
+    /// failed or ends the turn.
+    fn compacting(&self) -> bool {
+        self.activity.is_compacting()
+    }
+
     /// Claude Code takes a "next" message into the running turn at its next
     /// step, or starts the next turn with it if none is left, once the
     /// person's turn has started. It says so as it queues the message, which

@@ -2774,6 +2774,14 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_reader_stop_attribution"
     )]
     pub unknown_turn_stopped_by_reader: bool,
+    /// The provider says it is compacting the conversation, by itself or
+    /// when asked to, and has not said that it is done. What the running
+    /// turn is to take in, such as a Send now's messages, waits for it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_compaction_status"
+    )]
+    pub compacting: bool,
 }
 
 impl Serialize for Snapshot {
@@ -2785,26 +2793,29 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, PROVIDER_PARKING, READER_STOP_ATTRIBUTION,
-            SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
+            ACP_REASONING_OBSERVATIONS, COMPACTION_STATUS, HISTORY_EXTENTS, PROVIDER_PARKING,
+            READER_STOP_ATTRIBUTION, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(COMPACTION_STATUS) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)

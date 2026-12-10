@@ -835,6 +835,8 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
         true,
     );
     let started = adapter.receive(compacting(0)).unwrap();
+    // The snapshot carries it as a fact beside the status's words.
+    assert!(Adapter::compacting(&adapter));
     assert_eq!(shown(&started), Some((true, COMPACTING)));
 
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
@@ -859,8 +861,21 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
     // It ends with the status cleared; the turn goes back to its work, and
     // the request holds until the messages start.
     let ended = adapter.receive(compacted("success")).unwrap();
+    assert!(!Adapter::compacting(&adapter));
     assert_eq!(shown(&ended), Some((true, "Claude command queued")));
     assert!(states(&ended).is_empty());
+    assert!(
+        requests(&ended).is_empty(),
+        "ending compaction must not resend"
+    );
+    assert_eq!(
+        adapter
+            .queued
+            .iter()
+            .map(|message| &message.id)
+            .collect::<Vec<_>>(),
+        [&id, &more]
+    );
     for message in [&id, &more] {
         adapter
             .receive(json!({"type":"command_lifecycle","command_uuid":message,"state":"started"}))
@@ -899,6 +914,33 @@ fn send_now_asked_before_a_compaction_starts_is_answered_during_it() {
     assert_eq!(adapter.send_now, Some(chat::SendNow::Delivering));
 }
 
+#[test]
+fn manual_compaction_needs_parent_status_and_ends_at_the_boundary() {
+    let mut adapter = working();
+    adapter.activity.set_reserved(false);
+    adapter.commands.push(chat::SlashCommand {
+        name: "compact".into(),
+        description: "Compact the conversation".into(),
+    });
+    adapter.command(Command::Compact).unwrap();
+    assert!(!adapter.compacting());
+
+    let mut child_status = compacting(0);
+    child_status["parent_tool_use_id"] = json!("child");
+    adapter.receive(child_status).unwrap();
+    assert!(!adapter.compacting());
+
+    adapter.receive(compacting(0)).unwrap();
+    assert!(adapter.compacting());
+    adapter
+        .receive(
+            json!({"type":"system","subtype":"compact_boundary","uuid":"manual",
+            "compact_metadata":{"trigger":"manual"}}),
+        )
+        .unwrap();
+    assert!(!adapter.compacting());
+}
+
 /// A compaction that fails says so until the turn goes on; one the turn
 /// ends with, by a Stop, leaves no status behind it.
 #[test]
@@ -906,6 +948,7 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
     let mut adapter = working();
     adapter.receive(compacting(0)).unwrap();
     let failed = adapter.receive(compacted("failed")).unwrap();
+    assert!(!adapter.compacting());
     assert_eq!(shown(&failed), Some((true, COMPACTION_FAILED)));
     let request = adapter
         .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
