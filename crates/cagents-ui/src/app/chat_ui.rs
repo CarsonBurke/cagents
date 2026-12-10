@@ -3614,7 +3614,10 @@ impl CachedItem {
     }
 
     /// Hands the parser what was kept back from it while `content`, which is
-    /// what this was last parsed from, could still grow.
+    /// what this was last parsed from, could still grow. A transcript never
+    /// does this on the UI thread: a presentation of a growing answer keeps
+    /// no unfinished lines, so `refresh` has the worker finish it instead.
+    #[cfg(test)]
     fn settle(&mut self, content: &ItemContent, theme: crate::settings::EditorSyntaxTheme) {
         if self.source.provisional()
             && let Some(body) = Self::prose(content)
@@ -7870,7 +7873,13 @@ impl Runtime {
                     .filter(|cached| !cached.placeholder && matching_context(cached))
                     .and_then(|cached| cached.item.as_ref())
                     .is_some_and(|previous| Arc::ptr_eq(previous, item));
+                // A presentation of a growing answer keeps no unfinished
+                // lines, so an answer it read provisionally can only be
+                // finished by parsing it whole: that is the worker's to do.
+                let owes_parser =
+                    !growing && current.is_some_and(|cached| cached.source.provisional());
                 let pending = current.is_some_and(|cached| cached.preparing)
+                    || owes_parser
                     || self.preparation.contains(key);
                 let proven_from_cache = current
                     .and_then(|cached| cached.item.as_ref())
@@ -7990,9 +7999,10 @@ impl Runtime {
                 if unchanged {
                     cached.item = Some(item.clone());
                     if !growing {
-                        let previous_revision = cached.revision;
-                        cached.settle(&item.content, theme);
-                        presentation_changed |= cached.revision != previous_revision;
+                        // Prose whose source is provisional went to the worker above;
+                        // other items never have a provisional source.
+                        debug_assert!(!cached.source.provisional());
+                        cached.suspend_continuations();
                     }
                     continue;
                 }

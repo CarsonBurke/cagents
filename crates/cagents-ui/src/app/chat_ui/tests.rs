@@ -5157,6 +5157,82 @@ fn finding_collapsed_reasoning_reveals_it_and_restores_disclosure() {
     assert!(!chat_runtime(&app, card).expanded.contains("reasoning"));
 }
 
+/// #7476: a parent answer read provisionally while it streamed (here its
+/// last line opens TeX math) still owes its parser that line once it stops
+/// growing. Its presentation keeps no unfinished lines, so finishing it means
+/// parsing the whole body. Returning to the parent after the answer finished
+/// under a selected subagent leaves that parse to the worker and keeps the
+/// streamed answer on screen meanwhile, even if the presentation had lost
+/// its mark of being prepared.
+#[test]
+fn returning_to_a_parent_whose_answer_finished_parses_it_off_the_ui_thread() {
+    for unmarked in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        let body = format!(
+            "{}The area is \\(\\pi r",
+            "A paragraph with **rich** `inline` text and [a link](https://example.com).\n\n"
+                .repeat(4096)
+        );
+        assert!(body.len() > 256 * 1024);
+        let answer = item("answer", chat::Role::Assistant, text(&body));
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.busy = true;
+        snapshot.items = vec![answer.clone()];
+        snapshot.subagents = vec![subagent(
+            "child",
+            chat::ToolStatus::Running,
+            vec![presentation_text("child-answer", "Working.")],
+        )];
+        show_chat_snapshot_for_test(&mut app, card, snapshot);
+        let cached = &chat_runtime(&app, card).cache[&answer.id];
+        assert!(!cached.placeholder);
+        assert!(
+            cached.source.provisional(),
+            "open math at a growing answer's end is read provisionally"
+        );
+
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child".into()))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        assert!(!runtime.preparation.contains(&answer.id));
+        // The answer stops growing while the subagent is on screen.
+        publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        let cached = runtime.cache.get_mut(&answer.id).unwrap();
+        assert!(Arc::ptr_eq(cached.item.as_ref().unwrap(), &answer));
+        assert!(cached.source.provisional());
+        if unmarked {
+            cached.preparing = false;
+        }
+        let shown = cached.revision;
+
+        let parser_work = markdown::parser_work_bytes_on_thread();
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
+        assert_eq!(
+            markdown::parser_work_bytes_on_thread(),
+            parser_work,
+            "returning to the parent parses nothing on the UI thread"
+        );
+        let runtime = chat_runtime(&app, card);
+        let cached = &runtime.cache[&answer.id];
+        assert!(runtime.preparation.contains(&answer.id));
+        assert!(cached.preparing && !cached.placeholder);
+        assert_eq!(
+            cached.revision, shown,
+            "the streamed answer stays on screen while the worker finishes it"
+        );
+
+        // The worker reads the open math as the end of the answer.
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        let cached = &runtime.cache[&answer.id];
+        assert!(!cached.preparing && !cached.source.provisional());
+        assert_ne!(cached.revision, shown);
+    }
+}
+
 #[test]
 fn parent_find_reveals_completed_large_thinking_without_reparsing_its_prepared_graph() {
     let (mut app, card, target, handle) = history_app();
