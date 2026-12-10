@@ -447,14 +447,39 @@ pub(super) fn shows_agent(
     db: &Connection,
     agent: &crate::agent_execution::Agent,
 ) -> Result<bool, String> {
-    let id = crate::model::CardId::from_uuid(agent.id.as_uuid());
-    let Some(scope) = owner(db, id)? else {
+    Ok(agent_retirement_view(db, agent)?.is_some())
+}
+
+/// Preserve the console's final output as the same canonical card. Its
+/// authenticated live source remains the witness for later removal.
+pub(super) fn finish_automation_console(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+    source: &crate::model::TerminalSession,
+    exit: crate::model::TerminalExit,
+) -> Result<bool, String> {
+    use crate::model::{CardId, CardKind, TerminalContinuity};
+    let id = CardId::from_uuid(agent.id.as_uuid());
+    let Some(mut view) = agent_retirement_view(db, agent)? else {
         return Ok(false);
     };
-    Ok(read(db, &scope)?
-        .panes
-        .iter()
-        .any(|pane| pane.id == id && current_agent_process(agent, pane)))
+    let before = view.clone();
+    let Some(pane) = view.panes.iter_mut().find(|pane| pane.id == id) else {
+        return Ok(false);
+    };
+    let CardKind::Terminal(current) = &pane.kind else {
+        return Ok(false);
+    };
+    if !crate::agent_execution::same_terminal_process(current, source) {
+        return Ok(false);
+    }
+    let mut finished = current.clone();
+    finished.continuity = TerminalContinuity::Exited { last_exit: exit };
+    write_terminal_source(db, id, current, &finished)?;
+    pane.kind = CardKind::Terminal(finished);
+    view.revision = store::next_revision(db)?;
+    write_from(db, &before, &view, &mut Recorder::default())?;
+    Ok(true)
 }
 
 /// Pane ownership and agent adoption must agree after both commit and restart.

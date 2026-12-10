@@ -956,23 +956,41 @@ impl Handle {
 
     fn release_run(&self, host: &SharedHost, firing: &Firing, now: u64) -> Result<bool, String> {
         use agent_execution::AutomationRelease;
-        let (run, agent, release) = {
-            let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
-            let detail = registry.automation_run_detail(firing.id)?;
-            let run = detail
-                .run
-                .ok_or("The automation lost its accepted run identity")?;
-            let agent = detail
-                .agent
-                .ok_or("The automation lost its agent identity")?;
-            let release = match detail.definition.session_mode {
-                SessionMode::Reuse => AutomationRelease::Reuse,
-                SessionMode::Fresh if registry.keeps_automation_pane(firing, &agent)? => {
-                    AutomationRelease::KeepPane
-                }
-                SessionMode::Fresh => AutomationRelease::Close,
-            };
-            (run, agent, release)
+        let detail = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_run_detail(firing.id)?;
+        let run = detail
+            .run
+            .ok_or("The automation lost its accepted run identity")?;
+        let agent = detail
+            .agent
+            .ok_or("The automation lost its agent identity")?;
+        if !agent.closed
+            && let Err(error) = agent_execution::registry(host).and_then(|store| {
+                agent_execution::publish_automation_pane(host, &store, agent.id, run.id)
+            })
+        {
+            // The initial presentation edge is independent of dispatch. Retry
+            // it while this finished firing still owns its exact agent.
+            tracing::warn!(run = %run.id, %error, "cannot show the automation's conversation yet");
+            return Ok(false);
+        }
+        let release = match detail.definition.session_mode {
+            SessionMode::Reuse => AutomationRelease::Reuse,
+            SessionMode::Fresh
+                if self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .keeps_automation_pane(firing, &agent)? =>
+            {
+                AutomationRelease::KeepPane
+            }
+            SessionMode::Fresh => AutomationRelease::Close,
         };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
@@ -992,7 +1010,8 @@ impl Handle {
                 }
             }
             Ok(agent_execution::Reconciliation::Idle) => {
-                registry.finish_automation_release(firing.id, &agent, now)
+                let current = registry.agent(agent.id)?;
+                registry.finish_automation_release(firing.id, &current, now)
             }
             Ok(agent_execution::Reconciliation::Busy) => {
                 // No cleanup receipt yet. Keep both the exact owner and the

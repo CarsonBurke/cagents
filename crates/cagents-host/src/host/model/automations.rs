@@ -567,6 +567,49 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// The caller proved this worker stopped. Record that terminal generation
+    /// as ended without withdrawing its canonically placed pane.
+    pub(crate) fn finish_automation_console(
+        &mut self,
+        agent: &crate::agent_execution::Agent,
+        source: &crate::model::TerminalSession,
+        exit: crate::model::TerminalExit,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let current =
+            super::execution::read_agent(&tx, agent.id).map_err(|error| error.to_string())?;
+        if current.closed
+            || !current.console.as_ref().is_some_and(|console| {
+                crate::agent_execution::same_terminal_process(console, source)
+            })
+        {
+            return Err("The automation console changed before its exit was saved".into());
+        }
+        let changed = super::views::finish_automation_console(&tx, &current, source, exit)?;
+        if changed {
+            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(changed)
+    }
+
+    pub(crate) fn automation_records_console(
+        &self,
+        run: crate::model::RunId,
+    ) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM automation_firings WHERE run_id=?1 AND auto_open=1)",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     /// A fresh run may release its scheduler slot while its visible
     /// conversation remains open. An unrelated or retired pane grants no
     /// exception to the usual fresh-run cleanup.
@@ -576,40 +619,6 @@ impl Registry {
         agent: &crate::agent_execution::Agent,
     ) -> Result<bool, String> {
         keeps_automation_pane(&self.db, firing, agent)
-    }
-
-    /// Active firings still own their cleanup and reusable providers must
-    /// stay available to the scheduler. Settled fresh conversations use the
-    /// ordinary idle-provider parking path.
-    pub(crate) fn automation_needs_provider(
-        &self,
-        agent: &crate::agent_execution::Agent,
-    ) -> Result<bool, String> {
-        use crate::agent_execution::Origin;
-        let Origin::Automation { id } = &agent.origin else {
-            return Ok(false);
-        };
-        let record: Option<String> = self
-            .db
-            .query_row(
-                "SELECT record FROM automations WHERE id=?1",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        let Some(record) = record else {
-            return Ok(true);
-        };
-        let automation: Automation = decode(&record)?;
-        if automation.reuse_agent == Some(agent.id) {
-            return Ok(true);
-        }
-        if let Some(firing) = automation.active_firing {
-            let firing = read_firing(&self.db, firing)?;
-            return Ok(firing.agent == Some(agent.id));
-        }
-        Ok(false)
     }
 
     /// Called after the execution service proves close/idle at this exact
@@ -654,7 +663,8 @@ impl Registry {
         let definition = read_definition(&tx, automation.id, firing.revision)?;
         if !agent.closed
             && ((definition.session_mode == SessionMode::Fresh
-                && !keeps_automation_pane(&tx, &firing, &agent)?)
+                && (!keeps_automation_pane(&tx, &firing, &agent)?
+                    || !super::execution::process_ended(&tx, agent.id)?))
                 || firing.state == FiringState::Interrupted
                 || agent.session.is_none())
         {
@@ -3758,11 +3768,17 @@ mod tests {
         assert!(registry.publish_automation_dispatch(agent.id, run).unwrap());
         assert!(!registry.publish_automation_dispatch(agent.id, run).unwrap());
         assert!(registry.keeps_automation_pane(&firing, &agent).unwrap());
-        assert!(registry.automation_needs_provider(&agent).unwrap());
+        assert!(
+            registry
+                .finish_automation_release(firing.id, &agent, 230)
+                .is_err()
+        );
         registry
-            .finish_automation_release(firing.id, &agent, 230)
+            .stop_agent_process(agent.session.as_ref().unwrap(), 231)
             .unwrap();
-        assert!(!registry.automation_needs_provider(&agent).unwrap());
+        registry
+            .finish_automation_release(firing.id, &agent, 232)
+            .unwrap();
 
         drop(registry);
         let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();

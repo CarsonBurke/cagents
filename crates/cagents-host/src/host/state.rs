@@ -380,6 +380,8 @@ pub(crate) struct HostState {
     /// Work sent to each resident instance, including before agent adoption.
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
+    /// Last run output acknowledged by each live automation console.
+    pub(super) console_run_reads: BTreeMap<TerminalId, (crate::model::RunId, u64)>,
     /// Conditional provider closes awaiting a definitive outcome.
     pub(super) retiring_providers:
         BTreeMap<TerminalId, Arc<super::chat::capacity::provider_retirement::Completion>>,
@@ -672,6 +674,7 @@ impl HostState {
             reopened_runs: std::collections::VecDeque::new(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
+            console_run_reads: BTreeMap::new(),
             retiring_providers: BTreeMap::new(),
             terminal_hooks: BTreeMap::new(),
             execution_startups: BTreeMap::new(),
@@ -1098,6 +1101,7 @@ impl HostState {
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
         self.chat_work_instances.remove(&id);
+        self.console_run_reads.remove(&id);
         self.direct_chat_resumes.remove(&id);
         self.exited_queue_archive
             .forget_resident(record.execution_instance);
@@ -2061,6 +2065,7 @@ impl HostState {
 
     pub(super) fn retire_terminal(&mut self, terminal_id: TerminalId) -> Option<TerminalRecord> {
         let record = self.remove_terminal_record(terminal_id)?;
+        self.console_run_reads.remove(&terminal_id);
         // A long-lived resident can outlast the bounded publication history.
         // Retain this actual departing worker before absence becomes visible.
         self.published_terminal_workers

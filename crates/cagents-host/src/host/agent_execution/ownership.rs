@@ -377,7 +377,32 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         } else {
             None
         };
-        if release != AutomationRelease::Close {
+        if release == AutomationRelease::KeepPane {
+            // The console acknowledges the persisted outcome after printing
+            // it. Give an attached worker a bounded chance to flush its
+            // result, even while the app window is closed.
+            const CONSOLE_OUTPUT_GRACE_MS: u64 = 3_000;
+            if agent.console.is_some()
+                && expected.finished_ms.is_some_and(|finished| {
+                    now() < finished.saturating_add(CONSOLE_OUTPUT_GRACE_MS)
+                })
+                && host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .console_run_reads
+                    .get(&source.id)
+                    != Some(&(expected.id, expected.revision))
+            {
+                return Ok(Reconciliation::Busy);
+            }
+            let detached = super::detached_work_on_close(host, source.id);
+            if let Some(generation) = idle_generation {
+                handle.close_if_idle_for_resume(generation, detached)?;
+            }
+            super::super::chat::settle_visible_automation(host, &agent, source, &handle)?;
+            return Ok(Reconciliation::Idle);
+        }
+        if release == AutomationRelease::Reuse {
             return Ok(Reconciliation::Idle);
         }
         if let Some(generation) = idle_generation {

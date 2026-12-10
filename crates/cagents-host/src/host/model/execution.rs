@@ -4088,7 +4088,7 @@ fn write_agent_directory(
 /// while it names the agent's current session, so binding a successor or
 /// closing the agent ends it. Older builds ignore the key, and a record they
 /// rewrite drops it, which only restores the older stop behavior.
-fn process_ended(tx: &Connection, agent: AgentId) -> Result<bool, String> {
+pub(super) fn process_ended(tx: &Connection, agent: AgentId) -> Result<bool, String> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1 AND closed = 0
              AND json_extract(record, '$.process_end') = session_id)",

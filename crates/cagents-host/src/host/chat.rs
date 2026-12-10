@@ -8065,6 +8065,116 @@ impl CloseTarget {
     }
 }
 
+/// A settled visible fresh run keeps the exact pane and final snapshot, but
+/// its provider and optional console no longer occupy runtime slots.
+pub(super) fn settle_visible_automation(
+    host: &SharedHost,
+    agent: &crate::agent_execution::Agent,
+    source: &Session,
+    handle: &Handle,
+) -> Result<(), String> {
+    use crate::model::{TerminalContinuity, TerminalExit};
+    let (target, paired, fence) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state
+            .chats
+            .get(&source.id)
+            .filter(|record| record.handle.same_attachment(handle))
+            .ok_or("The exact automation provider changed before settlement")?;
+        let target =
+            CloseTarget::for_execution(&state, record, source).map_err(|error| error.message)?;
+        let paired = match (
+            &record.paired_terminal,
+            &agent.console,
+            state.terminals.get(&source.id),
+        ) {
+            (None, _, None) => None,
+            (Some(worker), Some(issued), Some(current))
+                if worker.same_worker(&current.handle)
+                    && matches_paired_terminal(&current.session, issued, state.proof()) =>
+            {
+                Some((issued.clone(), worker.clone(), state.proof().clone()))
+            }
+            _ => return Err("The exact automation console changed before settlement".into()),
+        };
+        let fence = capacity::Reservation::closing(host, &mut state, &target.source)
+            .map_err(|error| error.message)?;
+        (target, paired, fence)
+    };
+    if !handle.is_completed() {
+        return Err("The automation provider has not confirmed its stop".into());
+    }
+    super::agent_execution::flush_observations(host, source.id, target.instance)?;
+    if let Some((terminal, worker, proof)) = &paired {
+        if worker.holder_identity().is_some() {
+            worker.close_with_receipt(terminal, proof)?;
+        } else {
+            worker.shutdown().map_err(|error| error.to_string())?;
+        }
+    }
+    // A retained reducer can answer reads from its captured final snapshot
+    // after its proved retirement releases the helper and provider.
+    retained_actor::finish_close(host, handle, &target.source)?;
+    super::agent_execution::stopped(host, &target.source)?;
+    let Some((terminal, worker, _)) = paired else {
+        return Ok(());
+    };
+    let exit = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !fence.holds(&state, source.id)
+            || !state
+                .terminals
+                .get(&terminal.id)
+                .is_some_and(|record| worker.same_worker(&record.handle))
+        {
+            return Err(
+                "The paired terminal changed before its final output could be saved".into(),
+            );
+        }
+        match state
+            .descriptor(super::agent_execution::EXECUTION_CLIENT, terminal.id)
+            .map_err(|error| error.message)?
+            .session
+            .continuity
+        {
+            TerminalContinuity::RelaunchAvailable {
+                last_exit: Some(exit),
+                ..
+            } => exit,
+            _ => TerminalExit {
+                code: None,
+                signal: None,
+                occurred_at_unix_ms: super::agent_execution::now().try_into().unwrap_or(i64::MAX),
+            },
+        }
+    };
+    let registry = super::agent_execution::registry(host)?;
+    let changed = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .finish_automation_console(agent, &terminal, exit)?;
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if !fence.holds(&state, source.id)
+        || !state
+            .terminals
+            .get(&terminal.id)
+            .is_some_and(|record| worker.same_worker(&record.handle))
+    {
+        return Err(
+            "The paired terminal changed during settlement; its replacement was retained".into(),
+        );
+    }
+    state.retire_terminal(terminal.id);
+    if let Some(record) = state.chats.get_mut(&source.id) {
+        record.paired_terminal = None;
+    }
+    drop(state);
+    if changed {
+        super::agent_execution::announce(host, &registry);
+    }
+    Ok(())
+}
+
 pub(super) fn close_captured(
     host: &SharedHost,
     target: CloseTarget,

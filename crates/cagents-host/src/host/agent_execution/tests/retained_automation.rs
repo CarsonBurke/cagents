@@ -286,6 +286,111 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
     );
 }
 
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn visible_fresh_automation_releases_capacity_and_keeps_the_exact_transcript() {
+    if isolated_retained() {
+        return;
+    }
+    use crate::automations::SessionMode;
+    use crate::model::CardId;
+
+    let (host, request, path) = fixture();
+    host.lock().unwrap().native_chat_capacity = 1;
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.lock().unwrap().notifications = Some(notifications.handle());
+    let store = registry(&host).unwrap();
+
+    let automation = automation_fixture(&host, &request);
+    let mut definition = automation.definition.clone();
+    definition.session_mode = SessionMode::Fresh;
+    let (_, identity) = store
+        .lock()
+        .unwrap()
+        .automation_for_start(automation.id)
+        .unwrap();
+    let automation = store
+        .lock()
+        .unwrap()
+        .edit_automation(
+            automation.id,
+            automation.revision,
+            definition,
+            now(),
+            identity,
+        )
+        .unwrap();
+    let accepted = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let done = settled(&host, accepted.run.id);
+    assert_eq!(done.state, State::Succeeded);
+    let firing = store
+        .lock()
+        .unwrap()
+        .reconcile_automation_run(done.id, now())
+        .unwrap()
+        .unwrap();
+    let card = CardId::from_uuid(accepted.agent.id.as_uuid());
+
+    let authoritative = store.lock().unwrap().agent(accepted.agent.id).unwrap();
+    let Some(HostedSession::Chat(source)) = &authoritative.session else {
+        panic!("expected the exact hosted conversation");
+    };
+    let original = host.lock().unwrap().chats[&source.id].handle.clone();
+    let control = host.lock().unwrap().control_gate.clone();
+    {
+        let _admission = control.shared();
+        assert_eq!(
+            reconcile_agent_run_under_control(&host, &done, AutomationRelease::KeepPane).unwrap(),
+            Reconciliation::Idle
+        );
+    }
+    assert_eq!(crate::host::chat::capacity::status(&host).used, 0);
+    assert!(original.is_completed());
+    {
+        let mut store = store.lock().unwrap();
+        let current = store.agent(accepted.agent.id).unwrap();
+        assert!(!current.closed);
+        assert!(store.agent_process_ended(current.id).unwrap());
+        store
+            .finish_automation_release(firing.id, &current, now())
+            .unwrap();
+        let pane = store.pane_view(card).unwrap().unwrap();
+        assert_eq!(pane.scope, current.placement);
+        assert_eq!(pane.panes.len(), 1);
+    }
+    let response = crate::host::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatAttach {
+            session: source.clone(),
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(response, ServerResponse::ChatAttached { session, snapshot }
+        if session.id == source.id && !snapshot.items.is_empty())
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.parent().unwrap().join("prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
 /// #4327, end to end: a retained Claude conversation whose provider stopped
 /// reopens by itself for the next prompt. It reopens in the directory the
 /// agent was accepted in, and not at all while a link stands at that path.
