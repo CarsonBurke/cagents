@@ -87,6 +87,8 @@ pub enum Trigger {
     Manual,
     /// A new provider rejection contradicts the cached quota/reset inventory.
     Limit,
+    /// A send needs current quota from an alternate account.
+    Fallback,
 }
 
 /// One account's probe state.
@@ -152,6 +154,7 @@ impl Schedule {
                         .last_limit
                         .is_none_or(|last| now.saturating_sub(last) >= LIMIT_DEBOUNCE)
             }
+            Trigger::Fallback => self.retry_at.is_none_or(|retry| now >= retry),
             Trigger::Tick | Trigger::Focus => {
                 let awaiting = self.awaiting_login(now);
                 let threshold = match (trigger, awaiting) {

@@ -30,7 +30,21 @@ impl Operation for WorkspaceSequence {
     type Reply = WorkspaceSequenceReply;
 }
 
-/// Reads the selected device's recorded account usage as of its own clock.
+/// Refreshes the selected device's stale usage for one registered account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingUsage {
+    pub id: crate::account::AccountId,
+    /// The UI's last known home, or None when the daemon resolves System.
+    pub home: Option<std::path::PathBuf>,
+}
+
+impl Operation for RoutingUsage {
+    const CAPABILITY: Capability = Capability::DeviceRoutingUsage;
+    // Outcome is shared with the ordinary account probe; it uses JSON to
+    // represent optional inventory fields.
+    type Reply = String;
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct AccountsHistory;
 
@@ -652,6 +666,52 @@ mod tests {
     use super::*;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
     use std::fmt::Write as _;
+
+    #[test]
+    fn routing_usage_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.accounts.routing_usage.v1.json"
+        )).unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = RoutingUsage::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = RoutingUsage {
+            id: "codex/system".parse().unwrap(),
+            home: None,
+        };
+        let outcome = serde_json::to_string(&crate::account::observations::Outcome::Busy).unwrap();
+        for (name, envelope) in [
+            (
+                "request",
+                NamedEnvelope::new(297, 41, proof.clone(), feature, &request).unwrap(),
+            ),
+            (
+                "response",
+                NamedEnvelope::new(297, 41, proof.clone(), feature, &outcome).unwrap(),
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap());
+            let Frame::<ClientEnvelope>::Named(decoded) = Frame::decode(&bytes[4..]).unwrap()
+            else {
+                panic!("expected a named frame");
+            };
+            if name == "request" {
+                assert_eq!(decoded.decode_payload::<RoutingUsage>().unwrap(), request);
+            } else {
+                assert_eq!(decoded.decode_payload::<String>().unwrap(), outcome);
+            }
+        }
+    }
 
     #[test]
     fn accounts_history_frames_match_the_recording() {

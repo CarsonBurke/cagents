@@ -311,7 +311,11 @@ fn accept_with_acknowledgment(
             selected.permission_mode =
                 Some(ceiling.child(spec.provider, spec.permission_mode.as_deref())?);
         }
-        selected.account = Some(selected_account(&selected)?.id());
+        selected.account = Some(
+            account_selection::AccountSelection::installation()?
+                .select_for_start(host, &selected)?
+                .id(),
+        );
         // The registry starts an agent placed in a worktree, by this CLI or an
         // older one, in its checkout's channel, and checks the checkout is
         // the project's. The project is named here by its key, however the

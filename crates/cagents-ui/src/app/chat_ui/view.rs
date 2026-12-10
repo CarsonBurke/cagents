@@ -14,6 +14,7 @@ enum ViewTransition<'a> {
     FirstStart,
     /// A new provider is starting on the conversation of one that stopped.
     Resuming,
+    CheckingAccountUsage,
     /// The conversation is moving to another account, named where known.
     MovingAccount {
         account: Option<&'a str>,
@@ -91,6 +92,7 @@ impl From<bool> for ViewTransition<'_> {
 /// back until the move is done.
 fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'static, Message> {
     let text = match transition {
+        ViewTransition::CheckingAccountUsage => "Checking usage on other accounts…".into(),
         ViewTransition::FirstStart => "Starting this conversation…".into(),
         ViewTransition::MovingAccount {
             send: Some(PendingSend::Cancelling),
@@ -111,11 +113,12 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
         _ => "Updating this conversation…".into(),
     };
-    let ViewTransition::MovingAccount {
-        send: Some(send), ..
-    } = transition
-    else {
-        return body(text);
+    let send = match transition {
+        ViewTransition::CheckingAccountUsage => PendingSend::Waiting,
+        ViewTransition::MovingAccount {
+            send: Some(send), ..
+        } => send,
+        _ => return body(text),
     };
     let mut row = widget::row::with_capacity(3)
         .push(crate::ui_controls::activity_spinner(
@@ -2257,6 +2260,14 @@ impl Cagents {
                 },
                 send,
             },
+            ViewTransition::Idle
+                if matches!(
+                    self.cards.get(&card),
+                    Some(CardRuntime::Chat(runtime)) if self.chat_ui.routing_sends.contains_key(&runtime.target)
+                ) =>
+            {
+                ViewTransition::CheckingAccountUsage
+            }
             transition => transition,
         }
     }
@@ -2308,6 +2319,9 @@ impl Cagents {
         };
         let note = match transition {
             ViewTransition::Idle => return None,
+            ViewTransition::CheckingAccountUsage => {
+                "Checking usage on other accounts. Cancel to keep editing your message.".into()
+            }
             ViewTransition::WaitingForWorkspace => {
                 "This conversation is waiting for the shared workspace. Try sending in a moment; your message is kept."
                     .into()
@@ -5705,10 +5719,11 @@ impl Runtime {
             // move to another account, as the Cancel beside that wait does.
             let cancels_send = matches!(
                 transition,
-                ViewTransition::MovingAccount {
-                    send: Some(PendingSend::Waiting),
-                    ..
-                }
+                ViewTransition::CheckingAccountUsage
+                    | ViewTransition::MovingAccount {
+                        send: Some(PendingSend::Waiting),
+                        ..
+                    }
             );
             editor
                 .read_only()

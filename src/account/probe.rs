@@ -54,6 +54,8 @@ pub use reset_consume::consume;
 
 /// The standard deadline for one provider read or a bounded account operation.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
+/// Total time account routing can wait for provider evidence.
+pub const ROUTING_TIMEOUT: Duration = Duration::from_secs(12);
 /// How much of a CLI's stdout a probe reads before giving up on it.
 pub const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -157,6 +159,34 @@ pub async fn run_with_standard_deadline(account: Account, cache: Option<Cache>) 
     run_forced(account, cache, second_home, TIMEOUT).await
 }
 
+/// Read stale routing evidence without overriding another reader or probing
+/// again after it has published. Unlike a forced read, a peer's answer suffices.
+pub async fn run_for_routing(account: Account, cache: Cache) -> Outcome {
+    let deadline = Instant::now() + ROUTING_TIMEOUT;
+    let second_home = second_home(&account, &|name| std::env::var(name).ok());
+    let read = async {
+        loop {
+            let answer = run_reading(
+                account.clone(),
+                Some(cache.clone()),
+                Reuse::Routing,
+                second_home.clone(),
+                Some(deadline),
+            )
+            .await;
+            if !matches!(answer, Outcome::Busy) {
+                return answer;
+            }
+            // A window, another routing request or an account operation owns
+            // the same lock. Once released, reuse its answer if still current.
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    tokio::time::timeout_at(deadline, read)
+        .await
+        .unwrap_or_else(|_| Outcome::Failed("Account usage did not refresh in time".into()))
+}
+
 /// Asks who is signed in to `account`, for callers that use only the
 /// identity: any answer another window cached within [`STALE_AFTER`] serves,
 /// even one whose figures a running conversation advanced since the full
@@ -176,6 +206,8 @@ enum Reuse {
     Reading,
     /// Any recent answer, for a caller that uses only the identity.
     Login,
+    /// A complete reading taken recently enough for a routing decision.
+    Routing,
 }
 
 fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
@@ -232,8 +264,8 @@ async fn run_reading(
     second_home: Option<PathBuf>,
     force_deadline: Option<Instant>,
 ) -> Outcome {
-    let now = now_ms();
     let search_path = search_path().await;
+    let now = now_ms();
     let setup = {
         let account = account.clone();
         let cache = cache.clone();
@@ -264,6 +296,7 @@ async fn run_reading(
             search_path.as_deref(),
             cache.as_ref(),
             result_deadline,
+            reuse == Reuse::Routing,
         ),
     )
     .await;
@@ -324,7 +357,7 @@ async fn run_reading(
     let retryable_quota_error = antigravity
         .as_ref()
         .and_then(|agy| agy.quota_error)
-        .filter(|error| reuse == Reuse::Reading && error.retryable());
+        .filter(|error| matches!(reuse, Reuse::Reading | Reuse::Routing) && error.retryable());
     if let (
         Outcome::Answered {
             identity,
@@ -369,6 +402,12 @@ async fn run_reading(
                         })
                     });
                 cache.store_probe(&key, entry, fingerprint, &account, catalog, quota);
+                if reuse == Reuse::Routing
+                    && let Some(lock) = &lock
+                    && let Err(error) = lock.routing_answered(now_ms())
+                {
+                    tracing::debug!(%error, "could not update routing probe cooldown");
+                }
             }
             drop(lock);
             retained_error
@@ -452,25 +491,56 @@ fn prepare(
     let lock = match cache.try_account_probe_lock(account, key.as_deref()) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => return Prepared::Done(Outcome::Busy),
+        Err(error) if reuse == Reuse::Routing => {
+            return Prepared::Done(Outcome::Failed(format!(
+                "Could not reserve the account usage probe: {error}"
+            )));
+        }
         // Without a lock directory the probe still runs; it only loses the
         // guarantee that another window is not running the same one.
         Err(_) => None,
     };
-    // Only a complete reading stands in for one: an entry whose figures a
-    // running conversation advanced since its inventory was read would make
-    // that older plan, credit and window inventory look as fresh as them.
+    // A routing reply still goes through the ordinary inventory owner.
+    // Reuse a complete reading if the routing freshness test accepts it.
     if reuse != Reuse::Never
         && let Some(entry) = key.as_ref().and_then(|key| cache.load(now).remove(key))
-        && (reuse == Reuse::Login
-            || entry.inventory_observed_at == Some(entry.snapshot.observed_at))
-        && now.saturating_sub(entry.snapshot.observed_at) < STALE_AFTER
+        && match reuse {
+            Reuse::Routing => {
+                entry.inventory_observed_at == Some(entry.snapshot.observed_at)
+                    && super::routing::fresh(&entry.snapshot, now)
+            }
+            _ => {
+                (reuse == Reuse::Login
+                    || entry.inventory_observed_at == Some(entry.snapshot.observed_at))
+                    && now.saturating_sub(entry.snapshot.observed_at) < STALE_AFTER
+            }
+        }
     {
         let mut snapshot = entry.snapshot;
         snapshot.source = UsageSource::Cache;
         return Prepared::Done(answered(entry.identity, snapshot));
     }
+    if reuse == Reuse::Routing {
+        match lock
+            .as_ref()
+            .expect("routing requires the probe lock")
+            .admit_routing_read(now)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Prepared::Done(Outcome::Failed(
+                    "Usage was checked recently. Wait before trying again.".into(),
+                ));
+            }
+            Err(error) => {
+                return Prepared::Done(Outcome::Failed(format!(
+                    "Could not reserve the account usage probe: {error}"
+                )));
+            }
+        }
+    }
     let fingerprint = inputs::fingerprint(account, &program, &|name| std::env::var(name).ok());
-    if reuse != Reuse::Never
+    if matches!(reuse, Reuse::Reading | Reuse::Login)
         && let (Some(key), Some(fingerprint)) = (&key, &fingerprint)
         && let Some(entry) = cache.unchanged(key, fingerprint, now, inputs::UNCHANGED_FOR)
         && inputs::vouches_for(entry.snapshot.status)
@@ -585,10 +655,13 @@ async fn probe_cli(
     search_path: Option<&OsStr>,
     cache: Option<&Cache>,
     deadline: Instant,
+    refresh_login: bool,
 ) -> Result<Probed, String> {
     match account.provider {
         Provider::Claude => probe_claude_with_path(account, program, search_path, cache).await,
-        Provider::Codex => probe_codex_with_path(account, program, search_path).await,
+        Provider::Codex => {
+            probe_codex_with_path(account, program, search_path, refresh_login).await
+        }
         Provider::Omp => Err("Omp does not report account usage".into()),
         Provider::Antigravity => {
             acp::probe_antigravity(account, program, search_path, deadline).await
@@ -2104,16 +2177,17 @@ pub fn match_control_response(frame: &Value, request_id: &str) -> Option<Result<
 /// limits and then closed.
 #[cfg(test)]
 async fn probe_codex(account: &Account, program: &Path) -> Result<Probed, String> {
-    probe_codex_with_path(account, program, current_search_path().as_deref()).await
+    probe_codex_with_path(account, program, current_search_path().as_deref(), false).await
 }
 
 async fn probe_codex_with_path(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
+    refresh_login: bool,
 ) -> Result<Probed, String> {
     let mut session = Session::spawn_codex(account, program, search_path).await?;
-    let result = codex_exchange(&mut session).await;
+    let result = codex_exchange(&mut session, refresh_login).await;
     finish_codex_probe(after_close(result, session.close()).await)
 }
 
@@ -2191,8 +2265,20 @@ fn finish_codex_probe(result: Result<CodexSession, String>) -> Result<Probed, St
                 ));
             }
         },
+        Err(error) if limits_read.is_none() => {
+            if super::codex::error_status(&error) == Some(UsageStatus::NeedsLogin) {
+                return Ok(Probed::state(
+                    UsageStatus::NeedsLogin,
+                    "Codex needs you to sign in again",
+                    account_read.observed_at,
+                    catalog,
+                ));
+            }
+            return Err("Codex could not verify the account's sign-in".into());
+        }
         Err(_) => None,
     };
+    let limits_read = limits_read.ok_or("Codex did not provide account usage")?;
     let observed_at = limits_read.observed_at;
     let mut snapshot = match limits_read.value {
         Ok(result) => super::codex::probe_rate_limits(&result, observed_at)?,
@@ -2242,7 +2328,7 @@ type RpcResult = Result<Value, Value>;
 /// What the app server answered.
 struct CodexSession {
     account: Observed<RpcResult>,
-    limits: Observed<RpcResult>,
+    limits: Option<Observed<RpcResult>>,
     /// The first page of `model/list`, which lists every model Codex offers
     /// in one page of this size. A version without it answers an error, and
     /// one that did not answer within [`MODELS_GRACE`] reads as one.
@@ -2253,7 +2339,10 @@ struct CodexSession {
     config: Option<Observed<RpcResult>>,
 }
 
-async fn codex_exchange(session: &mut Session) -> Result<CodexSession, String> {
+async fn codex_exchange(
+    session: &mut Session,
+    refresh_login: bool,
+) -> Result<CodexSession, String> {
     session
         .send(&json!({"id": 1, "method": "initialize", "params": {
             "clientInfo": {"name": "cagents", "title": "cagents", "version": env!("CARGO_PKG_VERSION")},
@@ -2263,9 +2352,34 @@ async fn codex_exchange(session: &mut Session) -> Result<CodexSession, String> {
         .await?
         .map_err(|_| "Codex refused to start".to_owned())?;
     session.send(&json!({"method": "initialized"})).await?;
+    let params = if refresh_login {
+        json!({"refreshToken": true})
+    } else {
+        json!({})
+    };
     session
-        .send(&json!({"id": 2, "method": "account/read", "params": {}}))
+        .send(&json!({"id": 2, "method": "account/read", "params": params}))
         .await?;
+    let mut answers = CodexAnswers::default();
+    if refresh_login {
+        // The native client refreshes its own session. Get that answer before
+        // quota so a signed-out or unverifiable account cannot look usable.
+        let value = codex_response(session, 2).await?;
+        let observed_at = now_ms();
+        match value.as_ref().ok().map(super::codex::parse_account) {
+            Some(Ok(identity)) if identity.email.is_some() => {}
+            Some(Ok(_)) => return Err("Codex did not identify the signed-in account".into()),
+            _ => {
+                return Ok(CodexSession {
+                    account: Observed { value, observed_at },
+                    limits: None,
+                    models: None,
+                    config: None,
+                });
+            }
+        }
+        answers.account = Some(Observed { value, observed_at });
+    }
     session
         .send(&json!({"id": 3, "method": "account/rateLimits/read"}))
         .await?;
@@ -2275,7 +2389,6 @@ async fn codex_exchange(session: &mut Session) -> Result<CodexSession, String> {
     session
         .send(&json!({"id": 5, "method": "config/read", "params": {}}))
         .await?;
-    let mut answers = CodexAnswers::default();
     while answers.account.is_none() || answers.limits.is_none() {
         answers.take(session.next().await?, now_ms);
     }
@@ -2322,7 +2435,7 @@ impl CodexAnswers {
     fn finish(self) -> CodexSession {
         CodexSession {
             account: self.account.unwrap(),
-            limits: self.limits.unwrap(),
+            limits: self.limits,
             models: self.models,
             config: self.config,
         }

@@ -3758,6 +3758,31 @@ pub fn request(operation: Operation) -> Result<Reply, String> {
     )
 }
 
+/// Read routing evidence on the selected device when it offers that operation.
+#[cfg(feature = "ui")]
+pub fn refresh_routing_usage(
+    account: crate::account::Account,
+) -> Result<crate::account::probe::Outcome, String> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?;
+    let outcome = client
+        .device_routing_usage(crate::terminal_ipc::named::RoutingUsage {
+            id: account.id(),
+            home: match &account.home {
+                crate::account::AccountHome::System => None,
+                _ => account.resolved_home(),
+            },
+        })
+        .map_err(reader_message)?
+        .ok_or("Update cagents on the device to check alternate account usage.")?;
+    serde_json::from_str(&outcome).map_err(|error| error.to_string())
+}
+
 /// Whether a failed file save could still have published.
 #[cfg(feature = "ui")]
 #[derive(Debug, Clone)]

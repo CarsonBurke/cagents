@@ -8,7 +8,7 @@ use crate::terminal_ipc::named::{
     ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
     PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    TerminalHookActivity, WorkspaceSequence, WorkspaceSequenceReply,
+    RoutingUsage, TerminalHookActivity, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -148,6 +148,53 @@ fn dispatch(
             })?;
             let history = cache.history(crate::chat::now_ms().unwrap_or_default());
             reply::<AccountsHistory>(frame, proof, history, Vec::new())
+        }
+        Some(RoutingUsage::CAPABILITY) => {
+            use crate::account::{cache::Cache, home::Homes, probe, registry::Store};
+
+            let request = payload::<RoutingUsage>(frame)?;
+            let gate = control_gate(host);
+            let _shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::DeviceOperation {
+                    operation: device_service::Operation::AccountsRead,
+                },
+            )?;
+            let invalid =
+                |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+            let registry = Store::installation()
+                .ok_or_else(|| invalid("The account registry is unavailable".into()))?
+                .load()
+                .map_err(|error| invalid(error.to_string()))?;
+            if registry.is_newer() {
+                return Err(invalid(
+                    "The account registry needs a newer cagents version".into(),
+                ));
+            }
+            let account = registry
+                .accounts(Homes::installation().as_ref())
+                .into_iter()
+                .find(|account| !account.is_brokered() && account.id() == request.id)
+                .ok_or_else(|| invalid("The alternate account is no longer available".into()))?;
+            let home = account.resolved_home();
+            if (request.home.is_some() || !account.is_system()) && request.home != home {
+                return Err(invalid(
+                    "The alternate account's home changed. Refresh Accounts and try again.".into(),
+                ));
+            }
+            super::super::account_lifecycle::ensure_paths(host, home)?;
+            let cache = Cache::installation()
+                .ok_or_else(|| invalid("The account cache is unavailable".into()))?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| invalid(error.to_string()))?;
+            let outcome = runtime.block_on(probe::run_for_routing(account, cache));
+            let encoded =
+                serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
+            reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
         }
         Some(CandidateRevision::CAPABILITY) => {
             payload::<CandidateRevision>(frame)?;

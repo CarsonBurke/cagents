@@ -95,6 +95,9 @@ pub(super) use table::Sort;
 /// beside the window rows it sits under.
 const POPOVER_CHART_HEIGHT: f32 = 84.0;
 
+/// Cap concurrent routing requests across this window's conversations.
+static ROUTING_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(3);
+
 /// How often a visible, focused window re-reads the clock and asks the
 /// schedule whether an account is due.
 const TICK: Duration = Duration::from_secs(30);
@@ -904,28 +907,31 @@ impl State {
     /// once `current` reports exhaustion. Alternatives need current
     /// successful quota evidence and a nonconflicting identity.
     fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
-        let source = self.account(&current.id())?;
-        if !source
-            .usage()
-            .snapshot
-            .as_ref()
+        self.routing_blocked(current, now)
+            .then(|| self.available_alternate(current, now))
+            .flatten()
+    }
+
+    fn routing_blocked(&self, current: &Account, now: Millis) -> bool {
+        self.account(&current.id())
+            .and_then(|source| source.usage().snapshot.as_ref())
             .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
-        {
-            return None;
-        }
-        self.of(current.provider)
-            .filter(|candidate| {
-                candidate.id != source.id
-                    && candidate.usage().present
-                    && candidate.usage().failure.is_none()
-            })
+    }
+
+    fn alternate_accounts<'a>(
+        &'a self,
+        current: &Account,
+    ) -> impl Iterator<Item = &'a AccountState> {
+        let source = current.id();
+        self.of(current.provider).filter(move |candidate| {
+            candidate.id != source && !candidate.account.is_brokered() && self.listed(candidate)
+        })
+    }
+
+    fn available_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
+        self.alternate_accounts(current)
+            .filter(|candidate| candidate.usage().present && candidate.usage().failure.is_none())
             .filter(|candidate| self.login_conflict(candidate).is_none())
-            .filter(|candidate| {
-                !candidate
-                    .account
-                    .registry_key()
-                    .is_some_and(|key| self.registry.is_archived(key))
-            })
             .filter(|candidate| {
                 candidate
                     .usage()
@@ -3936,6 +3942,47 @@ impl Cagents {
         )
     }
 
+    /// Ask only the alternatives that need new quota evidence to route a send.
+    /// The existing probe owner still fences replies against relinks and sign-ins.
+    pub(super) fn refresh_routing_accounts(
+        &mut self,
+        current: &Account,
+    ) -> (BTreeSet<AccountId>, Task<Message>) {
+        let now = now_ms();
+        let candidates: Vec<_> = self
+            .account_ui
+            .alternate_accounts(current)
+            .filter(|candidate| {
+                candidate.usage().present
+                    && candidate.sign_in_terminal.is_none()
+                    && !candidate.schedule().awaiting_login(now)
+            })
+            .filter(|candidate| {
+                candidate
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|snapshot| !account::routing::fresh(snapshot, now))
+            })
+            .map(|candidate| candidate.id.clone())
+            .collect();
+        let mut waiting = BTreeSet::new();
+        let mut tasks = Vec::new();
+        for id in candidates {
+            if let Some(task) = self.probe_account(&id, Trigger::Fallback, now) {
+                tasks.push(task);
+                waiting.insert(id);
+            } else if self
+                .account_ui
+                .account(&id)
+                .is_some_and(|state| state.schedule().in_flight(now))
+            {
+                waiting.insert(id);
+            }
+        }
+        (waiting, Task::batch(tasks))
+    }
+
     /// New classified rejections invalidate partial live reports as evidence
     /// of reset inventory. One queued forced read survives an older probe.
     /// For a provider that reports no usage, a conversation's report that its
@@ -4050,10 +4097,10 @@ impl Cagents {
     ) -> Option<Task<Message>> {
         let state = self.account_ui.account(id)?;
         let provider = state.account.provider;
-        let trigger = if trigger == Trigger::Manual {
-            trigger
-        } else {
-            state.queued_forced_check().unwrap_or(trigger)
+        let trigger = match trigger {
+            Trigger::Fallback if state.queued_forced_check().is_some() => return None,
+            Trigger::Manual | Trigger::Fallback => trigger,
+            _ => state.queued_forced_check().unwrap_or(trigger),
         };
         // A rejection or its delayed retry can reach this entry point
         // without passing through the periodic visibility check.
@@ -4124,7 +4171,7 @@ impl Cagents {
         if self.account_ui.installed.get(&provider) == Some(&false) {
             return None;
         }
-        let busy = self.account_ui.provider_busy(provider, id, now);
+        let busy = trigger != Trigger::Fallback && self.account_ui.provider_busy(provider, id, now);
         let state = self.account_ui.account_mut(id)?;
         let request = match state.probe.admit(trigger, now, focused, busy) {
             Admission::Idle => return None,
@@ -4145,6 +4192,28 @@ impl Cagents {
         let trigger = request.trigger();
         if matches!(trigger, Trigger::Limit | Trigger::Manual) {
             state.limit_refresh_identity = None;
+        }
+        if trigger == Trigger::Fallback {
+            let account = request.account().clone();
+            return Some(cosmic::task::future(async move {
+                let read = async {
+                    let permit = ROUTING_READS
+                        .acquire()
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::device_service::refresh_routing_usage(account)
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?
+                };
+                let outcome = tokio::time::timeout(probe::ROUTING_TIMEOUT, read)
+                    .await
+                    .unwrap_or_else(|_| Err("Account usage did not refresh in time".into()))
+                    .unwrap_or_else(Outcome::Failed);
+                Message::AccountUi(Action::ProbeFinished(request.answered(outcome, false)))
+            }));
         }
         let account = request.account().clone();
         let force = request.force();
@@ -5491,7 +5560,7 @@ impl Cagents {
         };
         let Completion::Applied(effects) = completion else {
             state.queued = None;
-            return Task::none();
+            return self.routing_probe_finished(&id);
         };
         if effects.clear_login_terminal {
             state.sign_in_terminal = None;
@@ -5516,7 +5585,12 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([remember, publish, self.probe_queued(provider)])
+        Task::batch([
+            remember,
+            publish,
+            self.probe_queued(provider),
+            self.routing_probe_finished(&id),
+        ])
     }
 
     /// Records who a registered account's home reported it is.
@@ -7031,6 +7105,14 @@ impl Cagents {
     /// need current successful quota evidence and a nonconflicting identity.
     pub(super) fn automatic_account(&self, current: &Account) -> Option<Account> {
         self.account_ui.automatic_alternate(current, now_ms())
+    }
+
+    pub(super) fn routing_account_blocked(&self, current: &Account) -> bool {
+        self.account_ui.routing_blocked(current, now_ms())
+    }
+
+    pub(super) fn available_routing_account(&self, current: &Account) -> Option<Account> {
+        self.account_ui.available_alternate(current, now_ms())
     }
 
     /// The longest known worktree or repository root containing `directory`

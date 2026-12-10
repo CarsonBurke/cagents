@@ -6193,6 +6193,106 @@ fn automatic_draft_routing_waits_for_untouched_send_and_same_account_choice_pins
 }
 
 #[test]
+fn automatic_send_refreshes_stale_alternates_with_the_window_unfocused() {
+    use account::schedule::{DISPLAY_STALE_AFTER, Trigger};
+
+    for (healthy, cancel) in [(true, false), (true, true), (false, false)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = chat_runtime(&app, card).target;
+        let now = crate::chat::now_ms().unwrap();
+        let usage = |at| account::probe::Outcome::Answered {
+            identity: Some(account::Identity {
+                email: Some(format!("{}@example.com", uuid::Uuid::from_u128(105))),
+                ..Default::default()
+            }),
+            catalog: None,
+            snapshot: Box::new(account::codex::parse_rate_limits(
+                &serde_json::json!({"ordinaryUsageAllowed": true}),
+                at,
+            )),
+        };
+        let source = Account::system(Provider::Codex).id();
+        let old = now - DISPLAY_STALE_AFTER - 1;
+        let request = app
+            .account_ui
+            .begin_probe_for_test(&alternate, Trigger::Focus, old);
+        drop(
+            app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                request.answered(usage(old), false),
+            ))),
+        );
+        app.refresh_ui.focused = false;
+        let runtime = chat_runtime_mut(&mut app, card);
+        runtime
+            .session
+            .launch
+            .recipe
+            .environment
+            .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+        let handle = runtime.handle().unwrap().clone();
+        handle.judge_limit_for_test(Some(crate::agent_execution::directory::UsageLimit {
+            summary: "Codex usage limit reached".into(),
+            reset: None,
+            resets_at: None,
+        }));
+        Arc::make_mut(&mut runtime.snapshot).finished_at = Some(now);
+        let original = runtime.session.clone();
+        runtime.replace_draft(text_editor::Content::with_text("Keep this message"));
+        assert!(
+            app.automatic_chat_account(target, PromptMode::Send)
+                .is_none()
+        );
+
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Limit)));
+        let request = app.account_ui.pending_probe_for_test(&alternate).unwrap();
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert_eq!(request.trigger(), Trigger::Fallback);
+        assert!(app.account_ui.pending_probe_for_test(&source).is_none());
+        let receipt = Arc::clone(&app.chat_ui.routing_sends[&target].receipt);
+        assert!(
+            visible_text(&app, card)
+                .iter()
+                .any(|text| text == "Checking usage on other accounts…")
+        );
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(request.same(&app.account_ui.pending_probe_for_test(&alternate).unwrap()));
+
+        if cancel {
+            drop(app.handle_chat_ui(Action::CancelAutomaticSend(card)));
+        }
+        let outcome = if healthy {
+            usage(now)
+        } else {
+            account::probe::Outcome::Failed("Account usage did not refresh in time".into())
+        };
+        drop(
+            app.update(Message::AccountUi(account_ui::Action::ProbeFinished(
+                request.answered(outcome, false),
+            ))),
+        );
+        drop(app.handle_chat_ui(Action::RoutingUsageReady(target, receipt)));
+        assert!(!app.chat_ui.routing_sends.contains_key(&target));
+        if healthy && !cancel {
+            assert!(app.chat_account_move_pending(card));
+        } else {
+            if !healthy {
+                drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+                assert!(app.account_ui.pending_probe_for_test(&alternate).is_none());
+            }
+            assert_eq!(chat_runtime(&app, card).session, original);
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim(),
+                "Keep this message"
+            );
+            assert!(!app.chat_start_pending(card));
+            assert!(chat_runtime(&app, card).commands.is_idle());
+        }
+    }
+}
+
+#[test]
 fn automatic_draft_routing_keeps_launch_choices_or_leaves_the_draft_unsent() {
     for (provider, mode, bindable) in [
         (Provider::Antigravity, "plan", true),
