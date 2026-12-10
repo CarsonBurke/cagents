@@ -428,44 +428,83 @@ fn connections_made_before_the_device_answers_wait_for_it() {
     assert_eq!(opened.load(Ordering::SeqCst), 10);
 }
 
-/// A device that stops answering mid-session, as over a link that silently
-/// drops packets, no longer holds new connections: they open on another.
+/// The native fixture relay over the same stdin/stdout link as SSH.
+fn relayed_device(
+    directory: &Path,
+    session: usize,
+    opened: Arc<AtomicUsize>,
+) -> (Link, thread::JoinHandle<()>) {
+    let socket = directory.join(format!("peer-{session}.sock"));
+    let listener = UnixListener::bind(&socket).unwrap();
+    let relay = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lib/fixture-link.py");
+    let mut command = Command::new("/usr/bin/python3");
+    command
+        .args([
+            "-I",
+            "-B",
+            "-c",
+            r#"
+from pathlib import Path
+import runpy, socket, sys
+
+relay = runpy.run_path(sys.argv[1])["DeviceLink"](Path(sys.argv[2]), "fixture")
+with socket.socket(socket.AF_UNIX) as peer:
+    peer.connect(sys.argv[3])
+    with peer.dup() as replies:
+        relay.relay(peer.fileno(), replies.fileno(), lambda: peer.shutdown(socket.SHUT_WR))
+"#,
+        ])
+        .arg(relay)
+        .arg(directory)
+        .arg(socket);
+    let link = spawn_link(command).unwrap();
+    let worker = thread::spawn(move || {
+        let mut ready = [pollfd(listener.as_raw_fd(), libc::POLLIN)];
+        poll(&mut ready, Some(Duration::from_secs(5))).unwrap();
+        assert_ne!(ready[0].revents, 0, "fixture relay did not dial its peer");
+        let (peer, _) = listener.accept().unwrap();
+        let input = file(peer.try_clone().unwrap());
+        let open = Arc::new(move || {
+            opened.fetch_add(1, Ordering::SeqCst);
+            echo_daemon()
+        });
+        let _ = serve(input, file(peer), open, || false);
+    });
+    (link, worker)
+}
+
 #[test]
-fn a_device_that_stops_answering_gives_its_waiting_connections_to_another_session() {
-    let held = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
-    let kept = held.clone();
-    let bridge = Bridge::start(move |session| {
-        if session > 0 {
-            return device(Arc::new(echo_daemon), false);
-        }
-        // It greets, then nothing more comes back.
-        let (window_input, device_input) = UnixStream::pair().unwrap();
-        let (mut device_output, window_output) = UnixStream::pair().unwrap();
-        let (device_stderr, window_stderr) = UnixStream::pair().unwrap();
-        let mut greeting = Outbound::default();
-        greeting.push(Kind::Hello, 0, &hello());
-        let bytes = greeting.bytes.iter().copied().collect::<Vec<_>>();
-        device_output.write_all(&bytes).unwrap();
-        kept.lock()
-            .unwrap()
-            .extend([device_input, device_output, device_stderr]);
-        Link {
-            input: file(window_input),
-            output: file(window_output),
-            stderr: file(window_stderr),
-            child: None,
+fn keepalive_timeout_retries_a_pending_connection_when_the_link_loses_replies() {
+    let directory = Arc::new(tempfile::tempdir().unwrap());
+    let marker = directory.path().join("blackhole-next-after-bytes");
+    // Keep Hello so the mux starts keepalives. Lose the Opened and Pong
+    // that the real peer would send, with its SSH stdout still open.
+    fs::write(&marker, (HEADER + hello().len()).to_string()).unwrap();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let workers = Arc::new(Mutex::new(Vec::new()));
+    let bridge = Bridge::start({
+        let directory = directory.clone();
+        let opened = opened.clone();
+        let workers = workers.clone();
+        move |session| {
+            let (link, worker) = relayed_device(directory.path(), session, opened.clone());
+            workers.lock().unwrap().push(worker);
+            link
         }
     });
+
     let started = Instant::now();
     let mut stream = bridge.connect();
-    round_trip(&mut stream, b"answered elsewhere");
+    round_trip(&mut stream, b"answered on the replacement link");
+    assert!(started.elapsed() >= PING_DEADLINE);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
-    // Within the ping's interval and deadline, rather than SSH's own.
-    assert!(
-        started.elapsed() < PING_INTERVAL + PING_DEADLINE + Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
+    assert_eq!(opened.load(Ordering::SeqCst), 2);
+    assert!(!marker.exists());
+    drop(stream);
+    drop(bridge);
+    for worker in workers.lock().unwrap().drain(..) {
+        worker.join().unwrap();
+    }
 }
 
 /// Between the device and this computer, a link whose answers can be held

@@ -480,6 +480,12 @@ this computer the same way, so `2000000` takes about five seconds over a
 banks at most a second of its rate, so a transfer that starts late is still
 paced. Remove the files for full speed.
 
+For latency on small requests, write a positive number of milliseconds to
+`devices/fixture-device/link-delay-ms`. Each new connection delays bytes by
+that amount in each direction, in order. For example, `150` adds at least
+300 ms to a round trip. The relay bounds its queues, so a slow receiver still
+applies backpressure. The delay and bandwidth settings can be used together.
+
 The status bar shows the build host's real processor, memory and disk load
 unless `$CAGENTS_EVIDENCE_FIXTURE/device-stats` names fixed figures, such as
 `cpu=18,memory=42,disk=57` (each a whole percent, every part once); the
@@ -495,7 +501,16 @@ A window keeps its connection to the device open, so to lose a device the
 window is using, also create `drop`: it ends every open connection at once, as
 a cut link does once SSH notices, and refuses new ones while it exists.
 `freeze` instead stops open connections carrying anything either way until it
-is removed, as a link that silently drops packets would.
+is removed.
+
+To make one connection silently lose replies, write the number of initial
+reply bytes to keep in `devices/fixture-device/blackhole-next-after-bytes`
+before opening it. The next SSH stream consumes the marker, forwards that
+prefix, then discards every later reply while the stream stays open. For the
+current multiplexed bridge, `28` preserves its greeting and loses the open
+acknowledgment and keepalive replies. The pending daemon connection can then
+retry on a healthy SSH stream. Arm the marker before opening the device on
+an idle fixture so another SSH command doesn't consume it first.
 
 The device's private runtime directory hides this computer's systemd user
 manager, so its daemon starts outside a user scope, and a terminal check

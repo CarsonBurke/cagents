@@ -1,0 +1,223 @@
+"""Bounded byte relay for the offline SSH fixture and mux tests."""
+
+from collections import deque
+import math
+import os
+from pathlib import Path
+import select
+import signal
+import subprocess
+import sys
+import time
+
+
+BUFFER_LIMIT = 256 * 1024
+READ_SIZE = 64 * 1024
+
+
+class LinkLost(Exception):
+    """The stream ended before its peer did."""
+
+
+class Direction:
+    def __init__(self, rate, delay, started):
+        self.rate = rate
+        self.delay = delay
+        self.started = started
+        self.sent = 0
+        self.size = 0
+        self.chunks = deque()
+
+    def append(self, chunk, now):
+        if chunk:
+            self.chunks.append((now + self.delay, memoryview(chunk)))
+            self.size += len(chunk)
+
+    def clear(self):
+        self.chunks.clear()
+        self.size = 0
+
+    def allowance(self, now):
+        """Bytes in the first chunk eligible to send, and when to check again."""
+        if not self.chunks:
+            return 0, 200
+        ready_at, chunk = self.chunks[0]
+        if now < ready_at:
+            return 0, math.ceil((ready_at - now) * 1000)
+        if not self.rate:
+            return len(chunk), 200
+        elapsed = now - self.started
+        # An idle link banks at most one second of bandwidth.
+        self.sent = max(self.sent, int((elapsed - 1) * self.rate))
+        available = int(elapsed * self.rate) - self.sent
+        return min(len(chunk), available), 20 if available <= 0 else 200
+
+    def write(self, fd, allowance):
+        ready_at, chunk = self.chunks[0]
+        sent = os.write(fd, chunk[:allowance])
+        self.size -= sent
+        self.sent += sent
+        if sent == len(chunk):
+            self.chunks.popleft()
+        else:
+            self.chunks[0] = (ready_at, chunk[sent:])
+        return sent
+
+
+def number(path, *, minimum=1):
+    if not path.is_file():
+        return None
+    try:
+        value = path.read_text().strip()
+    except FileNotFoundError:
+        return None
+    if not value.isascii() or not value.isdecimal() or int(value) < minimum:
+        raise ValueError(f"{path.name} must be a whole number of at least {minimum}")
+    return int(value)
+
+
+def claim_loss(device):
+    # Rename before reading so simultaneous logins cannot claim the same fault.
+    marker = device / "blackhole-next-after-bytes"
+    if not marker.is_file():
+        return None
+    claimed = device / f".{marker.name}.{os.getpid()}"
+    try:
+        marker.rename(claimed)
+    except FileNotFoundError:
+        return None
+    try:
+        return number(claimed, minimum=0)
+    finally:
+        claimed.unlink()
+
+
+class DeviceLink:
+    def __init__(self, device, host):
+        self.device = device
+        self.host = host
+        self.delay = (number(device / "link-delay-ms") or 0) / 1000
+        self.up_rate = number(device / "link-bytes-per-second") or 0
+        self.down_rate = number(device / "download-bytes-per-second") or 0
+        self.reply_prefix = claim_loss(device)
+        self.publish_fault = device / "drop-after-published-file"
+        self.publish_path = self.expected_text = None
+        try:
+            with self.publish_fault.open("rb") as marker:
+                path, self.expected_text = marker.read(16385).split(b"\n", 1)
+            self.publish_path = (device / os.fsdecode(path)).resolve()
+            if not self.expected_text or len(self.expected_text) > 8192 or device not in self.publish_path.parents:
+                raise ValueError("expected a device-relative file path and 1 to 8192 bytes of text")
+        except FileNotFoundError:
+            pass
+        except ValueError as error:
+            raise ValueError(f"invalid drop-after-published-file: {error}") from error
+        self.write_seen, self.recent_request = False, b""
+
+    def inspect_request(self, chunk):
+        if self.expected_text is not None and not self.write_seen:
+            inspected = self.recent_request + chunk
+            self.write_seen = self.expected_text in inspected
+            self.recent_request = inspected[-len(self.expected_text):]
+
+    def drop_published_reply(self):
+        if not self.write_seen or not self.publish_fault.exists():
+            return
+        try:
+            with self.publish_path.open("rb") as published:
+                if published.read(len(self.expected_text) + 1) != self.expected_text:
+                    return
+            self.publish_fault.unlink()
+        except FileNotFoundError:
+            return
+        raise LinkLost(f"Connection to {self.host} closed by remote host.")
+
+    def relay(self, to_device, from_device, close_device_input):
+        for fd in (0, 1, to_device, from_device):
+            os.set_blocking(fd, False)
+
+        started = time.monotonic()
+        outbound = Direction(self.up_rate, self.delay, started)
+        inbound = Direction(self.down_rate, self.delay, started)
+        reading = answering = device_input_open = True
+        while answering or inbound.size:
+            if (self.device / "drop").exists():
+                raise LinkLost(f"Connection to {self.host} closed by remote host.")
+            frozen = (self.device / "freeze").exists()
+            poller = select.poll()
+            down = 0
+            timeout = 200
+            if not frozen:
+                now = time.monotonic()
+                up, up_wait = outbound.allowance(now)
+                down, down_wait = inbound.allowance(now)
+                if self.reply_prefix is not None:
+                    down = min(down, self.reply_prefix)
+                if reading and outbound.size < BUFFER_LIMIT:
+                    poller.register(0, select.POLLIN)
+                if up > 0:
+                    poller.register(to_device, select.POLLOUT)
+                if answering and inbound.size < BUFFER_LIMIT:
+                    poller.register(from_device, select.POLLIN)
+                timeout = min(timeout, up_wait, down_wait)
+            # Even during a freeze or blackhole, notice when the caller leaves.
+            poller.register(1, select.POLLOUT if down > 0 else 0)
+            for fd, events in poller.poll(timeout):
+                if fd == 1 and events & (select.POLLERR | select.POLLHUP):
+                    raise LinkLost("SSH caller closed the stream.")
+                try:
+                    if fd == 0:
+                        chunk = os.read(0, min(READ_SIZE, BUFFER_LIMIT - outbound.size))
+                        outbound.append(chunk, time.monotonic())
+                        reading = bool(chunk)
+                        self.inspect_request(chunk)
+                    elif fd == to_device:
+                        outbound.write(to_device, up)
+                    elif fd == from_device:
+                        chunk = os.read(from_device, min(READ_SIZE, BUFFER_LIMIT - inbound.size))
+                        answering = bool(chunk)
+                        if chunk:
+                            self.drop_published_reply()
+                            if self.reply_prefix != 0:
+                                inbound.append(chunk, time.monotonic())
+                    elif fd == 1:
+                        sent = inbound.write(1, down)
+                        if self.reply_prefix is not None:
+                            self.reply_prefix -= sent
+                            if self.reply_prefix == 0:
+                                inbound.clear()
+                except BlockingIOError:
+                    pass
+                except (BrokenPipeError, ConnectionResetError):
+                    if fd != to_device:
+                        raise LinkLost("SSH caller closed the stream.") from None
+                    reading = False
+                    outbound.clear()
+            if not reading and not outbound.size and device_input_open:
+                close_device_input()
+                device_input_open = False
+
+
+def relay_command(device, host, command):
+    """Relay a command after the SSH fixture has validated the login paths."""
+    try:
+        link = DeviceLink(Path(device), host)
+    except (ValueError, OverflowError) as error:
+        print(f"fixture-ssh: {error}", file=sys.stderr)
+        return 255
+    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        link.relay(child.stdin.fileno(), child.stdout.fileno(), child.stdin.close)
+        code = child.wait()
+    except LinkLost as error:
+        print(error, file=sys.stderr)
+        code = 255
+    finally:
+        if child.poll() is None:
+            child.send_signal(signal.SIGHUP)
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+    return code if code >= 0 else 255

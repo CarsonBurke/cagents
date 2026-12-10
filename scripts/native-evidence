@@ -955,7 +955,7 @@ prepare_fixture() {
     # writes into both without creating them.
     require_fixture_environment
     local path
-    for path in bin bin/lib bin/curl bin/muse bin/ssh devices home/.config home/.gemini avatars project \
+    for path in bin bin/lib bin/lib/fixture-link.py bin/curl bin/muse bin/ssh devices home/.config home/.gemini avatars project \
                 libexec libexec/claude-terminal libexec/omp scripts acp/agy acp/muse; do
         require_task_path 'fixture state' "$fixture/$path"
     done
@@ -985,6 +985,7 @@ prepare_fixture() {
     # SSH reaches only the devices under devices/, each a second daemon on
     # this computer: save a device whose host is `fixture-device`.
     install -m 755 "$tool_root/tests/fixtures/fixture-ssh.sh" "$fixture/bin/ssh"
+    install -m 644 "$tool_root/tests/fixtures/lib/fixture-link.py" "$fixture/bin/lib/fixture-link.py"
     # Its own Claude home, as a computer someone signed in on has: without
     # one, a chat on the device can't start its provider.
     mkdir -p "$fixture/devices/fixture-device/home/.claude"
