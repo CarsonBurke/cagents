@@ -24,6 +24,15 @@ pub enum Kind {
     Native,
 }
 
+impl Kind {
+    fn directory_name(self) -> &'static str {
+        match self {
+            Self::Terminal => "holders",
+            Self::Native => "native-holders",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Process {
     pub pid: i32,
@@ -288,12 +297,7 @@ impl OriginalRole {
 
 pub fn directory(kind: Kind) -> Result<PathBuf, String> {
     crate::daemon::RuntimePaths::discover()
-        .map(|paths| {
-            paths.directory.join(match kind {
-                Kind::Terminal => "holders",
-                Kind::Native => "native-holders",
-            })
-        })
+        .map(|paths| paths.directory.join(kind.directory_name()))
         .map_err(|error| error.to_string())
 }
 
@@ -502,9 +506,7 @@ fn read_checked(
     metadata: &fs::Metadata,
     allow_unlinked: bool,
 ) -> io::Result<Record> {
-    if !metadata.is_file()
-        || metadata.uid() != crate::daemon::current_uid()
-        || metadata.mode() & 0o077 != 0
+    if !private_regular_file(metadata)
         || (metadata.nlink() != 1 && !(allow_unlinked && metadata.nlink() == 0))
         || metadata.len() > 4096
     {
@@ -516,6 +518,110 @@ fn read_checked(
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes)?;
     serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+
+fn private_regular_file(metadata: &fs::Metadata) -> bool {
+    metadata.is_file()
+        && metadata.uid() == crate::daemon::current_uid()
+        && metadata.mode() & 0o077 == 0
+}
+
+/// Called with the exclusive runtime lease and proof that the recorded owner
+/// belongs to a previous boot. A same-boot restart can have surviving writers
+/// and must keep even unreadable discovery evidence.
+#[cfg(all(feature = "host", any(test, target_os = "macos")))]
+pub(super) fn retire_previous_boot(runtime: &crate::fs_safety::Root) {
+    use crate::fs_safety::open_directory_beneath;
+
+    for kind in [Kind::Terminal, Kind::Native] {
+        let directory = open_directory_beneath(runtime, Path::new(kind.directory_name()));
+        let result = match directory {
+            Ok(directory) => retire_previous_boot_entries(&directory),
+            Err(error) if error.is_not_found() => continue,
+            Err(error) => Err(io::Error::other(error)),
+        };
+        if let Err(error) = result {
+            tracing::warn!(%error, ?kind, "could not clean previous-boot holder registry");
+        }
+    }
+}
+
+#[cfg(all(feature = "host", any(test, target_os = "macos")))]
+fn retire_previous_boot_entries(directory: &crate::fs_safety::Root) -> io::Result<()> {
+    use crate::fs_safety::{any_entry_within, metadata_beneath, unlink_within};
+
+    let metadata = directory.metadata()?;
+    if metadata.uid() != crate::daemon::current_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe holder directory",
+        ));
+    }
+    let mut retired = Vec::new();
+    any_entry_within(directory, |name| {
+        if let Some(metadata) = previous_boot_entry(directory, Path::new(name)) {
+            retired.push((name.to_owned(), metadata));
+        }
+        false
+    })
+    .map_err(io::Error::other)?;
+    for (name, metadata) in retired {
+        let still_named = metadata_beneath(directory, Path::new(&name)).is_ok_and(|current| {
+            current.dev() == metadata.dev()
+                && current.ino() == metadata.ino()
+                && current.nlink() == 1
+                && private_regular_file(&current)
+        });
+        if still_named
+            && let Err(error) = unlink_within(directory, &name)
+            && !error.is_not_found()
+        {
+            tracing::warn!(%error, ?name, "could not retire previous-boot holder file");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "host", any(test, target_os = "macos")))]
+fn previous_boot_entry(directory: &crate::fs_safety::Root, name: &Path) -> Option<fs::Metadata> {
+    let staging = name
+        .as_os_str()
+        .as_encoded_bytes()
+        .strip_prefix(b".cagents-tmp-")
+        .is_some_and(|suffix| {
+            suffix.len() == 32
+                && suffix
+                    .iter()
+                    .all(|&byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        });
+    let discovery = is_discovery_record(name.as_os_str())
+        && name
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| {
+                stem.parse::<TerminalId>()
+                    .is_ok_and(|id| id.to_string() == stem)
+            });
+    if !staging && !discovery {
+        return None;
+    }
+
+    let file = crate::fs_safety::open_beneath(directory, name).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !private_regular_file(&metadata) || metadata.nlink() != 1 {
+        return None;
+    }
+    if staging {
+        return Some(metadata);
+    }
+    // Decodable records can still describe historical execution. I/O errors
+    // and records refused as unsafe still block the census.
+    let torn = read_checked(file, &metadata, false).is_err_and(|error| {
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<serde_json::Error>())
+    });
+    torn.then_some(metadata)
 }
 
 /// Check discovery retirement only after the caller authenticated an exact
@@ -858,6 +964,163 @@ mod tests {
 
         fs::write(live.path(directory), b"{").unwrap();
         assert!(observe().is_err());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_new_boot_retires_torn_discovery_and_abandoned_staging() {
+        let current = crate::daemon::new_host_session_proof().unwrap();
+        let previous = crate::model::HostSessionProof {
+            boot_id: BootId::new(uuid::Uuid::new_v4().to_string()),
+            ..current.clone()
+        };
+
+        for kind in [Kind::Terminal, Kind::Native] {
+            let root = crate::test_fixture::tempdir_with_prefix("holder-reboot-").unwrap();
+            let paths = fixture_runtime(root.path());
+            drop(crate::daemon::HostLease::acquire(&paths, &previous).unwrap());
+            let directory = paths.directory.join(kind.directory_name());
+            crate::secure_file::prepare_private_directory(&directory).unwrap();
+            let mut valid = Record {
+                kind,
+                boot: previous.boot_id.clone(),
+                ..record()
+            };
+            valid.create(&directory).unwrap();
+            let old = valid.path(&directory);
+            valid.boot = current.boot_id.clone();
+            valid.terminal = TerminalId::new();
+            valid.create(&directory).unwrap();
+
+            let torn = directory.join(format!("{}.json", TerminalId::new()));
+            let unsafe_record = directory.join(format!("{}.json", TerminalId::new()));
+            write_private(&torn, b"{");
+            let staging = staged_record(&directory);
+            let receipt = directory.join("retained.closed");
+            let unrelated = directory.join(".cagents-tmp-foreign");
+            write_private(&receipt, b"receipt");
+            write_private(&unrelated, b"other");
+            let link = directory.join(".cagents-tmp-0123456789abcdef0123456789abcdef");
+            std::os::unix::fs::symlink(&receipt, &link).unwrap();
+            let observe = || {
+                observe_records(
+                    &directory,
+                    observed_directory(&directory).unwrap().unwrap(),
+                    kind,
+                    &current.boot_id,
+                    |_| true,
+                )
+            };
+            assert!(observe().is_err());
+            write_private(&unsafe_record, b"{");
+            fs::set_permissions(&unsafe_record, fs::Permissions::from_mode(0o640)).unwrap();
+            let _lease = crate::daemon::HostLease::acquire(&paths, &current).unwrap();
+            assert!(!torn.exists());
+            assert!(!staging.exists());
+            assert_eq!(read(&old).unwrap().boot, previous.boot_id);
+            assert_eq!(fs::read(&unrelated).unwrap(), b"other");
+            assert!(link.is_symlink());
+            assert_eq!(fs::read(&receipt).unwrap(), b"receipt");
+            assert_eq!(
+                observe().unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            fs::remove_file(&unsafe_record).unwrap();
+            assert_eq!(observe().unwrap(), [valid]);
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn absent_torn_and_same_boot_leases_preserve_strict_discovery() {
+        let proof = crate::daemon::new_host_session_proof().unwrap();
+        let same_boot = crate::daemon::lock_owner_bytes(std::process::id(), &proof).unwrap();
+        for lease in [None, Some(b"{".as_slice()), Some(&same_boot)] {
+            let root = crate::test_fixture::tempdir_with_prefix("holder-reboot-").unwrap();
+            let paths = fixture_runtime(root.path());
+            let directory = paths.directory.join("holders");
+            crate::secure_file::prepare_private_directory(&directory).unwrap();
+            if let Some(bytes) = lease {
+                write_private(&paths.lock, bytes);
+            }
+            let torn = directory.join(format!("{}.json", TerminalId::new()));
+            write_private(&torn, b"{");
+            let staging = staged_record(&directory);
+
+            let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+            let observed = observe_records(
+                &directory,
+                observed_directory(&directory).unwrap().unwrap(),
+                Kind::Terminal,
+                &proof.boot_id,
+                |_| true,
+            );
+            assert!(observed.is_err());
+            assert_eq!(fs::read(&torn).unwrap(), b"{");
+            assert!(staging.exists());
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn a_replaced_runtime_lease_cannot_authorize_cleanup() {
+        let root = crate::test_fixture::tempdir_with_prefix("holder-reboot-").unwrap();
+        let paths = fixture_runtime(root.path());
+        let current = crate::daemon::new_host_session_proof().unwrap();
+        let previous = crate::model::HostSessionProof {
+            boot_id: BootId::new(uuid::Uuid::new_v4().to_string()),
+            ..current.clone()
+        };
+        drop(crate::daemon::HostLease::acquire(&paths, &previous).unwrap());
+        let directory = paths.directory.join(Kind::Terminal.directory_name());
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let torn = directory.join(format!("{}.json", TerminalId::new()));
+        write_private(&torn, b"{");
+        let staging = staged_record(&directory);
+
+        let _lease = crate::daemon::HostLease::acquire_before_owner_write(
+            &paths,
+            &current,
+            None,
+            |_, new_owner| {
+                fs::rename(&paths.lock, paths.lock.with_extension("replaced"))?;
+                write_private(&paths.lock, new_owner);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&torn).unwrap(), b"{");
+        assert!(staging.exists());
+    }
+
+    #[cfg(feature = "host")]
+    fn fixture_runtime(directory: &Path) -> crate::daemon::RuntimePaths {
+        crate::daemon::RuntimePaths {
+            directory: directory.to_path_buf(),
+            socket: directory.join("cagentsd.sock"),
+            lock: directory.join("cagentsd.lock"),
+        }
+    }
+
+    #[cfg(feature = "host")]
+    fn write_private(path: &Path, bytes: &[u8]) {
+        use std::io::Write;
+
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+    }
+
+    #[cfg(feature = "host")]
+    fn staged_record(directory: &Path) -> PathBuf {
+        let root = crate::fs_safety::Root::open_local(directory).unwrap();
+        let (_, name) = crate::fs_safety::create_temporary_in(&root, 0o600).unwrap();
+        directory.join(name)
     }
 
     #[test]

@@ -486,6 +486,12 @@ impl HostLease {
         }
         let record = lock_owner_bytes(std::process::id(), proof)?;
         before_write(&lock, &record)?;
+        #[cfg(all(feature = "host", any(test, target_os = "macos")))]
+        if !shared_handoff
+            && let Some(runtime) = previous_boot_runtime(paths, &lock, &proof.boot_id)
+        {
+            holder_registry::retire_previous_boot(&runtime);
+        }
         write_lock_owner_bytes(&lock, &record)?;
         Ok(Self {
             socket_path: paths.socket.clone(),
@@ -806,6 +812,36 @@ fn recorded_owner_exited(mut lock: &File) -> bool {
         && read_lock_metadata::<StoredLockMetadata>(lock).is_ok_and(|stored| {
             stored.pid > 1 && recorded_daemon_exited(stored.pid).unwrap_or(false)
         })
+}
+
+/// The lease's owner proof is synced before the daemon can launch any holder
+/// in this runtime directory. With the exclusive lease held, a previous boot
+/// UUID proves there has been no serving daemon here in this boot. Missing or
+/// damaged metadata grants no cleanup authority.
+#[cfg(all(feature = "host", any(test, target_os = "macos")))]
+fn previous_boot_runtime(
+    paths: &RuntimePaths,
+    lock: &File,
+    boot: &BootId,
+) -> Option<crate::fs_safety::Root> {
+    use crate::fs_safety::{Root, metadata_beneath};
+
+    let (previous, pid) = lease_handoff::recorded_owner(lock).ok()?;
+    let previous_boot = uuid::Uuid::parse_str(previous.boot_id.as_str()).ok()?;
+    let current_boot = uuid::Uuid::parse_str(boot.as_str()).ok()?;
+    if pid <= 1 || !previous.is_complete() || previous_boot == current_boot {
+        return None;
+    }
+    // Retain the directory that names the held lease so a replacement path
+    // cannot redirect cleanup to another daemon's registry.
+    if paths.lock.parent()? != paths.directory {
+        return None;
+    }
+    let runtime = Root::open_local(&paths.directory).ok()?;
+    let named = metadata_beneath(&runtime, Path::new(paths.lock.file_name()?)).ok()?;
+    let held = lock.metadata().ok()?;
+    validate_lock_file(&paths.lock, &named, current_uid()).ok()?;
+    ((named.dev(), named.ino()) == (held.dev(), held.ino())).then_some(runtime)
 }
 
 #[cfg(any(feature = "host", feature = "test-support"))]
