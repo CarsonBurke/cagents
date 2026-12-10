@@ -8,7 +8,7 @@ use std::{
 
 const HANGUP: libc::c_short = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
 
-pub(crate) struct OutputHangup {
+pub struct OutputHangup {
     #[cfg(not(target_os = "macos"))]
     fd: libc::c_int,
     #[cfg(target_os = "macos")]
@@ -17,7 +17,7 @@ pub(crate) struct OutputHangup {
 
 impl OutputHangup {
     // The caller keeps the output descriptor open for this watch's lifetime.
-    pub(crate) fn new(output: BorrowedFd<'_>) -> io::Result<Self> {
+    pub fn new(output: BorrowedFd<'_>) -> io::Result<Self> {
         #[cfg(not(target_os = "macos"))]
         {
             Ok(Self {
@@ -64,7 +64,7 @@ impl OutputHangup {
         }
     }
 
-    pub(crate) fn descriptor(&self) -> libc::pollfd {
+    pub fn descriptor(&self) -> libc::pollfd {
         #[cfg(not(target_os = "macos"))]
         let (fd, events) = (self.fd, 0);
         #[cfg(target_os = "macos")]
@@ -76,7 +76,7 @@ impl OutputHangup {
         }
     }
 
-    pub(crate) fn closed(&self, revents: libc::c_short) -> io::Result<bool> {
+    pub fn closed(&self, revents: libc::c_short) -> io::Result<bool> {
         if revents & HANGUP != 0 {
             return Ok(true);
         }

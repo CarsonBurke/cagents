@@ -80,7 +80,7 @@ pub fn since_boot() -> io::Result<std::time::Duration> {
 /// reads the time the kernel recorded at fork, and answers only while that
 /// process still runs as `pid`: a zombie has no record of it.
 #[cfg(any(feature = "host", test))]
-pub(crate) fn started_at(pid: u32, start: u64) -> Option<std::time::SystemTime> {
+pub fn started_at(pid: u32, start: u64) -> Option<std::time::SystemTime> {
     #[cfg(target_os = "linux")]
     {
         let _ = pid;

@@ -37,7 +37,7 @@ pub mod candidates;
 pub mod chat;
 pub mod close_proof;
 pub mod commands;
-pub mod companion;
+pub use cagents_os::companion;
 pub mod control;
 #[doc(hidden)]
 pub mod daemon;
@@ -45,15 +45,15 @@ pub mod daemon;
 #[doc(hidden)]
 pub mod daemon_health;
 #[doc(hidden)]
-pub mod descriptor;
-pub mod descriptor_frame;
+pub use cagents_os::descriptor;
+pub use cagents_os::descriptor_frame;
 /// The open-descriptor limit of a process that holds many daemon connections:
 /// the daemon, and any process connected to a device through SSH.
 pub mod descriptor_limit;
 #[cfg(feature = "ui")]
 pub mod design;
 pub mod device;
-mod device_selection;
+use cagents_os::device_selection;
 pub mod device_service;
 pub mod device_stats;
 pub mod device_trust;
@@ -66,7 +66,7 @@ pub mod file_read;
 #[doc(hidden)]
 pub mod file_url;
 #[doc(hidden)]
-pub mod filesystem_recovery_context;
+pub use cagents_os::filesystem_recovery_context;
 #[cfg(all(
     any(test, feature = "test-support"),
     feature = "host",
@@ -75,11 +75,10 @@ pub mod filesystem_recovery_context;
 #[doc(hidden)]
 pub mod fixture_startup;
 #[doc(hidden)]
-pub mod flock;
-pub mod fs_safety;
-/// Watches on open files that wake only the subscribers of the changed inode.
-pub mod fs_watch;
-pub mod git_marker;
+pub use cagents_os::flock;
+pub use cagents_os::fs_safety;
+pub use cagents_os::fs_watch;
+pub use cagents_os::git_marker;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod github;
 pub(crate) mod github_failure;
@@ -110,20 +109,20 @@ pub mod permission_review;
 #[cfg(all(test, feature = "ui"))]
 #[path = "persistence_fixture.rs"]
 mod persistence;
-pub mod pinned_process;
-pub mod process;
+pub use cagents_os::pinned_process;
+pub use cagents_os::process;
 pub mod project_location;
 pub mod project_sessions;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_signals;
-pub mod recovery_authority;
+pub use cagents_os::recovery_authority;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod repository;
 #[cfg(feature = "ui")]
 pub mod review_cache;
 pub mod revision;
 #[doc(hidden)]
-pub mod secure_file;
+pub use cagents_os::secure_file;
 mod selected_file_path;
 #[cfg(feature = "ui")]
 mod separator;
@@ -135,7 +134,7 @@ pub mod splitter;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub mod test_timing;
+pub use cagents_os::test_timing;
 #[cfg(all(
     any(test, feature = "test-support"),
     any(feature = "host", feature = "ui")
@@ -151,11 +150,11 @@ pub mod tray;
 pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
-mod user_runtime;
+use cagents_os::user_runtime;
 pub mod work;
 pub mod worktree_cleanup;
 pub mod worktree_content;
-mod worktree_protection;
+use cagents_os::worktree_protection;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod worktree_setup;
 pub use terminal::ipc as terminal_ipc;

@@ -23,7 +23,7 @@ pub fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace
 }
 
 /// The parent of the process whose `/proc` directory is `process`.
-pub(crate) fn parent_of(process: &Path) -> io::Result<u32> {
+pub fn parent_of(process: &Path) -> io::Result<u32> {
     let stat = fs::read(process.join("stat"))?;
     process_stat_fields(&stat)
         .and_then(|mut fields| fields.nth(1)?.parse().ok())

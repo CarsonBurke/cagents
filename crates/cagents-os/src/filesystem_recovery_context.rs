@@ -43,7 +43,7 @@ impl FilesystemRecoveryPlacement {
             Placement::SaveLocal(p) => p.directory(),
         }
     }
-    pub(crate) fn namespace(&self) -> &crate::fs_safety::DirectoryNamespace {
+    pub fn namespace(&self) -> &crate::fs_safety::DirectoryNamespace {
         match &self.0 {
             Placement::Outside(p, _) => p.namespace(),
             Placement::SaveLocal(p) => p.namespace(),
@@ -156,7 +156,7 @@ pub struct FilesystemRecoveryReservation {
     slot: RecoverySlot,
 }
 impl FilesystemRecoveryReservation {
-    pub(crate) fn into_parts(self) -> (FilesystemRecoveryContext, RecoverySlot) {
+    pub fn into_parts(self) -> (FilesystemRecoveryContext, RecoverySlot) {
         (self.context, self.slot)
     }
 }
@@ -306,7 +306,7 @@ impl FilesystemRecoveryContext {
                 })
             }
             Err(ref _local_error) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 {
                     use std::io::Write as _;
                     let _ = writeln!(
@@ -319,7 +319,7 @@ impl FilesystemRecoveryContext {
                     );
                 }
                 let sticky = StickyParent::acquire(target.parent().clone());
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 if let Err(error) = &sticky {
                     use std::io::Write as _;
                     let _ = writeln!(
@@ -596,7 +596,7 @@ impl FilesystemRecoveryContext {
             slot,
         })
     }
-    pub(crate) fn reserve(&self) -> Result<RecoverySlot, String> {
+    pub fn reserve(&self) -> Result<RecoverySlot, String> {
         self.placement
             .validate()
             .map_err(|error| error.to_string())?;

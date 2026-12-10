@@ -26,7 +26,8 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 # Each lane's library test harness: package, its manifest, and the features
 # that select the lane's graph. `cli` is the command-line crate; `shared-cli`
-# tests the shared library without UI or host features. `host` is the daemon's crate;
+# tests the shared library without UI or host features, and `os`, `os-host` and
+# `os-ui` the operating-system layer beneath it under each. `host` is the daemon's crate;
 # `chat-host` its native conversations; `terminal-host` its terminal worker;
 # `source-control` the local and device Git operations; `conversation-history`
 # the providers' histories the Resume conversation picker lists, here and on a device;
@@ -40,6 +41,9 @@ ROOT = Path(__file__).resolve().parents[1]
 LANES = {
     "cli": ("cagents-cli", ROOT / "crates/cagents-cli/Cargo.toml", ()),
     "shared-cli": ("cagents", ROOT / "Cargo.toml", ()),
+    "os": ("cagents-os", ROOT / "crates/cagents-os/Cargo.toml", ()),
+    "os-host": ("cagents-os", ROOT / "crates/cagents-os/Cargo.toml", ("--features", "host")),
+    "os-ui": ("cagents-os", ROOT / "crates/cagents-os/Cargo.toml", ("--features", "ui")),
     "terminal-client": ("cagents-terminal-client", ROOT / "crates/cagents-terminal-client/Cargo.toml", ()),
     "terminal-client-ui": ("cagents-terminal-client", ROOT / "crates/cagents-terminal-client/Cargo.toml", ("--features", "ui")),
     "host": ("cagents-host", ROOT / "crates/cagents-host/Cargo.toml", ()),
@@ -74,7 +78,7 @@ LANES = {
 # check the same before review, so an iteration need not. mise.toml's [vars] define
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
-CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "host": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "os": "cli", "os-host": "host", "os-ui": "ui", "host": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
               "terminal-client": "cli", "terminal-client-ui": "ui", "ui-terminal": "ui",
               "storage-host": "host", "storage-ui": "ui",
               "ui-accounts": "accounts",

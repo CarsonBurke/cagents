@@ -79,7 +79,7 @@ pub fn arguments(pid: u32) -> io::Result<Arguments> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed process arguments"))
 }
 
-pub(crate) fn argument_record(pid: u32) -> io::Result<Vec<u8>> {
+pub fn argument_record(pid: u32) -> io::Result<Vec<u8>> {
     // Reserved, not zeroed: most records are far smaller than the limit, so
     // only the pages the kernel writes are touched.
     let mut buffer: Vec<u8> = Vec::with_capacity(argument_limit()?);
@@ -231,7 +231,7 @@ fn argument_limit() -> io::Result<usize> {
 /// `KERN_PROCARGS2` is the argument count, the executable's path, NUL
 /// padding, then `argc` NUL-terminated arguments and the NUL-terminated
 /// environment, which ends at an empty entry or the end of the record.
-pub(crate) fn parse_arguments(record: &[u8]) -> Option<Arguments> {
+pub fn parse_arguments(record: &[u8]) -> Option<Arguments> {
     let count = usize::try_from(i32::from_ne_bytes(record.get(..4)?.try_into().ok()?)).ok()?;
     let rest = record.get(4..)?;
     let rest = match rest.iter().position(|byte| *byte == 0) {
@@ -308,7 +308,7 @@ pub fn open_files(pid: u32, limit: usize) -> io::Result<Vec<OpenFile>> {
 /// A bounded, complete observation for a caller making an identity claim.
 /// A changed descriptor is uncertainty, even if a later scan could retry.
 #[cfg(feature = "host")]
-pub(crate) fn observed_open_files(pid: u32, limit: usize) -> io::Result<Vec<OpenFile>> {
+pub fn observed_open_files(pid: u32, limit: usize) -> io::Result<Vec<OpenFile>> {
     let mut files = Vec::new();
     for descriptor in descriptors(pid)?
         .into_iter()
@@ -375,7 +375,7 @@ fn open_file(pid: u32, descriptor: i32) -> io::Result<OpenFile> {
 }
 
 /// Every descriptor `pid` holds, as `PROC_PIDLISTFDS` reports them.
-pub(crate) fn descriptors(pid: u32) -> io::Result<Vec<libc::proc_fdinfo>> {
+pub fn descriptors(pid: u32) -> io::Result<Vec<libc::proc_fdinfo>> {
     let pid = kernel_pid(pid)?;
     let entry = std::mem::size_of::<libc::proc_fdinfo>();
     // The list can grow before it is read, so leave room and retry if it

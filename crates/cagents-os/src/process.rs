@@ -15,13 +15,13 @@ pub mod table;
 pub use image::command_line;
 pub use image::current_executable;
 #[cfg(all(target_os = "macos", feature = "host"))]
-pub(crate) use image::own_code_address;
+pub use image::own_code_address;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use image::own_image;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub use image::pin_own_image;
 #[cfg(target_os = "macos")]
-pub(crate) use image::{mapped_executable_identity, mapped_region_identity};
+pub use image::{mapped_executable_identity, mapped_region_identity};
 
 use crate::descriptor::{OutputHangup, set_nonblocking};
 #[cfg(all(target_os = "macos", feature = "host"))]
@@ -217,7 +217,7 @@ pub fn become_subreaper() -> io::Result<()> {
 /// is killed outright.
 ///
 /// This and the two signal numbers below are crate-internal rather than
-/// public: `crate::lsp` terminates language-server process groups through the
+/// public: `cagents::lsp` terminates language-server process groups through the
 /// same primitives so that the crate keeps exactly one implementation of
 /// process-group signalling, and therefore exactly one `unsafe` block.
 pub const TERMINATION_GRACE: Duration = Duration::from_millis(150);
@@ -261,7 +261,7 @@ fn validate_inherited_fd(fd: i32) -> io::Result<()> {
 /// Input exposed through a FIFO that Git opens after entering its worktree.
 #[cfg(any(feature = "host", feature = "ui"))]
 #[derive(Clone)]
-pub(crate) struct CheckoutInput(Arc<CheckoutInputState>);
+pub struct CheckoutInput(Arc<CheckoutInputState>);
 
 #[cfg(any(feature = "host", feature = "ui"))]
 struct CheckoutInputState {
@@ -289,7 +289,7 @@ impl Eq for CheckoutInput {}
 
 #[cfg(any(feature = "host", feature = "ui"))]
 impl CheckoutInput {
-    pub(crate) fn new(
+    pub fn new(
         fifo: PathBuf,
         directory: &crate::fs_safety::Root,
         verify: impl Fn() -> io::Result<()> + Send + Sync + 'static,
@@ -344,7 +344,7 @@ pub struct CommandSpec {
     pub stderr_limit: usize,
     // Borrowed only during execute; the journal holds a scoped SH lock. The
     // child opens its independent SH description after fork and retains it across exec.
-    pub(crate) inherited_lease: Option<i32>,
+    pub inherited_lease: Option<i32>,
     inherited_files: Vec<InheritedFile>,
     #[cfg(any(feature = "host", feature = "ui"))]
     held_directory: Option<InheritedFile>,
@@ -412,7 +412,7 @@ impl CommandSpec {
     }
 
     #[cfg(any(feature = "host", feature = "ui"))]
-    pub(crate) fn checkout_input(mut self, input: CheckoutInput, bytes: Vec<u8>) -> Self {
+    pub fn checkout_input(mut self, input: CheckoutInput, bytes: Vec<u8>) -> Self {
         self.checkout_input = Some(input);
         self.stdin(bytes)
     }
@@ -440,7 +440,7 @@ impl CommandSpec {
     /// `/proc/self/fd/<number>` on Linux or `/dev/fd/<number>` on Darwin.
     /// The parent keeps CLOEXEC; only a forked child clears it. Ownership is
     /// also retained by `to_command`, even if this spec is dropped first.
-    pub(crate) fn inherit_file(mut self, file: Arc<std::fs::File>) -> io::Result<Self> {
+    pub fn inherit_file(mut self, file: Arc<std::fs::File>) -> io::Result<Self> {
         validate_inherited_fd(file.as_raw_fd())?;
         self.inherited_files.push(InheritedFile(file));
         Ok(self)
@@ -451,7 +451,7 @@ impl CommandSpec {
     /// Resolve the executable before changing cwd so relative PATH entries
     /// cannot take a different program from the retained directory.
     #[cfg(any(feature = "host", feature = "ui"))]
-    pub(crate) fn cwd_held(mut self, directory: Arc<std::fs::File>) -> io::Result<Self> {
+    pub fn cwd_held(mut self, directory: Arc<std::fs::File>) -> io::Result<Self> {
         if !self.program.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -779,9 +779,9 @@ impl ProcessOutput {
 }
 
 /// Test resource gates can observe cancellation without a descriptor.
-#[cfg(all(test, feature = "ui"))]
+#[cfg(all(any(test, feature = "test-support"), feature = "ui"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WaitEvent {
+pub enum WaitEvent {
     Cancelled,
 }
 
@@ -808,7 +808,7 @@ struct CancellationState {
 /// Bounded signals coalesce repeated notifications and never block cancellation.
 #[derive(Debug)]
 enum CancellationNotifier {
-    #[cfg(all(test, feature = "ui"))]
+    #[cfg(all(any(test, feature = "test-support"), feature = "ui"))]
     Process(mpsc::Sender<WaitEvent>),
     #[cfg(any(feature = "host", feature = "ui", test))]
     Signal(mpsc::SyncSender<()>),
@@ -818,7 +818,7 @@ enum CancellationNotifier {
 impl CancellationNotifier {
     fn notify(&self) {
         match self {
-            #[cfg(all(test, feature = "ui"))]
+            #[cfg(all(any(test, feature = "test-support"), feature = "ui"))]
             Self::Process(sender) => {
                 let _ = sender.send(WaitEvent::Cancelled);
             }
@@ -871,8 +871,8 @@ impl CancellationToken {
 
     /// Registers a waker for the duration of one blocking wait. The returned
     /// guard deregisters it, so a long-lived token does not accumulate senders.
-    #[cfg(all(test, feature = "ui"))]
-    pub(crate) fn register(&self, waker: mpsc::Sender<WaitEvent>) -> CancellationWaker<'_> {
+    #[cfg(all(any(test, feature = "test-support"), feature = "ui"))]
+    pub fn register(&self, waker: mpsc::Sender<WaitEvent>) -> CancellationWaker<'_> {
         self.register_notifier(CancellationNotifier::Process(waker))
     }
 
@@ -880,7 +880,7 @@ impl CancellationToken {
     /// before checking cancellation, then recheck the flag after every wake.
     /// A full channel already contains a wake, so cancelling never blocks.
     #[cfg(any(feature = "host", feature = "ui", test))]
-    pub(crate) fn register_signal(&self, waker: mpsc::SyncSender<()>) -> CancellationWaker<'_> {
+    pub fn register_signal(&self, waker: mpsc::SyncSender<()>) -> CancellationWaker<'_> {
         self.register_notifier(CancellationNotifier::Signal(waker))
     }
 
@@ -891,7 +891,7 @@ impl CancellationToken {
     }
 }
 
-pub(crate) struct CancellationWaker<'token> {
+pub struct CancellationWaker<'token> {
     state: &'token CancellationState,
     id: u64,
 }
@@ -1008,7 +1008,7 @@ fn exit_signal(_status: &ExitStatus) -> Option<i32> {
 ///
 /// Callers must retain original process identity and keep the group leader
 /// unreaped through every signal. Crate-internal so that
-/// `crate::lsp` reuses this single implementation — and its single `unsafe`
+/// `cagents::lsp` reuses this single implementation — and its single `unsafe`
 /// block — instead of declaring `kill` a second time; it is not public API.
 #[cfg(unix)]
 pub fn signal_process_group(process_group: u32, signal: i32) {

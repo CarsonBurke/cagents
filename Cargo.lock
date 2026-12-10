@@ -1265,6 +1265,7 @@ dependencies = [
  "bitflags 2.13.1",
  "blake3",
  "cagents-mobile-api",
+ "cagents-os",
  "cagents-source-control",
  "clap",
  "clap_complete",
@@ -1536,6 +1537,19 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cagents-os"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
 ]
 
 [[package]]

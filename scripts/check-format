@@ -29,7 +29,7 @@ cd "$root" || exit
 # these packages and the direct include inputs below.
 cargo_status=0
 cargo fmt ${check:+"$check"} \
-    -p cagents -p cagents-cli -p cagents-chat-host -p cagents-host \
+    -p cagents -p cagents-os -p cagents-cli -p cagents-chat-host -p cagents-host \
     -p cagents-terminal-host -p cagents-terminal-client -p cagents-work-client \
     -p cagents-fixture-workspace -p cagents-git-watch -p cagents-source-control \
     -p cagents-conversation-history -p cagents-window-store \

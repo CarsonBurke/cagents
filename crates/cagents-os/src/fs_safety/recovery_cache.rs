@@ -157,17 +157,17 @@ impl<T> std::fmt::Debug for RecoveryDirectory<T> {
 }
 impl<T> RecoveryDirectory<T> {
     #[cfg(test)]
-    pub(crate) fn directory(&self) -> &Root {
+    pub fn directory(&self) -> &Root {
         self.publication.directory()
     }
     #[cfg(test)]
-    pub(crate) fn context(&self) -> &FilesystemRecoveryContext {
+    pub fn context(&self) -> &FilesystemRecoveryContext {
         &self.context
     }
     /// Actual held-FD observation after private setup, not mkdir's umask-applied
     /// initial mode. Consumers must revalidate before later permission effects.
     #[cfg(test)]
-    pub(crate) fn private_metadata(&self) -> &std::fs::Metadata {
+    pub fn private_metadata(&self) -> &std::fs::Metadata {
         &self.private_metadata
     }
     /// Transfer ALL authority into the lower Holding/Undo owner. No uncharged

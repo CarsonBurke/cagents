@@ -63,7 +63,7 @@ pub fn sqlite_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 
 /// Spell a path through the target of Darwin's immutable system link, when
 /// present. Other components are carried over without resolving them.
-pub(crate) fn sealed_system_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+pub fn sealed_system_path(path: &Path) -> std::borrow::Cow<'_, Path> {
     #[cfg(target_os = "macos")]
     {
         let mut components = path.components();
@@ -93,7 +93,7 @@ pub(crate) fn sealed_system_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 /// links qualify, not other root links such as `synthetic.conf` entries.
 /// Linux has no equivalent.
 #[cfg(target_os = "macos")]
-pub(crate) fn is_sealed_system_link(component: &Path, metadata: &fs::Metadata) -> bool {
+pub fn is_sealed_system_link(component: &Path, metadata: &fs::Metadata) -> bool {
     let Some(name) = component.file_name() else {
         return false;
     };
@@ -114,7 +114,7 @@ pub(crate) fn is_sealed_system_link(component: &Path, metadata: &fs::Metadata) -
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn is_sealed_system_link(_component: &Path, _metadata: &fs::Metadata) -> bool {
+pub fn is_sealed_system_link(_component: &Path, _metadata: &fs::Metadata) -> bool {
     false
 }
 
@@ -198,7 +198,7 @@ pub fn validate_and_privatize_open_file(path: &Path, file: &File) -> io::Result<
 }
 
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn open_existing_private_file(path: &Path) -> io::Result<File> {
+pub fn open_existing_private_file(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
@@ -207,7 +207,7 @@ pub(crate) fn open_existing_private_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub(crate) fn open_owned_regular_file_readonly(path: &Path) -> io::Result<(File, fs::Metadata)> {
+pub fn open_owned_regular_file_readonly(path: &Path) -> io::Result<(File, fs::Metadata)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK | libc::O_CLOEXEC)
@@ -401,26 +401,5 @@ mod tests {
                 Path::new("/private/tmp/store.sqlite3")
             );
         }
-    }
-
-    /// A store under a sealed system link, as every store a test keeps in
-    /// Darwin's `$TMPDIR` is, opens with `SQLITE_OPEN_NOFOLLOW` through it.
-    #[cfg(any(feature = "host", feature = "ui"))]
-    #[test]
-    fn a_store_opens_nofollow_through_its_sqlite_path() {
-        use rusqlite::{Connection, OpenFlags};
-        let directory = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
-        let path = directory.path().join("store.sqlite3");
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        Connection::open_with_flags(sqlite_path(&path), flags)
-            .unwrap()
-            .execute_batch("CREATE TABLE t (x)")
-            .unwrap();
-        // The database itself must still not be a link.
-        let link = directory.path().join("link.sqlite3");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(Connection::open_with_flags(sqlite_path(&link), flags).is_err());
     }
 }

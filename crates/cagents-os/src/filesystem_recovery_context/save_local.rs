@@ -59,7 +59,7 @@ impl SaveTargetAuthority {
         let parent = Arc::new(parent);
         let parent_stamp = recovery_directory_stamp(&parent)?;
         let protection = protect(&parent);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Err(error) = &protection {
             use std::io::Write as _;
             let _ = writeln!(

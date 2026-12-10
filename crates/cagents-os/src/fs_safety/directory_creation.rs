@@ -99,7 +99,7 @@ impl StickyParent {
             || (metadata.uid() != 0 && metadata.uid() != euid)
             || metadata.mode() & 0o1000 == 0
         {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             {
                 use std::io::Write as _;
                 let _ = writeln!(
@@ -128,7 +128,7 @@ impl StickyParent {
         parent.validate()?;
         Ok(parent)
     }
-    pub(crate) fn validate(&self) -> io::Result<()> {
+    pub fn validate(&self) -> io::Result<()> {
         let current = self.directory.metadata()?;
         let euid = unsafe { libc::geteuid() };
         if recovery_directory_stamp(&self.directory)? != self.stamp
@@ -144,7 +144,7 @@ impl StickyParent {
         sticky_parent_effective_access(&self.directory)
     }
     /// The exact retained parent proof; Arc aliases add no native handle.
-    pub(crate) fn directory(&self) -> &Arc<Root> {
+    pub fn directory(&self) -> &Arc<Root> {
         &self.directory
     }
     /// One native parent handle; Arc aliases do not add descriptors.
@@ -326,7 +326,7 @@ impl OwnedPrivateSibling {
         Ok(())
     }
     #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
-    pub(crate) fn directory(&self) -> io::Result<&Root> {
+    pub fn directory(&self) -> io::Result<&Root> {
         self.validate()?;
         Ok(self.directory.as_ref().unwrap())
     }
@@ -334,7 +334,7 @@ impl OwnedPrivateSibling {
         self.validate()?;
         Ok(self.directory.as_ref().unwrap().clone())
     }
-    pub(crate) fn validate(&self) -> io::Result<()> {
+    pub fn validate(&self) -> io::Result<()> {
         self.parent.validate()?;
         let directory = self.directory.as_ref().ok_or_else(|| {
             io::Error::other("Private sibling initial acquisition remains unresolved")
@@ -364,7 +364,7 @@ impl OwnedPrivateSibling {
     // unused.
     #[cfg(test)]
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub(crate) fn is_resolved(&self) -> bool {
+    pub fn is_resolved(&self) -> bool {
         self.removed && self.synced
     }
     #[cfg(test)]
@@ -376,10 +376,10 @@ impl OwnedPrivateSibling {
             .join(self.quarantined.as_ref().unwrap_or(&self.name))
     }
     #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
-    pub(crate) fn is_removed(&self) -> bool {
+    pub fn is_removed(&self) -> bool {
         self.removed
     }
-    pub(crate) fn cleanup_empty(&mut self) -> io::Result<()> {
+    pub fn cleanup_empty(&mut self) -> io::Result<()> {
         self.cleanup_with_hooks(|| {}, sync_directory)
     }
     /// Save may retire positively removed sibling custody with a durability

@@ -1,0 +1,33 @@
+//! The operating-system layer the rest of cagents stands on: descriptors,
+//! processes, locks, the runtime directory and the filesystem operations
+//! that resist a concurrently changing tree.
+//!
+//! It names nothing above it, so editing the application never recompiles
+//! it. The shared library re-exports each module under its old path.
+
+pub mod companion;
+#[doc(hidden)]
+pub mod descriptor;
+pub mod descriptor_frame;
+#[doc(hidden)]
+pub mod device_selection;
+#[doc(hidden)]
+pub mod filesystem_recovery_context;
+#[doc(hidden)]
+pub mod flock;
+pub mod fs_safety;
+/// Watches on open files that wake only the subscribers of the changed inode.
+pub mod fs_watch;
+pub mod git_marker;
+pub mod pinned_process;
+pub mod process;
+pub mod recovery_authority;
+#[doc(hidden)]
+pub mod secure_file;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_timing;
+#[doc(hidden)]
+pub mod user_runtime;
+#[doc(hidden)]
+pub mod worktree_protection;

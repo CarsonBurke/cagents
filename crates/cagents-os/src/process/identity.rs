@@ -15,7 +15,7 @@ use std::{
 };
 
 /// Pins `child` for its executor's lifetime. Call before anything can reap it.
-pub(crate) fn child_identity(child: &std::process::Child) -> io::Result<OwnedFd> {
+pub fn child_identity(child: &std::process::Child) -> io::Result<OwnedFd> {
     unreaped_child_identity(child.id())
 }
 

@@ -61,7 +61,7 @@ impl FileRevision {
             .map(|metadata| Self::from_metadata(&metadata))
     }
 
-    pub(crate) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Self {
         use std::os::unix::fs::MetadataExt;
 
         Self {
@@ -178,7 +178,7 @@ impl Root {
 
     /// Opens a path derived from this installation's own local state. The
     /// caller must establish that the path is independent of device input.
-    pub(crate) fn open_local(root: &Path) -> io::Result<Self> {
+    pub fn open_local(root: &Path) -> io::Result<Self> {
         let name = c_path(root)?;
         let flags = DIRECTORY_HANDLE | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         // SAFETY: `name` is a NUL-terminated string that outlives the call, and
@@ -199,7 +199,7 @@ impl Root {
     /// Use the directory descriptor received by a file reader process.
     /// The caller supplies the original path when reporting errors.
     #[cfg(any(feature = "host", feature = "ui"))]
-    pub(crate) fn from_inherited_directory(directory: OwnedFd) -> Self {
+    pub fn from_inherited_directory(directory: OwnedFd) -> Self {
         Self {
             directory,
             path: PathBuf::from("."),
@@ -228,7 +228,7 @@ impl Root {
 
     /// Duplicate the retained directory for a command that must resolve the
     /// same object through an inherited descriptor, independent of its name.
-    pub(crate) fn retained_directory(&self) -> io::Result<File> {
+    pub fn retained_directory(&self) -> io::Result<File> {
         self.directory.try_clone().map(File::from)
     }
 
@@ -251,7 +251,7 @@ impl Root {
     /// Darwin has no per-process descriptor namespace another process can
     /// address, so there is no equivalent there.
     #[cfg(all(target_os = "linux", any(feature = "ui", feature = "host")))]
-    pub(crate) fn process_path(&self) -> PathBuf {
+    pub fn process_path(&self) -> PathBuf {
         PathBuf::from(format!(
             "/proc/{}/fd/{}",
             std::process::id(),
@@ -259,7 +259,7 @@ impl Root {
         ))
     }
 
-    pub(crate) fn descriptor(&self) -> RawFd {
+    pub fn descriptor(&self) -> RawFd {
         self.directory.as_raw_fd()
     }
 }
@@ -268,7 +268,7 @@ impl Root {
 /// This intentional literal parent lookup is separate from confined public
 /// component resolution: `open_at` MUST continue rejecting user-supplied `..`.
 /// The returned descriptor alone does not grant placement/effect consent.
-pub(crate) fn retained_parent_directory(root: &Root) -> io::Result<Root> {
+pub fn retained_parent_directory(root: &Root) -> io::Result<Root> {
     let flags = DIRECTORY_HANDLE | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: the directory is retained, the ONLY lookup is this static NUL-
     // terminated parent literal, and openat returns a fresh owned descriptor.
@@ -355,7 +355,7 @@ impl ResolveError {
         }
     }
 
-    pub(crate) fn io(path: &Path, error: &io::Error) -> Self {
+    pub fn io(path: &Path, error: &io::Error) -> Self {
         // `EACCES`, `EPERM` and `EROFS` are the three ways the kernel says "not
         // by you": the permission bits refuse it, a file attribute or a missing
         // capability refuses it, or the whole filesystem is mounted read-only.
@@ -562,7 +562,7 @@ fn entry_identity(
 /// reaches the object, as after it was moved or replaced, and the underlying
 /// error when either cannot be stat'ed.
 #[cfg(all(target_os = "macos", any(feature = "host", feature = "ui")))]
-pub(crate) fn reaching_path(held: &File) -> io::Result<PathBuf> {
+pub fn reaching_path(held: &File) -> io::Result<PathBuf> {
     use std::os::unix::fs::MetadataExt;
     let path = descriptor_path(held.as_raw_fd())?;
     let reached = std::fs::symlink_metadata(&path)?;
@@ -579,7 +579,7 @@ pub(crate) fn reaching_path(held: &File) -> io::Result<PathBuf> {
 /// The path the kernel currently records for an open descriptor. It is a name,
 /// not an identity: a caller must verify what it reaches through it.
 #[cfg(target_os = "macos")]
-pub(crate) fn descriptor_path(descriptor: RawFd) -> io::Result<PathBuf> {
+pub fn descriptor_path(descriptor: RawFd) -> io::Result<PathBuf> {
     let mut buffer = vec![0_u8; libc::PATH_MAX as usize];
     // SAFETY: `F_GETPATH` writes at most `MAXPATHLEN` (`PATH_MAX`) bytes,
     // including the terminating NUL, into the buffer, which is that long.
@@ -869,7 +869,7 @@ fn directory_beneath(root: &Root, relative: &Path) -> Result<Root, ResolveError>
 
 /// The first `limit` direct child names of a retained directory, and whether
 /// it holds more, for a caller that handles an oversized directory itself.
-pub(crate) fn first_entries_within(
+pub fn first_entries_within(
     directory: &Root,
     limit: usize,
 ) -> Result<(Vec<OsString>, bool), ResolveError> {

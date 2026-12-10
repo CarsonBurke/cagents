@@ -209,7 +209,14 @@ The daemon (`crates/cagents-host/src/host`) and the `cagentsd` binary are the
 `cagents-host` package in `crates/cagents-host`, which depends on the shared
 library's `host` feature; inside it `crate::chat` and the like name the shared
 library's modules, so the daemon's paths read as they did in the root package.
-Editing the daemon recompiles only that package. The daemon's native chat
+Editing the daemon recompiles only that package. The operating-system layer
+under the shared library (`fs_safety`, `process`, `descriptor`, `flock`,
+`secure_file`, `pinned_process` and the other filesystem and process modules
+that name nothing above themselves) is the `cagents-os` package in
+`crates/cagents-os`; the shared library re-exports each module, so
+`crate::fs_safety` still names it everywhere, and every lane builds it with
+the same `host` and `ui` features as the shared library. Editing the shared
+library no longer recompiles that layer. The daemon's native chat
 (the provider adapters in `chat::protocol`, `chat::runtime` and
 `chat::native_holder`) is the `cagents-chat-host` package in
 `crates/cagents-chat-host`, between the shared library and the daemon; it uses
@@ -2335,7 +2342,9 @@ For focused library tests, `scripts/test-lib` builds one lane's library test
 harness and runs exactly the tests you name, through one `scripts/cargo-gate test`
 command; `--clippy` also lints the lane once they pass
 ([lane checks](#feature-boundaries)). The `cli` lane runs the execution tests (`-p cagents-cli`) and
-`shared-cli` runs the shared library's tests without host or UI features.
+`shared-cli` runs the shared library's tests without host or UI features;
+`os`, `os-host` and `os-ui` run the operating-system layer's (`-p cagents-os`)
+without features, under `host` and under `ui`.
 The `host` lane runs the daemon's tests (`-p cagents-host`), `chat-host` the
 native chat's (`-p cagents-chat-host`), `terminal-host` the terminal worker's
 (`-p cagents-terminal-host`), and
