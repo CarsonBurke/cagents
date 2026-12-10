@@ -36,6 +36,14 @@ pub trait PullRequestGit: Send + Sync {
         cancellation: &CancellationToken,
     ) -> Result<Vec<RemoteRecord>, RepositoryError>;
 
+    /// Find the checkout's fetch remote for this GitHub repository.
+    fn matching_remote(
+        &self,
+        worktree: &Path,
+        repository: &GitHubRepoKey,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError>;
+
     fn fetch_pull_request_range(
         &self,
         worktree: &Path,
@@ -77,6 +85,16 @@ impl<E: ProcessExecutor> PullRequestGit for RepositoryService<E> {
         cancellation: &CancellationToken,
     ) -> Result<Vec<RemoteRecord>, RepositoryError> {
         RepositoryService::remotes(self, worktree, cancellation)
+    }
+
+    fn matching_remote(
+        &self,
+        worktree: &Path,
+        repository: &GitHubRepoKey,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<String>, RepositoryError> {
+        match_review_remote(self, worktree, repository, cancellation)
+            .map_err(ReviewFailure::into_repository)
     }
 
     fn fetch_pull_request_range(
@@ -236,6 +254,7 @@ pub enum ReviewOperation {
         paths: Vec<String>,
         viewed: bool,
     },
+    MatchRemote(GitHubRepoKey),
 }
 
 /// What a [`ReviewOperation`] returned.
@@ -262,6 +281,7 @@ pub enum ReviewAnswer {
     Submitted(ReviewMutationOutcome<SubmittedReview>),
     Done(ReviewMutationOutcome<()>),
     Viewed(Vec<(String, Result<ReviewMutationOutcome<()>, ReviewFailure>)>),
+    MatchedRemote(Option<String>),
 }
 
 /// Why a [`ReviewOperation`] has no answer, keeping what the review tells
@@ -336,6 +356,7 @@ impl ReviewOperation {
             | Self::ReviewRequestHistoryPage { key, .. }
             | Self::AddSingleThread { key, .. } => Some(&key.repository),
             Self::ListPullRequests(request) => Some(&request.repository),
+            Self::MatchRemote(repository) => Some(repository),
             Self::SearchPullRequests { repository, .. }
             | Self::PullRequestPage { repository, .. }
             | Self::ReviewRequestPage { repository, .. }
@@ -368,7 +389,7 @@ impl ReviewOperation {
             github(repository.validate())?;
         }
         match self {
-            Self::Remotes | Self::RangeEntries { .. } => Ok(()),
+            Self::Remotes | Self::RangeEntries { .. } | Self::MatchRemote(_) => Ok(()),
             Self::FetchRange { remote, number, .. } => {
                 // Only a remote's name, never a path or an option: Git takes
                 // a bare name that isn't a configured remote as a path, so
@@ -493,10 +514,10 @@ impl ReviewOperation {
         cancellation: &CancellationToken,
     ) -> Result<ReviewAnswer, ReviewFailure> {
         self.validate()?;
-        let gh = git.github("gh");
+        let mut matched_remote = None;
         if let Some(repository) = self.repository() {
-            let remotes = git.remotes(worktree, cancellation)?;
-            if !names_repository(&gh, worktree, &remotes, repository, cancellation) {
+            matched_remote = match_review_remote(git, worktree, repository, cancellation)?;
+            if matched_remote.is_none() && !matches!(self, Self::MatchRemote(_)) {
                 return Err(refused(format_args!(
                     "none of the remotes of {} is {}. Add a remote to that checkout \
                      whose URL names the repository",
@@ -520,10 +541,12 @@ impl ReviewOperation {
                 )));
             }
         }
+        let gh = git.github("gh");
         let api: &dyn GitHubReviewApi = &gh;
         let c = cancellation;
         Ok(match self {
             Self::Remotes => ReviewAnswer::Remotes(git.remotes(worktree, c)?),
+            Self::MatchRemote(_) => ReviewAnswer::MatchedRemote(matched_remote),
             Self::FetchRange {
                 remote,
                 number,
@@ -658,64 +681,22 @@ impl ReviewOperation {
     }
 }
 
-/// Whether `remotes`, those of the checkout at `worktree`, name
-/// `repository`. A remote reached through an ssh host alias
-/// (`git@github-work:owner/repo.git`) names its alias, not GitHub's host, so
-/// when one names the same owner and repository on another host, gh's own
-/// reading of the checkout, which resolves the alias as the project's key
-/// was resolved, decides. That answer is kept for the checkout's remotes, so
-/// it is asked for once.
-fn names_repository<E: ProcessExecutor>(
-    gh: &crate::github::GitHubService<E>,
+/// Failures here are from reading the checkout or resolving its identity.
+fn match_review_remote<E: ProcessExecutor>(
+    git: &RepositoryService<E>,
     worktree: &Path,
-    remotes: &[RemoteRecord],
     repository: &GitHubRepoKey,
     cancellation: &CancellationToken,
-) -> bool {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-
-    if crate::github::remote_for_repository(remotes, repository).is_some() {
-        return true;
-    }
-    let aliased = remotes
-        .iter()
-        .filter_map(|remote| remote.fetch_url.as_deref())
-        .filter_map(crate::github::remote_repository_key)
-        .any(|candidate| {
-            candidate.owner.eq_ignore_ascii_case(&repository.owner)
-                && candidate.name.eq_ignore_ascii_case(&repository.name)
-        });
-    if !aliased {
-        return false;
-    }
-    static RESOLVED: OnceLock<Mutex<HashMap<(PathBuf, Vec<String>), GitHubRepoKey>>> =
-        OnceLock::new();
-    let urls = remotes
-        .iter()
-        .filter_map(|remote| remote.fetch_url.clone())
-        .collect();
-    let checkout = (worktree.to_path_buf(), urls);
-    let resolved = RESOLVED.get_or_init(Default::default);
-    let known = resolved
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .get(&checkout)
-        .cloned();
-    let key = match known {
-        Some(key) => key,
-        None => match gh.resolve_repository(worktree, remotes, cancellation) {
-            Ok(key) => {
-                resolved
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .insert(checkout, key.clone());
-                key
-            }
-            Err(_) => return false,
-        },
-    };
-    key.same_repository(repository)
+) -> Result<Option<String>, ReviewFailure> {
+    let remotes = git
+        .remotes(worktree, cancellation)
+        .map_err(|error| ReviewFailure::Refused(error.to_string()))?;
+    git.github("gh")
+        .matching_review_remote(worktree, &remotes, repository, cancellation)
+        .map_err(|error| match error.rate_limit() {
+            Some(limit) => ReviewFailure::RateLimited(limit),
+            None => ReviewFailure::Refused(error.reported_detail()),
+        })
 }
 
 /// A failure's process, without the output it printed, which the review

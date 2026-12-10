@@ -14,6 +14,8 @@ const HOST: &str = "review-operation-test.invalid";
 struct Recorder {
     commands: Mutex<Vec<CommandSpec>>,
     remote: Option<&'static str>,
+    ssh_host: Option<&'static str>,
+    ssh_fetch_host: Option<&'static str>,
     gh: Option<fn(&[String]) -> Option<String>>,
 }
 
@@ -50,6 +52,18 @@ impl ProcessExecutor for Recorder {
                 str::to_owned,
             );
             return Ok(succeeded(format!("remote.origin.url\n{url}\0")));
+        }
+        if spec.program == Path::new("ssh")
+            && let Some(host) = self.ssh_host
+        {
+            let args = arguments(spec);
+            let host = if args == ["-G", "--", "github-work"] {
+                host
+            } else {
+                assert_eq!(args, ["-G", "-l", "git", "--", "github-work"]);
+                self.ssh_fetch_host.unwrap_or(host)
+            };
+            return Ok(succeeded(format!("hostname {host}\n")));
         }
         if spec.program == Path::new("gh")
             && let Some(answer) = self.gh.and_then(|gh| gh(&arguments(spec)))
@@ -503,14 +517,19 @@ fn a_remote_through_an_ssh_alias_names_its_repository() {
     }
     let aliased = || Recorder {
         remote: Some("git@github-work:octo-org/demo.git"),
+        ssh_host: Some(HOST),
         gh: Some(resolve),
         ..Recorder::default()
     };
     let worktree = "/srv/aliased";
-    let (result, commands) = answer_with(aliased(), worktree, ReviewOperation::Context(key(7)));
-    assert!(
-        !matches!(result, Err(ReviewFailure::Refused(_))),
-        "{result:?}"
+    let (result, commands) = answer_with(
+        aliased(),
+        worktree,
+        ReviewOperation::MatchRemote(repository()),
+    );
+    assert_eq!(
+        result,
+        Ok(ReviewAnswer::MatchedRemote(Some("origin".into())))
     );
     let views = |commands: &[CommandSpec]| {
         commands
@@ -522,6 +541,28 @@ fn a_remote_through_an_ssh_alias_names_its_repository() {
     // gh's answer is kept for the checkout's remotes.
     let (_, commands) = answer_with(aliased(), worktree, ReviewOperation::Context(key(7)));
     assert_eq!(views(&commands), 0, "{commands:?}");
+    // The fetch's explicit user can select a different host even when
+    // gh's host-only resolution still points at this repository.
+    let (result, commands) = answer_with(
+        Recorder {
+            ssh_fetch_host: Some("changed.example"),
+            ..aliased()
+        },
+        worktree,
+        ReviewOperation::MatchRemote(repository()),
+    );
+    assert_eq!(result, Ok(ReviewAnswer::MatchedRemote(None)));
+    assert_eq!(views(&commands), 0, "{commands:?}");
+    let (result, commands) = answer_with(
+        Recorder {
+            ssh_host: Some("changed.example"),
+            ..aliased()
+        },
+        worktree,
+        ReviewOperation::MatchRemote(repository()),
+    );
+    assert_eq!(result, Ok(ReviewAnswer::MatchedRemote(None)));
+    assert_eq!(views(&commands), 1, "{commands:?}");
     // It names this repository only, not another on the same host.
     let mut fork = repository();
     fork.owner = "someone-else".into();
@@ -537,6 +578,30 @@ fn a_remote_through_an_ssh_alias_names_its_repository() {
         matches!(result, Err(ReviewFailure::Refused(_))),
         "{result:?}"
     );
+}
+
+#[test]
+fn repository_resolution_failure_refuses_a_change_before_it_runs() {
+    let recorder = Recorder {
+        remote: Some("git@github-work:octo-org/demo.git"),
+        ssh_host: Some(HOST),
+        ..Recorder::default()
+    };
+    let (result, commands) = answer_with(
+        recorder,
+        "/srv/alias-resolution-failed",
+        ReviewOperation::DeleteComment {
+            repository: repository(),
+            comment_id: "PRRC_1".into(),
+        },
+    );
+    assert_eq!(result, Err(ReviewFailure::Refused("gh: recorded".into())));
+    let forge: Vec<_> = commands
+        .iter()
+        .filter(|command| command.program == Path::new("gh"))
+        .collect();
+    assert_eq!(forge.len(), 1);
+    assert!(arguments(forge[0]).starts_with(&["repo".into(), "view".into()]));
 }
 
 /// Only the review's typed requests cross to a device: a command line

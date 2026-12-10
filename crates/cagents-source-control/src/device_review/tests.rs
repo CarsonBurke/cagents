@@ -148,6 +148,44 @@ fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
     }
 }
 
+#[test]
+fn the_window_asks_the_device_to_match_ssh_aliases() {
+    let device = device(Arc::new(|request| {
+        let RepositoryRequest::Review {
+            worktree,
+            operation,
+        } = request
+        else {
+            panic!("{request:?}");
+        };
+        assert_eq!(worktree, Path::new("/srv/demo"));
+        let answer = match operation {
+            ReviewOperation::Remotes => ReviewAnswer::Remotes(vec![RemoteRecord {
+                name: "upstream".into(),
+                fetch_url: Some("git@github-work:octo-org/demo.git".into()),
+                push_url: None,
+                gh_resolved: None,
+            }]),
+            ReviewOperation::MatchRemote(repository) => {
+                assert_eq!(repository, key().repository);
+                ReviewAnswer::MatchedRemote(Some("upstream".into()))
+            }
+            operation => panic!("{operation:?}"),
+        };
+        Ok(RepositoryReply::Review(Ok(answer)))
+    }));
+    assert_eq!(
+        device
+            .matching_remote(
+                Path::new("/srv/demo"),
+                &key().repository,
+                &CancellationToken::new()
+            )
+            .unwrap(),
+        Some("upstream".into())
+    );
+}
+
 /// The window's review reaches the daemon's answer as text both ways, and
 /// gets back what the service there returned, or why it refused.
 #[test]
