@@ -162,7 +162,7 @@ function questions(links) {
     links.linux.direct && "the AppImage for Linux",
     links.mac.direct && "the disk image for macOS",
   ].filter(Boolean);
-  const platforms = "cagents runs on x86_64 Linux and on Apple silicon Macs with macOS 11 or newer. It doesn't run on Windows."
+  const platforms = "cagents runs on x86_64 Linux and on Apple silicon Macs with macOS 13 or newer. It doesn't run on Windows."
     + (downloads.length ? ` Download ${downloads.join(" or ")} from this page.` : "");
   return [
     ["What is cagents?", "cagents is a desktop app for coding agents, terminals and Git worktrees. You can follow several conversations and review or edit their changes in the same window."],
@@ -216,7 +216,7 @@ export function renderDownloadSeo(html, release, featureList = []) {
   const links = downloadLinks(release);
   const app = {
     ...softwareApplication(release, links, featureList),
-    softwareRequirements: "x86_64 Linux with glibc 2.35 or newer and Wayland, or an Apple Silicon Mac with macOS 11 or newer; Git 2.36 or newer",
+    softwareRequirements: "x86_64 Linux with glibc 2.35 or newer and Wayland, or an Apple Silicon Mac with macOS 13 or newer; Git 2.36 or newer",
     releaseNotes: version ? new URL(`releases/#v${version}`, SITE).href : new URL("releases/", SITE).href,
   };
   const downloads = [links.linux, links.mac].filter(({ direct }) => direct).map(({ href }) => href);

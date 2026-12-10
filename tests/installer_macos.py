@@ -42,6 +42,7 @@ class MacosInstaller(unittest.TestCase):
         for name in ("dscl", "launchctl", "lsof", "shasum"):
             self.executable(tools / name, "exit 1")
         self.executable(tools / "uname", 'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) exit 1 ;; esac')
+        self.executable(tools / "sw_vers", 'echo "${FIXTURE_MACOS_VERSION:-13.0}"')
         self.executable(tools / "ditto", 'exec /usr/bin/cp -a -- "$@"')
         self.executable(tools / "mv", 'if [ "$1" = -fh ]; then shift; set -- -fT "$@"; fi\nexec /usr/bin/mv "$@"')
         self.executable(tools / "stat", '''[ "$1" = -f ] || exit 1
@@ -85,6 +86,21 @@ esac''')
     def reinstall(self):
         self.run_installer("--no-start", "--version", VERSION, "--publish-tree", str(self.stage),
                            "--publisher", str(self.stage / "bin/cagents"))
+
+    def test_unsupported_macos_refuses_install_without_changing_the_prefix(self):
+        self.environment["FIXTURE_MACOS_VERSION"] = "12.7.6"
+        program = self.tree / "bin/cagents-ui"
+        program.chmod(0o644)
+        result = self.run_installer("--no-start", "--version", VERSION, "--publish-tree", str(self.stage),
+                                    "--publisher", str(self.stage / "bin/cagents"), check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("macOS 13.0 or newer", result.stderr)
+        self.assertFalse(os.access(program, os.X_OK))
+
+    def test_unsupported_macos_can_remove_an_older_install(self):
+        self.environment["FIXTURE_MACOS_VERSION"] = "12.7.6"
+        self.run_installer("--uninstall", "--publish-removal")
+        self.assertFalse(self.prefix.exists())
 
     def test_reinstall_repairs_a_non_executable_program(self):
         program = self.tree / "bin/cagents-ui"

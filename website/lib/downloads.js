@@ -35,13 +35,13 @@ const WORDING = {
     direct: {
       button: "Download for macOS",
       action: "Download the disk image",
-      detail: "For Apple Silicon Macs with macOS 11 or newer and Git 2.36 or newer. On first launch, choose Open Anyway in Privacy & Security.",
+      detail: "For Apple Silicon Macs with macOS 13 or newer and Git 2.36 or newer. On first launch, choose Open Anyway in Privacy & Security.",
       note: `On first launch, choose Open Anyway in Privacy &amp; Security. ${arrowLink(macSteps, "Install steps")}`,
     },
     guide: {
       button: "Install on macOS",
       action: "Install steps",
-      detail: "For Apple Silicon Macs with macOS 11 or newer and Git 2.36 or newer.",
+      detail: "For Apple Silicon Macs with macOS 13 or newer and Git 2.36 or newer.",
       note: "Installed from Terminal.",
     },
   },

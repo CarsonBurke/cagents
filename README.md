@@ -67,9 +67,8 @@ restart the UI while your agents keep working.
 ## Install
 
 cagents runs on **Linux x86_64 with Wayland**, glibc 2.35 or newer, and Git 2.36
-or newer. A preview for **Apple Silicon Macs** on macOS 11 or newer is available
-starting with release 0.2.4. The installers download releases with `curl`; no
-GitHub account is needed.
+or newer. The **Apple Silicon Mac** preview requires macOS 13 or newer.
+The installers download releases with `curl` and work without a GitHub account.
 
 Follow the installation guide for the checksum-verified installer
 [on Linux](docs/installation.md#install-with-the-verified-installer) or

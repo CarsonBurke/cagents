@@ -20,8 +20,6 @@ DIST_DIR=${CAGENTS_DIST_DIR:-"$ROOT_DIR/dist"}
 SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
 PROFILE=${CAGENTS_CARGO_PROFILE:-release}
 RELEASE_TARGET=aarch64-apple-darwin
-# The oldest macOS the release supports: Rust's own minimum for this target.
-MINIMUM_SYSTEM_VERSION=11.0
 PREBUILT=
 SMOKE=1
 DMG=0
@@ -80,6 +78,12 @@ done
 
 [ "$(uname -s)" = Darwin ] || fail 'the macOS package is built on macOS'
 [ "$(uname -m)" = arm64 ] || fail 'the macOS package is built on Apple Silicon'
+# The installer and both launcher bundles promise the same deployment floor.
+MINIMUM_MACOS_MAJOR=$(sed -n 's/^MINIMUM_MACOS_MAJOR=//p' "$ROOT_DIR/install-macos.sh")
+case $MINIMUM_MACOS_MAJOR in
+    ''|*[!0-9]*) fail 'could not read the macOS deployment floor from the installer' ;;
+esac
+MINIMUM_SYSTEM_VERSION=$MINIMUM_MACOS_MAJOR.0
 case $PROFILE in
     ''|*[!0-9A-Za-z_-]*) fail "unsafe Cargo profile: $PROFILE" ;;
 esac
@@ -138,15 +142,48 @@ build_executable() {
     fi
     cargo "$@" > "$messages" || fail "could not build $name"
     /usr/bin/python3 -I -c '
+import re
+import subprocess
 import sys
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from cargo_artifacts import CargoArtifacts
 artifacts = CargoArtifacts()
+archive_paths = set()
 with open(sys.argv[2], encoding="utf-8") as messages:
     for line in messages:
-        artifacts.read(line, diagnostics=sys.stderr)
-print(artifacts.executable(sys.argv[3]))
-' "$SCRIPT_DIR" "$messages" "$name" || fail "Cargo did not report the $name executable"
+        message = artifacts.read(line, diagnostics=sys.stderr)
+        if (message and message.get("reason") == "build-script-executed"
+                and "static=ghostty-vt" in message["linked_libs"]):
+            for path in message["linked_paths"]:
+                if path.startswith("native="):
+                    archive = Path(path.removeprefix("native=")) / "libghostty-vt.a"
+                    if archive.is_file():
+                        archive_paths.add(archive)
+
+executable = artifacts.executable(sys.argv[3])
+if sys.argv[3] == "cagentsd":
+    if len(archive_paths) != 1:
+        sys.exit("Cargo did not report exactly one linked libghostty-vt.a")
+    archive = next(iter(archive_paths))
+    commands = subprocess.check_output(["otool", "-arch", "arm64", "-l", archive], text=True)
+    versions = []
+    for command in re.split(r"(?m)^Load command \d+\s*$", commands):
+        fields = dict(re.findall(r"(?m)^[ \t]*(cmd|minos|version)[ \t]+(\S+)", command))
+        key = {"LC_BUILD_VERSION": "minos", "LC_VERSION_MIN_MACOSX": "version"}.get(fields.get("cmd"))
+        if key:
+            version = fields.get(key, "")
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", version):
+                sys.exit(f"{archive}: invalid or missing macOS deployment version")
+            versions.append(tuple(map(int, (version + ".0.0").split(".")[:3])))
+    if not versions:
+        sys.exit(f"{archive}: no macOS deployment versions found")
+    newest = max(versions)
+    if newest > (int(sys.argv[4]), 0, 0):
+        minimum = ".".join(map(str, newest if newest[2] else newest[:2]))
+        sys.exit(f"{archive}: requires macOS {minimum}, package declares {sys.argv[4]}.0")
+print(executable)
+' "$SCRIPT_DIR" "$messages" "$name" "$MINIMUM_MACOS_MAJOR" || fail "could not verify the Cargo build for $name"
 }
 
 if [ -n "$PREBUILT" ]; then

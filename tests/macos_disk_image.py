@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import plistlib
 import re
 from pathlib import Path
 import shutil
@@ -60,7 +61,31 @@ static int _NSGetExecutablePath(char *path, uint32_t *size)
                    'shift 5; exec /usr/bin/cc -O2 -Wall -Wextra -Werror -I"${0%/*}" "$@"')
         executable(tools / "uname", 'case "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) exit 1 ;; esac')
         executable(tools / "date", 'exec /usr/bin/date -u -d "@$3" "$4"')
-        executable(tools / "otool", 'echo "sectname __info_plist"')
+        executable(tools / "otool", '''case "$*" in
+    "-arch arm64 -l $TMPDIR/native/libghostty-vt.a")
+        printf '%s\n' 'Load command 0' '      cmd LC_BUILD_VERSION' '    minos 13.0'
+        printf '%s\n' 'Load command 1' '      cmd LC_BUILD_VERSION' "    minos $FIXTURE_GHOSTTY_MINIMUM"
+        ;;
+    "-l "*) echo "sectname __info_plist" ;;
+    *) exit 1 ;;
+esac''')
+        executable(tools / "cargo", '''
+import json
+import os
+from pathlib import Path
+import sys
+
+assert os.environ["MACOSX_DEPLOYMENT_TARGET"] == "13.0"
+root = Path(os.environ["TMPDIR"])
+name = sys.argv[sys.argv.index("--bin") + 1]
+if name == "cagentsd":
+    print(json.dumps({"reason": "build-script-executed", "linked_libs": ["static=ghostty-vt"],
+                      "linked_paths": [f"native={root / 'native'}"]}))
+print(json.dumps({"reason": "compiler-artifact", "target": {"name": name, "kind": ["bin"]},
+                  "executable": str(root / "bin" / name)}))
+''', "/usr/bin/python3")
+        (root / "native").mkdir()
+        (root / "native/libghostty-vt.a").touch()
         executable(tools / "plutil", "exit 0")
         executable(tools / "shasum", '''set -eu
 [ "$1" = -a ] && [ "$2" = 256 ] || exit 2
@@ -110,15 +135,19 @@ cp -R "$3" "$FIXTURE_IMAGE"
     "daemon protocol-version") echo 9 ;;
     *) exit 1 ;;
 esac''')
-        result = subprocess.run(
-            [str(ROOT / "scripts/package-macos"), "--prebuilt", str(root / "bin"),
-             "--output", str(cls.dist), "--no-smoke", "--dmg"],
-            env={"PATH": f"{tools}:{os.defpath}", "VERSION": VERSION, "CAGENTS_SKIP_STRIP": "1",
-                 "TMPDIR": str(root), "FIXTURE_IMAGE": str(cls.image)},
-            text=True, capture_output=True, timeout=30,
-        )
+        cls.package_env = {"PATH": f"{tools}:{os.defpath}", "VERSION": VERSION, "CAGENTS_SKIP_STRIP": "1",
+                           "HOME": str(root), "TMPDIR": str(root), "FIXTURE_IMAGE": str(cls.image),
+                           "SHERPA_ONNX_LIB_DIR": str(root)}
+        result = cls.package(cls.dist, "--prebuilt", str(root / "bin"), "--dmg")
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
+
+    @classmethod
+    def package(cls, dist, *args, **env):
+        return subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--output", str(dist), "--no-smoke", *args],
+            env=cls.package_env | env, text=True, capture_output=True, timeout=30,
+        )
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="cagents-first-launch-it's-", dir="/var/tmp")
@@ -453,6 +482,24 @@ exit 1''')
                          "".join(checksum(self.dist / name) for name in names[:2]))
         with tarfile.open(self.dist / ARCHIVE) as archive:
             self.assertFalse(any(name.endswith("/first-launch") for name in archive.getnames()))
+
+    def test_package_advertises_the_linked_ghostty_macos_floor(self):
+        plist = f"{APP}/Contents/Info.plist"
+        with tarfile.open(self.dist / ARCHIVE) as archive:
+            with archive.extractfile(f"cagents-{VERSION}/{plist}") as info:
+                self.assertEqual(plistlib.load(info)["LSMinimumSystemVersion"], "13.0")
+        with (self.image / plist).open("rb") as info:
+            self.assertEqual(plistlib.load(info)["LSMinimumSystemVersion"], "13.0")
+
+    def test_source_package_rejects_any_ghostty_member_above_the_declared_floor(self):
+        dist = self.home / "source-dist"
+        result = self.package(dist, FIXTURE_GHOSTTY_MINIMUM="14.1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("libghostty-vt.a: requires macOS 14.1, package declares 13.0", result.stderr)
+        self.assertFalse(dist.exists())
+        result = self.package(dist, FIXTURE_GHOSTTY_MINIMUM="13.0.0")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((dist / ARCHIVE).is_file())
 
     def test_first_launch_runs_the_local_installer_before_executing_the_ui(self):
         self.simulate_install()
