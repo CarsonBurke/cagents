@@ -6998,9 +6998,7 @@ impl Actor {
             state.schedule.outline()
         });
         drop(state);
-        if let Some(finished_at) = unknown {
-            self.adapter.save_unknown_turn(finished_at);
-        }
+        self.adapter.maintain_turn_outcome(unknown);
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
         let activity_changed = activity != self.activity;
         if activity_changed {

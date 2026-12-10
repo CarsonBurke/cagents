@@ -18,7 +18,7 @@ use std::{
 };
 
 mod chunks;
-mod saved_outcome;
+pub(super) mod saved_outcome;
 
 const MAX_IMAGE: u64 =
     chat::AttachmentRules::for_provider(crate::agent::Provider::Omp).max_image_bytes;
@@ -1944,9 +1944,9 @@ impl Omp {
     }
 }
 impl Adapter for Omp {
-    fn save_unknown_turn(&mut self, finished_at: u64) {
-        if let (Some(saved), Some(session)) = (&mut self.saved_outcome, &self.session_id) {
-            saved.save(session, finished_at);
+    fn maintain_turn_outcome(&mut self, unknown: Option<u64>) {
+        if let Some(saved) = &mut self.saved_outcome {
+            saved.maintain(self.session_id.as_deref(), unknown, Instant::now());
         }
     }
 
@@ -2045,17 +2045,29 @@ impl Adapter for Omp {
     }
 
     fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
-        let deadline = self.history_recovery_deadline?;
-        let at = self
-            .history_retry
+        let history = self.history_recovery_deadline.map(|deadline| {
+            self.history_retry
+                .as_ref()
+                .and_then(|retry| retry.probe_at)
+                .map_or(deadline, |probe| probe.min(deadline))
+        });
+        let outcome = self
+            .saved_outcome
             .as_ref()
-            .and_then(|retry| retry.probe_at)
-            .map_or(deadline, |probe| probe.min(deadline));
-        Some(MetadataWake::retry(at))
+            .and_then(|saved| saved.retry_at());
+        history
+            .into_iter()
+            .chain(outcome)
+            .min()
+            .map(MetadataWake::retry)
     }
 
     fn refresh_metadata(&mut self) -> Option<Step> {
-        self.history_wake(Instant::now())
+        let now = Instant::now();
+        if let Some(saved) = &mut self.saved_outcome {
+            saved.retry(self.session_id.as_deref(), now);
+        }
+        self.history_wake(now)
     }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
@@ -3063,7 +3075,7 @@ impl Adapter for Omp {
                 }
                 if started {
                     if let Some(saved) = &mut self.saved_outcome {
-                        saved.start(self.session_id.as_deref());
+                        saved.start(self.session_id.as_deref(), Instant::now());
                     }
                     self.observe_direct_prompt(DirectEvidence::Started);
                     TurnBoundary::Started.publish(&mut step.events);
@@ -9762,7 +9774,7 @@ mod tests {
             "role":"user","timestamp":7,"content":"A later prompt before its start"
         }}))
         .unwrap();
-        old.save_unknown_turn(42);
+        old.maintain_turn_outcome(Some(42));
         drop(old);
 
         let reopen = |messages: Vec<Value>| {
@@ -9783,7 +9795,7 @@ mod tests {
         };
         let mut edited = reply.clone();
         edited["content"][0]["text"] = "Later work".into();
-        let (_, mismatch) = reopen(vec![prompt.clone(), edited]);
+        let (mut mismatched, mismatch) = reopen(vec![prompt.clone(), edited]);
         assert_eq!(mismatch.finished_at, None);
         assert_ne!(mismatch.detail, chat::TURN_OUTCOME_UNKNOWN);
         let (mut reopened, restored) = reopen(vec![prompt.clone(), reply.clone()]);
@@ -9794,11 +9806,17 @@ mod tests {
             "restoring history must not notify again"
         );
 
+        // The mismatched history did not restore the receipt, but starting a
+        // turn still invalidates it if /tree later returns to the old branch.
+        mismatched.receive(json!({"type":"agent_start"})).unwrap();
+        let (_, after_mismatch_start) = reopen(vec![prompt.clone(), reply.clone()]);
+        assert_eq!(after_mismatch_start.finished_at, None);
+
         reopened.receive(json!({"type":"agent_start"})).unwrap();
         // A stop before this turn contributed an exchange cannot end the
         // older prompt again, even when the provider reports no outcome.
         stop_legacy_pause(&mut reopened);
-        reopened.save_unknown_turn(43);
+        reopened.maintain_turn_outcome(Some(43));
         let (_, after_new_start) = reopen(vec![prompt, reply]);
         assert_eq!(after_new_start.finished_at, None);
     }
