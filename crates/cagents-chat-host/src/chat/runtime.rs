@@ -5015,7 +5015,7 @@ impl Actor {
                         && self
                             .native_holder
                             .as_ref()
-                            .is_some_and(|holder| holder.is_durable())
+                            .is_some_and(Holder::can_spare_on_idle)
                         && {
                             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                             state.generation == request.generation
@@ -5604,7 +5604,13 @@ impl Actor {
             Err(Rejection::Refused("Chat is closing".into()))
         } else if readiness != UpdateReadiness::Idle {
             decline(idle_close_refusal(readiness, &state))
-        } else if retirement && !self.adapter.can_reopen_after_idle_retirement() {
+        } else if retirement
+            && (!self.adapter.can_reopen_after_idle_retirement()
+                || self
+                    .native_holder
+                    .as_ref()
+                    .is_some_and(|holder| !holder.can_spare_on_idle()))
+        {
             decline("The provider has no exact idle resume".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
             && state.background_tasks != 0

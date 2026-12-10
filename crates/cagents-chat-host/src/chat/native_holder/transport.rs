@@ -43,6 +43,8 @@ const MAX_FRAME: usize = 16 << 20;
 // This status is emitted only after the helper's owned descendants have all
 // been reaped. Signals, panics and ordinary setup exits are not cleanup proof.
 const CLEANUP_PROVED: i32 = 73;
+#[cfg(target_os = "linux")]
+const CODEX_HELPER_SPARE: &str = "codex-helper-spare-1";
 
 struct StartupOwner {
     control: UnixStream,
@@ -236,6 +238,8 @@ pub struct Holder {
     directory_pin: bool,
     /// Whether the holder accepts `ReleaseSparing`.
     sparing_release: bool,
+    #[cfg(target_os = "linux")]
+    legacy_repls: Vec<crate::pinned_process::PinnedProcess>,
     control_peer: Process,
     control_poisoned: bool,
     memory: Option<MemoryObservation>,
@@ -254,6 +258,22 @@ struct MemoryObservation {
 }
 
 impl Holder {
+    pub(in crate::chat) fn can_spare_on_idle(&self) -> bool {
+        self.durable && self.sparing_release && !self.control_poisoned && self.control.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn finish_legacy_repls(&mut self) {
+        let deadline = Instant::now() + TIMEOUT;
+        for pin in &self.legacy_repls {
+            let _ = pin.signal(libc::SIGKILL);
+        }
+        for pin in self.legacy_repls.drain(..) {
+            if !pin.wait_for_exit_until(deadline).unwrap_or(false) {
+                tracing::debug!("could not confirm the retired Codex helper exited");
+            }
+        }
+    }
     pub(in crate::chat) fn command_stop_fd(&self) -> RawFd {
         self.memory
             .as_ref()
@@ -550,6 +570,8 @@ impl Holder {
             return self.close_for_update();
         }
         if self.identity.receipt(retain, detached)? {
+            #[cfg(target_os = "linux")]
+            self.finish_legacy_repls();
             self.control.take();
             self.release_on_drop = false;
             return Ok(());
@@ -558,7 +580,10 @@ impl Holder {
             self.control.take();
         }
         let Some(control) = self.control.as_ref() else {
-            return self.identity.close_with(retain, detached);
+            self.identity.close_with(retain, detached)?;
+            #[cfg(target_os = "linux")]
+            self.finish_legacy_repls();
+            return Ok(());
         };
         let request = if detached == DetachedWork::Spare && self.sparing_release {
             #[cfg(target_os = "linux")]
@@ -576,6 +601,20 @@ impl Holder {
         } else {
             Request::Release
         };
+        #[cfg(target_os = "linux")]
+        if matches!(request, Request::ReleaseSparing)
+            && self.legacy_repls.is_empty()
+            && !super::cleanup::supports_capability(&self.identity.record, CODEX_HELPER_SPARE)
+            && let Some(server) = self.identity.server_process.as_ref()
+        {
+            // Legacy holders spared all detached groups. Pin only bundled
+            // stdio helpers while their exact server can still identify them.
+            self.legacy_repls.extend(
+                codex_helpers::node_repls(server)
+                    .iter()
+                    .filter_map(|process| pin_provider_process(process).ok()),
+            );
+        }
         let report = send(control, &request, TIMEOUT).and_then(|()| receive(control, TIMEOUT));
         let unanswered = match report {
             Ok(Some(Report::Released)) => {
@@ -588,6 +627,8 @@ impl Holder {
                 if !self.identity.receipt(retain, evidence)? {
                     return Err("Native holder released without durable cleanup evidence".into());
                 }
+                #[cfg(target_os = "linux")]
+                self.finish_legacy_repls();
                 self.control.take();
                 self.release_on_drop = false;
                 return Ok(());
@@ -631,6 +672,8 @@ impl Holder {
                 return Err(unanswered);
             }
         }
+        #[cfg(target_os = "linux")]
+        self.finish_legacy_repls();
         self.control.take();
         self.release_on_drop = false;
         Ok(())
@@ -886,6 +929,8 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
             durable: false,
             directory_pin: capabilities.directory_pin,
             sparing_release: capabilities.sparing_release,
+            #[cfg(target_os = "linux")]
+            legacy_repls: Vec::new(),
             // The holder has already answered on its end.
             control_peer: crate::pinned_process::handed_end_peer(creator, record.holder.clone()),
             control_poisoned: false,
@@ -1083,6 +1128,8 @@ fn adopt_with_history(
                     durable: true,
                     directory_pin: capabilities.directory_pin,
                     sparing_release: capabilities.sparing_release,
+                    #[cfg(target_os = "linux")]
+                    legacy_repls: Vec::new(),
                     control_peer: record.holder.clone(),
                     control_poisoned: false,
                     memory,
@@ -1215,6 +1262,12 @@ impl Residence {
         on_spawn();
         temp.launched();
         let build = registry::BuildIdentity::current(Kind::Native);
+        #[cfg(target_os = "linux")]
+        let build = {
+            let mut build = build;
+            build.capabilities.push(CODEX_HELPER_SPARE.into());
+            build
+        };
         #[cfg(target_os = "macos")]
         let build = {
             let mut build = build;
