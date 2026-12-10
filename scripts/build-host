@@ -1979,6 +1979,7 @@ def lint_tests(toolchain):
 
 
 def cargo_command(build, cargo, arguments):
+    test_generation = os.environ.pop("CAGENTS_BUILD_OFFLOAD_TEST_GENERATION", None)
     index = 1 if arguments[:1] and arguments[0].startswith("+") else 0
     if arguments[index:index + 1] and arguments[index] in ALIASES:
         arguments = [*arguments[:index], ALIASES[arguments[index]], *arguments[index + 1:]]
@@ -2030,6 +2031,16 @@ def cargo_command(build, cargo, arguments):
         command = background_command(command)
     if LEASE_PHASES:
         os.environ.pop("CAGENTS_BUILD_LEASE_PHASES", None)
+    if test_generation and tests and arguments[index] == "test":
+        # Only the admitted build has ended. The remote lease still protects
+        # the whole workspace, including the paths the test binaries embed.
+        marker = Path(os.environ["CAGENTS_OFFLOAD_SLOT"]) / "test-running"
+        try:
+            temporary = marker.with_suffix(".new")
+            temporary.write_text(f"{test_generation} {time.monotonic_ns()}\n")
+            temporary.replace(marker)
+        except OSError as error:
+            say(f"could not release offload build admission: {error}")
     build.mark("run_started_ns", time.monotonic_ns())
     os.execvp(command[0], command)
 
