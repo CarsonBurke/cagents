@@ -10041,6 +10041,71 @@ mod tests {
         }
     }
 
+    /// A device project, `demo`, whose main checkout the device has listed.
+    struct ListedProject {
+        id: ProjectId,
+        key: PathBuf,
+        main: PathBuf,
+    }
+
+    impl ListedProject {
+        fn install(app: &mut Cagents) -> Self {
+            let key = PathBuf::from("/srv/device-only/demo/.git");
+            let main = PathBuf::from("/srv/device-only/demo");
+            let id = ProjectId::new();
+            let mut project = SidebarProject::new(
+                id,
+                RepositoryId(id.as_uuid()),
+                "demo".into(),
+                key.clone(),
+                Vec::new(),
+                Vec::new(),
+            );
+            project.device_primary = Some(main.clone());
+            project.worktrees = vec![SidebarWorktree::from_repository(
+                &WorktreeRecord {
+                    id: crate::repository::stable_worktree_id(&main),
+                    path: main.clone(),
+                    branch: Some("refs/heads/main".into()),
+                    head_oid: None,
+                    detached: false,
+                    bare: false,
+                    lock: crate::repository::WorktreeLock::default(),
+                    prunable_reason: None,
+                    created_at_unix_ms: None,
+                },
+                None,
+            )];
+            app.sidebar_model.projects.push(project);
+            Self { id, key, main }
+        }
+
+        /// The user has just chosen its main checkout in the chooser.
+        fn choose(&self, app: &mut Cagents) {
+            app.device_ui.entering = Some(ProjectEntry {
+                repository: self.key.clone(),
+                path: self.main.clone(),
+                kind: ProjectEntryKind::Choose,
+                held_registry: None,
+            });
+        }
+    }
+
+    /// Whether the window has said `message`, now or in its notice history.
+    fn noticed(app: &Cagents, message: &str) -> bool {
+        app.status
+            .iter()
+            .chain(app.notices.entries.iter().map(|entry| &entry.notice))
+            .any(|notice| notice.message == message)
+    }
+
+    fn queued_entries(app: &Cagents) -> usize {
+        app.deferred_navigation
+            .iter()
+            .filter(|message| matches!(message, Message::EnterDeviceProject))
+            .count()
+    }
+
     /// A listed device project waits only for a dialog or a save, as a local
     /// open does: unsaved edits in the focused pane don't hold it back, and
     /// a project gone meanwhile takes its entry with it.
@@ -10049,80 +10114,241 @@ mod tests {
         let mut app = super::super::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
         super::super::tests::insert_dirty_repository(&mut app, card);
-        let key = PathBuf::from("/srv/device-only/demo/.git");
-        let main = PathBuf::from("/srv/device-only/demo");
-        let project_id = ProjectId::new();
-        let mut project = SidebarProject::new(
-            project_id,
-            RepositoryId(project_id.as_uuid()),
-            "demo".into(),
-            key.clone(),
-            Vec::new(),
-            Vec::new(),
-        );
-        project.device_primary = Some(main.clone());
-        project.worktrees = vec![SidebarWorktree::from_repository(
-            &WorktreeRecord {
-                id: crate::repository::stable_worktree_id(&main),
-                path: main.clone(),
-                branch: Some("refs/heads/main".into()),
-                head_oid: None,
-                detached: false,
-                bare: false,
-                lock: crate::repository::WorktreeLock::default(),
-                prunable_reason: None,
-                created_at_unix_ms: None,
-            },
-            None,
-        )];
-        *app.sidebar_model.projects = vec![project];
-        let choose = |app: &mut Cagents| {
-            app.device_ui.entering = Some(ProjectEntry {
-                repository: key.clone(),
-                path: main.clone(),
-                kind: ProjectEntryKind::Choose,
-                held_registry: None,
-            });
-        };
-        let queued = |app: &Cagents| {
-            app.deferred_navigation
-                .iter()
-                .filter(|message| matches!(message, Message::EnterDeviceProject))
-                .count()
-        };
+        let project = ListedProject::install(&mut app);
+        let workspace_before = app.active_workspace.clone();
 
-        // Under a dialog the entry waits, once however often it is tried.
-        choose(&mut app);
+        // Under a dialog the entry waits, once however often it is tried,
+        // and the window stays where it is.
+        project.choose(&mut app);
         app.resume_ui.open = true;
         drop(app.enter_chosen_device_project());
         drop(app.enter_chosen_device_project());
         assert!(app.device_ui.entering.is_some());
-        assert_eq!(queued(&app), 1);
-        // The dialog going releases it, though the focused pane is still
-        // unsaved, and the entry goes through.
-        app.resume_ui.open = false;
-        drop(app.release_deferred_navigation_if_unblocked());
-        assert_eq!(queued(&app), 0);
-        drop(app.update(Message::EnterDeviceProject));
+        assert_eq!(queued_entries(&app), 1);
+        assert_eq!(app.active_workspace, workspace_before);
+        // Closing the dialog releases it, though the focused pane is still
+        // unsaved, and the window moves to the project.
+        let replay = released_device_entry(&mut app);
+        assert!(
+            matches!(&app.cards[&card], CardRuntime::Repository(runtime) if runtime.is_dirty())
+        );
+        assert_eq!(queued_entries(&app), 0);
+        drop(app.update(replay));
         assert!(app.device_ui.entering.is_none());
-        assert_eq!(queued(&app), 0);
-
-        // Unsaved edits alone never hold it.
-        choose(&mut app);
-        drop(app.enter_chosen_device_project());
-        assert!(app.device_ui.entering.is_none());
-        assert_eq!(queued(&app), 0);
+        assert_eq!(queued_entries(&app), 0);
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(project.main.as_path())
+        );
 
         // A project removed while its entry waited is not entered later.
-        choose(&mut app);
+        project.choose(&mut app);
         app.resume_ui.open = true;
         drop(app.enter_chosen_device_project());
         app.sidebar_model.projects.clear();
-        app.resume_ui.open = false;
-        drop(app.release_deferred_navigation_if_unblocked());
-        assert_eq!(queued(&app), 0);
-        drop(app.update(Message::EnterDeviceProject));
+        let replay = released_device_entry(&mut app);
+        drop(app.update(replay));
         assert!(app.device_ui.entering.is_none());
+    }
+
+    /// Unsaved edits alone never hold the entry: the window moves at once.
+    #[test]
+    fn unsaved_edits_alone_do_not_hold_a_device_project_entry() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        super::super::tests::insert_dirty_repository(&mut app, card);
+        let project = ListedProject::install(&mut app);
+        assert_ne!(
+            app.active_workspace.as_deref(),
+            Some(project.main.as_path())
+        );
+        project.choose(&mut app);
+        drop(app.enter_chosen_device_project());
+        assert!(app.device_ui.entering.is_none());
+        assert_eq!(queued_entries(&app), 0);
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(project.main.as_path())
+        );
+    }
+
+    /// A save in flight in the focused pane holds the entry until it
+    /// settles. The durability warning the save leaves still guards the pane,
+    /// but not the entry.
+    #[test]
+    fn a_save_in_flight_holds_a_device_project_entry_until_it_settles() {
+        use crate::repository_widget::RepositoryRuntime;
+
+        // The settled save reloads the pane's diff on the runtime.
+        let executor = super::super::tests::current_thread_runtime();
+        let _entered = executor.enter();
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let (runtime, saved) = RepositoryRuntime::post_persist_failure_fixture(card);
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        let project = ListedProject::install(&mut app);
+        let workspace_before = app.active_workspace.clone();
+        project.choose(&mut app);
+        drop(app.enter_chosen_device_project());
+        assert!(app.device_ui.entering.is_some());
+        assert_eq!(queued_entries(&app), 1);
+        assert_eq!(app.active_workspace, workspace_before);
+
+        let released =
+            super::super::tests::ready_app_messages(app.update(Message::Repository(saved)));
+        assert!(matches!(
+            &app.cards[&card],
+            CardRuntime::Repository(runtime) if !runtime.is_saving() && runtime.blocks_navigation()
+        ));
+        assert_eq!(queued_entries(&app), 0);
+        let [replay] = <[Message; 1]>::try_from(
+            released
+                .into_iter()
+                .filter(|message| matches!(message, Message::EnterDeviceProject))
+                .collect::<Vec<_>>(),
+        )
+        .expect("the settled save releases the entry once");
+        drop(app.update(replay));
+        assert!(app.device_ui.entering.is_none());
+        assert_eq!(
+            app.active_workspace.as_deref(),
+            Some(project.main.as_path())
+        );
+    }
+
+    /// An entry held while the window changed workspaces is not entered in
+    /// the other one; the window says to open the project again.
+    #[test]
+    fn a_workspace_change_while_held_drops_the_device_project_entry() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let project = ListedProject::install(&mut app);
+        let workspace_before = app.active_workspace.clone();
+        project.choose(&mut app);
+        app.resume_ui.open = true;
+        drop(app.enter_chosen_device_project());
+        assert_eq!(queued_entries(&app), 1);
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        let replay = released_device_entry(&mut app);
+        drop(app.update(replay));
+        assert!(app.device_ui.entering.is_none());
+        assert_eq!(app.active_workspace, workspace_before);
+        assert!(noticed(
+            &app,
+            "The workspace changed. Open the project again."
+        ));
+    }
+
+    /// A read of the project failing while its entry is held drops the
+    /// entry: a later replay, or reload, enters nothing, and the failure is
+    /// what the window says.
+    #[test]
+    fn a_read_failing_while_held_drops_the_device_project_entry() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let project = ListedProject::install(&mut app);
+        let workspace_before = app.active_workspace.clone();
+        project.choose(&mut app);
+        app.resume_ui.open = true;
+        drop(app.enter_chosen_device_project());
+        assert_eq!(queued_entries(&app), 1);
+        app.repository_generations.insert(project.id, 7);
+        drop(app.device_project_loaded(
+            project.id,
+            7,
+            Err(ReadFailure::Failed("Git refused the listing".into())),
+        ));
+        assert!(app.device_ui.entering.is_none());
+        let replay = released_device_entry(&mut app);
+        drop(app.update(replay));
+        assert!(app.device_ui.entering.is_none());
+        assert_eq!(app.active_workspace, workspace_before);
+        assert!(noticed(&app, "Git refused the listing"));
+    }
+
+    /// A worktree created from a branch on the device is entered once the
+    /// project's own listing names it. Another project's read settling in
+    /// between, with the older listing still in the sidebar, neither enters
+    /// it nor says it has gone.
+    #[test]
+    fn a_created_device_worktree_waits_for_its_own_listing() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let project = ListedProject::install(&mut app);
+        let other = ProjectId::new();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            other,
+            RepositoryId(other.as_uuid()),
+            "other".into(),
+            PathBuf::from("/srv/device-only/other/.git"),
+            Vec::new(),
+            Vec::new(),
+        ));
+        let linked = project.main.join(".worktrees/topic");
+        let workspace_before = app.active_workspace.clone();
+        app.device_ui.open = true;
+        app.device_ui.worktree_source = Some(WorktreeSource {
+            project_id: project.id,
+            repository: project.key.clone(),
+            main: project.main.clone(),
+            base: "main".into(),
+            branch: "topic".into(),
+            folder: "topic".into(),
+            recreates: None,
+        });
+        drop(app.update_device(Action::CreateWorktreeFromBranch));
+        assert!(matches!(
+            &app.device_ui.pending,
+            Some(Operation::Git {
+                operation: GitOperation::CreateWorktreeFromBranch { .. },
+                ..
+            })
+        ));
+        let generation = app.device_ui.generation;
+        drop(app.update_device(Action::Loaded {
+            generation,
+            result: Ok(Reply::WorktreeCreated {
+                path: linked.clone(),
+            }),
+        }));
+        assert!(!app.device_ui.open);
+        assert!(app.sidebar_model.project(project.id).unwrap().reloading);
+        assert!(app.device_ui.entering.as_ref().is_some_and(|entry| {
+            entry.kind == ProjectEntryKind::CreatedWorktree && entry.path == linked
+        }));
+
+        // Another project's listing settles first.
+        app.repository_generations.insert(other, 50);
+        drop(app.device_project_loaded(
+            other,
+            50,
+            Ok(crate::device_service::Navigation {
+                repository: PathBuf::from("/srv/device-only/other/.git"),
+                worktrees: Vec::new(),
+            }),
+        ));
+        assert!(app.device_ui.entering.is_some());
+        assert_eq!(app.active_workspace, workspace_before);
+        assert!(!noticed(
+            &app,
+            "The device created the worktree but it is no longer in the checkout list."
+        ));
+
+        // The project's own listing names the new worktree: it opens.
+        let generation = app.repository_generations[&project.id];
+        let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
+            path: path.to_path_buf(),
+            branch: Some(format!("refs/heads/{branch}")),
+            ..Default::default()
+        };
+        drop(app.device_project_loaded(
+            project.id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: project.key.clone(),
+                worktrees: vec![row(&project.main, "main"), row(&linked, "topic")],
+            }),
+        ));
+        assert!(app.device_ui.entering.is_none());
+        assert_eq!(app.active_workspace.as_deref(), Some(linked.as_path()));
     }
 
     #[test]
