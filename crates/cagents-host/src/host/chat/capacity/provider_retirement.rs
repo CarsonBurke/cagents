@@ -579,6 +579,22 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             "Codex did not park after confirming its goal was absent",
         );
         let client = 17;
+        let ServerResponse::ChatAttached { session, snapshot } = crate::host::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap() else {
+            panic!("The saved pane did not attach to its paused conversation");
+        };
+        assert_eq!(session, source);
+        assert!(snapshot.provider_parked);
+        {
+            let state = host.lock().unwrap();
+            assert!(state.provider_ended(source.id, &state.chats[&source.id]));
+        }
         let execution_environment =
             crate::terminal_ipc::ChatExecutionEnvironment(BTreeMap::from([
                 ("CODEX_HOME".into(), alternate.to_str().unwrap().into()),
