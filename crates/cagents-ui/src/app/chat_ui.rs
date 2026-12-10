@@ -10057,6 +10057,7 @@ impl Cagents {
         use crate::performance::ui_trace::{Phase, part};
         let board_part = part(Phase::Projection, "labels board refresh");
         let now = unix_ms();
+        let pull_requests_lapse_at = self.hold_pull_requests(now);
         let github = &self.github_availability;
         let refresh = &self.refresh_ui;
         self.pull_request_board.refresh(
@@ -10122,7 +10123,53 @@ impl Cagents {
                 _ => None,
             })
             .chain(self.pull_request_board.lapses_at())
+            .chain(pull_requests_lapse_at)
             .min();
+    }
+
+    /// Stamps each project's pull requests, wherever the sidebar, Projects
+    /// and Work show them, with what its last successful read of GitHub
+    /// still vouches for at `now`, by the rule the chat's links follow, and
+    /// returns when time alone next changes any of them. A project whose
+    /// rows already carry their stamp is not borrowed mutably, so an update
+    /// that changes no stamp leaves the projects' revision alone.
+    fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
+        use crate::ui_controls::Holds;
+        let refresh = &self.refresh_ui;
+        let mut lapse_at = None::<u64>;
+        let stale: Vec<(usize, Holds)> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, project)| {
+                let listed_at = refresh.listed_at(project.id);
+                if let Some(at) = Holds::next_lapse(now, listed_at) {
+                    lapse_at = Some(lapse_at.map_or(at, |soonest| soonest.min(at)));
+                }
+                let holds = Holds::at(now, listed_at);
+                (!project.pull_requests_held_as(holds)).then_some((index, holds))
+            })
+            .collect();
+        // Only the projects whose holds changed are borrowed mutably, since
+        // that marks the whole list revised. The views that copy the
+        // projects' rows have already been projected for this update, so
+        // they take them again.
+        if !stale.is_empty() {
+            let projects = &mut *self.sidebar_model.projects;
+            for (index, holds) in stale {
+                projects[index].hold_pull_requests(holds);
+            }
+            self.refresh_worktrees_pane();
+            self.refresh_candidates_pane();
+        }
+        let inspected_lapse_at = self.pull_request_inspector.hold_pull_requests(now);
+        self.work_ui
+            .hold_pull_requests(now)
+            .into_iter()
+            .chain(lapse_at)
+            .chain(inspected_lapse_at)
+            .min()
     }
 
     /// Builds one chat's labels from the window's index and what the
