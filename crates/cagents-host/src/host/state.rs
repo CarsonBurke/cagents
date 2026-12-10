@@ -4735,7 +4735,7 @@ impl ChatRestore {
     }
 }
 
-/// Leave a proved-stopped, standalone agent without a saved pane for its next
+/// Leave a proved-stopped conversation without a saved pane for its next
 /// prompt. Run this only after Ready and the former writer have been checked.
 fn defer_idle_upgrade_restart(
     host: &SharedHost,
@@ -4753,18 +4753,24 @@ fn defer_idle_upgrade_restart(
         return Ok(false);
     };
     let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
-    let Some(agent) = store.agent_for_session(id)?.filter(|agent| !agent.closed) else {
-        return Ok(false);
-    };
-    let Some(HostedSession::Chat(bound)) = agent.session.as_ref() else {
-        return Ok(false);
+    let agent = store.agent_for_session(id)?;
+    let source = match &agent {
+        Some(agent) if !agent.closed && agent.console.is_none() => match &agent.session {
+            Some(HostedSession::Chat(bound))
+                if bound.launch.session_id.is_some()
+                    && bound.launch.session_id == saved.launch.session_id =>
+            {
+                bound
+            }
+            _ => return Ok(false),
+        },
+        None if saved.launch.session_id.is_some() => &saved.source,
+        _ => return Ok(false),
     };
     let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
-    if agent.console.is_some()
-        || candidate_authors.contains(&lineage.to_string())
-        || bound.launch.session_id.is_none()
-        || bound.launch.session_id != saved.launch.session_id
-        || store.chat_pane_descriptor(id)?.is_some()
+    if candidate_authors.contains(&lineage.to_string())
+        || !store.chat_placement(id)?.panes.is_empty()
+        || (agent.is_none() && store.lineage_agent(lineage)?.is_some())
     {
         return Ok(false);
     }
@@ -4772,22 +4778,24 @@ fn defer_idle_upgrade_restart(
         source: saved.source.clone(),
         launch: saved.launch.clone(),
     };
-    if !issued_chat_source_matches(&issued, bound)
+    if !issued_chat_source_matches(&issued, source)
         || super::chat::capacity::owes_nothing(
             &store,
             id,
             &store.pending_message_lineages_including_exact()?,
-        ) != Ok(Some(agent.id))
-        || super::chat::has_native_owner(bound).map_err(|error| error.message)?
+        ) != Ok(agent.as_ref().map(|agent| agent.id))
+        || super::chat::has_native_owner(source).map_err(|error| error.message)?
     {
         return Ok(false);
     }
-    // The durable stop lets the next daemon authenticate the same source too.
-    // Keep the agent and its conversation address so a prompt can reopen it.
-    store.stop_agent_process(
-        &HostedSession::Chat(bound.clone()),
-        super::agent_execution::now(),
-    )?;
+    if agent.is_some() {
+        // Keep the agent and its conversation address so a prompt can reopen
+        // the exact saved source even if another daemon takes over.
+        store.stop_agent_process(
+            &HostedSession::Chat(source.clone()),
+            super::agent_execution::now(),
+        )?;
+    }
     Ok(true)
 }
 

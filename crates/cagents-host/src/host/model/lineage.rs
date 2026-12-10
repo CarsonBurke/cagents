@@ -16,11 +16,13 @@ use std::collections::BTreeMap;
 struct ResumePreparation<'a> {
     source: &'a Session,
     origin: Option<&'a PaneResumeOrigin>,
+    require_open: bool,
 }
 
 impl ResumePreparation<'_> {
     fn pane(self, db: &Connection) -> Result<Option<ResumePane>, String> {
         match self.origin {
+            Some(origin) if self.require_open => ResumePane::captured_open(db, origin).map(Some),
             Some(origin) => ResumePane::captured(db, origin),
             None => ResumePane::find(db, self.source),
         }
@@ -332,17 +334,47 @@ impl Registry {
         origin: Option<&PaneResumeOrigin>,
         live: impl FnMut(&[TerminalId]) -> bool,
     ) -> Result<(), String> {
-        let root = source
+        self.prepare_chat_successor_from(
+            successor,
+            ResumePreparation {
+                source,
+                origin,
+                require_open: false,
+            },
+            live,
+        )
+    }
+
+    pub(in crate::host) fn prepare_open_pane_chat_successor(
+        &mut self,
+        successor: TerminalId,
+        source: &Session,
+        origin: &PaneResumeOrigin,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<(), String> {
+        self.prepare_chat_successor_from(
+            successor,
+            ResumePreparation {
+                source,
+                origin: Some(origin),
+                require_open: true,
+            },
+            live,
+        )
+    }
+
+    fn prepare_chat_successor_from(
+        &mut self,
+        successor: TerminalId,
+        prepared: ResumePreparation<'_>,
+        live: impl FnMut(&[TerminalId]) -> bool,
+    ) -> Result<(), String> {
+        let root = prepared
+            .source
             .terminal
             .as_ref()
             .and_then(|terminal| terminal.recovery_origin);
-        drop(self.record_succession(
-            successor,
-            source.id,
-            root,
-            Some(ResumePreparation { source, origin }),
-            live,
-        )?);
+        drop(self.record_succession(successor, prepared.source.id, root, Some(prepared), live)?);
         Ok(())
     }
 
@@ -369,6 +401,14 @@ impl Registry {
         ResumePane::captured(&snapshot, origin).map(drop)
     }
 
+    pub(in crate::host) fn require_open_pane_resume_origin(
+        &mut self,
+        origin: &PaneResumeOrigin,
+    ) -> Result<(), String> {
+        let snapshot = self.db.transaction().map_err(|error| error.to_string())?;
+        ResumePane::captured_open(&snapshot, origin).map(drop)
+    }
+
     fn record_succession(
         &mut self,
         successor: TerminalId,
@@ -383,8 +423,8 @@ impl Registry {
                 .db
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
-            if let Some(origin) = prepared.and_then(|prepared| prepared.origin) {
-                ResumePane::captured(&tx, origin)?;
+            if let Some(prepared) = prepared.filter(|prepared| prepared.origin.is_some()) {
+                prepared.pane(&tx)?;
             }
             super::pane_chat_starts::advance(&tx, predecessor, successor)?;
             tx.commit().map_err(|error| error.to_string())?;

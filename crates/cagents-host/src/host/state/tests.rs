@@ -13,6 +13,72 @@ fn test_host() -> HostState {
     test_host_with_incarnation("test-incarnation")
 }
 
+#[test]
+fn ready_deferral_requires_an_unopened_pane_even_without_a_managed_agent() {
+    use crate::{
+        agent::Provider,
+        agent_execution::Destination,
+        model::CardId,
+        upgrade::handoff::Chat,
+        workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope},
+        },
+    };
+
+    if super::super::agent_execution::tests::isolated(
+        "host::state::tests::ready_deferral_requires_an_unopened_pane_even_without_a_managed_agent",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, request, _) = super::super::agent_execution::tests::fixture();
+    let Destination::New(spec) = request.destination else {
+        unreachable!();
+    };
+    let mut source = crate::chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        spec.target.directory.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    source.proof = Some(host.lock().unwrap().proof().clone());
+    source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    let mut launch = source.launch.clone();
+    crate::chat::protocol::align_resume_identity(&mut launch).unwrap();
+    let checkpoint = Chat {
+        source: source.clone(),
+        previous_sources: vec![],
+        launch,
+    };
+    assert!(defer_idle_upgrade_restart(&host, &checkpoint, &BTreeSet::new()).unwrap());
+
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Worktree {
+                repository: spec.target.repository,
+                path: spec.target.directory,
+            },
+            panes: vec![Pane {
+                id: CardId::new(),
+                title: "Still open".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: crate::model::CardKind::Chat(source),
+                scope: None,
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+    assert!(!defer_idle_upgrade_restart(&host, &checkpoint, &BTreeSet::new()).unwrap());
+}
+
 /// The review reports what would make preparing refuse whatever the update
 /// carries, so the update takes a service stop before it interrupts anything:
 /// an earlier update's unresolved checkpoint, which the stop archives, and a

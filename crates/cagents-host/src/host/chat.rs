@@ -2858,6 +2858,11 @@ fn start_publishing(
         retrying,
         replacing_login,
     )?;
+    if let Some((_, resume, _)) = direct_resume
+        && let Some(pane) = &resume.pane
+    {
+        require_direct_resume_pane(host, pane)?;
+    }
     if pane.is_none() {
         pane_start::validate_known_allocation(host, &session)?;
     }
@@ -5006,6 +5011,7 @@ pub(super) struct DirectResume {
     permission_mode: Option<String>,
     login_refusal: bool,
     parked_settings: Option<ParkedSettings>,
+    pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
 }
 
 #[derive(Clone)]
@@ -5243,6 +5249,7 @@ fn recover_account(
                         permission_mode: None,
                         login_refusal: false,
                         parked_settings: None,
+                        pane: None,
                     },
                 );
             }
@@ -5388,8 +5395,12 @@ pub(in crate::host) fn resume_direct(
     source: Session,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
     retry_origin: Option<&Origin>,
+    pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
 ) -> Result<ServerResponse, ProtocolError> {
-    let (current, ended, resume) = {
+    if let Some(pane) = &pane {
+        require_direct_resume_pane(host, pane)?;
+    }
+    let (current, ended, mut resume) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
         let changed =
@@ -5466,6 +5477,7 @@ pub(in crate::host) fn resume_direct(
         state.direct_chat_resumes.insert(source.id, resume.clone());
         (current, ended, resume)
     };
+    resume.pane = pane;
     let session = normalize_start_session(
         host,
         Session {
@@ -5493,6 +5505,17 @@ pub(in crate::host) fn resume_direct(
         super::agent_execution::follow_restart(host, session);
     }
     Ok(response)
+}
+
+fn require_direct_resume_pane(
+    host: &SharedHost,
+    pane: &crate::terminal_ipc::PaneResumeOrigin,
+) -> Result<(), ProtocolError> {
+    super::workspace::writer(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .require_open_pane_resume_origin(pane)
+        .map_err(retryable_unavailable)
 }
 
 fn confirm_reopened_conversation(
@@ -5604,6 +5627,7 @@ fn parked_direct_resume(state: &HostState, source: &Session) -> Option<DirectRes
         permission_mode,
         login_refusal: false,
         parked_settings: Some(ParkedSettings { model, reasoning }),
+        pane: None,
     })
 }
 
@@ -6420,17 +6444,20 @@ fn prepare_resume(
     source: Session,
     origin: Option<&crate::terminal_ipc::PaneResumeOrigin>,
     queue: Option<&mut Option<chat::ExitedQueue>>,
+    require_open: bool,
 ) -> Result<Session, ProtocolError> {
     if let Some(origin) = origin {
         let registry = resume_registry(host, Some(origin))?;
-        registry
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .require_pane_resume_origin(origin)
-            .map_err(retryable_unavailable)?;
+        let mut store = registry.lock().unwrap_or_else(|poison| poison.into_inner());
+        if require_open {
+            store.require_open_pane_resume_origin(origin)
+        } else {
+            store.require_pane_resume_origin(origin)
+        }
+        .map_err(retryable_unavailable)?;
     }
     pane_start::reject_stale_prepared_resume(host, source.id)?;
-    if let Some(session) = floor_history::prepare_resume(host, &source, origin)? {
+    if !require_open && let Some(session) = floor_history::prepare_resume(host, &source, origin)? {
         return Ok(session);
     }
     let hosted_retry = match origin {
@@ -6557,6 +6584,11 @@ fn prepare_resume(
     // An unrecorded successor has no agent to take over, but the pane it
     // came from still needs to fence the later Start request.
     if unstarted == Some(retained_resume::Unstarted::Unrecorded) {
+        if require_open {
+            return Err(retryable_unavailable(
+                "The pane's parked conversation changed before it could reopen",
+            ));
+        }
         let mut session = source;
         session.id = TerminalId::new();
         let registry = resume_registry(host, origin)?;
@@ -6624,19 +6656,32 @@ fn prepare_resume(
     // client starts it in a later request, which refuses it if its pane
     // has moved on (`pane_start::validate_known_allocation`).
     match resume_registry(host, origin) {
-        Ok(registry) => registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .prepare_chat_successor(session.id, &ended, origin, |members| {
+        Ok(registry) => {
+            let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let live = |members: &[TerminalId]| {
                 host.lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .any_other_live(members, ended.id)
-            })
-            .map_err(retryable_unavailable)?,
+            };
+            if let Some(origin) = origin.filter(|_| require_open) {
+                store.prepare_open_pane_chat_successor(session.id, &ended, origin, live)
+            } else {
+                store.prepare_chat_successor(session.id, &ended, origin, live)
+            }
+            .map_err(retryable_unavailable)?;
+        }
         Err(error) if origin.is_some() => return Err(error),
         Err(_) => {}
     }
     Ok(session)
+}
+
+pub(in crate::host) fn prepare_ordinary_pane_resume(
+    host: &SharedHost,
+    source: Session,
+    pane: &crate::terminal_ipc::PaneResumeOrigin,
+) -> Result<Session, ProtocolError> {
+    prepare_resume(host, source, Some(pane), None, true)
 }
 
 fn prepare_resume_with_queue(
@@ -6647,7 +6692,7 @@ fn prepare_resume_with_queue(
 ) -> Result<ServerResponse, ProtocolError> {
     let id = source.id;
     let mut queued = None;
-    let prepared = prepare_resume(host, source, origin, Some(&mut queued));
+    let prepared = prepare_resume(host, source, origin, Some(&mut queued), false);
     let bytes = queued.as_ref().map(queue_transfer::encode).transpose()?;
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let transfers = &mut state.exited_queue_transfers;
@@ -6972,7 +7017,7 @@ fn process_inner(
             dry_run,
         }),
         ClientRequest::ChatPrepareResume { source } => {
-            let session = prepare_resume(host, source, None, None)?;
+            let session = prepare_resume(host, source, None, None, false)?;
             Ok(ServerResponse::ChatResumePrepared { session })
         }
         ClientRequest::ChatPrepareResumeWithQueue { source } => {
@@ -6986,7 +7031,7 @@ fn process_inner(
             if with_queue {
                 return prepare_resume_with_queue(host, client, source, Some(&origin));
             }
-            let session = prepare_resume(host, source, Some(&origin), None)?;
+            let session = prepare_resume(host, source, Some(&origin), None, false)?;
             Ok(ServerResponse::ChatResumePrepared { session })
         }
         ClientRequest::ChatReplaceLocalDraft {
@@ -7067,6 +7112,7 @@ fn process_inner(
                 source,
                 execution_environment,
                 (client != super::agent_execution::EXECUTION_CLIENT).then_some(&Origin::User),
+                None,
             )
         }
         ClientRequest::ChatPreview { session, source } => preview(host, session, source),
@@ -7537,6 +7583,7 @@ fn process_inner(
                             permission_mode: Some(mode.clone()),
                             login_refusal: false,
                             parked_settings: None,
+                            pane: None,
                         });
                     let can_resume = resume.is_some();
                     if let Some(resume) = resume {

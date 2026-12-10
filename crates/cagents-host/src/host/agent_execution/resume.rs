@@ -863,6 +863,23 @@ pub(super) fn reopen(
     source: &Session,
     basis: Basis<'_>,
 ) -> Result<Reopened, String> {
+    reopen_at(host, source, basis, None)
+}
+
+pub(super) fn reopen_ordinary_pane(
+    host: &SharedHost,
+    source: &Session,
+    pane: crate::terminal_ipc::PaneResumeOrigin,
+) -> Result<Reopened, String> {
+    reopen_at(host, source, Basis::Prompt, Some(pane))
+}
+
+fn reopen_at(
+    host: &SharedHost,
+    source: &Session,
+    basis: Basis<'_>,
+    pane_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
+) -> Result<Reopened, String> {
     let registry = registry(host)?;
     // An agent's record keeps the descriptor it launched; the window showing
     // it saves the conversation its provider confirmed into the pane.
@@ -949,6 +966,7 @@ pub(super) fn reopen(
                 Basis::Explicit(origin) => Some(origin),
                 _ => None,
             },
+            pane_origin,
         )
         .map_err(|error| error.message)?;
         let ServerResponse::ChatAttached { session, .. } = response else {
@@ -1012,14 +1030,21 @@ pub(super) fn reopen(
     let prepare = source.native_continuity.retains_provider()
         || chat::is_unstarted_resume_successor(source)
         || original.is_some()
-        || codex_pair;
+        || codex_pair
+        || pane_origin.is_some();
     let mut start = if prepare {
-        let ServerResponse::ChatResumePrepared { session: prepared } =
-            request(ClientRequest::ChatPrepareResume {
-                source: saved.clone(),
-            })?
-        else {
-            return Err("The daemon answered the resume with something else".into());
+        let prepared = if let Some(origin) = &pane_origin {
+            super::super::chat::prepare_ordinary_pane_resume(host, saved.clone(), origin)
+                .map_err(|error| error.message)?
+        } else {
+            let ServerResponse::ChatResumePrepared { session } =
+                request(ClientRequest::ChatPrepareResume {
+                    source: saved.clone(),
+                })?
+            else {
+                return Err("The daemon answered the resume with something else".into());
+            };
+            session
         };
         start_prepared(saved, prepared)?
     } else {

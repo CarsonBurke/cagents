@@ -712,7 +712,7 @@ fn resume(
 /// Restarts a parked provider for work addressed to its conversation, without
 /// submitting a managed run. The caller can retry when the exact attachment
 /// or the agent's start gate is already changing hands.
-fn reopen_parked(
+pub(super) fn reopen_parked(
     host: &SharedHost,
     id: TerminalId,
     expected: &chat::runtime::Handle,
@@ -723,11 +723,12 @@ fn reopen_parked(
     let agent = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         match store.agent_for_session(id)? {
-            Some(agent) => agent,
-            None => store
-                .lineage_agent(store.session_lineage(id)?.unwrap_or(Lineage(id)))?
-                .ok_or("The parked conversation no longer has an open agent")?,
+            Some(agent) => Some(agent),
+            None => store.lineage_agent(store.session_lineage(id)?.unwrap_or(Lineage(id)))?,
         }
+    };
+    let Some(agent) = agent else {
+        return reopen_parked_pane(host, &registry, id, expected);
     };
     let gate = start_gate(host, agent.id);
     let Ok(_start) = gate.try_lock() else {
@@ -767,6 +768,73 @@ fn reopen_parked(
         return Ok(None);
     }
     let successor = resume(host, &registry, &agent, source)?;
+    let handle = live_chat(host, &successor)
+        .ok_or("The reopened conversation's provider is no longer running")?;
+    Ok(Some((successor.id, handle)))
+}
+
+/// Courier work can address an ordinary pane by lineage after its provider
+/// pauses. Keep the same saved pane claim that a window's next Send uses.
+fn reopen_parked_pane(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    id: TerminalId,
+    expected: &chat::runtime::Handle,
+) -> Result<Option<(TerminalId, chat::runtime::Handle)>, String> {
+    let Some(thread) = expected.confirmed_session_id() else {
+        return Ok(None);
+    };
+    let (source, origin) = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
+        if store.lineage_agent(lineage)?.is_some() {
+            return Ok(None);
+        }
+        // A window can complete the resume while the courier was holding a
+        // snapshot of the parked actor. Follow only an exact saved successor.
+        for successor in store.lineage_succession(lineage)? {
+            if successor != id
+                && store.session_predecessors(successor)?.contains(&id)
+                && let Some(pane) = store.chat_pane_descriptor(successor)?
+                && pane.launch.session_id.as_ref() == Some(&thread)
+                && let Some(handle) = live_chat(host, &pane)
+            {
+                return Ok(Some((pane.id, handle)));
+            }
+        }
+        let Some(pane) = store.chat_pane_descriptor(id)? else {
+            return Ok(None);
+        };
+        let placement = store.chat_placement(id)?;
+        let Some(&card) = placement.panes.iter().next() else {
+            return Ok(None);
+        };
+        let identity = store.pane_chat_start_view(card)?.identity;
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state.chats.get(&id) else {
+            return Ok(None);
+        };
+        let source = record.current_session();
+        if source.launch.session_id.as_ref() != Some(&thread)
+            || pane.launch.session_id.as_ref() != Some(&thread)
+            || !crate::agent_execution::same_chat_process(&source, &pane)
+        {
+            return Ok(None);
+        }
+        match state.chat_availability(id) {
+            super::chat::Availability::Running => return Ok(Some((id, record.handle.clone()))),
+            super::chat::Availability::Parked if record.handle.same_attachment(expected) => (
+                source,
+                crate::terminal_ipc::PaneResumeOrigin {
+                    registry: identity,
+                    card,
+                    source: pane,
+                },
+            ),
+            _ => return Ok(None),
+        }
+    };
+    let successor = resume::reopen_ordinary_pane(host, &source, origin)?.session;
     let handle = live_chat(host, &successor)
         .ok_or("The reopened conversation's provider is no longer running")?;
     Ok(Some((successor.id, handle)))
