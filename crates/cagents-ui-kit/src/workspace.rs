@@ -1545,6 +1545,17 @@ impl Workspace {
         self.focus(id)
     }
 
+    /// Leaves an existing keyboard owner in place when this card became the
+    /// strip's selection as a side effect of a background update.
+    pub fn discard_widget_focus_request(&mut self, card: CardId) {
+        if self.pending_widget_focus == Some(card) {
+            self.pending_widget_focus = None;
+        }
+        if self.focus_handoff == Some(card) {
+            self.focus_handoff = None;
+        }
+    }
+
     pub fn take_widget_focus_request(&mut self) -> Option<CardId> {
         let id = self.pending_widget_focus?;
         if self.visibility(id).is_some_and(VisibilityClass::is_mounted) {

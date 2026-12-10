@@ -110,12 +110,47 @@ pub struct AutomationWithVisibilityReply(
     #[serde(with = "automation_reply_json")] pub crate::automations::Response,
 );
 
+/// Reads a firing's saved definition, including its visibility.
+#[derive(Serialize, Deserialize)]
+pub struct AutomationRunDetail {
+    pub authority: crate::agent_execution::Authority,
+    pub lookup: AutomationRunLookup,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum AutomationRunLookup {
+    Firing(uuid::Uuid),
+    Run(crate::model::RunId),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct AutomationRunDetailReply(
+    #[serde(with = "automation_reply_json")] pub Box<crate::automations::RunDetail>,
+);
+
+impl Operation for AutomationRunDetail {
+    const CAPABILITY: Capability = Capability::AutomationRunDetail;
+    type Reply = AutomationRunDetailReply;
+}
+
+/// Opens an exact automation conversation on explicit user request.
+#[derive(Serialize, Deserialize)]
+pub struct AutomationOpenPane {
+    pub authority: crate::agent_execution::Authority,
+    pub agent: crate::model::AgentId,
+    pub source: crate::agent_execution::HostedSession,
+}
+
+impl Operation for AutomationOpenPane {
+    const CAPABILITY: Capability = Capability::AutomationOpenPane;
+    type Reply = crate::workspace_model::views::Pane;
+}
+
 mod automation_reply_json {
-    use crate::automations::Response;
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
 
-    pub(super) fn serialize<S: Serializer>(
-        response: &Response,
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        response: &T,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         serde_json::to_string(response)
@@ -123,9 +158,9 @@ mod automation_reply_json {
             .serialize(serializer)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(super) fn deserialize<'de, T: serde::de::DeserializeOwned, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Response, D::Error> {
+    ) -> Result<T, D::Error> {
         let json = String::deserialize(deserializer)?;
         serde_json::from_str(&json).map_err(de::Error::custom)
     }
@@ -776,6 +811,141 @@ mod tests {
                 write!(hex, "{byte:02x}").unwrap();
             }
             assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+    }
+
+    #[test]
+    fn automation_open_pane_frames_match_the_recording() {
+        use crate::agent_execution::{Authority, HostedSession};
+        use crate::model::{AgentId, CardKind, LaunchRecipe, TerminalContinuity};
+        use crate::terminal_ipc::{
+            PROTOCOL_VERSION, ServerMessage, ServerResponse, capabilities::Capabilities, read_frame,
+        };
+        use crate::workspace_model::views::Pane;
+        use std::{os::unix::net::UnixStream, time::Duration};
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/automation.open_pane.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let agent = AgentId::from_uuid(uuid::Uuid::from_u128(1));
+        let session = TerminalSession {
+            id: TerminalId::from_uuid(uuid::Uuid::from_u128(2)),
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            launch: LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: "/repo".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::Live {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: proof.boot_id.clone(),
+                host_incarnation: proof.host_incarnation.clone(),
+            },
+        };
+        let request = AutomationOpenPane {
+            authority: Authority::default(),
+            agent,
+            source: HostedSession::Terminal(session.clone()),
+        };
+        let pane = Pane {
+            id: CardId::from_uuid(agent.as_uuid()),
+            title: "Review".into(),
+            user_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Terminal(session.clone()),
+            scope: Some("/repo".into()),
+        };
+        let feature = AutomationOpenPane::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
+        let response = NamedEnvelope::new(298, 41, proof.clone(), feature, &pane).unwrap();
+        assert_eq!(response.decode_payload::<Pane>().unwrap(), pane);
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+
+        for negotiated in [false, true] {
+            let (client, mut daemon) = UnixStream::pair().unwrap();
+            daemon
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let proof = proof.clone();
+            let expected = pane.clone();
+            let session = session.clone();
+            let source = HostedSession::Terminal(session.clone());
+            let server = std::thread::spawn(move || {
+                let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+                let welcome = ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(connect.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                };
+                if !negotiated {
+                    write_frame(&mut daemon, &welcome).unwrap();
+                    assert_eq!(daemon.read(&mut [0]).unwrap(), 0);
+                    return;
+                }
+                write_frame(
+                    &mut daemon,
+                    &Capabilities::only(feature).with_frame(welcome),
+                )
+                .unwrap();
+                let frame: Frame<ClientEnvelope> =
+                    read_frame_decoding(&mut daemon, MAX_FRAME_BYTES, Frame::decode)
+                        .unwrap()
+                        .unwrap();
+                let Frame::Named(frame) = frame else {
+                    panic!("expected a named Open")
+                };
+                assert_eq!(frame.capability(), Some(feature));
+                let request: AutomationOpenPane = frame.decode_payload().unwrap();
+                assert_eq!(request.authority, Authority::default());
+                assert_eq!(request.agent, agent);
+                assert_eq!(request.source, HostedSession::Terminal(session));
+                let reply = NamedEnvelope::new(
+                    PROTOCOL_VERSION,
+                    frame.request_id,
+                    proof,
+                    feature,
+                    expected,
+                )
+                .unwrap();
+                write_frame(&mut daemon, &reply.wire()).unwrap();
+            });
+            let mut client = crate::control::ControlClient::from_stream(client).unwrap();
+            assert_eq!(
+                client
+                    .open_automation_pane(Authority::default(), agent, source)
+                    .unwrap(),
+                negotiated.then(|| pane.clone()),
+            );
+            drop(client);
+            server.join().unwrap();
         }
     }
 

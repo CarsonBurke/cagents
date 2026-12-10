@@ -216,6 +216,123 @@ fn isolated(name: &str) -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
+fn an_archived_automation_does_not_block_worktree_removal() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{
+            Agent, Destination, HostedSession, Origin, Placement, Run, Spec, State, Submit,
+            Surface, Target,
+        },
+        model::{AgentId, RunId, TerminalId},
+    };
+
+    let Some(root) = isolated("an_archived_automation_does_not_block_worktree_removal") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let worktree = fixture.repository.join(".worktrees/landed");
+    let id = TerminalId::new();
+    let session = crate::chat::fresh_session(
+        Provider::Claude,
+        id,
+        worktree.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let agent = Agent {
+        id: AgentId::new(),
+        name: None,
+        origin: Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        },
+        spec: Spec {
+            provider: Provider::Claude,
+            account: None,
+            target: Target {
+                repository: fixture.repository.clone(),
+                directory: worktree.clone(),
+                placement: None,
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        },
+        placement: Placement::Worktree {
+            repository: fixture.repository.clone(),
+            path: worktree.clone(),
+        },
+        session: Some(HostedSession::Chat(session)),
+        console: None,
+        created_ms: 1,
+        closed: false,
+    };
+    let db = rusqlite::Connection::open(root.join("data/registry.sqlite3")).unwrap();
+    let origin = serde_json::to_string(&agent.origin).unwrap();
+    db.execute(
+        "INSERT INTO agents(id,origin,record,session_id,closed,workspace_visible)
+             VALUES(?1,?2,json_set(?3,'$.process_end',?4),?4,0,0)",
+        rusqlite::params![
+            agent.id.to_string(),
+            origin,
+            serde_json::to_string(&agent).unwrap(),
+            id.to_string()
+        ],
+    )
+    .unwrap();
+    let run = Run {
+        id: RunId::new(),
+        agent: agent.id,
+        state: State::Succeeded,
+        revision: 3,
+        accepted_ms: 1,
+        started_ms: Some(2),
+        finished_ms: Some(3),
+        provider_key: Some("fixture-turn".into()),
+        result: Default::default(),
+    };
+    let request = Submit {
+        name: None,
+        destination: Destination::New(agent.spec),
+        prompt: "Verify the landed checkout".into(),
+        idempotency_key: "fixture-automation".into(),
+    };
+    db.execute(
+        "INSERT INTO agent_runs(id,agent,origin,request,state,revision,idempotency_key,record)
+         VALUES(?1,?2,?3,?4,'succeeded',?5,?6,?7)",
+        rusqlite::params![
+            run.id.to_string(),
+            run.agent.to_string(),
+            origin,
+            serde_json::to_string(&request).unwrap(),
+            run.revision,
+            request.idempotency_key,
+            serde_json::to_string(&run).unwrap(),
+        ],
+    )
+    .unwrap();
+    drop(db);
+
+    let plan = fixture.plan("landed");
+    let token = plan.inspection.token.unwrap();
+    let removed = fixture
+        .remove("landed", &token, Keep::Nothing, false)
+        .unwrap();
+    assert_eq!(removed.path, worktree);
+    assert!(!worktree.exists());
+    assert_eq!(
+        crate::host::agent_execution::registry(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .agent_run(run.id)
+            .unwrap(),
+        run,
+    );
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
 fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
     let Some(root) = isolated("unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes") else {
         return;

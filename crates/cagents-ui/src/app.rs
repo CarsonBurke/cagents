@@ -1,6 +1,7 @@
 mod account_ui;
 mod agent_ui;
 mod automation_approval;
+mod automation_pane;
 mod automation_ui;
 mod branch_ui;
 #[cfg(feature = "integrated-browser")]
@@ -4826,6 +4827,8 @@ pub enum Message {
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
+    AutomationPaneOpened(automation_pane::Opened),
+    AutomationPaneHoverReady(CardId),
     /// The saved commands: their cached list and the pane's Commands view.
     Commands(command_ui::Action),
     PermissionReviewer(crate::permission_review_ui::Action),
@@ -4833,6 +4836,7 @@ pub enum Message {
         sequence: u64,
         result: Arc<Result<crate::automations::Response, String>>,
         receipt_source: Option<(CardId, HostSessionProof)>,
+        open_from: Option<(CardId, u64)>,
     },
     WorkUi(crate::work_ui::Action),
     /// A new reading of this window's device's load.
@@ -5868,7 +5872,31 @@ impl Cagents {
             return Task::none();
         }
         match self.workspace.focus(id) {
-            Ok(update) => self.apply_viewport(update, true, DurableChange::None),
+            Ok(update) => {
+                let claim =
+                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read);
+                // The toolbar holds the keyboard while an offscreen pane
+                // travels into view. Its eventual handoff can only take the
+                // keyboard from there, even if a model reply mounts the pane.
+                let offscreen = claim.is_some()
+                    && !self
+                        .workspace
+                        .visibility(id)
+                        .is_some_and(VisibilityClass::is_mounted);
+                self.shared_views.automation_interaction.offscreen_keyboard =
+                    offscreen.then_some(id);
+                let placeholder = if offscreen {
+                    iced::widget::operation::focus(widget::Id::new(TOOLBAR_FOCUS_ID))
+                        .map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                };
+                Task::batch([
+                    claim.unwrap_or_else(Task::none),
+                    placeholder,
+                    self.apply_viewport(update, true, DurableChange::None),
+                ])
+            }
             Err(error) => {
                 self.status = Some(TransientNotice::error(error.to_string()));
                 Task::none()
@@ -6911,9 +6939,7 @@ impl Cagents {
                 // button. Once the terminal is mounted, move keyboard focus
                 // to its input surface; otherwise that button consumes the
                 // first Enter even though typed characters reach the PTY.
-                if self.card_holds_keyboard(card) {
-                    tasks.push(self.focus_pane_keyboard(card));
-                }
+                tasks.push(self.handoff_pane_keyboard(card, self.card_header_widget_id(card)));
             }
             Err(error) if self.terminal_never_started(card) => {
                 // Nothing ran, so there is nothing to restore or reconnect:
@@ -10883,6 +10909,14 @@ impl Cagents {
             && !self.pane_content_inputs_blocked(card)
     }
 
+    fn handoff_pane_keyboard(&self, card: CardId, previous: widget::Id) -> Task<Message> {
+        if !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        workspace_widget::handoff_focus(previous, self.card_keyboard_focus(card))
+            .map(cosmic::Action::App)
+    }
+
     fn restore_repository_editor_focus(&mut self) -> Task<Message> {
         let Some(card) = self
             .workspace
@@ -10927,8 +10961,27 @@ impl Cagents {
     /// [`Self::settle_owed_keyboard`] pays it when the input appears, unless
     /// the person chose another control in between.
     fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
+        let claim = self.claim_automation_pane(card);
         self.keyboard_owed = self.owes_chat_input(card).then_some(card);
-        iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+        let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
+        let focus = if *offscreen_keyboard == Some(card) {
+            *offscreen_keyboard = None;
+            self.handoff_pane_keyboard(card, widget::Id::new(TOOLBAR_FOCUS_ID))
+        } else {
+            iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+        };
+        Task::batch([claim, focus])
+    }
+
+    fn focus_pane_keyboard_unless_held_outside(&mut self, card: CardId) -> Task<Message> {
+        self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        workspace_widget::focus_unless_held_outside(
+            self.workspace_scroll_id.clone(),
+            self.card_keyboard_focus(card),
+            Some(Message::HoverKeyboardHeldOutside(card)),
+            None,
+        )
+        .map(cosmic::Action::App)
     }
 
     /// The keyboard after a press inside the focused pane `card`. A press on
@@ -10960,11 +11013,14 @@ impl Cagents {
         if !self.card_holds_keyboard(card) {
             return Task::none();
         }
-        self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        if !self.automation_pane_needs_open(card) {
+            return self.focus_pane_keyboard_unless_held_outside(card);
+        }
         workspace_widget::focus_unless_held_outside(
             self.workspace_scroll_id.clone(),
             self.card_keyboard_focus(card),
             Some(Message::HoverKeyboardHeldOutside(card)),
+            Some(Message::AutomationPaneHoverReady(card)),
         )
         .map(cosmic::Action::App)
     }
@@ -10975,7 +11031,7 @@ impl Cagents {
         let Some(card) = self.workspace.focused() else {
             return Task::none();
         };
-        if !self.card_holds_keyboard(card) {
+        if !self.card_holds_keyboard(card) || self.automation_pane_needs_open(card) {
             return Task::none();
         }
         self.keyboard_owed = self.owes_chat_input(card).then_some(card);
@@ -11795,6 +11851,16 @@ impl Cagents {
         if order.get(destination) == Some(&card) {
             return Task::none();
         }
+        // The shared layout diff can express this drop by moving a neighbor.
+        // Claim the exact chat the person moved before publishing that diff.
+        let generation = self.workspace_view_generation;
+        if self.is_chat_card(card)
+            && let Some(open) = self.open_automation_pane_for_input(card, || {
+                automation_pane::Interaction::Reorder { before, generation }
+            })
+        {
+            return open;
+        }
         let Ok(update) = self.workspace.reorder(card, destination) else {
             return Task::none();
         };
@@ -11850,6 +11916,10 @@ impl Cagents {
         // drawn squeezed.
         self.sync_pane_inspectors();
         let focused = self.workspace.focused();
+        let offscreen_keyboard = &mut self.shared_views.automation_interaction.offscreen_keyboard;
+        if *offscreen_keyboard != focused {
+            *offscreen_keyboard = None;
+        }
         // Focus moved by anything but the pointer entering a pane was chosen.
         if self
             .hover_focus
@@ -13328,7 +13398,9 @@ impl Cagents {
                                 .unwrap_or_else(|| STARTING_DIRECTORY.clone()),
                         )
                         .read_only(
-                            self.ended_terminal(id).is_some() || self.terminal_close_pending(id),
+                            self.ended_terminal(id).is_some()
+                                || self.terminal_close_pending(id)
+                                || (card_focused && self.automation_pane_needs_open(id)),
                         )
                         .on_read_only_submit(
                             (self.ended_terminal(id).is_some() && !self.terminal_close_pending(id))
@@ -21034,13 +21106,18 @@ impl Cagents {
                     return Task::none();
                 }
                 if let WorkspaceViewportEvent::PointerScrolled(card) = event {
-                    return self.read_scrolled_pane(card);
+                    return Task::batch([self.claim_automation_pane(card), self.read_scrolled_pane(card)]);
                 }
                 // A rest changes only which pane is remembered, which
                 // nothing derived reads, so it returns before any projection.
-                if let WorkspaceViewportEvent::PointerRested(_) = event {
+                if let WorkspaceViewportEvent::PointerRested(card) = event {
+                    let reading = self.rest_wanted() == Some(card);
                     self.note_viewport_focus(event, self.workspace.focused());
-                    return Task::none();
+                    return if reading {
+                        self.claim_automation_pane(card)
+                    } else {
+                        Task::none()
+                    };
                 }
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
                     && (!self.settings.focus_follows_mouse
@@ -21054,6 +21131,12 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                let claim = match event {
+                    WorkspaceViewportEvent::PointerFocused { card, .. } => {
+                        self.claim_automation_pane(card)
+                    }
+                    _ => Task::none(),
+                };
                 let previous_width = self.workspace.viewport_width();
                 let previous_focus = self.workspace.focused();
                 let (update, synchronize_scroll) =
@@ -21084,7 +21167,7 @@ impl Cagents {
                     }
                     _ => Task::none(),
                 };
-                let task = Task::batch([task, read, keyboard]);
+                let task = Task::batch([claim, task, read, keyboard]);
                 // Both native Scrolled feedback and Resized can measure the
                 // narrower strip first. Reveal its active tab independently
                 // of focus activation and attention acknowledgement.
@@ -22058,13 +22141,25 @@ impl Cagents {
                     task
                 }
             }
+            Message::AutomationPaneOpened(opened) => self.automation_pane_opened(opened),
+            Message::AutomationPaneHoverReady(card) => {
+                if !self.card_holds_keyboard(card) {
+                    return Task::none();
+                }
+                Task::batch([
+                    self.claim_automation_pane(card),
+                    self.focus_pane_keyboard_unless_held_outside(card),
+                ])
+            }
             Message::AutomationReceived {
                 sequence,
                 result,
                 receipt_source,
+                open_from,
             } => self.apply_automation_ui(
                 crate::automation_ui::Action::Received { sequence, result },
                 receipt_source,
+                open_from,
             ),
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),

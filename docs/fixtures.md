@@ -25,6 +25,7 @@ person.
 | A pull request review read from cache while GitHub is unavailable, with a restored draft line comment | [`tests/fixtures/offline-review-cache.py`](#an-offline-cached-review), run through `scripts/native-evidence env python3 ...` once the app has started |
 | A fresh pull request review, with different casing in the Git remote and the forge | [The live review fixture](#a-fresh-review-from-the-offline-forge) |
 | A manual automation run whose acknowledgement never reaches the UI | [The one-shot daemon reply marker](#an-accepted-automation-run-whose-reply-was-lost) |
+| An automation pane opening while focus moves to sidebar search | [The delayed pane-open reply marker](#a-delayed-automation-pane-open) |
 | The inert draft copy older windows kept beside a pane whose conversation came back with a new proof (#4115) | [`tests/fixtures/stale-chat-copy.py`](../tests/fixtures/stale-chat-copy.py)` TITLE [DRAFT]`, run through `scripts/native-evidence env python3 ...` with the app window closed; it copies the first chat of the channel titled TITLE |
 | A long saved chat for paging backward and forward | [`tests/fixtures/claude-long-history.py`](../tests/fixtures/claude-long-history.py)` PROJECT`, run through `scripts/native-evidence env python3 ...`; 260 numbered exchanges exceed the retained history window |
 | A Codex chat that answers offline, with tool rows, subagent errors or terminal escapes | A [Codex peer](#an-offline-codex), installed by `native-evidence start SIDE --codex PEER` |
@@ -770,6 +771,21 @@ Choose the device from the window's device menu, then open the pull request
 from the project as above. A device window can't check one out yet, so
 **Check out pull request** is disabled and the pane says to run
 `gh pr checkout` on the device instead.
+
+## A delayed automation pane open
+
+To check that the sidebar search keeps focus while a run pane is opening,
+start a native-evidence session and run a visible automation. Keep another
+tab selected so clicking the run tab will open it. Arm the fixture, click
+the run tab, then focus sidebar search while the reply is pending.
+
+```sh
+scripts/native-evidence env sh -c 'touch "$CAGENTS_EVIDENCE_FIXTURE/delay-automation-open-pane-reply"'
+```
+
+The daemon consumes this marker on the next successful pane-open request from
+the window and holds its reply for four seconds. Type into sidebar search
+after the reply arrives and check that the query changes.
 
 ## An accepted automation run whose reply was lost
 

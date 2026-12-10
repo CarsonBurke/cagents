@@ -286,6 +286,305 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
     );
 }
 
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_replaced_fresh_automation_releases_its_handle_and_reopens_from_history() {
+    if isolated_retained() {
+        return;
+    }
+    use crate::automations::SessionMode;
+    use crate::model::CardId;
+
+    let (host, request, path) = fixture();
+    host.lock().unwrap().native_chat_capacity = 1;
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let notifications = crate::host::notifications::Broker::start(
+        &host,
+        crate::notifications::Application::Cagents,
+    )
+    .unwrap();
+    host.lock().unwrap().notifications = Some(notifications.handle());
+    let store = registry(&host).unwrap();
+
+    let automation = automation_fixture(&host, &request);
+    let mut definition = automation.definition.clone();
+    definition.session_mode = SessionMode::Fresh;
+    let (_, identity) = store
+        .lock()
+        .unwrap()
+        .automation_for_start(automation.id)
+        .unwrap();
+    let automation = store
+        .lock()
+        .unwrap()
+        .edit_automation(
+            automation.id,
+            automation.revision,
+            definition,
+            now(),
+            identity,
+        )
+        .unwrap();
+    let accepted = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let done = settled(&host, accepted.run.id);
+    assert_eq!(done.state, State::Succeeded);
+    let firing = store
+        .lock()
+        .unwrap()
+        .reconcile_automation_run(done.id, now())
+        .unwrap()
+        .unwrap();
+    let card = CardId::from_uuid(accepted.agent.id.as_uuid());
+
+    let authoritative = store.lock().unwrap().agent(accepted.agent.id).unwrap();
+    let Some(HostedSession::Chat(source)) = &authoritative.session else {
+        panic!("expected the exact hosted conversation");
+    };
+    let original = host.lock().unwrap().chats[&source.id].handle.clone();
+    let conversation = original
+        .confirmed_session_id()
+        .expect("the fixture provider confirmed its conversation");
+    save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
+    let control = host.lock().unwrap().control_gate.clone();
+    {
+        let _admission = control.shared();
+        assert_eq!(
+            reconcile_agent_run_under_control(&host, &done, AutomationRelease::Fresh).unwrap(),
+            Reconciliation::Idle
+        );
+    }
+    assert_eq!(crate::host::chat::capacity::status(&host).used, 0);
+    assert!(original.is_completed());
+    {
+        let mut store = store.lock().unwrap();
+        let current = store.agent(accepted.agent.id).unwrap();
+        assert!(!current.closed);
+        assert!(store.agent_process_ended(current.id).unwrap());
+        store
+            .finish_automation_release(firing.id, &current, now())
+            .unwrap();
+        let pane = store.pane_view(card).unwrap().unwrap();
+        assert_eq!(pane.scope, current.placement);
+        assert_eq!(pane.panes.len(), 1);
+    }
+    let response = crate::host::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatAttach {
+            session: source.clone(),
+        },
+    )
+    .unwrap();
+    let ServerResponse::ChatAttached { session, snapshot } = response else {
+        panic!("the finished conversation did not attach");
+    };
+    assert_eq!(session.id, source.id);
+    assert!(snapshot.exited);
+    assert!(!snapshot.items.is_empty());
+
+    // A window may restore this pane offscreen and discard the attachment's
+    // body. Revealing it hydrates the same final snapshot without a helper.
+    crate::host::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatVisibility {
+            chat_id: source.id,
+            visible: true,
+        },
+    )
+    .unwrap();
+    let read = |after_generation| {
+        crate::host::chat::process(
+            &host,
+            17,
+            ClientRequest::ChatRead {
+                chat_id: source.id,
+                after_generation,
+            },
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        read(None),
+        ServerResponse::ChatSnapshot { chat_id, snapshot: Some(body) }
+            if chat_id == source.id && body.exited
+                && body.generation == snapshot.generation && body.items == snapshot.items
+    ));
+    assert!(matches!(
+        read(Some(snapshot.generation)),
+        ServerResponse::ChatSnapshot { chat_id, snapshot: None } if chat_id == source.id
+    ));
+    drop(original);
+
+    let next = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, next.clone()).unwrap();
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    {
+        let state = host.lock().unwrap();
+        assert_eq!(state.chats.len(), 1);
+        assert!(!state.chats.contains_key(&source.id));
+    }
+    let history_source = {
+        let mut store = store.lock().unwrap();
+        assert!(store.pane_view(card).unwrap().is_none());
+        let detail = store.automation_run_detail(firing.id).unwrap();
+        let previous = detail
+            .agent
+            .expect("the first run still has its exact agent");
+        let history_source = previous.session.unwrap();
+        store
+            .open_automation_pane(previous.id, &history_source)
+            .unwrap();
+        let HostedSession::Chat(history_source) = history_source else {
+            panic!("expected the first run's conversation");
+        };
+        history_source
+    };
+    let response = crate::host::chat::process(
+        &host,
+        18,
+        ClientRequest::ChatAttach {
+            session: history_source,
+        },
+    )
+    .unwrap();
+    let ServerResponse::ChatAttached { session, snapshot } = response else {
+        panic!("Run history did not reopen the first conversation");
+    };
+    assert_eq!(session.id, source.id);
+    assert!(!snapshot.items.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(path.parent().unwrap().join("prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_hidden_fresh_automation_reopens_its_saved_conversation_from_history() {
+    if isolated_retained() {
+        return;
+    }
+    use crate::automations::{SessionMode, Visibility};
+    use crate::model::CardId;
+
+    let (host, request, path) = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let store = registry(&host).unwrap();
+    let automation = automation_fixture(&host, &request);
+    let mut definition = automation.definition.clone();
+    definition.session_mode = SessionMode::Fresh;
+    definition.visibility = Some(Visibility::Headless);
+    let automation = {
+        let mut store = store.lock().unwrap();
+        let (_, identity) = store.automation_for_start(automation.id).unwrap();
+        store
+            .edit_automation(
+                automation.id,
+                automation.revision,
+                definition,
+                now(),
+                identity,
+            )
+            .unwrap()
+    };
+    let accepted = claim_fixture(&host, &automation);
+    dispatch_accepted(&host, accepted.clone()).unwrap();
+    let done = settled(&host, accepted.run.id);
+    assert_eq!(done.state, State::Succeeded);
+    let (firing, chat_id) = {
+        let mut store = store.lock().unwrap();
+        let firing = store
+            .reconcile_automation_run(done.id, now())
+            .unwrap()
+            .unwrap();
+        let source = store.agent(accepted.agent.id).unwrap().session.unwrap();
+        (firing, source.id())
+    };
+    let card = CardId::from_uuid(accepted.agent.id.as_uuid());
+    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    let conversation = handle.confirmed_session_id().unwrap();
+    save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
+    let control = host.lock().unwrap().control_gate.clone();
+    wait_until(
+        || {
+            let _admission = control.shared();
+            match reconcile_agent_run_under_control(&host, &done, AutomationRelease::Fresh).unwrap()
+            {
+                Reconciliation::Idle => true,
+                Reconciliation::Busy => false,
+                other => panic!("hidden chat settled as {other:?}"),
+            }
+        },
+        "the hidden run did not release its provider",
+    );
+    assert!(handle.is_completed());
+    assert!(!host.lock().unwrap().chats.contains_key(&chat_id));
+    assert_eq!(crate::host::chat::capacity::status(&host).used, 0);
+
+    let source = {
+        let mut store = store.lock().unwrap();
+        assert!(store.pane_view(card).unwrap().is_none());
+        let agent = store
+            .automation_run_detail(firing.id)
+            .unwrap()
+            .agent
+            .unwrap();
+        assert!(!agent.closed);
+        assert!(store.agent_process_ended(agent.id).unwrap());
+        store
+            .finish_automation_release(firing.id, &agent, now())
+            .unwrap();
+        assert!(
+            store
+                .automation(automation.id)
+                .unwrap()
+                .active_firing
+                .is_none()
+        );
+        assert!(store.pane_view(card).unwrap().is_none());
+        let source = agent.session.unwrap();
+        assert_eq!(
+            store.open_automation_pane(agent.id, &source).unwrap().id,
+            card
+        );
+        let HostedSession::Chat(source) = source else {
+            panic!("expected the saved native conversation");
+        };
+        source
+    };
+    assert!(matches!(
+        crate::host::chat::process(&host, 17, ClientRequest::ChatAttach { session: source })
+            .unwrap(),
+        ServerResponse::ChatAttached { session, snapshot }
+            if session.id == chat_id && snapshot.exited && !snapshot.items.is_empty()
+    ));
+    assert_eq!(crate::host::chat::capacity::status(&host).used, 0);
+    assert_eq!(
+        std::fs::read_to_string(path.parent().unwrap().join("prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
 /// #4327, end to end: a retained Claude conversation whose provider stopped
 /// reopens by itself for the next prompt. It reopens in the directory the
 /// agent was accepted in, and not at all while a link stands at that path.

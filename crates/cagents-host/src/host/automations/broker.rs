@@ -955,6 +955,7 @@ impl Handle {
     }
 
     fn release_run(&self, host: &SharedHost, firing: &Firing, now: u64) -> Result<bool, String> {
+        use agent_execution::AutomationRelease;
         let detail = self
             .0
             .registry
@@ -967,19 +968,34 @@ impl Handle {
         let agent = detail
             .agent
             .ok_or("The automation lost its agent identity")?;
+        if !agent.closed
+            && let Err(error) = agent_execution::registry(host).and_then(|store| {
+                agent_execution::publish_automation_pane(host, &store, agent.id, run.id)
+            })
+        {
+            // The initial presentation edge is independent of dispatch. Retry
+            // it while this finished firing still owns its exact agent.
+            tracing::warn!(run = %run.id, %error, "cannot show the automation's conversation yet");
+            return Ok(false);
+        }
+        let release = match detail.definition.session_mode {
+            SessionMode::Reuse => AutomationRelease::Reuse,
+            SessionMode::Fresh => AutomationRelease::Fresh,
+        };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
         let disposition = if agent.closed {
             Ok(agent_execution::Reconciliation::Closed)
         } else {
-            agent_execution::reconcile_agent_run_under_control(
-                host,
-                &run,
-                detail.definition.session_mode == SessionMode::Fresh,
-            )
+            agent_execution::reconcile_agent_run_under_control(host, &run, release)
         };
         let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
         let result = match disposition {
+            // User work in the former run pane may still be running on the
+            // same provider. The exact firing's result releases the schedule.
+            _ if registry.automation_chat_detached(agent.id)? => {
+                registry.finish_automation_release(firing.id, &agent, now)
+            }
             Ok(agent_execution::Reconciliation::Closed) => {
                 let current = registry.agent(agent.id)?;
                 if !current.closed {
@@ -989,8 +1005,10 @@ impl Handle {
                 }
             }
             Ok(agent_execution::Reconciliation::Idle) => {
-                registry.finish_automation_release(firing.id, &agent, now)
+                let current = registry.agent(agent.id)?;
+                registry.finish_automation_release(firing.id, &current, now)
             }
+            Ok(agent_execution::Reconciliation::AwaitingConsoleOutput) => return Ok(true),
             Ok(agent_execution::Reconciliation::Busy) => {
                 // No cleanup receipt yet. Keep both the exact owner and the
                 // existing schedule; later deadlines skip overlap normally.
@@ -1010,7 +1028,11 @@ impl Handle {
             Err(error) => Err(error),
         };
         match result {
-            Ok(()) => Ok(false),
+            Ok(()) => {
+                drop(registry);
+                agent_execution::announce(host, &self.0.registry);
+                Ok(false)
+            }
             // A durable result can arrive just before the actor drains its last
             // output and becomes idle. Keep the slot while allowing that brief
             // settling period, then surface a bounded cleanup failure.

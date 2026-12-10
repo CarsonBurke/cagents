@@ -5,10 +5,10 @@ use crate::question::Question;
 use crate::{
     account::AccountId,
     agent::Provider,
-    agent_execution::{Spec, Surface, Target},
+    agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
         Automation, Definition, Firing, HistoryCursor, Request, Response, RunDetail, Schedule,
-        SchedulePattern, SessionMode, Summary,
+        SchedulePattern, SessionMode, Summary, Visibility,
     },
     design::space,
     ui_controls::Calendar,
@@ -96,6 +96,7 @@ pub enum Action {
     Target(usize),
     Schedule(usize),
     Weekday(usize),
+    ShowAgent(bool),
     Reuse(bool),
     Precheck(bool),
     ToggleAdvanced,
@@ -144,6 +145,78 @@ pub enum Effect {
     Request { sequence: u64, request: Request },
     OpenRun(RunDetail),
     ReadRun(RunRead),
+}
+
+/// Run history can reopen a retained chat or a live terminal.
+pub fn openable_run_agent(detail: &RunDetail) -> Option<&Agent> {
+    run_agent_for_open(detail).ok()
+}
+
+fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
+    use crate::agent_execution::HostedSession;
+
+    let active = detail.firing.state.is_active();
+    let finished = !active
+        || detail
+            .run
+            .as_ref()
+            .is_some_and(|run| run.state.is_terminal());
+    let agent = detail.agent.as_ref().ok_or(if active {
+        "The agent is still starting."
+    } else {
+        "This run has no conversation."
+    })?;
+    if agent.closed {
+        return Err("The agent was closed.");
+    }
+    if agent.origin
+        != (Origin::Automation {
+            id: detail.firing.automation,
+        })
+    {
+        return Err("The agent is unavailable.");
+    }
+    if agent.spec.surface == Surface::Terminal {
+        if detail.definition.session_mode == SessionMode::Fresh && finished {
+            return Err("This run's terminal has ended.");
+        }
+        if agent
+            .console
+            .as_ref()
+            .and_then(|console| console.continuity.live_proof())
+            .is_none_or(|proof| !proof.is_complete())
+        {
+            return Err(if active {
+                "The terminal is still starting."
+            } else {
+                "The terminal is unavailable."
+            });
+        }
+    } else {
+        let Some(source) = agent
+            .session
+            .as_ref()
+            .filter(|source| source.has_complete_proof())
+        else {
+            return Err(if active {
+                "The conversation is still starting."
+            } else {
+                "This run has no saved conversation."
+            });
+        };
+        if let HostedSession::Chat(session) = source
+            && matches!(session.launch.provider, Provider::Claude | Provider::Codex)
+            && session.launch.session_id.is_none()
+            && finished
+        {
+            return Err("This run has no saved conversation.");
+        }
+    }
+    Ok(agent)
+}
+
+fn can_cancel_run(detail: &RunDetail) -> bool {
+    detail.firing.state.is_active() && !detail.chat_detached
 }
 
 /// The execution state shown by an explicit receipt open.
@@ -303,6 +376,7 @@ struct DraftValues {
     target: Option<usize>,
     schedule: usize,
     weekday: usize,
+    visibility: Visibility,
     reuse: bool,
     precheck: bool,
     prompt: String,
@@ -336,6 +410,7 @@ pub struct Draft {
     target: Option<usize>,
     schedule: usize,
     weekday: usize,
+    visibility: Visibility,
     reuse: bool,
     precheck: bool,
     advanced: bool,
@@ -376,6 +451,7 @@ impl Draft {
             target: (!targets.is_empty()).then_some(0),
             schedule: 1,
             weekday: 0,
+            visibility: Visibility::Headfull,
             reuse: false,
             precheck: false,
             advanced: false,
@@ -422,6 +498,7 @@ impl Draft {
                     defaults: BTreeMap::new(),
                 });
             }
+            value.visibility = definition.visibility.unwrap_or_default();
             value.reuse = definition.session_mode == SessionMode::Reuse;
             value.prompt = text_editor::Content::with_text(&definition.prompt);
             if let Some(precheck) = &definition.precheck {
@@ -508,6 +585,7 @@ impl Draft {
             target: self.target,
             schedule: self.schedule,
             weekday: self.weekday,
+            visibility: self.visibility,
             reuse: self.reuse,
             precheck: self.precheck,
             prompt: self.prompt.text(),
@@ -638,7 +716,7 @@ impl Draft {
                 reasoning_effort: self.launch.effort.clone(),
             },
             schedule,
-            visibility: None,
+            visibility: Some(self.visibility),
             session_mode: if self.reuse {
                 SessionMode::Reuse
             } else {
@@ -970,13 +1048,16 @@ impl State {
             Action::Edit | Action::Enable | Action::Pause | Action::RunNow | Action::Remove => {
                 self.selected.is_some()
             }
-            Action::CloseRun | Action::CancelRun | Action::OpenSession => self.run.is_some(),
+            Action::CloseRun => self.run.is_some(),
+            Action::CancelRun => self.run.as_ref().is_some_and(can_cancel_run),
+            Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
             Action::CancelEdit
             | Action::Save
             | Action::Field(..)
             | Action::Account(..)
             | Action::Model(..)
             | Action::Effort(..)
+            | Action::ShowAgent(..)
             | Action::Reuse(..)
             | Action::Precheck(..) => self.draft.is_some(),
             Action::Provider(index) => self.draft.as_ref().is_some_and(|draft| {
@@ -1924,6 +2005,15 @@ impl State {
                     draft.weekday = index;
                 }
             }
+            Action::ShowAgent(show) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.visibility = if show {
+                        Visibility::Headfull
+                    } else {
+                        Visibility::Headless
+                    };
+                }
+            }
             Action::Reuse(value) => {
                 if let Some(draft) = &mut self.draft {
                     draft.reuse = value;
@@ -2090,7 +2180,7 @@ impl State {
                 self.run = None;
             }
             Action::CancelRun => {
-                if let Some(run) = &self.run {
+                if let Some(run) = self.run.as_ref().filter(|run| can_cancel_run(run)) {
                     return self.request(
                         Pending::Mutate,
                         Request::Cancel {
@@ -2101,7 +2191,11 @@ impl State {
                 }
             }
             Action::OpenSession => {
-                if let Some(run) = &self.run {
+                if let Some(run) = self
+                    .run
+                    .as_ref()
+                    .filter(|run| openable_run_agent(run).is_some())
+                {
                     return self
                         .request(Pending::OpenRun, Request::ShowFiring { id: run.firing.id });
                 }
@@ -2961,26 +3055,32 @@ impl State {
                         ));
                     }
                 }
+                let open_agent = run_agent_for_open(run);
                 content = content.push(
                     widget::row::with_children(vec![
                         button(
                             "Cancel run",
                             Action::CancelRun,
-                            !busy && run.firing.state.is_active(),
+                            !busy && can_cancel_run(run),
                         ),
-                        button(
-                            "Open agent",
-                            Action::OpenSession,
-                            !busy
-                                && run
-                                    .agent
-                                    .as_ref()
-                                    .is_some_and(|agent| !agent.closed && agent.session.is_some()),
-                        ),
+                        crate::ui_controls::button::secondary("Open agent")
+                            .id(open_run_agent_id(run.firing.id))
+                            .on_press_maybe(
+                                (!busy && open_agent.is_ok()).then_some(Action::OpenSession),
+                            )
+                            .into(),
                     ])
                     .spacing(space::S)
                     .wrap(),
                 );
+                if run.firing.state.is_active() && run.chat_detached {
+                    content = content.push(crate::design::caption(
+                        "This chat is now managed from the workspace.",
+                    ));
+                }
+                if let Err(reason) = open_agent {
+                    content = content.push(crate::design::caption(reason));
+                }
             }
         }
         let vertical =
@@ -3168,8 +3268,21 @@ impl Draft {
                     .label("Continue in the same agent")
                     .on_toggle(Action::Reuse),
             )
+            .push(crate::design::caption(match self.surface {
+                Surface::Chat => {
+                    "Otherwise, each run starts a fresh chat. If you take over a chat, the next run starts a new one."
+                }
+                Surface::Terminal => {
+                    "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse."
+                }
+            }))
+            .push(
+                crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
+                    .label("Show the agent in the workspace")
+                    .on_toggle(Action::ShowAgent),
+            )
             .push(crate::design::caption(
-                "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse.",
+                "When off, open saved conversations from run history.",
             ));
         let work = form_section("Work", "What the agent should do", work.into());
         let schedule = form_section("Schedule", "When it should run", schedule.into());
@@ -3549,6 +3662,9 @@ fn button_owned(label: String, action: Action, enabled: bool) -> Element<'static
 fn refresh_id() -> widget::Id {
     widget::Id::new("automation.refresh")
 }
+pub fn open_run_agent_id(firing: Uuid) -> widget::Id {
+    widget::Id::new(format!("automation.open-run-agent-{firing}"))
+}
 /// Where the discard question opens: on keeping the draft, since
 /// discarding it loses the changes for good.
 pub fn draft_dialog_focus_id() -> widget::Id {
@@ -3767,7 +3883,7 @@ pub mod test_support {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
                 },
-                visibility: None,
+                visibility: Some(Visibility::Headless),
                 session_mode: SessionMode::Fresh,
                 precheck: None,
             },
@@ -4157,6 +4273,7 @@ mod tests {
             state.update(Action::Received {
                 sequence,
                 result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
+                    chat_detached: false,
                     definition: owner.definition,
                     firing,
                     agent: None,
@@ -4301,6 +4418,7 @@ mod tests {
         state.update(Action::Received {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
+                chat_detached: false,
                 definition: automation.definition,
                 firing: old,
                 agent: None,
@@ -4351,6 +4469,7 @@ mod tests {
     #[test]
     fn periodic_run_reads_allow_navigation_and_ignore_superseded_replies() {
         let detail = RunDetail {
+            chat_detached: false,
             definition: automation().definition,
             firing: history_firing(100, crate::automations::FiringState::Running),
             agent: None,
@@ -4816,6 +4935,7 @@ mod tests {
         state.history = vec![firing.clone()];
         state.history_status = HistoryStatus::Loaded;
         let detail = RunDetail {
+            chat_detached: false,
             definition: automation().definition,
             firing: firing.clone(),
             agent: None,
@@ -4988,6 +5108,7 @@ mod tests {
         let mut firing = history_firing(100, crate::automations::FiringState::Succeeded);
         firing.automation = owner.id;
         RunDetail {
+            chat_detached: false,
             definition: owner.definition.clone(),
             firing,
             agent: None,
@@ -5022,6 +5143,157 @@ mod tests {
         detail.firing.diagnostic = firing_diagnostic.map(str::to_owned);
         detail.run = Some(run);
         detail
+    }
+
+    #[test]
+    fn run_history_opens_a_live_fresh_terminal_until_it_finishes() {
+        use crate::{
+            agent_execution::{HostedSession, Placement, State as RunState},
+            automations::FiringState,
+            model::{
+                BootId, ChannelId, HostIncarnation, HostSessionId, LaunchRecipe,
+                TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
+            },
+        };
+
+        let mut detail = diagnostic_run(None, None);
+        detail.definition.session_mode = SessionMode::Fresh;
+        detail.definition.agent.surface = Surface::Terminal;
+        let console = TerminalSession {
+            id: TerminalId::new(),
+            launch: LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: "/work".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            transcript_path: None,
+            resume_hint: None,
+            predecessor: None,
+            recovery_origin: None,
+            owned_codex_listener: None,
+            continuity: TerminalContinuity::Live {
+                host_session_id: HostSessionId::new("host"),
+                boot_id: BootId::new("boot"),
+                host_incarnation: HostIncarnation::new("instance"),
+            },
+        };
+        detail.agent = Some(Agent {
+            name: None,
+            id: detail.firing.agent.unwrap(),
+            origin: Origin::Automation {
+                id: detail.firing.automation,
+            },
+            spec: detail.definition.agent.clone(),
+            placement: Placement::Channel(ChannelId::new()),
+            session: Some(HostedSession::Terminal(console.clone())),
+            console: Some(console),
+            created_ms: 100,
+            closed: false,
+        });
+        detail.firing.state = FiringState::Running;
+        detail.run.as_mut().unwrap().state = RunState::Running;
+        let mut state = State {
+            run: Some(detail.clone()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            state.update(Action::OpenSession),
+            Some(Effect::Request {
+                request: Request::ShowFiring { .. },
+                ..
+            })
+        ));
+
+        // The execution result can settle ahead of its firing's history row.
+        detail.run.as_mut().unwrap().state = RunState::Succeeded;
+        assert!(openable_run_agent(&detail).is_none());
+        detail.firing.state = FiringState::Succeeded;
+        detail
+            .agent
+            .as_mut()
+            .unwrap()
+            .console
+            .as_mut()
+            .unwrap()
+            .continuity = TerminalContinuity::Exited {
+            last_exit: TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 200,
+            },
+        };
+        let mut state = State {
+            run: Some(detail),
+            ..Default::default()
+        };
+        assert!(state.update(Action::OpenSession).is_none());
+        assert!(state.pending.is_none());
+        Outline::of(&state, 900.0, 700.0).text("This run's terminal has ended.");
+    }
+
+    #[test]
+    fn run_history_opens_a_completed_hidden_chat_with_a_saved_conversation() {
+        use crate::agent_execution::{HostedSession, Placement, State as RunState};
+        use crate::automations::FiringState;
+        use crate::model::{
+            BootId, ChannelId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe,
+            TerminalId,
+        };
+
+        let mut detail = diagnostic_run(None, None);
+        detail.definition.session_mode = SessionMode::Fresh;
+        detail.definition.visibility = Some(Visibility::Headless);
+        detail.firing.state = FiringState::Succeeded;
+        detail.run.as_mut().unwrap().state = RunState::Succeeded;
+        detail.agent = Some(Agent {
+            name: None,
+            id: detail.firing.agent.unwrap(),
+            origin: Origin::Automation {
+                id: detail.firing.automation,
+            },
+            spec: detail.definition.agent.clone(),
+            placement: Placement::Channel(ChannelId::new()),
+            session: Some(HostedSession::Chat(crate::chat::Session {
+                id: TerminalId::new(),
+                proof: Some(HostSessionProof {
+                    host_session_id: HostSessionId::new("host"),
+                    boot_id: BootId::new("boot"),
+                    host_incarnation: HostIncarnation::new("instance"),
+                }),
+                native_continuity: Default::default(),
+                terminal: None,
+                owned_codex_listener: None,
+                launch: crate::chat::Launch {
+                    provider: Provider::Claude,
+                    session_id: Some(Uuid::new_v4().to_string()),
+                    recipe: LaunchRecipe {
+                        program: "claude".into(),
+                        arguments: Vec::new(),
+                        working_directory: "/work".into(),
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    draft_model: None,
+                },
+            })),
+            console: None,
+            created_ms: 100,
+            closed: false,
+        });
+        let firing = detail.firing.id;
+        let mut state = State {
+            run: Some(detail),
+            ..Default::default()
+        };
+        assert!(matches!(
+            state.update(Action::OpenSession),
+            Some(Effect::Request {
+                request: Request::ShowFiring { id },
+                ..
+            }) if id == firing
+        ));
     }
 
     #[test]
@@ -6057,6 +6329,64 @@ mod tests {
         draft
             .definition(&state.models)
             .map(|definition| definition.agent.reasoning_effort)
+    }
+
+    #[test]
+    fn a_new_automation_saves_with_its_agent_visible_by_default() {
+        let (mut state, _) = editing(None, None);
+        state.update(Action::CancelEdit);
+        state.update(Action::New);
+        state.update(Action::Provider(1));
+        state.update(Action::Field(Field::Name, "Daily review".into()));
+        state.update(Action::Field(Field::Timezone, "UTC".into()));
+        state.update(Action::Prompt(text_editor::Action::Edit(
+            text_editor::Edit::Insert('x'),
+        )));
+
+        let Some(Effect::Request {
+            request: Request::Create { definition },
+            ..
+        }) = state.update(Action::Save)
+        else {
+            panic!("a new automation should save: {:?}", state.error);
+        };
+        assert_eq!(definition.visibility, Some(Visibility::Headfull));
+    }
+
+    #[test]
+    fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
+        for (saved, show, expected) in [
+            (None, false, Visibility::Headless),
+            (Some(Visibility::Headless), true, Visibility::Headfull),
+            (Some(Visibility::Headfull), false, Visibility::Headless),
+        ] {
+            let (mut state, mut existing) = editing(None, None);
+            state.update(Action::CancelEdit);
+            existing.definition.visibility = saved;
+            state.selected = Some(existing.clone());
+            state.update(Action::Edit);
+            assert_eq!(
+                state.draft.as_ref().unwrap().visibility,
+                saved.unwrap_or_default()
+            );
+            assert!(!state.draft_dirty());
+
+            state.update(Action::ShowAgent(show));
+            assert!(state.draft_dirty());
+            state.update(Action::ShowAgent(!show));
+            assert!(!state.draft_dirty());
+            state.update(Action::ShowAgent(show));
+
+            let Some(Effect::Request {
+                request: Request::Edit { definition, .. },
+                ..
+            }) = state.update(Action::Save)
+            else {
+                panic!("visibility should save: {:?}", state.error);
+            };
+            assert_eq!(definition.visibility, Some(expected));
+            assert!(definition.same_execution_as(&existing.definition));
+        }
     }
 
     #[test]
@@ -7688,6 +8018,7 @@ mod tests {
             }
             let response = if bad == "detail" {
                 Response::Detail(Box::new(RunDetail {
+                    chat_detached: false,
                     definition: automation().definition,
                     firing: original[0].clone(),
                     agent: None,
@@ -7816,6 +8147,7 @@ mod tests {
             }
             let response = if bad == "detail" {
                 Response::Detail(Box::new(RunDetail {
+                    chat_detached: false,
                     definition: automation().definition,
                     firing: original[PAGE].clone(),
                     agent: None,
@@ -8057,6 +8389,21 @@ mod tests {
         assert_eq!(state.error.as_deref(), Some(refusal));
         state.update(Action::Browse);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn active_detached_chat_disables_cancellation_in_run_history() {
+        let mut detail = run_of(&automation());
+        detail.firing.state = crate::automations::FiringState::Running;
+        detail.chat_detached = true;
+        let mut state = State {
+            run: Some(detail),
+            ..Default::default()
+        };
+        assert!(buttons(&state, 900.0).contains(&("Cancel run".into(), false)));
+        Outline::of(&state, 900.0, 700.0).text("This chat is now managed from the workspace.");
+        assert!(state.update(Action::CancelRun).is_none());
+        assert!(state.pending.is_none());
     }
 
     #[test]

@@ -704,10 +704,29 @@ pub fn focus_after_loading<Message: Send + 'static>(
     placeholder: widget::Id,
     target: widget::Id,
 ) -> Task<Message> {
+    focus_loading_control(placeholder, target, false)
+}
+
+/// Hand over focus only when the previous control currently owns it.
+pub fn handoff_focus<Message: Send + 'static>(
+    previous: widget::Id,
+    target: widget::Id,
+) -> Task<Message> {
+    focus_loading_control(previous, target, true)
+}
+
+fn focus_loading_control<Message: Send + 'static>(
+    placeholder: widget::Id,
+    target: widget::Id,
+    require_placeholder: bool,
+) -> Task<Message> {
     use cosmic::iced::advanced::widget::operation::{self, Outcome};
     use cosmic::iced::core::id::IdEq;
     struct Restore {
         foreign_focus: bool,
+        placeholder_focused: bool,
+        require_placeholder: bool,
+        target_present: bool,
         placeholder: widget::Id,
         target: widget::Id,
     }
@@ -738,14 +757,23 @@ pub fn focus_after_loading<Message: Send + 'static>(
             _bounds: Rectangle,
             state: &mut dyn operation::Focusable,
         ) {
-            self.foreign_focus |=
-                state.is_focused() && !id.is_some_and(|id| IdEq::eq(&id.0, &self.placeholder.0));
+            self.target_present |= id.is_some_and(|id| IdEq::eq(&id.0, &self.target.0));
+            if state.is_focused() {
+                if id.is_some_and(|id| IdEq::eq(&id.0, &self.placeholder.0)) {
+                    self.placeholder_focused = true;
+                } else {
+                    self.foreign_focus = true;
+                }
+            }
         }
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
             operate(self);
         }
         fn finish(&self) -> Outcome<Message> {
-            if self.foreign_focus {
+            if !self.target_present
+                || self.foreign_focus
+                || (self.require_placeholder && !self.placeholder_focused)
+            {
                 Outcome::None
             } else {
                 Outcome::Chain(Box::new(FocusLoaded(self.target.clone())))
@@ -754,6 +782,9 @@ pub fn focus_after_loading<Message: Send + 'static>(
     }
     cosmic::iced::advanced::widget::operate(Restore {
         foreign_focus: false,
+        placeholder_focused: false,
+        require_placeholder,
+        target_present: false,
         placeholder,
         target,
     })
@@ -817,11 +848,14 @@ pub fn focus_card_if_outside<Message: Send + 'static>(
 /// operation that finds no target blurs every widget instead.
 ///
 /// When such a field keeps the keyboard the task yields `held_outside`, so
-/// the caller knows typing that follows is not meant for the pane.
+/// the caller knows typing that follows is not meant for the pane. A caller
+/// that must prepare the target first can receive `before_focus` and call
+/// again after that preparation, checking the actual widget focus again.
 pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
     workspace: widget::Id,
     target: widget::Id,
     held_outside: Option<Message>,
+    before_focus: Option<Message>,
 ) -> Task<Message> {
     use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
     use cosmic::iced::core::id::IdEq;
@@ -834,6 +868,7 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
         held_outside: bool,
         target_mounted: bool,
         report: Option<Message>,
+        before_focus: Option<Message>,
     }
 
     impl<Message: Clone + Send + 'static> Operation<Message> for Probe<Message> {
@@ -871,7 +906,10 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
             if self.held_outside {
                 self.report.clone().map_or(Outcome::None, Outcome::Some)
             } else if self.target_mounted {
-                Outcome::Chain(Box::new(focusable::focus(self.target.clone())))
+                self.before_focus.clone().map_or_else(
+                    || Outcome::Chain(Box::new(focusable::focus(self.target.clone()))),
+                    Outcome::Some,
+                )
             } else {
                 Outcome::None
             }
@@ -886,6 +924,7 @@ pub fn focus_unless_held_outside<Message: Clone + Send + 'static>(
         held_outside: false,
         target_mounted: false,
         report: held_outside,
+        before_focus,
     })
 }
 

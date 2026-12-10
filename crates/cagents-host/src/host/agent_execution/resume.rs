@@ -775,6 +775,15 @@ fn resume_for_boot(
         {
             return Ok(None);
         }
+        // The scheduler can retire an untouched fresh run as soon as we
+        // release the registry. Detached and reusable chats keep their slot.
+        if let Some(agent) = &agent
+            && let Origin::Automation { id } = agent.origin
+            && agent.spec.surface == crate::agent_execution::Surface::Chat
+            && !store.automation_chat_boot_resumable(id, agent.id)?
+        {
+            return Ok(None);
+        }
         // Preparation can predate discovery. A previously unpresented
         // successor can gain a pane or hosted record with no lineage write.
         let mut newer = succession.iter().take_while(|id| **id != stopped.id);
@@ -1449,6 +1458,9 @@ fn descriptor_in(
     id: TerminalId,
     agent: Option<&Agent>,
 ) -> Result<Option<Session>, String> {
+    if agent.is_none() && store.archived_automation_session(id)? {
+        return Ok(None);
+    }
     let reader = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         match state.chats.get(&id) {
@@ -1736,9 +1748,9 @@ pub(super) struct Pass {
 }
 
 /// Once the daemon serves, resumes, if the person opted in and this is the
-/// first daemon of this boot to get this far, every stopped conversation an
-/// earlier boot ran, as `cagents resume --all` would. Each one that cannot
-/// resume is announced and stays listed by `cagents resume`.
+/// first daemon of this boot to get this far, stopped conversations from an
+/// earlier boot. The scheduler retains control of untouched fresh runs.
+/// Each failed resume is announced and stays listed by `cagents resume`.
 pub(in crate::host) fn resume_after_boot(host: std::sync::Weak<crate::host::state::HostLock>) {
     if let AfterBoot::Ran(pass) = resume_once_per_boot(&host) {
         tracing::info!(

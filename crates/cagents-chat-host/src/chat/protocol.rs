@@ -1253,6 +1253,18 @@ pub fn create_history_for_start(
     }
 }
 
+/// Reopen transcripts for an automation whose exact provider stop is
+/// already recorded. In this path Codex can read its rollout without starting
+/// or connecting to an app-server.
+pub fn create_automation_history_for_start(
+    launch: &Launch,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    match launch.provider {
+        crate::agent::Provider::Codex => codex::create_history_for_start(launch),
+        _ => create_history_for_start(launch),
+    }
+}
+
 /// Record a provider-confirmed conversation rotation in the launch recipe.
 ///
 /// Upgrade checkpointing stamps the live confirmed identity onto

@@ -41,12 +41,12 @@ const CLOSE_KEPT_MS: i64 = 10 * 60 * 1000;
 /// A terminal pane relaunched after its session exited shows its successor
 /// before that starts and joins the lineage, so a pane whose session has no
 /// lineage yet and that descends from a member keeps the lineage live too.
-fn live(lineage: &str) -> String {
+fn live(lineage: &str, agents: &str) -> String {
     let members = format!(
         "SELECT {lineage} UNION SELECT session_id FROM session_lineages WHERE lineage = {lineage}"
     );
     format!(
-        "(EXISTS(SELECT 1 FROM agents WHERE closed = 0 AND session_id IN ({members}))
+        "(EXISTS(SELECT 1 FROM {agents} session_id IN ({members}))
           OR EXISTS(SELECT 1 FROM panes WHERE kind IN ('chat', 'terminal')
               AND NOT EXISTS(SELECT 1 FROM agents WHERE agents.session_id = panes.resource)
               AND (resource IN ({members})
@@ -70,31 +70,31 @@ fn descriptor_field(descriptor: &str, field: &str) -> String {
 /// Ends the panes of the lineage a terminal pane, whose descriptor is
 /// `descriptor`, was relaunched from, unless a session of it still lives.
 /// Before the relaunch starts, its own ID names no lineage.
-fn end_relaunched_from(descriptor: &str) -> String {
+fn end_relaunched_from(descriptor: &str, agents: &str) -> String {
     format!(
         "{}{}",
-        end_unless_live(&descriptor_field(descriptor, "predecessor")),
-        end_unless_live(&descriptor_field(descriptor, "recovery_origin")),
+        end_unless_live(&descriptor_field(descriptor, "predecessor"), agents),
+        end_unless_live(&descriptor_field(descriptor, "recovery_origin"), agents),
     )
 }
 
 /// Ends the panes of the lineage of `session`, an SQL expression for a
 /// session ID, unless a session of that lineage still lives.
-fn end_unless_live(session: &str) -> String {
+fn end_unless_live(session: &str, agents: &str) -> String {
     format!(
         "UPDATE browser_owners SET control = 'ended'
          WHERE lineage = COALESCE(
                  (SELECT lineage FROM session_lineages WHERE session_id = {session}), {session})
            AND control <> 'ended'
            AND NOT {};",
-        live("browser_owners.lineage")
+        live("browser_owners.lineage", agents)
     )
 }
 
 /// Ends the panes of the lineage the terminal pane showing `session`, an SQL
 /// expression, was relaunched from, unless a session of it still lives: a
 /// relaunch that starts a lineage of its own leaves the one it came from.
-fn end_left_by(session: &str) -> String {
+fn end_left_by(session: &str, agents: &str) -> String {
     let field = |name| {
         format!(
             "(SELECT {} FROM panes WHERE kind = 'terminal' AND resource = {session})",
@@ -103,8 +103,8 @@ fn end_left_by(session: &str) -> String {
     };
     format!(
         "{}{}",
-        end_unless_live(&field("predecessor")),
-        end_unless_live(&field("recovery_origin"))
+        end_unless_live(&field("predecessor"), agents),
+        end_unless_live(&field("recovery_origin"), agents)
     )
 }
 
@@ -140,7 +140,24 @@ pub(super) fn schema() -> String {
              INSERT OR IGNORE INTO browser_closes(browser, lineage, closer, pane, closed_ms)
              VALUES (OLD.browser, OLD.lineage, 'person', NULL, {now});
          END;
-         CREATE TRIGGER browser_owners_end_closed_agent
+         {end_triggers}
+         CREATE TRIGGER browser_owners_forget_rebound_browser
+         AFTER UPDATE OF kind, resource ON panes
+         WHEN OLD.kind = 'browser'
+             AND (NEW.kind IS NOT OLD.kind OR NEW.resource IS NOT OLD.resource)
+         BEGIN DELETE FROM browser_owners WHERE pane = OLD.id; END;",
+        end_triggers = end_triggers(LEGACY_AGENTS),
+        now = NOW_MS,
+        kept = CLOSE_KEPT_MS,
+    )
+}
+
+const LEGACY_AGENTS: &str = "agents WHERE closed = 0 AND";
+const LIVE_AGENTS: &str = "live_agents WHERE";
+
+fn end_triggers(agents: &str) -> String {
+    format!(
+        "CREATE TRIGGER browser_owners_end_closed_agent
          AFTER UPDATE OF closed ON agents
          WHEN NEW.closed <> 0 AND NEW.session_id IS NOT NULL BEGIN {closed} END;
          CREATE TRIGGER browser_owners_end_rebound_agent
@@ -159,36 +176,61 @@ pub(super) fn schema() -> String {
          BEGIN {old_pane}{old_relaunch} END;
          CREATE TRIGGER browser_owners_end_left_lineage
          AFTER INSERT ON session_lineages BEGIN {joined} END;
-         CREATE TRIGGER browser_owners_forget_rebound_browser
-         AFTER UPDATE OF kind, resource ON panes
-         WHEN OLD.kind = 'browser'
-             AND (NEW.kind IS NOT OLD.kind OR NEW.resource IS NOT OLD.resource)
-         BEGIN DELETE FROM browser_owners WHERE pane = OLD.id; END;",
-        closed = end_unless_live("NEW.session_id"),
-        old_agent = end_unless_live("OLD.session_id"),
-        old_pane = end_unless_live("OLD.resource"),
-        old_relaunch = end_relaunched_from("OLD.descriptor"),
-        joined = end_left_by("NEW.session_id"),
-        now = NOW_MS,
-        kept = CLOSE_KEPT_MS,
+",
+        closed = end_unless_live("NEW.session_id", agents),
+        old_agent = end_unless_live("OLD.session_id", agents),
+        old_pane = end_unless_live("OLD.resource", agents),
+        old_relaunch = end_relaunched_from("OLD.descriptor", agents),
+        joined = end_left_by("NEW.session_id", agents),
     )
 }
 
-/// Removes what [`schema`] adds. Most triggers belong to `agents`, `panes`
-/// and `session_lineages`, so dropping the tables would leave them behind.
-pub(super) const DOWNGRADE: &str = "DROP TRIGGER browser_owners_end_closed_agent;
+const DROP_END_TRIGGERS: &str = "DROP TRIGGER browser_owners_end_closed_agent;
          DROP TRIGGER browser_owners_end_rebound_agent;
          DROP TRIGGER browser_owners_end_deleted_agent;
          DROP TRIGGER browser_owners_end_removed_pane;
          DROP TRIGGER browser_owners_end_rebound_pane;
-         DROP TRIGGER browser_owners_end_left_lineage;
+         DROP TRIGGER browser_owners_end_left_lineage;";
+
+/// Removes what [`schema`] adds, including triggers on other tables.
+pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(&format!(
+        "{DROP_END_TRIGGERS}
          DROP TRIGGER browser_owners_forget_rebound_browser;
          DROP TABLE browser_closes;
-         DROP TABLE browser_owners;";
+         DROP TABLE browser_owners;"
+    ))
+    .map_err(|error| error.to_string())
+}
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(&schema())
         .map_err(|error| error.to_string())
+}
+
+pub(super) fn migrate_live_agents(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(&format!(
+        "{DROP_END_TRIGGERS} {}
+         CREATE TRIGGER browser_owners_end_archived_agent
+         AFTER UPDATE OF workspace_visible ON agents
+         WHEN NEW.workspace_visible = 0 AND NEW.session_id IS NOT NULL
+         BEGIN {} END;
+         UPDATE browser_owners SET control='ended'
+         WHERE control<>'ended' AND NOT {};",
+        end_triggers(LIVE_AGENTS),
+        end_unless_live("NEW.session_id", LIVE_AGENTS),
+        live("browser_owners.lineage", LIVE_AGENTS)
+    ))
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn downgrade_live_agents(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(&format!(
+        "DROP TRIGGER browser_owners_end_archived_agent;
+         {DROP_END_TRIGGERS} {}",
+        end_triggers(LEGACY_AGENTS)
+    ))
+    .map_err(|error| error.to_string())
 }
 
 /// An agent pane's record.
@@ -398,7 +440,7 @@ impl Registry {
     pub(in crate::host) fn lineage_live(&self, lineage: Lineage) -> Result<bool, String> {
         self.db
             .query_row(
-                &format!("SELECT {}", live("?1")),
+                &format!("SELECT {}", live("?1", LIVE_AGENTS)),
                 params![lineage.to_string()],
                 |row| row.get(0),
             )
@@ -430,7 +472,7 @@ impl Registry {
         // open read it would otherwise leave a pane no trigger ends.
         let live = db
             .query_row(
-                &format!("SELECT {}", live("?1")),
+                &format!("SELECT {}", live("?1", LIVE_AGENTS)),
                 [opening.lineage.to_string()],
                 |row| row.get::<_, bool>(0),
             )
@@ -931,6 +973,21 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(registry.browser_owners().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn archiving_an_automation_ends_its_browser_lineage() {
+        let (_directory, mut registry) = registry();
+        let scope = channel(&mut registry);
+        let session = TerminalId::new();
+        let lineage = Lineage(session);
+        let agent = agent(&registry, session);
+        let (browser, ..) = open(&mut registry, &scope, lineage).unwrap();
+        super::super::execution::set_workspace_agent_visible(&registry.db, agent, false).unwrap();
+
+        assert!(!registry.lineage_live(lineage).unwrap());
+        assert_eq!(control(&registry, browser), BrowserControl::Ended);
+        assert!(open(&mut registry, &scope, lineage).is_err());
     }
 
     #[test]

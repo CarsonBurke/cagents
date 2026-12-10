@@ -500,6 +500,7 @@ enum UpgradeRecoveryKind {
     Exact,
     FirstIdentity,
     BoundRetainedReset,
+    StoppedHistory,
 }
 
 impl UpgradeRecovery {
@@ -515,6 +516,24 @@ impl UpgradeRecovery {
         }
         if super::is_upgrade_identity_learning(source, replacement) {
             return Some(UpgradeRecoveryKind::FirstIdentity);
+        }
+        if (source.native_continuity.retains_provider() || source.launch.session_id.is_none())
+            && source.has_valid_native_continuity()
+            && source
+                .proof
+                .as_ref()
+                .is_some_and(HostSessionProof::is_complete)
+            && replacement
+                .proof
+                .as_ref()
+                .is_some_and(HostSessionProof::is_complete)
+        {
+            let mut expected = source.clone();
+            expected.proof = replacement.proof.clone();
+            expected.native_continuity = super::NativeContinuity::ReconnectOnly;
+            if expected == *replacement {
+                return Some(UpgradeRecoveryKind::StoppedHistory);
+            }
         }
         if !matches!(
             source.native_continuity,
@@ -549,6 +568,11 @@ impl UpgradeRecovery {
         }
         let kind = Self::candidate(&source, &replacement)
             .ok_or("The authenticated upgrade changed the saved conversation configuration")?;
+        if matches!(kind, UpgradeRecoveryKind::StoppedHistory)
+            && (!snapshot.exited || snapshot.read_only_reason.is_none())
+        {
+            return Err("The daemon did not confirm a stopped, read-only conversation".into());
+        }
         Ok(Self {
             sessions: (source, replacement),
             kind,
@@ -576,6 +600,10 @@ impl UpgradeRecovery {
                 | (
                     UpgradeRecoveryKind::BoundRetainedReset,
                     Some(UpgradeRecoveryKind::BoundRetainedReset)
+                )
+                | (
+                    UpgradeRecoveryKind::StoppedHistory,
+                    Some(UpgradeRecoveryKind::StoppedHistory)
                 )
         )
     }

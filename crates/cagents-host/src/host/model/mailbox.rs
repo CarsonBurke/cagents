@@ -145,7 +145,7 @@ pub(super) fn messages_wait_for_agent(
 ) -> Result<bool, String> {
     db.query_row(
         &format!(
-            "SELECT EXISTS(SELECT 1 FROM agents a JOIN messages m
+            "SELECT EXISTS(SELECT 1 FROM live_agents a JOIN messages m
                  ON m.recipient_lineage = coalesce(
                      (SELECT lineage FROM session_lineages WHERE session_id = a.session_id),
                      a.session_id)
@@ -845,7 +845,7 @@ impl Registry {
             .query_row(
                 &format!(
                     "SELECT {COLUMNS} FROM messages WHERE rowid = (
-                         SELECT m.rowid FROM agents a JOIN messages m
+                         SELECT m.rowid FROM live_agents a JOIN messages m
                              ON m.recipient_lineage = coalesce(
                                  (SELECT lineage FROM session_lineages WHERE session_id = a.session_id),
                                  a.session_id)

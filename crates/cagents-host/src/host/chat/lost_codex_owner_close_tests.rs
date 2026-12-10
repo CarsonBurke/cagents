@@ -1176,6 +1176,225 @@ fn bound_agent(fixture: &Fixture, root: &std::path::Path) -> crate::agent_execut
     accepted
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn visible_automation_settlement_closes_a_detached_codex_owner() {
+    use crate::agent_execution::{HostedSession, Spec, State, Surface, Target, Update};
+    use crate::automations::{Definition, Schedule, SchedulePattern, SessionMode, Trigger};
+    use crate::host::agent_execution::{self, AutomationRelease, Reconciliation};
+
+    let Some(root) = isolated("visible_automation_settlement_closes_a_detached_codex_owner") else {
+        return;
+    };
+    let mut fixture = Fixture::new(&root);
+    let codex_home = root.join("codex");
+    fixture.source.launch.recipe.environment.extend([
+        ("HOME".into(), root.to_str().unwrap().into()),
+        ("CODEX_HOME".into(), codex_home.to_str().unwrap().into()),
+    ]);
+    let store = agent_execution::registry(&fixture.host).unwrap();
+    let (agent, done) = {
+        let mut store = store.lock().unwrap();
+        let directory = fixture.source.launch.recipe.working_directory.clone();
+        store
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: directory.clone(),
+                name: "Fixture".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let identity = crate::host::automations::target::Identity::capture(
+            &std::fs::File::open(&directory).unwrap(),
+        )
+        .unwrap();
+        let automation = store
+            .create_automation(
+                Definition {
+                    name: "Codex settlement fixture".into(),
+                    prompt: "List the files here".into(),
+                    agent: Spec {
+                        provider: Provider::Codex,
+                        account: None,
+                        target: Target {
+                            repository: directory.clone(),
+                            directory,
+                            placement: None,
+                        },
+                        surface: Surface::Chat,
+                        model: None,
+                        permission_mode: None,
+                        reasoning_effort: None,
+                    },
+                    schedule: Schedule {
+                        pattern: SchedulePattern::Daily { hour: 3, minute: 0 },
+                        timezone: "UTC".into(),
+                    },
+                    visibility: None,
+                    session_mode: SessionMode::Fresh,
+                    precheck: None,
+                },
+                1,
+                identity,
+            )
+            .unwrap();
+        let accepted = store
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                2,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&accepted, 2).unwrap());
+        let source = HostedSession::Chat(fixture.source.clone());
+        store
+            .bind_agent(accepted.agent.id, None, source.clone())
+            .unwrap();
+        store.register_agent_authority(&source).unwrap();
+        store
+            .open_automation_pane(accepted.agent.id, &source)
+            .unwrap();
+        let started = store
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "codex-turn".into(),
+                },
+                2,
+            )
+            .unwrap();
+        let done = store
+            .update_agent_run(
+                started.id,
+                started.revision,
+                Update::Finished {
+                    state: State::Succeeded,
+                    result: Default::default(),
+                },
+                3,
+            )
+            .unwrap();
+        (accepted.agent.id, done)
+    };
+    chat::native_holder::fixture_initialize_close_receipts().unwrap();
+    let mut spawned = Spawned::new(&fixture.source);
+    let record = Spawned::record(&fixture.source);
+    let mut holder = spawned.holder.take().unwrap();
+    holder
+        .confirm(
+            fixture.source.launch.session_id.clone().unwrap(),
+            chat::protocol::ServerIdentity {
+                user_agent: "cagents/0.157.1 (Linux)".into(),
+                canonical_home: root.clone(),
+                reported_home: root.display().to_string(),
+            },
+            record.root.clone(),
+        )
+        .unwrap();
+    let handle = provider_actor(&root);
+    struct Cleanup(Handle);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.0.close();
+        }
+    }
+    let _cleanup = Cleanup(handle.clone());
+    handle.fixture_detached_native_holder(holder);
+    assert!(handle.is_completed() && handle.owns_work());
+    let id = fixture.source.id;
+    fixture.host.lock().unwrap().chats.insert(
+        id,
+        super::Record {
+            execution_instance: uuid::Uuid::new_v4(),
+            console_recipe: None,
+            paired_terminal: None,
+            session: fixture.source.clone(),
+            handle,
+            source_process: None,
+            subscribers: BTreeMap::new(),
+            observations: BTreeMap::new(),
+            completion_observed: true,
+            returning_terminal: false,
+        },
+    );
+    let control = fixture.host.lock().unwrap().control_gate.clone();
+    let _admission = control.shared();
+    let reconcile = || {
+        agent_execution::reconcile_agent_run_under_control(
+            &fixture.host,
+            &done,
+            AutomationRelease::Fresh,
+        )
+    };
+    let stopped = || store.lock().unwrap().agent_process_ended(agent).unwrap();
+    let capacity = || super::capacity::status(&fixture.host).used;
+
+    let socket = registry::socket(&registry::directory(Kind::Native).unwrap(), id);
+    let unavailable = socket.with_extension("unavailable");
+    std::fs::rename(&socket, &unavailable).unwrap();
+    let attempted = reconcile();
+    std::fs::rename(&unavailable, &socket).unwrap();
+    assert!(
+        attempted.is_err(),
+        "a live owner without a close receipt cannot settle"
+    );
+    assert!(record.root.is_current());
+    assert!(!stopped());
+    assert_eq!(capacity(), 1);
+
+    assert_eq!(reconcile().unwrap(), Reconciliation::Idle);
+    assert!(!record.root.is_current());
+    assert!(stopped());
+    assert_eq!(capacity(), 0);
+    assert_eq!(store.lock().unwrap().agent_run(done.id).unwrap(), done);
+    drop(_admission);
+
+    let thread = fixture.source.launch.session_id.as_ref().unwrap();
+    let saved = codex_home.join("sessions/2026/12/10");
+    std::fs::create_dir_all(&saved).unwrap();
+    let records = [
+        serde_json::json!({"type":"session_meta","payload":{"id":thread}}),
+        serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"assistant","content":[{"type":"output_text","text":"saved Codex automation answer"}]
+        }}),
+    ];
+    std::fs::write(
+        saved.join(format!("rollout-2026-12-10T00-00-00-{thread}.jsonl")),
+        records.map(|record| record.to_string()).join("\n") + "\n",
+    )
+    .unwrap();
+    assert_eq!(
+        detach_stopped_automation_chats(&fixture.host, std::slice::from_ref(&fixture.source)).len(),
+        1
+    );
+    fixture.host.lock().unwrap().register_client(18);
+    let resolved = upgrade_resolution::resolve(&fixture.host, 18, &fixture.source).unwrap();
+    let restored = process(
+        &fixture.host,
+        18,
+        ClientRequest::ChatAttach { session: resolved },
+    )
+    .unwrap();
+    let ServerResponse::ChatAttached { snapshot, .. } = restored else {
+        panic!("the saved Codex automation conversation was not attached");
+    };
+    assert!(!snapshot.items.is_empty());
+    assert!(
+        fixture.host.lock().unwrap().chats[&id]
+            .handle
+            .is_read_only_history()
+    );
+    assert_eq!(capacity(), 0);
+}
+
 fn agent_closed(fixture: &Fixture, id: crate::model::AgentId) -> bool {
     let registry = fixture
         .host

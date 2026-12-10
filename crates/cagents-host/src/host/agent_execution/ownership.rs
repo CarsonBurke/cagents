@@ -1,5 +1,4 @@
-//! Serialize automatic cleanup with interactive ownership changes. Displaying
-//! a conversation is not takeover; issuing work or opening native controls is.
+//! Serialize automatic cleanup with interactive ownership changes.
 //! Answering a request that can grant the agent something is not: an owner
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
@@ -12,6 +11,8 @@ pub(in crate::host) enum Reconciliation {
     Idle,
     /// The exact owned provider is busy or changed before idle close; retain its slot.
     Busy,
+    /// The provider finished and its console still has time to print the result.
+    AwaitingConsoleOutput,
     UserOwned,
 }
 
@@ -107,11 +108,14 @@ pub(in crate::host) fn interactive(
         if let Some(refusal) = refusal {
             return Err(unavailable(refusal.into()));
         }
-        registry
+        let detached = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .claim_agent_interaction(agent.id, None)
+            .claim_chat_interaction(&agent)
             .map_err(unavailable)?;
+        if detached {
+            announce(host, &registry);
+        }
         // Stopping a run whose provider is still starting withdraws its prompt;
         // otherwise its dispatcher would deliver it once the provider is ready.
         // The provider has no turn yet, so the interrupt stops there.
@@ -205,14 +209,27 @@ pub(in crate::host) fn reconcile_agent_run(
         .control_gate
         .clone();
     let _control = control.shared();
-    reconcile_agent_run_under_control(host, expected, retire)
+    let release = if retire {
+        AutomationRelease::Close
+    } else {
+        AutomationRelease::Reuse
+    };
+    reconcile_agent_run_under_control(host, expected, release)
+}
+
+/// What the scheduler needs proved before releasing a finished firing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum AutomationRelease {
+    Close,
+    Fresh,
+    Reuse,
 }
 
 /// Management RPC variant; its caller already holds the daemon control gate.
 pub(in crate::host) fn reconcile_agent_run_under_control(
     host: &SharedHost,
     expected: &Run,
-    retire: bool,
+    release: AutomationRelease,
 ) -> Result<Reconciliation, String> {
     if !expected.state.is_terminal() || expected.state == State::Interrupted {
         return Err("An unfinished or uncertain run cannot be automatically reconciled".into());
@@ -221,13 +238,16 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
     let gate = agent_gate(host, expected.agent);
     let dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;
-    let agent = {
+    let (agent, keep_pane, keep_history, stopped) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let agent = registry.agent(expected.agent)?;
         if !matches!(agent.origin, Origin::Automation { .. }) {
             return Err("Automatic cleanup requires an automation-owned agent".into());
         }
-        if registry.agent_is_interactive(agent.id)? && !agent.closed {
+        if !agent.closed
+            && (registry.automation_chat_detached(agent.id)?
+                || registry.agent_is_interactive(agent.id)?)
+        {
             return Ok(Reconciliation::UserOwned);
         }
         if registry.latest_agent_run(agent.id)? != *expected {
@@ -247,13 +267,20 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if registry.pending_agent_launch(agent.id)?.is_some() {
             return Err("Provider startup ownership remains unconfirmed".into());
         }
-        agent
+        let keep_pane =
+            release == AutomationRelease::Fresh && registry.keeps_automation_pane(&agent)?;
+        let keep_history = keep_pane
+            || (release == AutomationRelease::Fresh
+                && agent.spec.surface == Surface::Chat
+                && matches!(&agent.session, Some(HostedSession::Chat(_))));
+        let stopped = keep_history && registry.agent_process_ended(agent.id)?;
+        (agent, keep_pane, keep_history, stopped)
     };
     if let Some(source) = &agent.session {
         let HostedSession::Chat(source) = source else {
             return Err("This agent has no native cleanup contract".into());
         };
-        let (handle, previous_boot) = {
+        let (handle, can_settle_without_provider) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // The user took control while this actor's workspace authority
             // was reopening. Do not recycle the firing before that claim can
@@ -266,14 +293,15 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 HostedSession::Chat(source.clone())
                     .same_process(&HostedSession::Chat(record.session.clone()))
             });
-            // A provider from an earlier kernel boot cannot still own a
-            // process. Retire only its completed historical execution; never
-            // borrow cleanup authority from a replacement with the same ID.
-            let previous_boot = retire
+            // A provider from an earlier kernel boot or with a durable stop
+            // receipt cannot still own work. Fence any replacement with the
+            // same ID before settling its completed execution.
+            let can_settle_without_provider = release != AutomationRelease::Reuse
                 && state.proof().is_complete()
-                && source.proof.as_ref().is_some_and(|proof| {
-                    proof.is_complete() && proof.boot_id != state.proof().boot_id
-                })
+                && (stopped
+                    || source.proof.as_ref().is_some_and(|proof| {
+                        proof.is_complete() && proof.boot_id != state.proof().boot_id
+                    }))
                 && !state.chats.contains_key(&source.id)
                 && !state.terminals.contains_key(&source.id)
                 && !state.any_live(&[source.id])
@@ -290,16 +318,16 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 && !state.native_closing.contains_key(&source.id)
                 && !state.native_actor_startups.contains_key(&source.id);
             let handle = record.map(|record| record.handle.clone());
-            if previous_boot {
+            if can_settle_without_provider {
                 state.chat_spawning.insert(source.id, source.clone());
                 state
                     .historical_chat_retirements
                     .insert(source.id, source.clone());
                 state.inventory_changed();
             }
-            (handle, previous_boot)
+            (handle, can_settle_without_provider)
         };
-        if previous_boot {
+        if can_settle_without_provider {
             struct HistoricalRetirement<'a>(&'a SharedHost, &'a chat::Session);
             impl Drop for HistoricalRetirement<'_> {
                 fn drop(&mut self) {
@@ -323,18 +351,22 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             if store.agent(agent.id)? != agent || store.pending_agent_launch(agent.id)?.is_some() {
                 return Err("The historical agent changed before its retirement".into());
             }
-            if store.agent_is_interactive(agent.id)? {
+            if store.automation_chat_detached(agent.id)? || store.agent_is_interactive(agent.id)? {
                 return Ok(Reconciliation::UserOwned);
             }
             // The transaction repeats these fences against the scheduler's
             // independent WAL connection before any authority is revoked.
-            if !store.retire_completed_automation_process(&agent, expected, now())? {
+            if !store.settle_historical_automation(&agent, expected, now(), keep_history)? {
                 return Err("The historical agent changed before its retirement".into());
             }
             drop(store);
             drop(_reservation);
             announce(host, &registry);
-            return Ok(Reconciliation::Closed);
+            return Ok(if keep_history {
+                Reconciliation::Idle
+            } else {
+                Reconciliation::Closed
+            });
         }
         let handle = handle.ok_or(
             "The saved agent is not attached. Open its latest run to restore or close the agent, then retry this action",
@@ -351,12 +383,51 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 return Err("The provider is not idle; automatic cleanup did not stop it".into());
             }
             Some(snapshot.generation)
-        } else if !retire {
+        } else if release == AutomationRelease::Reuse {
             return Err("The provider ended and cannot accept another scheduled prompt".into());
         } else {
             None
         };
-        if !retire {
+        if keep_history {
+            // The console acknowledges the persisted outcome after printing
+            // it. Give an attached worker a bounded chance to flush its
+            // result, even while the app window is closed.
+            const CONSOLE_OUTPUT_GRACE_MS: u64 = 3_000;
+            if agent.console.is_some()
+                && expected.finished_ms.is_some_and(|finished| {
+                    now() < finished.saturating_add(CONSOLE_OUTPUT_GRACE_MS)
+                })
+                && host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .console_run_reads
+                    .get(&source.id)
+                    != Some(&(expected.id, expected.revision))
+            {
+                return Ok(Reconciliation::AwaitingConsoleOutput);
+            }
+            let detached = super::detached_work_on_close(host, source.id);
+            if let Some(generation) = idle_generation {
+                handle.close_if_idle_for_resume(generation, detached)?;
+            }
+            super::super::chat::settle_fresh_automation(
+                host,
+                &agent,
+                expected.id,
+                source,
+                &handle,
+            )?;
+            if !keep_pane {
+                // History reopens from the saved conversation. A background
+                // run has no pane that needs the resident final snapshot.
+                drop(super::super::chat::detach_stopped_automation_chats(
+                    host,
+                    std::slice::from_ref(source),
+                ));
+            }
+            return Ok(Reconciliation::Idle);
+        }
+        if release == AutomationRelease::Reuse {
             return Ok(Reconciliation::Idle);
         }
         if let Some(generation) = idle_generation {
@@ -372,7 +443,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             ClientRequest::ChatClose { chat_id: source.id },
         )
         .map_err(|error| error.message)?;
-    } else if !retire {
+    } else if release == AutomationRelease::Reuse {
         // A conclusive pre-provider failure has nothing to reuse. Retire only
         // its exact empty dispatch, so normal scheduler release can clear the
         // reusable slot without replaying the failed run. Pending or uncertain
@@ -421,6 +492,7 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         let agent = registry.agent(expected.agent)?;
         if agent.closed
             || !matches!(agent.origin, Origin::Automation { .. })
+            || registry.automation_chat_detached(agent.id)?
             || registry.agent_is_interactive(agent.id)?
         {
             return Err("This automation no longer owns the provider controls".into());

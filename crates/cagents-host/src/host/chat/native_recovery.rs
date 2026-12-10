@@ -970,7 +970,7 @@ fn publish_reopened_owner(
                         .as_ref()
                         .is_some_and(|bound| bound.same_process(&successor)) =>
             {
-                writer.claim_agent_interaction(expected, None)?;
+                writer.claim_chat_interaction(&bound)?;
             }
             (None, None) => {}
             _ => {

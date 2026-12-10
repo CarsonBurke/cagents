@@ -230,7 +230,7 @@ impl Registry {
         &self,
         include_saved_conversations: bool,
     ) -> Result<BTreeSet<TerminalId>, String> {
-        let mut referenced = open_agent_sessions(&self.db)?;
+        let mut referenced = agent_sessions(&self.db, include_saved_conversations)?;
         let remember =
             |referenced: &mut BTreeSet<TerminalId>, kind: &crate::model::CardKind| match kind {
                 crate::model::CardKind::Chat(session) => {
@@ -298,12 +298,23 @@ impl Registry {
     }
 }
 
-fn open_agent_sessions(db: &Connection) -> Result<BTreeSet<TerminalId>, String> {
+fn agent_sessions(
+    db: &Connection,
+    include_archived_history: bool,
+) -> Result<BTreeSet<TerminalId>, String> {
+    let source = if include_archived_history {
+        // Run history can reopen a chat whose automatic pane was removed.
+        "(SELECT session_id, record FROM live_agents
+          UNION ALL SELECT session_id, record FROM agents
+                    WHERE closed=0 AND workspace_visible=0)"
+    } else {
+        "live_agents"
+    };
     let mut statement = db
-        .prepare(
+        .prepare_cached(&format!(
             "SELECT session_id, json_extract(record, '$.session.Chat.terminal.id')
-             FROM agents WHERE closed = 0 AND session_id IS NOT NULL",
-        )
+             FROM {source} WHERE session_id IS NOT NULL"
+        ))
         .map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([], |row| {
@@ -433,7 +444,7 @@ mod tests {
         db.execute("UPDATE view_revision_clock SET last=1", [])
             .unwrap();
         db.execute(
-            "INSERT INTO agents VALUES(?1,?4,?2,?3,0)",
+            "INSERT INTO agents(id,origin,record,session_id,closed) VALUES(?1,?4,?2,?3,0)",
             params![
                 agent.id.to_string(),
                 serde_json::to_string(&agent).unwrap(),
@@ -746,11 +757,18 @@ mod tests {
         store_view(&registry.db, &view);
 
         assert_eq!(
-            open_agent_sessions(&registry.db).unwrap(),
+            agent_sessions(&registry.db, false).unwrap(),
+            BTreeSet::from([chat_id, paired]),
+        );
+        super::super::execution::set_workspace_agent_visible(&registry.db, agent.id, false)
+            .unwrap();
+        assert!(agent_sessions(&registry.db, false).unwrap().is_empty());
+        assert_eq!(
+            agent_sessions(&registry.db, true).unwrap(),
             BTreeSet::from([chat_id, paired]),
         );
         registry.close_agent(&agent.origin, agent.id).unwrap();
-        assert!(open_agent_sessions(&registry.db).unwrap().is_empty());
+        assert!(agent_sessions(&registry.db, true).unwrap().is_empty());
     }
 
     #[test]
@@ -800,7 +818,7 @@ mod tests {
             .unwrap();
         previous_writer
             .execute(
-                "INSERT INTO agents VALUES(?1,?2,?3,?4,0)",
+                "INSERT INTO agents(id,origin,record,session_id,closed) VALUES(?1,?2,?3,?4,0)",
                 params![
                     agent.id.to_string(),
                     serde_json::to_string(&agent.origin).unwrap(),
@@ -972,7 +990,7 @@ mod tests {
         registry
             .db
             .execute(
-                "INSERT INTO agents VALUES(?1,?2,?3,?4,0)",
+                "INSERT INTO agents(id,origin,record,session_id,closed) VALUES(?1,?2,?3,?4,0)",
                 params![
                     second.id.to_string(),
                     serde_json::to_string(&second.origin).unwrap(),

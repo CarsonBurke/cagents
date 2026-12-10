@@ -372,7 +372,7 @@ fn pane_resource(kind: &CardKind) -> Option<(u8, crate::model::TerminalId)> {
 
 /// An observed terminal exit may be displayed without granting live process
 /// authority. Every issued descriptor field except that end state must match.
-fn ended_managed_terminal_matches(
+pub fn ended_managed_terminal_matches(
     agent: &crate::agent_execution::Agent,
     current: &crate::model::TerminalSession,
 ) -> bool {

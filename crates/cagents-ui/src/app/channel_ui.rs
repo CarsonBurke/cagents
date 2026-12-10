@@ -2834,6 +2834,8 @@ impl Cagents {
         if self.keeps_registry_removed_channel(id) {
             return Task::none();
         }
+        let withdrawn = self.withdrawn_channel_automation_panes(id, &self.workspace_model);
+        self.detach_withdrawn_channel_automation_panes(id, &withdrawn);
         self.retire_peer_channel(id)
     }
 

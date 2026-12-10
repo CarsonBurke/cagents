@@ -45,6 +45,30 @@ impl Connection {
         self.client.automation(self.authority.clone(), request)
     }
 
+    pub(super) fn request_with_visibility(
+        &mut self,
+        request: Request,
+    ) -> Result<Response, crate::control::ControlError> {
+        self.client
+            .automation_with_visibility(self.authority.clone(), request)
+    }
+
+    pub(in crate::app) fn open_automation_pane(
+        &mut self,
+        agent: crate::model::AgentId,
+        session: crate::agent_execution::HostedSession,
+    ) -> Result<bool, crate::control::ControlError> {
+        self.client
+            .open_automation_pane(self.authority.clone(), agent, session)
+            .map(|pane| pane.is_some())
+    }
+
+    pub(in crate::app) fn read_workspace_model(
+        &mut self,
+    ) -> Result<crate::workspace_model::WorkspaceModel, crate::control::ControlError> {
+        self.client.read_workspace_model()
+    }
+
     /// A saved-command request, with the captured caller's authority.
     pub(in crate::app) fn command(
         &mut self,

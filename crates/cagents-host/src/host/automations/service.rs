@@ -469,10 +469,14 @@ fn retire_reuse_under_control(
         }
         registry.latest_agent_run(agent)?
     };
-    match agent_execution::reconcile_agent_run_under_control(host, &run, true)? {
+    match agent_execution::reconcile_agent_run_under_control(
+        host,
+        &run,
+        agent_execution::AutomationRelease::Close,
+    )? {
         agent_execution::Reconciliation::Closed => Ok(()),
         agent_execution::Reconciliation::Idle => Err("The provider did not confirm its close".into()),
-        agent_execution::Reconciliation::Busy => Err("The provider is still busy; wait until it is idle before changing or removing the automation.".into()),
+        agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::AwaitingConsoleOutput => Err("The provider is still busy; wait until it is idle before changing or removing the automation.".into()),
         agent_execution::Reconciliation::UserOwned => Err("Interactive work owns this provider. Close it before changing or removing the automation.".into()),
     }
 }

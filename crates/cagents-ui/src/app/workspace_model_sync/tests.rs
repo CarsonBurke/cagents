@@ -2415,6 +2415,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     let mut automated = agent.clone();
     automated.origin = Origin::Automation { id: automation };
     let detail = RunDetail {
+        chat_detached: false,
         definition: Definition {
             name: "Mailbox".into(),
             prompt: "Review".into(),
@@ -4665,6 +4666,811 @@ fn unloaded_chat_label_fixture() -> (
     app.chrome_ui.agent_labels.clear();
     pane.kind = CardKind::Chat(session);
     (app, agent, pane, destination)
+}
+
+#[test]
+fn an_automation_pane_in_the_shared_view_appears_once_without_changing_focus() {
+    use crate::agent_execution::Origin;
+    use crate::workspace_model::views::{Scope, View};
+
+    for already_connected in [false, true] {
+        let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+        agent.origin = Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        app.chrome_ui
+            .agent_labels
+            .insert(agent.id, pane.title.clone());
+        let active = agent.spec.target.channel().unwrap();
+        Arc::make_mut(&mut app.durable).active_channel = Some(active);
+        let focus = app.workspace.focused();
+        let mut model = std::mem::take(&mut app.workspace_model).into_model();
+        model.agents = vec![agent];
+        if already_connected {
+            drop(app.apply_workspace_model_update(connected(model.clone())));
+            assert!(app.card_state(pane.id).is_none());
+        }
+
+        model.sequence += 1;
+        model.views.push(View {
+            revision: 1,
+            panes: vec![pane.clone()],
+            ..View::empty(Scope::Channel(destination))
+        });
+        let update = if already_connected {
+            ModelUpdate::Read(model.clone())
+        } else {
+            connected(model.clone())
+        };
+        drop(app.apply_workspace_model_update(update));
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+
+        assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
+        let channel = app
+            .durable
+            .channels
+            .iter()
+            .find(|row| row.id == destination)
+            .unwrap();
+        assert_eq!(channel.cards, vec![pane.id]);
+        assert_eq!(app.durable.active_channel, Some(active));
+        assert_eq!(app.workspace.focused(), focus);
+    }
+}
+
+#[test]
+fn an_automation_arriving_in_the_selected_channel_preserves_keyboard_focus() {
+    use crate::workspace_model::views::{Scope, View};
+
+    for composer in [None, Some(""), Some("Unsent work")] {
+        let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+        agent.origin = crate::agent_execution::Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        app.chrome_ui
+            .agent_labels
+            .insert(agent.id, pane.title.clone());
+        app.workspace = Workspace::default();
+        app.workspace.resize_viewport(1100.0);
+        app.active_workspace = Some("/repo".into());
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.active_channel = Some(destination);
+        durable.focused = None;
+        let mut model = std::mem::take(&mut app.workspace_model).into_model();
+        model.agents = vec![agent];
+        model.views.push(View::empty(Scope::Channel(destination)));
+        drop(app.apply_workspace_model_update(connected(model.clone())));
+        let composer = composer.map(|draft| {
+            drop(app.add_default_pane(
+                "/repo".into(),
+                settings::DefaultPane::NativeChat,
+                TerminalStartIntent::Background,
+            ));
+            let card = app.workspace.focused().unwrap();
+            assert!(app.chat_is_unused_default(card));
+            if !draft.is_empty() {
+                let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+                    panic!("expected the default composer");
+                };
+                let target = runtime.target;
+                drop(app.handle_chat_ui(super::super::chat_ui::Action::Composer(
+                    target,
+                    iced::widget::text_editor::Action::Edit(
+                        iced::widget::text_editor::Edit::Paste(Arc::new(draft.into())),
+                    ),
+                )));
+            }
+            (card, draft)
+        });
+        // The sidebar search receives the keyboard before this model edge.
+        // Any focus debt created here would pull it into the loading chat.
+        app.keyboard_owed = None;
+        app.workspace.take_widget_focus_request();
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes.push(pane.clone());
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+
+        if let Some((composer, draft)) = composer.filter(|(_, draft)| !draft.is_empty()) {
+            assert_eq!(app.workspace.focused(), Some(composer));
+            assert_eq!(app.chat_composer_text(composer).as_deref(), Some(draft));
+            assert!(app.workspace.card(pane.id).is_some());
+        } else {
+            assert_eq!(app.workspace.order().collect::<Vec<_>>(), [pane.id]);
+            assert_eq!(app.workspace.focused(), Some(pane.id));
+        }
+        assert_eq!(app.workspace.take_widget_focus_request(), None);
+        assert_eq!(app.keyboard_owed, None);
+    }
+}
+
+#[test]
+fn a_passive_automation_replacement_keeps_its_slot_without_moving_keyboard_focus() {
+    use crate::agent_execution::{HostedSession, Origin};
+    use crate::workspace_model::views::{Scope, View};
+
+    let (mut app, mut previous, previous_pane, destination) = unloaded_chat_label_fixture();
+    previous.origin = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    let another_pane = |origin, title: &str| {
+        let mut agent = previous.clone();
+        agent.id = crate::model::AgentId::new();
+        agent.origin = origin;
+        let Some(HostedSession::Chat(session)) = agent.session.as_mut() else {
+            unreachable!()
+        };
+        session.id = crate::model::TerminalId::new();
+        let mut pane = previous_pane.clone();
+        pane.id = CardId::from_uuid(agent.id.as_uuid());
+        pane.title = title.into();
+        pane.kind = CardKind::Chat(session.clone());
+        (agent, pane)
+    };
+    let (next, next_pane) = another_pane(previous.origin.clone(), "Later run");
+    let (other, other_pane) = another_pane(Origin::User, "Other conversation");
+    for (agent, pane) in [
+        (&previous, &previous_pane),
+        (&next, &next_pane),
+        (&other, &other_pane),
+    ] {
+        app.chrome_ui
+            .agent_labels
+            .insert(agent.id, pane.title.clone());
+    }
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents = vec![previous, other];
+    model.views.push(View {
+        revision: 1,
+        panes: vec![previous_pane.clone(), other_pane.clone()],
+        ..View::empty(Scope::Channel(destination))
+    });
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert_eq!(app.workspace.focused(), Some(previous_pane.id));
+    assert!(app.shared_views.attached.contains(&previous_pane.id));
+    app.keyboard_owed = None;
+    app.workspace.take_widget_focus_request();
+
+    model.sequence += 1;
+    model.agents = vec![next, model.agents.pop().unwrap()];
+    model.views[0].revision += 1;
+    model.views[0].panes[0] = next_pane.clone();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [next_pane.id, other_pane.id]
+    );
+    assert_eq!(app.workspace.focused(), Some(next_pane.id));
+    assert!(app.card_state(previous_pane.id).is_none());
+    assert_eq!(app.workspace.take_widget_focus_request(), None);
+    assert_eq!(app.keyboard_owed, None);
+}
+
+#[test]
+fn automation_replacements_keep_window_state_bounded() {
+    use crate::agent_execution::HostedSession;
+
+    let (mut app, baseline, mut previous_pane, _) = mounted_automation_chat();
+    let mut previous_agent = baseline.agents[0].clone();
+    let mut view = baseline.views[0].clone();
+    for sequence in (baseline.sequence + 1)..=(baseline.sequence + 24) {
+        let mut agent = previous_agent.clone();
+        agent.id = crate::model::AgentId::new();
+        let Some(HostedSession::Chat(session)) = agent.session.as_mut() else {
+            unreachable!("the fixture represents an automation chat");
+        };
+        session.id = crate::model::TerminalId::new();
+        let mut pane = previous_pane.clone();
+        pane.id = CardId::from_uuid(agent.id.as_uuid());
+        pane.kind = CardKind::Chat(session.clone());
+        view.revision += 1;
+        view.panes = vec![pane.clone()];
+        drop(
+            app.apply_workspace_model_update(ModelUpdate::AgentLabels(vec![(
+                agent.id,
+                pane.title.clone(),
+            )])),
+        );
+        drop(app.apply_workspace_model_update(ModelUpdate::Changed {
+            sequence,
+            edit: ModelEdit::AgentsChanged,
+            changes: EdgeChanges {
+                identity: Some(baseline.identity),
+                views: ViewChanges {
+                    sequence,
+                    views: vec![view.clone()],
+                    ..Default::default()
+                },
+                effects: EditEffects {
+                    agents: vec![agent.clone()],
+                    removed_agents: vec![previous_agent.id],
+                    ..Default::default()
+                },
+            },
+        }));
+        assert_eq!(app.workspace_model.agents, [agent.clone()]);
+        assert!(app.card_state(previous_pane.id).is_none());
+        assert!(app.card_state(pane.id).is_some());
+        assert_eq!(app.chrome_ui.agent_labels.len(), 1);
+        assert_eq!(app.chrome_ui.agent_title_sources.len(), 1);
+        assert!(app.withdrawn_automation_agent(previous_pane.id).is_none());
+        assert_eq!(
+            app.shared_views
+                .metadata_revisions
+                .keys()
+                .filter(|key| matches!(key, MetadataKey::Agent(_)))
+                .count(),
+            1
+        );
+        previous_agent = agent;
+        previous_pane = pane;
+    }
+    // A full read can finish after the observer delivered a replacement.
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(baseline)));
+    assert_eq!(app.workspace_model.agents, [previous_agent]);
+    assert!(app.card_state(previous_pane.id).is_some());
+}
+
+#[test]
+fn a_saved_automation_title_that_normalizes_to_empty_uses_a_pane_title() {
+    use crate::workspace_model::views::{Scope, View};
+
+    for active in [true, false] {
+        let (mut app, mut agent, mut pane, destination) = unloaded_chat_label_fixture();
+        agent.origin = crate::agent_execution::Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        pane.title = "\u{200e}".into();
+        app.chrome_ui
+            .agent_labels
+            .insert(agent.id, pane.title.clone());
+        app.workspace = Workspace::default();
+        if active {
+            Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+        }
+        let mut model = std::mem::take(&mut app.workspace_model).into_model();
+        model.agents = vec![agent];
+        model.views.push(View {
+            revision: 1,
+            panes: vec![pane.clone()],
+            ..View::empty(Scope::Channel(destination))
+        });
+
+        drop(app.apply_workspace_model_update(connected(model)));
+        let stored = app.card_state(pane.id).unwrap();
+        assert_eq!(stored.title, "Automation");
+        assert_eq!(app.card_display_title(stored), "Automation");
+        if !active {
+            assert!(app.workspace.card(pane.id).is_none());
+            drop(app.navigate_to_channel(destination));
+        }
+
+        assert_eq!(
+            app.workspace.card(pane.id).unwrap().accessible_name,
+            "Automation"
+        );
+    }
+}
+
+pub(in crate::app) fn mounted_automation_chat() -> (
+    Cagents,
+    crate::workspace_model::WorkspaceModel,
+    crate::workspace_model::views::Pane,
+    ChannelId,
+) {
+    use crate::workspace_model::views::{Scope, View};
+
+    let (mut app, mut agent, mut pane, destination) = unloaded_chat_label_fixture();
+    agent.origin = crate::agent_execution::Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    let CardKind::Chat(session) = &mut pane.kind else {
+        unreachable!("the fixture represents a chat");
+    };
+    session.proof = Some(crate::model::HostSessionProof {
+        host_session_id: "fixture-host".into(),
+        boot_id: "fixture-boot".into(),
+        host_incarnation: "fixture-incarnation".into(),
+    });
+    session.launch.session_id = Some("automation-thread".into());
+    agent.session = Some(crate::agent_execution::HostedSession::Chat(session.clone()));
+    app.chrome_ui
+        .agent_labels
+        .insert(agent.id, pane.title.clone());
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents = vec![agent];
+    model.views.push(View {
+        revision: 1,
+        panes: vec![pane.clone()],
+        ..View::empty(Scope::Channel(destination))
+    });
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert!(app.shared_views.attached.contains(&pane.id));
+    assert!(app.cards.contains_key(&pane.id));
+
+    let ready = super::super::chat_ui::ready_message_for_pending_switch(
+        &app,
+        pane.id,
+        crate::chat::Snapshot {
+            ready: true,
+            ..Default::default()
+        },
+    );
+    drop(app.update(ready));
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+        panic!("expected the automation chat to attach");
+    };
+    assert_eq!(pane.kind, CardKind::Chat(runtime.session.clone()));
+    assert!(!app.chat_start_pending(pane.id));
+    (app, model, pane, destination)
+}
+
+#[test]
+fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
+    use crate::workspace_model::views::Scope;
+
+    let (mut app, mut model, pane, destination) = mounted_automation_chat();
+    let restored_state = app.persistent_workspace();
+    // A newer canonical view withdraws the automatic presentation without a
+    // user close. The same agent and its exact conversation are still live.
+    model.sequence += 1;
+    model.views[0].revision = 3;
+    model.views[0].panes.clear();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    assert!(app.card_state(pane.id).is_none());
+    assert!(!app.cards.contains_key(&pane.id));
+    assert!(!app.shared_views.attached.contains(&pane.id));
+    assert!(!app.shared_views.closed.contains(&pane.id));
+    assert!(!app.chat_start_pending(pane.id));
+
+    let mut restored = super::super::tests::context_inspector_test_app(false);
+    restored.durable = restored_state;
+    restored.sidebar_model = app.sidebar_model.clone();
+    restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+    restored.chat_ui = super::super::chat_ui::State::for_workspace(&restored.durable);
+    restored.shared_views = super::super::shared_views::State::for_workspace(&restored.durable);
+    let published = intercept_publishes(&mut restored);
+    assert!(restored.shared_views.attached.contains(&pane.id));
+    drop(restored.initialize_runtimes());
+    assert!(!restored.chat_start_pending(pane.id));
+    assert!(restored.chat_awaiting_admission(pane.id));
+    drop(restored.apply_workspace_model_update(connected(model.clone())));
+    assert!(restored.card_state(pane.id).is_none());
+    assert!(!restored.cards.contains_key(&pane.id));
+    assert!(!restored.chat_start_pending(pane.id));
+    assert!(
+        !restored
+            .durable
+            .pending_chat_admissions
+            .contains_key(&pane.id)
+    );
+    assert!(!restored.durable.kept_chat_drafts.contains_key(&pane.id));
+    assert!(
+        restored
+            .shared_views
+            .scope_settled(&Scope::Channel(destination))
+    );
+    assert!(drain(&published).iter().all(|edit| match edit {
+        ModelEdit::SeedView { panes, .. } => panes.iter().all(|saved| saved.id != pane.id),
+        ModelEdit::ChangeView { change, .. } => change.pane_id() != pane.id,
+        _ => true,
+    }));
+
+    let hidden = app.persistent_workspace();
+    let directory = tempfile::tempdir().unwrap();
+    let store = crate::persistence::StateStore::open(
+        directory.path().join("window.sqlite3"),
+        crate::model::BootId::new("labels-boot"),
+    )
+    .unwrap();
+    store
+        .save_workspace(
+            &hidden,
+            crate::persistence::SnapshotBase {
+                workspace: 0,
+                cards: &Default::default(),
+            },
+        )
+        .unwrap();
+    let loaded = store.load_workspace(hidden.id, None).unwrap().unwrap();
+    assert!(!loaded.kept_chat_drafts.contains_key(&pane.id));
+    app = restored;
+    app.durable = Arc::new(loaded);
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert!(app.card_state(pane.id).is_none());
+    model.sequence += 1;
+    model.views[0].revision = 4;
+    model.views[0].panes.push(pane.clone());
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [pane.id]);
+    let ready = super::super::chat_ui::ready_message_for_pending_switch(
+        &app,
+        pane.id,
+        crate::chat::Snapshot {
+            ready: true,
+            ..Default::default()
+        },
+    );
+    drop(app.update(ready));
+    assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(""));
+}
+
+#[test]
+fn delayed_automation_pane_open_leaves_the_keyboard_in_sidebar_search() {
+    let (mut app, mut model, pane, _) = mounted_automation_chat();
+    let mut frames = super::super::tests::AppFrames::new();
+    drop(app.update(Message::FocusCard(pane.id)));
+    let mut opened = app
+        .shared_views
+        .automation_interaction
+        .reply(pane.id, model.identity)
+        .expect("choosing the automatic pane starts its durable claim");
+
+    let focus_search = app.update(Message::FocusProjectSearch);
+    frames.settle(&mut app, focus_search);
+    assert_eq!(frames.focused, Some(sidebar::search_focus_id()));
+
+    model.sequence += 1;
+    model.agents[0].origin = crate::agent_execution::Origin::User;
+    opened.result = Arc::new(Ok(Some(model)));
+    let reply = app.update(Message::AutomationPaneOpened(opened));
+    frames.settle(&mut app, reply);
+
+    assert_eq!(app.workspace.focused(), Some(pane.id));
+    assert_eq!(frames.focused, Some(sidebar::search_focus_id()));
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
+}
+
+#[test]
+fn reordering_claims_the_dragged_run_and_never_its_neighbor() {
+    use crate::agent_execution::Origin;
+    use crate::workspace_model::views::Change;
+
+    for drag_run in [true, false] {
+        let (mut app, mut model, run, _) = mounted_automation_chat();
+        app.active_workspace = Some("/repo".into());
+        let mut ordinary = run.clone();
+        ordinary.id = CardId::new();
+        ordinary.title = "Ordinary chat".into();
+        let CardKind::Chat(session) = &mut ordinary.kind else {
+            unreachable!("the run pane is a chat");
+        };
+        session.id = crate::model::TerminalId::new();
+        session.launch.session_id = Some("ordinary-chat".into());
+
+        let (first, second) = if drag_run {
+            (run.clone(), ordinary)
+        } else {
+            (ordinary, run.clone())
+        };
+        let (dragged, other) = (first.id, second.id);
+        model.sequence += 1;
+        model.projects.push(ModelProject {
+            repository: model.agents[0].spec.target.repository.clone(),
+            name: "repo".into(),
+            kind: ProjectKind::Git,
+            ordinal: 0,
+        });
+        model.views[0].revision += 1;
+        model.views[0].panes = vec![first, second];
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [dragged, other]);
+        let published = intercept_publishes(&mut app);
+
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Reordered {
+                card: dragged,
+                before: None,
+            },
+        }));
+        let reply = app
+            .shared_views
+            .automation_interaction
+            .reply(run.id, model.identity);
+        assert_eq!(reply.is_some(), drag_run);
+        if let Some(mut opened) = reply {
+            assert_eq!(app.workspace.order().collect::<Vec<_>>(), [dragged, other]);
+            assert!(drain(&published).iter().all(|edit| !matches!(
+                edit,
+                ModelEdit::ChangeView {
+                    change: Change::Move { .. },
+                    ..
+                }
+            )));
+            model.sequence += 1;
+            model.agents[0].origin = Origin::User;
+            opened.result = Arc::new(Ok(Some(model)));
+            drop(app.update(Message::AutomationPaneOpened(opened)));
+        }
+
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [other, dragged]);
+        assert_eq!(
+            app.workspace_model.agents[0].origin == Origin::User,
+            drag_run
+        );
+        assert!(drain(&published).iter().any(|edit| matches!(
+            edit,
+            ModelEdit::ChangeView {
+                change: Change::Move { id, before: Some(before) },
+                ..
+            } if *id == other && *before == dragged
+        )));
+    }
+}
+
+#[test]
+fn dropping_an_automatic_pane_waits_for_republication_before_moving() {
+    use crate::workspace_model::views::{Change, Scope, View};
+
+    let (mut app, mut model, pane, source) = mounted_automation_chat();
+    let destination = ChannelId::new();
+    let repository = model.agents[0].spec.target.repository.clone();
+    let mut channel = shared(destination, &repository, "Destination", 2);
+    channel.title_source = crate::model::ChannelTitleSource::Manual;
+    model.sequence += 1;
+    model.projects.push(ModelProject {
+        repository,
+        name: "repo".into(),
+        kind: ProjectKind::Git,
+        ordinal: 0,
+    });
+    model.channels.push(channel);
+    model.views.push(View::empty(destination));
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    assert!(app.shared_views.scope_settled(&Scope::Channel(destination)));
+    assert!(app.can_move_pane_to_channel(pane.id, destination));
+    let published = intercept_publishes(&mut app);
+    drop(app.update(Message::PaneDropToChannel {
+        generation: app.workspace_view_generation,
+        card: pane.id,
+        channel: destination,
+    }));
+    let mut opened = app
+        .shared_views
+        .automation_interaction
+        .reply(pane.id, model.identity)
+        .expect("the drop claims the pane before transferring it");
+
+    let mut withdrawn = model.clone();
+    withdrawn.sequence += 1;
+    withdrawn.views[0].revision += 1;
+    withdrawn.views[0].panes.clear();
+    withdrawn.agents.clear();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(withdrawn)));
+    assert!(app.workspace.card(pane.id).is_some());
+    assert!(!app.pane_transfer_pending(pane.id));
+
+    model.sequence += 2;
+    model.views[0].revision += 2;
+    let expected_revision = model.views[0].revision;
+    model.agents[0].origin = crate::agent_execution::Origin::User;
+    opened.result = Arc::new(Ok(Some(model)));
+    drop(app.update(Message::AutomationPaneOpened(opened)));
+
+    assert!(app.pane_transfer_pending(pane.id));
+    assert!(drain(&published).iter().any(|edit| matches!(
+        edit,
+        ModelEdit::ChangeView {
+            scope: Scope::Channel(from),
+            expected_revision: revision,
+            change: Change::Transfer {
+                id,
+                destination: Scope::Channel(to),
+                ..
+            },
+            ..
+        } if *from == source && *to == destination && *id == pane.id && *revision == expected_revision
+    )));
+}
+
+#[test]
+fn focus_and_first_chat_edit_claim_an_automatic_pane_before_withdrawal() {
+    for (focus, transport_lost) in [(false, false), (true, false), (false, true)] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        if focus {
+            drop(app.update(Message::FocusCard(pane.id)));
+            assert!(
+                app.shared_views.automation_interaction.protects(pane.id),
+                "explicit focus claims the pane before the window can use it"
+            );
+        }
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+            panic!("expected the automation chat to attach");
+        };
+        let draft = "Keep this unsent follow-up";
+        let action = super::super::chat_ui::Action::Composer(
+            runtime.target,
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                Arc::new(draft.into()),
+            )),
+        );
+        drop(app.handle_chat_ui(action));
+        assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(""));
+        let mut withdrawn = model.clone();
+        withdrawn.sequence += 1;
+        withdrawn.views[0].revision += 1;
+        withdrawn.views[0].panes.clear();
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(withdrawn)));
+        assert!(app.workspace.card(pane.id).is_some());
+        assert!(app.cards.contains_key(&pane.id));
+
+        // The registry has committed Open. A view read captured before it
+        // must not discard this pane or turn its draft into a closed draft.
+        let mut opened = app
+            .shared_views
+            .automation_interaction
+            .reply(pane.id, model.identity)
+            .expect("interaction must request durable Open");
+        opened.result = Arc::new(if transport_lost {
+            Err("The connection closed during Open".into())
+        } else {
+            model.sequence += 2;
+            model.views[0].revision += 2;
+            Ok(Some(model))
+        });
+        drop(app.update(Message::AutomationPaneOpened(opened)));
+        assert_eq!(
+            app.chat_start_intent_for_test(pane.id),
+            (!transport_lost).then_some(crate::chat::Intent::RestoreExisting),
+            "a republished chat refreshes its exact attachment without a provider launch"
+        );
+        assert_eq!(app.workspace.focused(), Some(pane.id));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [pane.id]);
+        assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&pane.id], draft);
+        assert!(!saved.kept_chat_drafts.contains_key(&pane.id));
+    }
+}
+
+#[test]
+fn a_retired_channel_can_rehome_its_reusable_automation_pane() {
+    use crate::workspace_model::views::{Scope, View};
+
+    for edge in [false, true] {
+        let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+        agent.origin = crate::agent_execution::Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let replacement = agent.spec.target.channel().unwrap();
+        app.chrome_ui
+            .agent_labels
+            .insert(agent.id, pane.title.clone());
+        let mut model = std::mem::take(&mut app.workspace_model).into_model();
+        model.agents = vec![agent.clone()];
+        let deleted = Scope::Channel(destination);
+        model.views.push(View {
+            revision: 1,
+            panes: vec![pane.clone()],
+            ..View::empty(deleted.clone())
+        });
+        drop(app.apply_workspace_model_update(connected(model.clone())));
+        assert!(app.cards.contains_key(&pane.id));
+
+        model.sequence += 1;
+        model.channels.retain(|channel| channel.id != destination);
+        model.views.clear();
+        let removed = if edge {
+            observed(
+                &app.workspace_model,
+                model.sequence,
+                ModelEdit::DeleteChannel { id: destination },
+                EditEffects {
+                    removed_channels: vec![destination],
+                    views: vec![crate::workspace_model::delta::ViewRevision {
+                        scope: deleted,
+                        before: Some(1),
+                        after: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+        } else {
+            ModelUpdate::Read(model.clone())
+        };
+        drop(app.apply_workspace_model_update(removed));
+        assert!(app.card_state(pane.id).is_none());
+        assert!(!app.cards.contains_key(&pane.id));
+        assert!(!app.shared_views.closed.contains(&pane.id));
+
+        model.sequence += 1;
+        agent.placement = Scope::Channel(replacement);
+        model.agents = vec![agent];
+        model.views.push(View {
+            revision: 2,
+            panes: vec![pane.clone()],
+            ..View::empty(Scope::Channel(replacement))
+        });
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+        assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
+        assert!(app.cards.contains_key(&pane.id));
+        let owner = app
+            .durable
+            .channels
+            .iter()
+            .find(|row| row.id == replacement)
+            .unwrap();
+        assert_eq!(owner.cards, [pane.id]);
+    }
+}
+
+#[test]
+#[ignore = "measures workspace sync with 480 existing automation panes"]
+fn workspace_sync_with_retained_automation_panes() {
+    use crate::agent_execution::{HostedSession, Origin, Placement};
+    use crate::workspace_model::views::{Scope, View};
+
+    let (mut app, template, template_pane, _) = unloaded_chat_label_fixture();
+    let project = app.sidebar_model.projects[0].id;
+    let repository = template.spec.target.repository.clone();
+    let automation = uuid::Uuid::new_v4();
+    let mut model = registry(Vec::new());
+    for ordinal in 0..24 {
+        let channel = ChannelId::new();
+        let title = format!("Workspace channel {ordinal}");
+        model
+            .channels
+            .push(shared(channel, &repository, &title, ordinal));
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(local(channel, project, &title, ordinal));
+        let mut view = View::empty(Scope::Channel(channel));
+        view.revision = 1;
+        for _ in 0..20 {
+            let mut agent = template.clone();
+            let mut pane = template_pane.clone();
+            let CardKind::Chat(session) = &mut pane.kind else {
+                unreachable!()
+            };
+            session.id = TerminalId::new();
+            agent.id = crate::model::AgentId::new();
+            agent.origin = Origin::Automation { id: automation };
+            agent.placement = Placement::Channel(channel);
+            agent.spec.target.placement = Some(agent.placement.clone());
+            agent.session = Some(HostedSession::Chat(session.clone()));
+            pane.id = CardId::from_uuid(agent.id.as_uuid());
+            app.chrome_ui
+                .agent_labels
+                .insert(agent.id, pane.title.clone());
+            model.agents.push(agent);
+            view.panes.push(pane);
+        }
+        model.views.push(view);
+    }
+    let started = Instant::now();
+    drop(app.apply_workspace_model_update(connected(model)));
+    let initial = started.elapsed();
+    assert_eq!(
+        app.workspace_model
+            .agents
+            .iter()
+            .filter(|agent| app
+                .cards
+                .contains_key(&CardId::from_uuid(agent.id.as_uuid())))
+            .count(),
+        480
+    );
+    let mut samples = (0..21)
+        .map(|_| {
+            let started = Instant::now();
+            drop(app.reconcile_workspace_model());
+            started.elapsed()
+        })
+        .collect::<Vec<_>>();
+    samples.sort_unstable();
+    println!(
+        "480 retained panes in 24 channels: initial {:.3?}, mounted median {:.3?}, p90 {:.3?}",
+        initial, samples[10], samples[18]
+    );
 }
 
 /// A managed pane whose saved proof no longer matches its registry actor

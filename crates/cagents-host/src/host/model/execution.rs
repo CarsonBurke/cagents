@@ -2,8 +2,8 @@
 
 mod admission;
 
-pub(super) use admission::limit_reached;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
+pub(super) use admission::{limit_reached, rehome_automation_agent};
 
 use super::{Registry, repository_key};
 use crate::{
@@ -16,6 +16,110 @@ use crate::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
+
+// Archived automation agents keep their records and session IDs for Run
+// history. The view excludes them before any live inventory or limit is read.
+const LIVE_AGENT_ROWS: &str = "SELECT rowid, id, origin, record, session_id FROM agents WHERE closed=0 AND workspace_visible=1";
+
+pub(super) fn migrate_live_agents(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(&format!("CREATE VIEW live_agents AS {LIVE_AGENT_ROWS};"))
+        .map_err(|error| error.to_string())
+}
+
+/// The exact same selection for read-only inspection of predecessor stores,
+/// which cannot create the view or use a column they predate.
+pub(in crate::host) fn live_agent_source(version: u32) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+
+    if version >= super::LIVE_AGENTS_SCHEMA {
+        Cow::Borrowed("live_agents")
+    } else if version >= super::WORKSPACE_AGENT_VISIBILITY_SCHEMA {
+        Cow::Owned(format!("({LIVE_AGENT_ROWS})"))
+    } else {
+        Cow::Borrowed("(SELECT rowid, * FROM agents WHERE closed=0)")
+    }
+}
+
+// Older daemons only recognize closed rows as history. Keep the reason for
+// this close in the saved record so a new daemon can offer the Run history
+// action again without admitting a live session.
+pub(super) fn downgrade_workspace_agent_visibility(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "UPDATE agents SET closed=1,
+             record=json_set(record,'$.closed',json('true'),'$.archived_on_downgrade',json('true'))
+         WHERE closed=0 AND workspace_visible=0;
+         DROP INDEX agents_in_workspace;
+         ALTER TABLE agents DROP COLUMN workspace_visible;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn migrate_workspace_agent_visibility(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "ALTER TABLE agents ADD COLUMN workspace_visible INTEGER NOT NULL DEFAULT 1
+             CHECK(workspace_visible IN (0,1));
+         UPDATE agents SET closed=0, workspace_visible=0,
+             record=json_remove(json_set(record,'$.closed',json('false')),'$.archived_on_downgrade')
+         WHERE closed=1 AND CASE WHEN json_valid(record) AND json_valid(origin) THEN
+             json_type(record,'$.archived_on_downgrade')='true'
+             AND json_extract(record,'$.process_end')=session_id
+             AND json_type(origin,'$.Automation')='object'
+         END;
+         UPDATE agents AS a SET workspace_visible=0
+         WHERE a.id IN (SELECT agent FROM automation_auto_panes WHERE hidden=1)
+           AND json_extract(a.record,'$.process_end')=a.session_id
+           AND NOT EXISTS (
+               SELECT 1 FROM automations d
+               WHERE d.id=json_extract(a.origin,'$.Automation.id')
+                 AND json_extract(d.record,'$.reuse_agent')=a.id
+           );
+         CREATE INDEX agents_in_workspace ON agents(workspace_visible)
+         WHERE closed=0 AND workspace_visible=1;",
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn set_workspace_agent_visible(
+    db: &Connection,
+    agent: AgentId,
+    visible: bool,
+) -> Result<(), String> {
+    db.execute(
+        "UPDATE agents SET workspace_visible=?2 WHERE id=?1 AND workspace_visible<>?2",
+        params![agent.to_string(), visible],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn is_live_agent(db: &Connection, id: AgentId) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM live_agents WHERE id=?1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+pub(super) fn read_workspace_agent(db: &Connection, id: AgentId) -> Result<Option<Agent>, String> {
+    let record: Option<String> = db
+        .prepare_cached("SELECT record FROM live_agents WHERE id=?1")
+        .and_then(|mut query| {
+            query
+                .query_row([id.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    record
+        .map(|record| decode_workspace_agent(db, &record))
+        .transpose()
+}
+
+fn decode_workspace_agent(db: &Connection, record: &str) -> Result<Agent, String> {
+    let mut agent = decode(record)?;
+    super::automations::project_agent_in_workspace(db, &mut agent)?;
+    Ok(agent)
+}
 
 /// The most agents an update names as holding it; it counts the rest.
 const MAX_UPDATE_HOLDS: usize = 32;
@@ -171,7 +275,7 @@ fn resident_release_authority(
     }
     let managed: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM agents WHERE session_id=?1 AND closed=0)
+            "SELECT EXISTS(SELECT 1 FROM live_agents WHERE session_id=?1)
              OR EXISTS(SELECT 1 FROM agent_launches WHERE session_id=?1)",
             [source.id().to_string()],
             |row| row.get(0),
@@ -197,9 +301,9 @@ fn resident_release_authority(
     );
     let origin = encode(&Origin::Child { parent })?;
     let delegated: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agents WHERE origin=?1 AND closed=0)
+        "SELECT EXISTS(SELECT 1 FROM live_agents WHERE origin=?1)
              OR EXISTS(SELECT 1 FROM agent_runs WHERE origin=?1 AND state IN ('accepted','running','waiting'))
-             OR EXISTS(SELECT 1 FROM agent_launches p JOIN agents a ON p.agent=a.id WHERE a.origin=?1)",
+             OR EXISTS(SELECT 1 FROM agent_launches p JOIN live_agents a ON p.agent=a.id WHERE a.origin=?1)",
         [&origin], |row| row.get(0),
     ).map_err(|error| error.to_string())?;
     if delegated {
@@ -839,7 +943,7 @@ impl Registry {
         self.db.query_row(
             "SELECT NOT EXISTS(SELECT 1 FROM agent_launches)
                 AND NOT EXISTS(SELECT 1 FROM agent_runs WHERE state IN ('accepted', 'running', 'waiting'))
-                AND NOT EXISTS(SELECT 1 FROM agents a WHERE closed = 0 AND session_id IS NOT NULL
+                AND NOT EXISTS(SELECT 1 FROM live_agents a WHERE session_id IS NOT NULL
                     AND json_extract(a.record, '$.process_end') IS NOT a.session_id)",
             [], |row| row.get(0),
         ).map_err(|error| error.to_string())
@@ -850,7 +954,7 @@ impl Registry {
         let mut query = self
             .db
             .prepare(
-                "SELECT a.record FROM agents a WHERE a.closed = 0 AND (
+                "SELECT a.record FROM live_agents a WHERE (
                  a.session_id IS NOT NULL
                  OR EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id
@@ -899,7 +1003,7 @@ impl Registry {
             .prepare(&format!(
                 "SELECT a.record, a.session_id,
                  EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
-             FROM agents a WHERE a.closed = 0 AND (
+             FROM live_agents a WHERE (
                  EXISTS(SELECT 1 FROM agent_launches p WHERE p.agent = a.id)
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                      ((r.state = 'accepted' AND (a.session_id IS NULL OR NOT ({UNSENT})))
@@ -960,8 +1064,8 @@ impl Registry {
         let mut query = self
             .db
             .prepare(&format!(
-                "SELECT a.session_id FROM agents a
-                 WHERE a.closed = 0 AND a.session_id IS NOT NULL
+                "SELECT a.session_id FROM live_agents a
+                 WHERE a.session_id IS NOT NULL
                    AND EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND {UNSENT})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                        (r.state IN ('running', 'waiting', 'interrupted')
@@ -998,9 +1102,9 @@ impl Registry {
                    WHERE r.agent = a.id AND {UNSENT}
                    AND substr(r.idempotency_key, 1, length(?1)) <> ?1),
                    EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent = a.id AND p.interactive = 1)
-                 FROM agent_runs active JOIN agents a ON a.id = active.agent
+                 FROM agent_runs active JOIN live_agents a ON a.id = active.agent
                  WHERE active.state IN ('running', 'waiting')
-                   AND a.closed = 0 AND a.session_id IS NOT NULL {target}"
+                   AND a.session_id IS NOT NULL {target}"
             ))
             .map_err(|error| error.to_string())?;
         let records = query
@@ -1156,7 +1260,7 @@ impl Registry {
         let mut changed = false;
         if let Some(row) = row {
             let mut agent: Agent = decode(&row)?;
-            if agent.closed {
+            if !is_live_agent(tx, agent.id)? {
                 return Err("A retired agent cannot regain process authority".into());
             }
             if replacement.is_some_and(|intent| {
@@ -1256,7 +1360,7 @@ impl Registry {
             .session
             .or(self.pending_agent_launch(agent.id)?)
             .ok_or("Retained agent has no source evidence")?;
-        if agent.closed || !retained.contains(&source) {
+        if !is_live_agent(&self.db, agent.id)? || !retained.contains(&source) {
             return Err("Retained execution policy does not match the authenticated source".into());
         }
         self.agent_directory(agent.id)
@@ -1343,6 +1447,21 @@ impl Registry {
         agent_for_session_in(&self.db, id)
     }
 
+    /// An ended automation can leave an in-memory reader briefly after its
+    /// pane is withdrawn. It is still history even without a live binding.
+    pub(in crate::host) fn archived_automation_session(
+        &self,
+        id: TerminalId,
+    ) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM agents WHERE session_id=?1 AND workspace_visible=0)",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     /// Saves the conversation ID `saved`, an open agent's session, holds to
     /// the pane presenting its chat, when the pane shows the same process
     /// without it. Returns whether the pane changed.
@@ -1378,9 +1497,9 @@ impl Registry {
             let mut query = self
                 .db
                 .prepare(
-                    "SELECT a.record FROM agents a JOIN panes p
+                    "SELECT a.record FROM live_agents a JOIN panes p
                      ON p.kind = 'chat' AND p.resource = a.session_id
-                     WHERE a.closed = 0 AND p.provider_session IS NULL",
+                     WHERE p.provider_session IS NULL",
                 )
                 .map_err(|error| error.to_string())?;
             let rows = query
@@ -1604,7 +1723,7 @@ impl Registry {
         }
         let record: Option<String> = tx
             .query_row(
-                "SELECT record FROM agents WHERE session_id=?1 AND closed=0",
+                "SELECT record FROM live_agents WHERE session_id=?1",
                 [ownership.source().id.to_string()],
                 |row| row.get(0),
             )
@@ -1752,10 +1871,36 @@ impl Registry {
         id: AgentId,
         run: Option<RunId>,
     ) -> Result<(), String> {
-        self.db.execute("INSERT INTO agent_policies(agent, interactive, interactive_run) VALUES (?1, 1, ?2)
-            ON CONFLICT(agent) DO UPDATE SET interactive = 1, interactive_run = excluded.interactive_run",
-            params![id.to_string(), run.map(|run| run.to_string())]).map_err(|error| error.to_string())?;
-        Ok(())
+        claim_agent_interaction_in(&self.db, id, run)
+    }
+
+    pub(in crate::host) fn claim_chat_interaction(
+        &mut self,
+        agent: &Agent,
+    ) -> Result<bool, String> {
+        if !matches!(agent.origin, Origin::Automation { .. }) {
+            self.claim_agent_interaction(agent.id, None)?;
+            return Ok(false);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let current = read_agent(&tx, agent.id).map_err(|error| error.to_string())?;
+        if current.closed
+            || !matches!((&current.session, &agent.session),
+                (Some(current), Some(expected)) if current.same_process(expected))
+        {
+            return Err("The conversation changed before taking interactive control".into());
+        }
+        let detached = super::automations::detach_automation_chat(&tx, &current)?;
+        claim_agent_interaction_in(&tx, agent.id, None)?;
+        if detached {
+            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(detached)
     }
 
     pub(crate) fn agent_is_interactive(&self, id: AgentId) -> Result<bool, String> {
@@ -1784,7 +1929,7 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         let agent = read_agent(&tx, id)?;
-        if agent.closed || agent.session.is_some() {
+        if !is_live_agent(&tx, id)? || agent.session.is_some() {
             return Err("Agent already has a hosted session".into());
         }
         require_placement(&tx, &agent.placement, &agent.spec.target.repository)?;
@@ -1863,7 +2008,9 @@ impl Registry {
             )
             .map_err(|error| error.to_string())?;
         let agent = read_agent(&tx, accepted.agent.id)?;
-        if decode::<Run>(&stored)? != accepted.run || !same_dispatch_agent(&agent, &accepted.agent)
+        if decode::<Run>(&stored)? != accepted.run
+            || !same_dispatch_agent(&agent, &accepted.agent)
+            || !is_live_agent(&tx, agent.id)?
         {
             return Err(
                 "The accepted agent run changed before dispatch; nothing was submitted".into(),
@@ -2268,8 +2415,8 @@ impl Registry {
         let mut query = self
             .db
             .prepare(&format!(
-                "SELECT r.record, a.record FROM agent_runs r JOIN agents a ON a.id = r.agent
-                 WHERE a.closed = 0 AND {UNSENT}
+                "SELECT r.record, a.record FROM agent_runs r JOIN live_agents a ON a.id = r.agent
+                 WHERE {UNSENT}
                    AND NOT EXISTS(SELECT 1 FROM agent_runs e WHERE e.agent = r.agent
                        AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
                  ORDER BY r.rowid"
@@ -2355,13 +2502,13 @@ impl Registry {
         let upper = format!("{prefix}g");
         self.agent_bindings_for_alias(
             "WITH matched(session_id) AS (
-                    SELECT session_id FROM agents WHERE closed = 0 AND id >= ?1 AND id < ?2
+                    SELECT session_id FROM live_agents WHERE id >= ?1 AND id < ?2
                     UNION
-                    SELECT session_id FROM agents
-                        WHERE closed = 0 AND session_id >= ?1 AND session_id < ?2
+                    SELECT session_id FROM live_agents
+                        WHERE session_id >= ?1 AND session_id < ?2
                     UNION
-                    SELECT a.session_id FROM session_lineages l JOIN agents a USING (session_id)
-                        WHERE a.closed = 0 AND l.lineage >= ?1 AND l.lineage < ?2
+                    SELECT a.session_id FROM session_lineages l JOIN live_agents a USING (session_id)
+                        WHERE l.lineage >= ?1 AND l.lineage < ?2
                  )
                  SELECT matched.session_id, coalesce(l.lineage, matched.session_id)
                  FROM matched LEFT JOIN session_lineages l USING (session_id)
@@ -2385,7 +2532,8 @@ impl Registry {
             &format!(
                 "SELECT agents.session_id, coalesce(l.lineage, agents.session_id)
                  FROM agents LEFT JOIN session_lineages l USING (session_id)
-                 WHERE {OPEN_BOUND_CONSOLE} AND {CONSOLE_PROVIDER_ID} >= ?1
+                 WHERE {OPEN_BOUND_CONSOLE} AND EXISTS(SELECT 1 FROM live_agents WHERE id=agents.id)
+                   AND {CONSOLE_PROVIDER_ID} >= ?1
                    AND {CONSOLE_PROVIDER_ID} < ?2"
             ),
             params![prefix.as_bytes(), upper],
@@ -2526,13 +2674,17 @@ impl Registry {
     }
 
     pub(crate) fn agents(&self, origin: Option<&Origin>) -> Result<Vec<Agent>, String> {
+        self.agents_from("live_agents", origin)
+    }
+
+    fn agents_from(&self, source: &str, origin: Option<&Origin>) -> Result<Vec<Agent>, String> {
         let origin = origin.map(encode).transpose()?;
         let mut statement = self
             .db
-            .prepare(
-                "SELECT record FROM agents WHERE closed = 0 AND (?1 IS NULL OR origin = ?1)
-             ORDER BY rowid DESC LIMIT 1024",
-            )
+            .prepare_cached(&format!(
+                "SELECT record FROM {source} WHERE (?1 IS NULL OR origin=?1)
+                 ORDER BY rowid DESC LIMIT 1024"
+            ))
             .map_err(|error| error.to_string())?;
         let records = statement
             .query_map([origin], |row| row.get::<_, String>(0))
@@ -2541,13 +2693,28 @@ impl Registry {
         records.iter().map(|record| decode(record)).collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn workspace_agents(&self) -> Result<Vec<Agent>, String> {
+        self.workspace_agents_for_schema(super::SCHEMA_VERSION)
+    }
+
+    pub(super) fn workspace_agents_for_schema(&self, version: u32) -> Result<Vec<Agent>, String> {
+        let mut agents = self.agents_from(&live_agent_source(version), None)?;
+        if version >= super::WORKSPACE_AGENT_VISIBILITY_SCHEMA {
+            for agent in &mut agents {
+                super::automations::project_agent_in_workspace(&self.db, agent)?;
+            }
+        }
+        Ok(agents)
+    }
+
     /// Mailbox name resolution needs every open match, including agents
     /// outside the bounded workspace model.
     pub(in crate::host) fn agents_named(&self, name: &str) -> Result<Vec<Agent>, String> {
         let mut statement = self
             .db
             .prepare_cached(
-                "SELECT record FROM agents WHERE closed = 0 AND json_extract(record, '$.name') = ?1
+                "SELECT record FROM live_agents WHERE json_extract(record, '$.name') = ?1
                  ORDER BY id",
             )
             .map_err(|error| error.to_string())?;
@@ -2561,11 +2728,20 @@ impl Registry {
     /// Presentation identities come from each agent's first accepted task,
     /// even when its provider has never been attached by a window. Later runs
     /// and provider titles do not rename the original delegated task.
+    #[cfg(test)]
     pub(crate) fn agent_labels(&self) -> Result<Vec<(AgentId, String)>, String> {
-        let mut query = self.db.prepare(
+        self.agent_labels_for_schema(super::SCHEMA_VERSION)
+    }
+
+    pub(super) fn agent_labels_for_schema(
+        &self,
+        version: u32,
+    ) -> Result<Vec<(AgentId, String)>, String> {
+        let source = live_agent_source(version);
+        let mut query = self.db.prepare_cached(&format!(
             "SELECT a.record, (SELECT r.request FROM agent_runs r WHERE r.agent=a.id ORDER BY r.rowid LIMIT 1)
-             FROM agents a WHERE a.closed=0 ORDER BY a.rowid DESC LIMIT 1024",
-        ).map_err(|error| error.to_string())?;
+             FROM {source} a ORDER BY a.rowid DESC LIMIT 1024",
+        )).map_err(|error| error.to_string())?;
         let rows = query
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
@@ -2599,7 +2775,7 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let mut agent = read_agent(&tx, id)?;
-        if agent.closed || agent.session.as_ref() != expected {
+        if !is_live_agent(&tx, id)? || agent.session.as_ref() != expected {
             return Err("The agent session changed before attachment was saved".into());
         }
         let pending: Option<String> = tx
@@ -2681,7 +2857,7 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
         let mut agent = read_agent(&tx, id)?;
-        if agent.closed
+        if !is_live_agent(&tx, id)?
             || agent.session.as_ref() != Some(expected)
             || agent.console.is_some()
             || expected.id() != console.id
@@ -2813,13 +2989,14 @@ impl Registry {
         self.end_agent_process(source, now_ms, ProcessEnd::Closed, None)
     }
 
-    /// A previous-boot cleanup must not cancel work accepted by the
-    /// scheduler's independent WAL connection after the caller's inspection.
-    pub(crate) fn retire_completed_automation_process(
+    /// Recheck the exact historical run in the write transaction. A newer
+    /// acceptance may have committed on the scheduler's own connection.
+    pub(crate) fn settle_historical_automation(
         &mut self,
         agent: &Agent,
         run: &Run,
         now_ms: u64,
+        keep_pane: bool,
     ) -> Result<bool, String> {
         if agent.closed
             || !matches!(agent.origin, Origin::Automation { .. })
@@ -2833,7 +3010,15 @@ impl Registry {
             .session
             .as_ref()
             .ok_or("The saved provider is unavailable")?;
-        self.end_agent_process(source, now_ms, ProcessEnd::Closed, Some((agent, run)))
+        let end = if keep_pane {
+            ProcessEnd::Stopped
+        } else {
+            ProcessEnd::Closed
+        };
+        let changed = self.end_agent_process(source, now_ms, end, Some((agent, run)))?;
+        // An earlier cleanup can commit the exact stop before the scheduler
+        // releases the firing. Retrying with the same owner still settles it.
+        Ok(changed || (keep_pane && self.agent_process_ended(agent.id)?))
     }
 
     /// Record that daemon shutdown stopped this exact process, after confirmed
@@ -3314,7 +3499,7 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let records = tx
-            .prepare("SELECT record FROM agents WHERE closed = 0")
+            .prepare("SELECT record FROM live_agents")
             .map_err(|error| error.to_string())?
             .query_map([], |row| row.get::<_, String>(0))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
@@ -3520,8 +3705,8 @@ impl Registry {
         let tx = self.db.transaction().map_err(|error| error.to_string())?;
         let row: Option<(String, Option<String>)> = tx
             .query_row(
-                "SELECT a.record,p.source FROM agents a LEFT JOIN agent_launches p ON p.agent=a.id
-             WHERE (a.session_id=?1 OR p.session_id=?1) AND a.closed=0",
+                "SELECT a.record,p.source FROM live_agents a LEFT JOIN agent_launches p ON p.agent=a.id
+             WHERE a.session_id=?1 OR p.session_id=?1",
                 [source.id().to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -4007,7 +4192,7 @@ fn state_key(state: State) -> &'static str {
 /// The open agent bound to this exact process, or launching it.
 fn process_agent(tx: &Transaction<'_>, source: &HostedSession) -> Result<Option<Agent>, String> {
     tx.query_row(
-        "SELECT a.record FROM agents a LEFT JOIN agent_launches p ON p.agent = a.id WHERE (a.session_id = ?1 OR p.session_id = ?1) AND a.closed = 0",
+        "SELECT a.record FROM live_agents a LEFT JOIN agent_launches p ON p.agent = a.id WHERE a.session_id = ?1 OR p.session_id = ?1",
         [source.id().to_string()],
         |row| row.get::<_, String>(0),
     )
@@ -4108,7 +4293,7 @@ fn write_agent_directory(
 /// while it names the agent's current session, so binding a successor or
 /// closing the agent ends it. Older builds ignore the key, and a record they
 /// rewrite drops it, which only restores the older stop behavior.
-fn process_ended(tx: &Connection, agent: AgentId) -> Result<bool, String> {
+pub(super) fn process_ended(tx: &Connection, agent: AgentId) -> Result<bool, String> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1 AND closed = 0
              AND json_extract(record, '$.process_end') = session_id)",
@@ -4151,13 +4336,13 @@ fn learn_saved_pane_identity_in(
     Ok(changed)
 }
 
-/// The open agent bound to session `id`.
+/// The live agent bound to session `id`.
 pub(super) fn agent_for_session_in(
     db: &Connection,
     id: crate::model::TerminalId,
 ) -> Result<Option<Agent>, String> {
     db.query_row(
-        "SELECT record FROM agents WHERE session_id = ?1 AND closed = 0",
+        "SELECT record FROM live_agents WHERE session_id = ?1",
         [id.to_string()],
         |row| row.get::<_, String>(0),
     )
@@ -4165,6 +4350,20 @@ pub(super) fn agent_for_session_in(
     .map_err(|error| error.to_string())?
     .map(|record| decode(&record))
     .transpose()
+}
+
+fn claim_agent_interaction_in(
+    db: &Connection,
+    id: AgentId,
+    run: Option<RunId>,
+) -> Result<(), String> {
+    db.execute(
+        "INSERT INTO agent_policies(agent, interactive, interactive_run) VALUES (?1, 1, ?2)
+         ON CONFLICT(agent) DO UPDATE SET interactive = 1, interactive_run = excluded.interactive_run",
+        params![id.to_string(), run.map(|run| run.to_string())],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 /// Whether a person has prompted `id` in its pane, taking it over.
@@ -4218,7 +4417,9 @@ enum ProcessEnd {
     Stopped,
 }
 
-fn read_agent(db: &Connection, id: AgentId) -> Result<Agent, ExecutionError> {
+/// An exact record lookup, including retired agents and archived automation
+/// runs. Use live inventory for execution discovery.
+pub(super) fn read_agent(db: &Connection, id: AgentId) -> Result<Agent, ExecutionError> {
     read_execution_record(
         db,
         "SELECT record FROM agents WHERE id = ?1",
@@ -4344,6 +4545,53 @@ mod tests {
         model::ProjectKind,
         workspace_model::ModelEdit,
     };
+
+    #[test]
+    fn archived_rows_do_not_consume_the_agent_inventory_limit() {
+        let (mut registry, _, request) = fixture();
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        let session = source();
+        let standalone = registry
+            .bind_agent(accepted.agent.id, None, session)
+            .unwrap();
+        let origin = encode(&Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        })
+        .unwrap();
+        // Each archived row retains a distinct session ID.
+        let inserted = registry
+            .db
+            .execute(
+                "WITH RECURSIVE numbers(n) AS (
+                 VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1024
+             ), archived(id, session) AS (
+                 SELECT printf('00000000-0000-4000-8000-%012x', n),
+                        printf('10000000-0000-4000-8000-%012x', n) FROM numbers
+             )
+             INSERT INTO agents(id,origin,record,session_id,closed,workspace_visible)
+             SELECT archived.id, ?2, json_set(agents.record,
+                    '$.id', archived.id, '$.origin', json(?2),
+                    '$.session.Chat.id', archived.session, '$.process_end', archived.session),
+                    archived.session, 0, 0
+             FROM agents CROSS JOIN archived WHERE agents.id=?1",
+                params![standalone.id.to_string(), origin],
+            )
+            .unwrap();
+        assert_eq!(inserted, 1024);
+        let live = std::slice::from_ref(&standalone);
+        assert_eq!(registry.agents(None).unwrap().as_slice(), live);
+        assert_eq!(registry.workspace_agents().unwrap().as_slice(), live);
+        assert_eq!(registry.agent_labels().unwrap()[0].0, standalone.id);
+        let archived: AgentId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
+        let history = registry.agent(archived).unwrap();
+        assert_eq!(history.id, archived);
+        assert!(
+            registry
+                .agent_for_session(history.session.unwrap().id())
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn execution_delta_carries_acceptance_and_run_transition_without_model_read() {
@@ -9024,52 +9272,44 @@ mod tests {
     }
 
     #[test]
-    fn child_and_automation_keep_64_open_conversation_limit_after_completion() {
-        for automated in [false, true] {
-            let (mut registry, _directory, mut request) = fixture();
-            let origin = if automated {
-                Origin::Automation {
-                    id: uuid::Uuid::new_v4(),
-                }
-            } else {
-                capacity_child_origin(&mut registry)
-            };
-            let mut last = None;
-            for index in 0..MAX_CHILDREN {
-                request.idempotency_key = format!("delegated-{index}");
-                let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
-                finish_capacity_run(&mut registry, &accepted);
-                last = Some(accepted.agent.id);
-            }
-            let retry = registry.submit_agent(&origin, &request, 40).unwrap();
-            assert!(!retry.created);
-            assert_eq!(Some(retry.agent.id), last);
-            let before = registry.model().unwrap();
-            request.idempotency_key = "delegated-over-limit".into();
-            assert!(
-                registry
-                    .submit_agent(&origin, &request, 41)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("child limit")
-            );
-            assert_eq!(registry.agents(Some(&origin)).unwrap().len(), MAX_CHILDREN);
-            assert_eq!(registry.model().unwrap(), before);
-            assert!(
-                registry
-                    .agents(Some(&origin))
-                    .unwrap()
-                    .iter()
-                    .all(|agent| !agent.closed)
-            );
-            // A full delegated scope does not consume the user's open quota.
-            assert!(
-                registry
-                    .submit_agent(&Origin::User, &request, 42)
-                    .unwrap()
-                    .created
-            );
+    fn child_keeps_64_open_conversation_limit_after_completion() {
+        let (mut registry, _directory, mut request) = fixture();
+        let origin = capacity_child_origin(&mut registry);
+        let mut last = None;
+        for index in 0..MAX_CHILDREN {
+            request.idempotency_key = format!("delegated-{index}");
+            let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
+            finish_capacity_run(&mut registry, &accepted);
+            last = Some(accepted.agent.id);
         }
+        let retry = registry.submit_agent(&origin, &request, 40).unwrap();
+        assert!(!retry.created);
+        assert_eq!(Some(retry.agent.id), last);
+        let before = registry.model().unwrap();
+        request.idempotency_key = "delegated-over-limit".into();
+        assert!(
+            registry
+                .submit_agent(&origin, &request, 41)
+                .unwrap_err()
+                .to_string()
+                .contains("child limit")
+        );
+        assert_eq!(registry.agents(Some(&origin)).unwrap().len(), MAX_CHILDREN);
+        assert_eq!(registry.model().unwrap(), before);
+        assert!(
+            registry
+                .agents(Some(&origin))
+                .unwrap()
+                .iter()
+                .all(|agent| !agent.closed)
+        );
+        // A full delegated scope does not consume the user's open quota.
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &request, 42)
+                .unwrap()
+                .created
+        );
     }
 
     #[test]

@@ -380,6 +380,11 @@ pub(crate) struct HostState {
     /// Work sent to each resident instance, including before agent adoption.
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
+    /// Last run output acknowledged by each live automation console.
+    pub(super) console_run_reads: BTreeMap<TerminalId, (crate::model::RunId, u64)>,
+    /// Precisely settled automation attachments whose final diagnostics stay
+    /// readable after their provider and any paired console have stopped.
+    stopped_automation_chats: BTreeMap<TerminalId, uuid::Uuid>,
     /// Conditional provider closes awaiting a definitive outcome.
     pub(super) retiring_providers:
         BTreeMap<TerminalId, Arc<super::chat::capacity::provider_retirement::Completion>>,
@@ -555,7 +560,8 @@ impl HostState {
     }
 
     /// Publishes metadata from the chat `id`, just put in `chats`.
-    pub(super) fn chat_added(&self, id: TerminalId) {
+    pub(super) fn chat_added(&mut self, id: TerminalId) {
+        self.stopped_automation_chats.remove(&id);
         if let (Some(work), Some(record)) = (&self.work, self.chats.get(&id)) {
             work.chat_added(id, record.session.launch.provider);
         }
@@ -572,6 +578,26 @@ impl HostState {
         {
             self.recheck_history_readers();
         }
+    }
+
+    pub(super) fn mark_automation_chat_stopped(
+        &mut self,
+        id: TerminalId,
+        instance: uuid::Uuid,
+    ) -> Result<(), String> {
+        if !self.chats.get(&id).is_some_and(|record| {
+            record.execution_instance == instance && record.handle.is_completed()
+        }) {
+            return Err("The automation provider changed before its stop was recorded".into());
+        }
+        if self.stopped_automation_chats.insert(id, instance) != Some(instance) {
+            self.inventory_changed();
+        }
+        Ok(())
+    }
+
+    pub(super) fn automation_chat_stopped(&self, record: &super::chat::Record) -> bool {
+        self.stopped_automation_chats.get(&record.session.id) == Some(&record.execution_instance)
     }
 
     pub(super) fn recheck_history_readers(&self) {
@@ -672,6 +698,8 @@ impl HostState {
             reopened_runs: std::collections::VecDeque::new(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
+            console_run_reads: BTreeMap::new(),
+            stopped_automation_chats: BTreeMap::new(),
             retiring_providers: BTreeMap::new(),
             terminal_hooks: BTreeMap::new(),
             execution_startups: BTreeMap::new(),
@@ -1098,6 +1126,8 @@ impl HostState {
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;
         self.chat_work_instances.remove(&id);
+        self.console_run_reads.remove(&id);
+        self.stopped_automation_chats.remove(&id);
         self.direct_chat_resumes.remove(&id);
         self.exited_queue_archive
             .forget_resident(record.execution_instance);
@@ -2061,6 +2091,7 @@ impl HostState {
 
     pub(super) fn retire_terminal(&mut self, terminal_id: TerminalId) -> Option<TerminalRecord> {
         let record = self.remove_terminal_record(terminal_id)?;
+        self.console_run_reads.remove(&terminal_id);
         // A long-lived resident can outlast the bounded publication history.
         // Retain this actual departing worker before absence becomes visible.
         self.published_terminal_workers

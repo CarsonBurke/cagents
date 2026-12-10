@@ -1455,6 +1455,23 @@ impl Handle {
             Owner::Remote(remote) => remote.conversation_naming(),
         }
     }
+    /// Recreate the publication after a local worker lost its transport.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_detached_native_holder(&self, holder: chat::native_holder::Holder) {
+        use std::sync::atomic::Ordering;
+
+        let Owner::Local(local) = &self.0 else {
+            panic!("detached Codex holder fixture requires a local actor");
+        };
+        assert!(local.is_completed());
+        assert!(local.0.worker.lock().unwrap().is_none());
+        assert!(holder.is_durable());
+        let mut detached = local.0.detached_native.lock().unwrap();
+        assert!(detached.is_none());
+        *detached = Some(holder.preserve());
+        *local.0.failure.lock().unwrap() = Some("Lost the provider transport".into());
+        local.0.native_installed.store(true, Ordering::Release);
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_retained_native_holder(
         &self,

@@ -14,6 +14,10 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
+// The current schema has 130 named objects. Keep room to diagnose a small
+// layout mismatch and read one extra row to detect oversized input.
+const MAX_SCHEMA_OBJECTS: usize = 132;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {
     version: u32,
@@ -244,6 +248,22 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            57 => {
+                super::browser_owners::downgrade_live_agents(&tx)?;
+                tx.execute_batch("DROP VIEW live_agents;")
+                    .map_err(|error| error.to_string())?;
+            }
+            56 => {
+                super::execution::downgrade_workspace_agent_visibility(&tx)?;
+                tx.execute_batch(super::automations::DROP_DETACHMENT)
+                    .map_err(|error| error.to_string())?;
+            }
+            55 => tx
+                .execute_batch(
+                    "DROP TABLE automation_auto_panes;
+                     ALTER TABLE automation_firings DROP COLUMN auto_open;",
+                )
+                .map_err(|error| error.to_string())?,
             54 => super::views::store::downgrade_operation_tombstones(&tx)?,
             53 => super::views::store::downgrade_scope_retirements(&tx)?,
             52 => tx
@@ -302,9 +322,7 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
             40 => super::execution::downgrade_update_suspensions(&tx)?,
             // An older daemon has no agent browser panes; their panes stay,
             // the person's.
-            39 => tx
-                .execute_batch(super::browser_owners::DOWNGRADE)
-                .map_err(|error| error.to_string())?,
+            39 => super::browser_owners::downgrade(&tx)?,
             38 => {
                 tx.execute_batch("DROP INDEX agent_consoles_by_provider_id;")
                     .map_err(|error| error.to_string())?;
@@ -453,9 +471,9 @@ fn inspect(db: &Connection) -> Result<Inspection, String> {
     let cookie = db
         .pragma_query_value(None, "schema_version", |r| r.get(0))
         .map_err(|e| e.to_string())?;
-    let mut statement = db.prepare("SELECT type,name,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=65536 THEN sql END FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT 129").map_err(|e| e.to_string())?;
+    let mut statement = db.prepare("SELECT type,name,tbl_name,CASE WHEN length(CAST(sql AS BLOB))<=65536 THEN sql END FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*' ORDER BY type,name LIMIT ?1").map_err(|e| e.to_string())?;
     let rows = statement
-        .query_map([], |r| {
+        .query_map([MAX_SCHEMA_OBJECTS + 1], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -469,7 +487,7 @@ fn inspect(db: &Connection) -> Result<Inspection, String> {
         let (kind, name, table, sql) = row.map_err(|e| e.to_string())?;
         let sql = sql.ok_or("workspace registry contains an unsupported schema object")?;
         objects.push((kind, name, table, tokens(&sql)?));
-        if objects.len() > 128 {
+        if objects.len() > MAX_SCHEMA_OBJECTS {
             return Err("workspace registry schema exceeds its bound".into());
         }
     }
@@ -525,6 +543,9 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FIFTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FIFTY_FIVE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FIFTY_SIX: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FIFTY_SEVEN: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -569,6 +590,9 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         52 => &FIFTY_TWO,
         53 => &FIFTY_THREE,
         54 => &FIFTY_FOUR,
+        55 => &FIFTY_FIVE,
+        56 => &FIFTY_SIX,
+        57 => &FIFTY_SEVEN,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1526,7 +1550,11 @@ mod tests {
             // Schema 49 records the sequence of each active project close.
             // Schema 50 indexes the retained actor census by allocation and
             // boot. Schema 51 marks a channel internal. Schema 52 records
-            // the allocations a new local draft replaced.
+            // the allocations a new local draft replaced. Schemas 53 and 54
+            // keep pane and operation identities after scope deletion.
+            // Schemas 55 and 56 track automatic panes and chat takeover.
+            // Schema 57 adds the live-agent view and ends browser ownership
+            // when a run archives.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1575,6 +1603,12 @@ mod tests {
                 "browser_owners_keep_close",
                 "native_actor_ownerships_by_allocation",
                 "native_actor_ownerships_by_boot",
+                "automation_auto_panes",
+                "automation_detached_agents",
+                "automation_workspace_panes",
+                "agents_in_workspace",
+                "browser_owners_end_archived_agent",
+                "live_agents",
             ];
             for name in retention_names {
                 let index = inventory
@@ -1596,6 +1630,8 @@ mod tests {
                 "automation_run_attention",
                 "automation_precheck_history_cleanup",
                 "automation_retired_manual_requests",
+                "automation_auto_panes",
+                "automation_detached_agents",
                 "console_relaunches",
                 "session_channels",
                 "terminal_pane_bindings",
@@ -1634,7 +1670,15 @@ mod tests {
             let census_allocation = format!(", {CENSUS_ALLOCATION}");
             let census_boot = format!(", {CENSUS_BOOT}");
             for (table, added) in [
+                (
+                    "agents",
+                    ", workspace_visible INTEGER NOT NULL DEFAULT 1 CHECK(workspace_visible IN (0,1))",
+                ),
                 ("automation_firings", ", previous_firing TEXT"),
+                (
+                    "automation_firings",
+                    ", auto_open INTEGER CHECK(auto_open IN (0,1))",
+                ),
                 ("channels", ", checkout TEXT"),
                 ("channels", ", internal INTEGER NOT NULL DEFAULT 0"),
                 ("messages", ", delivery_claim BLOB"),
@@ -2216,7 +2260,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-            48, 49, 50, 51, 52, 53, 54,
+            48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");

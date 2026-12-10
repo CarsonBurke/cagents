@@ -284,11 +284,15 @@ impl From<&Proposal> for ProposalSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct RunDetail {
     pub definition: Definition,
     pub firing: Firing,
     pub agent: Option<agent_execution::Agent>,
     pub run: Option<agent_execution::Run>,
+    /// The chat belongs to the workspace after interactive takeover.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_detached: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,8 +385,8 @@ pub struct Precheck {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
-    #[default]
     Headless,
+    #[default]
     Headfull,
 }
 
@@ -396,7 +400,7 @@ pub struct Definition {
     pub session_mode: SessionMode,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
-    /// Saved definitions without a mode have the historical headless behavior.
+    /// Saved definitions without a mode appear in the workspace by default.
     #[serde(
         default = "visibility_wire::saved_default",
         skip_serializing_if = "Option::is_none"
@@ -426,12 +430,12 @@ impl Definition {
     /// Cheap structural checks shared by clients. The daemon separately checks
     /// cron/timezone semantics, account authority and canonical target identity.
     pub fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty()
-            || self.name.len() > MAX_NAME_BYTES
+        if self.name.len() > MAX_NAME_BYTES
             || self.name.chars().any(char::is_control)
+            || crate::names::normalize_card_name(&self.name).is_none()
         {
             return Err(format!(
-                "An automation name must contain 1–{MAX_NAME_BYTES} bytes without control characters"
+                "Use an automation name with visible text, up to {MAX_NAME_BYTES} bytes, without control characters"
             ));
         }
         agent_execution::Submit {
@@ -588,8 +592,8 @@ pub struct Firing {
     pub revision: u64,
     pub trigger: Trigger,
     pub state: FiringState,
-    /// A terminal provider result still owns the automation until its session
-    /// is proved closed (fresh) or idle at the exact source (reuse).
+    /// A terminal result still owns the automation until its provider is
+    /// proved closed or the exact retained conversation settles.
     pub release_pending: bool,
     /// An explicit precheck cancellation fences later provider acceptance even
     /// if the shell's successful receipt raced with the cancellation request.

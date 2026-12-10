@@ -2411,7 +2411,7 @@ fn opening_a_console_repairs_a_legacy_ended_pane_and_close_retires_it() {
         })
         .unwrap();
     let handle = host.lock().unwrap().chats[&session.id].handle.clone();
-    if let Err(error) = create_console(&host, &store, agent.id, &session, &handle) {
+    if let Err(error) = create_console(&host, &store, agent.id, &session, &handle, false) {
         panic!("opening the console failed: {:?}", error.run_failure());
     }
 

@@ -42,7 +42,8 @@ pub(super) mod working_directory;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
-    Reconciliation, cancel_agent_run_under_control, interactive, reconcile_agent_run_under_control,
+    AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive,
+    reconcile_agent_run_under_control,
 };
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, reconcile_agent_run};
@@ -1096,6 +1097,11 @@ fn dispatch_accepted_with_directory(
     {
         return Ok(());
     }
+    if matches!(accepted.agent.origin, Origin::Automation { .. }) {
+        // Acceptance can hide an earlier automatic pane. Send that view
+        // revision before the worker can deliver a prompt to the reused actor.
+        announce(host, &registry);
+    }
     let worker = Arc::clone(host);
     let run = accepted.run.id;
     std::thread::Builder::new()
@@ -1648,8 +1654,21 @@ fn dispatch(
         ));
     }
     if accepted.agent.spec.surface == Surface::Terminal && accepted.agent.console.is_none() {
-        create_console(host, &registry, accepted.agent.id, &session, &handle)
-            .map_err(ConsoleError::run_failure)?;
+        let preserve_output = matches!(accepted.agent.origin, Origin::Automation { .. })
+            && registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .automation_records_console(accepted.run.id)
+                .map_err(before)?;
+        create_console(
+            host,
+            &registry,
+            accepted.agent.id,
+            &session,
+            &handle,
+            preserve_output,
+        )
+        .map_err(ConsoleError::run_failure)?;
     }
     // The provider reads paths as well as its own directory, so the path must
     // still name the directory when the prompt goes.
@@ -1660,6 +1679,11 @@ fn dispatch(
         // Live interactive work may survive removal; each scheduled prompt
         // still requires its explicitly selected account to be registered.
         selected_account(&accepted.agent.spec).map_err(before)?;
+        if let Err(error) =
+            publish_automation_pane(host, &registry, accepted.agent.id, accepted.run.id)
+        {
+            tracing::warn!(run = %accepted.run.id, %error, "cannot show the automation's conversation");
+        }
     }
     if request
         .idempotency_key
@@ -1902,6 +1926,27 @@ fn agent_state(host: &SharedHost, agent: &Agent, recorded: State) -> State {
 
 pub(super) fn now() -> u64 {
     chat::now_ms().unwrap_or(0)
+}
+
+pub(super) fn publish_automation_pane(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    agent: AgentId,
+    run: RunId,
+) -> Result<(), String> {
+    let removed = {
+        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(previous) = store.publish_automation_dispatch(agent, run)? else {
+            return Ok(());
+        };
+        // Hold the same store guard as an explicit Open while detaching the
+        // old records. The workspace change has committed and no History
+        // open can have re-published one of these sources yet.
+        super::chat::detach_stopped_automation_chats(host, &previous)
+    };
+    drop(removed);
+    announce(host, registry);
+    Ok(())
 }
 
 pub(super) fn announce(host: &SharedHost, registry: &SharedRegistry) {
@@ -2555,7 +2600,10 @@ pub(super) fn detached_work_on_startup_close(
     });
     let unattended = agent.and_then(|agent| {
         agent.map_or(Ok(false), |agent| {
-            if matches!(agent.origin, Origin::User) {
+            if matches!(agent.origin, Origin::User)
+                || (matches!(agent.origin, Origin::Automation { .. })
+                    && registry.automation_chat_detached(agent.id)?)
+            {
                 Ok(false)
             } else {
                 registry
@@ -3466,6 +3514,7 @@ fn create_console(
     agent: AgentId,
     session: &chat::Session,
     handle: &chat::runtime::Handle,
+    preserve_output: bool,
 ) -> Result<(), ConsoleError> {
     let program = super::chat::matched_cli()?;
     let recipe = crate::model::LaunchRecipe {
@@ -3498,7 +3547,9 @@ fn create_console(
             recipe,
             last_exit: None,
         },
-        transcript_path: None,
+        transcript_path: preserve_output
+            .then(|| crate::terminal::transcript_path(session.id))
+            .flatten(),
         resume_hint: None,
         owned_codex_listener: None,
         recovery_origin: None,
@@ -3744,6 +3795,18 @@ fn console(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .latest_agent_run(id)?;
+            if matches!(agent.origin, Origin::Automation { .. })
+                && after_run == Some((run.id, run.revision))
+            {
+                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                if state.chats.get(&terminal.id).is_some_and(|record| {
+                    record.owns_execution_console() && record.handle.same_attachment(&handle)
+                }) {
+                    state
+                        .console_run_reads
+                        .insert(terminal.id, (run.id, run.revision));
+                }
+            }
             // The durable outcome can arrive after the last transcript update.
             // A transcript-only cursor must not hide completion or token usage.
             let cursor = (after_run == Some((run.id, run.revision)))

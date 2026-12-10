@@ -360,7 +360,7 @@ fn start(app: &mut Cagents, operation: Operation) -> Task<Message> {
         // Only the automations' own read: the pane's refresh also reads the
         // Permission reviewer over a connection of its own.
         Operation::Automation => {
-            app.apply_automation_ui(crate::automation_ui::Action::Refresh, None)
+            app.apply_automation_ui(crate::automation_ui::Action::Refresh, None, None)
         }
         Operation::Pin { .. } => {
             drop(app.update_work_ui(crate::work_ui::Action::Watched(

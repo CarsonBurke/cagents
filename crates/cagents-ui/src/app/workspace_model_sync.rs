@@ -19,6 +19,28 @@ use crate::workspace_model::{
     project_order_after,
 };
 
+/// Channel positions and membership during one adoption pass. Settled panes
+/// compare their current placement without walking each channel's entire strip.
+struct ManagedChannels {
+    positions: HashMap<ChannelId, usize>,
+    owners: HashMap<CardId, ChannelId>,
+}
+
+impl ManagedChannels {
+    fn new(channels: &[ProjectChannel]) -> Self {
+        let positions = channels
+            .iter()
+            .enumerate()
+            .map(|(index, channel)| (channel.id, index))
+            .collect();
+        let owners = channels
+            .iter()
+            .flat_map(|channel| channel.cards.iter().map(|&card| (card, channel.id)))
+            .collect();
+        Self { positions, owners }
+    }
+}
+
 /// The window's mirror, with a revision for the canonical view inputs.
 /// A delayed receipt can install a newer view at the same registry watermark.
 #[derive(Debug)]
@@ -443,6 +465,13 @@ fn learned_project_name<'a>(project: &SidebarProject, shared: &'a ModelProject) 
         && project.name
             == crate::workspace_model::repository_display_name(&shared.repository, None))
     .then_some(shared.name.as_str())
+}
+
+fn automation_agent(agent: &crate::agent_execution::Agent) -> bool {
+    matches!(
+        agent.origin,
+        crate::agent_execution::Origin::Automation { .. }
+    )
 }
 
 /// A title edge may use the metadata-only projector only when its canonical
@@ -1150,6 +1179,12 @@ impl WorkspaceObservation {
                 .map(|pending| pending.watch.labelled)
                 .unwrap_or_default(),
         };
+        let inventory = model
+            .agents
+            .iter()
+            .map(|agent| agent.id)
+            .collect::<HashSet<_>>();
+        watch.labelled.retain(|id| inventory.contains(id));
         match watch.read_new_agent_labels(client, sender, &model.agents, deadline) {
             Ok(true) => {}
             Ok(false) => return Ok(None),
@@ -1223,11 +1258,14 @@ impl WorkspaceObservation {
     }
 
     fn send_edge(
-        &self,
+        &mut self,
         sender: &async_channel::Sender<ModelUpdate>,
         edge: ModelEdge,
         views: ViewChanges,
     ) -> bool {
+        for id in &edge.effects.removed_agents {
+            self.labelled.remove(id);
+        }
         sender
             .try_send(ModelUpdate::Changed {
                 sequence: edge.sequence,
@@ -1994,6 +2032,13 @@ fn channels_absent_from_model(
 }
 
 impl Cagents {
+    fn forget_agent_presentation(&mut self, id: crate::model::AgentId) {
+        self.chrome_ui.agent_labels.remove(&id);
+        self.chrome_ui
+            .agent_title_sources
+            .remove(&CardId::from_uuid(id.as_uuid()));
+    }
+
     pub(super) fn reorder_sidebar_member(
         &mut self,
         project: crate::model::ProjectId,
@@ -2151,8 +2196,11 @@ impl Cagents {
         let mut snapshot_closed = None;
         if !same_registry {
             self.browser_agents.forget_registry();
+            self.shared_views.automation_interaction = Default::default();
             self.shared_views.snapshot_sequence = 0;
             self.shared_views.metadata_revisions.clear();
+            self.shared_views.automation_agent_floor = 0;
+            self.clear_withdrawn_automation_agents();
             self.shared_views.view_sequences.clear();
             self.shared_views.scope_absences.clear();
             self.shared_views.closed.clear();
@@ -2235,8 +2283,17 @@ impl Cagents {
                 !newer(&MetadataKey::Channel(channel.id))
                     || self.workspace_model.channel(channel.id).is_some()
             });
+            let newer_automation_inventory = sequence < self.shared_views.automation_agent_floor;
+            if newer_automation_inventory {
+                // The execution stream has already folded later withdrawals.
+                // Keep its automation inventory from a snapshot taken earlier,
+                // while still merging unrelated ordinary agents by their keys.
+                model.agents.retain(|agent| !automation_agent(agent));
+            }
             for agent in &self.workspace_model.agents {
-                if newer(&MetadataKey::Agent(agent.id)) {
+                if newer(&MetadataKey::Agent(agent.id))
+                    || (newer_automation_inventory && automation_agent(agent))
+                {
                     model.agents.retain(|held| held.id != agent.id);
                     model.agents.push(agent.clone());
                 }
@@ -2363,6 +2420,30 @@ impl Cagents {
             if self.project_ui.closed.remove(&project.repository) {
                 self.cancel_shared_project_close(&project.repository);
             }
+        }
+        self.shared_views
+            .automation_interaction
+            .observe_agents(&model.agents);
+        let inventory = model
+            .agents
+            .iter()
+            .map(|agent| agent.id)
+            .collect::<HashSet<_>>();
+        if same_registry {
+            let withdrawn = self
+                .workspace_model
+                .agents
+                .iter()
+                .filter(|agent| !inventory.contains(&agent.id))
+                .cloned()
+                .collect::<Vec<_>>();
+            for agent in withdrawn {
+                self.forget_agent_presentation(agent.id);
+                self.remember_withdrawn_automation_agent(agent);
+            }
+        }
+        for id in inventory {
+            self.forget_withdrawn_automation_agent(id);
         }
         self.workspace_model = model.into();
         self.channel_ui.strip_adoption_pending = true;
@@ -3606,6 +3687,9 @@ impl Cagents {
             } else {
                 self.newer_live_ancestors(sequence)
             };
+        let execution_edge = observed && matches!(edit, ModelEdit::AgentsChanged);
+        let stale_automation_edge =
+            execution_edge && sequence < self.shared_views.automation_agent_floor;
         let revisions = &mut self.shared_views.metadata_revisions;
         let mut accepts = |key| {
             let held = revisions.entry(key).or_insert(floor);
@@ -3735,10 +3819,19 @@ impl Cagents {
             model.browser_agents = browsers;
             changed = true;
         }
+        let mut restored_agents = Vec::new();
+        let mut removed_agents = Vec::new();
+        let mut withdrawn_agents = Vec::new();
         for agent in effects.agents {
-            if !accepts(MetadataKey::Agent(agent.id)) {
+            if (stale_automation_edge && automation_agent(&agent))
+                || !accepts(MetadataKey::Agent(agent.id))
+            {
                 continue;
             }
+            restored_agents.push(agent.id);
+            self.shared_views
+                .automation_interaction
+                .observe_agent(&agent);
             match model.agents.iter_mut().find(|held| held.id == agent.id) {
                 Some(held) if *held == agent => {}
                 Some(held) => {
@@ -3752,14 +3845,40 @@ impl Cagents {
             }
         }
         for id in effects.removed_agents {
-            if !accepts(MetadataKey::Agent(id)) {
+            if (stale_automation_edge && !model.agents.iter().any(|agent| agent.id == id))
+                || !accepts(MetadataKey::Agent(id))
+            {
                 continue;
             }
-            let held = model.agents.len();
-            model.agents.retain(|held| held.id != id);
-            changed |= model.agents.len() != held;
+            removed_agents.push(id);
+            if let Some(index) = model.agents.iter().position(|held| held.id == id) {
+                withdrawn_agents.push(model.agents.remove(index));
+                changed = true;
+            }
         }
         model.sequence = model.sequence.max(sequence);
+        for id in restored_agents {
+            self.forget_withdrawn_automation_agent(id);
+        }
+        for id in &removed_agents {
+            self.forget_agent_presentation(*id);
+        }
+        for agent in withdrawn_agents {
+            if execution_edge && automation_agent(&agent) {
+                // The execution connection publishes its own edges in order.
+                // Its floor replaces the clock of an automation it withdrew,
+                // without rejecting unrelated receipts from the model writer.
+                self.shared_views.automation_agent_floor =
+                    self.shared_views.automation_agent_floor.max(sequence);
+                self.shared_views
+                    .metadata_revisions
+                    .remove(&MetadataKey::Agent(agent.id));
+            }
+            self.remember_withdrawn_automation_agent(agent);
+        }
+        if let ModelEdit::SeedView { scope, panes, .. } = edit {
+            changed |= self.withdraw_seeded_automation_panes(scope, panes, &removed_agents);
+        }
         for repository in reopened_projects {
             self.observe_project_reopened(&repository);
         }
@@ -4290,6 +4409,8 @@ impl Cagents {
                 // The window's own deletion path, so a channel that disappeared
                 // elsewhere retires its cards exactly as a local delete retires
                 // them.
+                let withdrawn = self.withdrawn_channel_automation_panes(id, &model);
+                self.detach_withdrawn_channel_automation_panes(id, &withdrawn);
                 tasks.push(self.retire_peer_channel(id));
                 changed = true;
             } else {
@@ -4353,6 +4474,9 @@ impl Cagents {
             super::shared_views::quarantined_managed_panes(&model, &model.views, &display_index);
         let mut new_managed_panes = Vec::new();
         let mut adopted_scopes = HashSet::new();
+        let local_channels =
+            (!model.agents.is_empty()).then(|| ManagedChannels::new(&self.durable.channels));
+        self.card_indices.rebuild(&self.durable.cards);
         for agent in &model.agents {
             let id = CardId::from_uuid(agent.id.as_uuid());
             // A fenced pane's saved session is not the one its agent runs, so
@@ -4361,23 +4485,29 @@ impl Cagents {
             {
                 continue;
             }
-            // Scheduled agents stay headless until an explicit history or
-            // notification action opens their exact live run.
-            if matches!(
-                agent.origin,
-                crate::agent_execution::Origin::Automation { .. }
-            ) {
-                continue;
-            }
             if let Some(display) = display_index.resolve(agent) {
+                // The daemon grants automatic visibility through the exact
+                // canonical pane it published. Without it, opening the agent
+                // still requires a history or notification action.
+                if display.pane.is_none()
+                    && matches!(
+                        agent.origin,
+                        crate::agent_execution::Origin::Automation { .. }
+                    )
+                {
+                    continue;
+                }
                 let card = CardId::from_uuid(agent.id.as_uuid());
-                let unpublished = display.pane.is_none()
-                    && !self.durable.cards.iter().any(|entry| entry.id == card);
+                let unpublished = display.pane.is_none() && self.card_state(card).is_none();
                 if unpublished && self.workspace_write_held() {
                     continue;
                 }
                 let scope = display.scope.clone();
-                if let Some(task) = self.adopt_execution_agent_display(agent, display) {
+                if let Some(task) = self.adopt_execution_agent_display_with_channels(
+                    agent,
+                    display,
+                    local_channels.as_ref(),
+                ) {
                     adopted_scopes.insert(scope.clone());
                     if unpublished {
                         new_managed_panes.push((scope, card));
@@ -4534,6 +4664,15 @@ impl Cagents {
         agent: &crate::agent_execution::Agent,
         display: crate::workspace_model::views::ManagedDisplay,
     ) -> Option<Task<Message>> {
+        self.adopt_execution_agent_display_with_channels(agent, display, None)
+    }
+
+    fn adopt_execution_agent_display_with_channels(
+        &mut self,
+        agent: &crate::agent_execution::Agent,
+        display: crate::workspace_model::views::ManagedDisplay,
+        channels: Option<&ManagedChannels>,
+    ) -> Option<Task<Message>> {
         let session = match display.pane.as_ref().map(|pane| &pane.kind) {
             Some(CardKind::Chat(session)) => {
                 crate::agent_execution::HostedSession::Chat(session.clone())
@@ -4547,7 +4686,7 @@ impl Cagents {
             }
             None => agent.session.clone()?,
         };
-        self.adopt_execution_agent_resolved_session(agent, display, session)
+        self.adopt_execution_agent_resolved_session(agent, display, session, channels)
     }
 
     pub(super) fn adopt_execution_agent_activation_display(
@@ -4580,32 +4719,7 @@ impl Cagents {
         if !owned || !saved_matches {
             return None;
         }
-        self.adopt_execution_agent_resolved_session(agent, display, session)
-    }
-
-    /// Gives open card `card`, showing `current`, the conversation ID its
-    /// agent's `session` holds, when that is the only difference: the
-    /// provider named the thread after the card was made from a descriptor
-    /// without it. Returns whether the card learned it.
-    fn learn_agent_identity(
-        &mut self,
-        card: CardId,
-        current: &crate::agent_execution::HostedSession,
-        session: &crate::agent_execution::HostedSession,
-    ) -> bool {
-        use crate::agent_execution::HostedSession;
-        let (HostedSession::Chat(current), HostedSession::Chat(learned)) = (current, session)
-        else {
-            return false;
-        };
-        if !crate::chat::is_first_stable_identity_update(current, learned) {
-            return false;
-        }
-        let Some(state) = self.card_state_mut(card) else {
-            return false;
-        };
-        state.kind = CardKind::Chat(learned.clone());
-        true
+        self.adopt_execution_agent_resolved_session(agent, display, session, None)
     }
 
     fn adopt_execution_agent_resolved_session(
@@ -4613,7 +4727,10 @@ impl Cagents {
         agent: &crate::agent_execution::Agent,
         display: crate::workspace_model::views::ManagedDisplay,
         session: crate::agent_execution::HostedSession,
+        channels: Option<&ManagedChannels>,
     ) -> Option<Task<Message>> {
+        use crate::agent_execution::{HostedSession, Origin, Placement};
+
         if self.workspace_write_held() {
             // Read-only selection still reveals an already mounted pane.
             // Its late metadata and any separate placement are derived from
@@ -4623,11 +4740,10 @@ impl Cagents {
         // A pane written before the provider named the thread shows the
         // agent's process without the ID the agent holds; the card takes it.
         let session = match (&session, &agent.session) {
-            (
-                crate::agent_execution::HostedSession::Chat(shown),
-                Some(crate::agent_execution::HostedSession::Chat(saved)),
-            ) if crate::chat::is_first_stable_identity_update(shown, saved) => {
-                crate::agent_execution::HostedSession::Chat(saved.clone())
+            (HostedSession::Chat(shown), Some(HostedSession::Chat(saved)))
+                if crate::chat::is_first_stable_identity_update(shown, saved) =>
+            {
+                HostedSession::Chat(saved.clone())
             }
             _ => session,
         };
@@ -4638,18 +4754,20 @@ impl Cagents {
                 .closed
                 .contains(&CardId::from_uuid(agent.id.as_uuid()))
             || agent.closed
-            || matches!(placement, crate::agent_execution::Placement::Channel(channel) if self.channel_ui.is_deleting(*channel) || self.channel_ui.was_deleted(*channel))
+            || matches!(placement, Placement::Channel(channel) if self.channel_ui.is_deleting(*channel) || self.channel_ui.was_deleted(*channel))
         {
             return None;
         }
         let channel_index = match placement {
-            crate::agent_execution::Placement::Channel(id) => Some(
-                self.durable
+            Placement::Channel(id) => Some(match channels {
+                Some(channels) => *channels.positions.get(id)?,
+                None => self
+                    .durable
                     .channels
                     .iter()
                     .position(|channel| channel.id == *id)?,
-            ),
-            crate::agent_execution::Placement::Worktree { path, .. } => {
+            }),
+            Placement::Worktree { path, .. } => {
                 if self.project_ui.deleting_directory(path)
                     || self.worktree_view_scope(path).as_ref() != Some(placement)
                 {
@@ -4659,58 +4777,79 @@ impl Cagents {
             }
         };
         let active = match placement {
-            crate::agent_execution::Placement::Channel(id) => {
-                self.durable.active_channel == Some(*id)
-            }
-            crate::agent_execution::Placement::Worktree { path, .. } => {
+            Placement::Channel(id) => self.durable.active_channel == Some(*id),
+            Placement::Worktree { path, .. } => {
                 self.durable.active_channel.is_none()
                     && self.active_workspace.as_ref() == Some(path)
             }
         };
         let card_id = CardId::from_uuid(agent.id.as_uuid());
+        let automation = matches!(agent.origin, Origin::Automation { .. });
         // Canonical projection may install this proved successor after adoption
         // sees the old local descriptor. Its label is ready when that happens;
         // a replacement that matches neither source never inherits the label.
-        if self.chrome_ui.agent_labels.contains_key(&agent.id) {
+        if self.chrome_ui.agent_title_sources.get(&card_id) != Some(&session)
+            && self
+                .chrome_ui
+                .agent_labels
+                .get(&agent.id)
+                .is_some_and(|title| crate::names::normalize_card_name(title).is_some())
+        {
             self.chrome_ui
                 .agent_title_sources
                 .insert(card_id, session.clone());
         }
         // Includes tombstones: an explicit local close is never undone by an
         // old model read, a reconnect, or another window observing this agent.
-        if let Some(existing) = self.durable.cards.iter().find(|card| card.id == card_id) {
+        if let Some(existing) = self.card_state(card_id) {
             if !existing.existence.is_open() {
                 return None;
             }
-            let current = match &existing.kind {
-                CardKind::Chat(session) => {
-                    crate::agent_execution::HostedSession::Chat(session.clone())
+            let learn = match (&existing.kind, &session) {
+                (CardKind::Chat(current), HostedSession::Chat(saved))
+                    if crate::agent_execution::same_chat_process(current, saved) =>
+                {
+                    crate::chat::is_first_stable_identity_update(current, saved)
                 }
-                CardKind::Terminal(session) => {
-                    crate::agent_execution::HostedSession::Terminal(session.clone())
+                (CardKind::Terminal(current), HostedSession::Terminal(saved))
+                    if crate::agent_execution::same_terminal_process(current, saved) =>
+                {
+                    false
                 }
                 _ => return None,
             };
-            if !session.same_process(&current) {
-                return None;
-            }
-            let learned = self.learn_agent_identity(card_id, &current, &session);
+            let learned = if learn
+                && let HostedSession::Chat(saved) = &session
+                && let Some(card) = self.card_state_mut(card_id)
+            {
+                card.kind = CardKind::Chat(saved.clone());
+                true
+            } else {
+                false
+            };
             let Some(saved) = display.pane.as_ref() else {
                 return learned.then(Task::none);
             };
             let in_place = match placement {
-                crate::agent_execution::Placement::Channel(channel) => self
-                    .durable
-                    .channels
-                    .iter()
-                    .any(|owner| owner.id == *channel && owner.cards.contains(&card_id)),
-                crate::agent_execution::Placement::Worktree { path, .. } => {
-                    !self
-                        .durable
-                        .channels
-                        .iter()
-                        .any(|owner| owner.cards.contains(&card_id))
-                        && self.durable.card_scopes.get(&card_id) == Some(path)
+                Placement::Channel(channel) => {
+                    if let Some(channels) = channels {
+                        channels.owners.get(&card_id) == Some(channel)
+                    } else {
+                        self.durable.channels[channel_index?]
+                            .cards
+                            .contains(&card_id)
+                    }
+                }
+                Placement::Worktree { path, .. } => {
+                    let channeled = match channels {
+                        Some(channels) => channels.owners.contains_key(&card_id),
+                        None => self
+                            .durable
+                            .channels
+                            .iter()
+                            .any(|owner| owner.cards.contains(&card_id)),
+                    };
+                    !channeled && self.durable.card_scopes.get(&card_id) == Some(path)
                 }
             };
             if in_place {
@@ -4738,7 +4877,7 @@ impl Cagents {
                         durable.card_scopes.remove(&card_id);
                     }
                 }
-            } else if let crate::agent_execution::Placement::Worktree { path, .. } = placement {
+            } else if let Placement::Worktree { path, .. } = placement {
                 durable.card_scopes.insert(card_id, path.clone());
                 durable
                     .worktree_focus
@@ -4746,25 +4885,29 @@ impl Cagents {
                     .or_insert(card_id);
                 self.worktree_owners.insert(card_id, path.clone());
             }
-            return Some(self.refresh_managed_display_strip());
+            return Some(self.refresh_managed_display_strip(automation.then_some(card_id)));
         }
         let kind = match &session {
-            crate::agent_execution::HostedSession::Chat(session) => CardKind::Chat(session.clone()),
-            crate::agent_execution::HostedSession::Terminal(session) => {
-                CardKind::Terminal(session.clone())
-            }
+            HostedSession::Chat(session) => CardKind::Chat(session.clone()),
+            HostedSession::Terminal(session) => CardKind::Terminal(session.clone()),
         };
-        let label = self.chrome_ui.agent_labels.get(&agent.id)?;
+        let label = self.chrome_ui.agent_labels.get(&agent.id);
+        if !automation && label.is_none() {
+            return None;
+        }
+        let title = display
+            .pane
+            .as_ref()
+            .map(|pane| &pane.title)
+            .into_iter()
+            .chain(label)
+            .find(|title| crate::names::normalize_card_name(title).is_some())
+            .cloned()
+            .unwrap_or_else(|| if automation { "Automation" } else { "Agent" }.into());
         let card = CardState {
             id: card_id,
             generation: self.durable.generation,
-            // Wait for accepted metadata rather than exposing a generic label
-            // that changes as soon as the conversation is first opened.
-            title: display
-                .pane
-                .as_ref()
-                .map(|pane| pane.title.clone())
-                .unwrap_or_else(|| label.clone()),
+            title: title.clone(),
             width_fraction: if let Some(pane) = &display.pane {
                 pane.width_fraction
             } else if matches!(kind, CardKind::Chat(_)) {
@@ -4778,8 +4921,8 @@ impl Cagents {
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.push(card.clone());
         let scope_path = match placement {
-            crate::agent_execution::Placement::Worktree { path, .. } => path.clone(),
-            crate::agent_execution::Placement::Channel(_) => display
+            Placement::Worktree { path, .. } => path.clone(),
+            Placement::Channel(_) => display
                 .pane
                 .as_ref()
                 .and_then(|pane| pane.scope.clone())
@@ -4823,25 +4966,29 @@ impl Cagents {
         // lifecycle hydrator only starts terminal/browser surfaces; leaving a
         // newly adopted chat Loading there would never subscribe to its actor.
         let attach = match &session {
-            crate::agent_execution::HostedSession::Chat(session) => {
+            HostedSession::Chat(session) => {
+                if automation && self.durable.kept_chat_drafts.contains_key(&card_id) {
+                    self.reclaim_kept_draft_for_actor(card_id);
+                }
                 self.open_chat(card_id, session.clone(), crate::chat::Intent::Restore)
             }
-            crate::agent_execution::HostedSession::Terminal(_) => Task::none(),
+            HostedSession::Terminal(_) => Task::none(),
         };
         let attach = Task::batch([attach, save_title]);
         if !active {
             return Some(attach);
         }
-        let item = WorkspaceCard::new(
-            card_id,
-            card.title,
-            CardWidth::Fraction(card.width_fraction),
-        )
-        .expect("execution title and default width are valid");
-        let task = self
-            .workspace
-            .add_card(item, self.workspace.cards().len(), false)
-            .map(|update| self.apply_viewport(update, true, DurableChange::None))
+        let task = WorkspaceCard::new(card_id, title, CardWidth::Fraction(card.width_fraction))
+            .and_then(|item| {
+                self.workspace
+                    .add_card(item, self.workspace.cards().len(), false)
+            })
+            .map(|update| {
+                if automation {
+                    self.workspace.discard_widget_focus_request(card_id);
+                }
+                self.apply_viewport(update, true, DurableChange::None)
+            })
             .unwrap_or_else(|error| {
                 self.status = Some(TransientNotice::error(error.to_string()));
                 Task::none()
@@ -5885,4 +6032,4 @@ pub(in crate::app) fn test_model_channel() -> (ModelPublisher, TestModelRequests
 #[cfg(test)]
 pub(super) mod test_server;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

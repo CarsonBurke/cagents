@@ -91,7 +91,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 54;
+const SCHEMA_VERSION: u32 = 57;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -102,6 +102,10 @@ const COMMAND_RUNTIME_TABLES: &[&str] = &[
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
 const INTERNAL_CHANNELS_SCHEMA: u32 = 51;
 const SCOPE_RETIREMENTS_SCHEMA: u32 = 53;
+const AUTOMATION_PANES_SCHEMA: u32 = 55;
+const WORKSPACE_AGENT_VISIBILITY_SCHEMA: u32 = 56;
+const LIVE_AGENTS_SCHEMA: u32 = 57;
+pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -595,6 +599,11 @@ impl Registry {
     ) -> Result<crate::workspace_model::metadata::Reply, String> {
         use crate::workspace_model::metadata::{Query, Reply};
         let identity = self.identity()?;
+        let version = || -> Result<u32, String> {
+            self.db
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .map_err(|error| error.to_string())
+        };
         Ok(match query {
             Query::Identity => Reply::Identity(identity),
             Query::Projects => Reply::Projects {
@@ -603,11 +612,11 @@ impl Registry {
             },
             Query::Agents => Reply::Agents {
                 identity,
-                agents: self.agents(None)?,
+                agents: self.workspace_agents_for_schema(version()?)?,
             },
             Query::AgentLabels => Reply::AgentLabels {
                 identity,
-                labels: self.agent_labels()?,
+                labels: self.agent_labels_for_schema(version()?)?,
             },
             Query::Sequence => Reply::Sequence {
                 identity,
@@ -721,7 +730,7 @@ impl Registry {
                 Vec::new()
             },
             views: views::store::all_with_chat_successions(&self.db)?,
-            agents: self.agents(None)?,
+            agents: self.workspace_agents_for_schema(version)?,
             identity,
             sequence: sequence as u64,
             projects,
@@ -1846,6 +1855,28 @@ fn migrate_through(
     if version < 54 && target >= 54 {
         views::store::migrate_operation_tombstones(tx)?;
         schema::migration_checkpoint(54)?;
+    }
+    if version < AUTOMATION_PANES_SCHEMA && target >= AUTOMATION_PANES_SCHEMA {
+        tx.execute_batch(
+            "ALTER TABLE automation_firings ADD COLUMN auto_open INTEGER
+                 CHECK(auto_open IN (0,1));
+             CREATE TABLE automation_auto_panes (
+                 agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+                 hidden INTEGER NOT NULL CHECK(hidden IN (0,1))
+             ) STRICT;",
+        )
+        .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(AUTOMATION_PANES_SCHEMA)?;
+    }
+    if version < WORKSPACE_AGENT_VISIBILITY_SCHEMA && target >= WORKSPACE_AGENT_VISIBILITY_SCHEMA {
+        execution::migrate_workspace_agent_visibility(tx)?;
+        automations::migrate_detachment(tx)?;
+        schema::migration_checkpoint(WORKSPACE_AGENT_VISIBILITY_SCHEMA)?;
+    }
+    if version < LIVE_AGENTS_SCHEMA && target >= LIVE_AGENTS_SCHEMA {
+        execution::migrate_live_agents(tx)?;
+        browser_owners::migrate_live_agents(tx)?;
+        schema::migration_checkpoint(LIVE_AGENTS_SCHEMA)?;
     }
     Ok(())
 }
