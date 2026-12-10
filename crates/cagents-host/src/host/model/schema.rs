@@ -1542,7 +1542,9 @@ mod tests {
             // Schema 49 records the sequence of each active project close.
             // Schema 50 indexes the retained actor census by allocation and
             // boot. Schema 51 marks a channel internal. Schema 52 records
-            // the allocations a new local draft replaced.
+            // the allocations a new local draft replaced. Schemas 53 and 54
+            // track automatic panes and chat takeover. Schema 55 adds the
+            // live-agent view and ends browser ownership when a run archives.
             // Admit only those known objects here; every predecessor object
             // and the exact lifecycle outbox assertion stay intact.
             let retention_names = [
@@ -1589,6 +1591,12 @@ mod tests {
                 "browser_owners_keep_close",
                 "native_actor_ownerships_by_allocation",
                 "native_actor_ownerships_by_boot",
+                "automation_auto_panes",
+                "automation_detached_agents",
+                "automation_workspace_panes",
+                "agents_in_workspace",
+                "browser_owners_end_archived_agent",
+                "live_agents",
             ];
             for name in retention_names {
                 let index = inventory
@@ -1610,6 +1618,8 @@ mod tests {
                 "automation_run_attention",
                 "automation_precheck_history_cleanup",
                 "automation_retired_manual_requests",
+                "automation_auto_panes",
+                "automation_detached_agents",
                 "console_relaunches",
                 "session_channels",
                 "terminal_pane_bindings",
@@ -1646,7 +1656,15 @@ mod tests {
             let census_allocation = format!(", {CENSUS_ALLOCATION}");
             let census_boot = format!(", {CENSUS_BOOT}");
             for (table, added) in [
+                (
+                    "agents",
+                    ", workspace_visible INTEGER NOT NULL DEFAULT 1 CHECK(workspace_visible IN (0,1))",
+                ),
                 ("automation_firings", ", previous_firing TEXT"),
+                (
+                    "automation_firings",
+                    ", auto_open INTEGER CHECK(auto_open IN (0,1))",
+                ),
                 ("channels", ", checkout TEXT"),
                 ("channels", ", internal INTEGER NOT NULL DEFAULT 0"),
                 ("messages", ", delivery_claim BLOB"),
