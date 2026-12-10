@@ -197,46 +197,16 @@ mod tests {
     }
 
     #[test]
-    fn immutable_request_ledger_distinguishes_viewers_and_rerequests() {
-        let original = request();
-        let mut changed = original.clone();
-        changed.repository = "renamed".into();
-        assert_eq!(original.storage_key(), changed.storage_key());
-        changed.request = "another-request".into();
-        assert_ne!(original.storage_key(), changed.storage_key());
-        changed = original.clone();
-        changed.viewer = "another-viewer".into();
-        assert_ne!(original.storage_key(), changed.storage_key());
-        changed = original.clone();
-        changed.host = "github.example.com".into();
-        assert_ne!(original.storage_key(), changed.storage_key());
-    }
-
-    #[test]
-    fn malformed_review_authority_is_rejected_before_delivery() {
-        for host in [
-            "github.com/other",
-            "user@github.com",
-            "github.com?x=1",
-            "GITHUB.COM",
-        ] {
-            let mut invalid = request();
-            invalid.host = host.into();
-            assert!(invalid.validate().is_err(), "{host}");
-        }
-        let mut invalid = request();
-        invalid.owner = "..".into();
-        assert!(invalid.validate().is_err());
-        invalid = request();
-        invalid.viewer = "viewer\nnode".into();
-        assert!(invalid.validate().is_err());
-        let too_many = StampedRequests {
+    fn oversized_review_batch_is_rejected_before_delivery() {
+        let mut batch = StampedRequests {
             destination: crate::notifications::Destination {
                 application: crate::notifications::Application::Cagents,
                 window: "primary".into(),
             },
-            requests: vec![observed(request()); 51],
+            requests: vec![observed(request()); 50],
         };
-        assert!(too_many.validate().is_err());
+        batch.validate().unwrap();
+        batch.requests.push(observed(request()));
+        assert!(batch.validate().is_err());
     }
 }

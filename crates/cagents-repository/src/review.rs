@@ -198,3 +198,56 @@ impl Census {
         Ok(())
     }
 }
+
+#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+mod tests {
+    use super::*;
+
+    fn request() -> ReviewRequest {
+        ReviewRequest {
+            host: "github.com".into(),
+            port: None,
+            owner: "owner".into(),
+            repository: "repo".into(),
+            number: 51,
+            viewer: "viewer-node".into(),
+            request: "request-node".into(),
+        }
+    }
+
+    #[test]
+    fn immutable_request_ledger_distinguishes_viewers_and_rerequests() {
+        let original = request();
+        let mut changed = original.clone();
+        changed.repository = "renamed".into();
+        assert_eq!(original.storage_key(), changed.storage_key());
+        changed.request = "another-request".into();
+        assert_ne!(original.storage_key(), changed.storage_key());
+        changed = original.clone();
+        changed.viewer = "another-viewer".into();
+        assert_ne!(original.storage_key(), changed.storage_key());
+        changed = original.clone();
+        changed.host = "github.example.com".into();
+        assert_ne!(original.storage_key(), changed.storage_key());
+    }
+
+    #[test]
+    fn malformed_review_authority_is_rejected_before_delivery() {
+        for host in [
+            "github.com/other",
+            "user@github.com",
+            "github.com?x=1",
+            "GITHUB.COM",
+        ] {
+            let mut invalid = request();
+            invalid.host = host.into();
+            assert!(invalid.validate().is_err(), "{host}");
+        }
+        let mut invalid = request();
+        invalid.owner = "..".into();
+        assert!(invalid.validate().is_err());
+        invalid = request();
+        invalid.viewer = "viewer\nnode".into();
+        assert!(invalid.validate().is_err());
+    }
+}
