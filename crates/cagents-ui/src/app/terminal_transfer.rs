@@ -566,6 +566,7 @@ mod tests {
         use cosmic::iced::{Event, Rectangle, Size, keyboard::key, mouse};
 
         let mut app = super::super::tests::context_inspector_test_app(true);
+        app.refresh_ui.focused = true;
         let card = app.workspace.focused().unwrap();
         let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
             panic!("terminal fixture");
