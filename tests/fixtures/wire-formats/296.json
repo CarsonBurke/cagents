@@ -5234,6 +5234,25 @@
               ]
             ]
           }
+        ],
+        [
+          "AuthorMailbox",
+          {
+            "Struct": [
+              [
+                "message",
+                "Bytes"
+              ],
+              [
+                "state",
+                {
+                  "Option": {
+                    "Container": "cagents::agent_execution::mailbox::State"
+                  }
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
@@ -10827,7 +10846,7 @@
         [
           "revision",
           {
-            "Container": "cagents::fs_safety::FileRevision"
+            "Container": "cagents_os::fs_safety::FileRevision"
           }
         ],
         [
@@ -11349,26 +11368,6 @@
               ]
             ]
           }
-        ]
-      ]
-    },
-    "cagents::fs_safety::FileRevision": {
-      "Struct": [
-        [
-          "device",
-          "U64"
-        ],
-        [
-          "inode",
-          "U64"
-        ],
-        [
-          "changed_seconds",
-          "I64"
-        ],
-        [
-          "changed_nanoseconds",
-          "I64"
         ]
       ]
     },
@@ -21056,6 +21055,26 @@
               "Container": "cagents::worktree_content::Blocker"
             }
           }
+        ]
+      ]
+    },
+    "cagents_os::fs_safety::FileRevision": {
+      "Struct": [
+        [
+          "device",
+          "U64"
+        ],
+        [
+          "inode",
+          "U64"
+        ],
+        [
+          "changed_seconds",
+          "I64"
+        ],
+        [
+          "changed_nanoseconds",
+          "I64"
         ]
       ]
     },

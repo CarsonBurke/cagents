@@ -1883,6 +1883,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Err(error) => tracing::warn!(%error, "candidates are unavailable"),
         }
     }
+    if !recovery_only && !workspace_reopening(&host) {
+        candidates::repair_pending_feedback(&host);
+    }
     let mut permission_reviewer = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2056,6 +2059,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     .startup_recovery()
                     .is_none()
             {
+                candidates::repair_pending_feedback(&host);
                 automation_broker = automations::start(&host)
                     .inspect_err(
                         |error| tracing::warn!(%error, "scheduled automations are unavailable"),
