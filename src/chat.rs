@@ -5609,6 +5609,14 @@ pub enum Event {
     /// What the provider will now run by itself, replacing what it would
     /// before; see [`Snapshot::schedule`].
     Schedule(Schedule),
+    /// Append bytes to a running tool's input in the daemon's transcript store.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    ToolInputDelta {
+        id: String,
+        offset: usize,
+        delta: String,
+    },
 }
 
 #[cfg(feature = "host")]

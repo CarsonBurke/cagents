@@ -409,10 +409,11 @@ fn valid_stream_delta_overflow_keeps_unknown_indices_and_next_text_usable() {
                 } else {
                     assert!(step.events.iter().any(|event| match event {
                         Event::TextDelta { delta, .. } => delta == payload,
-                        Event::Item(Item {
-                            content: ItemContent::Tool { input, .. },
-                            ..
-                        }) => input == payload,
+                        Event::ToolInputDelta {
+                            id,
+                            offset: 0,
+                            delta,
+                        } => id == "tool" && delta == payload,
                         _ => false,
                     }));
                 }

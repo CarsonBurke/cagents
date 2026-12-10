@@ -82,7 +82,7 @@ impl Store {
     pub(in crate::chat::runtime) fn unread(&mut self, again: &[String]) -> Result<Unread, String> {
         let started = std::time::Instant::now();
         // Streamed prose waits for its next part before it is stored.
-        self.flush_text().map_err(|error| error.to_string())?;
+        self.flush_append().map_err(|error| error.to_string())?;
         let mut budget = READ_BYTES;
         let mut remaining = HashSet::new();
         let unread = self
