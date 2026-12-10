@@ -148,8 +148,8 @@ impl BackgroundProbes {
             .await
     }
 
-    /// Close admission and signal owned groups without waiting on workers or
-    /// filesystem operations. Groups retain sole custody of their leader.
+    /// Close admission, waiting for an in-progress spawn to register before
+    /// signaling its group. The group owner still reaps the leader.
     pub fn shutdown(&self) {
         let mut state = self.lock();
         state.closed = true;
@@ -188,7 +188,12 @@ async fn wait_for_routing(cache: &Cache, key: &Arc<str>) {
 struct State {
     closed: bool,
     groups: BTreeSet<i32>,
+    #[cfg(test)]
+    after_spawn: Option<AfterSpawn>,
 }
+
+#[cfg(test)]
+type AfterSpawn = Box<dyn FnOnce(&mut Child) + Send>;
 
 #[derive(Clone, Default)]
 pub(super) struct Processes(Arc<Mutex<State>>);
@@ -206,21 +211,25 @@ impl Processes {
         }
     }
 
-    pub(super) fn check_open(&self) -> io::Result<()> {
-        if self.lock().closed {
-            Err(io::Error::from(io::ErrorKind::Interrupted))
-        } else {
-            Ok(())
-        }
-    }
-
-    pub(super) fn register(&self, id: i32) -> io::Result<()> {
+    pub(super) fn spawn(&self, command: &mut Command) -> io::Result<Child> {
+        // Shutdown must either refuse this spawn or see its entire group.
         let mut state = self.lock();
         if state.closed {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        state.groups.insert(id);
-        Ok(())
+        let child = command.spawn()?;
+        #[cfg(test)]
+        let child = {
+            let mut child = child;
+            if let Some(hook) = state.after_spawn.take() {
+                hook(&mut child);
+            }
+            child
+        };
+        if let Some(id) = child.id().and_then(|id| i32::try_from(id).ok()) {
+            state.groups.insert(id);
+        }
+        Ok(child)
     }
 
     pub(super) fn kill(&self, id: i32) {
@@ -271,19 +280,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_shutdown_stops_the_provider_group_and_closes_admission() {
+    async fn daemon_shutdown_waits_for_spawn_registration_and_kills_the_group() {
         let probes = BackgroundProbes::default();
         let active = probes.start().unwrap();
-        let mut group = PROCESSES
-            .scope(active.processes.clone(), Group::spawn(waiting_command()))
-            .await
-            .unwrap();
-        let mut stdout = BufReader::new(group.stdout().unwrap());
+        let (spawned, stdout) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        active.processes.lock().after_spawn = Some(Box::new(move |child| {
+            if let Some(stdout) = child.stdout.take()
+                && spawned.send(stdout).is_ok()
+            {
+                let _ = paused.recv();
+            }
+        }));
+        let spawning = tokio::spawn(
+            PROCESSES.scope(active.processes.clone(), Group::spawn(waiting_command())),
+        );
+        let mut stdout = BufReader::new(
+            tokio::time::timeout(Duration::from_secs(5), stdout)
+                .await
+                .expect("the provider spawned")
+                .unwrap(),
+        );
         let mut line = String::new();
-        stdout.read_line(&mut line).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+            .await
+            .expect("the provider forked a helper")
+            .unwrap();
         assert_eq!(line, "ready\n");
 
-        probes.shutdown();
+        let shutdown = tokio::task::spawn_blocking({
+            let probes = probes.clone();
+            move || probes.shutdown()
+        });
+        // Only shutdown takes this lock while spawn is paused. It holds
+        // the lock until it can close the process registry.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while probes.state.try_lock().is_ok() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("shutdown reached the paused spawn");
+        resume.send(()).unwrap();
+        shutdown.await.unwrap();
+        let mut group = spawning.await.unwrap().unwrap();
         line.clear();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
@@ -294,13 +334,21 @@ mod tests {
             "a descendant retained the provider's pipe after shutdown"
         );
         group.kill();
-        assert_eq!(group.wait().await.unwrap().signal(), Some(libc::SIGKILL));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), group.wait())
+                .await
+                .expect("the provider stopped")
+                .unwrap()
+                .signal(),
+            Some(libc::SIGKILL)
+        );
         assert!(
             PROCESSES
                 .scope(active.processes.clone(), Group::spawn(waiting_command()))
                 .await
                 .is_err()
         );
+        drop(active);
         assert!(probes.start().is_none());
     }
 

@@ -1427,9 +1427,11 @@ impl Group {
                     super::login_activity::Launch::for_inheriting_command(command.as_std(), kind)
                 });
                 #[cfg(feature = "host")]
-                if let Some(background) = &background {
-                    background.check_open().map_err(|error| error.to_string())?;
-                }
+                let spawned = match &background {
+                    Some(background) => background.spawn(&mut command),
+                    None => command.spawn(),
+                };
+                #[cfg(not(feature = "host"))]
                 let spawned = command.spawn();
                 drop(account_lease);
                 let spawned = spawned.map(|child| {
@@ -1445,13 +1447,6 @@ impl Group {
                         #[cfg(feature = "host")]
                         background,
                     }
-                });
-                #[cfg(feature = "host")]
-                let spawned = spawned.and_then(|group| {
-                    if let (Some(background), Some(id)) = (&group.background, group.id) {
-                        background.register(id)?;
-                    }
-                    Ok(group)
                 });
                 let spawned = spawned.map(|mut group| {
                     group.activity = launch.and_then(|launch| launch.started(group.child.id()?));
