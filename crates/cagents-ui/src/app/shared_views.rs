@@ -6074,6 +6074,10 @@ impl Cagents {
             {
                 continue;
             }
+            if self.hidden_automation_pane(id, view, listed) {
+                self.detach_automation_pane(id);
+                continue;
+            }
             // A refused new terminal says so in its pane until it is
             // retried or closed; no view was ever asked to list it.
             if self.awaits_first_publication(id, view)
@@ -6476,14 +6480,19 @@ impl Cagents {
                     let reported = self.reported_title_save.cards.contains(&pane.id);
                     // Writing a card copies it while a save still holds it,
                     // so only a card the view changes is written.
-                    let changed = self.card_state(pane.id).is_some_and(|current| {
-                        (!reported && !keep_live && current.title != pane.title)
-                            || !keep_live && current.width_fraction != pane.width_fraction
-                            || (!keeps_chat_start && current.kind != *kind)
-                    });
+                    let (title, changed) =
+                        self.card_state(pane.id).map_or((None, false), |current| {
+                            let title = (!reported && !keep_live && current.title != pane.title)
+                                .then(|| self.canonical_pane_title(pane))
+                                .filter(|title| current.title != *title);
+                            let changed = title.is_some()
+                                || !keep_live && current.width_fraction != pane.width_fraction
+                                || (!keeps_chat_start && current.kind != *kind);
+                            (title, changed)
+                        });
                     if changed && let Some(current) = self.card_state_mut(pane.id) {
-                        if !reported && !keep_live {
-                            current.title = pane.title.clone();
+                        if let Some(title) = title {
+                            current.title = title.to_owned();
                         }
                         if !keep_live {
                             current.width_fraction = pane.width_fraction;
@@ -6525,7 +6534,7 @@ impl Cagents {
                     let card = CardState {
                         id: pane.id,
                         generation: self.durable.generation,
-                        title: pane.title.clone(),
+                        title: self.canonical_pane_title(pane).to_owned(),
                         width_fraction: pane.width_fraction,
                         existence: Existence::Open,
                         kind: pane.kind.clone(),
@@ -6644,7 +6653,7 @@ impl Cagents {
             // The strip's one edit also takes out every pane detached so far.
             let detached = std::mem::take(&mut self.shared_views.strip_detached);
             let strip = strip.into_iter().map(Cow::into_owned).collect::<Vec<_>>();
-            self.project_shared_strip(&strip, &visible, &detached);
+            self.project_shared_strip(&strip, &visible, &detached, None);
             if !detached.is_empty() {
                 self.settle_focus();
             }
@@ -6776,6 +6785,11 @@ impl Cagents {
         );
         let task = match &pane.kind {
             CardKind::Chat(session) => {
+                if self.durable.kept_chat_drafts.contains_key(&pane.id)
+                    && self.is_automation_agent_card(pane.id)
+                {
+                    self.reclaim_kept_draft_for_actor(pane.id);
+                }
                 return self.attach_shared_chat(pane.id, session.clone());
             }
             CardKind::Repository(view) => self.attach_repository_pane(pane.id, view.clone()),
@@ -6882,6 +6896,114 @@ impl Cagents {
         )
     }
 
+    /// The host can withdraw an automatically published pane for a later
+    /// headless firing without retiring its reusable agent. Only committed
+    /// membership and the same live agent authorize detaching the local copy.
+    fn hidden_automation_pane(&self, id: CardId, view: &View, listed: &HashSet<CardId>) -> bool {
+        !listed.contains(&id)
+            && self.shared_views.attached.contains(&id)
+            && !view.retired.contains(&id)
+            && self
+                .workspace_model
+                .views
+                .iter()
+                .any(|canonical| canonical.scope == view.scope)
+            && self.workspace_model.agents.iter().any(|agent| {
+                agent.placement == view.scope && self.matches_live_automation_pane(id, agent)
+            })
+    }
+
+    /// A channel can disappear while a reusable automation is still bound to
+    /// it. The actor remains available for the daemon to rehome at its next run.
+    pub(super) fn withdrawn_channel_automation_panes(
+        &self,
+        channel: ChannelId,
+        model: &crate::workspace_model::WorkspaceModel,
+    ) -> Vec<CardId> {
+        let Some(local) = self.durable.channels.iter().find(|row| row.id == channel) else {
+            return Vec::new();
+        };
+        local
+            .cards
+            .iter()
+            .copied()
+            .filter(|&card| {
+                model
+                    .agents
+                    .iter()
+                    .any(|agent| self.matches_live_automation_pane(card, agent))
+            })
+            .collect()
+    }
+
+    pub(super) fn detach_withdrawn_channel_automation_panes(
+        &mut self,
+        channel: ChannelId,
+        panes: &[CardId],
+    ) {
+        if panes.is_empty() {
+            return;
+        }
+        for &pane in panes {
+            self.detach_automation_pane(pane);
+            // Channel retirement selects a new strip. A pane rehomed by
+            // this same snapshot must not be detached from that strip later.
+            self.shared_views.strip_detached.remove(&pane);
+        }
+        if let Some(local) = Arc::make_mut(&mut self.durable)
+            .channels
+            .iter_mut()
+            .find(|row| row.id == channel)
+        {
+            local.cards.retain(|card| !panes.contains(card));
+        }
+    }
+
+    fn matches_live_automation_pane(
+        &self,
+        id: CardId,
+        agent: &crate::agent_execution::Agent,
+    ) -> bool {
+        use crate::agent_execution::{HostedSession, Origin};
+
+        agent.id.as_uuid() == id.as_uuid()
+            && !agent.closed
+            && matches!(agent.origin, Origin::Automation { .. })
+            && !self.shared_views.closed.contains(&id)
+            && self.card_state(id).is_some_and(|card| {
+                card.existence.is_open()
+                    && match &card.kind {
+                        CardKind::Chat(current) => {
+                            current.proof.as_ref().is_some_and(|proof| proof.is_complete())
+                                && matches!(&agent.session, Some(HostedSession::Chat(session))
+                                    if crate::agent_execution::same_chat_process(current, session))
+                        }
+                        CardKind::Terminal(current) => {
+                            current.continuity.live_proof().is_some_and(|proof| proof.is_complete())
+                                && (agent.console.as_ref().is_some_and(|session| {
+                                    crate::agent_execution::same_terminal_process(current, session)
+                                }) || matches!(&agent.session, Some(HostedSession::Terminal(session))
+                                    if crate::agent_execution::same_terminal_process(current, session)))
+                        }
+                        _ => false,
+                    }
+            })
+    }
+
+    /// Detaches a presentation without leaving a close that would forbid
+    /// reopening the same actor in a future visible run.
+    fn detach_automation_pane(&mut self, id: CardId) {
+        self.keep_unsent_on_automation_hide(id);
+        self.detach_shared_pane(id);
+        self.shared_views.attached.remove(&id);
+        self.shared_views.retained.remove(&id);
+        let durable = Arc::make_mut(&mut self.durable);
+        durable.cards.retain(|card| card.id != id);
+        durable.card_scopes.remove(&id);
+        durable.worktree_focus.retain(|_, focused| *focused != id);
+        self.worktree_owners.remove(&id);
+    }
+
     /// Whether a pane missing from its shared view should close here. Only a
     /// recorded removal says someone closed it. The automatic panes below have
     /// no actor and no work; a view that gained content simply replaces them.
@@ -6942,7 +7064,10 @@ impl Cagents {
     /// Refresh presentation after an exact managed owner changes on first model
     /// sync. The existing runtime remains attached; no snapshot of the old strip
     /// may publish the pane back into its stale original channel.
-    pub(super) fn refresh_managed_display_strip(&mut self) -> Task<Message> {
+    pub(super) fn refresh_managed_display_strip(
+        &mut self,
+        background_automation: Option<CardId>,
+    ) -> Task<Message> {
         let scope = self.durable.active_channel.map(Scope::Channel).or_else(|| {
             self.active_workspace
                 .as_deref()
@@ -6954,7 +7079,7 @@ impl Cagents {
         let panes = self.local_view_panes(&scope);
         let visible = self.local_view_cards(&scope);
         let viewport = self.workspace.capture_viewport_anchor();
-        self.project_shared_strip(&panes, &visible, &HashSet::new());
+        self.project_shared_strip(&panes, &visible, &HashSet::new(), background_automation);
         self.finish_shared_viewport_projection(viewport)
     }
 
@@ -6978,6 +7103,28 @@ impl Cagents {
         Task::batch([viewport, self.lifecycle_sweep()])
     }
 
+    fn is_automation_agent_card(&self, card: CardId) -> bool {
+        self.workspace_model.agents.iter().any(|agent| {
+            agent.id.as_uuid() == card.as_uuid()
+                && matches!(
+                    agent.origin,
+                    crate::agent_execution::Origin::Automation { .. }
+                )
+        })
+    }
+
+    /// An older daemon may have published a name consisting only of bidi
+    /// marks. Use a visible title both in the saved card and when mounting it.
+    fn canonical_pane_title<'a>(&self, pane: &'a Pane) -> &'a str {
+        if crate::names::normalize_card_name(&pane.title).is_none()
+            && self.is_automation_agent_card(pane.id)
+        {
+            "Automation"
+        } else {
+            &pane.title
+        }
+    }
+
     /// Mirrors `panes` into the strip without moving the view: the caller
     /// captured a [`crate::workspace::ViewportAnchor`] first and restores it
     /// with [`Self::finish_shared_viewport_projection`] once the batch ends.
@@ -6991,6 +7138,7 @@ impl Cagents {
         panes: &[Pane],
         visible: &[CardId],
         detached: &HashSet<CardId>,
+        background_automation: Option<CardId>,
     ) {
         let mut visible = visible.iter().copied().collect::<HashSet<_>>();
         // A pane the user is closing here stays until that close finishes,
@@ -7062,6 +7210,19 @@ impl Cagents {
                         }),
                         CardWidth::Fraction(pane.width_fraction),
                     )
+                    .or_else(|error| {
+                        if error == crate::workspace::WorkspaceError::EmptyAccessibleName
+                            && self.is_automation_agent_card(pane.id)
+                        {
+                            WorkspaceCard::new(
+                                pane.id,
+                                "Automation",
+                                CardWidth::Fraction(pane.width_fraction),
+                            )
+                        } else {
+                            Err(error)
+                        }
+                    })
                     .ok()
                 }
             };
@@ -7078,7 +7239,16 @@ impl Cagents {
                 })
                 .cloned(),
         );
+        let previous_focus = self.workspace.focused();
         let _ = self.workspace.arrange(cards);
+        if let Some(card) = self.workspace.focused()
+            && previous_focus != Some(card)
+            && (background_automation == Some(card) || self.is_automation_agent_card(card))
+        {
+            // An arriving automation can replace an untouched composer.
+            // The selection follows the strip, while the keyboard stays put.
+            self.workspace.discard_widget_focus_request(card);
+        }
     }
 }
 

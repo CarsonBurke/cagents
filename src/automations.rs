@@ -381,8 +381,8 @@ pub struct Precheck {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
-    #[default]
     Headless,
+    #[default]
     Headfull,
 }
 
@@ -396,7 +396,7 @@ pub struct Definition {
     pub session_mode: SessionMode,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
-    /// Saved definitions without a mode have the historical headless behavior.
+    /// Saved definitions without a mode appear in the workspace by default.
     #[serde(
         default = "visibility_wire::saved_default",
         skip_serializing_if = "Option::is_none"
@@ -426,12 +426,12 @@ impl Definition {
     /// Cheap structural checks shared by clients. The daemon separately checks
     /// cron/timezone semantics, account authority and canonical target identity.
     pub fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty()
-            || self.name.len() > MAX_NAME_BYTES
+        if self.name.len() > MAX_NAME_BYTES
             || self.name.chars().any(char::is_control)
+            || crate::names::normalize_card_name(&self.name).is_none()
         {
             return Err(format!(
-                "An automation name must contain 1–{MAX_NAME_BYTES} bytes without control characters"
+                "Use an automation name with visible text, up to {MAX_NAME_BYTES} bytes, without control characters"
             ));
         }
         agent_execution::Submit {

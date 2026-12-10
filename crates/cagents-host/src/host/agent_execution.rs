@@ -1039,6 +1039,11 @@ fn dispatch_accepted_with_directory(
     {
         return Ok(());
     }
+    if matches!(accepted.agent.origin, Origin::Automation { .. }) {
+        // Acceptance can hide an earlier automatic pane. Send that view
+        // revision before the worker can deliver a prompt to the reused actor.
+        announce(host, &registry);
+    }
     let worker = Arc::clone(host);
     let run = accepted.run.id;
     std::thread::Builder::new()

@@ -46,7 +46,9 @@ pub(super) fn install(db: &Connection) -> Result<(), String> {
                 OLD.channel,OLD.repository,OLD.worktree,OLD.revision,NULL)
             ON CONFLICT(scope_key) DO UPDATE SET after_revision=NULL;
         END;
-        CREATE TEMP TRIGGER execution_pane_delete AFTER DELETE ON main.panes BEGIN
+        CREATE TEMP TRIGGER execution_pane_delete AFTER DELETE ON main.panes
+        WHEN NOT EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=OLD.id AND hidden=1)
+        BEGIN
             INSERT OR IGNORE INTO execution_closed_changes VALUES(OLD.id);
         END;
         CREATE TEMP TRIGGER execution_agent_insert AFTER INSERT ON main.agents BEGIN

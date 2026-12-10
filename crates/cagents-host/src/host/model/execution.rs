@@ -2,8 +2,8 @@
 
 mod admission;
 
-pub(super) use admission::limit_reached;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
+pub(super) use admission::{limit_reached, rehome_automation_agent};
 
 use super::{Registry, repository_key};
 use crate::{
@@ -9007,52 +9007,44 @@ mod tests {
     }
 
     #[test]
-    fn child_and_automation_keep_64_open_conversation_limit_after_completion() {
-        for automated in [false, true] {
-            let (mut registry, _directory, mut request) = fixture();
-            let origin = if automated {
-                Origin::Automation {
-                    id: uuid::Uuid::new_v4(),
-                }
-            } else {
-                capacity_child_origin(&mut registry)
-            };
-            let mut last = None;
-            for index in 0..MAX_CHILDREN {
-                request.idempotency_key = format!("delegated-{index}");
-                let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
-                finish_capacity_run(&mut registry, &accepted);
-                last = Some(accepted.agent.id);
-            }
-            let retry = registry.submit_agent(&origin, &request, 40).unwrap();
-            assert!(!retry.created);
-            assert_eq!(Some(retry.agent.id), last);
-            let before = registry.model().unwrap();
-            request.idempotency_key = "delegated-over-limit".into();
-            assert!(
-                registry
-                    .submit_agent(&origin, &request, 41)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("child limit")
-            );
-            assert_eq!(registry.agents(Some(&origin)).unwrap().len(), MAX_CHILDREN);
-            assert_eq!(registry.model().unwrap(), before);
-            assert!(
-                registry
-                    .agents(Some(&origin))
-                    .unwrap()
-                    .iter()
-                    .all(|agent| !agent.closed)
-            );
-            // A full delegated scope does not consume the user's open quota.
-            assert!(
-                registry
-                    .submit_agent(&Origin::User, &request, 42)
-                    .unwrap()
-                    .created
-            );
+    fn child_keeps_64_open_conversation_limit_after_completion() {
+        let (mut registry, _directory, mut request) = fixture();
+        let origin = capacity_child_origin(&mut registry);
+        let mut last = None;
+        for index in 0..MAX_CHILDREN {
+            request.idempotency_key = format!("delegated-{index}");
+            let accepted = registry.submit_agent(&origin, &request, 10).unwrap();
+            finish_capacity_run(&mut registry, &accepted);
+            last = Some(accepted.agent.id);
         }
+        let retry = registry.submit_agent(&origin, &request, 40).unwrap();
+        assert!(!retry.created);
+        assert_eq!(Some(retry.agent.id), last);
+        let before = registry.model().unwrap();
+        request.idempotency_key = "delegated-over-limit".into();
+        assert!(
+            registry
+                .submit_agent(&origin, &request, 41)
+                .unwrap_err()
+                .to_string()
+                .contains("child limit")
+        );
+        assert_eq!(registry.agents(Some(&origin)).unwrap().len(), MAX_CHILDREN);
+        assert_eq!(registry.model().unwrap(), before);
+        assert!(
+            registry
+                .agents(Some(&origin))
+                .unwrap()
+                .iter()
+                .all(|agent| !agent.closed)
+        );
+        // A full delegated scope does not consume the user's open quota.
+        assert!(
+            registry
+                .submit_agent(&Origin::User, &request, 42)
+                .unwrap()
+                .created
+        );
     }
 
     #[test]

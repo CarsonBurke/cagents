@@ -208,6 +208,7 @@ pub(super) fn insert_or_coalesce(
     tx: &Transaction<'_>,
     firing: &mut Firing,
     key: &str,
+    auto_open: bool,
 ) -> Result<(), String> {
     let latest: Option<String> = tx
         .query_row(
@@ -220,7 +221,7 @@ pub(super) fn insert_or_coalesce(
     if measured_skip(tx, firing)? {
         firing.skipped_occurrences = Some(summary(firing)?);
     }
-    insert_firing(tx, firing, key)?;
+    insert_firing(tx, firing, key, Some(auto_open))?;
     if let Some(raw) = latest {
         let mut previous: Firing = decode(&raw)?;
         if merge(tx, &mut previous, firing)? {

@@ -3,6 +3,7 @@
 use super::*;
 use crate::terminal_ipc::named::{
     AccountsHistory, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply,
+    AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup,
     AutomationWithVisibility, AutomationWithVisibilityReply, CandidateList, CandidateRevision,
     ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply,
     ChatPendingRequests, ChatPendingRequestsReply, NamedEnvelope, Operation, PendingRequestLine,
@@ -217,34 +218,65 @@ fn dispatch(
             if let Some(definition) = operation.definition_mut() {
                 definition.visibility = visibility;
             }
-            let outcome = process_wire_request(
+            let (response, extras) =
+                automation_response(host, client_id, stream, authority, operation)?;
+            reply::<AutomationWithVisibility>(
+                frame,
+                proof,
+                AutomationWithVisibilityReply(response),
+                extras,
+            )
+        }
+        Some(AutomationRunDetail::CAPABILITY) => {
+            let AutomationRunDetail { authority, lookup } = payload(frame)?;
+            let operation = match lookup {
+                AutomationRunLookup::Firing(id) => crate::automations::Request::ShowFiring { id },
+                AutomationRunLookup::Run(run) => crate::automations::Request::ShowRun { run },
+            };
+            let (response, extras) =
+                automation_response(host, client_id, stream, authority, operation)?;
+            let crate::automations::Response::Detail(detail) = response else {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::Internal,
+                    "automation run detail request returned an unexpected reply",
+                    false,
+                ));
+            };
+            reply::<AutomationRunDetail>(frame, proof, AutomationRunDetailReply(detail), extras)
+        }
+        Some(AutomationOpenPane::CAPABILITY) => {
+            let AutomationOpenPane {
+                authority,
+                agent,
+                source,
+            } = payload(frame)?;
+            if authority.token().is_some() {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::PermissionDenied,
+                    "An agent cannot open an automation pane on the user's behalf",
+                    false,
+                ));
+            }
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            admit_shared_request(
                 host,
                 client_id,
-                ClientRequest::Automation {
-                    authority,
-                    operation,
+                &ClientRequest::EditWorkspaceModel {
+                    edit: crate::workspace_model::ModelEdit::AgentsChanged,
                 },
-                Some(stream),
-                None,
-            );
-            // Match baseline automation requests that can release retained work.
-            crate::daemon::wake();
-            let (response, extras, _) = outcome.map_err(WireFailure::reply)?;
-            match response {
-                crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Automation(
-                    response,
-                )) => reply::<AutomationWithVisibility>(
-                    frame,
-                    proof,
-                    AutomationWithVisibilityReply(response),
-                    extras,
-                ),
-                _ => Err(ProtocolError::new(
-                    ProtocolErrorCode::Internal,
-                    "automation visibility request returned an unexpected reply",
-                    false,
-                )),
-            }
+            )?;
+            let registry = super::super::agent_execution::registry(host)
+                .map_err(super::super::automations::service::Error::from)
+                .map_err(super::super::automations::service::Error::into_protocol)?;
+            let pane = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .open_automation_pane(agent, &source)
+                .map_err(super::super::automations::service::Error::from)
+                .map_err(super::super::automations::service::Error::into_protocol)?;
+            super::super::agent_execution::announce(host, &registry);
+            reply::<AutomationOpenPane>(frame, proof, pane, Vec::new())
         }
         Some(WorkspaceSequence::CAPABILITY) => {
             frame.decode_payload::<WorkspaceSequence>().map_err(|_| {
@@ -583,6 +615,38 @@ fn dispatch(
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
             "this connection did not negotiate the requested named operation",
+            false,
+        )),
+    }
+}
+
+fn automation_response(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    authority: crate::agent_execution::Authority,
+    operation: crate::automations::Request,
+) -> Result<(crate::automations::Response, Vec<ServerMessage>), ProtocolError> {
+    let outcome = process_wire_request(
+        host,
+        client_id,
+        ClientRequest::Automation {
+            authority,
+            operation,
+        },
+        Some(stream),
+        None,
+    );
+    // Match baseline automation requests that can release retained work.
+    crate::daemon::wake();
+    let (response, extras, _) = outcome.map_err(WireFailure::reply)?;
+    match response {
+        crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Automation(response)) => {
+            Ok((response, extras))
+        }
+        _ => Err(ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            "automation request returned an unexpected reply",
             false,
         )),
     }

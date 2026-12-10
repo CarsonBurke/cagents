@@ -239,7 +239,10 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     for step in (target + 1..=version).rev() {
         match step {
             53 => tx
-                .execute_batch("ALTER TABLE automation_firings DROP COLUMN auto_open;")
+                .execute_batch(
+                    "DROP TABLE automation_auto_panes;
+                     ALTER TABLE automation_firings DROP COLUMN auto_open;",
+                )
                 .map_err(|error| error.to_string())?,
             52 => tx
                 .execute_batch("DROP TABLE local_pane_chat_replacements;")

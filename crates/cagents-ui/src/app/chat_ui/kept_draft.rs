@@ -192,6 +192,24 @@ impl Cagents {
         self.record_kept_draft(card, draft)
     }
 
+    /// A visibility change can remove the pane while the automation keeps
+    /// its actor. Save the window's unfinished work for the same CardId.
+    pub(in crate::app) fn keep_unsent_on_automation_hide(&mut self, card: CardId) {
+        self.checkpoint_card_recovered_prompts(card);
+        let draft = self.draft_to_keep(card, None);
+        self.forget_saved_chat_draft(card);
+        self.chat_ui.held_for_start.remove(&card);
+        self.chat_ui.held_for_update.remove(&card);
+        self.chat_ui.waiting.remove(&card);
+        self.chat_ui.restored_queues.remove(&card);
+        self.chat_ui.restored_draft_queues.remove(&card);
+        if self.record_kept_draft(card, draft) {
+            self.report_notice(TransientNotice::success(
+                "Unsent chat work was saved. Open the automation agent again to recover it.",
+            ));
+        }
+    }
+
     fn record_kept_draft(&mut self, card: CardId, mut draft: KeptChatDraft) -> bool {
         if !draft.has_saved_data() {
             if self.durable.kept_chat_drafts.contains_key(&card) {

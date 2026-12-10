@@ -28,8 +28,12 @@ struct BaselineSummary {
     active_firing: Option<Uuid>,
     last_state: Option<FiringState>,
     blocked: Option<String>,
-    #[serde(skip)]
+    #[serde(skip, default = "baseline_visibility")]
     visibility: Visibility,
+}
+
+fn baseline_visibility() -> Visibility {
+    Visibility::Headless
 }
 
 impl Serialize for Definition {
@@ -73,5 +77,5 @@ impl<'de> Deserialize<'de> for Summary {
 }
 
 pub(super) fn saved_default() -> Option<Visibility> {
-    Some(Visibility::Headless)
+    Some(Visibility::default())
 }

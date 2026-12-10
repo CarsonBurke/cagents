@@ -416,7 +416,7 @@ fn skips_from_before_groups_collapse_so_the_waiting_run_stays_on_the_first_page(
         row.skipped_occurrences = None;
         row.created_ms = occurrence.due_ms;
         row.finished_ms = Some(occurrence.due_ms);
-        insert_firing(&tx, &row, &format!("scheduled:{index}")).unwrap();
+        insert_firing(&tx, &row, &format!("scheduled:{index}"), None).unwrap();
     }
     tx.commit().unwrap();
     assert_eq!(history_count(&registry, automation.id), 861);
@@ -1426,7 +1426,7 @@ fn scoped_history_prune_work_does_not_grow_with_unrelated_inventory() {
                 diagnostic: None,
                 skipped_occurrences: None,
             };
-            insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger)).unwrap();
+            insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger), None).unwrap();
         }
         automation.id
     }

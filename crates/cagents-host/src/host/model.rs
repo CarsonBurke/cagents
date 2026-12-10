@@ -1839,8 +1839,12 @@ fn migrate_through(
     }
     if version < 53 && target >= 53 {
         tx.execute_batch(
-            "ALTER TABLE automation_firings ADD COLUMN auto_open INTEGER NOT NULL DEFAULT 0
-                 CHECK(auto_open IN (0,1));",
+            "ALTER TABLE automation_firings ADD COLUMN auto_open INTEGER
+                 CHECK(auto_open IN (0,1));
+             CREATE TABLE automation_auto_panes (
+                 agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+                 hidden INTEGER NOT NULL CHECK(hidden IN (0,1))
+             ) STRICT;",
         )
         .map_err(|error| error.to_string())?;
         schema::migration_checkpoint(53)?;

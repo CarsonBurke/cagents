@@ -264,9 +264,10 @@ impl Registry {
                 // Persist the resolved account for this accepted launch while
                 // keeping the caller's original request as its retry key.
                 let spec = selection.spec.unwrap_or(spec);
-                // Fanout bounds delegated work, not the user's retained
-                // conversations. Every origin still pays the run limits below.
-                if !matches!(origin, Origin::User) {
+                // Child and browser callers own a bounded pool of open
+                // agents. Automations retain completed panes independently
+                // of the live run budget shared with other callers.
+                if matches!(origin, Origin::Child { .. } | Origin::Browser) {
                     let children: usize = tx
                         .query_row(
                             "SELECT count(*) FROM agents WHERE origin = ?1 AND closed = 0",
@@ -302,26 +303,7 @@ impl Registry {
                 }
                 // Work placed in a worktree goes to its checkout's channel, made
                 // in this transaction so a refused submission leaves none.
-                let placed = match &spec.target.placement {
-                    Some(Placement::Worktree {
-                        repository: owner,
-                        path,
-                    }) => worktree_channel(tx, owner, path, &spec.target.repository)?
-                        .map(Placement::Channel),
-                    placement => placement.clone(),
-                };
-                let placement = match placed {
-                    Some(placement) => {
-                        require_placement(tx, &placement, &spec.target.repository)?;
-                        placement
-                    }
-                    None => Placement::Channel(prompt_channel(
-                        tx,
-                        &spec.target.repository,
-                        &request.prompt,
-                        spec,
-                    )?),
-                };
+                let placement = place_new_agent(tx, spec, &request.prompt)?;
                 let mut spec = spec.clone();
                 if matches!(spec.target.placement, Some(Placement::Worktree { .. })) {
                     spec.target.placement = Some(placement.clone());
@@ -351,7 +333,8 @@ impl Registry {
         // by the interrupted run, and a queued run adds no slot.
         if acknowledge_interrupted.is_none()
             && !behind
-            && let Some(refusal) = concurrency_refusal(tx, &origin_json, limits)?
+            && let Some(refusal) =
+                concurrency_refusal(tx, &origin_json, caller_run_limits(origin, limits))?
         {
             return Err(AcceptanceError::LimitReached(refusal));
         }
@@ -539,7 +522,14 @@ pub(in crate::host::model) fn limit_reached(
     origin: &Origin,
     limits: Limits,
 ) -> Result<bool, String> {
-    Ok(concurrency_refusal(db, &encode(origin)?, limits)?.is_some())
+    Ok(concurrency_refusal(db, &encode(origin)?, caller_run_limits(origin, limits))?.is_some())
+}
+
+fn caller_run_limits(origin: &Origin, mut limits: Limits) -> Limits {
+    if matches!(origin, Origin::Automation { .. }) {
+        limits.per_caller = limits.per_caller.min(MAX_CHILDREN);
+    }
+    limits
 }
 
 /// How a follow-up is refused when its agent's queue is full.
@@ -686,6 +676,62 @@ fn previous_acceptance(
         })
     })
     .transpose()
+}
+
+/// A stale window can delete a channel before it sees the reused provider.
+/// Rehome the same conversation on the next accepted run, applying the
+/// definition's ordinary placement rules and never reviving a deleted ID.
+pub(in crate::host::model) fn rehome_automation_agent(
+    tx: &Transaction<'_>,
+    id: AgentId,
+    preferred: Option<ChannelId>,
+    spec: &Spec,
+    prompt: &str,
+) -> Result<bool, AcceptanceError> {
+    let mut agent = read_agent(tx, id).map_err(|error| error.to_string())?;
+    let Some(channel) = agent.channel() else {
+        return Ok(false);
+    };
+    let exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?1)",
+            [channel.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if exists {
+        return Ok(false);
+    }
+    let mut destination = spec.clone();
+    if let Some(channel) = preferred {
+        destination.target.placement = Some(Placement::Channel(channel));
+    }
+    agent.placement = place_new_agent(tx, &destination, prompt)?;
+    tx.execute(
+        "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
+             ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END
+         WHERE id=?1",
+        params![id.to_string(), encode(&agent)?],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+fn place_new_agent(tx: &Transaction<'_>, spec: &Spec, prompt: &str) -> Result<Placement, String> {
+    let repository = &spec.target.repository;
+    let placed = match &spec.target.placement {
+        Some(Placement::Worktree {
+            repository: owner,
+            path,
+        }) => worktree_channel(tx, owner, path, repository)?.map(Placement::Channel),
+        placement => placement.clone(),
+    };
+    if let Some(placement) = placed {
+        require_placement(tx, &placement, repository)?;
+        Ok(placement)
+    } else {
+        prompt_channel(tx, repository, prompt, spec).map(Placement::Channel)
+    }
 }
 
 /// A new channel for an agent placed nowhere, named from its prompt.

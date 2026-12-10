@@ -170,6 +170,7 @@ impl Cagents {
             }
             Some(Effect::Request { sequence, request }) => {
                 let context = transport::Context::capture();
+                let opens_writable_pane = opens_run && !self.workspace_write_held();
                 iced::Task::future(async move {
                     tokio::task::spawn_blocking(move || {
                         let activity = super::request_failure::Activity::automation(&request);
@@ -179,6 +180,32 @@ impl Cagents {
                             client.request_with_visibility(request).map_err(|error| {
                                 super::request_failure::message(error, activity, scoped)
                             })?;
+                        let mut opened_model = None;
+                        if opens_writable_pane
+                            && let crate::automations::Response::Detail(detail) = &response
+                            && let Some(agent) = detail.agent.as_ref().filter(|agent| {
+                                !agent.closed
+                                    && matches!(agent.origin, crate::agent_execution::Origin::Automation { id } if id == detail.firing.automation)
+                            })
+                        {
+                            use crate::agent_execution::{HostedSession, Surface};
+                            let session = match agent.spec.surface {
+                                Surface::Chat => agent.session.clone(),
+                                Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
+                            };
+                            if let Some(session) = session.filter(HostedSession::has_complete_proof)
+                                && client.open_automation_pane(agent.id, session).map_err(|error| {
+                                    super::request_failure::message(error, activity, scoped)
+                                })?
+                            {
+                                // This read follows the explicit open on the
+                                // same host. Its canonical placement and proof
+                                // can reach this window before the watcher.
+                                opened_model = Some(client.read_workspace_model().map_err(|error| {
+                                    super::request_failure::message(error, activity, scoped)
+                                })?);
+                            }
+                        }
                         // An explicit Open must have its accepted title before
                         // adoption, even if it overtook the workspace watcher.
                         let labels = if opens_run {
@@ -188,29 +215,36 @@ impl Cagents {
                         } else {
                             Vec::new()
                         };
-                        Ok::<_, String>((response, labels, client.proof().clone()))
+                        Ok::<_, String>((response, labels, opened_model, client.proof().clone()))
                     })
                     .await
                     .unwrap_or_else(|error| Err(error.to_string()))
                 })
                 .then(move |result| {
-                    let (result, labels, host) = match result {
-                        Ok((response, labels, host)) => (Ok(response), labels, Some(host)),
-                        Err(error) => (Err(error), Vec::new(), None),
+                    let (result, labels, opened_model, host) = match result {
+                        Ok((response, labels, opened_model, host)) => {
+                            (Ok(response), labels, opened_model, Some(host))
+                        }
+                        Err(error) => (Err(error), Vec::new(), None, None),
                     };
                     let received = cosmic::task::message(Message::AutomationReceived {
                         sequence,
                         result: Arc::new(result),
                         receipt_source: receipt_card.zip(host),
                     });
-                    if labels.is_empty() {
-                        received
+                    let model = opened_model.map_or_else(Task::none, |model| {
+                        cosmic::task::message(Message::WorkspaceModelObserved(
+                            super::workspace_model_sync::ModelUpdate::Read(model),
+                        ))
+                    });
+                    let labels = if labels.is_empty() {
+                        Task::none()
                     } else {
                         cosmic::task::message(Message::WorkspaceModelObserved(
                             super::workspace_model_sync::ModelUpdate::AgentLabels(labels),
                         ))
-                        .chain(received)
-                    }
+                    };
+                    labels.chain(model).chain(received)
                 })
             }
             Some(Effect::OpenRun(detail)) => {

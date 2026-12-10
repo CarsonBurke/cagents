@@ -2,6 +2,37 @@ use super::*;
 use crate::automations::{Request, Response, Visibility};
 
 impl ControlClient {
+    /// Open an automation pane explicitly so later reuse can keep it visible.
+    /// Older daemons leave pane publication to the window.
+    pub fn open_automation_pane(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        agent: crate::model::AgentId,
+        source: crate::agent_execution::HostedSession,
+    ) -> Result<Option<crate::workspace_model::views::Pane>, ControlError> {
+        use crate::terminal_ipc::{capabilities::Capability, named::AutomationOpenPane};
+
+        if !self.supports(Capability::AutomationOpenPane) {
+            return Ok(None);
+        }
+        let request = self.for_device_with(
+            ClientRequest::Agent {
+                authority,
+                operation: crate::agent_execution::Operation::Status(agent),
+            },
+            sign_here,
+            None,
+        );
+        let ClientRequest::Agent { authority, .. } = self.restore_request_timeouts(request)? else {
+            unreachable!("device authority must preserve the agent operation");
+        };
+        self.request_named(AutomationOpenPane {
+            authority,
+            agent,
+            source,
+        })
+    }
+
     pub fn automation(
         &mut self,
         authority: crate::agent_execution::Authority,
@@ -34,14 +65,23 @@ impl ControlClient {
         deadline: Instant,
     ) -> Result<Response, ControlError> {
         use crate::terminal_ipc::{
-            ProtocolErrorCode, capabilities::Capability, named::AutomationWithVisibility,
+            ProtocolErrorCode,
+            capabilities::Capability,
+            named::{AutomationRunDetail, AutomationRunLookup, AutomationWithVisibility},
         };
 
         let visibility = operation
             .definition_mut()
             .and_then(|definition| definition.visibility);
-        if AutomationWithVisibility::applies_to(&operation)
-            && self.supports(Capability::AutomationVisibility)
+        let lookup = match operation {
+            Request::ShowFiring { id } => Some(AutomationRunLookup::Firing(id)),
+            Request::ShowRun { run } => Some(AutomationRunLookup::Run(run)),
+            _ => None,
+        }
+        .filter(|_| self.supports(Capability::AutomationRunDetail));
+        if lookup.is_some()
+            || (AutomationWithVisibility::applies_to(&operation)
+                && self.supports(Capability::AutomationVisibility))
         {
             let request = self.for_device_with(
                 ClientRequest::Automation {
@@ -58,8 +98,11 @@ impl ControlClient {
             else {
                 unreachable!("device authority must preserve the automation operation");
             };
-            return self
-                .request_named_until(
+            let reply = if let Some(lookup) = lookup {
+                self.request_named_until(AutomationRunDetail { authority, lookup }, deadline)?
+                    .map(|reply| Response::Detail(reply.0))
+            } else {
+                self.request_named_until(
                     AutomationWithVisibility {
                         authority,
                         operation,
@@ -68,10 +111,11 @@ impl ControlClient {
                     deadline,
                 )?
                 .map(|reply| reply.0)
-                .ok_or(ControlError::UnexpectedMessage {
-                    expected: "automation visibility reply",
-                    actual: "no negotiated capability",
-                });
+            };
+            return reply.ok_or(ControlError::UnexpectedMessage {
+                expected: "named automation reply",
+                actual: "no negotiated capability",
+            });
         }
         if visibility == Some(Visibility::Headfull) {
             return Err(ControlError::Remote {
@@ -121,6 +165,151 @@ mod tests {
     use super::*;
     use crate::{agent_execution::Authority, automations::Summary};
     use std::thread;
+
+    #[test]
+    fn automation_run_detail_preserves_visibility_on_the_negotiated_wire() {
+        use crate::terminal_ipc::{
+            FrameCodec, MAX_FRAME_BYTES,
+            capabilities::{Capabilities, Capability},
+            named::{
+                AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, Frame,
+                NamedEnvelope, Operation, read_response,
+            },
+        };
+        use std::fmt::Write as _;
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/wire-formats/capabilities/automation.run_detail.v1.json"
+        ))
+        .unwrap();
+        let feature = AutomationRunDetail::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let recorded_reply = fixture["response"].as_str().unwrap();
+        let reply_bytes: Vec<u8> = (0..recorded_reply.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&recorded_reply[index..index + 2], 16).unwrap())
+            .collect();
+        let Frame::Named(recorded) = read_response(&mut reply_bytes.as_slice()).unwrap().unwrap()
+        else {
+            panic!("expected a named reply recording");
+        };
+        let detail = recorded
+            .decode_payload::<AutomationRunDetailReply>()
+            .unwrap()
+            .0;
+        assert_eq!(detail.definition.visibility, Some(Visibility::Headless));
+        let id = uuid::Uuid::from_u128(1);
+        assert_eq!(detail.firing.id, id);
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let request = AutomationRunDetail {
+            authority: Authority::default(),
+            lookup: AutomationRunLookup::Firing(id),
+        };
+        let request_frame = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
+        let reply_frame = NamedEnvelope::new(
+            298,
+            41,
+            proof.clone(),
+            feature,
+            AutomationRunDetailReply(detail.clone()),
+        )
+        .unwrap();
+        for (name, envelope) in [("request", request_frame), ("response", reply_frame)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+
+        for capability in [feature, Capability::AutomationVisibility] {
+            let (stream, mut daemon) = UnixStream::pair().unwrap();
+            daemon
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let proof = proof.clone();
+            let reply_detail = detail.clone();
+            let peer = thread::spawn(move || {
+                let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+                let reply = |request_id, response| ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response { response },
+                };
+                let welcome = reply(
+                    connect.request_id,
+                    ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                );
+                write_frame(
+                    &mut daemon,
+                    &Capabilities::only(capability).with_frame(welcome),
+                )
+                .unwrap();
+
+                let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+                let request = codec
+                    .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+                    .unwrap()
+                    .unwrap();
+                match request {
+                    Frame::Named(request) if capability == feature => {
+                        assert_eq!(request.capability(), Some(feature));
+                        let payload: AutomationRunDetail = request.decode_payload().unwrap();
+                        assert_eq!(payload.authority, Authority::default());
+                        assert!(
+                            matches!(payload.lookup, AutomationRunLookup::Firing(firing) if firing == id)
+                        );
+                        let reply = NamedEnvelope::new(
+                            PROTOCOL_VERSION,
+                            request.request_id,
+                            proof.clone(),
+                            feature,
+                            AutomationRunDetailReply(reply_detail),
+                        )
+                        .unwrap();
+                        write_frame(&mut daemon, &reply.wire()).unwrap();
+                    }
+                    Frame::Baseline(request) if capability != feature => {
+                        assert!(matches!(request.request, ClientRequest::Automation {
+                            operation: Request::ShowFiring { id: firing }, ..
+                        } if firing == id));
+                        write_frame(
+                            &mut daemon,
+                            &reply(
+                                request.request_id,
+                                ServerResponse::Automation(Response::Detail(reply_detail)),
+                            ),
+                        )
+                        .unwrap();
+                    }
+                    _ => panic!("unexpected run detail request for {capability:?}"),
+                }
+            });
+            let mut client = ControlClient::from_stream(stream).unwrap();
+            let response = client
+                .automation_with_visibility(Authority::default(), Request::ShowFiring { id })
+                .unwrap();
+            let Response::Detail(received) = response else {
+                panic!("expected run detail, got {response:?}");
+            };
+            let mut expected = detail.clone();
+            if capability != feature {
+                expected.definition.visibility = None;
+            }
+            assert_eq!(received, expected);
+            peer.join().unwrap();
+        }
+    }
 
     #[test]
     fn automation_visibility_reads_fall_back_to_a_daemon_without_the_capability() {

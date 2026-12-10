@@ -35,6 +35,11 @@ pub enum Action {
         session: TerminalId,
         generation: u64,
     },
+    AutomationPaneOpenFailed {
+        generation: u64,
+        registry: uuid::Uuid,
+        error: String,
+    },
     InboxResolved {
         lineage: crate::agent_execution::Lineage,
         operation: uuid::Uuid,
@@ -1330,6 +1335,18 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Action::AutomationPaneOpenFailed {
+                generation,
+                registry,
+                error,
+            } => {
+                if self.notification_ui.activation_generation == generation
+                    && self.workspace_model.identity == registry
+                {
+                    self.status = Some(TransientNotice::warning(error));
+                }
+                Task::none()
+            }
             Action::Activated(Target::AgentRun(run)) => {
                 if self.modal_is_open() || !self.automation_ui.can_open_run() {
                     self.status = Some(TransientNotice::warning(
@@ -1480,7 +1497,7 @@ impl Cagents {
             }
             id
         } else {
-            let Some(activation) = managed else {
+            let Some(activation) = &managed else {
                 return Task::none();
             };
             if self.refuse_workspace_write() {
@@ -1498,8 +1515,8 @@ impl Cagents {
             }
             let Some(task) = self.adopt_execution_agent_activation_display(
                 &activation.agent,
-                activation.display,
-                activation.session,
+                activation.display.clone(),
+                activation.session.clone(),
             ) else {
                 return Task::none();
             };
@@ -1518,11 +1535,51 @@ impl Cagents {
             return Task::none();
         }
         let focus = self.focus_attention_card(id);
+        let mut keep_open = Task::none();
         if self.workspace.focused() == Some(id) {
             self.notification_ui.session_activation = None;
             self.notification_ui.activation_attempt = None;
+            if let Some(activation) = managed
+                && matches!(
+                    activation.agent.origin,
+                    crate::agent_execution::Origin::Automation { .. }
+                )
+                && !self.workspace_write_held()
+            {
+                keep_open = self.keep_opened_automation_pane(activation);
+            }
         }
-        Task::batch([adopted, focus])
+        Task::batch([adopted, focus, keep_open])
+    }
+
+    fn keep_opened_automation_pane(&self, activation: ManagedActivation) -> Task<Message> {
+        let context = transport::Context::capture();
+        let generation = self.notification_ui.activation_generation;
+        let registry = self.workspace_model.identity;
+        let scoped = context.is_scoped();
+        let agent = activation.agent.id;
+        let session = activation.session;
+        iced::Task::future(async move {
+            tokio::task::spawn_blocking(move || {
+                let activity = Activity::ViewAutomations;
+                context
+                    .connect_existing_for(activity)?
+                    .open_automation_pane(agent, session)
+                    .map_err(|error| super::request_failure::message(error, activity, scoped))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()))
+        })
+        .then(move |result| match result {
+            Ok(_) => Task::none(),
+            Err(error) => {
+                cosmic::task::message(Message::NotificationUi(Action::AutomationPaneOpenFailed {
+                    generation,
+                    registry,
+                    error,
+                }))
+            }
+        })
     }
 
     /// The cards with unread journal news, and for each whose news says a

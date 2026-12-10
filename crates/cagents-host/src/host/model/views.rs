@@ -394,6 +394,7 @@ pub(super) fn publish_automation_pane(
     transaction: &rusqlite::Transaction<'_>,
     agent: &crate::agent_execution::Agent,
     title: &str,
+    requested: Option<&crate::agent_execution::HostedSession>,
 ) -> Result<bool, String> {
     use crate::agent_execution::{HostedSession, Surface};
     use crate::model::{CardId, CardKind};
@@ -405,16 +406,16 @@ pub(super) fn publish_automation_pane(
     {
         return Ok(false);
     }
-    let session = match agent.spec.surface {
+    let session = requested.cloned().or_else(|| match agent.spec.surface {
         Surface::Chat => agent.session.clone(),
         Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
-    };
+    });
     let Some(session) = session.filter(HostedSession::has_complete_proof) else {
         return Ok(false);
     };
     let pane = crate::workspace_model::views::Pane {
         id,
-        title: title.into(),
+        title: super::automations::workspace_title(title),
         user_title: None,
         pending_terminal_start: false,
         width_fraction: 0.5,
@@ -427,20 +428,68 @@ pub(super) fn publish_automation_pane(
     if resource_owner(transaction, &pane)?.is_some() {
         return Ok(false);
     }
-    let scope = agent.placement.clone();
-    let expected_revision = store::revision(transaction, &scope)?;
-    apply_recorded(
-        transaction,
-        &ModelEdit::ChangeView {
-            scope,
-            expected_revision,
-            operation: Uuid::new_v4(),
-            change: Change::Insert { pane, before: None },
-        },
-        &mut Recorder::default(),
-        None,
+    let scope = &agent.placement;
+    if !exists(transaction, scope)? {
+        return Ok(false);
+    }
+    store::register(transaction, scope)?;
+    let before = read(transaction, scope)?;
+    let mut view = before.clone();
+    view.apply(&Change::Insert { pane, before: None })?;
+    view.revision = store::next_revision(transaction)?;
+    write_from(transaction, &before, &view, &mut Recorder::default())?;
+    Ok(true)
+}
+
+fn automation_pane_hidden(db: &Connection, id: crate::model::CardId) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=?1 AND hidden=1)",
     )
-    .map_err(String::from)
+    .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
+    .map_err(|error| error.to_string())
+}
+
+/// Release an automatic presentation while keeping the provider and its
+/// reusable card identity. Only an exact pane the daemon opened can be
+/// hidden; an explicitly opened pane belongs to the user.
+pub(super) fn hide_automation_pane(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<(), String> {
+    let id = crate::model::CardId::from_uuid(agent.id.as_uuid());
+    let auto_open: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=?1 AND hidden=0)",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !auto_open {
+        return Ok(());
+    }
+    let Some(before) = agent_retirement_view(db, agent)? else {
+        return Ok(());
+    };
+    // The hidden marker must precede the deletion so the execution delta
+    // reports a changed view without an irreversible card tombstone.
+    db.execute(
+        "UPDATE automation_auto_panes SET hidden=1 WHERE agent=?1",
+        [id.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    let mut view = before.clone();
+    view.panes.retain(|pane| pane.id != id);
+    view.revision = store::next_revision(db)?;
+    write_from(db, &before, &view, &mut Recorder::default())
+}
+
+pub(super) fn exact_agent_pane(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<Option<crate::workspace_model::views::Pane>, String> {
+    let id = crate::model::CardId::from_uuid(agent.id.as_uuid());
+    Ok(agent_retirement_view(db, agent)?
+        .and_then(|view| view.panes.into_iter().find(|pane| pane.id == id)))
 }
 
 pub(super) fn shows_agent(
@@ -780,7 +829,8 @@ pub(super) fn apply_with_chat_source(
                 }
             }
             for pane in panes {
-                if store::is_retired(transaction, pane.id)?
+                if automation_pane_hidden(transaction, pane.id)?
+                    || store::is_retired(transaction, pane.id)?
                     || view.panes.iter().any(|existing| {
                         existing.id != pane.id
                             && crate::workspace_model::views::same_resource(
@@ -894,7 +944,8 @@ pub(super) fn apply_with_chat_source(
                     if let Some(reason) = refusal(transaction, scope, change)? {
                         return Err(EditError::ChangeRefused(reason));
                     }
-                    if store::is_retired(transaction, pane.id)?
+                    if automation_pane_hidden(transaction, pane.id)?
+                        || store::is_retired(transaction, pane.id)?
                         || resource_owner(transaction, pane)?.is_some()
                     {
                         false
@@ -1575,13 +1626,14 @@ pub(super) fn rebind_agent_pane(
 /// Like normal view writes, this must participate in the deleting transaction.
 ///
 /// The scope's rows go with the channel through the foreign key's cascade; the
-/// recorder names the scope as deleted and its panes as closed.
+/// recorder names the scope as deleted. A still-bound reusable automation
+/// was not closed with its channel; it can present the same agent elsewhere.
 pub(super) fn record_channel_removal(
     db: &Connection,
     channel: ChannelId,
     recorder: &mut Recorder,
 ) -> Result<(), String> {
-    record_scope_removal(db, &Scope::Channel(channel), recorder)
+    record_scope_removal(db, &Scope::Channel(channel), recorder, true)
 }
 
 pub(super) fn record_project_removal(
@@ -1590,7 +1642,7 @@ pub(super) fn record_project_removal(
     recorder: &mut Recorder,
 ) -> Result<(), String> {
     for scope in store::project_scopes(db, repository_key(repository)?)? {
-        record_scope_removal(db, &scope, recorder)?;
+        record_scope_removal(db, &scope, recorder, false)?;
     }
     Ok(())
 }
@@ -1599,6 +1651,7 @@ fn record_scope_removal(
     db: &Connection,
     scope: &Scope,
     recorder: &mut Recorder,
+    keep_reused: bool,
 ) -> Result<(), String> {
     if db.is_autocommit() {
         return Err("Scope removal requires the canonical view transaction".into());
@@ -1607,10 +1660,53 @@ fn record_scope_removal(
         return Ok(());
     };
     recorder.revised(scope, Some(before.revision), None);
-    recorder
-        .closed
-        .extend(before.panes.iter().map(|pane| pane.id));
+    for pane in before.panes {
+        if !keep_reused || !withdraw_reused_automation_pane(db, &pane)? {
+            recorder.closed.push(pane.id);
+        }
+    }
     Ok(())
+}
+
+/// A window can delete an apparently empty channel just after the daemon
+/// publishes a pane there. Preserve the exact still-bound reusable agent,
+/// while fencing stale attempts to seed its withdrawn pane.
+fn withdraw_reused_automation_pane(
+    db: &Connection,
+    pane: &crate::workspace_model::views::Pane,
+) -> Result<bool, String> {
+    use crate::model::CardKind;
+
+    if !matches!(pane.kind, CardKind::Chat(_) | CardKind::Terminal(_)) {
+        return Ok(false);
+    }
+    let record: Option<String> = db
+        .prepare_cached(
+            "SELECT a.record FROM agents a
+             JOIN automations d ON d.id=json_extract(a.origin,'$.Automation.id')
+             WHERE a.id=?1 AND a.closed=0 AND d.deleted_ms IS NULL
+               AND json_extract(d.record,'$.reuse_agent')=a.id",
+        )
+        .and_then(|mut query| {
+            query
+                .query_row([pane.id.to_string()], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|err| err.to_string())?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let agent = super::execution::decode(&record)?;
+    if !current_agent_process(&agent, pane) {
+        return Ok(false);
+    }
+    db.execute(
+        "INSERT INTO automation_auto_panes(agent,hidden) VALUES(?1,1)
+         ON CONFLICT(agent) DO UPDATE SET hidden=1",
+        [pane.id.to_string()],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// The conversation a channel's first chat pane shows, which its automatic
