@@ -92,6 +92,7 @@ mod workspace_snapshot_tests;
 mod worktree_repair;
 
 const SCHEMA_VERSION: u32 = 53;
+const AUTOMATION_PANES_SCHEMA: u32 = 53;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -602,7 +603,7 @@ impl Registry {
             },
             Query::Agents => Reply::Agents {
                 identity,
-                agents: self.agents(None)?,
+                agents: self.workspace_agents()?,
             },
             Query::AgentLabels => Reply::AgentLabels {
                 identity,
@@ -720,7 +721,11 @@ impl Registry {
                 Vec::new()
             },
             views: views::store::all_with_chat_successions(&self.db)?,
-            agents: self.agents(None)?,
+            agents: if version >= AUTOMATION_PANES_SCHEMA {
+                self.workspace_agents()?
+            } else {
+                self.agents(None)?
+            },
             identity,
             sequence: sequence as u64,
             projects,
@@ -1838,7 +1843,7 @@ fn migrate_through(
         pane_chat_starts::migrate_local_replacements(tx)?;
         schema::migration_checkpoint(52)?;
     }
-    if version < 53 && target >= 53 {
+    if version < AUTOMATION_PANES_SCHEMA && target >= AUTOMATION_PANES_SCHEMA {
         tx.execute_batch(
             "ALTER TABLE automation_firings ADD COLUMN auto_open INTEGER
                  CHECK(auto_open IN (0,1));
@@ -1848,7 +1853,7 @@ fn migrate_through(
              ) STRICT;",
         )
         .map_err(|error| error.to_string())?;
-        schema::migration_checkpoint(53)?;
+        schema::migration_checkpoint(AUTOMATION_PANES_SCHEMA)?;
     }
     Ok(())
 }

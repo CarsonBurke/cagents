@@ -103,23 +103,6 @@ pub(super) fn close_project(
     Ok(())
 }
 
-/// Whether the firing still owns an exact pane that its visibility setting
-/// opened. A manual pane for a background run does not change its cleanup.
-fn keeps_automation_pane(
-    db: &Connection,
-    firing: &Firing,
-    agent: &crate::agent_execution::Agent,
-) -> Result<bool, String> {
-    let auto_open: Option<bool> = db
-        .query_row(
-            "SELECT auto_open FROM automation_firings WHERE id=?1",
-            [firing.id.to_string()],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    Ok(auto_open == Some(true) && super::views::shows_agent(db, agent)?)
-}
-
 impl Registry {
     /// At dispatch the exact hosted conversation (and console, if requested)
     /// is bound. An acceptance snapshot can grant its placement only to the
@@ -128,7 +111,7 @@ impl Registry {
         &mut self,
         id: crate::model::AgentId,
         run: crate::model::RunId,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<Vec<crate::chat::Session>>, String> {
         use crate::agent_execution::Origin;
         let tx = self
             .db
@@ -136,7 +119,7 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let agent = super::execution::read_agent(&tx, id).map_err(|error| error.to_string())?;
         let Origin::Automation { id } = &agent.origin else {
-            return Ok(false);
+            return Ok(None);
         };
         let record: Option<String> = tx
             .query_row(
@@ -149,14 +132,36 @@ impl Registry {
             .optional()
             .map_err(|error| error.to_string())?;
         let Some(record) = record else {
-            return Ok(false);
+            return Ok(None);
         };
         let firing: Firing = decode(&record)?;
         if firing.agent != Some(agent.id) {
             return Err("The displayed automation agent must own this firing".into());
         }
-        let published = super::views::publish_automation_pane(&tx, &agent, &firing.name, None)?;
-        if published {
+        let origin = encode(&agent.origin)?;
+        let predecessors = tx
+            .prepare_cached(
+                "SELECT a.record FROM agents a JOIN automation_auto_panes p ON p.agent=a.id
+                 WHERE a.origin=?1 AND a.closed=0 AND p.hidden=0
+                   AND a.rowid<(SELECT rowid FROM agents WHERE id=?2)
+                   AND json_extract(a.record,'$.process_end')=a.session_id
+                   AND NOT EXISTS(SELECT 1 FROM agent_policies WHERE agent=a.id AND interactive=1)
+                   AND NOT EXISTS(SELECT 1 FROM agent_launches WHERE agent=a.id)
+                   AND NOT EXISTS(SELECT 1 FROM agent_runs WHERE agent=a.id AND state IN ('accepted','running','waiting'))
+                 ORDER BY a.rowid DESC",
+            )
+            .and_then(|mut query| {
+                query
+                    .query_map(params![origin, agent.id.to_string()], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?
+            .iter()
+            .map(|record| decode(record))
+            .collect::<Result<Vec<_>, _>>()?;
+        let published =
+            super::views::publish_automation_pane(&tx, &agent, &firing.name, None, &predecessors)?;
+        if published.is_some() {
             tx.execute(
                 "INSERT INTO automation_auto_panes(agent,hidden) VALUES(?1,0)
                  ON CONFLICT(agent) DO UPDATE SET hidden=0",
@@ -168,6 +173,53 @@ impl Registry {
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(published)
+    }
+
+    /// A saved reader may open only the exact, stopped automation
+    /// conversation whose canonical pane is still present.
+    pub(crate) fn stopped_automation_history(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Result<bool, String> {
+        use crate::agent_execution::{HostedSession, Origin};
+        use crate::model::CardKind;
+
+        let tx = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let Some(agent) = super::execution::agent_for_session_in(&tx, source.id)? else {
+            return Ok(false);
+        };
+        let Some(HostedSession::Chat(bound)) = &agent.session else {
+            return Ok(false);
+        };
+        if !matches!(agent.origin, Origin::Automation { .. })
+            || !source
+                .proof
+                .as_ref()
+                .is_some_and(crate::model::HostSessionProof::is_complete)
+            || (matches!(
+                source.launch.provider,
+                crate::agent::Provider::Claude | crate::agent::Provider::Codex
+            ) && source.launch.session_id.is_none())
+            || !super::execution::process_ended(&tx, agent.id)?
+        {
+            return Ok(false);
+        }
+        let matches = super::views::exact_agent_pane(&tx, &agent)?.is_some_and(|pane| {
+            let CardKind::Chat(current) = pane.kind else {
+                return false;
+            };
+            [bound, &current].into_iter().any(|saved| {
+                if saved == source {
+                    return true;
+                }
+                let mut reader = saved.clone();
+                reader.proof = source.proof.clone();
+                reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+                reader == *source
+            })
+        });
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(matches)
     }
 
     /// A History or notification Open gives the user ownership of the
@@ -200,6 +252,15 @@ impl Registry {
         let pane = if let Some(pane) = super::views::exact_agent_pane(&tx, &agent)? {
             pane
         } else {
+            // The live source can still identify an ended console after its
+            // pane is withdrawn, but cannot recreate that ended presentation.
+            if matches!(owned, HostedSession::Terminal(_))
+                && super::execution::process_ended(&tx, id)?
+            {
+                return Err(
+                    "The finished automation terminal is no longer in the workspace".into(),
+                );
+            }
             let title: String = tx
                 .query_row(
                     "SELECT json_extract(record,'$.definition.name') FROM automations WHERE id=?1",
@@ -207,11 +268,16 @@ impl Registry {
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
-            if !super::views::publish_automation_pane(&tx, &agent, &title, Some(&owned))? {
+            if super::views::publish_automation_pane(&tx, &agent, &title, Some(&owned), &[])?
+                .is_none()
+            {
                 return Err("The automation agent's pane is no longer available".into());
             }
             tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
                 .map_err(|error| error.to_string())?;
+            // The window's bounded inventory may omit this old agent. A
+            // history reopen restores its descriptor with the pane revision.
+            super::execution_deltas::record_agent(&tx, id)?;
             super::views::exact_agent_pane(&tx, &agent)?
                 .ok_or("The published automation pane no longer owns the conversation")?
         };
@@ -272,6 +338,54 @@ impl Registry {
 
     pub(crate) fn automation_firing(&self, id: Uuid) -> Result<Firing, String> {
         read_firing(&self.db, id)
+    }
+
+    /// Keep a bounded transcript within the firing's ordinary retention window.
+    pub(crate) fn save_automation_transcript(
+        &self,
+        run: crate::model::RunId,
+        agent: crate::model::AgentId,
+        transcript: &crate::upgrade::floor::StoppedSnapshot,
+    ) -> Result<(), String> {
+        let changed = self
+            .db
+            .execute(
+                "UPDATE automation_firings
+             SET record=json_set(record, '$.workspace_transcript', json(?3))
+             WHERE run_id=?1 AND json_extract(record, '$.agent')=?2",
+                params![run.to_string(), agent.to_string(), encode(transcript)?],
+            )
+            .map_err(|error| error.to_string())?;
+        if changed != 1 {
+            return Err("The automation firing changed before its transcript was saved".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn automation_transcript(
+        &self,
+        source: &crate::chat::Session,
+    ) -> Result<Option<crate::upgrade::floor::StoppedSnapshot>, String> {
+        let Some(agent) = self.agent_for_session(source.id)? else {
+            return Ok(None);
+        };
+        let record: Option<String> = self
+            .db
+            .query_row(
+                "SELECT json_extract(f.record, '$.workspace_transcript')
+             FROM agent_runs r JOIN automation_firings f ON f.run_id=r.id
+             WHERE r.agent=?1 AND json_type(f.record, '$.workspace_transcript')='object'
+             ORDER BY f.rowid DESC LIMIT 1",
+                [agent.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let saved = record
+            .as_deref()
+            .map(decode::<crate::upgrade::floor::StoppedSnapshot>)
+            .transpose()?;
+        Ok(saved.filter(|saved| saved.source.launch == source.launch))
     }
 
     /// Cancels a firing that has no run yet. One in its precheck is only
@@ -680,15 +794,14 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// A fresh run may release its scheduler slot while its visible
-    /// conversation remains open. An unrelated or retired pane grants no
-    /// exception to the usual fresh-run cleanup.
+    /// A fresh run with an exact workspace pane may leave its conversation
+    /// there after proving the provider stopped. An explicit Open grants the
+    /// same presentation ownership for a run accepted in the background.
     pub(crate) fn keeps_automation_pane(
         &self,
-        firing: &Firing,
         agent: &crate::agent_execution::Agent,
     ) -> Result<bool, String> {
-        keeps_automation_pane(&self.db, firing, agent)
+        super::views::shows_agent(&self.db, agent)
     }
 
     /// Called after the execution service proves close/idle at this exact
@@ -733,7 +846,7 @@ impl Registry {
         let definition = read_definition(&tx, automation.id, firing.revision)?;
         if !agent.closed
             && ((definition.session_mode == SessionMode::Fresh
-                && (!keeps_automation_pane(&tx, &firing, &agent)?
+                && (!super::views::shows_agent(&tx, &agent)?
                     || !super::execution::process_ended(&tx, agent.id)?))
                 || firing.state == FiringState::Interrupted
                 || agent.session.is_none())
@@ -2331,7 +2444,11 @@ fn insert_firing(
 }
 fn write_firing(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
     tx.execute(
-        "UPDATE automation_firings SET record=?2,state=?3,run_id=?4 WHERE id=?1",
+        "UPDATE automation_firings SET record=
+            CASE WHEN json_type(record, '$.workspace_transcript')='object'
+                 THEN json_set(?2, '$.workspace_transcript', json_extract(record, '$.workspace_transcript'))
+                 ELSE ?2 END,
+            state=?3,run_id=?4 WHERE id=?1",
         params![
             firing.id.to_string(),
             encode(firing)?,
@@ -3892,9 +4009,19 @@ mod tests {
                 test_identity(),
             )
             .unwrap();
-        assert!(registry.publish_automation_dispatch(agent.id, run).unwrap());
-        assert!(!registry.publish_automation_dispatch(agent.id, run).unwrap());
-        assert!(registry.keeps_automation_pane(&firing, &agent).unwrap());
+        assert!(
+            registry
+                .publish_automation_dispatch(agent.id, run)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            registry
+                .publish_automation_dispatch(agent.id, run)
+                .unwrap()
+                .is_none()
+        );
+        assert!(registry.keeps_automation_pane(&agent).unwrap());
         assert!(
             registry
                 .finish_automation_release(firing.id, &agent, 230)
@@ -3942,23 +4069,91 @@ mod tests {
             .unwrap();
         assert_ne!(next.agent.id, agent.id);
         assert!(
-            !registry
+            registry
                 .publish_automation_dispatch(next.agent.id, next.run.id)
                 .unwrap()
+                .is_none()
         );
     }
 
     #[test]
-    fn a_fresh_automation_can_keep_64_visible_panes_and_start_again() {
-        use crate::{agent_execution::MAX_CHILDREN, model::CardId};
+    fn a_headless_fresh_run_keeps_its_explicitly_opened_pane() {
+        let (mut registry, _, mut definition) = fixture();
+        definition.session_mode = SessionMode::Fresh;
+        definition.visibility = Some(Visibility::Headless);
+        let (_, firing, agent) = completed_run(&mut registry, definition);
+        let source = agent.session.as_ref().unwrap();
+        let pane = registry.open_automation_pane(agent.id, source).unwrap();
+
+        assert!(registry.keeps_automation_pane(&agent).unwrap());
+        registry.stop_agent_process(source, 231).unwrap();
+        registry
+            .finish_automation_release(firing.id, &agent, 232)
+            .unwrap();
+        assert_eq!(registry.pane_view(pane.id).unwrap().unwrap().panes, [pane]);
+    }
+
+    #[test]
+    fn a_saved_workspace_transcript_survives_firing_release() {
+        use crate::agent_execution::HostedSession;
+
+        let (mut registry, directory, mut definition) = fixture();
+        definition.session_mode = SessionMode::Fresh;
+        definition.visibility = Some(Visibility::Headfull);
+        let (_, firing, agent) = completed_run(&mut registry, definition);
+        let run = firing.run.unwrap();
+        let HostedSession::Chat(source) = agent.session.clone().unwrap() else {
+            panic!("expected a hosted chat");
+        };
+        let transcript = crate::upgrade::floor::StoppedSnapshot {
+            source: source.clone(),
+            snapshot: crate::chat::Snapshot {
+                title: Some("First automation run".into()),
+                exited: true,
+                ..Default::default()
+            },
+            limitation: None,
+        };
+        registry
+            .save_automation_transcript(run, agent.id, &transcript)
+            .unwrap();
+        registry
+            .publish_automation_dispatch(agent.id, run)
+            .unwrap()
+            .unwrap();
+        registry
+            .stop_agent_process(agent.session.as_ref().unwrap(), 240)
+            .unwrap();
+        registry
+            .finish_automation_release(firing.id, &agent, 241)
+            .unwrap();
+        let registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+        assert_eq!(
+            registry.automation_transcript(&source).unwrap(),
+            Some(transcript)
+        );
+    }
+
+    #[test]
+    fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
+        use crate::{
+            agent_execution::{HostedSession, MAX_CHILDREN},
+            model::{CardId, CardKind},
+            workspace_model::views::{Change, Pane},
+        };
         let (mut registry, directory, mut definition) = fixture();
         definition.session_mode = SessionMode::Fresh;
         definition.visibility = Some(Visibility::Headfull);
         let automation = registry
             .create_automation(definition, 100, test_identity())
             .unwrap();
-        let claim = |registry: &mut Registry, now| {
-            registry
+        let neighbor = CardId::new();
+        let mut previous = None;
+        let mut first = None;
+        let mut first_channel = None;
+        for index in 0..=MAX_CHILDREN {
+            let now = 200 + (index as u64) * 50;
+            let claim = registry
                 .claim_automation(
                     automation.id,
                     automation.execution_revision,
@@ -3970,17 +4165,64 @@ mod tests {
                     true,
                     now,
                 )
-                .unwrap()
-        };
-        for index in 0..MAX_CHILDREN {
-            let now = 200 + (index as u64) * 50;
-            let accepted = claim(&mut registry, now).accepted.unwrap();
+                .unwrap();
+            let accepted = claim.accepted.expect("the next firing was admitted");
             let agent = bind_fixture_agent(&mut registry, &accepted.agent);
-            assert!(
+            let card = CardId::from_uuid(agent.id.as_uuid());
+            let Some(HostedSession::Chat(source)) = &agent.session else {
+                panic!("expected the hosted chat");
+            };
+            let channel = agent.channel().unwrap();
+            assert_eq!(*first_channel.get_or_insert(channel), channel);
+            registry.discard_execution_delta().unwrap();
+            let replaced = registry
+                .publish_automation_dispatch(agent.id, accepted.run.id)
+                .unwrap()
+                .unwrap();
+            if let Some((old_card, old_source)) = previous.replace((card, source.clone())) {
+                assert_eq!(replaced, [old_source]);
+                assert!(registry.pane_view(old_card).unwrap().is_none());
+                let view = registry.pane_view(card).unwrap().unwrap();
+                assert_eq!(
+                    view.panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
+                    [card, neighbor],
+                );
+                assert!(!view.retired.contains(&old_card));
+                let (_, effects) = registry.execution_delta().unwrap();
+                assert_eq!(effects.views.len(), 1);
+                assert!(effects.closed.is_empty());
+            } else {
+                assert!(replaced.is_empty());
+                let scope = agent.placement.clone();
                 registry
-                    .publish_automation_dispatch(agent.id, accepted.run.id)
-                    .unwrap()
-            );
+                    .apply(&crate::workspace_model::ModelEdit::ChangeView {
+                        expected_revision: registry.view_revision(&scope).unwrap(),
+                        scope,
+                        operation: Uuid::new_v4(),
+                        change: Change::Insert {
+                            pane: Pane {
+                                id: neighbor,
+                                title: "Neighbor".into(),
+                                user_title: None,
+                                pending_terminal_start: false,
+                                width_fraction: 0.5,
+                                scope: None,
+                                kind: CardKind::Browser(crate::model::BrowserSession {
+                                    id: crate::model::BrowserId::new(),
+                                    current_url: "https://example.com".parse().unwrap(),
+                                    history: Vec::new(),
+                                    history_index: 0,
+                                    scroll_x: 0.,
+                                    scroll_y: 0.,
+                                    fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+                                }),
+                            },
+                            before: None,
+                        },
+                    })
+                    .unwrap();
+                first = Some((claim.firing.id, agent.id, source.clone()));
+            }
             let firing = finish_run(&mut registry, &accepted.run, now + 5);
             registry
                 .stop_agent_process(agent.session.as_ref().unwrap(), now + 21)
@@ -3988,29 +4230,47 @@ mod tests {
             registry
                 .finish_automation_release(firing.id, &agent, now + 22)
                 .unwrap();
+            if index == 0 {
+                registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+            }
         }
-        let channel = registry.automation(automation.id).unwrap().channel.unwrap();
-        drop(registry);
-        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
-        let now = 200 + (MAX_CHILDREN as u64) * 50;
-        let claim = claim(&mut registry, now);
-        assert!(claim.accepted.is_some(), "{:?}", claim.firing.diagnostic);
-        let accepted = claim.accepted.unwrap();
-        assert_eq!(accepted.agent.channel(), Some(channel));
-        let model = registry.model().unwrap();
-        assert_eq!(model.agents.len(), MAX_CHILDREN + 1);
-        for agent in model
-            .agents
-            .iter()
-            .filter(|agent| agent.id != accepted.agent.id)
-        {
-            assert!(
-                registry
-                    .pane_view(CardId::from_uuid(agent.id.as_uuid()))
-                    .unwrap()
-                    .is_some()
-            );
-        }
+
+        let (firing, agent, source) = first.unwrap();
+        let detail = registry.automation_run_detail(firing).unwrap();
+        assert_eq!(
+            detail.agent.unwrap().session,
+            Some(HostedSession::Chat(source.clone()))
+        );
+        let reopened = registry
+            .open_automation_pane(agent, &HostedSession::Chat(source.clone()))
+            .unwrap();
+        assert_eq!(reopened.kind, CardKind::Chat(source));
+
+        let next = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                10_000,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        let next_agent = bind_fixture_agent(&mut registry, &next.agent);
+        let (_, latest_source) = previous.unwrap();
+        assert_eq!(
+            registry
+                .publish_automation_dispatch(next_agent.id, next.run.id)
+                .unwrap(),
+            Some(vec![latest_source])
+        );
+        let view = registry.pane_view(reopened.id).unwrap().unwrap();
+        assert!(view.panes.contains(&reopened));
     }
 
     #[test]
@@ -4024,6 +4284,7 @@ mod tests {
             registry
                 .publish_automation_dispatch(agent.id, firing.run.unwrap())
                 .unwrap()
+                .is_some()
         );
         let stale = registry.pane_view(card).unwrap().unwrap();
 
@@ -4088,9 +4349,10 @@ mod tests {
         assert_eq!(effects.views.len(), 1);
         assert!(effects.closed.is_empty());
         assert!(
-            !registry
+            registry
                 .publish_automation_dispatch(agent.id, next.run.id)
                 .unwrap()
+                .is_none()
         );
         registry
             .apply(&ModelEdit::SeedView {
@@ -4130,7 +4392,12 @@ mod tests {
             definition.visibility = Some(Visibility::Headfull);
             let (automation, firing, agent) = completed_run(&mut registry, definition);
             let run = firing.run.unwrap();
-            assert!(registry.publish_automation_dispatch(agent.id, run).unwrap());
+            assert!(
+                registry
+                    .publish_automation_dispatch(agent.id, run)
+                    .unwrap()
+                    .is_some()
+            );
             let source = agent.session.as_ref().unwrap();
             let card = CardId::from_uuid(agent.id.as_uuid());
             let shown = registry.pane_view(card).unwrap().unwrap().panes.remove(0);
@@ -4227,9 +4494,10 @@ mod tests {
         let (automation, firing, agent) = completed_run(&mut registry, definition);
         let card = CardId::from_uuid(agent.id.as_uuid());
         assert!(
-            !registry
+            registry
                 .publish_automation_dispatch(agent.id, firing.run.unwrap())
                 .unwrap()
+                .is_none()
         );
         assert!(registry.pane_view(card).unwrap().is_none());
         registry
@@ -4270,11 +4538,13 @@ mod tests {
             registry
                 .publish_automation_dispatch(agent.id, next.run.id)
                 .unwrap()
+                .is_some()
         );
         assert!(
-            !registry
+            registry
                 .publish_automation_dispatch(agent.id, next.run.id)
                 .unwrap()
+                .is_none()
         );
         let view = registry.pane_view(card).unwrap().unwrap();
         assert_eq!(view.panes.len(), 1);
@@ -4298,9 +4568,10 @@ mod tests {
         let again = claim(&mut registry, 400);
         assert_eq!(again.agent.id, agent.id);
         assert!(
-            !registry
+            registry
                 .publish_automation_dispatch(agent.id, again.run.id)
                 .unwrap()
+                .is_none()
         );
         assert!(registry.pane_view(card).unwrap().is_none());
     }
@@ -4802,6 +5073,7 @@ mod tests {
             registry
                 .publish_automation_dispatch(agent.id, firing.run.unwrap())
                 .unwrap()
+                .is_some()
         );
 
         let deletion = registry
@@ -4834,6 +5106,7 @@ mod tests {
             registry
                 .publish_automation_dispatch(next.agent.id, next.run.id)
                 .unwrap()
+                .is_some()
         );
         let view = registry.pane_view(card).unwrap().unwrap();
         assert_eq!(view.scope, next.agent.placement);

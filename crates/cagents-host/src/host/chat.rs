@@ -7315,6 +7315,11 @@ fn process_inner(
                     && !state.chat_handoffs.contains_key(&session.id)
             };
             if missing && !floor_history::recover_attachment(host, &session).map_err(unavailable)? {
+                if let Some(response) =
+                    capacity::restore_automation_history(host, client, &session)?
+                {
+                    return Ok(response);
+                }
                 return capacity::restore_saved_history(host, client, session);
             }
             // A live actor remains attachable after account removal. A stopped
@@ -8078,6 +8083,7 @@ impl CloseTarget {
 pub(super) fn settle_visible_automation(
     host: &SharedHost,
     agent: &crate::agent_execution::Agent,
+    run: crate::model::RunId,
     source: &Session,
     handle: &Handle,
 ) -> Result<(), String> {
@@ -8112,7 +8118,31 @@ pub(super) fn settle_visible_automation(
     if !handle.is_completed() {
         return Err("The automation provider has not confirmed its stop".into());
     }
+    if handle.actor_identity().is_none() {
+        // A completed local worker can still own a detached Codex app-server
+        // after transport loss. Join and close its exact owner as ChatClose
+        // does before publishing a stop or releasing capacity.
+        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+            host, source.id,
+        ));
+        handle.close_for_resume()?;
+        if has_native_owner(&target.source).map_err(|error| error.message)? {
+            return Err("The automation's native owner has not confirmed its stop".into());
+        }
+        let _ = return_listener_allocation(&target.source);
+    }
     super::agent_execution::flush_observations(host, source.id, target.instance)?;
+    let current = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&source.id)
+            .filter(|record| target.matches(record) && fence.holds(&state, source.id))
+            .map(Record::current_session)
+            .ok_or("The automation provider changed before its final input could be saved")?
+    };
+    archive_completed_queue(host, &target.source, current, target.instance, handle)
+        .map_err(|error| error.message)?;
     if let Some((terminal, worker, proof)) = &paired {
         if worker.holder_identity().is_some() {
             worker.close_with_receipt(terminal, proof)?;
@@ -8123,6 +8153,29 @@ pub(super) fn settle_visible_automation(
     // A retained reducer can answer reads from its captured final snapshot
     // after its proved retirement releases the helper and provider.
     retained_actor::finish_close(host, handle, &target.source)?;
+    if agent.spec.surface == crate::agent_execution::Surface::Chat
+        && !matches!(source.launch.provider, Provider::Claude | Provider::Codex)
+    {
+        let snapshot = handle
+            .snapshot(None)
+            .ok_or("The automation's stopped transcript is unavailable")?;
+        let registry = super::agent_execution::registry(host)?;
+        let current = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent(agent.id)?;
+        let Some(crate::agent_execution::HostedSession::Chat(bound)) = current.session else {
+            return Err("The automation changed before its transcript was saved".into());
+        };
+        if !crate::agent_execution::same_chat_process(&bound, source) {
+            return Err("The automation changed before its transcript was saved".into());
+        }
+        let saved = floor_history::bounded_automation_transcript(&bound, snapshot)?;
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .save_automation_transcript(run, agent.id, &saved)?;
+    }
     super::agent_execution::stopped(host, &target.source)?;
     let Some((terminal, worker, _)) = paired else {
         return host
@@ -8185,6 +8238,41 @@ pub(super) fn settle_visible_automation(
         super::agent_execution::announce(host, &registry);
     }
     Ok(())
+}
+
+/// A fresh run settled its exact provider and console before the next run
+/// could be accepted. Release the remaining attachment and its subscribers.
+/// Keep the stopped execution receipt and transcript for an explicit Open.
+pub(super) fn detach_replaced_automation_chats(
+    host: &SharedHost,
+    sources: &[Session],
+) -> Vec<Record> {
+    if sources.is_empty() {
+        return Vec::new();
+    }
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    sources
+        .iter()
+        .filter_map(|source| {
+            let record = state.chats.get(&source.id)?;
+            if state.automation_chat_stopped(record)
+                && crate::agent_execution::same_chat_process(&record.session, source)
+            {
+                remove_closed_chat(&mut state, source.id)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn remove_closed_chat(state: &mut HostState, chat_id: TerminalId) -> Option<Record> {
+    state.inventory_changed();
+    let record = state.remove_chat(chat_id);
+    if let Some(notifications) = &state.notifications {
+        notifications.retire(chat_id);
+    }
+    record
 }
 
 pub(super) fn close_captured(
@@ -8397,11 +8485,7 @@ fn close_captured_with_startup(
                 "The paired terminal changed while its previous worker was closing.",
             ));
         }
-        state.inventory_changed();
-        let record = state.remove_chat(chat_id);
-        if let Some(notifications) = &state.notifications {
-            notifications.retire(chat_id);
-        }
+        let record = remove_closed_chat(&mut state, chat_id);
         if let Some((source, _)) = terminal {
             state.retire_terminal(source.id);
         }
@@ -8424,17 +8508,13 @@ pub(super) fn resolve_upgrade(
     host: &SharedHost,
     source: &Session,
 ) -> Result<Session, ProtocolError> {
-    let (sources, evidence, session) = {
+    let (sources, evidence, session, history) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&source.id).ok_or_else(|| unavailable(
             state.native_adoption_failures.get(source).unwrap_or(
                 "The exact upgraded provider is unavailable. Its recovery evidence was retained; reopen this conversation from the provider's saved sessions."
             )))?;
-        if !record.handle.owns_work()
-            && !((source.is_saved_claude_history()
-                || crate::upgrade::floor::load().is_ok_and(|ledger| ledger.blocks_chat(source)))
-                && record.handle.is_read_only_history())
-        {
+        if !record.handle.owns_work() && !record.handle.is_read_only_history() {
             return Err(unavailable(
                 "Restored native provider has closed; no writer was restarted",
             ));
@@ -8444,8 +8524,27 @@ pub(super) fn resolve_upgrade(
             state.upgrade_chats.get(&source.id).cloned(),
             state.upgrade_evidence.clone(),
             session,
+            record.handle.is_read_only_history(),
         )
     };
+    if history {
+        // The window may know the original canonical source or a previous
+        // daemon's read-only projection. Prove either against the same saved
+        // pane before resolving the current reader.
+        let mut projected = source.clone();
+        projected.proof = session.proof.clone();
+        projected.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        if projected == session
+            && let Ok(registry) = super::agent_execution::registry(host)
+            && registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stopped_automation_history(source)
+                .map_err(retryable_unavailable)?
+        {
+            return Ok(session);
+        }
+    }
     if sources.as_ref().is_some_and(|sources| {
         sources.iter().any(|previous| {
             previous

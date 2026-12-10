@@ -980,17 +980,7 @@ impl Handle {
         }
         let release = match detail.definition.session_mode {
             SessionMode::Reuse => AutomationRelease::Reuse,
-            SessionMode::Fresh
-                if self
-                    .0
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .keeps_automation_pane(firing, &agent)? =>
-            {
-                AutomationRelease::KeepPane
-            }
-            SessionMode::Fresh => AutomationRelease::Close,
+            SessionMode::Fresh => AutomationRelease::Fresh,
         };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.

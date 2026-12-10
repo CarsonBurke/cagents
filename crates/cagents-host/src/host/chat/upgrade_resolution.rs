@@ -236,7 +236,7 @@ fn resolve_with_policy(
         && crate::upgrade::floor::load().is_ok_and(|ledger| ledger.resume_source(source).is_some())
     {
         super::floor_history::recover(host, source).map_err(unavailable)?;
-    } else if missing {
+    } else if missing && super::capacity::restore_automation_history(host, 0, source)?.is_none() {
         // Client zero is the existing unattached startup-adoption mode.
         // Resolve must not subscribe this connection before its Attach.
         if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {

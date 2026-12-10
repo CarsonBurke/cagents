@@ -16252,6 +16252,29 @@ impl Cagents {
         self.observe_chat_catalog(provider, &snapshot)
     }
 
+    /// Open can restore the same descriptor after a replacement retired its
+    /// subscription. Refresh only this exact attachment, keeping the runtime.
+    pub(super) fn automation_chat_refresh_source(&self, card: CardId) -> Option<chat::Session> {
+        if self.chat_start_pending(card) || self.chat_awaiting_admission(card) {
+            return None;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let state = self
+            .card_state(card)
+            .filter(|state| state.existence.is_open())?;
+        let CardKind::Chat(source) = &state.kind else {
+            return None;
+        };
+        crate::agent_execution::same_chat_process(&runtime.session, source).then(|| source.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn chat_start_intent_for_test(&self, card: CardId) -> Option<chat::Intent> {
+        self.chat_ui.attempt(card).map(|attempt| attempt.intent)
+    }
+
     pub(super) fn start_chat(
         &mut self,
         card: CardId,
@@ -19414,6 +19437,45 @@ impl Cagents {
     }
 
     pub(super) fn handle_chat_ui(&mut self, action: Action) -> Task<Message> {
+        if let Some(target) = action
+            .mutation_target()
+            .or_else(|| action.submission_target())
+            && self.chat_runtime_mut(target).is_some()
+            && let Some(open) = self.open_automation_pane_for_input(target.card, || {
+                super::automation_pane::Interaction::Chat(Box::new(action.clone()))
+            })
+        {
+            return open;
+        }
+        self.apply_chat_ui_action(action)
+    }
+
+    pub(super) fn keep_automation_composer_edit(
+        &mut self,
+        action: Action,
+        allow_async_paste: bool,
+    ) -> Option<Task<Message>> {
+        // The old window may already be typing while the registry changes.
+        // Keep local composer edits without acting on the retired handle.
+        // An imminent reattachment also invalidates any pending paste job.
+        let local = match &action {
+            Action::Composer(_, text_editor::Action::Edit(text_editor::Edit::Paste(text))) => {
+                allow_async_paste
+                    || self
+                        .chat_ui
+                        .copied_images
+                        .as_ref()
+                        .is_none_or(|copied| copied.carried(text).is_empty())
+            }
+            Action::Composer(_, edit) => edit.is_edit(),
+            Action::ComposerUndo(..) => true,
+            Action::Paste(..) => allow_async_paste,
+            _ => false,
+        };
+        local.then(|| self.apply_chat_ui_action(action))
+    }
+
+    fn apply_chat_ui_action(&mut self, action: Action) -> Task<Message> {
         // A refusal said since the last update answers the draft as it is.
         self.settle_composer_notes();
         if matches!(action, Action::ReopeningReady(..)) {

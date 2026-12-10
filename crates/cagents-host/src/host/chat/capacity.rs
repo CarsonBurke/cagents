@@ -817,6 +817,34 @@ fn load_history(session: &Session) -> Result<LoadedHistory, String> {
 }
 
 fn load_history_for_start(session: &Session) -> Result<LoadedHistory, chat::protocol::SetupError> {
+    require_history_owner_stopped(session)?;
+    load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
+}
+
+fn load_automation_history(
+    registry: &super::super::agent_execution::SharedRegistry,
+    session: &Session,
+) -> Result<LoadedHistory, chat::protocol::SetupError> {
+    require_history_owner_stopped(session)?;
+    if !matches!(session.launch.provider, Provider::Claude | Provider::Codex) {
+        let saved = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation_transcript(session)
+            .map_err(chat::protocol::SetupError::Unavailable)?
+            .ok_or_else(|| {
+                chat::protocol::SetupError::Unavailable(
+                    "This automation run's transcript is no longer saved.".into(),
+                )
+            })?;
+        return Ok(super::floor_history::saved_projection(&saved, session));
+    }
+    load_history_adapter(chat::protocol::create_automation_history_for_start(
+        &session.launch,
+    )?)
+}
+
+fn require_history_owner_stopped(session: &Session) -> Result<(), chat::protocol::SetupError> {
     if has_native_owner(session).map_err(|error| {
         if error.retryable {
             chat::protocol::SetupError::Unavailable(error.message)
@@ -828,7 +856,15 @@ fn load_history_for_start(session: &Session) -> Result<LoadedHistory, chat::prot
             "An authenticated native provider owner remains".into(),
         ));
     }
-    let (spec, mut adapter) = chat::protocol::create_history_for_start(&session.launch)?;
+    Ok(())
+}
+
+fn load_history_adapter(
+    (spec, mut adapter): (
+        chat::protocol::ProcessSpec,
+        Box<dyn chat::protocol::Adapter>,
+    ),
+) -> Result<LoadedHistory, chat::protocol::SetupError> {
     if !matches!(spec.transport, chat::protocol::TransportSpec::History) {
         return Err(
             "The saved conversation cannot currently be reopened as read-only history".into(),
@@ -954,6 +990,44 @@ pub(super) fn restore_saved_history(
             "Exact native chat not found; only saved read-only history can be reattached without a resident actor",
         ));
     }
+    install_saved_history(host, client, session, None)
+}
+
+/// Check the stopped process and canonical pane before opening a private
+/// history reader. A recognized source must never fall back to writer recovery.
+pub(super) fn restore_automation_history(
+    host: &SharedHost,
+    client: ClientId,
+    source: &Session,
+) -> Result<Option<ServerResponse>, ProtocolError> {
+    let Ok(registry) = super::super::agent_execution::registry(host) else {
+        return Ok(None);
+    };
+    if !registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .stopped_automation_history(source)
+        .map_err(retryable_unavailable)?
+    {
+        return Ok(None);
+    }
+    let mut session = source.clone();
+    session.proof = Some(
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .proof()
+            .clone(),
+    );
+    session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    install_saved_history(host, client, session, Some((registry, source))).map(Some)
+}
+
+fn install_saved_history(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+    automation: Option<(super::super::agent_execution::SharedRegistry, &Session)>,
+) -> Result<ServerResponse, ProtocolError> {
     let admission = Reservation::for_history(host, &session)?;
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -964,13 +1038,22 @@ pub(super) fn restore_saved_history(
         }
     }
     super::super::account_lifecycle::ensure_idle(host)?;
-    require_unmanaged_for_start(host, session.id).map_err(setup_error)?;
-    let (mut spec, adapter, mut initial) = load_history_for_start(&session).map_err(setup_error)?;
+    let (mut spec, adapter, mut initial) = if let Some((registry, source)) = &automation {
+        load_automation_history(registry, source)
+    } else {
+        require_unmanaged_for_start(host, session.id).map_err(setup_error)?;
+        load_history_for_start(&session)
+    }
+    .map_err(setup_error)?;
     spec.messages = crate::host::agent_execution::mailbox::recognizer(host, session.id);
     let store = chat::runtime::preflight_for_start(&spec, &mut initial).map_err(setup_error)?;
     let environment = spec.environment.clone();
     let weak = Arc::downgrade(host);
     let id = session.id;
+    let (ready, initialized) = automation
+        .is_some()
+        .then(|| std::sync::mpsc::sync_channel(1))
+        .unzip();
     let handle = Handle::start_owned(
         spec,
         adapter,
@@ -979,10 +1062,41 @@ pub(super) fn restore_saved_history(
         session.clone(),
         environment,
         None,
-        move |update| changed(&weak, id, update),
+        move |update| {
+            if matches!(update, Update::Presentation)
+                && let Some(ready) = &ready
+            {
+                let _ = ready.try_send(());
+            }
+            changed(&weak, id, update);
+        },
     )
     .map_err(retryable_unavailable)?;
-    let result = {
+    let result = (|| {
+        // Resolve/Attach must prove a read-only attachment in its first
+        // snapshot, before the client accepts a descriptor with a new proof.
+        if let Some(initialized) = initialized {
+            initialized
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| retryable_unavailable("The automation history reader is not ready"))?;
+        }
+        // A move, explicit Close or resumed agent may have changed the
+        // durable descriptor while the reader opened its local transcript.
+        let saved = match automation.as_ref() {
+            Some((registry, source)) => {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                if !registry
+                    .stopped_automation_history(source)
+                    .map_err(retryable_unavailable)?
+                {
+                    return Err(retryable_unavailable(
+                        "The stopped automation's pane changed",
+                    ));
+                }
+                Some(registry)
+            }
+            None => None,
+        };
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down
             || state.chats.contains_key(&id)
@@ -1018,6 +1132,14 @@ pub(super) fn restore_saved_history(
             };
             let response =
                 session_snapshot(&record.session, &record.handle).map_err(retryable_unavailable)?;
+            if saved.is_some()
+                && !matches!(&response, ServerResponse::ChatAttached { snapshot, .. }
+                    if snapshot.exited && snapshot.read_only_reason.is_some())
+            {
+                return Err(retryable_unavailable(
+                    "The automation history reader did not confirm its saved transcript",
+                ));
+            }
             record
                 .handle
                 .commit_native_installation()
@@ -1027,7 +1149,7 @@ pub(super) fn restore_saved_history(
             state.inventory_changed();
             Ok(response)
         }
-    };
+    })();
     if result.is_err() {
         let _ = handle.close();
     }

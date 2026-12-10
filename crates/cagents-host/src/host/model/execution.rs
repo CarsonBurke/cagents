@@ -17,6 +17,13 @@ use crate::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::{BTreeMap, BTreeSet};
 
+// Keep stopped automation history available for the window handling a
+// withdrawal. Older hidden runs must not crowd current agents out of its cap.
+const WORKSPACE_AGENTS_ORDER: &str = "(
+    json_extract(a.record,'$.process_end')=a.session_id
+    AND EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=a.id AND hidden=1)
+) IS TRUE, a.rowid DESC";
+
 /// The most agents an update names as holding it; it counts the rest.
 const MAX_UPDATE_HOLDS: usize = 32;
 
@@ -2526,13 +2533,21 @@ impl Registry {
     }
 
     pub(crate) fn agents(&self, origin: Option<&Origin>) -> Result<Vec<Agent>, String> {
+        self.agents_in_order(origin, "a.rowid DESC")
+    }
+
+    pub(super) fn workspace_agents(&self) -> Result<Vec<Agent>, String> {
+        self.agents_in_order(None, WORKSPACE_AGENTS_ORDER)
+    }
+
+    fn agents_in_order(&self, origin: Option<&Origin>, order: &str) -> Result<Vec<Agent>, String> {
         let origin = origin.map(encode).transpose()?;
         let mut statement = self
             .db
-            .prepare(
-                "SELECT record FROM agents WHERE closed = 0 AND (?1 IS NULL OR origin = ?1)
-             ORDER BY rowid DESC LIMIT 1024",
-            )
+            .prepare_cached(&format!(
+                "SELECT a.record FROM agents a WHERE a.closed=0 AND (?1 IS NULL OR a.origin=?1)
+                 ORDER BY {order} LIMIT 1024",
+            ))
             .map_err(|error| error.to_string())?;
         let records = statement
             .query_map([origin], |row| row.get::<_, String>(0))
@@ -2562,10 +2577,10 @@ impl Registry {
     /// even when its provider has never been attached by a window. Later runs
     /// and provider titles do not rename the original delegated task.
     pub(crate) fn agent_labels(&self) -> Result<Vec<(AgentId, String)>, String> {
-        let mut query = self.db.prepare(
+        let mut query = self.db.prepare_cached(&format!(
             "SELECT a.record, (SELECT r.request FROM agent_runs r WHERE r.agent=a.id ORDER BY r.rowid LIMIT 1)
-             FROM agents a WHERE a.closed=0 ORDER BY a.rowid DESC LIMIT 1024",
-        ).map_err(|error| error.to_string())?;
+             FROM agents a WHERE a.closed=0 ORDER BY {WORKSPACE_AGENTS_ORDER} LIMIT 1024",
+        )).map_err(|error| error.to_string())?;
         let rows = query
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))

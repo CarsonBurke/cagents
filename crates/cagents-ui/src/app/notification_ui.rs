@@ -35,11 +35,6 @@ pub enum Action {
         session: TerminalId,
         generation: u64,
     },
-    AutomationPaneOpenFailed {
-        generation: u64,
-        registry: uuid::Uuid,
-        error: String,
-    },
     InboxResolved {
         lineage: crate::agent_execution::Lineage,
         operation: uuid::Uuid,
@@ -1335,18 +1330,6 @@ impl Cagents {
                 }
                 Task::none()
             }
-            Action::AutomationPaneOpenFailed {
-                generation,
-                registry,
-                error,
-            } => {
-                if self.notification_ui.activation_generation == generation
-                    && self.workspace_model.identity == registry
-                {
-                    self.status = Some(TransientNotice::warning(error));
-                }
-                Task::none()
-            }
             Action::Activated(Target::AgentRun(run)) => {
                 if self.modal_is_open() || !self.automation_ui.can_open_run() {
                     self.status = Some(TransientNotice::warning(
@@ -1466,24 +1449,38 @@ impl Cagents {
             self.notification_ui.activation_attempt = None;
             return Task::none();
         }
-        let mut adopted = Task::none();
-        let id = if let Some(card) = existing {
-            if let Some(activation) = &managed {
-                let expected = &activation.session;
-                let current = match &card.kind {
-                    CardKind::Chat(session) => {
-                        crate::agent_execution::HostedSession::Chat(session.clone())
-                    }
-                    CardKind::Terminal(session) => {
-                        crate::agent_execution::HostedSession::Terminal(session.clone())
-                    }
-                    _ => unreachable!("session card"),
-                };
-                if !expected.same_process(&current) {
-                    return Task::none();
+        if let (Some(activation), Some(card)) = (&managed, existing) {
+            let current = match &card.kind {
+                CardKind::Chat(session) => {
+                    crate::agent_execution::HostedSession::Chat(session.clone())
                 }
+                CardKind::Terminal(session) => {
+                    crate::agent_execution::HostedSession::Terminal(session.clone())
+                }
+                _ => return Task::none(),
+            };
+            if !activation.session.same_process(&current) {
+                return Task::none();
             }
-            let id = card.id;
+        }
+        let existing = existing.map(|card| card.id);
+        if let Some(activation) = &managed
+            && matches!(
+                activation.agent.origin,
+                crate::agent_execution::Origin::Automation { .. }
+            )
+            && let Some(open) = self.open_automation_pane_before(
+                CardId::from_uuid(activation.agent.id.as_uuid()),
+                activation.session.clone(),
+                super::automation_pane::Interaction::Notification(
+                    self.notification_ui.activation_generation,
+                ),
+            )
+        {
+            return open;
+        }
+        let mut adopted = Task::none();
+        let id = if let Some(id) = existing {
             if let Some(activation) = &managed {
                 adopted = self
                     .adopt_execution_agent_activation_display(
@@ -1535,51 +1532,24 @@ impl Cagents {
             return Task::none();
         }
         let focus = self.focus_attention_card(id);
-        let mut keep_open = Task::none();
         if self.workspace.focused() == Some(id) {
             self.notification_ui.session_activation = None;
             self.notification_ui.activation_attempt = None;
-            if let Some(activation) = managed
-                && matches!(
-                    activation.agent.origin,
-                    crate::agent_execution::Origin::Automation { .. }
-                )
-                && !self.workspace_write_held()
-            {
-                keep_open = self.keep_opened_automation_pane(activation);
-            }
         }
-        Task::batch([adopted, focus, keep_open])
+        Task::batch([adopted, focus])
     }
 
-    fn keep_opened_automation_pane(&self, activation: ManagedActivation) -> Task<Message> {
-        let context = transport::Context::capture();
-        let generation = self.notification_ui.activation_generation;
-        let registry = self.workspace_model.identity;
-        let scoped = context.is_scoped();
-        let agent = activation.agent.id;
-        let session = activation.session;
-        iced::Task::future(async move {
-            tokio::task::spawn_blocking(move || {
-                let activity = Activity::ViewAutomations;
-                context
-                    .connect_existing_for(activity)?
-                    .open_automation_pane(agent, session)
-                    .map_err(|error| super::request_failure::message(error, activity, scoped))
-            })
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()))
-        })
-        .then(move |result| match result {
-            Ok(_) => Task::none(),
-            Err(error) => {
-                cosmic::task::message(Message::NotificationUi(Action::AutomationPaneOpenFailed {
-                    generation,
-                    registry,
-                    error,
-                }))
-            }
-        })
+    pub(super) fn finish_notification_pane_open(&mut self, generation: u64, opened: bool) -> bool {
+        if self.notification_ui.activation_generation != generation
+            || self.notification_ui.session_activation.is_none()
+        {
+            return false;
+        }
+        self.notification_ui.activation_attempt = None;
+        if !opened {
+            self.notification_ui.session_activation = None;
+        }
+        opened
     }
 
     /// The cards with unread journal news, and for each whose news says a
@@ -3092,6 +3062,8 @@ mod tests {
                 "reviewer · Review the cards".into(),
             )]),
         ));
+        assert!(app.card_state(card).is_none());
+        app.complete_automation_pane_open_for_test(card);
         assert_eq!(
             app.workspace_model.sequence, sequence,
             "no unrelated model wake is needed"
@@ -3117,6 +3089,9 @@ mod tests {
         app.workspace_model.sequence += 1;
         assert_eq!(Arc::as_ptr(&app.durable), unchanged);
         drop(app.retry_notification_activation());
+        assert_ne!(app.workspace.focused(), Some(card));
+        assert!(app.card_state(card).is_none());
+        app.complete_automation_pane_open_for_test(card);
         assert_eq!(app.workspace.focused(), Some(card));
         assert_eq!(app.durable.active_channel, agent.channel());
         assert!(app.notification_ui.session_activation.is_none());
@@ -3157,6 +3132,7 @@ mod tests {
         app.workspace_model.agents.push(agent.clone());
         drop(app.update_notifications(Action::Activated(Target::Session(session.id))));
         let card = CardId::from_uuid(agent.id.as_uuid());
+        app.complete_automation_pane_open_for_test(card);
         assert_eq!(app.workspace.focused(), Some(card));
         assert!(
             app.chat_start_pending(card),
@@ -3184,6 +3160,7 @@ mod tests {
         let session = activation_session(&agent).unwrap().id();
         app.workspace_model.agents.push(agent.clone());
         drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        app.complete_automation_pane_open_for_test(CardId::from_uuid(agent.id.as_uuid()));
         assert_eq!(
             agent.spec.target.placement, original,
             "accepted launch request remains immutable"
@@ -3276,6 +3253,7 @@ mod tests {
             app.workspace_model.agents.push(agent);
             let session = if saved_chat { console.id } else { native.id };
             drop(app.update_notifications(Action::Activated(Target::Session(session))));
+            app.complete_automation_pane_open_for_test(card.id);
             assert_eq!(app.durable.active_channel, Some(destination));
             assert_eq!(app.workspace.focused(), Some(card.id));
             assert_eq!(app.card_state(card.id).unwrap().kind, card.kind);
@@ -3364,6 +3342,7 @@ mod tests {
         );
         app.workspace_model.agents.push(agent);
         drop(app.update_notifications(Action::Activated(Target::Session(console.id))));
+        app.complete_automation_pane_open_for_test(id);
         assert_eq!(app.workspace.focused(), Some(id));
         assert_eq!(app.card_state(id).unwrap().kind, CardKind::Chat(native));
         assert_eq!(app.durable.cards.len(), initial_count + 1);
@@ -3433,6 +3412,7 @@ mod tests {
         app.workspace_model.views[0].revision += 1;
         app.workspace_model.sequence += 1;
         drop(app.retry_notification_activation());
+        app.complete_automation_pane_open_for_test(canonical);
         assert_eq!(app.workspace.focused(), Some(canonical));
         assert_eq!(
             app.card_state(canonical).unwrap().kind,
@@ -3661,6 +3641,7 @@ mod tests {
                 assert!(!app.sidebar_state.has_card_update(alias_id));
                 assert!(!app.notification_ui.acknowledged_for_test(notice));
                 drop(app.update_notifications(Action::Activated(Target::Session(session))));
+                app.complete_automation_pane_open_for_test(canonical);
                 assert!(!app.sidebar_state.has_card_update(canonical));
                 assert!(!app.sidebar_state.has_card_update(alias_id));
                 assert!(app.notification_ui.acknowledged_for_test(notice));
@@ -4106,6 +4087,7 @@ mod tests {
         app.settings_reset_confirm = false;
         drop(app.retry_notification_activation());
         let card = CardId::from_uuid(agent.id.as_uuid());
+        app.complete_automation_pane_open_for_test(card);
         assert_eq!(app.workspace.focused(), Some(card));
         let durable = Arc::make_mut(&mut app.durable);
         durable
@@ -4136,6 +4118,7 @@ mod tests {
         let card = CardId::from_uuid(agent.id.as_uuid());
         app.workspace_model.agents.push(agent.clone());
         drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        app.complete_automation_pane_open_for_test(card);
         assert_eq!(app.workspace.focused(), Some(card));
         assert_eq!(app.durable.active_channel, agent.channel());
     }

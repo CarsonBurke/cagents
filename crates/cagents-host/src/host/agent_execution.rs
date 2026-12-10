@@ -1934,13 +1934,18 @@ pub(super) fn publish_automation_pane(
     agent: AgentId,
     run: RunId,
 ) -> Result<(), String> {
-    let published = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .publish_automation_dispatch(agent, run)?;
-    if published {
-        announce(host, registry);
-    }
+    let removed = {
+        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(previous) = store.publish_automation_dispatch(agent, run)? else {
+            return Ok(());
+        };
+        // Hold the same store guard as an explicit Open while detaching the
+        // old records. The workspace change has committed and no History
+        // open can have re-published one of these sources yet.
+        super::chat::detach_replaced_automation_chats(host, &previous)
+    };
+    drop(removed);
+    announce(host, registry);
     Ok(())
 }
 

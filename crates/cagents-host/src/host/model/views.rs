@@ -389,13 +389,15 @@ fn current_agent_process(
 }
 
 /// Publish the exact bound surface with the shared view's ordinary insertion
-/// rules. An existing owner, alias or retired card already settled placement.
+/// rules. Automatic successors inherit the predecessor's slot and width.
+/// An existing owner, alias or retired card already settled placement.
 pub(super) fn publish_automation_pane(
     transaction: &rusqlite::Transaction<'_>,
     agent: &crate::agent_execution::Agent,
     title: &str,
     requested: Option<&crate::agent_execution::HostedSession>,
-) -> Result<bool, String> {
+    predecessors: &[crate::agent_execution::Agent],
+) -> Result<Option<Vec<crate::chat::Session>>, String> {
     use crate::agent_execution::{HostedSession, Surface};
     use crate::model::{CardId, CardKind};
     let id = CardId::from_uuid(agent.id.as_uuid());
@@ -404,16 +406,16 @@ pub(super) fn publish_automation_pane(
         || owner(transaction, id)?.is_some()
         || store::is_retired(transaction, id)?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let session = requested.cloned().or_else(|| match agent.spec.surface {
         Surface::Chat => agent.session.clone(),
         Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
     });
     let Some(session) = session.filter(HostedSession::has_complete_proof) else {
-        return Ok(false);
+        return Ok(None);
     };
-    let pane = crate::workspace_model::views::Pane {
+    let mut pane = crate::workspace_model::views::Pane {
         id,
         title: super::automations::workspace_title(title),
         user_title: None,
@@ -426,19 +428,60 @@ pub(super) fn publish_automation_pane(
         },
     };
     if resource_owner(transaction, &pane)?.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     let scope = &agent.placement;
     if !exists(transaction, scope)? {
-        return Ok(false);
+        return Ok(None);
     }
     store::register(transaction, scope)?;
+    let mut replaced = Vec::new();
+    let mut withdrawn = std::collections::HashSet::new();
+    let mut slot = None;
+    for predecessor in predecessors {
+        let Some(HostedSession::Chat(chat)) = &predecessor.session else {
+            continue;
+        };
+        let Some(view) = agent_retirement_view(transaction, predecessor)? else {
+            continue;
+        };
+        let old = CardId::from_uuid(predecessor.id.as_uuid());
+        if &view.scope == scope {
+            // Keep the newest predecessor's position if an older store has
+            // more than one automatic pane in the same destination.
+            let old_pane = view
+                .panes
+                .iter()
+                .find(|pane| pane.id == old)
+                .expect("agent retirement found this exact pane");
+            slot.get_or_insert((old, old_pane.width_fraction));
+            mark_automation_pane_hidden(transaction, old)?;
+            withdrawn.insert(old);
+        } else {
+            hide_automation_pane(transaction, predecessor)?;
+        }
+        replaced.push(chat.clone());
+    }
     let before = read(transaction, scope)?;
     let mut view = before.clone();
-    view.apply(&Change::Insert { pane, before: None })?;
+    let insert_before = slot.and_then(|(old, width)| {
+        pane.width_fraction = width;
+        before
+            .panes
+            .iter()
+            .skip_while(|pane| pane.id != old)
+            .skip(1)
+            .find(|pane| !withdrawn.contains(&pane.id))
+            .map(|pane| pane.id)
+    });
+    view.panes.retain(|pane| !withdrawn.contains(&pane.id));
+    view.apply(&Change::Insert {
+        pane,
+        before: insert_before,
+    })?;
     view.revision = store::next_revision(transaction)?;
     write_from(transaction, &before, &view, &mut Recorder::default())?;
-    Ok(true)
+    Ok(Some(replaced))
 }
 
 fn automation_pane_hidden(db: &Connection, id: crate::model::CardId) -> Result<bool, String> {
@@ -459,7 +502,8 @@ pub(super) fn hide_automation_pane(
     let id = crate::model::CardId::from_uuid(agent.id.as_uuid());
     let auto_open: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=?1 AND hidden=0)",
+            "SELECT EXISTS(SELECT 1 FROM automation_auto_panes WHERE agent=?1 AND hidden=0)
+                 AND NOT EXISTS(SELECT 1 FROM agent_policies WHERE agent=?1 AND interactive=1)",
             [id.to_string()],
             |row| row.get(0),
         )
@@ -472,15 +516,20 @@ pub(super) fn hide_automation_pane(
     };
     // The hidden marker must precede the deletion so the execution delta
     // reports a changed view without an irreversible card tombstone.
-    db.execute(
-        "UPDATE automation_auto_panes SET hidden=1 WHERE agent=?1",
-        [id.to_string()],
-    )
-    .map_err(|error| error.to_string())?;
+    mark_automation_pane_hidden(db, id)?;
     let mut view = before.clone();
     view.panes.retain(|pane| pane.id != id);
     view.revision = store::next_revision(db)?;
     write_from(db, &before, &view, &mut Recorder::default())
+}
+
+fn mark_automation_pane_hidden(db: &Connection, id: crate::model::CardId) -> Result<(), String> {
+    db.execute(
+        "UPDATE automation_auto_panes SET hidden=1 WHERE agent=?1",
+        [id.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
 }
 
 pub(super) fn exact_agent_pane(

@@ -340,6 +340,10 @@ fn dispatch(
             let registry = super::super::agent_execution::registry(host)
                 .map_err(super::super::automations::service::Error::from)
                 .map_err(super::super::automations::service::Error::into_protocol)?;
+            // Fresh-run settlement holds this gate while deciding whether
+            // to keep the pane and proving provider teardown.
+            let agent_gate = super::super::agent_execution::agent_gate(host, agent);
+            let _agent = agent_gate.lock().unwrap_or_else(|p| p.into_inner());
             let pane = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

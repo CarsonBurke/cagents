@@ -433,14 +433,12 @@ impl Cagents {
         let outcome = match result {
             Ok(Some(surface)) if current => {
                 self.retained_outputs.remove(&terminal);
+                let previous = self.card_keyboard_focus(card);
                 self.cards.insert(card, CardRuntime::Terminal(surface));
                 let mut tasks = vec![self.drain_terminal(card, 0)];
-                // Keyboard focus sat on the relaunch button while the card had
-                // no screen. Leaving it there would let one Enter reach both
-                // the button and the screen.
-                if self.workspace.focused() == Some(card) && !self.workspace_inputs_blocked() {
-                    tasks.push(self.focus_pane_keyboard(card));
-                }
+                // If the relaunch button held focus, give it to the screen so
+                // Enter reaches a single action.
+                tasks.push(self.handoff_terminal_keyboard(card, previous));
                 return Task::batch(tasks);
             }
             Ok(Some(surface)) => {
@@ -457,11 +455,7 @@ impl Cagents {
             }
         };
         self.retained_outputs.insert(terminal, outcome);
-        // Without a screen to type into, the keyboard belongs on the
-        // relaunch, so Enter still does what the footer says it does.
-        if current && self.workspace.focused() == Some(card) && !self.workspace_inputs_blocked() {
-            return self.focus_pane_keyboard(card);
-        }
+        // The primary action stays mounted when the screen is unavailable.
         Task::none()
     }
 
@@ -730,6 +724,107 @@ mod tests {
         let terminal = session.id;
         app.cards.insert(card, CardRuntime::Completed);
         (app, card, terminal)
+    }
+
+    #[test]
+    fn terminal_attachments_keep_sidebar_focus() {
+        use super::super::tests::{context_inspector_test_app, focused};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Attachment {
+            Live,
+            Retained,
+            Discarded,
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("terminal.sock");
+        // Keep the fixture connected but leave its handshake pending so an
+        // unrelated transport error cannot change the card under the callback.
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for (attachment, sidebar_has_focus) in [
+            (Attachment::Live, true),
+            (Attachment::Retained, true),
+            (Attachment::Discarded, true),
+            (Attachment::Live, false),
+            (Attachment::Retained, false),
+            (Attachment::Discarded, false),
+        ] {
+            let (mut app, card, terminal) = if matches!(attachment, Attachment::Live) {
+                let mut app = context_inspector_test_app(true);
+                let card = app.workspace.focused().unwrap();
+                let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
+                    panic!("expected a terminal");
+                };
+                let terminal = session.id;
+                app.register_presence(card, Exposure::Visible, Residency::Hydrating { epoch: 1 });
+                (app, card, terminal)
+            } else {
+                restored_ended_card()
+            };
+            app.workspace.resize_viewport(1200.0);
+            app.workspace.discard_widget_focus_request(card);
+            app.refresh_ui.focused = true;
+            assert!(app.card_holds_keyboard(card));
+
+            let previous = if sidebar_has_focus {
+                app.sidebar_model
+                    .projects
+                    .push(sidebar::SidebarProject::new(
+                        crate::model::ProjectId::new(),
+                        crate::repository::RepositoryId(uuid::Uuid::new_v4()),
+                        "Project".into(),
+                        "/repo".into(),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
+                drop(app.update(Message::FocusProjectSearch));
+                sidebar::search_focus_id()
+            } else {
+                app.card_keyboard_focus(card)
+            };
+            let focus_previous =
+                || iced::widget::operation::focus(previous.clone()).map(cosmic::Action::App);
+            assert_eq!(focused(&app, focus_previous()), Some(previous.clone()));
+            let surface = || {
+                TerminalSurface::from(
+                    HostedTerminalHandle::connect_at(&socket, terminal, None, |_| {}).unwrap(),
+                )
+            };
+            let arrived = match attachment {
+                Attachment::Live => {
+                    let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
+                        panic!("expected a terminal");
+                    };
+                    let session = session.clone();
+                    app.terminal_started_for_operation(
+                        card,
+                        terminal,
+                        Ok(StartedTerminal {
+                            handle: surface(),
+                            session,
+                            spawned: false,
+                            save_failure: None,
+                        }),
+                        Some(TerminalStartIntent::Background),
+                    )
+                }
+                Attachment::Retained => {
+                    app.retained_terminal_attached(card, terminal, Ok(Some(surface())))
+                }
+                Attachment::Discarded => app.retained_terminal_attached(card, terminal, Ok(None)),
+            };
+            let expected = if sidebar_has_focus {
+                previous.clone()
+            } else {
+                app.card_keyboard_focus(card)
+            };
+            assert_eq!(
+                focused(&app, focus_previous().chain(arrived)),
+                Some(expected),
+                "{attachment:?}, sidebar focus: {sidebar_has_focus}",
+            );
+        }
     }
 
     #[test]

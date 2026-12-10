@@ -4545,6 +4545,72 @@ fn an_automation_arriving_in_the_selected_channel_preserves_keyboard_focus() {
 }
 
 #[test]
+fn a_passive_automation_replacement_keeps_its_slot_without_moving_keyboard_focus() {
+    use crate::agent_execution::{HostedSession, Origin};
+    use crate::workspace_model::views::{Scope, View};
+
+    let (mut app, mut previous, previous_pane, destination) = unloaded_chat_label_fixture();
+    previous.origin = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    let another_pane = |origin, title: &str| {
+        let mut agent = previous.clone();
+        agent.id = crate::model::AgentId::new();
+        agent.origin = origin;
+        let Some(HostedSession::Chat(session)) = agent.session.as_mut() else {
+            unreachable!()
+        };
+        session.id = crate::model::TerminalId::new();
+        let mut pane = previous_pane.clone();
+        pane.id = CardId::from_uuid(agent.id.as_uuid());
+        pane.title = title.into();
+        pane.kind = CardKind::Chat(session.clone());
+        (agent, pane)
+    };
+    let (next, next_pane) = another_pane(previous.origin.clone(), "Later run");
+    let (other, other_pane) = another_pane(Origin::User, "Other conversation");
+    for (agent, pane) in [
+        (&previous, &previous_pane),
+        (&next, &next_pane),
+        (&other, &other_pane),
+    ] {
+        app.chrome_ui
+            .agent_labels
+            .insert(agent.id, pane.title.clone());
+    }
+    app.workspace = Workspace::default();
+    app.workspace.resize_viewport(1100.0);
+    Arc::make_mut(&mut app.durable).active_channel = Some(destination);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents = vec![previous, other];
+    model.views.push(View {
+        revision: 1,
+        panes: vec![previous_pane.clone(), other_pane.clone()],
+        ..View::empty(Scope::Channel(destination))
+    });
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+    assert_eq!(app.workspace.focused(), Some(previous_pane.id));
+    assert!(app.shared_views.attached.contains(&previous_pane.id));
+    app.keyboard_owed = None;
+    app.workspace.take_widget_focus_request();
+
+    model.sequence += 1;
+    model.agents.push(next);
+    model.views[0].revision += 1;
+    model.views[0].panes[0] = next_pane.clone();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [next_pane.id, other_pane.id]
+    );
+    assert_eq!(app.workspace.focused(), Some(next_pane.id));
+    assert!(app.card_state(previous_pane.id).is_none());
+    assert_eq!(app.workspace.take_widget_focus_request(), None);
+    assert_eq!(app.keyboard_owed, None);
+}
+
+#[test]
 fn a_saved_automation_title_that_normalizes_to_empty_uses_a_pane_title() {
     use crate::workspace_model::views::{Scope, View};
 
@@ -4585,8 +4651,12 @@ fn a_saved_automation_title_that_normalizes_to_empty_uses_a_pane_title() {
     }
 }
 
-#[test]
-fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
+fn mounted_automation_chat() -> (
+    Cagents,
+    crate::workspace_model::WorkspaceModel,
+    crate::workspace_model::views::Pane,
+    ChannelId,
+) {
     use crate::workspace_model::views::{Scope, View};
 
     let (mut app, mut agent, mut pane, destination) = unloaded_chat_label_fixture();
@@ -4622,27 +4692,29 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
         panic!("expected the automation chat to attach");
     };
-    let target = runtime.target;
     // The fixture handle reports its own host proof on attachment. The
     // daemon snapshot must describe that same proved conversation.
     model.agents[0].session = Some(crate::agent_execution::HostedSession::Chat(
         runtime.session.clone(),
     ));
     pane.kind = CardKind::Chat(runtime.session.clone());
-    let draft = "Keep this unsent follow-up";
-    drop(app.handle_chat_ui(super::super::chat_ui::Action::Composer(
-        target,
-        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(Arc::new(
-            draft.into(),
-        ))),
-    )));
-    assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+    model.sequence += 1;
+    model.views[0].revision = 2;
+    model.views[0].panes = vec![pane.clone()];
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    (app, model, pane, destination)
+}
+
+#[test]
+fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
+    use crate::workspace_model::views::Scope;
+
+    let (mut app, mut model, pane, destination) = mounted_automation_chat();
     let restored_state = app.persistent_workspace();
-    assert_eq!(restored_state.chat_drafts[&pane.id], draft);
     // A newer canonical view withdraws the automatic presentation without a
     // user close. The same agent and its exact conversation are still live.
     model.sequence += 1;
-    model.views[0].revision = 2;
+    model.views[0].revision = 3;
     model.views[0].panes.clear();
     drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
     assert!(app.card_state(pane.id).is_none());
@@ -4672,7 +4744,7 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
             .pending_chat_admissions
             .contains_key(&pane.id)
     );
-    assert_eq!(restored.durable.kept_chat_drafts[&pane.id].text, draft);
+    assert!(!restored.durable.kept_chat_drafts.contains_key(&pane.id));
     assert!(
         restored
             .shared_views
@@ -4701,13 +4773,13 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
         )
         .unwrap();
     let loaded = store.load_workspace(hidden.id, None).unwrap().unwrap();
-    assert_eq!(loaded.kept_chat_drafts[&pane.id].text, draft);
+    assert!(!loaded.kept_chat_drafts.contains_key(&pane.id));
     app = restored;
     app.durable = Arc::new(loaded);
     drop(app.apply_workspace_model_update(connected(model.clone())));
     assert!(app.card_state(pane.id).is_none());
     model.sequence += 1;
-    model.views[0].revision = 3;
+    model.views[0].revision = 4;
     model.views[0].panes.push(pane.clone());
     drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
     assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
@@ -4721,7 +4793,67 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
         },
     );
     drop(app.update(ready));
-    assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+    assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(""));
+}
+
+#[test]
+fn focus_and_first_chat_edit_claim_an_automatic_pane_before_withdrawal() {
+    for (focus, transport_lost) in [(false, false), (true, false), (false, true)] {
+        let (mut app, mut model, pane, _) = mounted_automation_chat();
+        if focus {
+            drop(app.update(Message::FocusCard(pane.id)));
+            assert!(
+                app.shared_views.automation_interaction.protects(pane.id),
+                "explicit focus claims the pane before the window can use it"
+            );
+        }
+        let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
+            panic!("expected the automation chat to attach");
+        };
+        let draft = "Keep this unsent follow-up";
+        let action = super::super::chat_ui::Action::Composer(
+            runtime.target,
+            iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Paste(
+                Arc::new(draft.into()),
+            )),
+        );
+        drop(app.handle_chat_ui(action));
+        assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(""));
+        let mut withdrawn = model.clone();
+        withdrawn.sequence += 1;
+        withdrawn.views[0].revision += 1;
+        withdrawn.views[0].panes.clear();
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(withdrawn)));
+        assert!(app.workspace.card(pane.id).is_some());
+        assert!(app.cards.contains_key(&pane.id));
+
+        // The registry has committed Open. A view read captured before it
+        // must not discard this pane or turn its draft into a closed draft.
+        let mut opened = app
+            .shared_views
+            .automation_interaction
+            .reply(pane.id, model.identity)
+            .expect("interaction must request durable Open");
+        opened.result = Arc::new(if transport_lost {
+            Err("The connection closed during Open".into())
+        } else {
+            model.sequence += 2;
+            model.views[0].revision += 2;
+            Ok(Some(model))
+        });
+        drop(app.update(Message::AutomationPaneOpened(opened)));
+        assert_eq!(
+            app.chat_start_intent_for_test(pane.id),
+            (!transport_lost).then_some(crate::chat::Intent::RestoreExisting),
+            "a republished chat refreshes its exact attachment without a provider launch"
+        );
+        assert_eq!(app.workspace.focused(), Some(pane.id));
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), [pane.id]);
+        assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
+        let saved = app.persistent_workspace();
+        assert_eq!(saved.chat_drafts[&pane.id], draft);
+        assert!(!saved.kept_chat_drafts.contains_key(&pane.id));
+    }
 }
 
 #[test]

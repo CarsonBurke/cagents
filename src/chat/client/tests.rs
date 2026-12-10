@@ -4903,6 +4903,59 @@ fn retained_reset_candidates_reject_changed_configuration_before_attach() {
 }
 
 #[test]
+fn a_retained_conversation_can_reopen_read_only_after_a_new_boot() {
+    let mut source = omp_card(Some(CONVERSATION), Some(host_proof("prior")));
+    source.proof.as_mut().unwrap().boot_id = "prior-boot".into();
+    source.launch.provider = crate::agent::Provider::Claude;
+    source.launch.recipe.program = "claude".into();
+    source.native_continuity = super::super::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    let mut resolved = source.clone();
+    resolved.proof = Some(host_proof("live"));
+    resolved.native_continuity = super::super::NativeContinuity::ReconnectOnly;
+
+    let body = Snapshot {
+        session_id: resolved.launch.session_id.clone(),
+        exited: true,
+        read_only_reason: Some("Saved automation transcript".into()),
+        ..Default::default()
+    };
+    let witness = UpgradeRecovery::confirmed(source.clone(), resolved.clone(), &resolved, &body)
+        .expect("the exact exited reader may reissue its saved conversation");
+    assert!(witness.validate());
+
+    let writable = Snapshot {
+        read_only_reason: None,
+        ..body.clone()
+    };
+    assert!(
+        UpgradeRecovery::confirmed(source.clone(), resolved.clone(), &resolved, &writable).is_err()
+    );
+    let changed_thread = Session {
+        launch: crate::chat::Launch {
+            session_id: Some("22222222-2222-4222-8222-222222222222".into()),
+            ..resolved.launch.clone()
+        },
+        ..resolved
+    };
+    assert!(!UpgradeRecovery::is_candidate(&source, &changed_thread));
+
+    let source = omp_card(None, Some(host_proof("prior")));
+    let resolved = Session {
+        proof: Some(host_proof("live")),
+        ..source.clone()
+    };
+    let archived = Snapshot {
+        session_id: None,
+        ..body
+    };
+    assert!(
+        UpgradeRecovery::confirmed(source, resolved.clone(), &resolved, &archived)
+            .expect("the exact archived pane does not need a resumable provider ID")
+            .validate()
+    );
+}
+
+#[test]
 fn retained_reset_witness_requires_exact_attachment_and_snapshot_confirmation() {
     for mismatch in 0..3 {
         let mut source = omp_card(Some(CONVERSATION), Some(host_proof("prior")));

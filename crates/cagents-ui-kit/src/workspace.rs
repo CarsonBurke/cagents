@@ -1551,6 +1551,9 @@ impl Workspace {
         if self.pending_widget_focus == Some(card) {
             self.pending_widget_focus = None;
         }
+        if self.focus_handoff == Some(card) {
+            self.focus_handoff = None;
+        }
     }
 
     pub fn take_widget_focus_request(&mut self) -> Option<CardId> {

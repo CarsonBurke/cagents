@@ -1,6 +1,7 @@
 mod account_ui;
 mod agent_ui;
 mod automation_approval;
+mod automation_pane;
 mod automation_ui;
 mod branch_ui;
 #[cfg(feature = "integrated-browser")]
@@ -4742,6 +4743,8 @@ pub enum Message {
     DaemonHealthUi(daemon_health_ui::Action),
     AccountUi(account_ui::Action),
     AutomationUi(crate::automation_ui::Action),
+    AutomationPaneOpened(automation_pane::Opened),
+    AutomationPaneHoverReady(CardId),
     /// The saved commands: their cached list and the pane's Commands view.
     Commands(command_ui::Action),
     PermissionReviewer(crate::permission_review_ui::Action),
@@ -6825,9 +6828,7 @@ impl Cagents {
                 // button. Once the terminal is mounted, move keyboard focus
                 // to its input surface; otherwise that button consumes the
                 // first Enter even though typed characters reach the PTY.
-                if self.card_holds_keyboard(card) {
-                    tasks.push(self.focus_pane_keyboard(card));
-                }
+                tasks.push(self.handoff_terminal_keyboard(card, self.card_header_widget_id(card)));
             }
             Err(error) if self.terminal_never_started(card) => {
                 // Nothing ran, so there is nothing to restore or reconnect:
@@ -10797,6 +10798,14 @@ impl Cagents {
             && !self.pane_content_inputs_blocked(card)
     }
 
+    fn handoff_terminal_keyboard(&self, card: CardId, previous: widget::Id) -> Task<Message> {
+        if !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        workspace_widget::handoff_focus(previous, self.card_keyboard_focus(card))
+            .map(cosmic::Action::App)
+    }
+
     fn restore_repository_editor_focus(&mut self) -> Task<Message> {
         let Some(card) = self
             .workspace
@@ -10841,8 +10850,27 @@ impl Cagents {
     /// [`Self::settle_owed_keyboard`] pays it when the input appears, unless
     /// the person chose another control in between.
     fn focus_pane_keyboard(&mut self, card: CardId) -> Task<Message> {
+        let generation = self.workspace_view_generation;
+        if let Some(open) = self.open_automation_pane_for_input(card, || {
+            automation_pane::Interaction::FocusKeyboard(generation)
+        }) {
+            return open;
+        }
         self.keyboard_owed = self.owes_chat_input(card).then_some(card);
         iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+    }
+
+    /// The pane's delayed Open must leave keyboard entry outside the strip
+    /// alone. The person can be typing in search while the daemon replies.
+    fn focus_confirmed_automation_keyboard(&mut self, card: CardId) -> Task<Message> {
+        self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        workspace_widget::focus_unless_held_outside(
+            self.workspace_scroll_id.clone(),
+            self.card_keyboard_focus(card),
+            Some(Message::HoverKeyboardHeldOutside(card)),
+            None,
+        )
+        .map(cosmic::Action::App)
     }
 
     /// The keyboard after a press inside the focused pane `card`. A press on
@@ -10859,6 +10887,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        let generation = self.workspace_view_generation;
+        if let Some(open) = self.open_automation_pane_for_input(card, || {
+            automation_pane::Interaction::FocusKeyboard(generation)
+        }) {
+            return open;
+        }
         self.keyboard_owed = self.owes_chat_input(card).then_some(card);
         workspace_widget::focus_card_if_outside(
             self.card_container_id(card),
@@ -10874,11 +10908,14 @@ impl Cagents {
         if !self.card_holds_keyboard(card) {
             return Task::none();
         }
-        self.keyboard_owed = self.owes_chat_input(card).then_some(card);
+        if !self.automation_pane_needs_open(card) {
+            return self.focus_confirmed_automation_keyboard(card);
+        }
         workspace_widget::focus_unless_held_outside(
             self.workspace_scroll_id.clone(),
             self.card_keyboard_focus(card),
             Some(Message::HoverKeyboardHeldOutside(card)),
+            Some(Message::AutomationPaneHoverReady(card)),
         )
         .map(cosmic::Action::App)
     }
@@ -10889,7 +10926,7 @@ impl Cagents {
         let Some(card) = self.workspace.focused() else {
             return Task::none();
         };
-        if !self.card_holds_keyboard(card) {
+        if !self.card_holds_keyboard(card) || self.automation_pane_needs_open(card) {
             return Task::none();
         }
         self.keyboard_owed = self.owes_chat_input(card).then_some(card);
@@ -11597,9 +11634,15 @@ impl Cagents {
             })
             .collect();
         self.keyboard_owed = None;
+        let generation = self.workspace_view_generation;
         tasks.push(
-            iced::widget::operation::focus(card_control_id(card, "chat-composer"))
-                .map(cosmic::Action::App),
+            self.open_automation_pane_for_input(card, || {
+                automation_pane::Interaction::FocusKeyboard(generation)
+            })
+            .unwrap_or_else(|| {
+                iced::widget::operation::focus(card_control_id(card, "chat-composer"))
+                    .map(cosmic::Action::App)
+            }),
         );
         Some(Task::batch(tasks))
     }
@@ -13242,7 +13285,9 @@ impl Cagents {
                                 .unwrap_or_else(|| STARTING_DIRECTORY.clone()),
                         )
                         .read_only(
-                            self.ended_terminal(id).is_some() || self.terminal_close_pending(id),
+                            self.ended_terminal(id).is_some()
+                                || self.terminal_close_pending(id)
+                                || (card_focused && self.automation_pane_needs_open(id)),
                         )
                         .on_read_only_submit(
                             (self.ended_terminal(id).is_some() && !self.terminal_close_pending(id))
@@ -20259,12 +20304,18 @@ impl Cagents {
                 if due { self.acknowledge_visible_pane() } else { Task::none() }
             }
             Message::FocusCard(id) => {
+                if let Some(open) = self.open_automation_pane_for_focus(id, Message::FocusCard(id)) {
+                    return open;
+                }
                 // Explicit activation also cancels a pending entry on this same
                 // card, even if no view has observed its acknowledgment yet.
                 self.set_terminal_review_owner(None);
                 self.choose_workspace_card(id)
             }
             Message::PaneWidgetFocused(id) => {
+                if let Some(open) = self.open_automation_pane_for_focus(id, Message::PaneWidgetFocused(id)) {
+                    return open;
+                }
                 self.set_terminal_review_owner(None);
                 self.focus_workspace_card(id)
             }
@@ -20937,14 +20988,29 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if let WorkspaceViewportEvent::PointerFocused { card, .. } = event
+                    && let Some(open) = self.open_automation_pane_for_focus(
+                        card,
+                        Message::Viewport { generation, event },
+                    )
+                {
+                    return open;
+                }
                 if let WorkspaceViewportEvent::PointerScrolled(card) = event {
-                    return self.read_scrolled_pane(card);
+                    let open = self.open_automation_pane_for_input(card, || automation_pane::Interaction::Read);
+                    return Task::batch([open.unwrap_or_else(Task::none), self.read_scrolled_pane(card)]);
                 }
                 // A rest changes only which pane is remembered, which
                 // nothing derived reads, so it returns before any projection.
-                if let WorkspaceViewportEvent::PointerRested(_) = event {
+                if let WorkspaceViewportEvent::PointerRested(card) = event {
+                    let reading = self.rest_wanted() == Some(card);
                     self.note_viewport_focus(event, self.workspace.focused());
-                    return Task::none();
+                    return if reading {
+                        self.open_automation_pane_for_input(card, || automation_pane::Interaction::Read)
+                            .unwrap_or_else(Task::none)
+                    } else {
+                        Task::none()
+                    };
                 }
                 if matches!(event, WorkspaceViewportEvent::PointerEntered(_))
                     && (!self.settings.focus_follows_mouse
@@ -21961,6 +22027,18 @@ impl Cagents {
                 } else {
                     task
                 }
+            }
+            Message::AutomationPaneOpened(opened) => self.automation_pane_opened(opened),
+            Message::AutomationPaneHoverReady(card) => {
+                if !self.card_holds_keyboard(card) {
+                    return Task::none();
+                }
+                let generation = self.workspace_view_generation;
+                self.open_automation_pane_for_input(
+                    card,
+                    || automation_pane::Interaction::FocusKeyboard(generation),
+                )
+                .unwrap_or_else(|| self.focus_confirmed_automation_keyboard(card))
             }
             Message::AutomationReceived {
                 sequence,

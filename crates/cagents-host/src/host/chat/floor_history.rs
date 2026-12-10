@@ -94,14 +94,12 @@ pub(super) fn recover_attachment(host: &SharedHost, requested: &Session) -> Resu
     Ok(true)
 }
 
-fn projection(
-    host: &SharedHost,
+pub(super) fn saved_projection(
     saved: &crate::upgrade::floor::StoppedSnapshot,
     session: &Session,
-) -> Result<(ProcessSpec, Step, chat::runtime::Store), String> {
+) -> (ProcessSpec, Box<dyn Adapter>, Step) {
     let mut spec = ProcessSpec::from(&session.launch.recipe);
     spec.transport = TransportSpec::History;
-    spec.messages = crate::host::agent_execution::mailbox::recognizer(host, saved.source.id);
     let mut events = vec![chat::Event::History {
         items: saved
             .snapshot
@@ -125,12 +123,64 @@ fn projection(
             .unwrap_or_else(|| crate::upgrade::floor::default_limitation(&saved.source).into()),
     });
     events.push(chat::Event::Exited { code: None });
-    let mut initial = Step {
+    let initial = Step {
         events,
         ..Step::default()
     };
+    (spec, Box::new(StoppedAdapter), initial)
+}
+
+fn projection(
+    host: &SharedHost,
+    saved: &crate::upgrade::floor::StoppedSnapshot,
+    session: &Session,
+) -> Result<(ProcessSpec, Step, chat::runtime::Store), String> {
+    let (mut spec, _, mut initial) = saved_projection(saved, session);
+    spec.messages = crate::host::agent_execution::mailbox::recognizer(host, saved.source.id);
     let store = chat::runtime::preflight(&spec, &mut initial)?;
     Ok((spec, initial, store))
+}
+
+pub(super) fn bounded_automation_transcript(
+    source: &Session,
+    snapshot: chat::Snapshot,
+) -> Result<crate::upgrade::floor::StoppedSnapshot, String> {
+    // Save the transcript tail, without provider runtime, input queues or
+    // inventories. The firing history's retention policy reclaims these rows.
+    const MAX_ITEMS_JSON_BYTES: usize = 512 * 1024;
+    let mut remaining = MAX_ITEMS_JSON_BYTES;
+    let mut items = Vec::new();
+    for item in snapshot.items.iter().rev() {
+        let bytes = serde_json::to_vec(item)
+            .map_err(|error| error.to_string())?
+            .len()
+            + 1;
+        let Some(rest) = remaining.checked_sub(bytes) else {
+            break;
+        };
+        remaining = rest;
+        items.push(Arc::clone(item));
+    }
+    items.reverse();
+    let truncated = items.len() < snapshot.items.len() || snapshot.has_earlier;
+    Ok(crate::upgrade::floor::StoppedSnapshot {
+        source: source.clone(),
+        snapshot: chat::Snapshot {
+            items,
+            title: snapshot.title,
+            session_id: snapshot.session_id,
+            exited: true,
+            ..Default::default()
+        },
+        limitation: Some(
+            if truncated {
+                "This is the saved end of the automation conversation."
+            } else {
+                "This is the saved automation conversation."
+            }
+            .into(),
+        ),
+    })
 }
 
 pub(super) fn reload(

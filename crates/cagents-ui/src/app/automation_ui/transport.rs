@@ -63,7 +63,7 @@ impl Connection {
             .map(|pane| pane.is_some())
     }
 
-    pub(super) fn read_workspace_model(
+    pub(in crate::app) fn read_workspace_model(
         &mut self,
     ) -> Result<crate::workspace_model::WorkspaceModel, crate::control::ControlError> {
         self.client.read_workspace_model()

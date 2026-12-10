@@ -5,7 +5,7 @@ use crate::question::Question;
 use crate::{
     account::AccountId,
     agent::Provider,
-    agent_execution::{Spec, Surface, Target},
+    agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
         Automation, Definition, Firing, HistoryCursor, Request, Response, RunDetail, Schedule,
         SchedulePattern, SessionMode, Summary, Visibility,
@@ -145,6 +145,38 @@ pub enum Effect {
     Request { sequence: u64, request: Request },
     OpenRun(RunDetail),
     ReadRun(RunRead),
+}
+
+/// Run history can reopen a retained agent, but a finished fresh console has
+/// no live agent to open. Its result and any remaining workspace pane are
+/// independent of this action.
+pub fn openable_run_agent(detail: &RunDetail) -> Option<&Agent> {
+    let agent = detail.agent.as_ref()?;
+    if agent.closed
+        || agent.session.is_none()
+        || agent.origin
+            != (Origin::Automation {
+                id: detail.firing.automation,
+            })
+    {
+        return None;
+    }
+    if detail.definition.session_mode == SessionMode::Fresh
+        && agent.spec.surface == Surface::Terminal
+        && (!detail.firing.state.is_active()
+            || detail
+                .run
+                .as_ref()
+                .is_some_and(|run| run.state.is_terminal())
+            || agent
+                .console
+                .as_ref()
+                .and_then(|console| console.continuity.live_proof())
+                .is_none_or(|proof| !proof.is_complete()))
+    {
+        return None;
+    }
+    Some(agent)
 }
 
 /// The execution state shown by an explicit receipt open.
@@ -976,7 +1008,8 @@ impl State {
             Action::Edit | Action::Enable | Action::Pause | Action::RunNow | Action::Remove => {
                 self.selected.is_some()
             }
-            Action::CloseRun | Action::CancelRun | Action::OpenSession => self.run.is_some(),
+            Action::CloseRun | Action::CancelRun => self.run.is_some(),
+            Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
             Action::CancelEdit
             | Action::Save
             | Action::Field(..)
@@ -2117,7 +2150,11 @@ impl State {
                 }
             }
             Action::OpenSession => {
-                if let Some(run) = &self.run {
+                if let Some(run) = self
+                    .run
+                    .as_ref()
+                    .filter(|run| openable_run_agent(run).is_some())
+                {
                     return self
                         .request(Pending::OpenRun, Request::ShowFiring { id: run.firing.id });
                 }
@@ -2987,11 +3024,7 @@ impl State {
                         button(
                             "Open agent",
                             Action::OpenSession,
-                            !busy
-                                && run
-                                    .agent
-                                    .as_ref()
-                                    .is_some_and(|agent| !agent.closed && agent.session.is_some()),
+                            !busy && openable_run_agent(run).is_some(),
                         ),
                     ])
                     .spacing(space::S)
@@ -5046,6 +5079,93 @@ mod tests {
         detail.firing.diagnostic = firing_diagnostic.map(str::to_owned);
         detail.run = Some(run);
         detail
+    }
+
+    #[test]
+    fn run_history_opens_a_live_fresh_terminal_until_it_finishes() {
+        use crate::{
+            agent_execution::{HostedSession, Placement, State as RunState},
+            automations::FiringState,
+            model::{
+                BootId, ChannelId, HostIncarnation, HostSessionId, LaunchRecipe,
+                TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
+            },
+        };
+
+        let mut detail = diagnostic_run(None, None);
+        detail.definition.session_mode = SessionMode::Fresh;
+        detail.definition.agent.surface = Surface::Terminal;
+        let console = TerminalSession {
+            id: TerminalId::new(),
+            launch: LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: "/work".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            transcript_path: None,
+            resume_hint: None,
+            predecessor: None,
+            recovery_origin: None,
+            owned_codex_listener: None,
+            continuity: TerminalContinuity::Live {
+                host_session_id: HostSessionId::new("host"),
+                boot_id: BootId::new("boot"),
+                host_incarnation: HostIncarnation::new("instance"),
+            },
+        };
+        detail.agent = Some(Agent {
+            name: None,
+            id: detail.firing.agent.unwrap(),
+            origin: Origin::Automation {
+                id: detail.firing.automation,
+            },
+            spec: detail.definition.agent.clone(),
+            placement: Placement::Channel(ChannelId::new()),
+            session: Some(HostedSession::Terminal(console.clone())),
+            console: Some(console),
+            created_ms: 100,
+            closed: false,
+        });
+        detail.firing.state = FiringState::Running;
+        detail.run.as_mut().unwrap().state = RunState::Running;
+        let mut state = State {
+            run: Some(detail.clone()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            state.update(Action::OpenSession),
+            Some(Effect::Request {
+                request: Request::ShowFiring { .. },
+                ..
+            })
+        ));
+
+        // The execution result can settle ahead of its firing's history row.
+        detail.run.as_mut().unwrap().state = RunState::Succeeded;
+        assert!(openable_run_agent(&detail).is_none());
+        detail.firing.state = FiringState::Succeeded;
+        detail
+            .agent
+            .as_mut()
+            .unwrap()
+            .console
+            .as_mut()
+            .unwrap()
+            .continuity = TerminalContinuity::Exited {
+            last_exit: TerminalExit {
+                code: Some(0),
+                signal: None,
+                occurred_at_unix_ms: 200,
+            },
+        };
+        let mut state = State {
+            run: Some(detail),
+            ..Default::default()
+        };
+        assert!(state.update(Action::OpenSession).is_none());
+        assert!(state.pending.is_none());
     }
 
     #[test]

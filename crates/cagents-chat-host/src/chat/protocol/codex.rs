@@ -326,6 +326,55 @@ pub fn thread_writer_lock(launch: &Launch, thread: &str) -> Option<PathBuf> {
     )
 }
 
+pub(super) fn create_history_for_start(
+    launch: &Launch,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    struct SavedHistory(Step);
+    impl Adapter for SavedHistory {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(std::mem::take(&mut self.0))
+        }
+
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Err("The saved Codex conversation is read-only".into())
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Err("The saved Codex conversation has no provider connection".into())
+        }
+    }
+
+    let id = launch
+        .session_id
+        .as_deref()
+        .ok_or("The Codex conversation has no confirmed thread ID")?;
+    let home = launch
+        .provider
+        .session_root(&launch.recipe)
+        .ok_or("Cannot locate the Codex conversation's saved history")?;
+    let path = crate::agent::codex_rollout(&home, id)
+        .or_else(|error| crate::agent::codex_archived_rollout(&home, id).map_err(|_| error))
+        .map_err(super::SetupError::Unavailable)?;
+    let items = rollout::read(&path).map_err(super::SetupError::Unavailable)?;
+    let initial = Step {
+        events: vec![
+            Event::History {
+                items,
+                has_earlier: false,
+                unfetched: None,
+            },
+            Event::ReadOnlyHistory {
+                reason: "This automation run has finished.".into(),
+            },
+            Event::Exited { code: None },
+        ],
+        ..Step::default()
+    };
+    let mut spec = ProcessSpec::from(&launch.recipe);
+    spec.transport = TransportSpec::History;
+    Ok((spec, Box::new(SavedHistory(initial))))
+}
+
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     create_for_start(launch).map_err(|error| error.to_string())
 }

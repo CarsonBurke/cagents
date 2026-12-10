@@ -1,5 +1,5 @@
 use super::*;
-use crate::automation_ui::{Action, Effect, TargetChoice};
+use crate::automation_ui::{Action, Effect, TargetChoice, openable_run_agent};
 
 pub(super) mod transport;
 
@@ -183,27 +183,29 @@ impl Cagents {
                         let mut opened_model = None;
                         if opens_writable_pane
                             && let crate::automations::Response::Detail(detail) = &response
-                            && let Some(agent) = detail.agent.as_ref().filter(|agent| {
-                                !agent.closed
-                                    && matches!(agent.origin, crate::agent_execution::Origin::Automation { id } if id == detail.firing.automation)
-                            })
+                            && let Some(agent) = openable_run_agent(detail)
                         {
                             use crate::agent_execution::{HostedSession, Surface};
                             let session = match agent.spec.surface {
                                 Surface::Chat => agent.session.clone(),
-                                Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
+                                Surface::Terminal => {
+                                    agent.console.clone().map(HostedSession::Terminal)
+                                }
                             };
                             if let Some(session) = session.filter(HostedSession::has_complete_proof)
-                                && client.open_automation_pane(agent.id, session).map_err(|error| {
-                                    super::request_failure::message(error, activity, scoped)
-                                })?
+                                && client.open_automation_pane(agent.id, session).map_err(
+                                    |error| {
+                                        super::request_failure::message(error, activity, scoped)
+                                    },
+                                )?
                             {
                                 // This read follows the explicit open on the
                                 // same host. Its canonical placement and proof
                                 // can reach this window before the watcher.
-                                opened_model = Some(client.read_workspace_model().map_err(|error| {
-                                    super::request_failure::message(error, activity, scoped)
-                                })?);
+                                opened_model =
+                                    Some(client.read_workspace_model().map_err(|error| {
+                                        super::request_failure::message(error, activity, scoped)
+                                    })?);
                             }
                         }
                         // An explicit Open must have its accepted title before
@@ -248,17 +250,12 @@ impl Cagents {
                 })
             }
             Some(Effect::OpenRun(detail)) => {
-                let Some(agent) = detail.agent else {
-                    return Task::none();
-                };
-                if agent.closed
-                    || !matches!(agent.origin, crate::agent_execution::Origin::Automation { id } if id == detail.firing.automation)
-                {
-                    self.status = Some(TransientNotice::error(
-                        "This run has no live automation agent. Its result remains in history.",
+                let Some(agent) = openable_run_agent(&detail) else {
+                    self.status = Some(TransientNotice::warning(
+                        "This run has no agent to open. Its result remains in history.",
                     ));
                     return Task::none();
-                }
+                };
                 if self
                     .card_state(CardId::from_uuid(agent.id.as_uuid()))
                     .is_some_and(|card| !card.existence.is_open())
@@ -268,7 +265,7 @@ impl Cagents {
                     ));
                     return Task::none();
                 }
-                let Some(placement) = self.workspace_model.agent_view_scope(&agent).cloned() else {
+                let Some(placement) = self.workspace_model.agent_view_scope(agent).cloned() else {
                     self.status = Some(TransientNotice::warning(
                         "This agent's exact pane is no longer available in a single view. Its result remains available in run history.",
                     ));
@@ -311,9 +308,7 @@ impl Cagents {
                         self.navigate_to_worktree(path.clone(), false)
                     }
                 };
-                let adopted = self
-                    .adopt_execution_agent(&agent)
-                    .unwrap_or_else(Task::none);
+                let adopted = self.adopt_execution_agent(agent).unwrap_or_else(Task::none);
                 Task::batch([
                     adopted,
                     selected,

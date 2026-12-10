@@ -113,6 +113,17 @@ pub(crate) fn discard_execution_delta_in(db: &rusqlite::Connection) -> Result<()
     db.execute_batch(CLEAR).map_err(|error| error.to_string())
 }
 
+/// Include the agent's descriptor with a view publication, even when the
+/// agent row is unchanged and may have fallen outside the window's snapshot.
+pub(super) fn record_agent(db: &Connection, id: AgentId) -> Result<(), String> {
+    db.execute(
+        "INSERT OR IGNORE INTO execution_agent_changes VALUES (?1)",
+        [id.to_string()],
+    )
+    .map(drop)
+    .map_err(|error| error.to_string())
+}
+
 impl Registry {
     /// Public model edits publish their own precise effects. Their temporary
     /// inventory must not be repeated by a later execution announcement.

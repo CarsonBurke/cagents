@@ -539,6 +539,7 @@ impl RetainedEditorBlocker {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) automation_interaction: super::automation_pane::State,
     /// Panes going back to the project they work in, each waiting for the
     /// channel made for it there to be published (#6630).
     pub(super) moves_awaiting_channel: Vec<AwaitedMove>,
@@ -961,6 +962,7 @@ impl State {
     #[cfg(test)]
     pub(super) fn publication_copy(&self) -> Self {
         let Self {
+            automation_interaction,
             removals,
             snapshot_sequence,
             reconciled_topology: _,
@@ -1042,6 +1044,7 @@ impl State {
             settled_publication: _,
         } = self;
         Self {
+            automation_interaction: automation_interaction.clone(),
             removals: removals.clone(),
             snapshot_sequence: *snapshot_sequence,
             terminal_source_workers: terminal_source_workers.clone(),
@@ -6098,6 +6101,9 @@ impl Cagents {
             {
                 continue;
             }
+            if self.keeps_interacting_automation_pane(id, view) {
+                continue;
+            }
             let (pending, saved_copy) = self.preserve_pending_shared_upgrade(id);
             tasks.push(pending);
             retained_upgrades.extend(saved_copy);
@@ -6591,6 +6597,7 @@ impl Cagents {
             .into_iter()
             .filter(|id| {
                 (self.keeps_local_projection(*id) && !shared.contains(id))
+                    || (!shared.contains(id) && self.keeps_interacting_automation_pane(*id, view))
                     || self.shared_views.retained.contains(id)
                     || self.reopen_pending(*id)
                     || self.awaits_first_publication(*id, view)
@@ -6610,6 +6617,7 @@ impl Cagents {
             // meanwhile.
             if shared.contains(&id)
                 || !(self.keeps_local_projection(id)
+                    || self.keeps_interacting_automation_pane(id, view)
                     || self.reopen_pending(id)
                     || self.awaits_first_publication(id, view))
             {
@@ -6897,6 +6905,10 @@ impl Cagents {
         )
     }
 
+    fn keeps_interacting_automation_pane(&self, id: CardId, view: &View) -> bool {
+        self.shared_views.automation_interaction.protects(id) && !self.pane_retired(id, view)
+    }
+
     /// A cached automatic pane does not get to seed itself into a view after
     /// a headless firing removed it. An explicitly opening or moving pane
     /// still has its ordinary publication pending.
@@ -6913,11 +6925,13 @@ impl Cagents {
                 let id = CardId::from_uuid(agent.id.as_uuid());
                 let scope = &agent.placement;
                 if listed.contains(&id)
+                    || self.shared_views.automation_interaction.protects(id)
                     || !self.shared_views.attached.contains(&id)
                     || self.shared_views.quarantined.contains(&id)
                     || self.reopen_pending(id)
                     || selected.is_some_and(|selected| !selected.contains(scope))
                     || !self.matches_live_automation_pane(id, agent)
+                    || self.shared_chat_has_local_work(id)
                     || self.shared_views.pending.iter().any(|(_, _, change)| {
                         change.pane_id() == id
                             && matches!(
@@ -7013,11 +7027,14 @@ impl Cagents {
                                     if crate::agent_execution::same_chat_process(current, session))
                         }
                         CardKind::Terminal(current) => {
-                            current.continuity.live_proof().is_some_and(|proof| proof.is_complete())
+                            (current.continuity.live_proof().is_some_and(|proof| proof.is_complete())
                                 && (agent.console.as_ref().is_some_and(|session| {
                                     crate::agent_execution::same_terminal_process(current, session)
                                 }) || matches!(&agent.session, Some(HostedSession::Terminal(session))
-                                    if crate::agent_execution::same_terminal_process(current, session)))
+                                    if crate::agent_execution::same_terminal_process(current, session))))
+                                || crate::workspace_model::views::ended_managed_terminal_matches(
+                                    agent, current,
+                                )
                         }
                         _ => false,
                     }
@@ -7140,13 +7157,19 @@ impl Cagents {
     }
 
     fn is_automation_agent_card(&self, card: CardId) -> bool {
-        self.workspace_model.agents.iter().any(|agent| {
-            agent.id.as_uuid() == card.as_uuid()
-                && matches!(
-                    agent.origin,
-                    crate::agent_execution::Origin::Automation { .. }
-                )
-        })
+        self.automation_for_card(card).is_some()
+    }
+
+    fn automation_for_card(&self, card: CardId) -> Option<uuid::Uuid> {
+        let agent = self
+            .workspace_model
+            .agents
+            .iter()
+            .find(|agent| agent.id.as_uuid() == card.as_uuid())?;
+        match agent.origin {
+            crate::agent_execution::Origin::Automation { id } => Some(id),
+            _ => None,
+        }
     }
 
     /// An older daemon may have published a name consisting only of bidi
@@ -7276,13 +7299,31 @@ impl Cagents {
                 .cloned(),
         );
         let previous_focus = self.workspace.focused();
+        let withdrawn_automation = previous_focus
+            .filter(|card| detached.contains(card))
+            .and_then(|card| self.automation_for_card(card));
+        let successor = withdrawn_automation.and_then(|automation| {
+            let slot = self
+                .workspace
+                .order()
+                .position(|id| Some(id) == previous_focus)?;
+            cards
+                .get(slot)
+                .filter(|card| self.automation_for_card(card.id) == Some(automation))
+                .map(|card| card.id)
+        });
         let _ = self.workspace.arrange(cards);
+        if let Some(card) = successor {
+            let _ = self.workspace.focus_without_scrolling(card);
+        }
         if let Some(card) = self.workspace.focused()
             && previous_focus != Some(card)
-            && (background_automation == Some(card) || self.is_automation_agent_card(card))
+            && (withdrawn_automation.is_some()
+                || background_automation == Some(card)
+                || self.is_automation_agent_card(card))
         {
-            // An arriving automation can replace an untouched composer.
-            // The selection follows the strip, while the keyboard stays put.
+            // Passive arrivals and withdrawals update the strip's selection
+            // without giving its new selection the keyboard.
             self.workspace.discard_widget_focus_request(card);
         }
     }

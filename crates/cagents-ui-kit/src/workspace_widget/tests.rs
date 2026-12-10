@@ -1169,7 +1169,7 @@ fn hover_and_activation_focus_keep_a_control_the_person_is_using() {
             let task = if activation {
                 focus_if_unheld::<bool>(target.clone())
             } else {
-                focus_unless_held_outside(workspace.clone(), target.clone(), Some(true))
+                focus_unless_held_outside(workspace.clone(), target.clone(), Some(true), None)
             };
             let mut reported = false;
             let mut stream = cosmic::iced::runtime::task::into_stream(task)

@@ -219,7 +219,7 @@ pub(in crate::host) fn reconcile_agent_run(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::host) enum AutomationRelease {
     Close,
-    KeepPane,
+    Fresh,
     Reuse,
 }
 
@@ -236,7 +236,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
     let gate = agent_gate(host, expected.agent);
     let dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let registry = registry(host)?;
-    let (agent, stopped) = {
+    let (agent, keep_pane, stopped) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let agent = registry.agent(expected.agent)?;
         if !matches!(agent.origin, Origin::Automation { .. }) {
@@ -262,9 +262,10 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if registry.pending_agent_launch(agent.id)?.is_some() {
             return Err("Provider startup ownership remains unconfirmed".into());
         }
-        let stopped =
-            release == AutomationRelease::KeepPane && registry.agent_process_ended(agent.id)?;
-        (agent, stopped)
+        let keep_pane =
+            release == AutomationRelease::Fresh && registry.keeps_automation_pane(&agent)?;
+        let stopped = keep_pane && registry.agent_process_ended(agent.id)?;
+        (agent, keep_pane, stopped)
     };
     if let Some(source) = &agent.session {
         let HostedSession::Chat(source) = source else {
@@ -346,20 +347,16 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             }
             // The transaction repeats these fences against the scheduler's
             // independent WAL connection before any authority is revoked.
-            if !store.settle_historical_automation(
-                &agent,
-                expected,
-                now(),
-                release == AutomationRelease::KeepPane,
-            )? {
+            if !store.settle_historical_automation(&agent, expected, now(), keep_pane)? {
                 return Err("The historical agent changed before its retirement".into());
             }
             drop(store);
             drop(_reservation);
             announce(host, &registry);
-            return Ok(match release {
-                AutomationRelease::KeepPane => Reconciliation::Idle,
-                AutomationRelease::Close | AutomationRelease::Reuse => Reconciliation::Closed,
+            return Ok(if keep_pane {
+                Reconciliation::Idle
+            } else {
+                Reconciliation::Closed
             });
         }
         let handle = handle.ok_or(
@@ -382,7 +379,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         } else {
             None
         };
-        if release == AutomationRelease::KeepPane {
+        if keep_pane {
             // The console acknowledges the persisted outcome after printing
             // it. Give an attached worker a bounded chance to flush its
             // result, even while the app window is closed.
@@ -404,7 +401,13 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             if let Some(generation) = idle_generation {
                 handle.close_if_idle_for_resume(generation, detached)?;
             }
-            super::super::chat::settle_visible_automation(host, &agent, source, &handle)?;
+            super::super::chat::settle_visible_automation(
+                host,
+                &agent,
+                expected.id,
+                source,
+                &handle,
+            )?;
             return Ok(Reconciliation::Idle);
         }
         if release == AutomationRelease::Reuse {
@@ -423,7 +426,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             ClientRequest::ChatClose { chat_id: source.id },
         )
         .map_err(|error| error.message)?;
-    } else if release != AutomationRelease::Close {
+    } else if release == AutomationRelease::Reuse {
         // A conclusive pre-provider failure has nothing to reuse. Retire only
         // its exact empty dispatch, so normal scheduler release can clear the
         // reusable slot without replaying the failed run. Pending or uncertain
