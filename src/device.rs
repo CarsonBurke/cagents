@@ -1,5 +1,5 @@
-//! Window-wide backend selection. Remote connections use the user's SSH trust
-//! configuration, never a network listener or a copied credential store.
+//! Window-wide backend selection. The SSH carrier uses the user's existing
+//! SSH trust configuration.
 use crate::descriptor::OutputHangup;
 pub use crate::device_selection::is_remote;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,15 @@ mod multiplex;
 mod no_start_tests;
 pub mod placement;
 pub mod provision;
+mod reachability;
+mod ssh_diagnostics;
+pub use reachability::{
+    ConnectionDiagnostics, ConnectionPath, Reachability, Recovery, StartupFailure, Unreachable,
+    UnreachableReason, Unresponsive, reachability_kind, startup_failure, unreachable, unresponsive,
+};
+use ssh_diagnostics::ssh_exit_diagnostics;
+#[cfg(test)]
+use ssh_diagnostics::ssh_reason;
 pub mod window_retirement;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +60,7 @@ struct Devices {
 /// exactly one context; this does not introduce per-pane device selection.
 struct ConnectionContext {
     device: Device,
+    carrier: CarrierDiagnostics,
     no_start: bool,
     environment: OnceLock<
         std::collections::BTreeMap<
@@ -68,6 +78,7 @@ impl ConnectionContext {
     fn new(device: Device) -> Self {
         Self {
             device,
+            carrier: CarrierDiagnostics::Ssh,
             // Retain inherited policy before deferred bridge work. Window
             // restoration is transient and remains an operation-level policy.
             no_start: crate::control::daemon_autostart_disabled(),
@@ -214,145 +225,26 @@ impl std::error::Error for Incompatible {}
 pub fn incompatible(error: &io::Error) -> Option<&Incompatible> {
     error.get_ref().and_then(|error| error.downcast_ref())
 }
-/// SSH itself could not reach the device: it did not answer, its name did
-/// not resolve, or it refused the login. Asking it anything else would wait
-/// on the same connection, so a caller reports this and stops.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unreachable {
-    pub device: String,
-    pub host: String,
-    /// What SSH said, such as `connect to host … port 22: Connection timed out`.
-    pub reason: String,
-}
-/// Joins the device's name to SSH's reason; [`reads_as_unreachable`] finds it.
-const UNREACHABLE_INFIX: &str = " could not be reached over SSH: ";
-impl std::fmt::Display for Unreachable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            device,
-            host,
-            reason,
-        } = self;
-        write!(
-            f,
-            "{device}{UNREACHABLE_INFIX}{reason}. Check that `ssh {host}` connects without asking for a password, then try again."
-        )
-    }
-}
-impl std::error::Error for Unreachable {}
-/// The SSH failure `error` reports, if it is one.
-pub fn unreachable(error: &io::Error) -> Option<&Unreachable> {
-    error.get_ref().and_then(|error| error.downcast_ref())
-}
-/// Joins the device's name to what it did not do; [`reads_as_unresponsive`]
-/// finds it.
-const UNRESPONSIVE_INFIX: &str = " was reached over SSH, but ";
-/// SSH reached the device, but nothing came back from cagents there before
-/// the caller stopped waiting: a slow login, or a daemon that accepted and
-/// then hung. Unlike [`Unreachable`], asking the device again may work.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Unresponsive {
-    pub device: String,
-    pub host: String,
-    /// The device's cagents, as its saved entry names it.
-    pub executable: String,
-    pub reached: Reached,
-}
-impl std::fmt::Display for Unresponsive {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            device,
-            host,
-            executable,
-            reached,
-        } = self;
-        let wait = answer_wait();
-        let status = ssh_command_hint(host, executable, "daemon status");
-        match reached {
-            Reached::BridgeStarted => write!(
-                f,
-                "{device}{UNRESPONSIVE_INFIX}its cagents daemon did not answer within {wait}. It may be busy or stuck: try again, or check it with `{status}`."
-            ),
-            // An older cagents there never says it started, so this cannot
-            // tell a slow login from a daemon that hung.
-            Reached::LoggedIn => write!(
-                f,
-                "{device}{UNRESPONSIVE_INFIX}nothing came back from cagents there within {wait}. A slow login, such as a shell profile or home directory that hangs, or a stuck cagents daemon can cause this: check that `ssh {host} true` returns quickly and that `{status}` answers, then try again."
-            ),
-        }
-    }
-}
-impl std::error::Error for Unresponsive {}
-/// The slow device `error` reports, if it is one.
-pub fn unresponsive(error: &io::Error) -> Option<&Unresponsive> {
-    error.get_ref().and_then(|error| error.downcast_ref())
-}
-/// Whether `message`, an error passed along as text, as a window's failed
-/// start is, says SSH reached the device but cagents there said nothing.
-pub fn reads_as_unresponsive(message: &str) -> bool {
-    message.contains(UNRESPONSIVE_INFIX)
-}
-/// Whether `message`, an error passed along as text, as a window's failed
-/// start is, says the device could not be reached.
-pub fn reads_as_unreachable(message: &str) -> bool {
-    message.contains(UNREACHABLE_INFIX)
-}
-/// SSH's own complaint in what it wrote to stderr: its last line, without
-/// the `ssh: ` it starts with. Warnings it printed first are not the cause.
-/// SSH also exits 255 when the command it ran dies by a signal, after that
-/// command wrote its own last words, so only a line in SSH's words counts.
-fn ssh_reason(stderr: &str) -> Option<String> {
-    /// How OpenSSH words a failure to connect or log in, before any command
-    /// runs on the device.
-    const OWN: &[&str] = &[
-        "ssh: ",
-        "Permission denied",
-        "Host key verification failed",
-        "kex_exchange_identification",
-        "ssh_exchange_identification",
-        "Unable to negotiate with",
-        "banner exchange",
-        "Connection closed by",
-        "Connection reset by",
-        "Received disconnect from",
-        "Too many authentication failures",
-        "Bad owner or permissions",
-        "Could not resolve hostname",
-        "connect to host",
-    ];
-    let line = stderr
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())?;
-    if !OWN.iter().any(|own| line.contains(own)) {
-        return None;
-    }
-    let reason = line.strip_prefix("ssh: ").unwrap_or(line);
-    let reason = reason.trim_end_matches('.');
-    if reason.is_empty() {
-        return None;
-    }
-    let mut end = reason.len().min(300);
-    while !reason.is_char_boundary(end) {
-        end -= 1;
-    }
-    Some(reason[..end].to_owned())
-}
 /// Whether the selected device's no-start bridge found no daemon running.
 pub fn existing_daemon_missing() -> bool {
     selected_transport(true)
         .and_then(|transport| transport.newest_stream())
         .is_some_and(|stream| stream.failure().daemon_missing)
 }
-/// What SSH, or this computer starting it, said when the selected device's
-/// newest stream failed: for the details of a connection the caller lost,
-/// which is most likely that stream.
+/// What the selected device's newest stream reported when it failed.
 pub fn newest_stream_diagnostic() -> Option<String> {
-    let failure = selected_transport(bridge_no_start())?
-        .newest_stream()?
-        .failure();
-    failure.unreachable.or(failure.diagnostic)
+    let stream = selected_transport(bridge_no_start())?.newest_stream()?;
+    stream.failure().diagnostic(stream.carrier())
 }
+
+/// Path information, when measured or reported by the selected carrier.
+pub fn connection_diagnostics() -> Option<ConnectionDiagnostics> {
+    selected_transport(bridge_no_start())?
+        .newest_stream()?
+        .carrier()
+        .connection()
+}
+
 /// What a failed read-only bridge established about the device.
 pub enum RemoteStatusRefusal {
     LeaseHeld { daemon_present: bool },
@@ -399,23 +291,23 @@ fn answer_wait() -> String {
     let seconds = crate::control::REMOTE_HANDSHAKE_TIMEOUT.as_secs();
     format!("{seconds} seconds")
 }
-/// How far one SSH stream got on the device before anything came back.
+/// How far a stream got on the device before any daemon reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Reached {
-    /// SSH ran the remote command or published its control socket.
-    LoggedIn = 1,
+    /// The carrier established contact with the peer.
+    PeerReached = 1,
     /// cagents started there and said so.
     BridgeStarted = 2,
 }
-/// One SSH stream's progress, which only that stream writes. A device's
+/// One stream's progress, which only that stream writes. A device's
 /// state is the newest stream's, so another stream starting or ending does
 /// not answer for the one a caller waited on.
 #[derive(Default)]
 struct StreamStatus {
     /// The device has sent something back on this stream.
     answered: std::sync::atomic::AtomicBool,
-    /// SSH is waiting for its first reply, or was when the caller left.
+    /// The stream is waiting for its first reply, or was when the caller left.
     /// Retained on caller departure so a timed-out handshake can classify it.
     awaiting: std::sync::atomic::AtomicBool,
     /// A [`Reached`] as `u8`, or 0 for nothing known.
@@ -424,32 +316,79 @@ struct StreamStatus {
     control: Option<String>,
     /// The session this stream is carried on, whose progress is its own.
     session: Mutex<Option<Arc<StreamStatus>>>,
+    planned_carrier: CarrierDiagnostics,
+    dial_failure_carrier: OnceLock<CarrierDiagnostics>,
     failure: Mutex<StreamFailure>,
 }
+/// The diagnostic context supplied by a carrier when it opens a session or fails to dial.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum CarrierDiagnostics {
+    #[default]
+    Ssh,
+    Peer(Option<ConnectionDiagnostics>),
+}
+
+impl CarrierDiagnostics {
+    fn peer_label(self, device: &Device) -> &str {
+        match self {
+            Self::Ssh => &device.host,
+            Self::Peer(_) => &device.name,
+        }
+    }
+
+    fn connection(self) -> Option<ConnectionDiagnostics> {
+        match self {
+            Self::Ssh => None,
+            Self::Peer(connection) => connection,
+        }
+    }
+
+    fn recovery(self, device: &Device) -> Recovery {
+        match self {
+            Self::Ssh => Recovery::ssh(device),
+            Self::Peer(_) => Recovery::Retry,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct StreamFailure {
-    /// What SSH said when it failed on its own (exit 255).
-    unreachable: Option<String>,
+    unreachable: Option<UnreachableReason>,
     /// The remote bridge explicitly reported that its daemon was absent.
     daemon_missing: bool,
     /// Daemon presence reported by a bridge that found a held lease.
     /// Older bridges reported only the lease, which counts as presence.
     held_lease_daemon_present: Option<bool>,
     old_cli: bool,
-    /// SSH's diagnostic for any other failure of this stream.
+    /// The diagnostic for any other failure of this stream.
     diagnostic: Option<String>,
 }
+impl StreamFailure {
+    fn diagnostic(self, carrier: CarrierDiagnostics) -> Option<String> {
+        let detail = self
+            .unreachable
+            .map(|reason| reason.to_string())
+            .or(self.diagnostic);
+        match (detail, carrier.connection()) {
+            (Some(detail), Some(connection)) => Some(format!("{detail} ({connection})")),
+            (None, Some(connection)) => Some(connection.to_string()),
+            (detail, None) => detail,
+        }
+    }
+}
+
 impl StreamStatus {
-    fn new(control: Option<&str>, logged_in: bool) -> Self {
+    fn new(control: Option<&str>, peer_reached: bool, planned_carrier: CarrierDiagnostics) -> Self {
         Self {
             awaiting: true.into(),
-            reached: (if logged_in {
-                Reached::LoggedIn as u8
+            reached: (if peer_reached {
+                Reached::PeerReached as u8
             } else {
                 0
             })
             .into(),
             control: control.map(str::to_owned),
+            planned_carrier,
             ..Self::default()
         }
     }
@@ -461,9 +400,13 @@ impl StreamStatus {
             .clone()
     }
 
+    fn carrier(&self) -> CarrierDiagnostics {
+        self.progress().1
+    }
+
     fn observe_login(&self) {
         if self.reached().is_none() && self.control.as_deref().is_some_and(master_listening) {
-            self.reach(Reached::LoggedIn);
+            self.reach(Reached::PeerReached);
         }
     }
 
@@ -472,28 +415,55 @@ impl StreamStatus {
             .fetch_max(reached as u8, std::sync::atomic::Ordering::AcqRel);
     }
     fn reached(&self) -> Option<Reached> {
-        let own = self.reached.load(std::sync::atomic::Ordering::Acquire);
-        let session = self
-            .session
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        self.progress().0
+    }
+
+    /// Reads both values from the same session, even if a retry moves the stream.
+    fn progress(&self) -> (Option<Reached>, CarrierDiagnostics) {
+        use std::sync::atomic::Ordering;
+
+        let own = self.reached.load(Ordering::Acquire);
+        let session = self.session.lock().unwrap_or_else(|p| p.into_inner());
+        let (peer, carrier) = session
             .as_ref()
-            .map_or(0, |session| {
-                session.reached.load(std::sync::atomic::Ordering::Acquire)
+            .map_or((0, self.planned_carrier), |session| {
+                (
+                    session.reached.load(Ordering::Acquire),
+                    session.planned_carrier,
+                )
             });
-        match own.max(session) {
-            1 => Some(Reached::LoggedIn),
+        let carrier = self.dial_failure_carrier.get().copied().unwrap_or(carrier);
+        let reached = match own.max(peer) {
+            1 => Some(Reached::PeerReached),
             2 => Some(Reached::BridgeStarted),
             _ => None,
+        };
+        (reached, carrier)
+    }
+
+    fn assess(&self, failure: &StreamFailure) -> (Option<Silence>, CarrierDiagnostics) {
+        if let Some(reason) = &failure.unreachable {
+            return (Some(Silence::Unreachable(reason.clone())), self.carrier());
         }
+        if !self.awaiting.load(std::sync::atomic::Ordering::Acquire) {
+            return (None, self.carrier());
+        }
+        // The master can publish after the shorter coordination wait expires.
+        self.observe_login();
+        let (reached, carrier) = self.progress();
+        let silence = match reached {
+            Some(reached) => Silence::Slow(reached),
+            None => Silence::Unreachable(UnreachableReason::TimedOut),
+        };
+        (Some(silence), carrier)
     }
 }
 /// Why the newest stream to a device gave nothing back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Silence {
-    /// SSH never reached the device, saying why.
-    Unreachable(String),
-    /// SSH reached it, but nothing came back before the caller gave up.
+    /// The carrier could not reach the device.
+    Unreachable(UnreachableReason),
+    /// The carrier reached it, but nothing came back before the caller gave up.
     Slow(Reached),
 }
 fn selected_transport(no_start: bool) -> Option<Arc<Transport>> {
@@ -504,19 +474,9 @@ fn selected_transport(no_start: bool) -> Option<Arc<Transport>> {
     })
 }
 
+#[cfg(test)]
 fn silence(status: &StreamStatus, failure: &StreamFailure) -> Option<Silence> {
-    if let Some(reason) = &failure.unreachable {
-        return Some(Silence::Unreachable(reason.clone()));
-    }
-    if !status.awaiting.load(std::sync::atomic::Ordering::Acquire) {
-        return None;
-    }
-    // The master can publish after the shorter coordination wait expires.
-    status.observe_login();
-    Some(match status.reached() {
-        Some(reached) => Silence::Slow(reached),
-        None => Silence::Unreachable(format!("it did not answer within {}", answer_wait())),
-    })
+    status.assess(failure).0
 }
 
 pub fn selected() -> Option<&'static Device> {
@@ -737,6 +697,7 @@ impl Cancellation {
 /// This prevents a cycle from making cancellation depend on process exit.
 struct Transport {
     device: Device,
+    carrier: CarrierDiagnostics,
     no_start: bool,
     directory: PathBuf,
     pool: Arc<Mutex<Vec<Master>>>,
@@ -755,8 +716,13 @@ impl Transport {
             .clone()
     }
 
-    fn begin_stream(&self, control: Option<&str>, logged_in: bool) -> Arc<StreamStatus> {
-        let status = Arc::new(StreamStatus::new(control, logged_in));
+    fn begin_stream(
+        &self,
+        control: Option<&str>,
+        peer_reached: bool,
+        carrier: CarrierDiagnostics,
+    ) -> Arc<StreamStatus> {
+        let status = Arc::new(StreamStatus::new(control, peer_reached, carrier));
         *self.stream.lock().unwrap_or_else(|p| p.into_inner()) = Some(status.clone());
         status
     }
@@ -1038,6 +1004,7 @@ impl ConnectionContext {
         fs::create_dir(&directory)?;
         let transport = Arc::new(Transport {
             device: self.device.clone(),
+            carrier: self.carrier,
             no_start,
             directory,
             pool: Arc::new(Mutex::new(Vec::new())),
@@ -1136,7 +1103,7 @@ fn spawn_stream(
     let listening = || control.is_some_and(master_listening);
     let logged_in = listening();
     let cold = control.is_some() && !logged_in;
-    let status = transport.begin_stream(control, logged_in);
+    let status = transport.begin_stream(control, logged_in, CarrierDiagnostics::Ssh);
     // Forward immediately, even while the first stream coordinates startup.
     // SSH can successfully run the bridge without publishing a master socket;
     // waiting here before forwarding would expire the daemon's handshake.
@@ -1190,7 +1157,7 @@ fn spawn_stream(
     // A master this stream started listens once SSH has logged in, so the
     // device was reached even if a slow login keeps cagents from starting.
     if cold && listening() {
-        forwarding.status.reach(Reached::LoggedIn);
+        forwarding.status.reach(Reached::PeerReached);
     }
     if cold
         && !listening()
@@ -1362,22 +1329,14 @@ impl Forwarding {
             && !transport.cancelled.is_cancelled()
         {
             self.status.observe_login();
-            // Exit 255 is SSH's own failure only if the remote never answered
-            // and we have no evidence that SSH reached it.
-            let unreachable = (status.code() == Some(255)
-                && !detail.daemon_absent
+            let before_reach = !detail.daemon_absent
                 && self.status.reached().is_none()
                 && !self
                     .status
                     .answered
-                    .load(std::sync::atomic::Ordering::Acquire))
-            .then(|| ssh_reason(&detail.tail))
-            .flatten();
-            let diagnostic = if detail.text.is_empty() {
-                format!("SSH to {} exited {status}", device.host)
-            } else {
-                format!("SSH to {} exited {status}: {}", device.host, detail.text)
-            };
+                    .load(std::sync::atomic::Ordering::Acquire);
+            let (unreachable, diagnostic) =
+                ssh_exit_diagnostics(&device.host, status, &detail, before_reach);
             *self
                 .status
                 .failure
@@ -1629,6 +1588,7 @@ fn capture_diagnostics(
     let mut reservation = Receipt::new(BRIDGE_RESERVATION_MARKER);
     let mut login = Receipt::new(BRIDGE_LOGIN_MARKER);
     let mut started = Receipt::new(BRIDGE_STARTED_MARKER);
+    let ssh = matches!(status.carrier(), CarrierDiagnostics::Ssh);
     let mut cancelled_bytes = 0usize;
     loop {
         // A WouldBlock can precede the child's final write and exit. Sample
@@ -1654,10 +1614,10 @@ fn capture_diagnostics(
                     login.push(byte);
                     started.push(byte);
                 }
-                if !had_login && login.seen {
-                    status.reach(Reached::LoggedIn);
+                if ssh && !had_login && login.seen {
+                    status.reach(Reached::PeerReached);
                 }
-                if !had_start && started.seen {
+                if ssh && !had_start && started.seen {
                     status.reach(Reached::BridgeStarted);
                 }
                 // Drain available bytes after settlement, but a persistent SSH
@@ -1685,10 +1645,12 @@ fn capture_diagnostics(
             Err(_) => break,
         }
     }
-    if started.complete() {
-        status.reach(Reached::BridgeStarted);
-    } else if login.complete() {
-        status.reach(Reached::LoggedIn);
+    if ssh {
+        if started.complete() {
+            status.reach(Reached::BridgeStarted);
+        } else if login.complete() {
+            status.reach(Reached::PeerReached);
+        }
     }
     // These receipts are for this computer, not part of what went wrong.
     let without_receipt = |text: std::borrow::Cow<'_, str>| {
@@ -1997,10 +1959,13 @@ pub fn prepare() -> io::Result<()> {
                     DaemonNotRunning,
                 ));
             }
-            let silence = stream.as_ref().and_then(|stream| silence(stream, &failure));
+            let context = SELECTED.get().expect("selected remote device");
+            let (silence, carrier) = stream
+                .as_ref()
+                .map_or((None, context.carrier), |stream| stream.assess(&failure));
             let diagnostic = match &stream {
-                Some(_) => failure.diagnostic,
-                // A listener that never handed the first connection to SSH
+                Some(_) => failure.diagnostic(carrier),
+                // A listener that never handed off the first connection
                 // can still report its own accept failure.
                 None => transport.and_then(|transport| {
                     transport
@@ -2011,7 +1976,8 @@ pub fn prepare() -> io::Result<()> {
                 }),
             };
             Err(failed_request_error(
-                selected().unwrap(),
+                &context.device,
+                carrier,
                 silence,
                 &error,
                 diagnostic,
@@ -2019,48 +1985,38 @@ pub fn prepare() -> io::Result<()> {
         }
     }
 }
-/// What a first request to `device` that failed with `error` means: SSH
-/// never reached it, it was reached but said nothing in time, or the device
-/// answered and something else went wrong, as that stream's SSH diagnostic may say.
+/// What the first request established about how far the connection got.
 fn failed_request_error(
     device: &Device,
+    carrier: CarrierDiagnostics,
     silence: Option<Silence>,
     error: &str,
     diagnostic: Option<String>,
 ) -> io::Error {
+    let recovery = carrier.recovery(device);
     match silence {
-        Some(Silence::Unreachable(reason)) => unreachable_error(device, reason),
+        Some(Silence::Unreachable(reason)) => io::Error::new(
+            io::ErrorKind::HostUnreachable,
+            Unreachable {
+                device: device.name.clone(),
+                reason,
+                recovery,
+                connection: carrier.connection(),
+            },
+        ),
         Some(Silence::Slow(reached)) => io::Error::new(
             io::ErrorKind::TimedOut,
             Unresponsive {
                 device: device.name.clone(),
-                host: device.host.clone(),
-                executable: device.executable.clone(),
                 reached,
+                recovery,
+                connection: carrier.connection(),
             },
         ),
-        None => io::Error::other(
-            format!(
-                "could not connect to device {} (SSH host {}): {error}; verify `{}`",
-                device.name,
-                device.host,
-                ssh_command_hint(&device.host, &device.executable, "daemon start")
-            ) + &diagnostic
-                .map(|error| format!("; {error}"))
-                .unwrap_or_default(),
-        ),
+        None => {
+            io::Error::other(recovery.failed_request(&device.name, error, diagnostic.as_deref()))
+        }
     }
-}
-/// The error for `device`, which SSH could not reach, saying `reason`.
-fn unreachable_error(device: &Device, reason: String) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::HostUnreachable,
-        Unreachable {
-            device: device.name.clone(),
-            host: device.host.clone(),
-            reason,
-        },
-    )
 }
 
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -2164,6 +2120,7 @@ mod tests {
         transport
             .newest_stream()
             .and_then(|status| status.failure().unreachable)
+            .map(|reason| reason.to_string())
     }
 
     fn newest_silence(transport: &Transport) -> Option<Silence> {
@@ -2177,8 +2134,8 @@ mod tests {
         transport: Option<Arc<Transport>>,
     ) -> io::Result<Forwarding> {
         let status = transport.as_ref().map_or_else(
-            || Arc::new(StreamStatus::new(None, false)),
-            |transport| transport.begin_stream(None, false),
+            || Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh)),
+            |transport| transport.begin_stream(None, false, CarrierDiagnostics::Ssh),
         );
         Forwarding::start(child, stream, transport, status)
     }
@@ -2186,6 +2143,7 @@ mod tests {
     fn fixture_transport(device: Device, directory: PathBuf) -> Arc<Transport> {
         Arc::new(Transport {
             device,
+            carrier: CarrierDiagnostics::Ssh,
             no_start: false,
             directory,
             pool: Arc::new(Mutex::new(Vec::new())),
@@ -2753,7 +2711,7 @@ mod tests {
             writer,
             stop: &stop,
         };
-        let status = StreamStatus::new(None, false);
+        let status = StreamStatus::new(None, false, CarrierDiagnostics::Ssh);
         let detail = capture_diagnostics(stderr, &stop, &status);
         assert_eq!(
             ssh_reason(&detail.tail).as_deref(),
@@ -2832,7 +2790,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("control");
         let control = path.to_str();
-        let first = StreamStatus::new(control, false);
+        let first = StreamStatus::new(control, false, CarrierDiagnostics::Ssh);
         assert!(matches!(
             silence(&first, &first.failure()),
             Some(Silence::Unreachable(_))
@@ -2842,14 +2800,18 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         assert_eq!(
             silence(&first, &first.failure()),
-            Some(Silence::Slow(Reached::LoggedIn))
+            Some(Silence::Slow(Reached::PeerReached))
         );
 
-        let reused = StreamStatus::new(control, master_listening(path.to_str().unwrap()));
+        let reused = StreamStatus::new(
+            control,
+            master_listening(path.to_str().unwrap()),
+            CarrierDiagnostics::Ssh,
+        );
         drop(listener);
         assert_eq!(
             silence(&reused, &reused.failure()),
-            Some(Silence::Slow(Reached::LoggedIn))
+            Some(Silence::Slow(Reached::PeerReached))
         );
     }
 
@@ -2865,7 +2827,7 @@ mod tests {
             },
             directory.path().to_path_buf(),
         );
-        let old = transport.begin_stream(None, false);
+        let old = transport.begin_stream(None, false, CarrierDiagnostics::Ssh);
         let child = Command::new("/bin/sh")
             .args(["-c", "printf 'older failure\n' >&2; exit 1"])
             .stdin(Stdio::piped())
@@ -2879,7 +2841,7 @@ mod tests {
             .unwrap();
         let forwarding =
             Forwarding::start(child, server, Some(transport.clone()), old.clone()).unwrap();
-        let newer = transport.begin_stream(None, false);
+        let newer = transport.begin_stream(None, false, CarrierDiagnostics::Ssh);
         let device = transport.device.clone();
         let worker = thread::spawn(move || forwarding.finish(&device));
         client.read_to_end(&mut Vec::new()).unwrap();
@@ -2921,9 +2883,7 @@ mod tests {
         let (client, silent) = start("exec sleep 30");
         assert_eq!(
             newest_silence(&transport),
-            Some(Silence::Unreachable(
-                "it did not answer within 30 seconds".into()
-            ))
+            Some(Silence::Unreachable(UnreachableReason::TimedOut))
         );
         // A handshake reads the diagnostic after dropping its connection.
         drop(client);
@@ -3035,9 +2995,8 @@ mod tests {
         };
         let never = failed_request_error(
             &device,
-            Some(Silence::Unreachable(
-                "it did not answer within 30 seconds".into(),
-            )),
+            CarrierDiagnostics::Ssh,
+            Some(Silence::Unreachable(UnreachableReason::TimedOut)),
             "timed out",
             None,
         );
@@ -3050,6 +3009,7 @@ mod tests {
 
         let busy = failed_request_error(
             &device,
+            CarrierDiagnostics::Ssh,
             Some(Silence::Slow(Reached::BridgeStarted)),
             "timed out",
             None,
@@ -3060,18 +3020,21 @@ mod tests {
             "build-host was reached over SSH, but its cagents daemon did not answer within 30 seconds. It may be busy or stuck: try again, or check it with `ssh me@build-host cagents daemon status`."
         );
         assert!(unreachable(&busy).is_none());
-        assert!(!reads_as_unreachable(&busy.to_string()));
-        assert!(reads_as_unresponsive(&format!("cagents: {busy}")));
+        assert_eq!(
+            Reachability::from_legacy_message(&device.name, &format!("cagents: {busy}")),
+            Some(Reachability::Unresponsive)
+        );
 
         let login = failed_request_error(
             &device,
-            Some(Silence::Slow(Reached::LoggedIn)),
+            CarrierDiagnostics::Ssh,
+            Some(Silence::Slow(Reached::PeerReached)),
             "timed out",
             None,
         );
         assert_eq!(
             unresponsive(&login).map(|slow| slow.reached),
-            Some(Reached::LoggedIn)
+            Some(Reached::PeerReached)
         );
         assert_eq!(
             login.to_string(),
@@ -3080,6 +3043,7 @@ mod tests {
 
         let other = failed_request_error(
             &device,
+            CarrierDiagnostics::Ssh,
             None,
             "handshake refused",
             Some("SSH to me@build-host exited 1: no such file".into()),
@@ -3109,9 +3073,12 @@ mod tests {
         );
         let slow = Unresponsive {
             device: "box".into(),
-            host: "box".into(),
-            executable: "~/cagents".into(),
+            recovery: Recovery::Ssh {
+                host: "box".into(),
+                executable: "~/cagents".into(),
+            },
             reached: Reached::BridgeStarted,
+            connection: None,
         };
         assert!(
             slow.to_string()
@@ -3135,13 +3102,18 @@ mod tests {
         );
         // A command that died on the device leaves SSH nothing to say.
         assert_eq!(ssh_reason("\n"), None);
-        let error = unreachable_error(
+        let error = failed_request_error(
             &Device {
                 name: "build-host".into(),
                 host: "me@build-host".into(),
                 executable: "cagents".into(),
             },
-            "connect to host build-host port 22: Connection timed out".into(),
+            CarrierDiagnostics::Ssh,
+            Some(Silence::Unreachable(UnreachableReason::Reported(
+                "connect to host build-host port 22: Connection timed out".into(),
+            ))),
+            "connection closed",
+            None,
         );
         let message = error.to_string();
         assert_eq!(
@@ -3150,10 +3122,17 @@ mod tests {
         );
         assert!(unreachable(&error).is_some());
         // A window passes its failure on as text, still recognizable.
-        assert!(reads_as_unreachable(&format!("cagents: {message}")));
-        assert!(!reads_as_unreachable(
-            "build-host runs an older cagents (protocol 208) than this computer (protocol 210)."
-        ));
+        assert_eq!(
+            Reachability::from_legacy_message("build-host", &format!("cagents: {message}")),
+            Some(Reachability::Unreachable)
+        );
+        assert_eq!(
+            Reachability::from_legacy_message(
+                "build-host",
+                "build-host runs an older cagents (protocol 208) than this computer (protocol 210)."
+            ),
+            None
+        );
     }
 
     #[test]

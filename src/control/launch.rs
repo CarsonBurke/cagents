@@ -1,9 +1,9 @@
 //! Startup handshake and staged-owner selection for desktop companions.
 use super::REMOTE_HANDSHAKE_TIMEOUT;
 use crate::instance::{
-    self, UI_LAUNCH_ERROR_PREFIX, UI_LAUNCH_HANDSHAKE_ENV, UI_LAUNCH_PANE_NOTES_ENV,
-    UI_LAUNCH_PANE_NOTES_PREFIX, UI_LAUNCH_READY, UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX,
-    UI_LAUNCH_RECOVERY_PROGRESS_PREFIX,
+    self, UI_LAUNCH_DEVICE_FAILURE_ENV, UI_LAUNCH_DEVICE_FAILURE_PREFIX, UI_LAUNCH_ERROR_PREFIX,
+    UI_LAUNCH_HANDSHAKE_ENV, UI_LAUNCH_PANE_NOTES_ENV, UI_LAUNCH_PANE_NOTES_PREFIX,
+    UI_LAUNCH_READY, UI_LAUNCH_RECOVERY_INCOMPLETE_PREFIX, UI_LAUNCH_RECOVERY_PROGRESS_PREFIX,
 };
 use std::{
     ffi::OsStr,
@@ -143,7 +143,8 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
     command
         .env(UI_LAUNCH_HANDSHAKE_ENV, "1")
         .env(instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV, "1")
-        .env(UI_LAUNCH_PANE_NOTES_ENV, "1");
+        .env(UI_LAUNCH_PANE_NOTES_ENV, "1")
+        .env(UI_LAUNCH_DEVICE_FAILURE_ENV, "1");
     #[cfg(target_os = "macos")]
     if let Some(bundle) = crate::update::stable_ui_bundle(
         Path::new(command.get_program()),
@@ -347,6 +348,11 @@ fn parse_ui_launch_handshake(response: &[u8]) -> io::Result<Option<String>> {
     if let Some(notes) = response.strip_prefix(UI_LAUNCH_PANE_NOTES_PREFIX) {
         return Ok(Some(notes.to_owned()));
     }
+    if let Some(json) = response.strip_prefix(UI_LAUNCH_DEVICE_FAILURE_PREFIX) {
+        let failure: crate::device::StartupFailure = serde_json::from_str(json)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        return Err(io::Error::other(failure));
+    }
     if let Some(message) = response.strip_prefix(UI_LAUNCH_ERROR_PREFIX) {
         return Err(io::Error::other(message.to_owned()));
     }
@@ -360,6 +366,39 @@ fn parse_ui_launch_handshake(response: &[u8]) -> io::Result<Option<String>> {
 mod tests {
     use super::*;
     use std::{io::Write, os::unix::net::UnixStream};
+
+    #[test]
+    fn a_device_startup_failure_keeps_its_kind_without_reading_the_message() {
+        use crate::device::{
+            ConnectionDiagnostics, ConnectionPath, Reachability, StartupFailure, startup_failure,
+        };
+
+        let connection = Some(ConnectionDiagnostics {
+            path: ConnectionPath::Relayed,
+            rtt_ms: Some(80),
+        });
+        let failure = StartupFailure {
+            reachability: Reachability::Unreachable,
+            device: "office".into(),
+            host: None,
+            connection,
+            message: "peer offline".into(),
+        };
+        let result = Err(failure.message.as_str());
+        let line = instance::ui_launch_message(result, false, Some(&failure));
+        let old_line = instance::ui_launch_message(result, false, None);
+        assert_eq!(old_line, "error: peer offline");
+        let old_error = parse_ui_launch_handshake(old_line.as_bytes()).unwrap_err();
+        assert!(startup_failure(&old_error).is_none());
+        assert_eq!(old_error.to_string(), "peer offline");
+        let error = parse_ui_launch_handshake(line.as_bytes()).unwrap_err();
+        assert_eq!(error.to_string(), "peer offline");
+        let error = startup_failure(&error).unwrap();
+        assert_eq!(error.reachability, Reachability::Unreachable);
+        assert_eq!(error.device, "office");
+        assert!(error.host.is_none());
+        assert_eq!(error.connection, connection);
+    }
 
     #[test]
     fn remote_ui_launch_does_not_read_a_local_daemon_handoff() {

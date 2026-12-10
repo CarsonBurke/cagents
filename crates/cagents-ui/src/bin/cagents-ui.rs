@@ -184,7 +184,7 @@ pub(crate) fn main_with_before_start(
             return report(Err(format!("stopped: {reason}").into()));
         }
         Err(error) => report_startup_failure(
-            &error.to_string(),
+            error.as_ref(),
             cagents::instance::is_daemon_still_starting(error.as_ref()),
             caller_reports_startup_failure,
         ),
@@ -218,8 +218,13 @@ fn report(result: Result<(), Box<dyn std::error::Error>>) -> std::process::ExitC
 /// Makes a startup failure observable. Panics were already durable; an
 /// ordinary `Err` was reported only down a pipe whose reader prints it into a
 /// stderr the desktop session discards.
-fn report_startup_failure(message: &str, still_starting: bool, reported_by_caller: bool) {
-    let message = truncated(message);
+fn report_startup_failure(
+    error: &(dyn std::error::Error + 'static),
+    still_starting: bool,
+    reported_by_caller: bool,
+) {
+    let message = error.to_string();
+    let message = truncated(&message);
     tracing::error!(error = message, "cagents-ui startup failed");
     cagents::instance::report_startup_failure();
     // "Already running" is not a failure the user must be shown: the launcher
@@ -242,6 +247,9 @@ fn report_startup_failure(message: &str, still_starting: bool, reported_by_calle
                     device: device.clone(),
                     slot: slot.clone(),
                     reason: within_bytes(message, MAX_RECONNECT_REASON_BYTES).to_owned(),
+                    reachability: error
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(cagents::device::reachability_kind),
                 })
             }
             None => spawn_startup_error_dialog(message, still_starting),
@@ -249,7 +257,7 @@ fn report_startup_failure(message: &str, still_starting: bool, reported_by_calle
     }
     // Reported last: the launcher kills this process as soon as it reads a
     // handshake error, so the dialog has to be detached before then.
-    let _ = cagents::instance::report_ui_startup(&Err(message.to_owned()));
+    let _ = cagents::instance::report_ui_startup_failure(error, message);
 }
 
 /// An error message, which starts in lower case, as a sentence of its own.
@@ -1120,6 +1128,7 @@ mod reconnect_payload_tests {
             device: "build-host".into(),
             slot: cagents::device::scoped_window_slot("build-host", "primary"),
             reason: cut.to_owned(),
+            reachability: None,
         })
         .unwrap();
         assert!(payload.len() <= MAX_RECONNECT_PAYLOAD_BYTES);

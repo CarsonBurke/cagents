@@ -10,6 +10,7 @@ use super::device_update_ui::{
     Event, Failure, Need, RunStatus, Success, error_message, run_update, strip,
 };
 use super::*;
+use crate::device::Reachability;
 use cosmic::app::cosmic::Cosmic;
 use cosmic::iced::futures::StreamExt;
 
@@ -22,6 +23,8 @@ pub struct Request {
     pub slot: String,
     /// Why it did not open.
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reachability: Option<Reachability>,
 }
 
 impl Request {
@@ -39,7 +42,7 @@ impl Request {
 pub enum ReconnectMessage {
     Diagnosed(OpenFailure),
     Retry,
-    Connected(Result<(), String>),
+    Connected(Result<(), (String, Option<Reachability>)>),
     StartUpdate,
     UpdateProgress(String),
     UpdateFinished(Result<Success, Failure>),
@@ -78,13 +81,18 @@ struct Reconnect {
 }
 
 impl Reconnect {
-    fn diagnose(&mut self, reason: String) -> Task<ReconnectMessage> {
+    fn diagnose(
+        &mut self,
+        reason: String,
+        reachability: Option<Reachability>,
+    ) -> Task<ReconnectMessage> {
         self.phase = Phase::Checking;
         let device = self.request.device.clone();
         cosmic::task::future(async move {
-            let failure = tokio::task::spawn_blocking(move || diagnose(&device, Some(&reason)))
-                .await
-                .unwrap_or_else(|error| OpenFailure::Other(error.to_string()));
+            let failure =
+                tokio::task::spawn_blocking(move || diagnose(&device, Some(&reason), reachability))
+                    .await
+                    .unwrap_or_else(|error| OpenFailure::Other(error.to_string()));
             ReconnectMessage::Diagnosed(failure)
         })
     }
@@ -95,10 +103,10 @@ impl Reconnect {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 crate::instance::launch_device_window(&device, &slot)
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| (error.to_string(), crate::device::reachability_kind(&error)))
             })
             .await
-            .unwrap_or_else(|error| Err(error.to_string()));
+            .unwrap_or_else(|error| Err((error.to_string(), None)));
             ReconnectMessage::Connected(result)
         })
     }
@@ -190,6 +198,7 @@ impl cosmic::Application for Reconnect {
 
     fn init(core: Core, request: Request) -> (Self, Task<ReconnectMessage>) {
         let reason = request.reason.clone();
+        let reachability = request.reachability;
         let mut screen = Self {
             core,
             request,
@@ -199,7 +208,7 @@ impl cosmic::Application for Reconnect {
             retries: 0,
             last_retry: None,
         };
-        let task = screen.diagnose(reason);
+        let task = screen.diagnose(reason, reachability);
         (screen, task)
     }
 
@@ -238,7 +247,9 @@ impl cosmic::Application for Reconnect {
                 self.connect()
             }
             ReconnectMessage::Connected(Ok(())) => iced::exit(),
-            ReconnectMessage::Connected(Err(reason)) => self.diagnose(reason),
+            ReconnectMessage::Connected(Err((reason, reachability))) => {
+                self.diagnose(reason, reachability)
+            }
             ReconnectMessage::StartUpdate => {
                 if self.opening_here {
                     return Task::none();
@@ -515,6 +526,7 @@ mod tests {
                 device: "build-host".into(),
                 slot: crate::device::scoped_window_slot("build-host", "primary"),
                 reason: "could not connect".into(),
+                reachability: None,
             },
             phase,
             opening_here: false,
@@ -543,7 +555,7 @@ mod tests {
         // A second press while connecting starts nothing more.
         let _ = screen.update(ReconnectMessage::Retry);
         assert!(matches!(screen.phase, Phase::Connecting));
-        let _ = screen.update(ReconnectMessage::Connected(Err("refused".into())));
+        let _ = screen.update(ReconnectMessage::Connected(Err(("refused".into(), None))));
         assert!(matches!(screen.phase, Phase::Checking));
         // A device that refuses at once still shows the attempt was made.
         let _ = screen.update(ReconnectMessage::Diagnosed(OpenFailure::Other(

@@ -2,7 +2,12 @@ use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn transport(directory: &Path) -> Arc<Transport> {
+    transport_for(directory, CarrierDiagnostics::Ssh)
+}
+
+fn transport_for(directory: &Path, carrier: CarrierDiagnostics) -> Arc<Transport> {
     Arc::new(Transport {
+        carrier,
         device: Device {
             name: "fixture".into(),
             host: "fixture".into(),
@@ -44,6 +49,7 @@ fn device(open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>, stal
         drop(device_stderr);
     });
     Link {
+        carrier: CarrierDiagnostics::Ssh,
         input: file(window_input),
         output: file(window_output),
         stderr: file(window_stderr),
@@ -62,15 +68,22 @@ struct Bridge {
 impl Bridge {
     /// A window-side bridge whose `n`th session `link` starts.
     fn start(link: impl Fn(usize) -> Link + Send + Sync + 'static) -> Self {
+        Self::with_connector(CarrierDiagnostics::Ssh, move |n| Ok(link(n)))
+    }
+
+    fn with_connector(
+        carrier: CarrierDiagnostics,
+        connect: impl Fn(usize) -> Result<Link, StartFailure> + Send + Sync + 'static,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let transport = transport(directory.path());
+        let transport = transport_for(directory.path(), carrier);
         let socket = directory.path().join("daemon.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
         let sessions = Arc::new(AtomicUsize::new(0));
         let counted = sessions.clone();
         let connect: Arc<Connect> =
-            Arc::new(move |_: &Transport| Ok(link(counted.fetch_add(1, Ordering::SeqCst))));
+            Arc::new(move |_: &Transport| connect(counted.fetch_add(1, Ordering::SeqCst)));
         let owned = transport.clone();
         let worker =
             thread::spawn(move || run(listener, owned, connect, crate::descriptor::accept));
@@ -327,11 +340,11 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
                 .args(["-c", &remote_command(transport)])
                 .env("HOME", &transport.directory)
                 .env("PATH", &transport.directory);
-            spawn_link(command)
+            spawn_link(command).map_err(StartFailure::ssh)
         })
         .unwrap();
         let (socket, _client) = UnixStream::pair().unwrap();
-        let status = Arc::new(StreamStatus::new(None, false));
+        let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
         session.open(
             1,
             Waiting {
@@ -351,7 +364,7 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
 
         assert_eq!(
             before_hello,
-            Some(Silence::Slow(Reached::LoggedIn)),
+            Some(Silence::Slow(Reached::PeerReached)),
             "{executable}"
         );
         let arguments = if no_start {
@@ -374,11 +387,11 @@ fn ssh_that_exits_before_login_is_unreachable() {
             "-c",
             "printf 'ssh: connect to host fixture port 22: Connection refused\\n' >&2; exit 255",
         ]);
-        spawn_link(command)
+        spawn_link(command).map_err(StartFailure::ssh)
     })
     .unwrap();
     let (socket, _client) = UnixStream::pair().unwrap();
-    let status = Arc::new(StreamStatus::new(None, false));
+    let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
     session.open(
         1,
         Waiting {
@@ -392,8 +405,70 @@ fn ssh_that_exits_before_login_is_unreachable() {
     ending.finish(&transport, Some(exit));
     assert_eq!(status.reached(), None);
     assert!(
-        matches!(silence(&status, &status.failure()), Some(Silence::Unreachable(reason)) if reason.contains("Connection refused"))
+        matches!(silence(&status, &status.failure()), Some(Silence::Unreachable(reason)) if reason.to_string().contains("Connection refused"))
     );
+}
+
+#[test]
+fn peer_offline_is_recorded_before_the_waiting_connection_ends() {
+    let connection = ConnectionDiagnostics {
+        path: ConnectionPath::Relayed,
+        rtt_ms: Some(80),
+    };
+    let bridge = Bridge::with_connector(CarrierDiagnostics::Peer(None), move |_| {
+        Err(StartFailure {
+            carrier: CarrierDiagnostics::Peer(Some(connection)),
+            error: io::Error::new(
+                io::ErrorKind::HostUnreachable,
+                UnreachableReason::PeerOffline,
+            ),
+        })
+    });
+    let mut client = bridge.connect();
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    let stream = bridge.transport.newest_stream().unwrap();
+    assert_eq!(
+        stream.failure().diagnostic(stream.carrier()).as_deref(),
+        Some("peer offline (relayed, 80 ms)")
+    );
+    let error = failed_request_error(
+        &bridge.transport.device,
+        stream.carrier(),
+        silence(&stream, &stream.failure()),
+        "connection closed",
+        stream.failure().diagnostic(stream.carrier()),
+    );
+    assert_eq!(reachability_kind(&error), Some(Reachability::Unreachable));
+    assert_eq!(unreachable(&error).unwrap().connection, Some(connection));
+    assert_eq!(
+        error.to_string(),
+        "fixture could not be reached: peer offline (relayed, 80 ms). Check that the device is online, then try again."
+    );
+}
+
+#[test]
+fn a_relayed_session_keeps_its_path_and_latency_on_the_stream() {
+    let connection = ConnectionDiagnostics {
+        path: ConnectionPath::Relayed,
+        rtt_ms: Some(80),
+    };
+    let bridge = Bridge::with_connector(CarrierDiagnostics::Peer(None), move |_| {
+        let mut link = device(
+            Arc::new(|| Err(Refusal::Failed("daemon unavailable".into()))),
+            false,
+        );
+        link.carrier = CarrierDiagnostics::Peer(Some(connection));
+        Ok(link)
+    });
+    let mut client = bridge.connect();
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    let stream = bridge.transport.newest_stream().unwrap();
+    assert_eq!(stream.carrier().connection(), Some(connection));
+    assert_eq!(
+        stream.failure().diagnostic(stream.carrier()).as_deref(),
+        Some("fixture could not open a daemon connection: daemon unavailable (relayed, 80 ms)")
+    );
+    assert!(silence(&stream, &stream.failure()).is_none());
 }
 
 /// Connections opened at once on a cold session wait for it together, and
@@ -450,6 +525,7 @@ fn a_device_that_stops_answering_gives_its_waiting_connections_to_another_sessio
             .unwrap()
             .extend([device_input, device_output, device_stderr]);
         Link {
+            carrier: CarrierDiagnostics::Ssh,
             input: file(window_input),
             output: file(window_output),
             stderr: file(window_stderr),
@@ -539,6 +615,7 @@ fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
             .write_all(&greeting.bytes.iter().copied().collect::<Vec<_>>())
             .unwrap();
         Ok(Link {
+            carrier: CarrierDiagnostics::Ssh,
             input: file(window_input),
             output: file(window_output),
             stderr: file(window_stderr),
@@ -551,7 +628,7 @@ fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
         1,
         Waiting {
             socket,
-            status: transport.begin_stream(None, false),
+            status: transport.begin_stream(None, false, CarrierDiagnostics::Ssh),
             retried: false,
         },
     );

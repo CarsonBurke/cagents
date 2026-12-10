@@ -317,7 +317,7 @@ fn remote_daemon_not_serving(daemon_present: bool) -> CommandOutput {
     } else {
         "stopped"
     };
-    CommandOutput {
+    let mut output = CommandOutput {
         command: "daemon.status",
         data: json!({
             "instance": instance::NAME,
@@ -335,6 +335,15 @@ fn remote_daemon_not_serving(daemon_present: bool) -> CommandOutput {
             device.unwrap_or("the selected device"),
             cagents::version()
         ),
+    };
+    add_connection_diagnostics(&mut output.data, &mut output.human);
+    output
+}
+
+fn add_connection_diagnostics(data: &mut Value, human: &mut String) {
+    if let Some(connection) = cagents::device::connection_diagnostics() {
+        data["connection"] = json!(connection);
+        human.push_str(&format!("\nRemote connection ({connection})"));
     }
 }
 
@@ -1431,8 +1440,7 @@ fn placed_device(slot: &str) -> Option<String> {
 
 /// The error a command reports when the selected device could not be
 /// prepared, with what a caller needs to act on it without reading the
-/// sentence: both protocols for a mismatch, and the device for SSH that
-/// could not reach it.
+/// sentence: protocols for a mismatch, or the carrier's failure details.
 fn device_app_error(error: io::Error) -> AppError {
     let mismatch = cagents::device::incompatible(&error).map(|mismatch| {
         json!({
@@ -1442,30 +1450,44 @@ fn device_app_error(error: io::Error) -> AppError {
         })
     });
     let unreachable = cagents::device::unreachable(&error).map(|unreachable| {
-        json!({
+        let mut details = json!({
             "device": unreachable.device,
-            "host": unreachable.host,
-            "reason": unreachable.reason,
-        })
+            "reason": unreachable.reason.to_string(),
+        });
+        if let Some(host) = unreachable.recovery.ssh_host() {
+            details["host"] = json!(host);
+        }
+        if let Some(connection) = unreachable.connection {
+            details["connection"] = json!(connection);
+        }
+        if unreachable.reason == cagents::device::UnreachableReason::PeerOffline {
+            details["cause"] = json!("peer_offline");
+        }
+        details
     });
     let unresponsive = cagents::device::unresponsive(&error).map(|unresponsive| {
-        json!({
-            "device": unresponsive.device,
-            "host": unresponsive.host,
-            "reached": match unresponsive.reached {
-                cagents::device::Reached::LoggedIn => "logged_in",
-                cagents::device::Reached::BridgeStarted => "bridge_started",
-            },
-        })
+        use cagents::device::Reached;
+        let mut details = json!({"device": unresponsive.device});
+        let ssh_host = unresponsive.recovery.ssh_host();
+        if let Some(host) = ssh_host {
+            details["host"] = json!(host);
+        }
+        details["reached"] = json!(match unresponsive.reached {
+            Reached::PeerReached if ssh_host.is_some() => "logged_in",
+            Reached::PeerReached => "peer_reached",
+            Reached::BridgeStarted => "bridge_started",
+        });
+        if let Some(connection) = unresponsive.connection {
+            details["connection"] = json!(connection);
+        }
+        details
     });
     let kind = if error.kind() == io::ErrorKind::PermissionDenied {
         "permission_denied"
     } else if mismatch.is_some() {
         "device_incompatible"
-    } else if unreachable.is_some() {
-        "device_unreachable"
-    } else if unresponsive.is_some() {
-        "device_unresponsive"
+    } else if let Some(reachability) = cagents::device::reachability_kind(&error) {
+        reachability.error_kind()
     } else {
         "device"
     };
@@ -1475,30 +1497,37 @@ fn device_app_error(error: io::Error) -> AppError {
     }
 }
 
-/// A window that did not start. One on a device that SSH could not reach,
-/// or reached without an answer, says so in its message, the only thing it
-/// passes back; its kind says so too, as for any other command on that
-/// device.
+/// Reports the child's reachability failure by kind, including through an
+/// older companion that still sends plain SSH text.
 fn launch_error(error: io::Error) -> AppError {
     launch_error_on(cagents::device::selected(), error)
 }
 
 fn launch_error_on(device: Option<&cagents::device::Device>, error: io::Error) -> AppError {
-    let message = error.to_string();
-    let kind = if cagents::device::reads_as_unreachable(&message) {
-        "device_unreachable"
-    } else if cagents::device::reads_as_unresponsive(&message) {
-        "device_unresponsive"
-    } else {
-        "launch"
-    };
-    match device.filter(|_| kind != "launch") {
-        Some(device) => AppError {
-            details: Some(json!({ "device": device.name, "host": device.host })),
-            ..AppError::new(kind, error)
-        },
-        None => AppError::new("launch", error),
+    use cagents::device::{Reachability, startup_failure};
+    if let Some(failure) = startup_failure(&error) {
+        let mut details = json!({ "device": failure.device });
+        if let Some(host) = &failure.host {
+            details["host"] = json!(host);
+        }
+        if let Some(connection) = failure.connection {
+            details["connection"] = json!(connection);
+        }
+        return AppError {
+            details: Some(details),
+            ..AppError::new(failure.reachability.error_kind(), error)
+        };
     }
+    if let Some(device) = device
+        && let Some(reachability) =
+            Reachability::from_legacy_message(&device.name, &error.to_string())
+    {
+        return AppError {
+            details: Some(json!({ "device": device.name, "host": device.host })),
+            ..AppError::new(reachability.error_kind(), error)
+        };
+    }
+    AppError::new("launch", error)
 }
 fn already_running_ui_output() -> CommandOutput {
     CommandOutput {
@@ -1944,6 +1973,9 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
                      The daemon retries automatically. To retry now, run `cagents daemon stop`.\n\
                      Find the log under `daemon-events/` in the directory shown by `cagents diagnostics` on that device.",
                 );
+            }
+            if running {
+                add_connection_diagnostics(&mut data, &mut human);
             }
             if let Some((attention, warning)) = upgrade_attention() {
                 data["upgrade_attention"] = attention;
@@ -4728,8 +4760,14 @@ mod tests {
             io::ErrorKind::HostUnreachable,
             cagents::device::Unreachable {
                 device: "build-host".into(),
-                host: "me@build-host".into(),
-                reason: "connect to host build-host port 22: Connection timed out".into(),
+                recovery: cagents::device::Recovery::Ssh {
+                    host: "me@build-host".into(),
+                    executable: "cagents".into(),
+                },
+                reason: cagents::device::UnreachableReason::Reported(
+                    "connect to host build-host port 22: Connection timed out".into(),
+                ),
+                connection: None,
             },
         );
         let error = device_app_error(error);
@@ -4755,9 +4793,12 @@ mod tests {
                 io::ErrorKind::TimedOut,
                 cagents::device::Unresponsive {
                     device: "build-host".into(),
-                    host: "me@build-host".into(),
-                    executable: "cagents".into(),
+                    recovery: cagents::device::Recovery::Ssh {
+                        host: "me@build-host".into(),
+                        executable: "cagents".into(),
+                    },
                     reached: cagents::device::Reached::BridgeStarted,
+                    connection: None,
                 },
             )
         };
@@ -4786,8 +4827,12 @@ mod tests {
             io::ErrorKind::HostUnreachable,
             cagents::device::Unreachable {
                 device: "build-host".into(),
-                host: "me@build-host".into(),
-                reason: "it did not answer within 30 seconds".into(),
+                recovery: cagents::device::Recovery::Ssh {
+                    host: "me@build-host".into(),
+                    executable: "cagents".into(),
+                },
+                reason: cagents::device::UnreachableReason::TimedOut,
+                connection: None,
             },
         );
         let launched = launch_error_on(Some(&device), window(&unreachable));
@@ -4801,6 +4846,57 @@ mod tests {
             launch_error_on(Some(&device), io::Error::other("no display")).kind,
             "launch"
         );
+    }
+
+    #[test]
+    fn peer_failures_report_the_path_or_reason_without_an_ssh_host() {
+        use cagents::device::{
+            ConnectionDiagnostics, ConnectionPath, Reached, Recovery, Unreachable,
+            UnreachableReason, Unresponsive,
+        };
+
+        let offline = device_app_error(io::Error::new(
+            io::ErrorKind::HostUnreachable,
+            Unreachable {
+                device: "office".into(),
+                reason: UnreachableReason::PeerOffline,
+                recovery: Recovery::Retry,
+                connection: Some(ConnectionDiagnostics {
+                    path: ConnectionPath::Relayed,
+                    rtt_ms: Some(80),
+                }),
+            },
+        ));
+        assert_eq!(offline.kind, "device_unreachable");
+        assert_eq!(
+            offline.details,
+            Some(json!({
+                "device": "office", "reason": "peer offline", "cause": "peer_offline",
+                "connection": { "path": "relayed", "rtt_ms": 80 },
+            }))
+        );
+
+        let relay = device_app_error(io::Error::new(
+            io::ErrorKind::TimedOut,
+            Unresponsive {
+                device: "office".into(),
+                reached: Reached::PeerReached,
+                recovery: Recovery::Retry,
+                connection: Some(ConnectionDiagnostics {
+                    path: ConnectionPath::Relayed,
+                    rtt_ms: Some(80),
+                }),
+            },
+        ));
+        assert_eq!(relay.kind, "device_unresponsive");
+        assert_eq!(
+            relay.details,
+            Some(json!({
+                "device": "office", "reached": "peer_reached",
+                "connection": { "path": "relayed", "rtt_ms": 80 },
+            }))
+        );
+        assert!(relay.message.contains("(relayed, 80 ms)"));
     }
 
     use std::{os::unix::net::UnixStream, thread};
