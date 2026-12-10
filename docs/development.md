@@ -1637,11 +1637,18 @@ name for that compiler process and passes `-Zallow-features=` with it: a
 `#![feature]` still fails to compile, and code that builds on fw16 builds on
 stable. Set `CAGENTS_FRONTEND_THREADS` to choose the thread count; `0`, `1` or
 any other value that isn't a number turns this off, and is the first thing to
-try if a compile hangs or the compiler panics, since the parallel frontend is
-still unstable. Rustc tracks `-Zallow-features`, so turning this off or on
-discards the workspace crates' incremental state once. Dependencies, commands
-that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set yourself are
-left as they are.
+try if a compile hangs, since the parallel frontend is still unstable. When
+it crashes the compiler, with a panic or the abort of a query deadlock, the
+wrapper compiles that crate again with `-Zthreads=1` and shows only the
+retry's result, after a `cargo-gate:` note naming the crate. Rustc doesn't
+track the thread count, so the retry keeps the crate's incremental state. A
+compiler that also crashes on one thread is reported as usual. Each crash is
+recorded in `frontend-crashes.jsonl` beside the build host's slots
+(`~/.cache/cagents-offload/cagents/`), so its rate can be checked. Rustc
+tracks `-Zallow-features`, so turning the threads off or on discards the
+workspace crates' incremental state once. Dependencies, commands that already
+pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set yourself are left as they
+are.
 
 Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
 debug library metadata compiles of `cagents-git-watch` through this wrapper.

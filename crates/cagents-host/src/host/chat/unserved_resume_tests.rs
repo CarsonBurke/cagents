@@ -1568,8 +1568,7 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
     install_codex(root);
     let _lease = daemon_lease(&host);
     let (proof, listeners) = {
-        let mut state = host.lock().unwrap();
-        state.register_client(1);
+        let state = host.lock().unwrap();
         (state.proof().clone(), state.codex_listeners.clone())
     };
     let mut source = reopened(root);
@@ -1595,6 +1594,67 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
         store.bind_agent(accepted.agent.id, None, binding).unwrap();
         accepted.agent.id
     };
+    {
+        let _wire = super::retained_admission_tests::HostClientWire::start_native(&host, &proof);
+        let assert_can_reopen = || {
+            let refused = crate::chat::client::ClientHandle::connect(
+                source.clone(),
+                crate::chat::Intent::RestoreExisting,
+                None,
+                false,
+                None,
+                |_| {},
+            )
+            .err()
+            .expect("existing-only restore should leave the missing provider stopped");
+            assert!(!root.join("codex-arguments").exists());
+            assert_eq!(refused.recovery, crate::chat::Recovery::DaemonLost);
+            assert!(host.lock().unwrap().chats.is_empty());
+            assert_eq!(
+                registry.lock().unwrap().agent(agent).unwrap().session,
+                Some(HostedSession::Chat(source.clone()))
+            );
+        };
+        assert_can_reopen();
+
+        #[cfg(target_os = "linux")]
+        {
+            use crate::daemon::holder_registry::{
+                Kind, Process, Record, directory, recovery_candidate, socket,
+            };
+            let directory = directory(Kind::Native).unwrap();
+            let record = Record {
+                version: 4,
+                build: None,
+                kind: Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: proof.boot_id.clone(),
+                terminal: source.id,
+                holder: Process {
+                    pid: i32::MAX - 1,
+                    start: 1,
+                },
+                root: Process {
+                    pid: i32::MAX - 2,
+                    start: 1,
+                },
+            };
+            record.create(&directory).unwrap();
+            let control = socket(&directory, source.id);
+            assert_eq!(
+                recovery_candidate(&control, Kind::Native).unwrap(),
+                Some(record.clone())
+            );
+            assert!(!has_native_owner(&source).unwrap());
+            assert_can_reopen();
+            assert_eq!(
+                recovery_candidate(&control, Kind::Native).unwrap(),
+                Some(record.clone())
+            );
+            record.remove(&directory);
+        }
+    }
+    host.lock().unwrap().register_client(1);
     let resolve = |source: &Session| upgrade_resolution::resolve(&host, 1, source);
     let mut other = source.clone();
     other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
@@ -1658,7 +1718,10 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
         registry.lock().unwrap().agent(agent).unwrap().session,
         Some(HostedSession::Chat(recovered.clone()))
     );
-    assert_eq!(resolve(&source).unwrap(), recovered);
+    assert_eq!(
+        upgrade_resolution::resolve_existing(&host, 1, &source).unwrap(),
+        recovered
+    );
     let attached = process(
         &host,
         1,

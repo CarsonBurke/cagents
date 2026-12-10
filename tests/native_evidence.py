@@ -4803,8 +4803,11 @@ class RemoteEvidence(unittest.TestCase):
         self.assertTrue((self.task / "shots" / "after-first.webp").exists())
         self.assertNotIn("shot changed", self.tool_calls())
         self.assertEqual(self.tool_calls()[-1], "stop")
-        # Its output and status stay for a later wait.
-        self.assertIn("shots in", self.run_tool("wait").stdout)
+        # Its output and status stay for a later wait, which finds its
+        # process gone without saying so.
+        again = self.run_tool("wait")
+        self.assertIn("shots in", again.stdout)
+        self.assertNotIn("No such file", again.stderr)
 
     def test_the_same_pair_asked_again_follows_the_running_one(self) -> None:
         follower, release, arguments = self.held_pair()

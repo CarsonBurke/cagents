@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
-"""Retry one workspace compiler invocation after an undefined-symbol link error."""
+"""Retry one workspace compiler invocation after an undefined-symbol link error,
+or without the parallel frontend after it crashes the compiler."""
 
 from collections import Counter
 import contextlib
@@ -23,6 +24,16 @@ DEFAULT_FRONTEND_THREADS = 8
 UNDEFINED = re.compile(rb"\bundefined (?:hidden symbol|symbol|reference to)\b", re.I)
 COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
+# Rustc exits with 101 only when it panics, never for an error in the code it
+# compiles. A deadlock its query system cannot break aborts the process from a
+# helper thread instead, and a race can also end in a memory fault.
+COMPILER_PANIC = 101
+COMPILER_CRASHES = (-signal.SIGABRT, -signal.SIGSEGV, -signal.SIGBUS)
+# Any of rustc's threads may panic: its workers, or the query cycle handler
+# that reports a deadlock.
+PANIC_MARKERS = (b"internal compiler error", b"' panicked at ", b"query stack during panic")
+CRASH_JOURNAL = "frontend-crashes.jsonl"
+CRASH_JOURNAL_BYTES = 1024 * 1024
 SHADOW_CRATE = "cagents_git_watch"
 SHADOW_JOURNAL = "metadata-shadow.jsonl"
 SHADOW_JOURNAL_BYTES = 1024 * 1024
@@ -71,6 +82,8 @@ def parallel_frontend(arguments):
     cores that would otherwise idle while one large crate compiles. It is an
     unstable flag on our stable toolchain, so allow no language features
     alongside it: code must still build on stable without this wrapper.
+    Its known races can crash the compiler; `main` then compiles the crate
+    again on one thread, so a crash costs time rather than the build.
     Leave invocations that already choose unstable options, or keep their
     options in an argument file, alone.
     """
@@ -84,6 +97,39 @@ def parallel_frontend(arguments):
     # it runs start another compiler.
     os.environ["RUSTC_BOOTSTRAP"] = crate
     return [*arguments, f"-Zthreads={threads}", "-Zallow-features="]
+
+
+def serial_frontend(arguments):
+    """The same compile on one thread.
+
+    Rustc doesn't track the thread count, so this reuses the crashed run's
+    incremental state and produces the crate hash dependents may already
+    have read. Dropping `-Zallow-features=` instead would change both.
+    """
+    return [word if not word.startswith("-Zthreads=") else "-Zthreads=1" for word in arguments]
+
+
+def panicked(record):
+    plain = COLOR.sub(b"", record)
+    return any(marker in plain for marker in PANIC_MARKERS)
+
+
+def record_crash(crate, threads, held, status):
+    """Note each crash the serial retry absorbed, so its rate stays visible."""
+    slot = os.environ.get("CAGENTS_OFFLOAD_SLOT")
+    if not slot:
+        return
+    journal = Path(slot).parent / CRASH_JOURNAL
+    panic = next((COLOR.sub(b"", line).decode(errors="replace").strip()
+                  for record in held for line in record.splitlines()
+                  if b"panicked" in line), "")
+    entry = json.dumps({"time": int(time.time()), "slot": Path(slot).name, "crate": crate,
+                        "threads": threads, "retry_status": status, "panic": panic[:400]})
+    with contextlib.suppress(OSError):
+        if journal.exists() and journal.stat().st_size > CRASH_JOURNAL_BYTES:
+            return
+        with journal.open("a") as output:
+            output.write(entry + "\n")
 
 
 def invocation(arguments):
@@ -386,9 +432,11 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
 
 
 def main(arguments):
-    arguments = parallel_frontend(arguments)
+    chosen = parallel_frontend(arguments)
+    parallel = chosen is not arguments
+    arguments = chosen
     target = invocation(arguments)
-    if target is None:
+    if target is None and not parallel:
         os.execvp(arguments[0], arguments)
 
     # Normally Cargo reads JSON diagnostics from rustc's stderr. Pass warnings
@@ -397,7 +445,11 @@ def main(arguments):
     forwarded = Counter()
     undefined = False
     human_link = False
-    shadow = metadata_shadow(arguments, target)
+    # The parallel frontend has known races that crash the compiler, which
+    # print after everything else it reports. Hold a crash's report until a
+    # serial retry shows whether this code crashes it at all.
+    crashed = False
+    shadow = target is not None and metadata_shadow(arguments, target)
     if shadow:
         from hashlib import sha256
 
@@ -410,7 +462,8 @@ def main(arguments):
             plain = COLOR.sub(b"", record)
             human_link = human_link or plain.startswith(b"error: linking with ")
             undefined = undefined or diagnostic(record) or (human_link and bool(UNDEFINED.search(plain)))
-            if human_link or undefined:
+            crashed = crashed or (parallel and panicked(record))
+            if human_link or undefined or crashed:
                 held.append(record)
             else:
                 forward(record)
@@ -419,7 +472,32 @@ def main(arguments):
     if shadow:
         elapsed_ms = (time.monotonic_ns() - monotonic) // 1_000_000
 
-    if status == 1 and undefined:
+    if parallel and (status == COMPILER_PANIC or status in COMPILER_CRASHES):
+        threads = flag(arguments, "-Zthreads")
+        arguments = serial_frontend(arguments)
+        print(f"cargo-gate: the parallel frontend crashed the compiler on {flag(arguments, '--crate-name')}; "
+              "retrying it on one thread", file=sys.stderr, flush=True)
+        crash, held = held, []
+        shadow = False
+        undefined = human_link = False
+        # Count what Cargo has seen across both runs, for a link retry after this.
+        seen = forwarded.copy()
+        with compiler(arguments) as rustc:
+            for record in diagnostics(rustc.stderr):
+                plain = COLOR.sub(b"", record)
+                human_link = human_link or plain.startswith(b"error: linking with ")
+                undefined = undefined or diagnostic(record) or (human_link and bool(UNDEFINED.search(plain)))
+                if seen[record]:
+                    seen[record] -= 1
+                elif human_link or undefined:
+                    held.append(record)
+                else:
+                    forward(record)
+                    forwarded[record] += 1
+            status = rustc.wait()
+        record_crash(flag(arguments, "--crate-name"), threads, crash, status)
+
+    if status == 1 and undefined and target is not None:
         try:
             cache = crate_cache(arguments, *target)
             if cache is not None:

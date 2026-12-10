@@ -78,6 +78,7 @@ enum ChatStream {
         stream: UnixStream,
         proof: HostSessionProof,
         can_open_history: bool,
+        can_resolve_existing: bool,
     },
     Bare(UnixStream),
 }
@@ -91,11 +92,13 @@ impl From<UnixStream> for ChatStream {
 impl From<crate::control::ControlClient> for ChatStream {
     fn from(client: crate::control::ControlClient) -> Self {
         let can_open_history = client.supports(ipc::named::ChatOpenHistory::CAPABILITY);
+        let can_resolve_existing = client.supports(ipc::named::ResolveExistingChat::CAPABILITY);
         let (stream, proof) = client.into_handshaken_stream();
         Self::Proven {
             stream,
             proof,
             can_open_history,
+            can_resolve_existing,
         }
     }
 }
@@ -1553,15 +1556,75 @@ fn receive_start_with_timeout(
         .map_err(HandshakeError::into_start_failure)
 }
 
-/// Read the answer to ResolveUpgradeChat. For this lookup a missing owner
-/// means the daemon verified a saved chat that needs an explicit reopen.
+/// Resolve against the daemon that authenticated this connection. An
+/// existing-only lookup has no fallback to the request that can restart Codex.
+fn send_upgrade_chat(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    request_id: u64,
+    proof: &HostSessionProof,
+    source: Session,
+    existing_only: bool,
+    can_resolve_existing: bool,
+) -> Result<(), StartFailure> {
+    use ipc::named::{NamedEnvelope, ResolveExistingChat};
+
+    if existing_only {
+        if !can_resolve_existing {
+            return Err(StartFailure::retry(
+                "Update this device's daemon to rejoin this saved conversation without restarting it.",
+            ));
+        }
+        let request = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            request_id,
+            proof.clone(),
+            ResolveExistingChat::CAPABILITY,
+            ResolveExistingChat { source },
+        )
+        .map_err(|error| error.to_string())?;
+        codec.write(stream, &request.wire())
+    } else {
+        codec.write(
+            stream,
+            &ClientEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id,
+                proof: Some(proof.clone()),
+                request: ClientRequest::ResolveUpgradeChat { source },
+            },
+        )
+    }
+    .map_err(|error| error.to_string().into())
+}
+
 fn receive_upgrade_chat(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
     request_id: u64,
     proof: &HostSessionProof,
+    existing_only: bool,
 ) -> Result<ServerResponse, StartFailure> {
-    let response = receive_handshake(stream, codec, request_id, Some(proof), CHAT_ATTACH_TIMEOUT);
+    let response = if existing_only {
+        receive_handshake_decoding(
+            stream,
+            codec,
+            request_id,
+            Some(proof),
+            CHAT_ATTACH_TIMEOUT,
+            |bytes| {
+                read_named_chat_reply::<ipc::named::ResolveExistingChat>(
+                    bytes,
+                    request_id,
+                    |session| ServerResponse::UpgradeChatResolved { session },
+                )
+            },
+        )
+    } else {
+        receive_handshake(stream, codec, request_id, Some(proof), CHAT_ATTACH_TIMEOUT)
+    };
+    // A missing owner means the daemon verified a saved chat that needs an
+    // explicit reopen.
     response.map_err(|error| match error {
         HandshakeError::Protocol(error)
             if error.code == ipc::ProtocolErrorCode::TerminalNotFound && error.retryable =>
@@ -1767,11 +1830,15 @@ fn connect_handshake(
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
     timeout: Duration,
-) -> Result<HostSessionProof, HandshakeError> {
+) -> Result<(HostSessionProof, bool), HandshakeError> {
+    use ipc::capabilities::{Capabilities, Hello};
+    use ipc::named::ResolveExistingChat;
+
+    let capabilities = Capabilities::only(ResolveExistingChat::CAPABILITY);
     codec
         .write(
             &mut DeadlineWriter::new(stream, Instant::now() + CHAT_IO_TIMEOUT),
-            &ClientEnvelope {
+            &capabilities.with_frame(ClientEnvelope {
                 version: PROTOCOL_VERSION,
                 request_id: 1,
                 proof: None,
@@ -1779,11 +1846,21 @@ fn connect_handshake(
                     expected_host: expected.cloned(),
                     resume: Vec::new(),
                 },
-            },
+            }),
         )
         .map_err(|e| e.to_string())?;
-    match receive_handshake(stream, codec, 1, expected, timeout)? {
-        ServerResponse::Connected { proof, .. } => Ok(proof),
+    let mut can_resolve_existing = false;
+    let response = receive_handshake_decoding(stream, codec, 1, expected, timeout, |bytes| {
+        let hello = Hello::<ServerEnvelope>::decode(bytes)?;
+        can_resolve_existing = hello
+            .capabilities
+            .ok()
+            .flatten()
+            .is_some_and(|capabilities| capabilities.contains(ResolveExistingChat::CAPABILITY));
+        Ok(hello.envelope)
+    })?;
+    match response {
+        ServerResponse::Connected { proof, .. } => Ok((proof, can_resolve_existing)),
         _ => Err("Daemon did not complete native chat handshake".into()),
     }
 }
@@ -1794,10 +1871,10 @@ fn chat_handshake(
     stream: ChatStream,
     codec: &mut FrameCodec,
     expected: Option<&HostSessionProof>,
-    open_history: bool,
-) -> Result<(UnixStream, HostSessionProof), HandshakeError> {
+    intent: Intent,
+) -> Result<(UnixStream, HostSessionProof, bool), HandshakeError> {
     let stream = match stream {
-        ChatStream::Bare(stream) if open_history => {
+        ChatStream::Bare(stream) if intent == Intent::OpenHistory => {
             crate::control::ControlClient::from_stream_with_deadline(
                 stream,
                 Instant::now() + CHAT_ATTACH_TIMEOUT,
@@ -1807,17 +1884,19 @@ fn chat_handshake(
         }
         stream => stream,
     };
-    let (stream, proof) = match stream {
+    let (stream, proof, can_resolve_existing) = match stream {
         ChatStream::Bare(mut stream) => {
-            let proof = connect_handshake(&mut stream, codec, expected, CHAT_ATTACH_TIMEOUT)?;
-            (stream, proof)
+            let (proof, can_resolve_existing) =
+                connect_handshake(&mut stream, codec, expected, CHAT_ATTACH_TIMEOUT)?;
+            (stream, proof, can_resolve_existing)
         }
         ChatStream::Proven {
             stream,
             proof,
             can_open_history,
+            can_resolve_existing,
         } => {
-            if open_history && !can_open_history {
+            if intent == Intent::OpenHistory && !can_open_history {
                 return Err(
                     "Update this device's daemon to open this saved conversation read-only.".into(),
                 );
@@ -1826,31 +1905,44 @@ fn chat_handshake(
                 ipc::validate_proof(Some(expected), &proof)
                     .map_err(|error| HandshakeError::ProofChanged(Some(error)))?;
             }
-            (stream, proof)
+            (stream, proof, can_resolve_existing)
         }
     };
     set_chat_timeouts(&stream)?;
-    Ok((stream, proof))
+    Ok((stream, proof, can_resolve_existing))
 }
 
 fn read_history_attachment(
     bytes: &[u8],
     request_id: u64,
 ) -> Result<ServerEnvelope, ipc::FrameError> {
-    use ipc::named::{ChatOpenHistory, ChatOpenHistoryReply, Frame};
+    use ipc::named::{ChatOpenHistory, ChatOpenHistoryReply};
+    read_named_chat_reply::<ChatOpenHistory>(
+        bytes,
+        request_id,
+        |ChatOpenHistoryReply { session, snapshot }| ServerResponse::ChatAttached {
+            session,
+            snapshot,
+        },
+    )
+}
+
+fn read_named_chat_reply<R: ipc::named::Operation>(
+    bytes: &[u8],
+    request_id: u64,
+    response: impl FnOnce(R::Reply) -> ServerResponse,
+) -> Result<ServerEnvelope, ipc::FrameError> {
+    use ipc::named::Frame;
     match Frame::<ServerEnvelope>::decode(bytes)? {
         Frame::Named(reply)
-            if reply.capability() == Some(ChatOpenHistory::CAPABILITY)
-                && reply.request_id == request_id =>
+            if reply.capability() == Some(R::CAPABILITY) && reply.request_id == request_id =>
         {
-            let ChatOpenHistoryReply { session, snapshot } = reply.decode_payload()?;
+            let response = response(reply.decode_payload()?);
             Ok(ServerEnvelope {
                 version: reply.version,
                 request_id: Some(reply.request_id),
                 proof: reply.proof,
-                message: ServerMessage::Response {
-                    response: ServerResponse::ChatAttached { session, snapshot },
-                },
+                message: ServerMessage::Response { response },
             })
         }
         // The normal attach loop handles early chat updates and a correlated
@@ -1878,9 +1970,25 @@ fn receive_handshake(
     proof: Option<&HostSessionProof>,
     timeout: Duration,
 ) -> Result<ServerResponse, HandshakeError> {
+    receive_handshake_decoding(stream, codec, request_id, proof, timeout, |bytes| {
+        Ok(postcard::from_bytes(bytes)?)
+    })
+}
+
+fn receive_handshake_decoding(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    request_id: u64,
+    proof: Option<&HostSessionProof>,
+    timeout: Duration,
+    decode: impl FnOnce(&[u8]) -> Result<ServerEnvelope, ipc::FrameError>,
+) -> Result<ServerResponse, HandshakeError> {
     #[cfg(feature = "ui")]
     let health_request = crate::daemon_health::begin();
-    let frame = codec.read(&mut DeadlineReader::new(stream, Instant::now() + timeout));
+    let frame = codec.read_decoding(
+        &mut DeadlineReader::new(stream, Instant::now() + timeout),
+        decode,
+    );
     #[cfg(feature = "ui")]
     match &frame {
         Err(error) => crate::daemon_health::frame_with_budget(
@@ -1972,6 +2080,7 @@ fn restore(
     upgrade_recovery: &mut Option<(Session, Session)>,
     resumed_from: &mut Option<Session>,
     intent: Intent,
+    can_resolve_existing: bool,
     resume_origin: Option<&ipc::PaneResumeOrigin>,
     wake: &dyn Fn(Wake),
 ) -> Result<ClientRequest, StartFailure> {
@@ -2102,20 +2211,16 @@ fn restore(
     {
         let request_id = *attach_request;
         *attach_request += 1;
-        codec
-            .write(
-                stream,
-                &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id,
-                    proof: Some(proof.clone()),
-                    request: ClientRequest::ResolveUpgradeChat {
-                        source: session.clone(),
-                    },
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        match receive_upgrade_chat(stream, codec, request_id, proof) {
+        send_upgrade_chat(
+            stream,
+            codec,
+            request_id,
+            proof,
+            session.clone(),
+            existing_only,
+            can_resolve_existing,
+        )?;
+        match receive_upgrade_chat(stream, codec, request_id, proof, existing_only) {
             Ok(ServerResponse::UpgradeChatResolved { session: restored })
                 if restored.id == session.id
                     && restored.proof.as_ref() == Some(proof)
@@ -3277,8 +3382,8 @@ impl ClientHandle {
             None => source.clone(),
         };
         let open_history = intent == Intent::OpenHistory;
-        let (mut stream, proof) =
-            chat_handshake(stream.into(), &mut codec, expected.as_ref(), open_history).map_err(
+        let (mut stream, proof, can_resolve_existing) =
+            chat_handshake(stream.into(), &mut codec, expected.as_ref(), intent).map_err(
                 |error| {
                     if unasked {
                         switch_unasked(error)
@@ -3338,20 +3443,18 @@ impl ClientHandle {
             }
             let request_id = attach_request;
             attach_request += 1;
-            codec
-                .write(
-                    &mut stream,
-                    &ClientEnvelope {
-                        version: PROTOCOL_VERSION,
-                        request_id,
-                        proof: Some(proof.clone()),
-                        request: ClientRequest::ResolveUpgradeChat {
-                            source: session.clone(),
-                        },
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-            match receive_upgrade_chat(&mut stream, &mut codec, request_id, &proof)? {
+            let existing_only = intent == Intent::RestoreExisting;
+            send_upgrade_chat(
+                &mut stream,
+                &mut codec,
+                request_id,
+                &proof,
+                session.clone(),
+                existing_only,
+                can_resolve_existing,
+            )?;
+            match receive_upgrade_chat(&mut stream, &mut codec, request_id, &proof, existing_only)?
+            {
                 ServerResponse::UpgradeChatResolved { session: resolved }
                     if resolved == *expected => {}
                 _ => {
@@ -3402,6 +3505,7 @@ impl ClientHandle {
                     &mut upgrade_recovery,
                     &mut resumed_from,
                     Intent::Restore,
+                    can_resolve_existing,
                     resume_origin,
                     wake.as_ref(),
                 )?
@@ -3505,6 +3609,7 @@ impl ClientHandle {
                 &mut upgrade_recovery,
                 &mut resumed_from,
                 intent,
+                can_resolve_existing,
                 resume_origin,
                 wake.as_ref(),
             )?)

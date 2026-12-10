@@ -2,8 +2,11 @@ use super::*;
 use crate::{
     chat::{Launch, Session},
     terminal_ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+        ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
+        capabilities::Capabilities,
+        named::{Frame, NamedEnvelope, Operation as _, ResolveExistingChat},
+        read_frame, write_frame,
     },
 };
 use std::{
@@ -180,9 +183,20 @@ impl ScriptedDaemon {
                     stream
                         .set_write_timeout(Some(Duration::from_secs(2)))
                         .unwrap();
+                    let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
                     loop {
-                        let request = match read_frame::<ClientEnvelope>(&mut stream) {
-                            Ok(Some(request)) => request,
+                        let (request, named_resolution) = match codec.read_decoding(&mut stream, Frame::<ClientEnvelope>::decode) {
+                            Ok(Some(Frame::Baseline(request))) => (request, false),
+                            Ok(Some(Frame::Named(request))) => {
+                                assert_eq!(request.capability(), Some(ResolveExistingChat::CAPABILITY));
+                                let ResolveExistingChat { source } = request.decode_payload().unwrap();
+                                (ClientEnvelope {
+                                    version: request.version,
+                                    request_id: request.request_id,
+                                    proof: Some(request.proof),
+                                    request: ClientRequest::ResolveUpgradeChat { source },
+                                }, true)
+                            }
                             Ok(None) => break,
                             Err(_) if stop.load(Ordering::Acquire) => break,
                             Err(error) => panic!("scripted client read: {error}"),
@@ -212,6 +226,7 @@ impl ScriptedDaemon {
                                 true,
                             )),
                             ClientRequest::ResolveUpgradeChat { source } => {
+                                assert!(!reopening || named_resolution, "reopening must only look for an existing owner");
                                 resolved.lock().unwrap().push(source.clone());
                                 if let Some(script) = &upgrade {
                                     assert_eq!(source, script.source);
@@ -308,15 +323,24 @@ impl ScriptedDaemon {
                             }
                             other => panic!("unexpected startup request: {other:?}"),
                         };
-                        if let Err(error) = write_frame(
-                            &mut stream,
-                            &ServerEnvelope {
-                                version: PROTOCOL_VERSION,
-                                request_id: Some(request.request_id),
-                                proof: proof.clone(),
-                                message,
-                            },
-                        ) {
+                        let reply = ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(request.request_id),
+                            proof: proof.clone(),
+                            message,
+                        };
+                        let capability = ResolveExistingChat::CAPABILITY;
+                        let result = match &reply.message {
+                            ServerMessage::Response { response: ServerResponse::Connected { .. } } => {
+                                write_frame(&mut stream, &Capabilities::only(capability).with_frame(reply))
+                            }
+                            ServerMessage::Response { response: ServerResponse::UpgradeChatResolved { session } } if named_resolution => {
+                                let frame = NamedEnvelope::new(PROTOCOL_VERSION, request.request_id, proof.clone(), capability, session).unwrap();
+                                write_frame(&mut stream, &frame.wire())
+                            }
+                            _ => write_frame(&mut stream, &reply),
+                        };
+                        if let Err(error) = result {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }

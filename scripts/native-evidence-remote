@@ -940,8 +940,11 @@ job_process() {
     local pid
     pid=$(cat -- "$job/pid" 2>/dev/null) || return 1
     [[ $pid =~ ^[0-9]+$ ]] || return 1
-    tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -qxF native-evidence-pair-job || return 1
-    tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -qxF -- "$task" || return 1
+    # Read once: an ended job's file is gone, which is no job, not an error.
+    local arguments
+    arguments=$(tr '\0' '\n' 2>/dev/null <"/proc/$pid/cmdline") || return 1
+    grep -qxF native-evidence-pair-job <<<"$arguments" || return 1
+    grep -qxF -- "$task" <<<"$arguments" || return 1
     printf '%s\n' "$pid"
 }
 

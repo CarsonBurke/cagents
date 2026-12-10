@@ -162,6 +162,29 @@ pub(in crate::host) fn resolve(
     client: ClientId,
     source: &Session,
 ) -> Result<Session, ProtocolError> {
+    resolve_with_policy(host, client, source, MissingProvider::Reconnect)
+}
+
+pub(in crate::host) fn resolve_existing(
+    host: &SharedHost,
+    client: ClientId,
+    source: &Session,
+) -> Result<Session, ProtocolError> {
+    resolve_with_policy(host, client, source, MissingProvider::LeaveStopped)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MissingProvider {
+    Reconnect,
+    LeaveStopped,
+}
+
+fn resolve_with_policy(
+    host: &SharedHost,
+    client: ClientId,
+    source: &Session,
+    missing_provider: MissingProvider,
+) -> Result<Session, ProtocolError> {
     let attempt = uuid::Uuid::new_v4();
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -206,9 +229,23 @@ pub(in crate::host) fn resolve(
             if source.is_saved_claude_history() {
                 super::capacity::recover_saved_history(host, source)?;
             } else if !native_error.retryable {
-                // A missing holder may permit reconnect. A permanent refusal,
-                // including an update fence, must survive Resolve unchanged.
                 return Err(native_error);
+            } else if missing_provider == MissingProvider::LeaveStopped {
+                // A holder's record can survive its process. Offer Reopen
+                // only once the saved binding and absence are both proven.
+                return Err(
+                    if native_error.code == ProtocolErrorCode::TerminalUnavailable
+                        && super::codex_reconnect::can_reopen_saved_chat(host, source)
+                    {
+                        ProtocolError::new(
+                            ProtocolErrorCode::TerminalNotFound,
+                            "This conversation stopped when the background service disconnected. Nothing was resent.",
+                            true,
+                        )
+                    } else {
+                        native_error
+                    },
+                );
             } else {
                 match super::codex_reconnect::restore(host, source) {
                     Ok(true) => {}
