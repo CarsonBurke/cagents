@@ -355,8 +355,7 @@ impl Handle {
                 if let Some(description) = &description {
                     validate_text(description, false).map_err(invalid)?;
                 }
-                self.store().edit(id, |candidate| {
-                    actor.require_author(candidate)?;
+                self.edit_as_participant(host, actor, id, |candidate| {
                     let mut changed = false;
                     if let Some(title) = title.filter(|title| *title != candidate.title) {
                         candidate.title = title;
@@ -377,9 +376,7 @@ impl Handle {
             }
             Request::Comment { id, text } => {
                 validate_text(&text, true).map_err(invalid)?;
-                let candidate = self.store().candidate(id).map_err(invalid)?;
-                actor.require_commenter(host, &candidate).map_err(invalid)?;
-                self.store().edit(id, |_| {
+                self.edit_as_participant(host, actor, id, |_| {
                     Ok(vec![EventKind::Comment {
                         session: actor.session(),
                         text,
@@ -392,8 +389,7 @@ impl Handle {
             }),
             Request::Promote { id, pull_request } => {
                 validate_pr(&pull_request).map_err(invalid)?;
-                self.store().edit(id, |candidate| {
-                    actor.require_author(candidate)?;
+                self.edit_as_participant(host, actor, id, |candidate| {
                     promote(candidate, pull_request, vec![])
                 })
             }
@@ -474,6 +470,25 @@ impl Handle {
         }
         .map_err(invalid)?;
         Ok(read_candidate(host, candidate))
+    }
+
+    fn edit_as_participant(
+        &self,
+        host: &SharedHost,
+        actor: Actor,
+        id: CandidateId,
+        edit: impl FnOnce(&mut Candidate) -> Result<Vec<EventKind>, String>,
+    ) -> Result<Candidate, String> {
+        let candidate = self.store().candidate(id)?;
+        let channel = actor.require_participant(host, &candidate)?;
+        self.store().edit(id, |candidate| {
+            // The person may have replaced the candidate's channel while we
+            // resolved the session's workspace placement.
+            if channel.is_some_and(|channel| candidate.channel != Some(channel)) {
+                return Err(PARTICIPANT_REQUIRED.into());
+            }
+            edit(candidate)
+        })
     }
 
     fn create(
@@ -877,6 +892,9 @@ fn permission_denied(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::PermissionDenied, message, false)
 }
 
+const PARTICIPANT_REQUIRED: &str =
+    "Only the person, the candidate author, or a session in its channel can make this change";
+
 impl Actor {
     fn session(self) -> Option<TerminalId> {
         match self {
@@ -909,24 +927,24 @@ impl Actor {
         }
     }
 
-    fn require_commenter(self, host: &SharedHost, candidate: &Candidate) -> Result<(), String> {
+    fn require_participant(
+        self,
+        host: &SharedHost,
+        candidate: &Candidate,
+    ) -> Result<Option<ChannelId>, String> {
         if self.require_author(candidate).is_ok() {
-            return Ok(());
+            return Ok(None);
         }
-        if let Self::Session { lineage, .. } = self
-            && let Some(channel) = candidate.channel
-        {
-            let registry = agent_execution::registry(host)?;
-            if registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .lineage_agent(lineage)?
-                .is_some_and(|agent| agent.channel() == Some(channel))
-            {
-                return Ok(());
-            }
+        let (Self::Session { session, .. }, Some(channel)) = (self, candidate.channel) else {
+            return Err(PARTICIPANT_REQUIRED.into());
+        };
+        let registry = agent_execution::registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if registry.session_is_in_channel(session, channel)? {
+            Ok(Some(channel))
+        } else {
+            Err(PARTICIPANT_REQUIRED.into())
         }
-        Err("Only the candidate author, a session in its candidate channel, or the person can comment".into())
     }
 }
 
