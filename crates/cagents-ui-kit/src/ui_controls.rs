@@ -43,12 +43,12 @@ pub use usage_chart::{UsageChartData, usage_chart};
 mod yielding;
 pub use yielding::yielding;
 mod moment;
-pub use moment::{Calendar, Recent, timestamp_ms};
+pub use moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 
 pub use display::{
     COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
     count_badge, count_badge_width_bound, count_pill, display_path, home_folder, on_accent_color,
-    path_from_home, sentence,
+    path_from_home, sentence, time_caption,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;

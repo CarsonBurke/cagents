@@ -1667,20 +1667,6 @@ pub fn format_remaining(seconds: i64) -> String {
     }
 }
 
-/// How long ago something was observed: `just now`, `2m ago`, `3h ago`.
-pub fn format_ago(seconds: i64) -> String {
-    let seconds = seconds.max(0);
-    if seconds < 60 {
-        "just now".into()
-    } else if seconds < 3_600 {
-        format!("{}m ago", seconds / 60)
-    } else if seconds < 86_400 {
-        format!("{}h ago", seconds / 3_600)
-    } else {
-        format!("{}d ago", seconds / 86_400)
-    }
-}
-
 /// A moment as the reader would name it from `now`: `18:00` today,
 /// `Wed 18:00` within the week, `Sep 30` beyond it.
 pub fn format_local_moment(unix_seconds: i64, now_seconds: i64) -> String {
@@ -2487,10 +2473,6 @@ mod tests {
         assert_eq!(format_remaining(2 * 3_600 + 4 * 60), "2h 04m");
         assert_eq!(format_remaining(3 * 86_400 + 4 * 3_600 + 59), "3d 4h");
         assert_eq!(format_remaining(2 * 86_400), "2d");
-        assert_eq!(format_ago(10), "just now");
-        assert_eq!(format_ago(125), "2m ago");
-        assert_eq!(format_ago(3 * 3_600), "3h ago");
-        assert_eq!(format_ago(2 * 86_400 + 5), "2d ago");
     }
 
     #[test]

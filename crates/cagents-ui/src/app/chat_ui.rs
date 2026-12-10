@@ -3018,8 +3018,8 @@ fn recorded_message_stamp(
     Some(((at, recent.text, calendar.full(time)), recent.changes))
 }
 
-/// How often visible conversations check whether a relative time is due to
-/// read differently; a minute label lags by at most this.
+/// How often shown relative times are checked, or redrawn, to read as time
+/// has passed; a minute label lags by at most this.
 const RELABEL_INTERVAL: Duration = Duration::from_secs(20);
 
 /// How often the window checks whether a channel row's loop mark is due to
@@ -13756,8 +13756,14 @@ impl Cagents {
             subscriptions.push(preparation::availability());
         }
         // Shown times read relative to now ("5 min ago"), so they are read
-        // again as they come due. The check between is a comparison.
-        if visible().any(|runtime| runtime.stamps_change_at.is_some()) {
+        // again as they come due. A chat and the sidebar's history keep their
+        // labels and relabel only those due; Resume, pull request comments
+        // and an ended terminal read the clock as they are drawn, so while
+        // the window is focused the same tick redraws them. (Work and the
+        // accounts keep clocks of their own.) A visible chat with times
+        // already ticks; focus adds the tick only when none does. Either way
+        // it changes nothing a workspace projection reads.
+        if self.refresh_ui.focused || visible().any(|runtime| runtime.stamps_change_at.is_some()) {
             subscriptions.push(
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
             );
@@ -23754,6 +23760,9 @@ impl Cagents {
             }
             Action::RelabelTimes => {
                 let calendar = crate::ui_controls::Calendar::now();
+                if let Some(source) = self.sidebar_model.source_control.as_mut() {
+                    source.relabel_history(&calendar);
+                }
                 for card in self.cards.values_mut() {
                     if let CardRuntime::Chat(runtime) = card
                         && runtime.visible.load(Ordering::Relaxed)

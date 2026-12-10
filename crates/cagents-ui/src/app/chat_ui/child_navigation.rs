@@ -510,15 +510,30 @@ fn span(millis: u64) -> String {
 }
 
 /// A chooser row's time: how long a working child has been at it, and how
-/// long ago any other child last did something.
-fn row_time(child: &chat::Subagent, report: Option<&chat::Item>, now: u64) -> Option<String> {
+/// long ago any other child last did something, compactly as the column
+/// beside the others' (`5m`, `Yesterday`), with when that was in full for
+/// its tooltip.
+fn row_time(
+    child: &chat::Subagent,
+    report: Option<&chat::Item>,
+    now: u64,
+) -> Option<(String, Option<crate::interaction::RichTip<'static>>)> {
     match Section::of(child) {
         Section::Earlier => None,
-        Section::Working => first_activity(child).map(|start| span(now.saturating_sub(start))),
-        _ => last_activity(child, report).map(|last| {
-            cagents::account::format_ago(
-                i64::try_from(now.saturating_sub(last) / 1_000).unwrap_or(i64::MAX),
-            )
+        Section::Working => {
+            first_activity(child).map(|start| (span(now.saturating_sub(start)), None))
+        }
+        _ => last_activity(child, report).and_then(|last| {
+            let last = crate::ui_controls::timestamp_ms(last)?;
+            let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+            let recent = calendar.recent(last);
+            Some((
+                calendar.compact(last).text,
+                Some(
+                    crate::interaction::RichTip::new(format!("Active {}", recent.in_sentence()))
+                        .note(calendar.full(last)),
+                ),
+            ))
         }),
     }
 }
@@ -1403,8 +1418,12 @@ impl Runtime {
             .spacing(space::XXS)
             .into(),
         ];
-        if let Some(time) = row_time(child, report, now) {
-            parts.push(line(time, true).into());
+        if let Some((time, full)) = row_time(child, report, now) {
+            let time = line(time, true);
+            parts.push(match full {
+                Some(full) => crate::interaction::tooltip(time, full),
+                None => time.into(),
+            });
         }
         widget::button::custom(
             widget::row::with_children(parts)
@@ -2429,13 +2448,10 @@ mod tests {
             ids(rows.iter().copied()),
             ["asking", "fresh-run", "long-run", "new-done", "old-done"]
         );
-        assert_eq!(row_time(&children[2], None, now).as_deref(), Some("1h 30m"));
-        assert_eq!(row_time(&children[1], None, now).as_deref(), Some("5m ago"));
-        assert_eq!(
-            row_time(&children[4], None, now),
-            None,
-            "nothing to time it by"
-        );
+        let time = |child, report| row_time(child, report, now).map(|(time, _)| time);
+        assert_eq!(time(&children[2], None).as_deref(), Some("1h 30m"));
+        assert_eq!(time(&children[1], None).as_deref(), Some("5m"));
+        assert_eq!(time(&children[4], None), None, "nothing to time it by");
         // Each section is headed by its count, and the list knows where each
         // starts without building a row.
         let listed = entries(&rows);
@@ -2524,8 +2540,10 @@ mod tests {
             ["early", "late", "quiet"]
         );
         assert_eq!(
-            row_time(&children[0], Some(&early), now).as_deref(),
-            Some("2m ago")
+            row_time(&children[0], Some(&early), now)
+                .map(|(time, _)| time)
+                .as_deref(),
+            Some("2m")
         );
         assert_eq!(
             report_text(&early).map(str::trim_start),

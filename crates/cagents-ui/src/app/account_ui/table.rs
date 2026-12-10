@@ -1485,18 +1485,25 @@ fn row<'a>(
                     }),
                 Column::Lasts => lasts_cell(weekly_forecast(state, account), now),
                 Column::Status => status_badge(account),
-                Column::Updated => account.usage().snapshot.as_ref().map_or_else(dash, |snapshot| {
-                    let text = design::caption(account::format_ago(
-                        unix_seconds(now) - unix_seconds(snapshot.observed_at),
-                    ))
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None);
-                    if stale {
-                        text.class(cosmic::theme::Text::Custom(design::warning_text))
-                            .into()
-                    } else {
-                        text.into()
-                    }
-                }),
+                Column::Updated => account
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| crate::ui_controls::recorded_ms(snapshot.observed_at))
+                    .map_or_else(dash, |observed| {
+                        let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+                        let text = design::caption(calendar.compact(observed).text)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None);
+                        let text = if stale {
+                            text.class(cosmic::theme::Text::Custom(design::warning_text))
+                        } else {
+                            text
+                        };
+                        crate::interaction::tooltip(
+                            text,
+                            format!("Updated {}", calendar.full(observed)),
+                        )
+                    }),
             };
             (slot, (slot.width(layout), cell))
         })
@@ -1879,7 +1886,16 @@ fn pool_summary<'a>(
                 Some(at) => format!(
                     "No readings in the last {} days; last checked {}. The chart fills in as cagents checks these accounts.",
                     state.forecasts.range.seconds() / 86_400,
-                    account::format_local_moment(at as i64, now as i64)
+                    match (
+                        jiff::Timestamp::from_second(at as i64),
+                        jiff::Timestamp::from_second(now as i64),
+                    ) {
+                        (Ok(at), Ok(now)) =>
+                            crate::ui_controls::Calendar::new(now, jiff::tz::TimeZone::system())
+                                .recent(at)
+                                .in_sentence(),
+                        _ => "a while ago".to_owned(),
+                    }
                 ),
                 None => "History starts now. The chart fills in as cagents checks these accounts."
                     .to_owned(),

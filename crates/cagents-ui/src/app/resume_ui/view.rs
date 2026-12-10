@@ -394,11 +394,14 @@ impl Cagents {
         ));
         let caption = |text: String| FadeText::caption(text).width(Length::Fill);
         // An agent need not say when a conversation was last active.
-        let when: Option<Element<'a, Message>> = (row.updated_at_unix_ms > 0).then(|| {
-            design::caption(age(now, row.updated_at_unix_ms))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into()
-        });
+        let when: Option<Element<'a, Message>> = (row.updated_at_unix_ms > 0)
+            .then(|| {
+                let at =
+                    crate::ui_controls::timestamp_ms(u64::try_from(row.updated_at_unix_ms).ok()?)?;
+                let calendar = crate::ui_controls::Calendar::at_unix_ms(u64::try_from(now).ok()?);
+                Some(crate::ui_controls::time_caption(&calendar, at))
+            })
+            .flatten();
         let state: Option<Element<'a, Message>> = self.row_state(row).map(|(label, tone)| {
             design::caption(label)
                 .class(cosmic::theme::Text::Custom(tone))
@@ -844,11 +847,9 @@ fn resume_facts(row: &Row, now: i64) -> Vec<String> {
     }
     facts.extend(row.bytes.map(chat::approximate_size));
     if row.updated_at_unix_ms > 0 {
-        facts.push(match age(now, row.updated_at_unix_ms).as_str() {
-            "Just now" => "active just now".to_owned(),
-            "Yesterday" => "active yesterday".to_owned(),
-            when => format!("active {when}"),
-        });
+        facts.extend(
+            age(now, row.updated_at_unix_ms).map(|when| format!("active {}", when.in_sentence())),
+        );
     }
     facts
 }

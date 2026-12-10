@@ -2461,15 +2461,17 @@ fn chip_with_window(
                 .resets_at
                 .filter(|reset| *reset > now_seconds)
                 .map(|reset| account::format_remaining(reset - now_seconds));
-            let as_of = stale.then(|| {
-                format!(
-                    "as of {}",
-                    account::format_local_moment(
-                        unix_seconds(snapshot.window_observed_at(window)),
-                        now_seconds
+            let as_of = stale
+                .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
+                .flatten()
+                .map(|observed| {
+                    format!(
+                        "updated {}",
+                        crate::ui_controls::Calendar::at_unix_ms(now)
+                            .recent(observed)
+                            .in_sentence()
                     )
-                )
-            });
+                });
             let mut text = figure.text.clone();
             if let Some(when) = as_of.as_ref().or(remaining.as_ref()) {
                 text.push_str(" · ");
@@ -2720,13 +2722,17 @@ fn account_gauge(
         let observed_at = lead.map_or(snapshot.observed_at, |window| {
             snapshot.window_observed_at(window)
         });
-        notes.push((
-            format!(
-                "As of {}",
-                account::format_local_moment(unix_seconds(observed_at), now_seconds)
-            ),
-            TipTone::Secondary,
-        ));
+        if let Some(observed_at) = crate::ui_controls::recorded_ms(observed_at) {
+            notes.push((
+                format!(
+                    "Updated {}",
+                    crate::ui_controls::Calendar::at_unix_ms(now)
+                        .recent(observed_at)
+                        .in_sentence()
+                ),
+                TipTone::Secondary,
+            ));
+        }
     }
     if let Some(failure) = &account.usage().failure {
         notes.push((format!("Last check failed: {failure}"), TipTone::Error));
@@ -7881,7 +7887,14 @@ impl Cagents {
         }
         let mut footer: Vec<Element<'a, Message>> = Vec::new();
         if let Some(snapshot) = &account.usage().snapshot {
-            let ago = account::format_ago(unix_seconds(now) - unix_seconds(snapshot.observed_at));
+            let ago = crate::ui_controls::recorded_ms(snapshot.observed_at).map_or_else(
+                || "at an unknown time".to_owned(),
+                |at| {
+                    crate::ui_controls::Calendar::at_unix_ms(now)
+                        .recent(at)
+                        .in_sentence()
+                },
+            );
             let source = match snapshot.source {
                 UsageSource::Probe => "",
                 UsageSource::Cache => " · saved",
@@ -9636,7 +9649,7 @@ mod tests {
             account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
         assert_eq!(gauge.tone, ChipTone::Stale);
         assert_eq!(gauge.label, "Session usage: 70% left, not current");
-        assert!(gauge.text().contains("\nAs of "), "{}", gauge.text());
+        assert!(gauge.text().contains("\nUpdated "), "{}", gauge.text());
     }
 
     #[test]
@@ -10093,7 +10106,7 @@ mod tests {
             AccountUsageDisplay::Left,
         );
         assert_eq!(old.tone, ChipTone::Stale);
-        assert!(old.text.starts_with("50% left · as of "), "{}", old.text);
+        assert!(old.text.starts_with("50% left · updated "), "{}", old.text);
 
         let reset = unix_seconds(NOW) - 60;
         let before_reset = snapshot(vec![window(0.9, Some(reset))], NOW - 5 * 60_000);

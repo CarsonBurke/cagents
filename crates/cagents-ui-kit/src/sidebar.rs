@@ -2664,39 +2664,110 @@ pub struct CommitRow {
 }
 
 impl CommitRow {
-    fn new(commit: &CommitSummary) -> Self {
+    fn new(commit: &CommitSummary, calendar: &crate::ui_controls::Calendar) -> Self {
         let merge = commit.parents.len() > 1;
+        let written = format_commit_time(&commit.author);
         let mut metadata = format!(
-            "{} · {} · {}",
+            "{} · {} · {written}",
             commit.oid.short(),
             commit.author.name,
-            format_commit_time(&commit.author)
         );
         if merge {
             metadata.push_str(" · merge");
         }
-        let chrome = CommitRowChrome {
-            accessible_name: format!(
-                "Commit {} {}, {metadata}",
-                commit.oid.short(),
-                commit.subject
-            )
-            .into_boxed_str(),
-            subject: commit.subject.clone().into_boxed_str(),
-            metadata: metadata.into_boxed_str(),
-        };
-        Self {
+        let authored = jiff::Timestamp::from_second(commit.author.timestamp).ok();
+        // A reader on another clock than the author's also sees their own.
+        let offset =
+            jiff::tz::Offset::from_seconds(commit.author.offset_minutes.saturating_mul(60))
+                .unwrap_or(jiff::tz::Offset::UTC);
+        let here = authored
+            .filter(|at| calendar.differs(&jiff::tz::TimeZone::fixed(offset), *at))
+            .map(|at| format!("{} here", calendar.full(at)).into_boxed_str());
+        let mut row = Self {
             oid: commit.oid.clone(),
             parent: commit.parents.first().cloned(),
-            chrome,
+            chrome: CommitRowChrome {
+                accessible_name: format!(
+                    "Commit {} {}, {metadata}",
+                    commit.oid.short(),
+                    commit.subject
+                )
+                .into_boxed_str(),
+                subject: commit.subject.clone().into_boxed_str(),
+                byline: format!("{} · {}", commit.oid.short(), commit.author.name).into_boxed_str(),
+                merge,
+                authored,
+                written: format!("Written {written}").into_boxed_str(),
+                here,
+                line: Box::default(),
+                changes: None,
+            },
+        };
+        row.chrome.read(calendar);
+        row
+    }
+
+    /// Reads when the commit was written again once that reads differently,
+    /// as `3 hours ago` becoming `4 hours ago`.
+    pub fn relabel(&mut self, calendar: &crate::ui_controls::Calendar) {
+        if self
+            .chrome
+            .changes
+            .is_some_and(|changes| calendar.at() >= changes)
+        {
+            self.chrome.read(calendar);
         }
     }
 }
 
+impl CommitRowChrome {
+    /// Words the line under the commit's subject against `calendar`.
+    fn read(&mut self, calendar: &crate::ui_controls::Calendar) {
+        let merge = if self.merge { " · merge" } else { "" };
+        let (when, changes) = match self.authored {
+            Some(at) => {
+                let recent = calendar.recent(at);
+                (recent.text, recent.changes)
+            }
+            None => (self.written.to_string(), None),
+        };
+        self.line = format!("{} · {when}{merge}", self.byline).into_boxed_str();
+        self.changes = changes;
+    }
+
+    /// The line under a commit's subject: its short hash, its author and
+    /// how long ago it was written, as `a1b2c3d · Ada · 3 hours ago`, with
+    /// the time on the author's clock, and the reader's, on hover.
+    fn byline<'a, Message: 'a>(&'a self) -> Element<'a, Message> {
+        let mut tip = crate::interaction::RichTip::new(&*self.written);
+        if let Some(here) = &self.here {
+            tip = tip.note(&**here);
+        }
+        crate::interaction::tooltip(
+            crate::ui_controls::FadeText::caption(&*self.line).width(Length::Fill),
+            tip,
+        )
+    }
+}
+
+/// A [`CommitRow`]'s words, prepared when the row is made and, for its time,
+/// when that next reads differently, so drawing the history formats nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommitRowChrome {
     subject: Box<str>,
-    metadata: Box<str>,
+    /// The short hash and author, which the line follows with when the
+    /// commit was written.
+    byline: Box<str>,
+    merge: bool,
+    authored: Option<jiff::Timestamp>,
+    /// `Written` and the time on the author's clock.
+    written: Box<str>,
+    /// The time on the reader's clock, when that differs from the author's.
+    here: Option<Box<str>>,
+    /// The byline as it reads now: `a1b2c3d · Ada · 3 hours ago`.
+    line: Box<str>,
+    /// When `line` next reads differently.
+    changes: Option<jiff::Timestamp>,
     accessible_name: Box<str>,
 }
 
@@ -3309,14 +3380,26 @@ impl SourceControlModel {
         self.source_digest = None;
     }
 
+    /// Reads the history's times again where they are due to read
+    /// differently, as `5 min ago` becoming `6 min ago`.
+    pub fn relabel_history(&mut self, calendar: &crate::ui_controls::Calendar) {
+        for row in &mut self.history {
+            row.relabel(calendar);
+        }
+        if let Some(changes) = &mut self.commit_changes {
+            changes.commit.relabel(calendar);
+        }
+    }
+
     /// Appends one loaded history page. A short page is the last one.
     ///
     /// An empty page counts as loaded: the answer "this walk produced nothing"
     /// is a fact the section is allowed to state, while "nobody asked" is not.
     pub fn append_history(&mut self, page: &[CommitSummary]) {
         self.history.reserve(page.len());
+        let calendar = crate::ui_controls::Calendar::now();
         for commit in page {
-            self.history.push(CommitRow::new(commit));
+            self.history.push(CommitRow::new(commit, &calendar));
         }
         self.history_loading = false;
         self.history_loaded = true;
@@ -3778,46 +3861,20 @@ fn path_key(path: &RepoPath) -> String {
     format!("{}#{}", path.display(), path.as_bytes().len())
 }
 
-/// Formats a commit time in the offset the commit itself recorded, so a commit
-/// reads in the timezone it was made in rather than the reader's.
+/// A commit's time in full, on the clock the commit itself recorded, so a
+/// commit reads in the timezone it was made in rather than the reader's:
+/// `Monday, December 7, 2026 at 23:42 (UTC+01:00)`.
 fn format_commit_time(identity: &CommitIdentity) -> String {
-    let local = identity
-        .timestamp
-        .saturating_add(i64::from(identity.offset_minutes) * 60);
-    let (year, month, day) = civil_from_days(local.div_euclid(86_400));
-    let seconds = local.rem_euclid(86_400);
-    let (hour, minute) = (seconds / 3_600, (seconds % 3_600) / 60);
-    let offset = identity.offset_minutes.abs();
-    let sign = if identity.offset_minutes < 0 {
-        '-'
-    } else {
-        '+'
-    };
-    format!(
-        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} {sign}{:02}{:02}",
-        offset / 60,
-        offset % 60
+    let offset = jiff::tz::Offset::from_seconds(identity.offset_minutes.saturating_mul(60))
+        .unwrap_or(jiff::tz::Offset::UTC);
+    jiff::Timestamp::from_second(identity.timestamp).map_or_else(
+        |_| format!("{} seconds after 1970", identity.timestamp),
+        |at| {
+            at.to_zoned(jiff::tz::TimeZone::fixed(offset))
+                .strftime("%A, %B %-d, %Y at %H:%M (UTC%:z)")
+                .to_string()
+        },
     )
-}
-
-/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a proleptic
-/// Gregorian date, exact over the whole range a commit can record.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_position = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_position + 2) / 5 + 1;
-    let month = if month_position < 10 {
-        month_position + 3
-    } else {
-        month_position - 9
-    };
-    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -14828,7 +14885,7 @@ fn commit_changes_section<'a>(
                 )),
         )
         .push(design::heading(&*commit.chrome.subject).width(Length::Fill))
-        .push(design::caption(&*commit.chrome.metadata).width(Length::Fill))
+        .push(commit.chrome.byline())
         .push(design::caption(if commit.parent.is_some() {
             "Changes against first parent"
         } else {
@@ -14945,9 +15002,7 @@ fn history_section<'a>(
                         crate::ui_controls::fade_text(&*chrome.subject)
                             .width(Length::Fill)
                             .into(),
-                        crate::ui_controls::FadeText::caption(&*chrome.metadata)
-                            .width(Length::Fill)
-                            .into(),
+                        chrome.byline(),
                     ])
                     .width(Length::Fill)
                     .into(),

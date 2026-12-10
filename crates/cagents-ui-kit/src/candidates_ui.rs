@@ -1483,20 +1483,23 @@ impl<'a> View<'a> {
                 .into(),
         ];
         title.extend(self.marks(candidate));
-        title.push(crate::interaction::tooltip(
-            design::caption(crate::work_ui::age(
-                state.now_ms,
-                candidate.updated_ms,
-                false,
-            ))
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .wrapping(iced::widget::text::Wrapping::None),
-            format!(
-                "Filed {}, updated {}",
-                crate::work_ui::age(state.now_ms, candidate.created_ms, true),
-                crate::work_ui::age(state.now_ms, candidate.updated_ms, true)
-            ),
-        ));
+        let calendar = crate::ui_controls::Calendar::at_unix_ms(state.now_ms);
+        if let Some(updated) = Some(candidate.updated_ms)
+            .filter(|at| *at != 0)
+            .and_then(crate::ui_controls::timestamp_ms)
+        {
+            title.push(crate::interaction::tooltip(
+                design::caption(calendar.compact(updated).text)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None),
+                crate::interaction::RichTip::new(format!(
+                    "Filed {}, updated {}",
+                    crate::work_ui::ago(state.now_ms, candidate.created_ms),
+                    calendar.recent(updated).in_sentence()
+                ))
+                .note(calendar.full(updated)),
+            ));
+        }
         let mut names = vec![
             state.facts.project_name(&candidate.project).into_owned(),
             branches(candidate),

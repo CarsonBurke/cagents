@@ -485,13 +485,16 @@ impl Cagents {
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .into(),
         ];
-        if let Some(at) = report.at_unix_ms.filter(|at| *at > 0) {
-            let now = unix_millis() / 1000;
-            summary.push(
-                design::caption(crate::account::format_local_moment(at / 1000, now))
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .into(),
-            );
+        if let Some(at) = report
+            .at_unix_ms
+            .filter(|at| *at > 0)
+            .and_then(|at| u64::try_from(at).ok())
+            .and_then(crate::ui_controls::timestamp_ms)
+        {
+            summary.push(crate::ui_controls::time_caption(
+                &crate::ui_controls::Calendar::now(),
+                at,
+            ));
         }
         let summary = widget::row::with_children(summary)
             .spacing(space::M)

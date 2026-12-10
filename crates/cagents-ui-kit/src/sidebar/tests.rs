@@ -15295,14 +15295,17 @@ fn loading_more_history_keeps_commits_and_pager_in_place() {
         timestamp: 0,
         offset_minutes: 0,
     };
-    source.history = vec![CommitRow::new(&CommitSummary {
-        oid: oid_of(1),
-        parents: vec![],
-        author: identity.clone(),
-        committer: identity,
-        subject: "Existing commit".into(),
-        body: String::new(),
-    })];
+    source.history = vec![CommitRow::new(
+        &CommitSummary {
+            oid: oid_of(1),
+            parents: vec![],
+            author: identity.clone(),
+            committer: identity,
+            subject: "Existing commit".into(),
+            body: String::new(),
+        },
+        &crate::ui_controls::Calendar::now(),
+    )];
     source.history_loaded = true;
     assert_eq!(history_notice(&source), None);
     let renderer = headless_renderer();
@@ -16548,4 +16551,63 @@ fn changed_files_list_flat_until_the_tree_is_chosen() {
     let mut restored = panel_state(&model);
     restored.restore_view(serde_json::from_value(legacy).unwrap());
     assert_eq!(restored.change_list_mode(), FileListMode::Flat);
+}
+
+#[test]
+fn a_commit_time_reads_on_its_authors_clock() {
+    let identity = |timestamp, offset_minutes| CommitIdentity {
+        name: String::new(),
+        email: String::new(),
+        timestamp,
+        offset_minutes,
+    };
+    assert_eq!(
+        format_commit_time(&identity(1_796_683_320, 60)),
+        "Monday, December 7, 2026 at 23:42 (UTC+01:00)"
+    );
+    assert_eq!(
+        format_commit_time(&identity(1_796_683_320, -7 * 60)),
+        "Monday, December 7, 2026 at 15:42 (UTC-07:00)"
+    );
+}
+
+/// A history row reads its time relative to now, and again only once that
+/// reads differently.
+#[test]
+fn a_history_row_reads_its_time_again_when_it_comes_due() {
+    let calendar = |now: &str| {
+        crate::ui_controls::Calendar::new(now.parse().unwrap(), jiff::tz::TimeZone::UTC)
+    };
+    let author = CommitIdentity {
+        name: "Ada".into(),
+        email: "ada@example.com".into(),
+        // 2026-12-09T13:55:00Z
+        timestamp: 1_796_824_500,
+        offset_minutes: 60,
+    };
+    let mut row = CommitRow::new(
+        &CommitSummary {
+            oid: oid_of(1),
+            parents: vec![],
+            author: author.clone(),
+            committer: author,
+            subject: "Keep the locale in the cache key".into(),
+            body: String::new(),
+        },
+        &calendar("2026-12-09T14:00:00Z"),
+    );
+    let short = oid_of(1).short().to_owned();
+    assert_eq!(&*row.chrome.line, format!("{short} · Ada · 5 min ago"));
+    assert_eq!(
+        &*row.chrome.written,
+        "Written Wednesday, December 9, 2026 at 14:55 (UTC+01:00)"
+    );
+    assert_eq!(
+        row.chrome.here.as_deref(),
+        Some("Wednesday, December 9, 2026 at 13:55 here")
+    );
+    row.relabel(&calendar("2026-12-09T14:00:59Z"));
+    assert_eq!(&*row.chrome.line, format!("{short} · Ada · 5 min ago"));
+    row.relabel(&calendar("2026-12-09T14:02:00Z"));
+    assert_eq!(&*row.chrome.line, format!("{short} · Ada · 7 min ago"));
 }
