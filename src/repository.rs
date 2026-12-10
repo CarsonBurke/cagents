@@ -23,6 +23,10 @@ pub use operation_store::{
 };
 mod private_index;
 pub use private_index::{IndexCopy, PrivateIndexes};
+#[cfg(feature = "ui")]
+mod stale_worktree_lock;
+#[cfg(feature = "ui")]
+pub use stale_worktree_lock::WorktreeLockStatus;
 mod worktree_setup_intent;
 pub use worktree_setup_intent::{WorktreeSetupIntent, WorktreeSetupPlan};
 
@@ -12147,13 +12151,17 @@ fn worktree_lease_with_grace(
     create: bool,
     grace: Duration,
 ) -> io::Result<crate::instance::OwnedLock> {
+    lock_worktree_lease(open_worktree_lease(path, create)?, grace)
+}
+
+fn open_worktree_lease(path: &Path, create: bool) -> io::Result<fs::File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(create)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)?;
     let metadata = file.metadata()?;
     // SAFETY: geteuid has no preconditions.
@@ -12164,6 +12172,10 @@ fn worktree_lease_with_grace(
     {
         return Err(io::Error::other("unsafe worktree operation lease file"));
     }
+    Ok(file)
+}
+
+fn lock_worktree_lease(file: fs::File, grace: Duration) -> io::Result<crate::instance::OwnedLock> {
     let deadline = Instant::now() + grace;
     loop {
         match crate::instance::owned_file_lock(file.try_clone()?, libc::LOCK_EX | libc::LOCK_NB) {
@@ -12241,6 +12253,64 @@ fn git_locks_present(common: &Path) -> io::Result<bool> {
 }
 
 impl WorktreeJournal {
+    /// Validates a row before its payload can be used as ownership evidence.
+    fn decode(operation: &PendingOperation) -> Option<Self> {
+        let journal = Self::deserialize(&operation.payload).ok()?;
+        let status_matches = match operation.status {
+            PendingOperationStatus::Applied => {
+                journal.state == WorktreeOperationState::Created
+                    && matches!(
+                        journal.outcome,
+                        Some(WorktreeCreationOutcome::Created { .. })
+                    )
+            }
+            PendingOperationStatus::RolledBack => {
+                journal.state == WorktreeOperationState::NotCreated
+                    && matches!(
+                        journal.outcome,
+                        Some(WorktreeCreationOutcome::NotCreated { .. })
+                    )
+            }
+            _ => matches!(
+                journal.state,
+                WorktreeOperationState::Prepared
+                    | WorktreeOperationState::Running
+                    | WorktreeOperationState::ReconcileRequired
+                    | WorktreeOperationState::OutcomeUnknown
+            ),
+        };
+        let valid_paths = [
+            &journal.common_dir,
+            &journal.request.managed_root,
+            &journal.request.destination,
+        ]
+        .iter()
+        .all(|path| {
+            path.is_absolute()
+                && !path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+        });
+        let valid = journal.version == 1
+            && operation.entity_kind == "worktree_creation"
+            && operation.action == "create"
+            && status_matches
+            && valid_paths
+            && journal.request.operation_id == operation.id
+            && journal.generation == operation.base_generation
+            && operation.entity_id == journal_identity(&journal.common_dir, &journal.request)
+            && journal.lease_path == journal.common_dir.join(format!("cagents-operation-{}.lease", operation.id))
+            && destination_within_managed_root(&journal.request.destination, &journal.request.managed_root)
+            // Fetch can start before the checkout target is resolved.
+            && journal.base_oid.as_ref().is_none_or(|oid| is_hex_oid(oid))
+            && journal.existing_branch_oid.as_ref().is_none_or(|oid| is_hex_oid(oid))
+            && (!journal.checkout_completed || (journal.effects_started && journal.base_oid.is_some()))
+            && ValidatedBranchName::parse(journal.request.branch.as_str()).is_ok()
+            && journal.request.base.validate().is_ok()
+            && journal.valid_pr_checkout_evidence();
+        valid.then_some(journal)
+    }
+
     /// Whether this creation made `removed`; see
     /// [`release_deleted_worktree_creations`].
     fn created(&self, removed: &RemovedWorktree) -> bool {
@@ -13028,6 +13098,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 return;
             }
         };
+        self.reconcile_quiescent_worktree_journal(journal);
+    }
+
+    /// Reconciles while the caller excludes the operation's Git effects.
+    fn reconcile_quiescent_worktree_journal(&self, journal: &mut WorktreeJournal) {
         match git_locks_present(&journal.common_dir) {
             Ok(false) => {}
             result => {
@@ -13167,11 +13242,37 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// is evidently the worktree this journal created.
     fn created_admin_dir(&self, journal: &WorktreeJournal) -> Option<PathBuf> {
         let token = CancellationToken::new();
+        let git_dir = self.registered_worktree_admin_dir(journal, &token)?;
+        if journal.checkout_completed {
+            return Some(git_dir);
+        }
+        // HEAD and backlinks precede checkout in Git. Without a recorded
+        // successful exit, require a real index and a clean index/worktree
+        // comparison; partial checkout and subsequent edits remain unknown.
+        let clean = fs::symlink_metadata(git_dir.join("index"))
+            .is_ok_and(|metadata| metadata.is_file())
+            && self
+                .run_checked(
+                    &self.git_read(
+                        &journal.request.destination,
+                        ["status", "--porcelain=v2", "-z", "--untracked-files=all"],
+                    ),
+                    &token,
+                )
+                .is_ok_and(|output| output.stdout.is_empty());
+        clean.then_some(git_dir)
+    }
+
+    fn registered_worktree_admin_dir(
+        &self,
+        journal: &WorktreeJournal,
+        cancellation: &CancellationToken,
+    ) -> Option<PathBuf> {
         let destination = &journal.request.destination;
         if fs::canonicalize(destination).ok().as_ref() != Some(destination) {
             return None;
         }
-        let git_dir = self.git_dir(destination, &token).ok()?;
+        let git_dir = self.git_dir(destination, cancellation).ok()?;
         // A linked worktree must resolve to its own administrative directory,
         // whose backlink names exactly this destination's .git file.
         if git_dir.parent() != Some(journal.common_dir.join("worktrees").as_path())
@@ -13189,24 +13290,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         {
             return None;
         }
-        if journal.checkout_completed {
-            return Some(git_dir);
-        }
-        // HEAD and backlinks precede checkout in Git. Without a recorded
-        // successful exit, require a real index and a clean index/worktree
-        // comparison; partial checkout and subsequent edits remain unknown.
-        let clean = fs::symlink_metadata(git_dir.join("index"))
-            .is_ok_and(|metadata| metadata.is_file())
-            && self
-                .run_checked(
-                    &self.git_read(
-                        destination,
-                        ["status", "--porcelain=v2", "-z", "--untracked-files=all"],
-                    ),
-                    &token,
-                )
-                .is_ok_and(|output| output.stdout.is_empty());
-        clean.then_some(git_dir)
+        Some(git_dir)
     }
 
     /// Only the original live request may clean up its own Git lock. Startup
@@ -13270,84 +13354,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Vec<WorktreeOperationReport>, S::Error> {
         let mut reports = Vec::new();
         for operation in store.journaled_worktree_operations()? {
-            let parsed = serde_json::from_value::<WorktreeJournal>(operation.payload.clone());
-            let mut journal = match parsed {
-                Ok(journal)
-                    if journal.version == 1
-                        && operation.action == "create"
-                        && match operation.status {
-                            PendingOperationStatus::Applied => {
-                                journal.state == WorktreeOperationState::Created
-                                    && matches!(
-                                        &journal.outcome,
-                                        Some(WorktreeCreationOutcome::Created { .. })
-                                    )
-                            }
-                            PendingOperationStatus::RolledBack => {
-                                journal.state == WorktreeOperationState::NotCreated
-                                    && matches!(
-                                        &journal.outcome,
-                                        Some(WorktreeCreationOutcome::NotCreated { .. })
-                                    )
-                            }
-                            _ => matches!(
-                                journal.state,
-                                WorktreeOperationState::Prepared
-                                    | WorktreeOperationState::Running
-                                    | WorktreeOperationState::ReconcileRequired
-                                    | WorktreeOperationState::OutcomeUnknown
-                            ),
-                        }
-                        && journal.request.operation_id == operation.id
-                        && journal.generation == operation.base_generation
-                        && operation.entity_id
-                            == journal_identity(&journal.common_dir, &journal.request)
-                        && journal.lease_path
-                            == journal
-                                .common_dir
-                                .join(format!("cagents-operation-{}.lease", operation.id))
-                        && destination_within_managed_root(
-                            &journal.request.destination,
-                            &journal.request.managed_root,
-                        )
-                        && journal.common_dir.is_absolute()
-                        && journal.request.managed_root.is_absolute()
-                        && journal.request.destination.is_absolute()
-                        && [
-                            &journal.common_dir,
-                            &journal.request.managed_root,
-                            &journal.request.destination,
-                        ]
-                        .iter()
-                        .all(|path| {
-                            !path
-                                .components()
-                                .any(|part| matches!(part, std::path::Component::ParentDir))
-                        })
-                        // Fetch can start before the checkout target is resolved.
-                        // A missing target cannot establish Created ownership.
-                        && journal.base_oid.as_ref().is_none_or(|oid| is_hex_oid(oid))
-                        && journal
-                            .existing_branch_oid
-                            .as_ref()
-                            .is_none_or(|oid| is_hex_oid(oid))
-                        && (!journal.checkout_completed
-                            || (journal.effects_started && journal.base_oid.is_some()))
-                        && ValidatedBranchName::parse(journal.request.branch.as_str()).is_ok()
-                        && journal.request.base.validate().is_ok()
-                        && journal.valid_pr_checkout_evidence() =>
-                {
-                    journal
-                }
-                _ => {
-                    reports.push(WorktreeOperationReport {
-                        operation_id: operation.id, generation: operation.base_generation, request: None,
-                        state: WorktreeOperationState::MalformedPayload, outcome: None,
-                        detail: "Unsupported, malformed or identity-mismatched worktree journal; no mutation performed".into(),
-                        created_at_unix_ms: operation.created_at_unix_ms,
-                    });
-                    continue;
-                }
+            let Some(mut journal) = WorktreeJournal::decode(&operation) else {
+                reports.push(WorktreeOperationReport {
+                    operation_id: operation.id, generation: operation.base_generation, request: None,
+                    state: WorktreeOperationState::MalformedPayload, outcome: None,
+                    detail: "Unsupported, malformed or identity-mismatched worktree journal; no mutation performed".into(),
+                    created_at_unix_ms: operation.created_at_unix_ms,
+                });
+                continue;
             };
             if matches!(
                 operation.status,
@@ -13598,6 +13612,190 @@ mod worktree_journal_tests {
                 cancellation,
                 &sender,
             )
+        }
+
+        fn interrupted_locked_checkout(&self) -> (WorktreeJournal, crate::instance::OwnedLock) {
+            let (mut journal, payload) = self.prepare();
+            let lease = worktree_lease(&journal.lease_path, true).unwrap();
+            let oid = self.git(&["rev-parse", "HEAD"]);
+            journal.lease_identity = Some(lease_file_identity(&lease).unwrap());
+            journal.state = WorktreeOperationState::Running;
+            journal.effects_started = true;
+            journal.base_oid = Some(oid.clone());
+            journal.persist(&self.store, &payload).unwrap();
+
+            fs::create_dir(&self.request.managed_root).unwrap();
+            let mut command = self
+                .service
+                .create_worktree_command(&journal.request, &oid)
+                .unwrap();
+            command.inherited_lease = Some(inherited_worktree_lease(&lease).unwrap());
+            self.service
+                .run_checked(&command, &CancellationToken::new())
+                .unwrap();
+            (journal, lease)
+        }
+
+        fn lock_status(&self) -> WorktreeLockStatus {
+            self.service
+                .classify_worktree_lock(
+                    &self.store,
+                    &self.request.repository,
+                    &self.request.destination,
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+        }
+
+        fn unlock_stale_lock(&self, id: OperationId) -> Result<(), RepositoryError> {
+            self.service.unlock_stale_worktree(
+                &self.store,
+                &self.request.repository,
+                &self.request.destination,
+                id,
+                &CancellationToken::new(),
+            )
+        }
+
+        fn lock_marker(&self) -> PathBuf {
+            self.service
+                .git_dir(&self.request.destination, &CancellationToken::new())
+                .unwrap()
+                .join("locked")
+        }
+    }
+
+    #[test]
+    fn creation_lock_can_be_recovered_after_the_owner_and_its_child_exit() {
+        let fixture = Fixture::new();
+        let (journal, lease) = fixture.interrupted_locked_checkout();
+        let id = fixture.request.operation_id;
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Active);
+        assert!(fixture.unlock_stale_lock(id).is_err());
+
+        let mut command = CommandSpec::new("/bin/sh").args(["-c", "read line"]);
+        command.inherited_lease = Some(inherited_worktree_lease(&lease).unwrap());
+        let mut child = command.to_command().stdin(Stdio::piped()).spawn().unwrap();
+        drop(lease);
+        let child_status = fixture.lock_status();
+        let child_unlock = fixture.unlock_stale_lock(id);
+        child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(child_status, WorktreeLockStatus::Active);
+        assert!(child_unlock.is_err());
+
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Stale(id));
+        assert!(fixture.unlock_stale_lock(OperationId::new()).is_err());
+        fixture.unlock_stale_lock(id).unwrap();
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Unlocked);
+        assert_eq!(fixture.journal(id).state, WorktreeOperationState::Created);
+        assert!(fixture.request.destination.join("tracked.txt").is_file());
+        assert_eq!(
+            fixture.git(&["rev-parse", "feature"]),
+            journal.base_oid.unwrap()
+        );
+    }
+
+    #[test]
+    fn reconciled_creation_lock_can_be_recovered_without_replaying_creation() {
+        let fixture = Fixture::new();
+        let (mut journal, lease) = fixture.interrupted_locked_checkout();
+        let id = fixture.request.operation_id;
+        let operation = fixture
+            .store
+            .journaled_worktree_operation(id)
+            .unwrap()
+            .unwrap();
+        journal.state = WorktreeOperationState::ReconcileRequired;
+        journal.persist(&fixture.store, &operation.payload).unwrap();
+        drop(lease);
+
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Unknown);
+        let reports = fixture
+            .service
+            .rehydrate_worktree_operations(&fixture.store)
+            .unwrap();
+        assert_eq!(reports[0].state, WorktreeOperationState::Created);
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Stale(id));
+
+        // The user may have edited the worktree since startup reconciliation.
+        let edited = fixture.request.destination.join("tracked.txt");
+        fs::write(&edited, "new work").unwrap();
+        fixture.unlock_stale_lock(id).unwrap();
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Unlocked);
+        assert_eq!(fs::read_to_string(edited).unwrap(), "new work");
+    }
+
+    #[test]
+    fn missing_or_replaced_creation_lease_keeps_the_lock_unknown() {
+        let fixture = Fixture::new();
+        let (journal, lease) = fixture.interrupted_locked_checkout();
+        let marker = fixture.lock_marker();
+        let original = fs::read(&marker).unwrap();
+        // Keep the original inode allocated so its identity cannot be recycled.
+        fs::rename(
+            &journal.lease_path,
+            journal.lease_path.with_extension("old"),
+        )
+        .unwrap();
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Unknown);
+        let replacement = worktree_lease(&journal.lease_path, true).unwrap();
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Unknown);
+        drop(replacement);
+        drop(lease);
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Unknown);
+        assert!(
+            fixture
+                .unlock_stale_lock(fixture.request.operation_id)
+                .is_err()
+        );
+        assert_eq!(fs::read(marker).unwrap(), original);
+    }
+
+    #[test]
+    fn a_foreign_reason_or_unjournaled_operation_cannot_authorize_unlock() {
+        let fixture = Fixture::new();
+        let (_, lease) = fixture.interrupted_locked_checkout();
+        drop(lease);
+        let marker = fixture.lock_marker();
+        let id = fixture.request.operation_id;
+        assert_eq!(fixture.lock_status(), WorktreeLockStatus::Stale(id));
+        let unknown = format!("cagents:{}", OperationId::new());
+        for (reason, status) in [
+            (unknown.as_str(), WorktreeLockStatus::Unknown),
+            ("manual maintenance", WorktreeLockStatus::Foreign),
+        ] {
+            fs::write(&marker, reason).unwrap();
+            assert_eq!(fixture.lock_status(), status);
+            assert!(fixture.unlock_stale_lock(id).is_err());
+            assert_eq!(fs::read_to_string(&marker).unwrap(), reason);
+        }
+    }
+
+    #[test]
+    fn an_unlocked_creation_does_not_own_a_new_lock() {
+        for recover in [false, true] {
+            let fixture = Fixture::new();
+            let id = fixture.request.operation_id;
+            if recover {
+                let (_, lease) = fixture.interrupted_locked_checkout();
+                drop(lease);
+                fixture.unlock_stale_lock(id).unwrap();
+            } else {
+                let report = fixture.run(&CancellationToken::new());
+                assert_eq!(report.state, WorktreeOperationState::Created);
+            }
+            fixture.git(&[
+                "worktree",
+                "lock",
+                "--reason",
+                &format!("cagents:{id}"),
+                fixture.request.destination.to_str().unwrap(),
+            ]);
+
+            assert_eq!(fixture.lock_status(), WorktreeLockStatus::Unknown);
+            assert!(fixture.unlock_stale_lock(id).is_err());
+            assert!(fixture.lock_marker().is_file());
         }
     }
 
