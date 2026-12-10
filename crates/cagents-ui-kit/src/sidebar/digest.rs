@@ -167,6 +167,23 @@ impl ChangesDigest {
             NextStep::Resolve(_) | NextStep::Commit | NextStep::Nothing => None,
         }
     }
+
+    /// The branch state beside a control that already names the commits to
+    /// push, so the caption says only where they go and what to pull.
+    pub fn branch_caption(&self, beside_push: bool) -> Option<String> {
+        match &self.branch {
+            NextStep::Push {
+                behind,
+                destination,
+                ..
+            } if beside_push => Some(if *behind > 0 {
+                format!("{} to pull from {destination}", commits(*behind))
+            } else {
+                format!("Not on {destination} yet")
+            }),
+            _ => self.branch_state(),
+        }
+    }
 }
 
 fn commits(count: u64) -> String {
@@ -476,7 +493,7 @@ pub fn changes_summary<'a, M: Clone + 'a>(
             .align_y(Alignment::Center)
             .width(Length::Fill),
     );
-    if let Some(state) = digest.branch_state() {
+    if let Some(state) = digest.branch_caption(actions.next.is_some()) {
         let mut row = vec![
             crate::ui_controls::FadeText::caption(state)
                 .class(theme::Text::Custom(design::muted_text))
@@ -563,6 +580,11 @@ mod tests {
         assert_eq!(
             digest.branch_state().as_deref(),
             Some("1,797 commits not pushed to origin/main")
+        );
+        assert_eq!(
+            digest.branch_caption(true).as_deref(),
+            Some("Not on origin/main yet"),
+            "beside the push button, which counts the commits, the caption names only the destination"
         );
         snapshot.status.tracking = TrackingState::Compared {
             upstream: "refs/remotes/origin/main".into(),
