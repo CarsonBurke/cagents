@@ -125,10 +125,10 @@ pub enum Replaced {
 #[derive(Clone, Debug)]
 pub enum Event {
     Changed(uuid::Uuid, Change),
-    /// The copy, read again, was missing or changing; `asked` when the
-    /// person's choice asked for the read.
-    Unread {
+    /// The result of an on-demand read, with `asked` set for a person’s choice.
+    Read {
         id: uuid::Uuid,
+        change: Option<Change>,
         asked: bool,
     },
     Sent {
@@ -656,8 +656,11 @@ impl Cagents {
 
     fn device_copy_event(&mut self, event: Event) -> Task<Message> {
         match event {
-            Event::Changed(id, change) => self.device_copy_changed(id, change),
-            Event::Unread { id, asked } => self.device_copy_unread(id, asked),
+            Event::Changed(id, change) => self.device_copy_watched(id, change),
+            Event::Read { id, change, asked } => match change {
+                Some(change) => self.device_copy_changed(id, change),
+                None => self.device_copy_unread(id, asked),
+            },
             Event::Sent { id, content, sent } => self.device_copy_sent(id, content, sent),
             Event::KeepDevice(id) => {
                 self.chose_in_device_dialog(id);
@@ -802,10 +805,7 @@ impl Cagents {
                     .flatten()
             },
             move |change| {
-                cosmic::Action::App(Message::DeviceCopy(match change {
-                    Some(change) => Event::Changed(id, change),
-                    None => Event::Unread { id, asked },
-                }))
+                cosmic::Action::App(Message::DeviceCopy(Event::Read { id, change, asked }))
             },
         )
     }
@@ -851,7 +851,7 @@ impl Cagents {
         }
     }
 
-    fn device_copy_changed(&mut self, id: uuid::Uuid, change: Change) -> Task<Message> {
+    fn device_copy_watched(&mut self, id: uuid::Uuid, change: Change) -> Task<Message> {
         let Some(copy) = self.device_copies.get_mut(&id) else {
             return Task::none();
         };
@@ -872,7 +872,16 @@ impl Cagents {
             );
             return Task::none();
         }
-        let rewatched = std::mem::take(&mut copy.unwatched);
+        if std::mem::take(&mut copy.unwatched) {
+            self.resolve_notice(NoticeKey::DeviceCopyWatch(id));
+        }
+        self.device_copy_changed(id, change)
+    }
+
+    fn device_copy_changed(&mut self, id: uuid::Uuid, change: Change) -> Task<Message> {
+        let Some(copy) = self.device_copies.get_mut(&id) else {
+            return Task::none();
+        };
         let other = copy.local.digest() != change.digest();
         copy.local = change.clone();
         copy.local_discarded = match &change {
@@ -882,12 +891,6 @@ impl Cagents {
                 .as_ref()
                 .is_some_and(|digest| *digest == copy_edits::digest(text)),
             Change::NotText { .. } | Change::Unwatched(_) => false,
-        };
-        if rewatched {
-            self.resolve_notice(NoticeKey::DeviceCopyWatch(id));
-        }
-        let Some(copy) = self.device_copies.get_mut(&id) else {
-            return Task::none();
         };
         match (copy.state.clone(), change) {
             (State::Sending | State::Replacing { .. }, _) => {
@@ -2078,9 +2081,17 @@ pub(super) mod tests {
         // A copy still changing when read after a save waits for its
         // watch rather than fail.
         app.resolve_notice(NoticeKey::DeviceCopy(id));
-        drop(app.update(Message::DeviceCopy(Event::Unread { id, asked: false })));
+        drop(app.update(Message::DeviceCopy(Event::Read {
+            id,
+            change: None,
+            asked: false,
+        })));
         assert!(in_window(&app, id).is_none());
-        drop(app.update(Message::DeviceCopy(Event::Unread { id, asked: true })));
+        drop(app.update(Message::DeviceCopy(Event::Read {
+            id,
+            change: None,
+            asked: true,
+        })));
         assert!(in_window(&app, id).is_some(), "a choice's read answers");
 
         // Trying again when the copy is back to what the device holds
@@ -2302,6 +2313,12 @@ pub(super) mod tests {
         app.device_ui.open = false;
         assert!(app.notice_stands(key.clone()), "the window still shows it");
         app.device_ui.open = true;
+        drop(app.update(Message::DeviceCopy(Event::Read {
+            id,
+            change: Some(Change::Text("edited".into())),
+            asked: false,
+        })));
+        assert!(app.notice_stands(key.clone()), "the watch is still down");
         changed(&mut app, id, "edited");
         assert!(!app.notice_stands(key));
         assert!(app.device_copy_banners().is_empty());
