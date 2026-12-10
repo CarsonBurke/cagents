@@ -400,6 +400,27 @@ impl Registry {
         automation_chat_detached(&self.db, agent)
     }
 
+    /// A detached chat or the exact chat reserved for reuse can survive the
+    /// next firing. A fresh firing can replace any older automatic chat.
+    pub(in crate::host) fn automation_chat_boot_resumable(
+        &self,
+        automation: Uuid,
+        agent: crate::model::AgentId,
+    ) -> Result<bool, String> {
+        if self.automation_chat_detached(agent)? {
+            return Ok(true);
+        }
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM automations WHERE id=?1 AND deleted_ms IS NULL
+                     AND json_extract(record,'$.definition.session_mode')='reuse'
+                     AND json_extract(record,'$.reuse_agent')=?2)",
+                params![automation.to_string(), agent.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     /// Cleanup can discard private precheck files only after the firing has
     /// settled and released its durable ownership slot. Interrupted work still
     /// owning the slot deliberately retains every proof file.
@@ -4565,6 +4586,11 @@ mod tests {
             registry
                 .publish_automation_dispatch(agent.id, firing.run.unwrap())
                 .unwrap();
+            assert!(
+                registry
+                    .automation_chat_boot_resumable(automation.id, agent.id)
+                    .unwrap()
+            );
             let source = agent.session.as_ref().unwrap();
             let card = CardId::from_uuid(agent.id.as_uuid());
             let opened = registry.open_automation_pane(agent.id, source).unwrap();
