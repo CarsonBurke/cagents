@@ -527,7 +527,7 @@ impl PreparedWindowLease {
         let mut required = std::iter::once(Ok(directory))
             .chain(crate::worktree_protection::worktree_ancestors(directory));
         // Capture used the same order as acquisition, one descriptor per root.
-        for (expected, pinned) in self.roots.iter().zip(&self.lease.held_directories()) {
+        for (expected, pinned) in self.roots.iter().zip(self.lease.held_directories()) {
             if required.next().transpose()? != Some(expected.as_path()) {
                 return Ok(false);
             }
