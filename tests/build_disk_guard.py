@@ -79,6 +79,9 @@ class BuildDiskGuard(unittest.TestCase):
         self.env["CAGENTS_BUILD_PRUNE_INTERVAL_HOURS"] = "0"
         self.env["CAGENTS_BUILD_PRUNE_STATE"] = str(self.root / "pruner")
         self.env["CAGENTS_BUILD_PRUNE_ROOTS"] = str(self.root / "roots")
+        # The host's own Btrfs metadata must not decide these tests; the
+        # metadata tests give the guard counters of their own.
+        self.env["CAGENTS_BUILD_METADATA_FLOOR_GIB"] = "0"
 
     def reap(self):
         """Waits for every process the guards started to end, and reaps it.
@@ -156,6 +159,100 @@ class BuildDiskGuard(unittest.TestCase):
         for floor in ("lots", "08"):
             with self.subTest(floor=floor):
                 result = self.guard(floor)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("Usage", result.stderr)
+
+    def btrfs(self, headroom_mib, unallocated_mib=1):
+        """Stand-in sysfs counters for a single-device Btrfs with
+        `headroom_mib` of metadata left and `unallocated_mib` unallocated."""
+        mib = 2**20
+        sysfs = self.root / "sysfs"
+        values = {
+            "metadata/total_bytes": 35 * 1024 * mib,
+            "metadata/bytes_used": (35 * 1024 - headroom_mib) * mib - 3 * mib,
+            "metadata/bytes_reserved": mib,
+            "metadata/bytes_pinned": mib,
+            "metadata/bytes_may_use": mib,
+            "metadata/bytes_readonly": 0,
+            "metadata/disk_total": 70 * 1024 * mib,
+            "data/disk_total": 1800 * 1024 * mib,
+            "system/disk_total": 16 * mib,
+        }
+        for name, value in values.items():
+            path = sysfs / "allocation" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{value}\n")
+        allocated = values["metadata/disk_total"] + values["data/disk_total"] + values["system/disk_total"]
+        device = sysfs / "devices/dm-0/size"
+        device.parent.mkdir(parents=True, exist_ok=True)
+        device.write_text(f"{(allocated + unallocated_mib * mib) // 512}\n")
+        self.env["CAGENTS_BUILD_BTRFS_SYSFS"] = str(sysfs)
+        self.env["CAGENTS_BUILD_METADATA_FLOOR_GIB"] = "1"
+        return sysfs
+
+    def test_ample_metadata_builds_without_reclaiming(self):
+        self.btrfs(8 * 1024)
+        result = self.guard(1)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.prunes(), 0)
+
+    def test_low_metadata_reclaims_and_still_builds(self):
+        self.btrfs(2 * 1024)
+        result = self.guard(1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2048 MiB of metadata headroom", result.stderr)
+        self.assertIn("reclaiming", result.stderr)
+        self.assertNotIn("refusing", result.stderr)
+        self.assertEqual(self.prunes(), 1)
+
+    def test_critical_metadata_reclaims_then_refuses_however_much_data_is_free(self):
+        self.btrfs(512)
+        result = self.guard(1)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("reclaiming", result.stderr)
+        self.assertIn("refusing to build", result.stderr)
+        self.assertIn("metadata cannot grow", result.stderr)
+        self.assertIn("btrfs balance start -dusage=10", result.stderr)
+        self.assertIn("CAGENTS_BUILD_METADATA_FLOOR_GIB=0", result.stderr)
+        self.assertEqual(self.prunes(), 1)
+
+    def test_metadata_reclaimed_below_the_floor_lets_the_build_run(self):
+        sysfs = self.btrfs(512)
+        used = sysfs / "allocation/metadata/bytes_used"
+        # The stand-in reclaim frees 4 GiB of metadata, as removing build
+        # directories' many small files does.
+        self.env["CAGENTS_BUILD_PRUNE"] = (
+            f"echo pruned >> {self.pruned}; "
+            f"echo $(( $(cat {used}) - 4294967296 )) > {used}")
+        result = self.guard(1)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("refusing", result.stderr)
+        self.assertEqual(self.prunes(), 1)
+
+    def test_metadata_that_can_still_grow_does_not_limit_builds(self):
+        self.btrfs(256, unallocated_mib=64 * 1024)
+        result = self.guard(1)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.prunes(), 0)
+
+    def test_unreadable_metadata_counters_do_not_limit_builds(self):
+        sysfs = self.btrfs(256)
+        (sysfs / "allocation/metadata/bytes_used").write_text("garbage\n")
+        result = self.guard(1)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(self.prunes(), 0)
+
+    def test_a_disabled_metadata_floor_ignores_metadata(self):
+        self.btrfs(256)
+        self.env["CAGENTS_BUILD_METADATA_FLOOR_GIB"] = "0"
+        result = self.guard(1)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_an_invalid_metadata_floor_is_a_usage_error(self):
+        for floor in ("lots", "08", "10000"):
+            with self.subTest(floor=floor):
+                self.env["CAGENTS_BUILD_METADATA_FLOOR_GIB"] = floor
+                result = self.guard(1)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("Usage", result.stderr)
 
