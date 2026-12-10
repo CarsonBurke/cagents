@@ -2000,6 +2000,23 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     let answer = runtime.snapshot.items[1].clone();
     assert_eq!(runtime.closing_footer(&answer), None);
     assert!(runtime.unknown_outcome_notice().is_some());
+    assert!(
+        runtime
+            .unknown_outcome_text("5 min ago")
+            .starts_with("This turn ended 5 min ago without reporting")
+    );
+    // After the reader's own Stop on this turn, the notice says so first.
+    runtime.stopped_turn = Some(runtime.snapshot.turn_generation);
+    assert!(
+        runtime
+            .unknown_outcome_text("5 min ago")
+            .starts_with("Stopped 5 min ago.")
+    );
+    assert!(runtime.unknown_outcome_notice().is_some());
+    // A Stop on an earlier turn says nothing about this one.
+    runtime.stopped_turn = Some(runtime.snapshot.turn_generation.wrapping_sub(1));
+    assert!(!runtime.ended_by_own_stop());
+    runtime.stopped_turn = None;
 
     // An outcome said after the turn came to rest moves an ordinary finish
     // of the same turn, though a later detail of any other kind does not.

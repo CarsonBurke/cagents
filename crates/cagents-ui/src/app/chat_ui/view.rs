@@ -3858,29 +3858,31 @@ impl Runtime {
         let (caption, full) = self.closing_caption()?;
         let when = &self.finished_stamp.as_ref()?.when;
         let severity = crate::app::NoticeSeverity::Warning;
-        let mut text = format!(
-            "This turn ended {when} without reporting whether its work finished. Check what it did before relying on it."
-        );
-        // A chat the provider will run again by itself is not done, and may
-        // find out for itself.
-        if let Some(again) =
-            schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default())
-        {
-            text = format!("{text} This chat {again}.");
-        }
+        let own_stop = self.ended_by_own_stop();
         let body = widget::tooltip(
-            crate::app::notice_body(text),
+            crate::app::notice_body(self.unknown_outcome_text(when)),
             design::caption(full),
             widget::tooltip::Position::Top,
         );
         let check = self.composer_is_untouched().then(|| {
-            crate::app::notice_surface_action(
-                severity,
-                CHECK_AND_CONTINUE_LABEL,
-                "Ask the agent to check its work, then carry on",
-                card_control_id(self.target.card, "check-and-continue"),
-                action(Action::CheckAndContinue(self.target)),
-            )
+            let id = card_control_id(self.target.card, "check-and-continue");
+            let message = action(Action::CheckAndContinue(self.target));
+            let name = "Ask the agent to check its work, then carry on";
+            if own_stop {
+                widget::button::link(CHECK_AND_CONTINUE_LABEL)
+                    .id(id)
+                    .name(name)
+                    .on_press(message)
+                    .into()
+            } else {
+                crate::app::notice_surface_action(
+                    severity,
+                    CHECK_AND_CONTINUE_LABEL,
+                    name,
+                    id,
+                    message,
+                )
+            }
         });
         Some(crate::ui_controls::labelled(
             widget::container(crate::app::notice_surface(
@@ -3892,6 +3894,35 @@ impl Runtime {
             .max_width(super::layout::READING_COLUMN),
             caption,
         ))
+    }
+
+    /// Whether the turn that ended without saying how is one the reader
+    /// pressed Stop on: the likeliest reason it said nothing.
+    pub(super) fn ended_by_own_stop(&self) -> bool {
+        self.stopped_turn == Some(self.snapshot.turn_generation)
+    }
+
+    /// What the unknown-outcome notice says. After the reader's own Stop it
+    /// says so first, and the way on is offered as the lesser choice, so it
+    /// doesn't read as a push to resume what they just stopped.
+    pub(super) fn unknown_outcome_text(&self, when: &str) -> String {
+        let mut text = if self.ended_by_own_stop() {
+            format!(
+                "Stopped {when}. Some of its work may have finished first, so check what it did before relying on it."
+            )
+        } else {
+            format!(
+                "This turn ended {when} without reporting whether its work finished. Check what it did before relying on it."
+            )
+        };
+        // A chat the provider will run again by itself is not done, and may
+        // find out for itself.
+        if let Some(again) =
+            schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default())
+        {
+            text = format!("{text} This chat {again}.");
+        }
+        text
     }
 
     /// The closing caption, when it stands in `item`'s footer. A turn whose
