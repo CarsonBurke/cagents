@@ -1132,6 +1132,16 @@ way then is not kept. Give each home its own
 account that should send its conversations elsewhere, and choose automatic
 routing with `cli account default codex automatic`.
 
+To make a running conversation report its own usage limit, add
+`fixture-enforce-usage` to its account home and set `ordinaryUsageAllowed`
+to `false` after an initial turn. Its next turn fails with Codex's
+`usageLimitExceeded` error. Give the alternate's cached usage a near-term
+`resetsAt` to let that observation expire before the next send.
+`fixture-rate-limits-delay` in the alternate's home delays the stdio usage
+reply by up to 30 seconds, so the send can wait, be cancelled, or time out.
+If `fixture-rate-limits-audit` exists, the peer appends one line at the start
+of each stdio usage read.
+
 To make that switch meet a busy daemon, create `.cagents-fixture-hold-preflight`
 in the fixture `HOME` and run `cli daemon preflight`; its client gives up
 after a few seconds. A debug daemon whose `HOME` is inside a native-evidence

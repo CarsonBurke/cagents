@@ -164,6 +164,36 @@ impl From<ProtocolError> for WireFailure {
     }
 }
 
+impl From<crate::agent_execution::AcceptanceError> for WireFailure {
+    fn from(error: crate::agent_execution::AcceptanceError) -> Self {
+        agent_acceptance_refusal(error).into()
+    }
+}
+
+fn agent_acceptance_refusal(error: crate::agent_execution::AcceptanceError) -> ProtocolError {
+    use crate::agent_execution::AcceptanceError;
+    match error {
+        AcceptanceError::Invalid(message) => {
+            ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+        }
+        AcceptanceError::StoreBusy(message) => {
+            ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
+        }
+        AcceptanceError::UpdateInProgress => ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            error.to_string(),
+            true,
+        ),
+        AcceptanceError::MailboxFull(message) => {
+            ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
+        }
+        // Its sentence carries the counts and holders which the CLI reads.
+        AcceptanceError::LimitReached(refusal) => {
+            ProtocolError::new(ProtocolErrorCode::QueueFull, refusal.to_string(), true)
+        }
+    }
+}
+
 impl WireFailure {
     fn reply(self) -> ProtocolError {
         match self {
@@ -1788,7 +1818,7 @@ fn process_wire_request(
     }
     // Inventory decisions and commit must wait for all previously admitted
     // effects, including provider closes that finish outside HostState.
-    let (_exclusive, shared) = match exclusive_patience(&request) {
+    let (_exclusive, mut shared) = match exclusive_patience(&request) {
         Some(patience) => {
             let deadline = Instant::now() + patience;
             let exclusive = if let Some(stream) = stream {
@@ -1838,6 +1868,33 @@ fn process_wire_request(
         None => (None, Some(gate.shared())),
     };
     admission(&request, || admit_shared_request(host, client_id, &request))?;
+    if let ClientRequest::Agent {
+        authority,
+        operation: crate::agent_execution::Operation::Submit(submit),
+    } = &request
+        && let crate::agent_execution::Destination::New(spec) = &submit.destination
+    {
+        let accepted = super::agent_execution::spawn(host, authority, submit, spec, |refresh| {
+            // Account probes hold their own account-home lock and launch
+            // admission. Let shutdown and updates take the control gate while
+            // a provider answers, then admit the original request again.
+            drop(shared.take());
+            refresh
+                .run()
+                .map_err(crate::agent_execution::AcceptanceError::from)?;
+            shared = Some(gate.shared());
+            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                return Err(WireFailure::Abandoned);
+            }
+            admit_shared_request(host, client_id, &request)?;
+            Ok(())
+        })?;
+        return Ok((
+            ServerResponse::Agent(crate::agent_execution::Reply::Accepted(accepted)).into(),
+            Vec::new(),
+            false,
+        ));
+    }
     if let ClientRequest::Command {
         authority,
         operation: crate::commands::Request::Run(run),
@@ -2512,33 +2569,7 @@ fn process_admitted_request(
                 .flatten();
             let reply =
                 super::agent_execution::process_request_from_peer(host, authority, operation, peer)
-                    .map_err(|error| match error {
-                        crate::agent_execution::AcceptanceError::Invalid(message) => {
-                            ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
-                        }
-                        crate::agent_execution::AcceptanceError::StoreBusy(message) => {
-                            ProtocolError::new(ProtocolErrorCode::StoreBusy, message, true)
-                        }
-                        crate::agent_execution::AcceptanceError::UpdateInProgress => {
-                            ProtocolError::new(
-                                ProtocolErrorCode::TerminalUnavailable,
-                                error.to_string(),
-                                true,
-                            )
-                        }
-                        crate::agent_execution::AcceptanceError::MailboxFull(message) => {
-                            ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
-                        }
-                        // Its sentence carries the counts and holders, which the
-                        // CLI reads back out of it.
-                        crate::agent_execution::AcceptanceError::LimitReached(refusal) => {
-                            ProtocolError::new(
-                                ProtocolErrorCode::QueueFull,
-                                refusal.to_string(),
-                                true,
-                            )
-                        }
-                    })?;
+                    .map_err(agent_acceptance_refusal)?;
             Ok((ServerResponse::Agent(reply), Vec::new(), false))
         }
         ClientRequest::ObserveReviewMonitor { update } => {

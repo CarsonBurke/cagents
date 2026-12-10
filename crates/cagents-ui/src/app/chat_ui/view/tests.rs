@@ -8720,10 +8720,11 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
     let delivery = runtime.snapshot.items.last().unwrap().clone();
     runtime.expanded.edit().insert(delivery.id.clone());
     let queued = Queued {
+        automatic_account: false,
         prompt: prompt::LocalPrompt::new("Queued message".into(), vec![]),
         resolved_text: "Queued message".into(),
         model: None,
-        device_permission: None,
+        expected_permission: None,
         device_draft_recipe: None,
         draft: runtime.session.clone(),
         shared_source: None,

@@ -634,12 +634,24 @@ fn is_version(word: &str) -> bool {
 /// leaves the account's other models usable. Account-aware reset controls
 /// are added by the interface when an available reset covers this limit.
 fn limit_action(limit: &str) -> &'static str {
-    let model = limit.split(' ').next().unwrap_or_default();
-    if model.starts_with(|c: char| c.is_ascii_uppercase()) {
+    if model_limit(limit) {
         "Choose another model or account, or wait for the reported reset."
     } else {
         "Wait for the reported reset or choose another account."
     }
+}
+
+fn model_limit(name: &str) -> bool {
+    name.starts_with(|character: char| character.is_ascii_uppercase())
+}
+
+/// Whether the daemon's classified usage-limit summary describes ordinary
+/// account quota, without naming a model.
+pub fn account_wide_limit(summary: &str) -> bool {
+    summary
+        .split_once(' ')
+        .and_then(|(_, text)| text.strip_suffix(" limit reached"))
+        .is_some_and(|name| !name.is_empty() && !model_limit(name))
 }
 
 /// Keep the actual provider message's reported clock/date/zone rather than

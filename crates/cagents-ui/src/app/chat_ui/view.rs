@@ -14,6 +14,8 @@ enum ViewTransition<'a> {
     FirstStart,
     /// A new provider is starting on the conversation of one that stopped.
     Resuming,
+    CheckingAccountUsage,
+    PreparingAutomaticDraft,
     /// The conversation is moving to another account, named where known.
     MovingAccount {
         account: Option<&'a str>,
@@ -91,7 +93,9 @@ impl From<bool> for ViewTransition<'_> {
 /// back until the move is done.
 fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'static, Message> {
     let text = match transition {
+        ViewTransition::CheckingAccountUsage => "Checking usage on other accounts…".into(),
         ViewTransition::FirstStart => "Starting this conversation…".into(),
+        ViewTransition::PreparingAutomaticDraft => "Preparing to send on another account…".into(),
         ViewTransition::MovingAccount {
             send: Some(PendingSend::Cancelling),
             ..
@@ -111,11 +115,14 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
         _ => "Updating this conversation…".into(),
     };
-    let ViewTransition::MovingAccount {
-        send: Some(send), ..
-    } = transition
-    else {
-        return body(text);
+    let send = match transition {
+        ViewTransition::CheckingAccountUsage | ViewTransition::PreparingAutomaticDraft => {
+            PendingSend::Waiting
+        }
+        ViewTransition::MovingAccount {
+            send: Some(send), ..
+        } => send,
+        _ => return body(text),
     };
     let mut row = widget::row::with_capacity(3)
         .push(crate::ui_controls::activity_spinner(
@@ -2247,6 +2254,21 @@ impl Cagents {
     fn chat_view_transition(&self, card: CardId) -> ViewTransition<'_> {
         let phase = self.chat_ui.phases.get(&card);
         match ViewTransition::from(phase) {
+            ViewTransition::FirstStart
+                if self
+                    .chat_ui
+                    .draft_checkpoints
+                    .get(&card)
+                    .is_some_and(|pending| pending.automatic_account) =>
+            {
+                ViewTransition::PreparingAutomaticDraft
+            }
+            ViewTransition::Idle
+                if matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                    if runtime.draft_permission.checking_start.is_some()) =>
+            {
+                ViewTransition::PreparingAutomaticDraft
+            }
             ViewTransition::MovingAccount { send, .. } => ViewTransition::MovingAccount {
                 account: match phase {
                     Some(Phase::Starting(attempt)) => self.chat_account_name(
@@ -2257,6 +2279,14 @@ impl Cagents {
                 },
                 send,
             },
+            ViewTransition::Idle
+                if matches!(
+                    self.cards.get(&card),
+                    Some(CardRuntime::Chat(runtime)) if self.chat_ui.routing_sends.contains_key(&runtime.target)
+                ) =>
+            {
+                ViewTransition::CheckingAccountUsage
+            }
             transition => transition,
         }
     }
@@ -2308,6 +2338,12 @@ impl Cagents {
         };
         let note = match transition {
             ViewTransition::Idle => return None,
+            ViewTransition::PreparingAutomaticDraft => {
+                "Preparing to send on another account. You can still cancel.".into()
+            }
+            ViewTransition::CheckingAccountUsage => {
+                "Checking usage on other accounts. Cancel to keep editing your message.".into()
+            }
             ViewTransition::WaitingForWorkspace => {
                 "This conversation is waiting for the shared workspace. Try sending in a moment; your message is kept."
                     .into()
@@ -5705,10 +5741,12 @@ impl Runtime {
             // move to another account, as the Cancel beside that wait does.
             let cancels_send = matches!(
                 transition,
-                ViewTransition::MovingAccount {
-                    send: Some(PendingSend::Waiting),
-                    ..
-                }
+                ViewTransition::CheckingAccountUsage
+                    | ViewTransition::PreparingAutomaticDraft
+                    | ViewTransition::MovingAccount {
+                        send: Some(PendingSend::Waiting),
+                        ..
+                    }
             );
             editor
                 .read_only()

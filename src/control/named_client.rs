@@ -20,6 +20,17 @@ struct RequestBudget {
 }
 
 impl ControlClient {
+    #[cfg(feature = "ui")]
+    pub fn device_routing_usage(
+        &mut self,
+        request: crate::terminal_ipc::named::RoutingUsage,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            request,
+            Instant::now() + crate::account::probe::ROUTING_TIMEOUT,
+        )
+    }
+
     pub fn recover_terminal_on_device(
         &mut self,
         recovery: RecoverTerminal,
@@ -340,6 +351,15 @@ mod tests {
                 .is_none()
         );
         assert_eq!(client.device_accounts_history().unwrap(), None);
+        assert!(
+            client
+                .request_named(crate::terminal_ipc::named::RoutingUsage {
+                    id: "codex/system".parse().unwrap(),
+                    home: None,
+                })
+                .unwrap()
+                .is_none()
+        );
         drop(client);
         peer.join().unwrap();
     }

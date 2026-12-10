@@ -99,6 +99,22 @@ class CodexToolRowsFixture(unittest.TestCase):
         self.assertEqual(completed[0]["params"]["turn"]["status"], "interrupted")
         return sent
 
+    def test_limited_fixture_home_reports_a_failed_turn(self):
+        with tempfile.TemporaryDirectory(prefix="codex-usage-limit-", dir="/var/tmp") as directory:
+            home = Path(directory)
+            (home / ".cagents-fixture-root").touch()
+            (home / "fixture-enforce-usage").touch()
+            (home / "fixture-rate-limits.json").write_text('{"ordinaryUsageAllowed": false}')
+            scenario = PEER["Scenario"]()
+            replies = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread}}, str(home))
+            sent = self.publish(scenario, [reply for reply in replies if "_sleep" not in reply])
+            self.assertEqual([reply["method"] for reply in sent[1:]],
+                             ["turn/started", "turn/completed", "thread/status/changed"])
+            self.assertEqual(scenario.latest["status"], "failed")
+            self.assertEqual(scenario.latest["error"]["codexErrorInfo"], "usageLimitExceeded")
+            self.assertIsNone(scenario.child_latest)
+
     def test_private_diagnostics_scene_preserves_original_failed_turn_without_child(self):
         with tempfile.TemporaryDirectory(prefix="codex-row-diagnostics-", dir="/var/tmp") as directory:
             Path(directory, ".cagents-fixture-root").touch()

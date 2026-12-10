@@ -960,7 +960,8 @@ impl AntigravityPool {
     }
 }
 
-fn fresh(snapshot: &UsageSnapshot, now: u64) -> bool {
+/// Whether this quota observation is still usable for routing.
+pub fn fresh(snapshot: &UsageSnapshot, now: u64) -> bool {
     if !report_is_current(snapshot, now) {
         return false;
     }
