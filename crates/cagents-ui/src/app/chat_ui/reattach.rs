@@ -1755,10 +1755,11 @@ mod tests {
     }
 
     /// As the window follows a lost conversation from one attempt to the
-    /// next, its pane's notice changes words and gains or loses its button,
-    /// but keeps one height, so the transcript and composer don't move.
+    /// next, its pane's notice changes words. Among the states that read
+    /// alike, with or without a button, it keeps one height, so the
+    /// transcript doesn't move; it changes only as a button comes or goes.
     #[test]
-    fn the_outage_notice_keeps_its_height_from_one_state_to_the_next() {
+    fn the_outage_notice_keeps_its_height_among_states_that_read_alike() {
         use cosmic::iced::Size;
         use cosmic::iced::advanced::{layout, widget::Tree};
         let mut app = test_app();
@@ -1778,27 +1779,79 @@ mod tests {
                 .size()
                 .height
         };
-        let mut heights = Vec::new();
-        for rejoin in Rejoin::ALL {
-            let runtime = app.chat_runtime_mut(target).expect("chat runtime");
-            runtime.set_rejoin(rejoin);
-            let runtime = chat_runtime(&app, card);
-            heights.push((
-                rejoin,
-                height(runtime.stopped_controls(false, false, false, false)),
-            ));
+        let mut set = |app: &mut Cagents, rejoin| {
+            app.chat_runtime_mut(target)
+                .expect("chat runtime")
+                .set_rejoin(rejoin);
+        };
+        let with_button = [
+            Rejoin::Left,
+            Rejoin::Following,
+            Rejoin::Lingering,
+            Rejoin::DaemonStopped,
+        ];
+        let without = [Rejoin::Rejoining, Rejoin::OutOfReach];
+        // Also while the shared workspace is away, which takes the buttons
+        // of some states but not others.
+        for waiting_for_workspace in [false, true] {
+            for group in [&with_button[..], &without[..]] {
+                let heights: Vec<_> = group
+                    .iter()
+                    .map(|rejoin| {
+                        set(&mut app, *rejoin);
+                        let runtime = chat_runtime(&app, card);
+                        let stopped = runtime.stopped(false, false);
+                        let acts = stopped.primary.is_some() && !waiting_for_workspace;
+                        (
+                            *rejoin,
+                            acts,
+                            height(runtime.stopped_controls(
+                                false,
+                                false,
+                                false,
+                                waiting_for_workspace,
+                            )),
+                        )
+                    })
+                    .collect();
+                for (_, acts, height) in &heights {
+                    if *acts == heights[0].1 {
+                        assert_eq!(
+                            *height, heights[0].2,
+                            "{waiting_for_workspace}: {heights:?}"
+                        );
+                    }
+                }
+            }
         }
-        let (_, first) = heights[0];
-        assert!(
-            heights.iter().all(|(_, height)| *height == first),
-            "{heights:?}"
-        );
-        // Said alone, the wait is shorter: the room is kept, not given.
-        let runtime = app.chat_runtime_mut(target).expect("chat runtime");
-        runtime.set_rejoin(Rejoin::OutOfReach);
+        // Said alone, a shorter state's words take less room: the room is
+        // kept for the longest.
+        set(&mut app, Rejoin::Following);
         let runtime = chat_runtime(&app, card);
+        let kept = height(runtime.stopped_controls(false, false, false, false));
         let alone = height(runtime.stopped_notice(runtime.stopped(false, false)));
-        assert!(alone < first, "{alone} < {first}");
+        assert!(alone < kept, "{alone} < {kept}");
+        // A state without a button keeps no room for one.
+        set(&mut app, Rejoin::OutOfReach);
+        let runtime = chat_runtime(&app, card);
+        assert!(height(runtime.stopped_controls(false, false, false, false)) < alone);
+
+        // A card that isn't following an outage keeps no room for one, though
+        // it offers to connect as a lost one does.
+        let runtime = app.chat_runtime_mut(target).expect("chat runtime");
+        runtime.set_rejoin(Rejoin::Left);
+        runtime.disconnected = false;
+        runtime.connection = Connection::Connecting;
+        let runtime = chat_runtime(&app, card);
+        let stopped = runtime.stopped(false, false);
+        assert_eq!(
+            stopped.primary,
+            Some(("Reconnect", stopped::Press::Reconnect, true))
+        );
+        assert_eq!(
+            height(runtime.stopped_controls(false, false, false, false)),
+            height(runtime.stopped_notice(stopped))
+        );
     }
 
     /// The wake that reports a lost connection is what starts all this.

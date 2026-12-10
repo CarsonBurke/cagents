@@ -28,6 +28,30 @@ pub(super) struct Stopped {
     pub(super) primary_labels: &'static [&'static str],
 }
 
+impl Stopped {
+    /// Whether it offers a button.
+    fn acts(&self) -> bool {
+        self.primary.is_some() || self.secondary.is_some()
+    }
+
+    /// As it reads while the shared workspace is unavailable: only a way to
+    /// close the card stays, as nothing else could work until it is back.
+    fn waiting_for_workspace(mut self) -> Self {
+        if [self.primary, self.secondary]
+            .into_iter()
+            .flatten()
+            .any(|(_, press, _)| press != Press::Close)
+        {
+            self.guidance = WAITING_FOR_WORKSPACE.into();
+            self.primary = self.primary.filter(|(_, press, _)| *press == Press::Close);
+            self.secondary = self
+                .secondary
+                .filter(|(_, press, _)| *press == Press::Close);
+        }
+        self
+    }
+}
+
 /// What pressing one of a stopped card's buttons does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Press {
@@ -451,35 +475,41 @@ impl Runtime {
         fresh_available: bool,
         waiting_for_workspace: bool,
     ) -> Element<'_, Message> {
-        let mut stopped = self.stopped_with_offer(transitioning, resuming, fresh_available);
-        if waiting_for_workspace
-            && [stopped.primary, stopped.secondary]
-                .into_iter()
-                .flatten()
-                .any(|(_, press, _)| press != Press::Close)
-        {
-            stopped.guidance = WAITING_FOR_WORKSPACE.into();
-            stopped.primary = stopped
-                .primary
-                .filter(|(_, press, _)| *press == Press::Close);
-            stopped.secondary = stopped
-                .secondary
-                .filter(|(_, press, _)| *press == Press::Close);
-        }
+        let stopped = self.stopped_with_offer(transitioning, resuming, fresh_available);
+        let shown = |stopped: Stopped| {
+            if waiting_for_workspace {
+                stopped.waiting_for_workspace()
+            } else {
+                stopped
+            }
+        };
         // While its connection is lost, the notice follows the window's
-        // attempts from one wording to the next, with and without its
-        // button. It keeps the footprint of the largest, so the transcript
-        // above and the composer below stay where they are.
+        // attempts from one wording to the next. Among the states that read
+        // alike, with or without a button, it keeps the footprint of the
+        // largest, so the transcript above it doesn't move as the words
+        // change; it moves only when a button comes or goes with what the
+        // reader can do. The notice stays against the composer it is about.
         // A disconnected card reads no live saved history.
-        let enabled = self.offer_enabled(transitioning, false);
-        let outage = reattach::Rejoin::ALL.map(|rejoin| self.disconnected_offer(rejoin, enabled));
-        if outage.contains(&stopped) {
-            return crate::ui_controls::reserving(
-                self.stopped_notice(stopped),
-                outage.map(|state| self.stopped_notice(state)),
-            );
+        if self.disconnected {
+            let enabled = self.offer_enabled(transitioning, false);
+            let outage =
+                reattach::Rejoin::ALL.map(|rejoin| self.disconnected_offer(rejoin, enabled));
+            if outage.contains(&stopped) {
+                let current = shown(stopped);
+                let mut states: Vec<Stopped> = Vec::with_capacity(outage.len());
+                for state in outage.into_iter().map(shown) {
+                    if state.acts() == current.acts() && !states.contains(&state) {
+                        states.push(state);
+                    }
+                }
+                return crate::ui_controls::reserving(
+                    self.stopped_notice(current),
+                    states.into_iter().map(|state| self.stopped_notice(state)),
+                    cosmic::iced::alignment::Vertical::Bottom,
+                );
+            }
         }
-        self.stopped_notice(stopped)
+        self.stopped_notice(shown(stopped))
     }
 
     /// How `stopped` reads above the composer: its guidance, then its

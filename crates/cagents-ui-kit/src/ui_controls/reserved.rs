@@ -5,7 +5,11 @@ use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{Operation, Tree},
 };
-use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, alignment::Horizontal, mouse};
+use cosmic::iced::{
+    Event, Length, Point, Rectangle, Size, Vector,
+    alignment::{Horizontal, Vertical},
+    mouse,
+};
 use cosmic::{Element, Renderer, Theme};
 
 /// `current`, in a box as large as the largest of it and `alternatives`,
@@ -24,24 +28,28 @@ pub fn reserved<'a, Message: 'a>(
             .chain(alternatives)
             .collect(),
         align,
+        align_y: Vertical::Center,
         live: false,
     })
 }
 
-/// `current`, live and interactive, at the top left of a box as large as the
-/// largest of it and `states`. Content that changes between these states,
-/// such as a notice whose wording and buttons follow a connection, keeps one
-/// footprint, so what sits around it doesn't move when it changes.
+/// `current`, live and interactive, at the left of a box as large as the
+/// largest of it and `states`, placed vertically by `align_y`. Content that
+/// changes between these states, such as a notice whose wording follows a
+/// connection, keeps one footprint, so what sits around it doesn't move when
+/// it changes.
 ///
 /// `states` take part in layout only, and are never drawn, announced or
 /// operated.
 pub fn reserving<'a, Message: 'a>(
     current: impl Into<Element<'a, Message>>,
     states: impl IntoIterator<Item = Element<'a, Message>>,
+    align_y: Vertical,
 ) -> Element<'a, Message> {
     Element::new(Reserved {
         labels: std::iter::once(current.into()).chain(states).collect(),
         align: Horizontal::Left,
+        align_y,
         live: true,
     })
 }
@@ -51,8 +59,9 @@ struct Reserved<'a, Message> {
     // in layout with their own cached text state, never as transparent text.
     labels: Vec<Element<'a, Message>>,
     align: Horizontal,
-    /// The first label takes input, the cursor and overlays, and sits at the
-    /// top rather than centered: content that is used, not only read.
+    align_y: Vertical,
+    /// The first label takes input, the cursor and overlays: content that is
+    /// used, not only read.
     live: bool,
 }
 
@@ -77,7 +86,29 @@ impl<Message> Widget<Message, Theme, Renderer> for Reserved<'_, Message> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Shrink, Length::Shrink)
+        let shrink = Size::new(Length::Shrink, Length::Shrink);
+        if !self.live {
+            return shrink;
+        }
+        // Content that fills its row, as a notice's wrapping text does,
+        // fills it here too, so its container shares room as it would.
+        self.labels.iter().fold(shrink, |size, label| {
+            let label = label.as_widget().size();
+            Size::new(
+                size.width.enclose(label.width),
+                size.height.enclose(label.height),
+            )
+        })
+    }
+
+    fn id(&self) -> Option<cosmic::widget::Id> {
+        self.live.then(|| self.labels[0].as_widget().id()).flatten()
+    }
+
+    fn set_id(&mut self, id: cosmic::widget::Id) {
+        if self.live {
+            self.labels[0].as_widget_mut().set_id(id);
+        }
     }
 
     fn layout(
@@ -106,17 +137,19 @@ impl<Message> Widget<Message, Theme, Renderer> for Reserved<'_, Message> {
             .into_iter()
             .next()
             .expect("the current label is present");
-        let size = limits.resolve(Length::Shrink, Length::Shrink, largest);
+        let length = self.size();
+        let size = limits.resolve(length.width, length.height, largest);
         let room = size.width - current.size().width;
         let x = match self.align {
             Horizontal::Left => 0.0,
             Horizontal::Center => room / 2.0,
             Horizontal::Right => room,
         };
-        let y = if self.live {
-            0.0
-        } else {
-            (size.height - current.size().height) / 2.0
+        let room_y = size.height - current.size().height;
+        let y = match self.align_y {
+            Vertical::Top => 0.0,
+            Vertical::Center => room_y / 2.0,
+            Vertical::Bottom => room_y,
         };
         current.move_to_mut(Point::new(x, y));
         layout::Node::with_children(size, vec![current])
@@ -282,6 +315,7 @@ mod tests {
         let mut content = reserving::<()>(
             small(),
             [small().into(), Space::new().width(100).height(50).into()],
+            Vertical::Top,
         );
         let renderer = super::super::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(&content);
