@@ -964,6 +964,12 @@ fn observe_holders() -> (bool, Vec<HolderReport>) {
     (readable, holders)
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct TranscriptDatabases {
+    pub disk: Option<crate::transcript_cache::Usage>,
+    pub runtime: Option<crate::transcript_cache::Usage>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub schema_version: u16,
@@ -971,7 +977,9 @@ pub struct Report {
     pub cli_protocol: u16,
     pub path: PathBuf,
     pub products: Vec<ProductReport>,
+    /// Original aggregate over the cache directories, including actor journals.
     pub transcript_caches: Option<crate::transcript_cache::Usage>,
+    pub transcript_databases: TranscriptDatabases,
     pub holders_readable: bool,
     pub holders: Vec<HolderReport>,
 }
@@ -987,12 +995,17 @@ impl Report {
         let mut lines = vec![format!("cagents {} (protocol {})", self.cli_version, self.cli_protocol),
             format!("Private diagnostics: {}", self.path.display()),
             "Recorded evidence only; sibling versions and health are last observed, not a live check.".into()];
-        match &self.transcript_caches {
-            Some(usage) => lines.push(format!(
-                "Transcript caches: {} ({} bytes)",
-                usage.count, usage.bytes
-            )),
-            None => lines.push("Transcript caches: unavailable".into()),
+        for (location, usage) in [
+            ("disk cache", &self.transcript_databases.disk),
+            ("runtime directory", &self.transcript_databases.runtime),
+        ] {
+            lines.push(match usage {
+                Some(usage) => format!(
+                    "Transcript databases ({location}): {} ({} bytes)",
+                    usage.count, usage.bytes
+                ),
+                None => format!("Transcript databases ({location}): unavailable"),
+            });
         }
         for product in &self.products {
             match &product.last_observed {
@@ -1247,14 +1260,26 @@ fn inspect_at_with_caches(
     disk_root: Option<&Path>,
 ) -> io::Result<Report> {
     let mut report = inspect_at(path)?;
-    report.transcript_caches = runtime_root.zip(disk_root).and_then(|(runtime, disk)| {
-        let runtime = crate::transcript_cache::usage(runtime).ok()?;
-        let disk = crate::transcript_cache::disk_usage(disk).ok()?;
-        Some(crate::transcript_cache::Usage {
-            count: runtime.count.saturating_add(disk.count),
-            bytes: runtime.bytes.saturating_add(disk.bytes),
-        })
-    });
+    let runtime = runtime_root.and_then(|root| crate::transcript_cache::usage(root).ok());
+    let disk = disk_root.and_then(|root| crate::transcript_cache::disk_usage(root).ok());
+    report.transcript_caches =
+        runtime
+            .as_ref()
+            .zip(disk.as_ref())
+            .map(|(runtime, disk)| crate::transcript_cache::Usage {
+                count: runtime
+                    .directories
+                    .count
+                    .saturating_add(disk.directories.count),
+                bytes: runtime
+                    .directories
+                    .bytes
+                    .saturating_add(disk.directories.bytes),
+            });
+    report.transcript_databases = TranscriptDatabases {
+        disk: disk.map(|usage| usage.databases),
+        runtime: runtime.map(|usage| usage.databases),
+    };
     Ok(report)
 }
 
@@ -1281,6 +1306,7 @@ fn inspect_at(path: PathBuf) -> io::Result<Report> {
         path,
         products,
         transcript_caches: None,
+        transcript_databases: TranscriptDatabases::default(),
         holders_readable: true,
         holders: Vec::new(),
     })
@@ -1461,12 +1487,18 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
     #[test]
-    fn transcript_cache_usage_reports_counts_zero_when_missing_and_null_on_failure() {
+    fn transcript_database_usage_reports_each_location_independently() {
         let (root, path) = fixture();
         let runtime = root.path().join("runtime");
         let disk = root.path().join("cache");
         let missing = inspect_at_with_caches(path.clone(), Some(&runtime), Some(&disk)).unwrap();
-        assert!(missing.human().contains("Transcript caches: 0 (0 bytes)"));
+        for location in ["disk cache", "runtime directory"] {
+            assert!(
+                missing
+                    .human()
+                    .contains(&format!("Transcript databases ({location}): 0 (0 bytes)"))
+            );
+        }
         assert!(!runtime.exists());
         assert!(!disk.exists());
 
@@ -1474,25 +1506,55 @@ mod tests {
         std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o700)).unwrap();
         let cache = disk.join(format!("chat-{}", Uuid::from_u128(1)));
         std::fs::create_dir_all(&cache).unwrap();
-        std::fs::create_dir_all(runtime.join(format!("chat-{}", Uuid::from_u128(2)))).unwrap();
+        let fallback = runtime.join(format!("chat-{}", Uuid::from_u128(2)));
+        std::fs::create_dir_all(&fallback).unwrap();
+        std::fs::write(fallback.join("transcript.sqlite"), b"data").unwrap();
+        let journal_only = runtime.join(format!("chat-{}", Uuid::from_u128(3)));
+        std::fs::create_dir(&journal_only).unwrap();
+        std::fs::write(journal_only.join("actor-journal.sqlite"), [1; 32]).unwrap();
         std::fs::write(cache.join("transcript.sqlite"), b"private-payload").unwrap();
         std::fs::write(cache.join("transcript.sqlite-wal"), [1, 2, 3]).unwrap();
         let report = inspect_at_with_caches(path.clone(), Some(&runtime), Some(&disk)).unwrap();
-        assert!(report.human().contains("Transcript caches: 2 (18 bytes)"));
+        let human = report.human();
+        assert!(human.contains("Transcript databases (disk cache): 1 (18 bytes)"));
+        assert!(human.contains("Transcript databases (runtime directory): 1 (4 bytes)"));
         let json = serde_json::to_string(&report).unwrap();
-        assert!(json.contains(r#""transcript_caches":{"count":2,"bytes":18}"#));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["transcript_caches"],
+            serde_json::json!({"count": 3, "bytes": 54})
+        );
+        assert_eq!(
+            value["transcript_databases"],
+            serde_json::json!({
+                "disk": {"count": 1, "bytes": 18},
+                "runtime": {"count": 1, "bytes": 4},
+            })
+        );
         assert!(!json.contains("private-payload"));
 
         let not_directory = root.path().join("not-a-directory");
         std::fs::write(&not_directory, b"").unwrap();
-        for failed in [
+        for runtime_unavailable in [
             inspect_at_with_caches(path.clone(), None, Some(&disk)).unwrap(),
             inspect_at_with_caches(path.clone(), Some(&not_directory), Some(&disk)).unwrap(),
-            inspect_at_with_caches(path.clone(), Some(&runtime), Some(&not_directory)).unwrap(),
         ] {
-            assert!(serde_json::to_value(&failed).unwrap()["transcript_caches"].is_null());
-            assert!(failed.human().contains("Transcript caches: unavailable"));
+            let value = serde_json::to_value(&runtime_unavailable).unwrap();
+            assert!(value["transcript_caches"].is_null());
+            assert!(value["transcript_databases"]["runtime"].is_null());
+            assert_eq!(value["transcript_databases"]["disk"]["count"], 1);
         }
+
+        std::fs::set_permissions(&disk, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let disk_unavailable =
+            inspect_at_with_caches(path.clone(), Some(&runtime), Some(&disk)).unwrap();
+        let human = disk_unavailable.human();
+        assert!(human.contains("Transcript databases (disk cache): unavailable"));
+        assert!(human.contains("Transcript databases (runtime directory): 1 (4 bytes)"));
+        let value = serde_json::to_value(&disk_unavailable).unwrap();
+        assert!(value["transcript_caches"].is_null());
+        assert!(value["transcript_databases"]["disk"].is_null());
+        assert_eq!(value["transcript_databases"]["runtime"]["count"], 1);
         assert!(!path.exists());
     }
 

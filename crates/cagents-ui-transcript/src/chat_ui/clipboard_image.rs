@@ -150,17 +150,17 @@ fn checked_extension(image: &Image, max_bytes: u64) -> Result<&'static str, Stri
     extension(actual)
 }
 
-/// The size rule a device holds a file sent for its terminal to: a
-/// terminal's program reads the file by its path, as Codex does, so only the
-/// device's upload store limits it.
-const TERMINAL_UPLOAD_RULE: crate::agent::Provider = crate::agent::Provider::Codex;
-
 /// Keeps a clipboard image pasted into a terminal where the terminal's shell
 /// runs, and answers its path there, for the paste to name: in this
 /// computer's paste cache, or in a device window in the device's upload
 /// store. Both keep a paste for 30 days, long enough for any prompt that names
 /// it to be read.
-pub fn stage_for_terminal(image: &Image) -> Result<PathBuf, String> {
+pub fn stage_for_terminal(
+    image: &Image,
+    progress: Progress<'_>,
+    cancellation: &crate::device_service::file_upload::Cancellation,
+) -> Result<PathBuf, String> {
+    cancellation.check()?;
     let extension = checked_extension(image, MAX_CLIPBOARD_IMAGE_BYTES)?;
     let directory =
         cache_directory().ok_or("This computer has no cache folder to keep a pasted image in.")?;
@@ -173,7 +173,7 @@ pub fn stage_for_terminal(image: &Image) -> Result<PathBuf, String> {
     if !crate::device::is_remote() {
         return Ok(path);
     }
-    let sent = send_for_terminal(&path);
+    let sent = send_for_terminal(&path, progress, cancellation);
     // The device keeps its own copy, and this one was only the way there.
     let _ = fs::remove_file(&path);
     sent
@@ -181,13 +181,17 @@ pub fn stage_for_terminal(image: &Image) -> Result<PathBuf, String> {
 
 /// Sends a file on this computer to a device window's device for its
 /// terminal to read, and answers the path the device keeps it at.
-pub fn send_for_terminal(path: &Path) -> Result<PathBuf, String> {
-    crate::device_service::file_upload::send(path, TERMINAL_UPLOAD_RULE, |_| Ok(()), &|| Ok(()))
-        .map(|attachment| attachment.path)
-        .map_err(|error| match error {
+pub fn send_for_terminal(
+    path: &Path,
+    progress: Progress<'_>,
+    cancellation: &crate::device_service::file_upload::Cancellation,
+) -> Result<PathBuf, String> {
+    crate::device_service::file_upload::send_terminal(path, progress, cancellation).map_err(
+        |error| match error {
             crate::device_service::image_upload::SendError::Refused(message)
             | crate::device_service::image_upload::SendError::Failed(message) => message,
-        })
+        },
+    )
 }
 
 fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -460,20 +464,20 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let bytes = std::fs::read(&existing.path).unwrap();
             let image = Image::try_from((bytes.clone(), "image/png".into())).unwrap();
-            let path = stage_for_terminal(&image).unwrap();
+            let path = stage_for_terminal(&image, &mut |_, _| {}, &Default::default()).unwrap();
             assert!(is_pasted(&path), "{}", path.display());
             assert_eq!(path.extension().and_then(|e| e.to_str()), Some("png"));
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
             // A second paste of the same image is a copy of its own.
-            let again = stage_for_terminal(&image).unwrap();
+            let again = stage_for_terminal(&image, &mut |_, _| {}, &Default::default()).unwrap();
             assert_ne!(again, path);
             std::fs::remove_file(path).unwrap();
             std::fs::remove_file(again).unwrap();
         });
         let mislabeled = Image::try_from((b"plain text".to_vec(), "image/png".into())).unwrap();
-        assert!(stage_for_terminal(&mislabeled).is_err());
+        assert!(stage_for_terminal(&mislabeled, &mut |_, _| {}, &Default::default()).is_err());
     }
 
     #[test]

@@ -6134,6 +6134,116 @@ fn a_device_reads_its_stored_image_in_parts_and_says_which_refusal_kept_one() {
 }
 
 #[test]
+fn a_multipart_device_save_publishes_only_on_its_own_connection_and_revision() {
+    use crate::{
+        control::ControlClient,
+        device_service::{
+            Operation, Reply,
+            editor_save::{PART_BYTES, Request, Start},
+        },
+        fs_safety::FileRevision,
+        repository::{
+            RepositoryReply,
+            editor_file::{FileWriteOutcome, MAX_EDITABLE_FILE_BYTES},
+        },
+        terminal_ipc::capabilities::Capability,
+    };
+
+    let (_proof, host) = panic_test_host("device-multipart-save");
+    let private = crate::fixture_tempdir().unwrap();
+    let worktree = private.path().canonicalize().unwrap();
+    let path = PathBuf::from("notes.txt");
+    let destination = worktree.join(&path);
+    std::fs::write(&destination, "original").unwrap();
+    let revision = || FileRevision::of(&std::fs::File::open(&destination).unwrap()).unwrap();
+    let connect = |id| {
+        let (client, peer) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        let server = thread::spawn(move || serve(peer, id, host));
+        let client = ControlClient::from_stream(client).unwrap();
+        assert!(client.supports(Capability::DeviceRepositorySaveParts));
+        (client, server)
+    };
+    // Staging is daemon-wide. Keep these IDs away from other host fixtures.
+    let (mut first, first_server) = connect(u64::MAX - 101);
+    let (mut second, second_server) = connect(u64::MAX - 102);
+    let ask =
+        |client: &mut ControlClient, part| client.device_operation(Operation::RepositorySave(part));
+    let stage = |client: &mut ControlClient, content: &[u8], baseline, content_hash| {
+        let begin = Request::Begin(Start {
+            worktree: worktree.clone(),
+            path: path.clone(),
+            revision: baseline,
+            content_hash,
+            total: content.len() as u32,
+            digest: *blake3::hash(content).as_bytes(),
+        });
+        assert_eq!(ask(client, begin).unwrap(), Reply::RepositorySavePending);
+        for (index, part) in content.chunks(PART_BYTES).enumerate() {
+            let append = Request::Append {
+                offset: (index * PART_BYTES) as u32,
+                bytes: part.to_vec(),
+            };
+            assert_eq!(ask(client, append).unwrap(), Reply::RepositorySavePending);
+        }
+    };
+    let finish = |client: &mut ControlClient| {
+        let Reply::Repository(encoded) = ask(client, Request::Finish).unwrap() else {
+            panic!("expected the ordinary repository write outcome");
+        };
+        serde_json::from_str::<RepositoryReply>(&encoded)
+            .unwrap()
+            .into_file_written()
+            .unwrap()
+    };
+
+    // One edit is held to the original revision while another publishes.
+    // The largest editable file fits through the actual daemon frame reader.
+    let original = revision();
+    let content = "é".repeat(MAX_EDITABLE_FILE_BYTES as usize / 2);
+    let original_hash = Some(*blake3::hash(b"original").as_bytes());
+    stage(&mut first, content.as_bytes(), original, original_hash);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "original");
+    assert!(ask(&mut second, Request::Finish).is_err());
+    stage(
+        &mut second,
+        b"another editor's save",
+        original,
+        original_hash,
+    );
+    assert!(matches!(
+        finish(&mut second),
+        FileWriteOutcome::SavedObserved { .. }
+    ));
+    assert_eq!(
+        finish(&mut first),
+        FileWriteOutcome::Conflict {
+            disk_hash: *blake3::hash(b"another editor's save").as_bytes()
+        },
+    );
+    assert!(ask(&mut first, Request::Finish).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&destination).unwrap(),
+        "another editor's save"
+    );
+
+    // An explicit overwrite still has to name the current revision.
+    let current = revision();
+    stage(&mut first, content.as_bytes(), current, None);
+    assert!(matches!(
+        finish(&mut first),
+        FileWriteOutcome::SavedObserved { revision: Some(saved), .. } if saved != current
+    ));
+    assert_eq!(
+        blake3::hash(&std::fs::read(&destination).unwrap()),
+        blake3::hash(content.as_bytes()),
+    );
+    drop((first, second));
+    first_server.join().unwrap();
+    second_server.join().unwrap();
+}
+
+#[test]
 fn a_newer_device_save_of_the_original_bytes_fences_an_unadmitted_write() {
     use crate::{control::ControlClient, device_service::editor};
 

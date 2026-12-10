@@ -2903,7 +2903,7 @@ struct CachedItem {
     /// The pull requests the prepared text links to or mentions by number,
     /// so a change of labels finds what it relabels without reading any
     /// text.
-    pull_request_links: Box<[pull_request_links::Named]>,
+    pull_request_links: Arc<[pull_request_links::Named]>,
 }
 impl Drop for CachedItem {
     fn drop(&mut self) {
@@ -3610,9 +3610,9 @@ impl CachedItem {
             .coordination
             .iter()
             .flat_map(|coordinated| coordinated.contents())
-            .flat_map(markdown::Content::items);
+            .flat_map(markdown::Content::iter);
         self.fences
-            .inline(self.markdown.items().iter().chain(coordinated), theme, edit);
+            .inline(self.markdown.iter().chain(coordinated), theme, edit);
     }
 
     /// Discards the highlighting and does it again in `theme`.

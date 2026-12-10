@@ -1979,6 +1979,57 @@ fn retained_agent_closes_during_a_delayed_fixture_stream() {
 }
 
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn retained_agent_closes_when_a_waiting_provider_acknowledges_stop_slowly() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let fixture = Fixture::with_provider(include_str!(
+        "../../../../tests/fixtures/chat-composer-claude.sh"
+    ));
+    let config = fixture.root.path().join("home/.claude");
+    fs::write(
+        config.join("fixture-frames.jsonl"),
+        r#"{"type":"control_request","request_id":"close-approval","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"close-tool","input":{"command":"pwd"}}}
+{"_await":"answer"}
+"#,
+    )
+    .unwrap();
+    // An interrupt can take longer than an ordinary five-second actor call.
+    fs::write(config.join("fixture-stop-answer-seconds"), "6.5\n").unwrap();
+    let project = fixture.root.path().join("project");
+    let project = project.to_str().unwrap();
+    fixture.cli(&["project", "open", project]);
+    let accepted = fixture.cli(&[
+        "agent",
+        "spawn",
+        "--provider",
+        "claude",
+        "--repository",
+        project,
+        "--surface",
+        "chat",
+        "--prompt",
+        "Check the working directory.",
+    ]);
+    let agent = accepted["agent"]["id"].as_str().unwrap();
+    let run = accepted["run"]["id"].as_str().unwrap();
+    let waiting = fixture.wait(&["agent", "wait", run, "--timeout", "10"], 5);
+    assert_eq!(waiting["run"]["state"], "Waiting", "{waiting}");
+    let requests = fixture.cli(&["agent", "requests", agent]);
+    assert_eq!(
+        requests["requests"][0]["id"], "close-approval",
+        "{requests}"
+    );
+
+    let closed = fixture.cli(&["agent", "close", agent]);
+    assert_eq!(closed["agent"]["closed"], true, "{closed}");
+}
+
+#[test]
 fn repeated_private_cli_capture_does_not_renew_original_deadline() {
     let root = tempfile::tempdir().unwrap();
     let command = |script: &str| {

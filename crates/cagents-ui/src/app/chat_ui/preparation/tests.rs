@@ -1131,7 +1131,8 @@ fn literal_search_actual_worker_keeps_fields_and_refuses_same_id_rewrite_ready()
     let literal_content::Content::Search(document) = accepted else {
         panic!("installed Search")
     };
-    let markdown::Item::Quote(fields) = &document.items()[1] else {
+    let Some(prose_document::Node::Item(markdown::Item::Quote(fields))) = document.node(&[1])
+    else {
         panic!("result fields")
     };
     let markdown::Item::Paragraph(title) = &fields[0] else {
@@ -1139,9 +1140,11 @@ fn literal_search_actual_worker_keeps_fields_and_refuses_same_id_rewrite_ready()
     };
     assert_eq!(title.plain().as_ref(), url);
     assert!(title.plain_ready());
+    let clones = markdown::cloned_items();
     let mut builder = selection::Catalog::builder();
     accepted.catalog(&mut builder, &source, true);
     let catalog = builder.finish();
+    assert_eq!(markdown::cloned_items(), clones);
     let (a, b) = catalog.endpoints().unwrap();
     assert_eq!(
         catalog.copy(a, b).unwrap(),
@@ -2947,17 +2950,24 @@ fn streaming_tail_reuses_finished_fence_highlights_without_new_syntax_work() {
         .unwrap()
         .highlight(true)
         .clone();
-    drop(
-        state
-            .accept(target, "message", run, ready(Ok(output)))
-            .unwrap(),
-    );
+    let first = state
+        .accept(target, "message", run, ready(Ok(output)))
+        .unwrap();
     for _ in 0..5 {
         body.push_str(" more words");
         let next = item(&body);
         state.stage(&next, true, theme, |_, _| true);
         let (run, shared) = job(&state);
+        let before = markdown::cloned_items();
         let output = execute(shared, permit()).unwrap();
+        assert!(
+            markdown::cloned_items() - before <= 1,
+            "publishing does not clone completed blocks"
+        );
+        assert!(std::ptr::eq(
+            first.parsed.markdown.iter().next().unwrap(),
+            output.parsed.markdown.iter().next().unwrap(),
+        ));
         assert_eq!(
             output.syntax_work,
             (0, 0),

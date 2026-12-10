@@ -35,23 +35,6 @@ use crate::{
     },
 };
 
-/// The most a save's request may take: the device's daemon reads a client
-/// frame of at most this, and one frame carries the whole save, less room
-/// for the frame's envelope.
-const MAX_SAVE_REQUEST_BYTES: usize = cagents::terminal::ipc::MAX_CLIENT_FRAME_BYTES - 4096;
-
-/// How many bytes `text` takes as a JSON string, escapes included.
-fn json_string_len(text: &str) -> usize {
-    text.bytes()
-        .map(|byte| match byte {
-            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
-            0..0x20 => 6,
-            _ => 1,
-        })
-        .sum::<usize>()
-        + 2
-}
-
 /// What a device pane asks of its device. The window's selected device
 /// answers in the app; a test answers from a fixture, which is how a test
 /// shows that a device pane asks this computer for nothing.
@@ -74,28 +57,7 @@ impl DeviceFiles for SelectedDevice {
     }
 
     fn save(&self, request: FileWriteRequest) -> Result<FileWriteOutcome, FileSaveFailure> {
-        use crate::device_service::{Operation, Reply};
-        let known = |message: String| FileSaveFailure {
-            message,
-            outcome_unknown: false,
-        };
-        let request = serde_json::to_string(&RepositoryRequest::WriteFile(request))
-            .map_err(|error| known(error.to_string()))?;
-        let Reply::Repository(encoded) =
-            crate::device_service::request_editor_save(Operation::Repository(request))?
-        else {
-            return Err(FileSaveFailure {
-                message: "The device answered the save with something else.".into(),
-                outcome_unknown: true,
-            });
-        };
-        serde_json::from_str::<RepositoryReply>(&encoded)
-            .map_err(|error| error.to_string())
-            .and_then(RepositoryReply::into_file_written)
-            .map_err(|error| FileSaveFailure {
-                message: format!("The device's answer to the save could not be read: {error}"),
-                outcome_unknown: true,
-            })
+        crate::device_service::request_editor_save(request)
     }
 }
 
@@ -549,15 +511,6 @@ pub(super) fn save(device: &dyn DeviceFiles, save: DeviceSave) -> DeviceSaved {
         earlier: EarlierSaves::Pending,
     };
     let name = file_name(&save.destination);
-    let paths = [&save.worktree, &save.destination]
-        .into_iter()
-        .map(|path| json_string_len(&path.to_string_lossy()))
-        .sum::<usize>();
-    if json_string_len(&save.text) + paths + 1024 > MAX_SAVE_REQUEST_BYTES {
-        return rejected(format!(
-            "{name} is too large to save to the device from here. Edit it in a terminal on the device."
-        ));
-    }
 
     let own = |hash: &blake3::Hash| save.unconfirmed.iter().any(|(_, text)| text == hash);
     let may_land_at = |revision: FileRevision| {
