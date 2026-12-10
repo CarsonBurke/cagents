@@ -13469,6 +13469,66 @@ mod app_tests {
     }
 
     #[test]
+    fn refocus_replaces_recent_verified_quota_with_a_newer_cached_sign_out() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut app = context_inspector_test_app(false);
+            app.account_ui.set_registry(Registry::default());
+            app.refresh_ui.focused = false;
+            let id = Account::system(provider).id();
+            let now = now_ms();
+            let verified_at = now - 6 * 60_000;
+            let mut usage = UsageSnapshot::state(UsageStatus::Ok, "", verified_at);
+            usage.windows.push(account::UsageWindow {
+                key: "session".into(),
+                label: "Session".into(),
+                kind: account::WindowKind::Session,
+                used: 0.5,
+                resets_at: None,
+                span_secs: None,
+                binding: false,
+            });
+            let state = app.account_ui.account_mut(&id).unwrap();
+            state.probe.restore(
+                true,
+                Some(Entry {
+                    identity: Some(Identity {
+                        email: Some("known@example.invalid".into()),
+                        ..Identity::default()
+                    }),
+                    snapshot: usage,
+                    inventory_observed_at: Some(verified_at),
+                }),
+                now,
+            );
+            assert!(state.probe.has_fresh_cached_usage(now));
+
+            app.refresh_ui.focused = true;
+            drop(app.accounts_focus_changed(true, true));
+            drop(app.update_account_ui(Action::Located {
+                generation: app.account_ui.discovery_generation,
+                owners: app.account_ui.discovery_owners(),
+                restored: vec![Restored {
+                    id: id.clone(),
+                    present: true,
+                    entry: Some(Entry {
+                        identity: None,
+                        snapshot: UsageSnapshot::state(UsageStatus::NeedsLogin, "", now),
+                        inventory_observed_at: Some(now),
+                    }),
+                }],
+                installed: BTreeMap::from([(provider, true)]),
+            }));
+
+            let state = app.account_ui.account(&id).unwrap();
+            let reading = state.probe.snapshot().unwrap();
+            assert_eq!(reading.status, UsageStatus::NeedsLogin);
+            assert_eq!(reading.observed_at, now);
+            assert!(reading.windows.is_empty());
+            assert!(!state.probe.has_fresh_cached_usage(now));
+        }
+    }
+
+    #[test]
     fn a_fresh_restored_inventory_waits_for_its_schedule() {
         for provider in [Provider::Claude, Provider::Codex] {
             let mut app = context_inspector_test_app(false);

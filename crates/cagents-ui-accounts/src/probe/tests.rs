@@ -141,6 +141,61 @@ fn unidentified_cached_usage_does_not_satisfy_refocus() {
     assert!(!owner.has_fresh_cached_usage(next));
 }
 
+#[test]
+fn newer_unidentified_cached_quota_invalidates_verified_usage() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut owner = ProbeOwner::new(Account::system(provider));
+        let verified_at = NOW - 6 * 60_000;
+        owner.restore(
+            true,
+            Some(Entry {
+                identity: Some(Identity {
+                    email: Some("known@example.invalid".into()),
+                    ..Identity::default()
+                }),
+                snapshot: ok(verified_at),
+                inventory_observed_at: Some(verified_at),
+            }),
+            NOW,
+        );
+        let unidentified = |at| Entry {
+            identity: None,
+            snapshot: UsageSnapshot::state(UsageStatus::Limited, "", at),
+            inventory_observed_at: Some(at),
+        };
+        owner.restore(true, Some(unidentified(verified_at)), NOW);
+        assert!(owner.has_fresh_cached_usage(NOW));
+
+        owner.restore(true, Some(unidentified(NOW - 1)), NOW);
+        let current = owner.snapshot().unwrap();
+        assert_eq!(current.observed_at, verified_at);
+        assert_eq!(current.status, UsageStatus::Ok);
+        assert!(!owner.has_fresh_cached_usage(NOW));
+        assert!(request(&mut owner, Trigger::Focus, NOW).force());
+    }
+}
+
+#[test]
+fn unidentified_cached_quota_cannot_supply_the_first_reading_for_a_known_login() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let identity = Identity {
+        email: Some("known@example.invalid".into()),
+        ..Identity::default()
+    };
+    owner.registered_login(Some(identity.clone()), None, NOW);
+    owner.restore(
+        true,
+        Some(Entry {
+            identity: None,
+            snapshot: ok(NOW - 1),
+            inventory_observed_at: Some(NOW - 1),
+        }),
+        NOW,
+    );
+    assert!(owner.snapshot().is_none());
+    assert_eq!(owner.identity(), Some(&identity));
+}
+
 fn applied(owner: &mut ProbeOwner, reply: Reply, now: Millis) -> Effects {
     let Some(Completion::Applied(effects)) =
         owner.complete(reply, Some(true), LoginWatch::NoTerminal, now)

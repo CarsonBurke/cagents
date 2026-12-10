@@ -213,12 +213,14 @@ impl ProbeOwner {
         let at = snapshot.observed_at;
         let codex = self.account().provider == Provider::Codex;
         let verified = may_act_for(identity.as_ref(), identity.as_ref());
+        let unidentified_for_known_login =
+            !verified && may_act_for(self.identity(), self.identity());
         // Discovery cannot finish a sign-in or cross a login change.
         if at > now.saturating_add(schedule::CLOCK_SLACK)
             || self.profile_pending
             || self.schedule.awaiting_login(now)
             || codex && self.usage.codex_login_changed_after(at, now)
-            || may_act_for(self.identity(), self.identity()) && !verified
+            || unidentified_for_known_login && self.snapshot().is_none()
         {
             return;
         }
@@ -226,8 +228,6 @@ impl ProbeOwner {
             // A shared read cannot settle inventory invalidated by a local
             // reset, login or plan change.
             if self.inventory_invalidated
-                || inventory_observed_at != Some(at)
-                || !snapshot.codex_partial_observations.matches_inventory(at)
                 || current.observed_at == at
                 || observed_after(current.observed_at, at, now)
                 || self
@@ -240,10 +240,22 @@ impl ProbeOwner {
                 || self
                     .full_observed_at
                     .is_some_and(|known| observed_after(known, at, now))
+            {
+                return;
+            }
+            let complete = inventory_observed_at == Some(at)
+                && snapshot.codex_partial_observations.matches_inventory(at);
+            let unidentified = unidentified_for_known_login
                 || codex
                     && codex::has_unidentified_usage(&snapshot, identity.as_ref())
-                    && codex::verified_login_mode(Some(current), self.identity()).is_some()
-            {
+                    && codex::verified_login_mode(Some(current), self.identity()).is_some();
+            // A newer sign-out carries no quota. Other unidentified readings
+            // require a fresh probe before attributing usage to this login.
+            if unidentified && (snapshot.status != UsageStatus::NeedsLogin || !complete) {
+                self.invalidate_inventory();
+                return;
+            }
+            if !complete {
                 return;
             }
             if same_usage_login(identity.as_ref(), self.identity()) {
