@@ -331,6 +331,9 @@ fn a_devices_graphql_limit_leaves_rest_and_git_available() {
                     ReviewOperation::MergeBase { .. } => {
                         Ok(ReviewAnswer::MergeBase(merge_base.clone()))
                     }
+                    ReviewOperation::AddSingleThread { .. } => {
+                        Ok(ReviewAnswer::Done(ReviewMutationOutcome::Applied(())))
+                    }
                     ReviewOperation::MatchRemote(_) => {
                         Ok(ReviewAnswer::MatchedRemote(Some("origin".into())))
                     }
@@ -351,6 +354,20 @@ fn a_devices_graphql_limit_leaves_rest_and_git_available() {
             .unwrap(),
         merge_base
     );
+    assert!(matches!(
+        device.add_single_review_thread(
+            &key,
+            &"c".repeat(40),
+            &AddReviewThreadRequest {
+                review_id: "pending".into(),
+                path: "example.rs".into(),
+                subject: cagents::github::ReviewThreadSubject::File,
+                body: "Please clarify this behavior.".into(),
+            },
+            &cancellation,
+        ),
+        Ok(ReviewMutationOutcome::Applied(()))
+    ));
     assert!(matches!(
         device.ask(
             Path::new("/srv/demo"),

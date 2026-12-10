@@ -103,7 +103,10 @@ impl DeviceReview {
         }
         let budget = match &operation {
             ReviewOperation::MatchRemote(_) => None,
-            ReviewOperation::MergeBase { key, .. } => Some((key.repository.authority(), "core")),
+            ReviewOperation::MergeBase { key, .. }
+            | ReviewOperation::AddSingleThread { key, .. } => {
+                Some((key.repository.authority(), "core"))
+            }
             operation => operation
                 .repository()
                 .map(|repository| (repository.authority(), "graphql")),
