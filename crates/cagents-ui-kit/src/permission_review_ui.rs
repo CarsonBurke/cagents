@@ -490,7 +490,7 @@ fn decision_row<'a>(
         caption.push_str(&decision.reason);
     }
     let calendar = crate::ui_controls::Calendar::at_unix_ms(now_ms);
-    let at = crate::ui_controls::timestamp_ms(decision.at_ms);
+    let at = crate::ui_controls::recorded_ms(decision.at_ms);
     let mut row = crate::ui_controls::list_row(
         None,
         format!("{} · {}", decision.outcome.label(), decision.asked()),
@@ -498,7 +498,7 @@ fn decision_row<'a>(
     .caption(caption);
     if let Some(at) = at {
         row = row.trailing(
-            crate::design::caption(calendar.recent(at).text)
+            crate::design::caption(calendar.compact(at).text)
                 .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
         );
     }

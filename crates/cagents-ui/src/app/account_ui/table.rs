@@ -1489,7 +1489,7 @@ fn row<'a>(
                     .usage()
                     .snapshot
                     .as_ref()
-                    .and_then(|snapshot| crate::ui_controls::timestamp_ms(snapshot.observed_at))
+                    .and_then(|snapshot| crate::ui_controls::recorded_ms(snapshot.observed_at))
                     .map_or_else(dash, |observed| {
                         let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
                         let text = design::caption(calendar.compact(observed).text)

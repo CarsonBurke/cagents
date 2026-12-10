@@ -1524,7 +1524,7 @@ impl State {
             History::Read(runs) => widget::column::with_children(
                 runs.iter()
                     .map(|run| {
-                        let at = crate::ui_controls::timestamp_ms(run.accepted_ms);
+                        let at = crate::ui_controls::recorded_ms(run.accepted_ms);
                         let when =
                             at.map_or_else(|| "Unknown time".into(), |at| calendar.recent(at).text);
                         let mut line = format!("{when} · {}", run_state(run.state));

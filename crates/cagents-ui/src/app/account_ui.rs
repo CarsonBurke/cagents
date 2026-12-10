@@ -2462,7 +2462,7 @@ fn chip_with_window(
                 .filter(|reset| *reset > now_seconds)
                 .map(|reset| account::format_remaining(reset - now_seconds));
             let as_of = stale
-                .then(|| crate::ui_controls::timestamp_ms(snapshot.window_observed_at(window)))
+                .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
                 .flatten()
                 .map(|observed| {
                     format!(
@@ -2722,7 +2722,7 @@ fn account_gauge(
         let observed_at = lead.map_or(snapshot.observed_at, |window| {
             snapshot.window_observed_at(window)
         });
-        if let Some(observed_at) = crate::ui_controls::timestamp_ms(observed_at) {
+        if let Some(observed_at) = crate::ui_controls::recorded_ms(observed_at) {
             notes.push((
                 format!(
                     "Updated {}",
@@ -7887,7 +7887,7 @@ impl Cagents {
         }
         let mut footer: Vec<Element<'a, Message>> = Vec::new();
         if let Some(snapshot) = &account.usage().snapshot {
-            let ago = crate::ui_controls::timestamp_ms(snapshot.observed_at).map_or_else(
+            let ago = crate::ui_controls::recorded_ms(snapshot.observed_at).map_or_else(
                 || "at an unknown time".to_owned(),
                 |at| {
                     crate::ui_controls::Calendar::at_unix_ms(now)

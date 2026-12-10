@@ -3598,7 +3598,7 @@ fn moment(calendar: &Calendar, milliseconds: u64) -> String {
 
 /// When a past `milliseconds` was, as `5 min ago` or `Yesterday at 08:30`.
 fn ago(calendar: &Calendar, milliseconds: u64) -> String {
-    crate::ui_controls::timestamp_ms(milliseconds)
+    crate::ui_controls::recorded_ms(milliseconds)
         .map_or_else(|| "Unavailable time".into(), |at| calendar.recent(at).text)
 }
 
