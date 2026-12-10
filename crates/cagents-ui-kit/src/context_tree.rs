@@ -79,10 +79,13 @@ impl<Message, Key: Clone + PartialEq + 'static> Widget<Message, Theme, Renderer>
                 .position(|(kept, _)| *kept == self.key)
                 .map(|index| state.kept.remove(index).1)
                 .filter(|kept| kept.tag == tag);
-            let left = std::mem::replace(
+            let mut left = std::mem::replace(
                 &mut tree.children[0],
                 restored.unwrap_or_else(|| Tree::new(&self.content)),
             );
+            // Iced takes named states out before diffing; one set aside here
+            // would otherwise come back without them.
+            crate::workspace_widget::reclaim_named_states(&mut left);
             let shown = std::mem::replace(&mut state.shown, self.key.clone());
             if state.kept.len() == KEPT {
                 state.kept.remove(0);

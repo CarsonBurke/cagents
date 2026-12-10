@@ -1170,9 +1170,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         }
         let selecting = state.anchor.is_some();
         if selecting || std::mem::take(&mut state.reset) {
-            // A reset with nothing selected, as on opening a chat or
-            // switching between a subagent and its parent, only clears what
-            // the mounted rows highlight and marks them managed. It needs no
+            // A reset with nothing selected, as on opening a chat or showing
+            // a subagent whose tree was not kept, only clears what the
+            // mounted rows highlight and marks them managed. It needs no
             // catalog, which for a long answer is its whole document (#7496).
             let mut read = Read::with_catalog(
                 None,

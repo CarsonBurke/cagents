@@ -1768,6 +1768,90 @@ fn actual_native_wheel_survives_tree_drop_before_the_next_layout() {
     assert_eq!(observations.borrow()[&None].offset_from_top(), expected);
 }
 
+/// A pane keeps each context's tree across a switch (#7496), so the tree
+/// shown after one is that context's own, scrolled where it was left. Neither
+/// the switch nor the way back may save one context's position as the
+/// other's.
+#[test]
+fn contexts_shown_again_with_their_kept_trees_keep_their_own_positions() {
+    let renderer = crate::app::tests::headless_renderer();
+    let target = Target {
+        card: CardId::new(),
+        generation: 3,
+    };
+    let memory = Memory::default();
+    let make = |context: Option<&'static str>| {
+        crate::context_tree::keep(
+            context,
+            Observed {
+                subagent: context,
+                items: ["first", "middle", "last"]
+                    .into_iter()
+                    .map(|id| (item_id(id), id))
+                    .collect(),
+                memory: memory.clone(),
+                ..Observed::new(target)
+            }
+            .view(widget::column::with_children(
+                ["first", "middle", "last"]
+                    .into_iter()
+                    .map(|id| item(id, widget::Space::new().height(500).width(Length::Fill)))
+                    .collect::<Vec<_>>(),
+            )),
+        )
+    };
+    let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
+    let mut element = make(None);
+    let mut tree = Tree::new(&element);
+    for (context, bottom) in [(None, 500.0), (Some("child"), 300.0)] {
+        element = make(context);
+        tree.diff(element.as_widget_mut());
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        operated(&mut element, &mut tree, &node, &renderer, SetBottom(bottom));
+        element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+    }
+    let saved = |context: Option<&str>| {
+        memory
+            .0
+            .borrow()
+            .contexts
+            .iter()
+            .find(|c| c.subagent.as_deref() == context)
+            .unwrap()
+            .top
+    };
+    for context in [None, Some("child"), None, Some("child"), None] {
+        element = make(context);
+        tree.diff(element.as_widget_mut());
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let shown = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            ReadTop::default(),
+        );
+        let expected = if context.is_none() { 600.0 } else { 800.0 };
+        assert_eq!(
+            shown.0,
+            Some(expected),
+            "{context:?} is shown where it was left"
+        );
+        assert_eq!(saved(None), Some(600.0), "after showing {context:?}");
+        assert_eq!(
+            saved(Some("child")),
+            Some(800.0),
+            "after showing {context:?}"
+        );
+    }
+}
+
 #[test]
 fn pending_child_switch_and_current_find_preserve_their_own_native_reader_context() {
     let renderer = crate::app::tests::headless_renderer();

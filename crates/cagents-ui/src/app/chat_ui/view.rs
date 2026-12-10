@@ -4886,7 +4886,7 @@ impl Runtime {
             // Switching to a subagent and back puts the transcript's own
             // tree back instead of rebuilding every row of it (#7496).
             crate::ui_memory::gate(crate::context_tree::keep(
-                self.selected_subagent.clone(),
+                (target, self.selected_subagent.clone()),
                 selection::transcript_virtualized(
                     scroll::transcript_observed_with_aliases(
                         transcript,
