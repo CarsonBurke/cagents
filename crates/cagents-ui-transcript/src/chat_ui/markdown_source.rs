@@ -214,11 +214,15 @@ impl Source {
     /// Release potentially large unfinished lines without discarding rendered
     /// Markdown. Preserve whether finalization still owes the parser bytes.
     pub fn suspend(&mut self) {
-        *self = Self {
+        *self = self.presentation();
+    }
+
+    pub fn presentation(&self) -> Self {
+        Self {
             provisional: self.provisional,
             suspended: true,
             ..Self::default()
-        };
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]

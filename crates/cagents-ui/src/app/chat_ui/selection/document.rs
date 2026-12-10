@@ -223,8 +223,13 @@ impl Builder {
         self.read
             .custom(None, Rectangle::default(), &mut boundary::Exit);
     }
-    pub fn markdown(&mut self, item: &str, path: &[u32], items: &[markdown::Item]) {
-        for (index, node) in items.iter().enumerate() {
+    pub fn markdown<'a>(
+        &mut self,
+        item: &str,
+        path: &[u32],
+        items: impl IntoIterator<Item = &'a markdown::Item>,
+    ) {
+        for (index, node) in items.into_iter().enumerate() {
             let mut key = path.to_vec();
             key.push(index as u32);
             match node {

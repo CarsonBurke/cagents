@@ -56,7 +56,7 @@ pub(super) fn view(
     if cached.placeholder {
         return widget::text::caption("Loading message…").into();
     }
-    renderer(cached, target, find).items(cached.markdown.items(), settings)
+    renderer(cached, target, find).items(cached.markdown.iter(), settings)
 }
 
 /// The path an item's own Markdown is drawn from, which its logical
@@ -139,7 +139,7 @@ pub(super) fn content_view(
         dark: cosmic::theme::is_dark(),
         find: find.map(|_| find_navigation::render_revision(target)),
     }
-    .items(content.items(), settings)
+    .items(content.iter(), settings)
 }
 
 #[cfg(test)]
@@ -149,7 +149,7 @@ pub(super) fn items_for_test(
     target: Target,
 ) -> Element<'static, Message> {
     renderer_for_test(cached, items, target).items(
-        items,
+        items.iter(),
         design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT),
     )
 }
@@ -309,7 +309,7 @@ impl Renderer {
         let prose_document::Node::Items(items) = self.node() else {
             unreachable!("items path")
         };
-        self.items(items, settings)
+        self.items(items.iter(), settings)
     }
     fn logical(&self, _text: Arc<str>, start: usize) -> selectable_prose::Logical {
         self.logical_identity(start)
@@ -320,15 +320,14 @@ impl Renderer {
             start,
         }
     }
-    fn items(
+    fn items<'a>(
         &self,
-        items: &[markdown::Item],
+        items: impl ExactSizeIterator<Item = &'a markdown::Item>,
         settings: markdown::Settings,
     ) -> Element<'static, Message> {
         if items.len() <= 4 && self.stats().inline() {
             return widget::column::with_children(
                 items
-                    .iter()
                     .enumerate()
                     .map(|(index, item)| self.child(index as u32).item(item, index, settings))
                     .collect::<Vec<_>>(),
@@ -359,7 +358,6 @@ impl Renderer {
         let mut path = self.path.clone();
         path.push(0);
         let rows = items
-            .iter()
             .enumerate()
             .map(|(index, item)| {
                 use std::hash::{Hash, Hasher};
@@ -434,12 +432,13 @@ impl Renderer {
                 ..
             } => self.code_block(settings, language.as_deref(), code, source, reader_source),
             Item::List { start, bullets } => self.list(settings, *start, bullets),
-            Item::Quote(items) => {
-                iced::widget::row![iced::widget::rule::vertical(4), self.items(items, settings),]
-                    .height(Length::Shrink)
-                    .spacing(settings.spacing.0)
-                    .into()
-            }
+            Item::Quote(items) => iced::widget::row![
+                iced::widget::rule::vertical(4),
+                self.items(items.iter(), settings),
+            ]
+            .height(Length::Shrink)
+            .spacing(settings.spacing.0)
+            .into(),
             Item::Rule => iced::widget::rule::horizontal(2).into(),
             Item::Table { columns, rows } => self.table(settings, columns, rows),
             Item::Image {
@@ -565,7 +564,7 @@ impl Renderer {
                             iced::widget::row![
                                 marker,
                                 selection::wrap(
-                                    renderer.items(items, nested),
+                                    renderer.items(items.iter(), nested),
                                     selection::Kind::ListItem(prefix)
                                 )
                             ]

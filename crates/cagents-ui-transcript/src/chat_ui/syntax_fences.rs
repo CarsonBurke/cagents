@@ -442,31 +442,60 @@ pub use cagents_ui_kit::code_fence::fence_language;
 
 /// Immutable highlights for one appearance, shared by retained rows.
 #[derive(Clone)]
-pub struct Palette(Arc<HashMap<u64, Highlight>>);
+pub struct Palette(PaletteBlocks);
+
+#[derive(Clone)]
+enum PaletteBlocks {
+    Inline(Arc<HashMap<u64, Highlight>>),
+    Published(Arc<PublishedBlocks>, bool),
+}
+
+type PublishedBlocks = imbl::HashMap<u64, Arc<CodeBlock>>;
 
 impl Palette {
+    fn lookup(&self, key: u64) -> Option<&Highlight> {
+        match &self.0 {
+            PaletteBlocks::Inline(blocks) => blocks.get(&key),
+            PaletteBlocks::Published(blocks, dark) => Some(blocks.get(&key)?.highlight(*dark)),
+        }
+    }
+
     pub fn get(&self, language: Option<&str>, code: &str) -> Option<&Highlight> {
         if code.len() > MAX_BYTES {
             return None;
         }
-        self.0.get(&fence_key(language, code))
+        self.lookup(fence_key(language, code))
     }
 
     /// The [fingerprint](Highlight::fingerprint) of the fence whose
     /// [key](fence_key) is `fence`, or `None` when it is drawn plain.
     pub fn fingerprint(&self, fence: u64) -> Option<u64> {
-        self.0.get(&fence).map(Highlight::fingerprint)
+        self.lookup(fence).map(Highlight::fingerprint)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (PaletteBlocks::Inline(a), PaletteBlocks::Inline(b)) => Arc::ptr_eq(a, b),
+            (PaletteBlocks::Published(a, dark), PaletteBlocks::Published(b, other_dark)) => {
+                dark == other_dark && Arc::ptr_eq(a, b)
+            }
+            _ => false,
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn watch(&self) -> impl Fn() -> bool + use<> {
-        let weak = Arc::downgrade(&self.0);
-        move || weak.strong_count() > 0
+    pub fn watch(&self) -> Box<dyn Fn() -> bool> {
+        match &self.0 {
+            PaletteBlocks::Inline(blocks) => {
+                let weak = Arc::downgrade(blocks);
+                Box::new(move || weak.strong_count() > 0)
+            }
+            PaletteBlocks::Published(blocks, _) => {
+                let weak = Arc::downgrade(blocks);
+                Box::new(move || weak.strong_count() > 0)
+            }
+        }
     }
 }
 
@@ -476,12 +505,23 @@ pub struct Fences {
     blocks: HashMap<u64, CodeBlock>,
     /// Only the final admitted inline fence can be continued on the next update.
     open: Option<u64>,
-    palettes: Option<[Palette; 2]>,
+    published: Option<Arc<PublishedBlocks>>,
 }
 
 /// The worker retains only finished blocks between publications.
 #[derive(Default)]
-pub struct WorkerFences(Fences);
+pub struct WorkerFences {
+    blocks: Arc<PublishedBlocks>,
+    index: Option<FenceIndex>,
+}
+
+#[derive(Default)]
+struct FenceIndex {
+    items: usize,
+    // Only positions that contain admitted fences need entries.
+    keys_by_item: Vec<(usize, Vec<u64>)>,
+    occurrences: HashMap<u64, usize>,
+}
 
 impl WorkerFences {
     pub fn prepare<'a>(
@@ -490,25 +530,128 @@ impl WorkerFences {
         theme: EditorSyntaxTheme,
         cancelled: &AtomicBool,
     ) -> Work {
-        self.0.refresh(items, theme, Policy::Worker, || {
+        self.refresh(0, items, theme, cancelled)
+    }
+
+    /// Update from an exact unchanged prefix and the new items after it.
+    /// The previous state must describe the same prefix in the same theme.
+    pub fn prepare_publication<'a>(
+        &mut self,
+        unchanged: usize,
+        total: usize,
+        changed: impl IntoIterator<Item = &'a markdown::Item>,
+        theme: EditorSyntaxTheme,
+        cancelled: &AtomicBool,
+    ) -> Work {
+        let work = self.refresh(unchanged, changed, theme, cancelled);
+        debug_assert!(
             cancelled.load(Ordering::Relaxed)
-        })
+                || self
+                    .index
+                    .as_ref()
+                    .is_some_and(|index| index.items == total)
+        );
+        work
+    }
+
+    fn refresh<'a>(
+        &mut self,
+        unchanged: usize,
+        items: impl IntoIterator<Item = &'a markdown::Item>,
+        theme: EditorSyntaxTheme,
+        cancelled: &AtomicBool,
+    ) -> Work {
+        // Reusing a published map seeds the drawing cache without asserting
+        // that its block positions belong to this parser.
+        let seed = self
+            .index
+            .is_none()
+            .then(|| std::mem::take(&mut self.blocks));
+        let index = self.index.get_or_insert_with(FenceIndex::default);
+        debug_assert!(unchanged <= index.items);
+        index.items = unchanged;
+        let mut removed = Vec::new();
+        let boundary = index
+            .keys_by_item
+            .partition_point(|(item, _)| *item < unchanged);
+        for (_, keys) in index.keys_by_item.drain(boundary..) {
+            for key in keys {
+                let count = index.occurrences.get_mut(&key).expect("indexed fence");
+                *count -= 1;
+                if *count == 0 {
+                    removed.push(key);
+                }
+            }
+        }
+        let mut work = Work::default();
+        // A worker's blocks drop their grammar state immediately. Keep one
+        // lazy job owner so adjacent fences can still share it.
+        let mut syntax_job = None;
+        for item in items {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut keys = Vec::new();
+            for_each_fence([item], &mut |language, code| {
+                if cancelled.load(Ordering::Relaxed) || code.len() > MAX_BYTES {
+                    return;
+                }
+                let key = fence_key(language, code);
+                keys.push(key);
+                let count = index.occurrences.entry(key).or_default();
+                *count += 1;
+                if *count != 1 || self.blocks.contains_key(&key) {
+                    return;
+                }
+                let block = seed
+                    .as_ref()
+                    .and_then(|blocks| blocks.get(&key))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let language = language.and_then(fence_language);
+                        if language.is_some() {
+                            syntax_job.get_or_insert_with(crate::diff_view::syntax_lease);
+                        }
+                        work.prepared(code.len());
+                        Arc::new(CodeBlock::new(language, code, theme))
+                    });
+                Arc::make_mut(&mut self.blocks).insert(key, block);
+            });
+            if !keys.is_empty() {
+                index.keys_by_item.push((index.items, keys));
+            }
+            index.items += 1;
+        }
+        // Reopening a suffix may leave some of its earlier keys in the new
+        // suffix. Keep their blocks, and any still used by the prefix.
+        for key in removed {
+            if index.occurrences.get(&key) == Some(&0) {
+                index.occurrences.remove(&key);
+                Arc::make_mut(&mut self.blocks).remove(&key);
+            }
+        }
+        work
     }
 
     /// Share settled highlights while the canonical state stays on the worker.
     pub fn snapshot(&self) -> Self {
-        self.0.reusable()
+        Self {
+            blocks: self.blocks.clone(),
+            index: None,
+        }
     }
 
     /// Transfer the settled blocks once the worker has finished with them.
-    pub fn publish(mut self) -> Fences {
-        self.0.prepare_palettes();
-        self.0
+    pub fn publish(self) -> Fences {
+        Fences {
+            published: Some(self.blocks),
+            ..Fences::default()
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.blocks.is_empty()
     }
 }
 
@@ -516,11 +659,6 @@ impl WorkerFences {
 pub enum InlineEdit {
     Update,
     Recolour,
-}
-
-enum Policy {
-    Inline { continuing: bool },
-    Worker,
 }
 
 #[derive(Default)]
@@ -547,45 +685,48 @@ impl Work {
 impl Fences {
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty()
+            && self
+                .published
+                .as_ref()
+                .is_none_or(|blocks| blocks.is_empty())
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.blocks.values().map(CodeBlock::retained_bytes).sum()
+        if let Some(blocks) = &self.published {
+            blocks.values().map(|block| block.retained_bytes()).sum()
+        } else {
+            self.blocks.values().map(CodeBlock::retained_bytes).sum()
+        }
     }
 
     pub fn palette(&self, dark: bool) -> Palette {
-        self.palettes.as_ref().map_or_else(
-            || self.make_palette(dark),
-            |palettes| palettes[usize::from(dark)].clone(),
-        )
-    }
-
-    /// Build both maps off the UI thread before giving a worker result to the view.
-    fn prepare_palettes(&mut self) {
-        self.palettes = Some([self.make_palette(false), self.make_palette(true)]);
-    }
-
-    fn make_palette(&self, dark: bool) -> Palette {
-        Palette(Arc::new(
+        if let Some(blocks) = &self.published {
+            return Palette(PaletteBlocks::Published(blocks.clone(), dark));
+        }
+        Palette(PaletteBlocks::Inline(Arc::new(
             self.blocks
                 .iter()
                 .map(|(key, block)| (*key, block.highlight(dark).clone()))
                 .collect(),
-        ))
+        )))
     }
 
     /// Seed another worker from settled highlights. A last candidate is
     /// excluded even if the same text also occurred in an earlier fence.
     pub fn reusable(&self) -> WorkerFences {
-        WorkerFences(Self {
-            blocks: self
-                .blocks
-                .iter()
-                .filter(|(key, block)| Some(**key) != self.open && block.is_settled())
-                .map(|(key, block)| (*key, block.settled_clone()))
-                .collect(),
-            ..Self::default()
-        })
+        let blocks = self.published.clone().unwrap_or_else(|| {
+            Arc::new(
+                self.blocks
+                    .iter()
+                    .filter(|(key, block)| Some(**key) != self.open && block.is_settled())
+                    .map(|(key, block)| (*key, Arc::new(block.settled_clone())))
+                    .collect(),
+            )
+        });
+        WorkerFences {
+            blocks,
+            index: None,
+        }
     }
 
     /// Keep the drawing and release the state used to append to it.
@@ -601,36 +742,21 @@ impl Fences {
         theme: EditorSyntaxTheme,
         edit: InlineEdit,
     ) {
+        let mut published = self.published.take();
         let continuing = match edit {
             InlineEdit::Update => true,
             InlineEdit::Recolour => {
                 let continuing = self.open.take().is_some();
                 self.blocks.clear();
+                published = None;
                 continuing
             }
         };
-        self.refresh(items, theme, Policy::Inline { continuing }, || false);
-    }
-
-    fn refresh<'a>(
-        &mut self,
-        items: impl IntoIterator<Item = &'a markdown::Item>,
-        theme: EditorSyntaxTheme,
-        policy: Policy,
-        cancelled: impl Fn() -> bool,
-    ) -> Work {
-        let inline = matches!(policy, Policy::Inline { .. });
-        let continuing = matches!(policy, Policy::Inline { continuing: true });
-        self.palettes = None;
-        let mut work = Work::default();
         let mut previous = std::mem::take(&mut self.blocks);
         let mut open = self.open.take();
         let mut last = None;
-        // A worker's settled blocks drop their grammar state immediately.
-        // Keep one lazy job owner so adjacent fences can still share it.
-        let mut syntax_job = None;
         for_each_fence(items, &mut |language, code| {
-            if cancelled() || code.len() > MAX_BYTES {
+            if code.len() > MAX_BYTES {
                 return;
             }
             let key = fence_key(language, code);
@@ -639,6 +765,7 @@ impl Fences {
                 let language = language.and_then(fence_language);
                 previous
                     .remove(&key)
+                    .or_else(|| Some(published.as_ref()?.get(&key)?.settled_clone()))
                     .or_else(|| {
                         if !continuing {
                             return None;
@@ -646,28 +773,15 @@ impl Fences {
                         let mut block = previous.remove(&open.take()?)?;
                         block.extend(language, code).then_some(block)
                     })
-                    .unwrap_or_else(|| {
-                        work.prepared(code.len());
-                        if inline {
-                            CodeBlock::open(language, code, theme)
-                        } else {
-                            if language.is_some() {
-                                syntax_job.get_or_insert_with(crate::diff_view::syntax_lease);
-                            }
-                            CodeBlock::new(language, code, theme)
-                        }
-                    })
+                    .unwrap_or_else(|| CodeBlock::open(language, code, theme))
             });
         });
-        if inline {
-            self.open = if continuing { last } else { None };
-            for (key, block) in &mut self.blocks {
-                if Some(*key) != self.open {
-                    block.settle();
-                }
+        self.open = if continuing { last } else { None };
+        for (key, block) in &mut self.blocks {
+            if Some(*key) != self.open {
+                block.settle();
             }
         }
-        work
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -675,12 +789,18 @@ impl Fences {
         if code.len() > MAX_BYTES {
             return None;
         }
-        self.blocks.get(&fence_key(language, code))
+        let key = fence_key(language, code);
+        if let Some(blocks) = &self.published {
+            return blocks.get(&key).map(Arc::as_ref);
+        }
+        self.blocks.get(&key)
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn len(&self) -> usize {
-        self.blocks.len()
+        self.published
+            .as_ref()
+            .map_or_else(|| self.blocks.len(), |blocks| blocks.len())
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -760,7 +880,8 @@ mod tests {
         assert!(
             fixed.ptr_eq(
                 cache
-                    .0
+                    .snapshot()
+                    .publish()
                     .block(Some("rust,ignore"), FIXED)
                     .unwrap()
                     .highlight(true)
@@ -776,22 +897,66 @@ mod tests {
             cache.prepare(replaced.items(), THEME, &cancelled).counts(),
             (1, REPLACEMENT.len())
         );
-        assert!(cache.0.block(Some("rust"), ORIGINAL).is_none());
+        let updated = cache.snapshot().publish();
+        assert!(updated.block(Some("rust"), ORIGINAL).is_none());
         assert!(
             fixed.ptr_eq(
-                cache
-                    .0
+                updated
                     .block(Some("rust,ignore"), FIXED)
                     .unwrap()
                     .highlight(true)
             )
         );
         assert_draws(
-            cache.0.block(Some("rust"), REPLACEMENT).unwrap(),
+            updated.block(Some("rust"), REPLACEMENT).unwrap(),
             REPLACEMENT,
             &reference(Some("rust"), REPLACEMENT, THEME),
             "replacement",
         );
+    }
+
+    #[test]
+    fn growing_publications_keep_duplicate_prefix_fences_and_retire_replaced_keys() {
+        const THEME: EditorSyntaxTheme = EditorSyntaxTheme::Auto;
+        const FIXED: &str = "let stable = 1;\n";
+        const OLD: &str = "let removed = 2;\n";
+        const NEW: &str = "let added = 3;\n";
+        let cancelled = AtomicBool::new(false);
+        let first = markdown::Content::parse(&format!(
+            "```rust\n{FIXED}```\n\n> ```rust\n> {FIXED}> ```\n\n```rust\n{OLD}```\n"
+        ));
+        assert_eq!(first.items().len(), 3);
+        let mut cache = WorkerFences::default();
+        let cold = cache.prepare_publication(0, 3, first.items(), THEME, &cancelled);
+        assert_eq!(cold.counts(), (2, FIXED.len() + OLD.len()));
+        let before = cache.snapshot().publish().palette(true);
+
+        let replacement = markdown::Content::parse(&format!("```rust\n{NEW}```\n"));
+        let grown = cache.prepare_publication(1, 2, replacement.items(), THEME, &cancelled);
+        assert_eq!(grown.counts(), (1, NEW.len()));
+        let after = cache.snapshot().publish().palette(true);
+        assert!(after.get(Some("rust"), OLD).is_none());
+        assert!(after.get(Some("rust"), NEW).is_some());
+        assert!(before.get(Some("rust"), OLD).is_some());
+        assert!(before.get(Some("rust"), NEW).is_none());
+        assert!(
+            before
+                .get(Some("rust"), FIXED)
+                .unwrap()
+                .ptr_eq(after.get(Some("rust"), FIXED).unwrap())
+        );
+
+        let prose = markdown::Content::parse("More prose.");
+        let edited = cache.prepare_publication(2, 3, prose.items(), THEME, &cancelled);
+        assert_eq!(edited.counts(), (0, 0));
+        assert!(after.ptr_eq(&cache.snapshot().publish().palette(true)));
+
+        let truncated = cache.prepare_publication(1, 1, [], THEME, &cancelled);
+        assert_eq!(truncated.counts(), (0, 0));
+        let final_fences = cache.publish();
+        assert_eq!(final_fences.len(), 1);
+        assert!(final_fences.block(Some("rust"), FIXED).is_some());
+        assert!(final_fences.block(Some("rust"), NEW).is_none());
     }
 
     #[test]
@@ -802,7 +967,7 @@ mod tests {
         let mut inline = Fences::default();
         inline.inline(initial.items(), THEME, InlineEdit::Update);
         assert_eq!(inline.len(), 2);
-        assert_eq!(inline.reusable().0.len(), 1);
+        assert_eq!(inline.reusable().blocks.len(), 1);
 
         let duplicate = markdown::Content::parse(&format!("{FIRST}{FIRST}"));
         inline.inline(duplicate.items(), THEME, InlineEdit::Update);
@@ -821,7 +986,7 @@ mod tests {
 
         inline.settle();
         assert!(inline.is_settled());
-        assert_eq!(inline.reusable().0.len(), 1);
+        assert_eq!(inline.reusable().blocks.len(), 1);
     }
 
     #[test]
