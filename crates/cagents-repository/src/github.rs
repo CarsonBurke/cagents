@@ -1351,6 +1351,17 @@ pub trait GitHubReviewApi: Send + Sync {
             "Review request history is unavailable".into(),
         ))
     }
+
+    /// Whether the budget of the gh this asks admits a read of `host` now,
+    /// as [`polling::ready`] answers for this computer's.
+    fn polling_ready(&self, host: &str, manual: bool) -> bool {
+        polling::ready(host, manual)
+    }
+
+    /// The rate limit pausing this gh's reads of `host`, if one is.
+    fn polling_rate_limit(&self, host: &str) -> Option<polling::RateLimit> {
+        polling::rate_limit(host)
+    }
 }
 
 #[derive(Debug, Clone, Error)]

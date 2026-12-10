@@ -8,6 +8,7 @@ use cagents::github::{
     PendingReview, PullRequest, PullRequestComment, PullRequestConversation, PullRequestFilePage,
     PullRequestFiles, PullRequestPage, PullRequestReviewThread, ReplyToThreadRequest,
     ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest, SubmittedReview,
+    polling::{self, RateLimit},
     review_requests,
 };
 use cagents::github_identity::{GitHubRepoKey, PullRequestKey};
@@ -55,6 +56,9 @@ pub fn window_review(worktree: &Path) -> (Arc<dyn GitHubReviewApi>, Arc<dyn Pull
 pub struct DeviceReview {
     worktree: PathBuf,
     device: Option<String>,
+    /// The device's GitHub budget in this window: a rate limit its gh meets
+    /// pauses only its reviews, never this computer's or another device's.
+    scope: String,
     transport: Transport,
 }
 
@@ -71,10 +75,16 @@ impl DeviceReview {
     /// For `worktree` on `device`, reached through `transport`.
     pub fn with_transport(worktree: PathBuf, device: Option<String>, transport: Transport) -> Self {
         Self {
+            scope: format!("device:{}", device.as_deref().unwrap_or_default()),
             worktree,
             device,
             transport,
         }
+    }
+
+    /// `read` against the device's GitHub budget.
+    fn paced<T>(&self, read: impl FnOnce() -> T) -> T {
+        polling::with_scope(&self.scope, read)
     }
 
     fn ask(
@@ -91,10 +101,35 @@ impl DeviceReview {
                 false,
             )));
         }
+        let budget = match &operation {
+            ReviewOperation::MatchRemote(_) => None,
+            ReviewOperation::MergeBase { key, .. }
+            | ReviewOperation::AddSingleThread { key, .. } => {
+                Some((key.repository.authority(), "core"))
+            }
+            operation => operation
+                .repository()
+                .map(|repository| (repository.authority(), "graphql")),
+        };
+        if let Some((host, resource)) = &budget
+            && let Some(limit) = self.paced(|| polling::rate_limit_for(host, resource))
+        {
+            return Err(ReviewFailure::RateLimited(limit));
+        }
         let request = RepositoryRequest::Review {
             worktree: worktree.to_path_buf(),
             operation,
         };
+        let answer = self.answer(request);
+        if let Some((host, resource)) = &budget
+            && let Some(limit) = rate_limit(&answer)
+        {
+            self.paced(|| polling::pause(host, limit.with_resource(resource)));
+        }
+        answer
+    }
+
+    fn answer(&self, request: RepositoryRequest) -> Result<ReviewAnswer, ReviewFailure> {
         match (self.transport)(request).and_then(RepositoryReply::into_review) {
             Ok(answer) => answer,
             // A device that couldn't read the request predates it, so it
@@ -161,6 +196,20 @@ impl DeviceReview {
 }
 
 const UNEXPECTED: &str = "The device answered the review with something else";
+
+fn rate_limit(answer: &Result<ReviewAnswer, ReviewFailure>) -> Option<RateLimit> {
+    match answer {
+        Err(ReviewFailure::RateLimited(limit)) => Some(limit.clone()),
+        Ok(ReviewAnswer::Viewed(changes)) => changes.iter().find_map(|(_, outcome)| {
+            if let Err(ReviewFailure::RateLimited(limit)) = outcome {
+                Some(limit.clone())
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    }
+}
 
 macro_rules! answer {
     ($variant:ident) => {
@@ -546,6 +595,14 @@ impl GitHubReviewApi for DeviceReview {
             cancellation,
             answer!(ReviewRequestHistoryPage),
         )
+    }
+
+    fn polling_ready(&self, host: &str, manual: bool) -> bool {
+        self.paced(|| polling::ready(host, manual))
+    }
+
+    fn polling_rate_limit(&self, host: &str) -> Option<RateLimit> {
+        self.paced(|| polling::rate_limit(host))
     }
 }
 

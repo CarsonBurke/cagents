@@ -1161,7 +1161,8 @@ impl State {
             Action::BrowserFocused => {
                 if self.target.is_none()
                     && self.source.as_ref().is_some_and(|source| {
-                        crate::github::polling::ready(&source.repository.authority(), false)
+                        self.api
+                            .polling_ready(&source.repository.authority(), false)
                     })
                 {
                     let open = if self.list_request.loading {
@@ -1327,7 +1328,8 @@ impl State {
             Action::RefreshIfDue(now) => {
                 if self.target.is_none()
                     && self.source.as_ref().is_some_and(|source| {
-                        crate::github::polling::ready(&source.repository.authority(), false)
+                        self.api
+                            .polling_ready(&source.repository.authority(), false)
                     })
                 {
                     // Both lists refresh, so a row that closed leaves the
@@ -1348,7 +1350,8 @@ impl State {
                     self.pages.error.is_none() && self.hidden_revalidation_origin().is_some();
                 if !(self.refreshing || finishing_manual_refresh || self.discussion_is_busy())
                     && self.target.as_ref().is_some_and(|target| {
-                        crate::github::polling::ready(&target.repository.authority(), false)
+                        self.api
+                            .polling_ready(&target.repository.authority(), false)
                     })
                     && self.last_refresh.is_some_and(|last| {
                         now.saturating_duration_since(last) >= Duration::from_secs(30)
@@ -1601,11 +1604,13 @@ impl State {
         let Some(source) = self.source.clone() else {
             return ActionTask::none();
         };
-        if let Some(message) = browser_paused(&source) {
-            if !matches!(self.list, ListState::Ready(_)) {
-                self.list = ListState::Failed(message.clone());
+        if let Some(message) = browser_paused(self.api.as_ref(), &source) {
+            if matches!(self.list, ListState::Ready(_)) {
+                self.list_request.error = Some(message);
+            } else {
+                self.list = ListState::Failed(message);
+                self.list_request.error = None;
             }
-            self.list_request.error = Some(message);
             return ActionTask::none();
         }
         let loaded = match &self.list {
@@ -1645,7 +1650,7 @@ impl State {
         let Some(source) = self.source.clone() else {
             return ActionTask::none();
         };
-        if let Some(message) = browser_paused(&source) {
+        if let Some(message) = browser_paused(self.api.as_ref(), &source) {
             self.search_request.error = Some(message);
             return ActionTask::none();
         }
@@ -1911,15 +1916,18 @@ impl State {
             return ActionTask::none();
         }
         if !self.target.as_ref().is_some_and(|target| {
-            crate::github::polling::ready(&target.repository.authority(), manual)
+            self.api
+                .polling_ready(&target.repository.authority(), manual)
         }) {
-            self.notice = self
+            let notice = self
                 .target
                 .as_ref()
-                .and_then(|target| {
-                    crate::github::polling::rate_limit(&target.repository.authority())
-                })
+                .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()))
                 .map(|limit| limit.to_string());
+            match (&mut self.load, notice) {
+                (LoadState::Failed(message), Some(notice)) => *message = notice,
+                (_, notice) => self.notice = notice,
+            }
             return ActionTask::none();
         }
         match self.load {
@@ -2344,7 +2352,7 @@ impl State {
                                     discussion::Outcome::Applied => unreachable!(),
                                 });
                             }
-                        if refused.is_none() && !crate::github::polling::ready(&repository.authority(), false) {
+                        if refused.is_none() && !api.polling_ready(&repository.authority(), false) {
                             refused = Some("GitHub polling is paused after a failure or rate limit. Retry after the reset.".into());
                         }
                         let results: Vec<(RepoPath, bool, ViewedOutcome)> = if let Some(message) = &refused {
@@ -3301,9 +3309,9 @@ impl State {
 }
 
 /// Why the browser may not ask GitHub now, if the host's budget forbids it.
-fn browser_paused(source: &ReviewSource) -> Option<String> {
-    (!crate::github::polling::ready(&source.repository.authority(), true)).then(|| {
-        crate::github::polling::rate_limit(&source.repository.authority())
+fn browser_paused(api: &dyn GitHubReviewApi, source: &ReviewSource) -> Option<String> {
+    (!api.polling_ready(&source.repository.authority(), true)).then(|| {
+        api.polling_rate_limit(&source.repository.authority())
             .map(|limit| limit.to_string())
             .unwrap_or_else(|| "GitHub refresh is paused. Try again shortly.".into())
     })
@@ -5473,6 +5481,141 @@ pub(crate) mod tests {
                 .all(|text| !text.contains("GitHub CLI") && !text.contains("gh:")),
             "{texts:?}"
         );
+    }
+
+    /// Runs `task` to its end and hands the pane what it answered.
+    fn settle(state: &mut State, task: ActionTask) {
+        use cosmic::iced::futures::StreamExt;
+
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            return;
+        };
+        let actions = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut actions = Vec::new();
+                while let Some(action) = stream.next().await {
+                    if let iced::runtime::Action::Output(action) = action {
+                        actions.push(action);
+                    }
+                }
+                actions
+            });
+        for action in actions {
+            drop(state.update_inner(action));
+        }
+    }
+
+    /// A rate limit a device's gh meets pauses that device window's pull
+    /// requests until it resets: polling and Try again stop asking the
+    /// device and show when it resets, while this computer's budget for the
+    /// host stays open.
+    #[test]
+    fn a_devices_rate_limit_pauses_its_pull_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let host = "review-device-rate-limit-test.invalid";
+        let reset = crate::github::polling::now() + 600;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
+            "/srv/demo".into(),
+            Some("rate-limited-pane-studio".into()),
+            Arc::new({
+                let asked = asked.clone();
+                move |_| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    Ok(crate::repository::RepositoryReply::Review(Err(
+                        crate::repository::ReviewFailure::RateLimited(
+                            crate::github::polling::RateLimit::primary("graphql", reset),
+                        ),
+                    )))
+                }
+            }),
+        ));
+        let mut state = State::with_git(device.clone(), device);
+        let task = state.set_source(Some(ReviewSource {
+            repository: GitHubRepoKey::new(host, None, "o", "r").unwrap(),
+            worktree: "/srv/demo".into(),
+        }));
+        settle(&mut state, task);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        let limit = crate::github::polling::RateLimit::primary("graphql", reset).to_string();
+
+        let task = state.update(Action::RefreshIfDue(
+            Instant::now() + Duration::from_secs(600),
+        ));
+        settle(&mut state, task);
+        let task = state.update(Action::LoadList);
+        settle(&mut state, task);
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "the device isn't asked again"
+        );
+        assert!(state.list_request.error.is_none());
+        let texts = browser_texts(&state);
+        assert_eq!(
+            texts.iter().filter(|text| text.contains(&limit)).count(),
+            1,
+            "{texts:?}"
+        );
+        assert!(crate::github::polling::ready(host, false));
+    }
+
+    #[test]
+    fn a_devices_rate_limit_replaces_the_selected_review_load_error_on_retry() {
+        use crate::repository::{
+            RepositoryReply, RepositoryRequest, ReviewFailure, ReviewOperation,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reset = crate::github::polling::now() + 600;
+        let limit = crate::github::polling::RateLimit::primary("graphql", reset);
+        let load_error = "The device checkout is unavailable";
+        let asked = Arc::new(AtomicUsize::new(0));
+        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
+            "/repo".into(),
+            Some("rate-limited-selected-review".into()),
+            Arc::new({
+                let asked = asked.clone();
+                let limit = limit.clone();
+                move |request| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    let RepositoryRequest::Review { operation, .. } = request else {
+                        panic!("expected a review request");
+                    };
+                    let failure = match operation {
+                        ReviewOperation::Refresh(_) => ReviewFailure::Failed(load_error.into()),
+                        ReviewOperation::Context(_) => ReviewFailure::RateLimited(limit.clone()),
+                        other => panic!("unexpected review operation {other:?}"),
+                    };
+                    Ok(RepositoryReply::Review(Err(failure)))
+                }
+            }),
+        ));
+        let mut target = target(1);
+        target.repository =
+            GitHubRepoKey::new("selected-review-cooldown.invalid", None, "o", "r").unwrap();
+        let key = PullRequestKey::new(target.repository.clone(), 2).unwrap();
+        let mut state = State::with_git(device.clone(), device.clone());
+        let task = state.open(target);
+        settle(&mut state, task);
+        assert_eq!(state.load, LoadState::Failed(load_error.into()));
+
+        assert!(matches!(
+            device.review_context(&key, &CancellationToken::new()),
+            Err(crate::github::GitHubError::RateLimited { .. })
+        ));
+        let task = state.update(Action::Refresh);
+        settle(&mut state, task);
+        let texts = element_texts(state.notice(false));
+        assert!(
+            texts.contains(&format!("Couldn’t load this pull request. {limit}")),
+            "{texts:?}"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// A pane whose repository nothing watches for review requests, as in a
