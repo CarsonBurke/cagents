@@ -37,31 +37,35 @@ const CHECKS_START_WITHIN: Duration = Duration::from_secs(10 * 60);
 /// none have reported yet for one updated so lately that its CI may not have
 /// started. A listing for which this holds is read again every poll.
 pub fn checks_settling(pull_requests: &[PullRequest]) -> bool {
-    let recent = |pull_request: &PullRequest| {
-        pull_request
-            .updated_at
-            .parse::<jiff::Timestamp>()
-            .is_ok_and(|updated| {
-                jiff::Timestamp::now().duration_since(updated)
-                    < jiff::SignedDuration::try_from(CHECKS_START_WITHIN).unwrap_or_default()
-            })
-    };
     pull_requests
         .iter()
-        .filter(|pull_request| pull_request.state.0 == "OPEN")
-        .any(|pull_request| {
-            let checks = pull_request.check_summaries();
-            checks.iter().any(|check| check.bucket.0 == "pending")
-                // Pending beyond the checks a rollup lists. A complete
-                // listing speaks for itself: a required check that never
-                // reports keeps the rollup EXPECTED, not settling.
-                || (pull_request.has_unlisted_checks()
-                    && pull_request
-                        .status_check_state
-                        .as_ref()
-                        .is_some_and(|state| matches!(state.0.as_str(), "PENDING" | "EXPECTED")))
-                || (checks.is_empty() && recent(pull_request))
-        })
+        .any(|pull_request| pull_request.checks_settling(true))
+}
+
+impl PullRequest {
+    /// Whether this pull request calls for a fast refresh. A caller whose
+    /// extra page request failed can ignore the inferred signal from
+    /// unlisted checks while still following checks it saw running.
+    pub fn checks_settling(&self, include_unlisted: bool) -> bool {
+        if self.state.0 != "OPEN" {
+            return false;
+        }
+        let checks = self.check_summaries();
+        checks.iter().any(|check| check.bucket.0 == "pending")
+            // A complete listing speaks for itself: a required check that
+            // never reports keeps the rollup EXPECTED, not settling.
+            || (include_unlisted
+                && self.has_unlisted_checks()
+                && self
+                    .status_check_state
+                    .as_ref()
+                    .is_some_and(|state| matches!(state.0.as_str(), "PENDING" | "EXPECTED")))
+            || (checks.is_empty()
+                && self.updated_at.parse::<jiff::Timestamp>().is_ok_and(|updated| {
+                    jiff::Timestamp::now().duration_since(updated)
+                        < jiff::SignedDuration::try_from(CHECKS_START_WITHIN).unwrap_or_default()
+                }))
+    }
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {

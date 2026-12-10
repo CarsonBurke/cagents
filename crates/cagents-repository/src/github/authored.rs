@@ -50,6 +50,8 @@ pub struct AuthoredPullRequests {
     pub open: Vec<PullRequest>,
     /// The most recently updated in any state, identity and state only.
     pub all: Vec<PullRequest>,
+    /// Open pull requests whose follow-up check page request failed.
+    pub failed_check_pages: HashSet<u64>,
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {
@@ -93,13 +95,19 @@ impl<E: ProcessExecutor> GitHubService<E> {
             })?;
         let mut open =
             self.read_open_pages(repository, &open_query, open, &viewer, data, cancellation)?;
+        let mut failed_check_pages = HashSet::new();
         for node in &mut open {
-            self.read_more_checks(repository, node, cancellation);
+            if let Err(error) = self.read_more_checks(repository, node, cancellation) {
+                let number = node["number"].as_u64();
+                tracing::debug!(target: "cagents::github::authored", %error, ?number, "further checks could not be read");
+                failed_check_pages.extend(number);
+            }
         }
         Ok(AuthoredPullRequests {
             viewer,
             open: decode_authored(open, true, repository)?,
             all: decode_authored(all, false, repository)?,
+            failed_check_pages,
         })
     }
 
@@ -194,7 +202,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         repository: &GitHubRepoKey,
         node: &mut serde_json::Value,
         cancellation: &CancellationToken,
-    ) {
+    ) -> Result<(), GitHubError> {
         const ROLLUP: &str = "/commits/nodes/0/commit/statusCheckRollup/contexts";
         let (Some(number), Some(head)) = (
             node.get("number").and_then(serde_json::Value::as_i64),
@@ -202,12 +210,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
         ) else {
-            return;
+            return Ok(());
         };
         let mut page_info = node.pointer(&format!("{ROLLUP}/pageInfo")).cloned();
         for _ in 1..CHECK_PAGES {
             if cancellation.is_cancelled() {
-                return;
+                return Ok(());
             }
             let Some(cursor) = page_info
                 .as_ref()
@@ -216,9 +224,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .filter(|cursor| !cursor.is_empty())
                 .map(str::to_owned)
             else {
-                return;
+                return Ok(());
             };
-            let page = match self.graphql(
+            let page = self.graphql(
                 repository,
                 MORE_CHECKS,
                 vec![
@@ -228,20 +236,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     ("cursor", cursor.into()),
                 ],
                 cancellation,
-            ) {
-                Ok(page) => page,
-                Err(error) => {
-                    tracing::debug!(target: "cagents::github::authored", %error, number, "further checks could not be read");
-                    return;
-                }
-            };
+            )?;
             let Some(commit) = page.pointer("/repository/pullRequest/commits/nodes/0/commit")
             else {
-                return;
+                return Ok(());
             };
             // A push since the first page: its checks are another commit's.
             if commit["oid"].as_str() != Some(head.as_str()) {
-                return;
+                return Ok(());
             }
             let contexts = &commit["statusCheckRollup"]["contexts"];
             let (Some(more), Some(listed)) = (
@@ -249,11 +251,12 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 node.pointer_mut(&format!("{ROLLUP}/nodes"))
                     .and_then(serde_json::Value::as_array_mut),
             ) else {
-                return;
+                return Ok(());
             };
             listed.extend(more.iter().cloned());
             page_info = Some(contexts["pageInfo"].clone());
         }
+        Ok(())
     }
 }
 
@@ -586,6 +589,7 @@ mod tests {
             more_checks(&"b".repeat(40), checks("FAILURE", 30), None),
         ]);
         assert_eq!(commands.len(), 2);
+        assert!(listing.failed_check_pages.is_empty());
         let open = &listing.open[0];
         assert_eq!(open.status_check_rollup.as_ref().unwrap().len(), 100);
         assert_eq!(open.status_check_count, Some(130));
@@ -613,6 +617,7 @@ mod tests {
         );
         let (listing, commands) = read(responses);
         assert_eq!(commands.len(), CHECK_PAGES);
+        assert!(listing.failed_check_pages.is_empty());
         assert_eq!(
             listing.open[0].status_check_rollup.as_ref().unwrap().len(),
             100 * CHECK_PAGES
