@@ -1113,6 +1113,44 @@ impl Handle {
         self.0.scanner.notify();
     }
 
+    /// Associations from the last successful local and forge reads. Candidate
+    /// paging does not start or wait for a Work scan.
+    pub(super) fn candidate_pull_request_worktrees(
+        &self,
+        project: Option<&Path>,
+    ) -> Vec<(PathBuf, PathBuf, String)> {
+        let projects: Vec<_> = self
+            .shared()
+            .projects
+            .iter()
+            .filter(|(repository, _)| project.is_none_or(|key| *repository == key))
+            .filter_map(|(repository, tracked)| {
+                Some((
+                    repository.clone(),
+                    tracked.local.clone()?,
+                    tracked.snapshot.clone()?,
+                ))
+            })
+            .collect();
+        let mut associations = Vec::new();
+        for (repository, local, snapshot) in projects {
+            if repository.to_str().is_none() {
+                continue;
+            }
+            for worktree in &local.worktrees {
+                if let Some(branch) = &worktree.branch
+                    && let Some(name) = crate::work::branch_name(branch).to_str()
+                    && worktree.path.to_str().is_some()
+                    && snapshot.for_branch(name, None).is_some()
+                {
+                    associations.push((repository.clone(), worktree.path.clone(), branch.clone()));
+                }
+            }
+        }
+        associations.sort_unstable();
+        associations
+    }
+
     fn project_generation(&self) -> u64 {
         self.0.project_generation.load(Ordering::Acquire)
     }

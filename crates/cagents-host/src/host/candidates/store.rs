@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use crate::{
     candidates::{
-        Candidate, CandidateId, Event, EventKind, FeedbackDelivery, FeedbackReceipt, ListPage,
-        TimelinePage,
+        Candidate, CandidateId, Event, EventKind, FeedbackDelivery, FeedbackReceipt, ListFilter,
+        ListPage, ListState, TimelinePage,
     },
     model::ChannelId,
 };
@@ -18,10 +18,22 @@ use crate::{
 use super::git::Observation;
 
 const SCHEMA_VERSION: u32 = 1;
+const OPEN: &str = "json_extract(record, '$.state') = 'Open'";
+const QUEUED: &str = "json_type(record, '$.state.Queued') IS NOT NULL";
+const ACTIVE: &str =
+    "json_extract(record, '$.state') = 'Open' OR json_type(record, '$.state.Queued') IS NOT NULL";
+const PROMOTED: &str = "json_type(record, '$.state.Promoted') IS NOT NULL";
+const DISCARDED: &str = "json_extract(record, '$.state') = 'Discarded'";
 
 type Result<T> = std::result::Result<T, String>;
 
-pub(super) struct Store(Connection);
+pub(super) struct Store(Connection, u64);
+
+fn commit_change(tx: Transaction<'_>, revision: &mut u64) -> Result<()> {
+    tx.commit().map_err(database)?;
+    *revision += 1;
+    Ok(())
+}
 
 fn database(error: impl std::fmt::Display) -> String {
     format!("Candidate store: {error}")
@@ -88,10 +100,27 @@ impl Store {
             SCHEMA_VERSION => {}
             _ => return Err(newer()),
         }
+        // Index the existing JSON shape. A v1 daemon can still read and write
+        // the same records, and SQLite keeps both indexes current for it.
+        tx.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS candidates_active
+                 ON candidates(sequence) WHERE {ACTIVE};
+             CREATE INDEX IF NOT EXISTS candidates_active_project
+                 ON candidates(project, sequence) WHERE {ACTIVE};"
+        ))
+        .map_err(database)?;
         tx.commit().map_err(database)?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(database)?;
-        Ok(Self(db))
+        Ok(Self(db, 0))
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.1
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.1 += 1;
     }
 
     pub(super) fn author_lineages(&self) -> Result<std::collections::BTreeSet<String>> {
@@ -162,7 +191,7 @@ impl Store {
                 None,
             )?;
         }
-        tx.commit().map_err(database)?;
+        commit_change(tx, &mut self.1)?;
         Ok(candidate)
     }
 
@@ -172,22 +201,68 @@ impl Store {
         before: Option<i64>,
         limit: usize,
     ) -> Result<ListPage> {
-        let project = project
+        self.list_filtered(
+            &ListFilter {
+                project: project.map(Path::to_owned),
+                ..ListFilter::default()
+            },
+            before,
+            limit,
+            &[],
+        )
+    }
+
+    pub(super) fn list_filtered(
+        &self,
+        filter: &ListFilter,
+        before: Option<i64>,
+        limit: usize,
+        pull_request_worktrees: &[(std::path::PathBuf, std::path::PathBuf, String)],
+    ) -> Result<ListPage> {
+        let project = filter
+            .project
+            .as_ref()
             .map(|path| path.to_str().ok_or("The project path must be UTF-8"))
             .transpose()?;
-        let sql = if project.is_some() {
-            "SELECT sequence, record FROM candidates WHERE sequence < ?1 AND project = ?3
-             ORDER BY sequence DESC LIMIT ?2"
-        } else {
-            "SELECT sequence, record FROM candidates WHERE sequence < ?1 AND ?3 IS NULL
-             ORDER BY sequence DESC LIMIT ?2"
-        };
-        let mut statement = self.0.prepare_cached(sql).map_err(database)?;
+        let mut sql =
+            String::from("SELECT sequence, record FROM candidates WHERE sequence < :before");
+        let mut bindings: Vec<(&str, &dyn rusqlite::ToSql)> = Vec::new();
+        let before = before.unwrap_or(i64::MAX);
+        let fetch = limit as i64 + 1;
+        bindings.extend([
+            (":before", &before as &dyn rusqlite::ToSql),
+            (":limit", &fetch),
+        ]);
+        if let Some(project) = &project {
+            sql.push_str(" AND project = :project");
+            bindings.push((":project", project));
+        }
+        match filter.state {
+            Some(ListState::Active) => sql.push_str(&format!(" AND ({ACTIVE})")),
+            Some(ListState::Closed) => sql.push_str(&format!(" AND NOT ({ACTIVE})")),
+            Some(ListState::Open) => sql.push_str(&format!(" AND ({OPEN})")),
+            Some(ListState::Queued) => sql.push_str(&format!(" AND ({QUEUED})")),
+            Some(ListState::Promoted) => sql.push_str(&format!(" AND ({PROMOTED})")),
+            Some(ListState::Discarded) => sql.push_str(&format!(" AND ({DISCARDED})")),
+            None => {}
+        }
+        let worktrees;
+        if let Some(has_pr) = filter.has_pull_request {
+            worktrees = encode(&pull_request_worktrees)?;
+            bindings.push((":pr_worktrees", &worktrees));
+            sql.push_str(if has_pr { " AND (" } else { " AND NOT (" });
+            sql.push_str(&format!("{PROMOTED} OR
+                (project, json_extract(record,'$.worktree'), json_extract(record,'$.branch')) IN (
+                    SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]')
+                    FROM json_each(:pr_worktrees)
+                ))"));
+        }
+        sql.push_str(" ORDER BY sequence DESC LIMIT :limit");
+        let mut statement = self.0.prepare_cached(&sql).map_err(database)?;
         let mut rows = statement
-            .query_map(
-                params![before.unwrap_or(i64::MAX), limit as i64 + 1, project],
-                |row| Ok((row.get::<_, i64>(0)?, decode(row, 1)?)),
-            )
+            .query_map(bindings.as_slice(), |row| {
+                Ok((row.get::<_, i64>(0)?, decode(row, 1)?))
+            })
             .map_err(database)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(database)?;
@@ -196,6 +271,16 @@ impl Store {
             candidates: rows.into_iter().map(|(_, record)| record).collect(),
             earlier,
         })
+    }
+
+    pub(super) fn active(&self) -> Result<Vec<Candidate>> {
+        self.0
+            .prepare_cached(&format!("SELECT record FROM candidates WHERE {ACTIVE}"))
+            .map_err(database)?
+            .query_map([], |row| decode(row, 0))
+            .map_err(database)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(database)
     }
 
     pub(super) fn timeline(
@@ -238,7 +323,11 @@ impl Store {
     ) -> Result<Candidate> {
         let tx = self.0.transaction().map_err(database)?;
         let mut candidate = candidate(&tx, id)?;
+        let original = candidate.clone();
         let events = edit(&mut candidate)?;
+        if events.is_empty() && candidate == original {
+            return Ok(candidate);
+        }
         if !events.is_empty() {
             touch(&mut candidate);
             for kind in &events {
@@ -246,7 +335,7 @@ impl Store {
             }
         }
         save(&tx, &candidate)?;
-        tx.commit().map_err(database)?;
+        commit_change(tx, &mut self.1)?;
         Ok(candidate)
     }
 
@@ -285,7 +374,7 @@ impl Store {
             params![id.to_string(), observed.head, observed.base],
         )
         .map_err(database)?;
-        tx.commit().map_err(database)
+        commit_change(tx, &mut self.1)
     }
 
     pub(super) fn by_channel(&self, channel: ChannelId) -> Result<Option<Candidate>> {
@@ -308,7 +397,7 @@ impl Store {
             params![id.to_string(), channel.to_string(), encode(&candidate)?],
         )
         .map_err(database)?;
-        tx.commit().map_err(database)
+        commit_change(tx, &mut self.1)
     }
 
     pub(super) fn begin_feedback(
@@ -351,7 +440,7 @@ impl Store {
         let sequence = event(&tx, &candidate, &kind, None, Some(feedback_id))?
             .ok_or("The feedback event was not recorded")?;
         save(&tx, &candidate)?;
-        tx.commit().map_err(database)?;
+        commit_change(tx, &mut self.1)?;
         Ok(Event {
             sequence,
             at_ms: candidate.updated_ms,
@@ -405,8 +494,8 @@ impl Store {
                 )?;
             }
             save(&tx, &candidate)?;
+            commit_change(tx, &mut self.1)?;
         }
-        tx.commit().map_err(database)?;
         Ok(FeedbackReceipt {
             event: written,
             delivery,

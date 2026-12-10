@@ -2,12 +2,12 @@
 
 use super::*;
 use crate::terminal_ipc::named::{
-    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, ChatAnswerPending,
-    ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
-    ReopenObservedProjectReply, ResolveExistingChat, TerminalHookActivity, WorkspaceSequence,
-    WorkspaceSequenceReply,
+    ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, CandidateList,
+    CandidateRevision, ChatAnswerPending, ChatAnswerPendingReply, ChatOpenHistory,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
+    TerminalHookActivity, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -123,6 +123,18 @@ fn dispatch(
     use crate::{device_service, workspace_model::metadata};
 
     match capability {
+        Some(CandidateRevision::CAPABILITY) => {
+            payload::<CandidateRevision>(frame)?;
+            let candidates = candidate_reader(host, client_id)?;
+            reply::<CandidateRevision>(frame, proof, candidates.revision(host), Vec::new())
+        }
+        Some(CandidateList::CAPABILITY) => {
+            let request = payload::<CandidateList>(frame)?;
+            let candidates = candidate_reader(host, client_id)?;
+            let page =
+                candidates.list_filtered(host, request.filter, request.before, request.limit)?;
+            reply::<CandidateList>(frame, proof, page, Vec::new())
+        }
         Some(TerminalHookActivity::CAPABILITY) => {
             use crate::agent_execution::{Operation, mailbox::Hook};
             let request = payload::<TerminalHookActivity>(frame)?;
@@ -497,6 +509,32 @@ fn dispatch(
             false,
         )),
     }
+}
+
+fn candidate_reader(
+    host: &SharedHost,
+    client: ClientId,
+) -> Result<super::super::candidates::Handle, ProtocolError> {
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // These reads get exactly the same admission as the baseline candidate list.
+    admit_shared_request(
+        host,
+        client,
+        &ClientRequest::Candidates {
+            authority: Default::default(),
+            request: crate::candidates::Request::List {
+                project: None,
+                before: None,
+                limit: crate::candidates::DEFAULT_LIMIT,
+            },
+        },
+    )?;
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .candidates
+        .clone()
+        .ok_or_else(|| super::super::candidates::invalid("Candidates are unavailable"))
 }
 
 fn reopen_observed_project(
