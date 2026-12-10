@@ -4360,8 +4360,8 @@ impl Cagents {
             {
                 continue;
             }
-            // Scheduled agents stay headless until an explicit history or
-            // notification action opens their exact live run.
+            // The daemon publishes automatic automation panes as shared
+            // views. An unpublished background agent needs explicit opening.
             if matches!(
                 agent.origin,
                 crate::agent_execution::Origin::Automation { .. }

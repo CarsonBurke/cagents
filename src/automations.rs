@@ -588,8 +588,8 @@ pub struct Firing {
     pub revision: u64,
     pub trigger: Trigger,
     pub state: FiringState,
-    /// A terminal provider result still owns the automation until its session
-    /// is proved closed (fresh) or idle at the exact source (reuse).
+    /// A terminal result still owns the automation until its provider is
+    /// proved closed or the exact retained conversation settles.
     pub release_pending: bool,
     /// An explicit precheck cancellation fences later provider acceptance even
     /// if the shell's successful receipt raced with the cancellation request.

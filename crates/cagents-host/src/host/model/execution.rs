@@ -2789,11 +2789,12 @@ impl Registry {
 
     /// A previous-boot cleanup must not cancel work accepted by the
     /// scheduler's independent WAL connection after the caller's inspection.
-    pub(crate) fn retire_completed_automation_process(
+    pub(crate) fn settle_previous_boot_automation(
         &mut self,
         agent: &Agent,
         run: &Run,
         now_ms: u64,
+        keep_pane: bool,
     ) -> Result<bool, String> {
         if agent.closed
             || !matches!(agent.origin, Origin::Automation { .. })
@@ -2807,7 +2808,12 @@ impl Registry {
             .session
             .as_ref()
             .ok_or("The saved provider is unavailable")?;
-        self.end_agent_process(source, now_ms, ProcessEnd::Closed, Some((agent, run)))
+        let end = if keep_pane {
+            ProcessEnd::Stopped
+        } else {
+            ProcessEnd::Closed
+        };
+        self.end_agent_process(source, now_ms, end, Some((agent, run)))
     }
 
     /// Record that daemon shutdown stopped this exact process, after confirmed
@@ -4192,7 +4198,7 @@ enum ProcessEnd {
     Stopped,
 }
 
-fn read_agent(db: &Connection, id: AgentId) -> Result<Agent, ExecutionError> {
+pub(super) fn read_agent(db: &Connection, id: AgentId) -> Result<Agent, ExecutionError> {
     read_execution_record(
         db,
         "SELECT record FROM agents WHERE id = ?1",

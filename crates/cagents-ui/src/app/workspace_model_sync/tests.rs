@@ -4428,6 +4428,53 @@ fn unloaded_chat_label_fixture() -> (
     (app, agent, pane, destination)
 }
 
+#[test]
+fn an_automation_pane_in_the_shared_view_appears_once_without_changing_focus() {
+    use crate::agent_execution::Origin;
+    use crate::workspace_model::views::{Scope, View};
+
+    for already_connected in [false, true] {
+        let (mut app, mut agent, pane, destination) = unloaded_chat_label_fixture();
+        agent.origin = Origin::Automation {
+            id: uuid::Uuid::new_v4(),
+        };
+        let active = agent.spec.target.channel().unwrap();
+        Arc::make_mut(&mut app.durable).active_channel = Some(active);
+        let focus = app.workspace.focused();
+        let mut model = std::mem::take(&mut app.workspace_model).into_model();
+        model.agents = vec![agent];
+        if already_connected {
+            drop(app.apply_workspace_model_update(connected(model.clone())));
+            assert!(app.card_state(pane.id).is_none());
+        }
+
+        model.sequence += 1;
+        model.views.push(View {
+            revision: 1,
+            panes: vec![pane.clone()],
+            ..View::empty(Scope::Channel(destination))
+        });
+        let update = if already_connected {
+            ModelUpdate::Read(model.clone())
+        } else {
+            connected(model.clone())
+        };
+        drop(app.apply_workspace_model_update(update));
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+
+        assert_eq!(app.card_state(pane.id).unwrap().kind, pane.kind);
+        let channel = app
+            .durable
+            .channels
+            .iter()
+            .find(|row| row.id == destination)
+            .unwrap();
+        assert_eq!(channel.cards, vec![pane.id]);
+        assert_eq!(app.durable.active_channel, Some(active));
+        assert_eq!(app.workspace.focused(), focus);
+    }
+}
+
 /// A managed pane whose saved proof no longer matches its registry actor
 /// is fenced by itself. Its scope still seeds and projects its other
 /// panes, while the fenced pane keeps this window's card, presentation and

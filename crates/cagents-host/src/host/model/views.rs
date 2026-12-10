@@ -388,6 +388,75 @@ fn current_agent_process(
             .is_some_and(|console| HostedSession::Terminal(console.clone()).same_process(&source))
 }
 
+/// Publish the exact bound surface with the shared view's ordinary insertion
+/// rules. An existing owner, alias or retired card already settled placement.
+pub(super) fn publish_automation_pane(
+    transaction: &Transaction<'_>,
+    agent: &crate::agent_execution::Agent,
+    title: &str,
+) -> Result<bool, String> {
+    use crate::agent_execution::{HostedSession, Surface};
+    use crate::model::{CardId, CardKind};
+    let id = CardId::from_uuid(agent.id.as_uuid());
+    if agent.closed
+        || !matches!(agent.placement, Scope::Channel(_))
+        || owner(transaction, id)?.is_some()
+        || store::is_retired(transaction, id)?
+    {
+        return Ok(false);
+    }
+    let session = match agent.spec.surface {
+        Surface::Chat => agent.session.clone(),
+        Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
+    };
+    let Some(session) = session.filter(HostedSession::has_complete_proof) else {
+        return Ok(false);
+    };
+    let pane = crate::workspace_model::views::Pane {
+        id,
+        title: title.into(),
+        user_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        scope: Some(agent.spec.target.directory.clone()),
+        kind: match session {
+            HostedSession::Chat(session) => CardKind::Chat(session),
+            HostedSession::Terminal(session) => CardKind::Terminal(session),
+        },
+    };
+    if resource_owner(transaction, &pane)?.is_some() {
+        return Ok(false);
+    }
+    let scope = agent.placement.clone();
+    let expected_revision = store::revision(transaction, &scope)?;
+    apply_recorded(
+        transaction,
+        &ModelEdit::ChangeView {
+            scope,
+            expected_revision,
+            operation: Uuid::new_v4(),
+            change: Change::Insert { pane, before: None },
+        },
+        &mut Recorder::default(),
+        None,
+    )
+    .map_err(String::from)
+}
+
+pub(super) fn shows_agent(
+    db: &Connection,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    let id = crate::model::CardId::from_uuid(agent.id.as_uuid());
+    let Some(scope) = owner(db, id)? else {
+        return Ok(false);
+    };
+    Ok(read(db, &scope)?
+        .panes
+        .iter()
+        .any(|pane| pane.id == id && current_agent_process(agent, pane)))
+}
+
 /// Pane ownership and agent adoption must agree after both commit and restart.
 /// Keep the original launch spec unchanged: it also identifies an idempotent
 /// submission, whereas placement is the agent's current durable location,

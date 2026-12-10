@@ -955,28 +955,31 @@ impl Handle {
     }
 
     fn release_run(&self, host: &SharedHost, firing: &Firing, now: u64) -> Result<bool, String> {
-        let detail = self
-            .0
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .automation_run_detail(firing.id)?;
-        let run = detail
-            .run
-            .ok_or("The automation lost its accepted run identity")?;
-        let agent = detail
-            .agent
-            .ok_or("The automation lost its agent identity")?;
+        use agent_execution::AutomationRelease;
+        let (run, agent, release) = {
+            let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+            let detail = registry.automation_run_detail(firing.id)?;
+            let run = detail
+                .run
+                .ok_or("The automation lost its accepted run identity")?;
+            let agent = detail
+                .agent
+                .ok_or("The automation lost its agent identity")?;
+            let release = match detail.definition.session_mode {
+                SessionMode::Reuse => AutomationRelease::Reuse,
+                SessionMode::Fresh if registry.keeps_automation_pane(firing, &agent)? => {
+                    AutomationRelease::KeepPane
+                }
+                SessionMode::Fresh => AutomationRelease::Close,
+            };
+            (run, agent, release)
+        };
         // Explicit user close is valid cleanup evidence even when the earlier
         // provider outcome was interrupted. It must never authorize a resend.
         let disposition = if agent.closed {
             Ok(agent_execution::Reconciliation::Closed)
         } else {
-            agent_execution::reconcile_agent_run_under_control(
-                host,
-                &run,
-                detail.definition.session_mode == SessionMode::Fresh,
-            )
+            agent_execution::reconcile_agent_run_under_control(host, &run, release)
         };
         let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
         let result = match disposition {

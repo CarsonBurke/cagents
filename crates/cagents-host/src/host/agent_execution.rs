@@ -42,7 +42,8 @@ pub(super) mod working_directory;
 #[cfg(target_os = "linux")]
 pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
-    Reconciliation, cancel_agent_run_under_control, interactive, reconcile_agent_run_under_control,
+    AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive,
+    reconcile_agent_run_under_control,
 };
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, reconcile_agent_run};
@@ -1602,6 +1603,19 @@ fn dispatch(
         // Live interactive work may survive removal; each scheduled prompt
         // still requires its explicitly selected account to be registered.
         selected_account(&accepted.agent.spec).map_err(before)?;
+        let published = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .publish_automation_dispatch(accepted.agent.id, accepted.run.id);
+        match published {
+            Ok(true) => announce(host, &registry),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
+                run = %accepted.run.id,
+                %error,
+                "cannot show the automation's conversation"
+            ),
+        }
     }
     if request
         .idempotency_key

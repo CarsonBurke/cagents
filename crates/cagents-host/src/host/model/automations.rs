@@ -15,7 +15,7 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 use crate::automations::LifecycleCause;
 use crate::automations::{
     Automation, Definition, Firing, FiringState, HistoryCursor, HistoryPage, MAX_HISTORY_PAGE,
-    Occurrence, Summary,
+    Occurrence, SessionMode, Summary, Visibility,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
 
@@ -99,7 +99,67 @@ pub(super) fn close_project(
     Ok(())
 }
 
+/// Whether the firing still owns an exact pane that its visibility setting
+/// opened. A manual pane for a background run does not change its cleanup.
+fn keeps_automation_pane(
+    db: &Connection,
+    firing: &Firing,
+    agent: &crate::agent_execution::Agent,
+) -> Result<bool, String> {
+    let auto_open: bool = db
+        .query_row(
+            "SELECT auto_open FROM automation_firings WHERE id=?1",
+            [firing.id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(auto_open && super::views::shows_agent(db, agent)?)
+}
+
 impl Registry {
+    /// At dispatch the exact hosted conversation (and console, if requested)
+    /// is bound. An acceptance snapshot can grant its placement only to the
+    /// corresponding live agent, even if someone edited the automation.
+    pub(crate) fn publish_automation_dispatch(
+        &mut self,
+        id: crate::model::AgentId,
+        run: crate::model::RunId,
+    ) -> Result<bool, String> {
+        use crate::agent_execution::Origin;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let agent = super::execution::read_agent(&tx, id).map_err(|error| error.to_string())?;
+        let Origin::Automation { id } = &agent.origin else {
+            return Ok(false);
+        };
+        let record: Option<String> = tx
+            .query_row(
+                "SELECT f.record FROM automations a JOIN automation_firings f
+                   ON f.id=a.active_firing AND f.automation=a.id
+                 WHERE a.id=?1 AND f.run_id=?2 AND f.auto_open=1",
+                params![id.to_string(), run.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(record) = record else {
+            return Ok(false);
+        };
+        let firing: Firing = decode(&record)?;
+        if firing.agent != Some(agent.id) {
+            return Err("The displayed automation agent must own this firing".into());
+        }
+        let published = super::views::publish_automation_pane(&tx, &agent, &firing.name)?;
+        if published {
+            tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(published)
+    }
+
     /// Cleanup can discard private precheck files only after the firing has
     /// settled and released its durable ownership slot. Interrupted work still
     /// owning the slot deliberately retains every proof file.
@@ -507,6 +567,51 @@ impl Registry {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    /// A fresh run may release its scheduler slot while its visible
+    /// conversation remains open. An unrelated or retired pane grants no
+    /// exception to the usual fresh-run cleanup.
+    pub(crate) fn keeps_automation_pane(
+        &self,
+        firing: &Firing,
+        agent: &crate::agent_execution::Agent,
+    ) -> Result<bool, String> {
+        keeps_automation_pane(&self.db, firing, agent)
+    }
+
+    /// Active firings still own their cleanup and reusable providers must
+    /// stay available to the scheduler. Settled fresh conversations use the
+    /// ordinary idle-provider parking path.
+    pub(crate) fn automation_needs_provider(
+        &self,
+        agent: &crate::agent_execution::Agent,
+    ) -> Result<bool, String> {
+        use crate::agent_execution::Origin;
+        let Origin::Automation { id } = &agent.origin else {
+            return Ok(false);
+        };
+        let record: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM automations WHERE id=?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let Some(record) = record else {
+            return Ok(true);
+        };
+        let automation: Automation = decode(&record)?;
+        if automation.reuse_agent == Some(agent.id) {
+            return Ok(true);
+        }
+        if let Some(firing) = automation.active_firing {
+            let firing = read_firing(&self.db, firing)?;
+            return Ok(firing.agent == Some(agent.id));
+        }
+        Ok(false)
+    }
+
     /// Called after the execution service proves close/idle at this exact
     /// descriptor. A newer accepted prompt cannot free an older firing's slot.
     pub(crate) fn finish_automation_release(
@@ -548,7 +653,8 @@ impl Registry {
         }
         let definition = read_definition(&tx, automation.id, firing.revision)?;
         if !agent.closed
-            && (definition.session_mode == crate::automations::SessionMode::Fresh
+            && ((definition.session_mode == SessionMode::Fresh
+                && !keeps_automation_pane(&tx, &firing, &agent)?)
                 || firing.state == FiringState::Interrupted
                 || agent.session.is_none())
         {
@@ -1955,6 +2061,13 @@ fn accept_firing(
                         automation.definition.name,
                         crate::model::ChannelTitleSource::Manual as i64,
                     ],
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            if automation.definition.visibility == Some(Visibility::Headfull) {
+                tx.execute(
+                    "UPDATE automation_firings SET auto_open=1 WHERE id=?1",
+                    [firing.id.to_string()],
                 )
                 .map_err(|error| error.to_string())?;
             }
@@ -3548,11 +3661,11 @@ mod tests {
         );
     }
 
-    fn completed_reusable_run(
+    fn completed_run(
         registry: &mut Registry,
         definition: Definition,
     ) -> (Automation, Firing, crate::agent_execution::Agent) {
-        use crate::agent_execution::{HostedSession, State, Update};
+        use crate::agent_execution::HostedSession;
         let automation = registry
             .create_automation(definition, 100, test_identity())
             .unwrap();
@@ -3587,32 +3700,188 @@ mod tests {
         let agent = registry
             .bind_agent(accepted.agent.id, None, HostedSession::Chat(session))
             .unwrap();
+        let firing = finish_run(registry, &accepted.run, 205);
+        (automation, firing, agent)
+    }
+
+    fn finish_run(registry: &mut Registry, run: &crate::agent_execution::Run, now: u64) -> Firing {
+        use crate::agent_execution::{State, Update};
         let started = registry
             .update_agent_run(
-                accepted.run.id,
-                accepted.run.revision,
+                run.id,
+                run.revision,
                 Update::Started {
                     provider_key: "fixture-turn".into(),
                 },
-                205,
+                now,
             )
             .unwrap();
         registry
             .update_agent_run(
-                accepted.run.id,
+                run.id,
                 started.revision,
                 Update::Finished {
                     state: State::Succeeded,
                     result: Default::default(),
                 },
-                210,
+                now + 5,
             )
             .unwrap();
-        let firing = registry
-            .reconcile_automation_run(accepted.run.id, 220)
+        registry
+            .reconcile_automation_run(run.id, now + 15)
             .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_visible_fresh_run_keeps_its_exact_pane_after_reopening_the_store() {
+        use crate::model::{CardId, CardKind};
+        let (mut registry, directory, mut definition) = fixture();
+        definition.session_mode = SessionMode::Fresh;
+        definition.visibility = None;
+        let (automation, firing, agent) = completed_run(&mut registry, definition);
+        let run = firing.run.unwrap();
+        let card = CardId::from_uuid(agent.id.as_uuid());
+
+        // A visibility edit made after acceptance applies to the next firing.
+        let mut background = automation.definition.clone();
+        background.visibility = Some(Visibility::Headless);
+        let edited = registry
+            .edit_automation(
+                automation.id,
+                automation.revision,
+                background,
+                225,
+                test_identity(),
+            )
             .unwrap();
-        (automation, firing, agent)
+        assert!(registry.publish_automation_dispatch(agent.id, run).unwrap());
+        assert!(!registry.publish_automation_dispatch(agent.id, run).unwrap());
+        assert!(registry.keeps_automation_pane(&firing, &agent).unwrap());
+        assert!(registry.automation_needs_provider(&agent).unwrap());
+        registry
+            .finish_automation_release(firing.id, &agent, 230)
+            .unwrap();
+        assert!(!registry.automation_needs_provider(&agent).unwrap());
+
+        drop(registry);
+        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+        let view = registry.pane_view(card).unwrap().unwrap();
+        assert_eq!(view.scope, agent.placement);
+        let Some(crate::agent_execution::HostedSession::Chat(source)) = &agent.session else {
+            panic!("expected the hosted chat");
+        };
+        assert_eq!(view.panes.len(), 1);
+        assert_eq!(view.panes[0].id, card);
+        assert_eq!(&view.panes[0].kind, &CardKind::Chat(source.clone()));
+        assert_eq!(registry.agent(agent.id).unwrap(), agent);
+
+        let next = registry
+            .claim_automation(
+                edited.id,
+                edited.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                300,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert_ne!(next.agent.id, agent.id);
+        assert!(
+            !registry
+                .publish_automation_dispatch(next.agent.id, next.run.id)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn reused_background_agent_opens_once_when_selected_and_respects_retirement() {
+        use crate::{model::CardId, workspace_model::views::Change};
+        let (mut registry, directory, definition) = fixture();
+        let (automation, firing, agent) = completed_run(&mut registry, definition);
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        assert!(
+            !registry
+                .publish_automation_dispatch(agent.id, firing.run.unwrap())
+                .unwrap()
+        );
+        assert!(registry.pane_view(card).unwrap().is_none());
+        registry
+            .finish_automation_release(firing.id, &agent, 230)
+            .unwrap();
+
+        let mut visible = automation.definition.clone();
+        visible.visibility = Some(Visibility::Headfull);
+        let automation = registry
+            .edit_automation(
+                automation.id,
+                automation.revision,
+                visible,
+                240,
+                test_identity(),
+            )
+            .unwrap();
+        let claim = |registry: &mut Registry, now| {
+            registry
+                .claim_automation(
+                    automation.id,
+                    automation.execution_revision,
+                    None,
+                    crate::automations::Trigger::Manual {
+                        request: Uuid::new_v4(),
+                    },
+                    None,
+                    true,
+                    now,
+                )
+                .unwrap()
+                .accepted
+                .unwrap()
+        };
+        let next = claim(&mut registry, 300);
+        assert_eq!(next.agent.id, agent.id);
+        assert!(
+            registry
+                .publish_automation_dispatch(agent.id, next.run.id)
+                .unwrap()
+        );
+        assert!(
+            !registry
+                .publish_automation_dispatch(agent.id, next.run.id)
+                .unwrap()
+        );
+        let view = registry.pane_view(card).unwrap().unwrap();
+        assert_eq!(view.panes.len(), 1);
+
+        // A durable user removal must win even if the provider is still
+        // running and the next firing reuses its exact identity.
+        registry
+            .apply(&ModelEdit::ChangeView {
+                scope: view.scope,
+                expected_revision: view.revision,
+                operation: Uuid::new_v4(),
+                change: Change::Remove { id: card },
+            })
+            .unwrap();
+        let firing = finish_run(&mut registry, &next.run, 310);
+        registry
+            .finish_automation_release(firing.id, &agent, 330)
+            .unwrap();
+        drop(registry);
+        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+        let again = claim(&mut registry, 400);
+        assert_eq!(again.agent.id, agent.id);
+        assert!(
+            !registry
+                .publish_automation_dispatch(agent.id, again.run.id)
+                .unwrap()
+        );
+        assert!(registry.pane_view(card).unwrap().is_none());
     }
 
     /// Worktree strips take no new pane. An automation placed in the main
@@ -3628,7 +3897,7 @@ mod tests {
             path: directory.path().into(),
         });
         definition.session_mode = SessionMode::Fresh;
-        let (automation, _, agent) = completed_reusable_run(&mut registry, definition.clone());
+        let (automation, _, agent) = completed_run(&mut registry, definition.clone());
         let owned = agent.channel().expect("a channel of its own");
         assert_eq!(
             registry.automation(automation.id).unwrap().channel,
@@ -3657,7 +3926,7 @@ mod tests {
                 path: checkout.linked.clone(),
             }),
         };
-        let (automation, _, agent) = completed_reusable_run(&mut registry, definition);
+        let (automation, _, agent) = completed_run(&mut registry, definition);
         let shared = agent.channel().expect("the worktree's channel");
         assert_eq!(
             registry.automation(automation.id).unwrap().channel,
@@ -3728,7 +3997,7 @@ mod tests {
             for custom_title in [None, Some("My standup channel")] {
                 let (mut registry, directory, mut definition) = fixture();
                 definition.session_mode = mode;
-                let (automation, firing, agent) = completed_reusable_run(&mut registry, definition);
+                let (automation, firing, agent) = completed_run(&mut registry, definition);
                 let channel = registry
                     .model()
                     .unwrap()
@@ -3833,7 +4102,7 @@ mod tests {
             workspace_model::views::{Change, Pane},
         };
         let (mut registry, directory, definition) = fixture();
-        let (automation, firing, agent) = completed_reusable_run(&mut registry, definition);
+        let (automation, firing, agent) = completed_run(&mut registry, definition);
         let owned_channel = agent.channel().unwrap();
         let id = ChannelId::new();
         registry
@@ -3957,7 +4226,7 @@ mod tests {
     #[test]
     fn interactive_takeover_between_idle_receipt_and_release_keeps_the_firing_owned() {
         let (mut registry, _directory, definition) = fixture();
-        let (automation, firing, agent) = completed_reusable_run(&mut registry, definition);
+        let (automation, firing, agent) = completed_run(&mut registry, definition);
         registry.claim_agent_interaction(agent.id, None).unwrap();
         assert!(
             registry
@@ -3985,7 +4254,7 @@ mod tests {
     #[test]
     fn closing_an_idle_reused_agent_lets_the_next_firing_start_a_new_one() {
         let (mut registry, _directory, definition) = fixture();
-        let (automation, firing, agent) = completed_reusable_run(&mut registry, definition);
+        let (automation, firing, agent) = completed_run(&mut registry, definition);
         registry
             .finish_automation_release(firing.id, &agent, 230)
             .unwrap();
@@ -4018,7 +4287,7 @@ mod tests {
         for mode in [SessionMode::Reuse, SessionMode::Fresh] {
             let (mut registry, _directory, mut definition) = fixture();
             definition.session_mode = mode;
-            let (automation, firing, agent) = completed_reusable_run(&mut registry, definition);
+            let (automation, firing, agent) = completed_run(&mut registry, definition);
             let removed = agent.channel().unwrap();
             // Closing the channel's last conversation closes the agent and
             // then removes the channel.
@@ -4059,7 +4328,7 @@ mod tests {
     #[test]
     fn changing_launch_or_removing_definition_cannot_orphan_an_idle_reused_provider() {
         let (mut registry, _directory, definition) = fixture();
-        let (automation, firing, agent) = completed_reusable_run(&mut registry, definition.clone());
+        let (automation, firing, agent) = completed_run(&mut registry, definition.clone());
         registry
             .finish_automation_release(firing.id, &agent, 230)
             .unwrap();

@@ -164,8 +164,8 @@ fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
 }
 
 /// `id`'s agent, if any, when stopping it holds up nothing the daemon owes
-/// it; `Err` when it is an automation's, its agent has a run or launch
-/// unfinished, a message waits for it, or the registry can't say.
+/// it. The registry may still owe it a run, a launch, a message, or an
+/// exact provider for a reusable automation.
 pub(in crate::host) fn owes_nothing(
     registry: &super::super::model::Registry,
     id: TerminalId,
@@ -184,13 +184,11 @@ pub(in crate::host) fn owes_nothing(
     let Some(agent) = registry.agent_for_session(id).map_err(owed)? else {
         return Ok(None);
     };
-    let busy = matches!(
-        agent.origin,
-        crate::agent_execution::Origin::Automation { .. }
-    ) || !registry
-        .unfinished_agent_runs(agent.id)
-        .map_err(owed)?
-        .is_empty()
+    let busy = registry.automation_needs_provider(&agent).map_err(owed)?
+        || !registry
+            .unfinished_agent_runs(agent.id)
+            .map_err(owed)?
+            .is_empty()
         || registry
             .pending_agent_launch(agent.id)
             .map_err(owed)?

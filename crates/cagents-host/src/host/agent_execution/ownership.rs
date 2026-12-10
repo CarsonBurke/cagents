@@ -205,14 +205,27 @@ pub(in crate::host) fn reconcile_agent_run(
         .control_gate
         .clone();
     let _control = control.shared();
-    reconcile_agent_run_under_control(host, expected, retire)
+    let release = if retire {
+        AutomationRelease::Close
+    } else {
+        AutomationRelease::Reuse
+    };
+    reconcile_agent_run_under_control(host, expected, release)
+}
+
+/// What the scheduler needs proved before releasing a finished firing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum AutomationRelease {
+    Close,
+    KeepPane,
+    Reuse,
 }
 
 /// Management RPC variant; its caller already holds the daemon control gate.
 pub(in crate::host) fn reconcile_agent_run_under_control(
     host: &SharedHost,
     expected: &Run,
-    retire: bool,
+    release: AutomationRelease,
 ) -> Result<Reconciliation, String> {
     if !expected.state.is_terminal() || expected.state == State::Interrupted {
         return Err("An unfinished or uncertain run cannot be automatically reconciled".into());
@@ -269,7 +282,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             // A provider from an earlier kernel boot cannot still own a
             // process. Retire only its completed historical execution; never
             // borrow cleanup authority from a replacement with the same ID.
-            let previous_boot = retire
+            let previous_boot = release != AutomationRelease::Reuse
                 && state.proof().is_complete()
                 && source.proof.as_ref().is_some_and(|proof| {
                     proof.is_complete() && proof.boot_id != state.proof().boot_id
@@ -328,13 +341,21 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             }
             // The transaction repeats these fences against the scheduler's
             // independent WAL connection before any authority is revoked.
-            if !store.retire_completed_automation_process(&agent, expected, now())? {
+            if !store.settle_previous_boot_automation(
+                &agent,
+                expected,
+                now(),
+                release == AutomationRelease::KeepPane,
+            )? {
                 return Err("The historical agent changed before its retirement".into());
             }
             drop(store);
             drop(_reservation);
             announce(host, &registry);
-            return Ok(Reconciliation::Closed);
+            return Ok(match release {
+                AutomationRelease::KeepPane => Reconciliation::Idle,
+                AutomationRelease::Close | AutomationRelease::Reuse => Reconciliation::Closed,
+            });
         }
         let handle = handle.ok_or(
             "The saved agent is not attached. Open its latest run to restore or close the agent, then retry this action",
@@ -351,12 +372,12 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 return Err("The provider is not idle; automatic cleanup did not stop it".into());
             }
             Some(snapshot.generation)
-        } else if !retire {
+        } else if release == AutomationRelease::Reuse {
             return Err("The provider ended and cannot accept another scheduled prompt".into());
         } else {
             None
         };
-        if !retire {
+        if release != AutomationRelease::Close {
             return Ok(Reconciliation::Idle);
         }
         if let Some(generation) = idle_generation {
@@ -372,7 +393,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             ClientRequest::ChatClose { chat_id: source.id },
         )
         .map_err(|error| error.message)?;
-    } else if !retire {
+    } else if release != AutomationRelease::Close {
         // A conclusive pre-provider failure has nothing to reuse. Retire only
         // its exact empty dispatch, so normal scheduler release can clear the
         // reusable slot without replaying the failed run. Pending or uncertain

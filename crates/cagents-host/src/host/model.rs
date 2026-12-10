@@ -90,7 +90,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 52;
+const SCHEMA_VERSION: u32 = 53;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -1836,6 +1836,14 @@ fn migrate_through(
     if version < 52 && target >= 52 {
         pane_chat_starts::migrate_local_replacements(tx)?;
         schema::migration_checkpoint(52)?;
+    }
+    if version < 53 && target >= 53 {
+        tx.execute_batch(
+            "ALTER TABLE automation_firings ADD COLUMN auto_open INTEGER NOT NULL DEFAULT 0
+                 CHECK(auto_open IN (0,1));",
+        )
+        .map_err(|error| error.to_string())?;
+        schema::migration_checkpoint(53)?;
     }
     Ok(())
 }
