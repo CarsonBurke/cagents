@@ -213,7 +213,7 @@ private fun AttentionCard(
     val title = session?.let(::sessionTitle) ?: "On the computer"
     val context = listOfNotNull(
         place.ifBlank { null },
-        session?.providerLabel,
+        session?.providerLabel?.takeUnless { titleNamesProvider(session) },
         relativeAge(session?.activeAt, now),
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {

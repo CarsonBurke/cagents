@@ -391,14 +391,14 @@ internal fun SessionRow(
     val details = listOfNotNull(
         stateText(session),
         if (nested) "Agent" else null,
-        session.providerLabel,
+        session.providerLabel.takeUnless { titleNamesProvider(session) },
         if (terminal) "Terminal" else null,
         age,
     )
     val spoken = listOfNotNull(
         stateText(session),
         if (nested) "agent started by the session above" else null,
-        session.providerLabel,
+        session.providerLabel.takeUnless { titleNamesProvider(session) },
         if (terminal) "in a terminal, open it on the computer" else null,
         spokenAge(session.activeAt, now)?.let { "active $it" },
         session.failure?.takeIf { it.isNotBlank() }?.let { "problem: $it" },

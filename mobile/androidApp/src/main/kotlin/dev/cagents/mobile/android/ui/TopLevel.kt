@@ -214,8 +214,39 @@ fun ThreePaneScaffoldScope.ChoosePlaceholder(text: String) {
     }
 }
 
-fun sessionTitle(session: Session): String =
-    session.title?.takeIf { it.isNotBlank() }
-        ?: session.project?.takeIf { it.isNotBlank() }?.let { "Untitled · $it" }
-        ?: session.providerLabel
-        ?: "Untitled session"
+/**
+ * What a session is called. One the provider hasn't named yet, such as a
+ * terminal agent before its first title, is called by what it is and where
+ * it works, "Claude Code in journal", so agents in one project stay apart
+ * and a notification still says which it is.
+ */
+fun sessionTitle(session: Session): String {
+    session.title?.takeIf { it.isNotBlank() }?.let { return it }
+    val provider = session.providerLabel?.takeIf { it.isNotBlank() }
+    val folder = sessionFolder(session)
+    return when {
+        provider != null && folder != null -> "$provider in $folder"
+        provider != null -> provider
+        folder != null -> "Untitled session in $folder"
+        else -> "Untitled session"
+    }
+}
+
+/**
+ * Whether [sessionTitle] already says the session's provider, so a line
+ * beneath it needn't say it again.
+ */
+fun titleNamesProvider(session: Session): Boolean =
+    session.title.isNullOrBlank() && !session.providerLabel.isNullOrBlank()
+
+/**
+ * The folder a session works in, by name, else its project's name. A linked
+ * worktree's folder is named after its branch, which the session's row shows
+ * already, so it goes by its project.
+ */
+private fun sessionFolder(session: Session): String? {
+    val project = session.project?.takeIf { it.isNotBlank() }
+    if (session.worktree != null && project != null) return project
+    return session.directory?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotBlank() }
+        ?: project
+}
