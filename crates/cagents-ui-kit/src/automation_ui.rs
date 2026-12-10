@@ -8,7 +8,7 @@ use crate::{
     agent_execution::{Spec, Surface, Target},
     automations::{
         Automation, Definition, Firing, HistoryCursor, Request, Response, RunDetail, Schedule,
-        SchedulePattern, SessionMode, Summary,
+        SchedulePattern, SessionMode, Summary, Visibility,
     },
     design::space,
     ui_controls::Calendar,
@@ -96,6 +96,7 @@ pub enum Action {
     Target(usize),
     Schedule(usize),
     Weekday(usize),
+    ShowAgent(bool),
     Reuse(bool),
     Precheck(bool),
     ToggleAdvanced,
@@ -303,6 +304,7 @@ struct DraftValues {
     target: Option<usize>,
     schedule: usize,
     weekday: usize,
+    visibility: Visibility,
     reuse: bool,
     precheck: bool,
     prompt: String,
@@ -336,6 +338,7 @@ pub struct Draft {
     target: Option<usize>,
     schedule: usize,
     weekday: usize,
+    visibility: Visibility,
     reuse: bool,
     precheck: bool,
     advanced: bool,
@@ -376,6 +379,7 @@ impl Draft {
             target: (!targets.is_empty()).then_some(0),
             schedule: 1,
             weekday: 0,
+            visibility: Visibility::Headfull,
             reuse: false,
             precheck: false,
             advanced: false,
@@ -422,6 +426,7 @@ impl Draft {
                     defaults: BTreeMap::new(),
                 });
             }
+            value.visibility = definition.visibility.unwrap_or_default();
             value.reuse = definition.session_mode == SessionMode::Reuse;
             value.prompt = text_editor::Content::with_text(&definition.prompt);
             if let Some(precheck) = &definition.precheck {
@@ -508,6 +513,7 @@ impl Draft {
             target: self.target,
             schedule: self.schedule,
             weekday: self.weekday,
+            visibility: self.visibility,
             reuse: self.reuse,
             precheck: self.precheck,
             prompt: self.prompt.text(),
@@ -638,7 +644,7 @@ impl Draft {
                 reasoning_effort: self.launch.effort.clone(),
             },
             schedule,
-            visibility: None,
+            visibility: Some(self.visibility),
             session_mode: if self.reuse {
                 SessionMode::Reuse
             } else {
@@ -977,6 +983,7 @@ impl State {
             | Action::Account(..)
             | Action::Model(..)
             | Action::Effort(..)
+            | Action::ShowAgent(..)
             | Action::Reuse(..)
             | Action::Precheck(..) => self.draft.is_some(),
             Action::Provider(index) => self.draft.as_ref().is_some_and(|draft| {
@@ -1922,6 +1929,15 @@ impl State {
             Action::Weekday(index) if index < WEEKDAYS.len() => {
                 if let Some(draft) = &mut self.draft {
                     draft.weekday = index;
+                }
+            }
+            Action::ShowAgent(show) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.visibility = if show {
+                        Visibility::Headfull
+                    } else {
+                        Visibility::Headless
+                    };
                 }
             }
             Action::Reuse(value) => {
@@ -3122,6 +3138,11 @@ impl Draft {
             .into(),
             self.model_picker(models),
             self.effort_picker(models),
+            crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
+                .label("Show the agent in the workspace")
+                .on_toggle(Action::ShowAgent)
+                .into(),
+            crate::design::caption("When off, you can open the agent from run history.").into(),
             crate::design::caption("Instructions").into(),
             crate::ui_controls::field::editor("Automation instructions", &self.prompt)
                 .on_action(Action::Prompt)
@@ -3767,7 +3788,7 @@ pub mod test_support {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
                 },
-                visibility: None,
+                visibility: Some(Visibility::Headless),
                 session_mode: SessionMode::Fresh,
                 precheck: None,
             },
@@ -6057,6 +6078,64 @@ mod tests {
         draft
             .definition(&state.models)
             .map(|definition| definition.agent.reasoning_effort)
+    }
+
+    #[test]
+    fn a_new_automation_saves_with_its_agent_visible_by_default() {
+        let (mut state, _) = editing(None, None);
+        state.update(Action::CancelEdit);
+        state.update(Action::New);
+        state.update(Action::Provider(1));
+        state.update(Action::Field(Field::Name, "Daily review".into()));
+        state.update(Action::Field(Field::Timezone, "UTC".into()));
+        state.update(Action::Prompt(text_editor::Action::Edit(
+            text_editor::Edit::Insert('x'),
+        )));
+
+        let Some(Effect::Request {
+            request: Request::Create { definition },
+            ..
+        }) = state.update(Action::Save)
+        else {
+            panic!("a new automation should save: {:?}", state.error);
+        };
+        assert_eq!(definition.visibility, Some(Visibility::Headfull));
+    }
+
+    #[test]
+    fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
+        for (saved, show, expected) in [
+            (None, true, Visibility::Headfull),
+            (Some(Visibility::Headless), true, Visibility::Headfull),
+            (Some(Visibility::Headfull), false, Visibility::Headless),
+        ] {
+            let (mut state, mut existing) = editing(None, None);
+            state.update(Action::CancelEdit);
+            existing.definition.visibility = saved;
+            state.selected = Some(existing.clone());
+            state.update(Action::Edit);
+            assert_eq!(
+                state.draft.as_ref().unwrap().visibility,
+                saved.unwrap_or_default()
+            );
+            assert!(!state.draft_dirty());
+
+            state.update(Action::ShowAgent(show));
+            assert!(state.draft_dirty());
+            state.update(Action::ShowAgent(!show));
+            assert!(!state.draft_dirty());
+            state.update(Action::ShowAgent(show));
+
+            let Some(Effect::Request {
+                request: Request::Edit { definition, .. },
+                ..
+            }) = state.update(Action::Save)
+            else {
+                panic!("visibility should save: {:?}", state.error);
+            };
+            assert_eq!(definition.visibility, Some(expected));
+            assert!(definition.same_execution_as(&existing.definition));
+        }
     }
 
     #[test]

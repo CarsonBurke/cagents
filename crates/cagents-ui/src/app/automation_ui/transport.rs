@@ -42,7 +42,8 @@ impl Connection {
         &mut self,
         request: Request,
     ) -> Result<Response, crate::control::ControlError> {
-        self.client.automation(self.authority.clone(), request)
+        self.client
+            .automation_with_visibility(self.authority.clone(), request)
     }
 
     /// A saved-command request, with the captured caller's authority.
