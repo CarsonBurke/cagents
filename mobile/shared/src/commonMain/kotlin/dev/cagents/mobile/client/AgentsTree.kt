@@ -73,7 +73,9 @@ data class AgentsTree(
             val (named, unnamed) = entries.partition { !it.session.project.isNullOrBlank() }
             val projects = named
                 .groupBy { it.session.project!! }
-                .toSortedMap(String.CASE_INSENSITIVE_ORDER)
+                // Case decides only the order: ignoring it alone, "api" and
+                // "API" would be one key, keeping only the last's agents.
+                .toSortedMap(String.CASE_INSENSITIVE_ORDER.then(naturalOrder()))
                 .map { (name, members) ->
                     ProjectGroup(id = "name/$name", name = name, channels = emptyList(), loose = members.sortedWith(SidebarOrder))
                 }

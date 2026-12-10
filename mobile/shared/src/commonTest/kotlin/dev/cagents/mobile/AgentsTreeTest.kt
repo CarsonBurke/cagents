@@ -123,4 +123,14 @@ class AgentsTreeTest {
         assertTrue(tree.projects.all { it.channels.isEmpty() })
         assertEquals(listOf("c"), tree.elsewhere.map { it.session.id })
     }
+
+    @Test
+    fun projectsWhoseNamesDifferOnlyInCaseKeepEachTheirAgents() {
+        val tree = AgentsTree.of(
+            listOf(session("a", name = "api"), session("b", name = "API"), session("c", name = "Web"), session("d", name = "api")),
+            projects = null,
+        )
+        assertEquals(listOf("API", "api", "Web"), tree.projects.map { it.name })
+        assertEquals(listOf(listOf("b"), listOf("a", "d"), listOf("c")), tree.projects.map { group -> group.loose.map { it.session.id }.sorted() })
+    }
 }
