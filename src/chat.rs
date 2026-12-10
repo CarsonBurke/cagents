@@ -4796,7 +4796,11 @@ pub struct Choice {
 #[serde(remote = "Self")]
 pub struct Field {
     pub id: String,
+    /// A short header naming the field, such as "Report"; empty when the
+    /// provider gives none. Readers show it small, above the description.
     pub label: String,
+    /// What the field asks, such as "Which crash report should I start
+    /// with?", or more words about what the label names.
     pub description: String,
     pub choices: Vec<Choice>,
     pub multiple: bool,

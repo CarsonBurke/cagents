@@ -1049,6 +1049,7 @@ fn recorded_message_timestamp_reads_relative_to_now_and_says_when_it_changes() {
 #[test]
 fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     use iced::advanced::widget::{Operation, operation::TextInput};
+    use iced::advanced::{Layout, mouse};
     #[derive(Default)]
     struct Inputs(Vec<String>);
     impl Operation for Inputs {
@@ -1079,14 +1080,19 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         initial: String::new(),
         choices_only,
     };
+    let question = "Which color should I use?";
     let request = chat::Request {
         kind: chat::RequestKind::Question,
         id: "ask".into(),
         title: "Questions".into(),
-        description: String::new(),
+        description: chat::CLAUDE_QUESTION_WAITING.into(),
         fields: vec![
             field("closed", vec![choice("warm"), choice("dry")], true),
-            field("open", vec![choice("green"), choice("red")], false),
+            chat::Field {
+                label: "Color".into(),
+                description: question.into(),
+                ..field(question, vec![choice("green"), choice("red")], false)
+            },
             // A field with nothing to choose takes text whatever it says.
             field("plain", vec![], true),
         ],
@@ -1109,7 +1115,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     let renderer = crate::app::tests::headless_renderer();
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
     let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
-    let typed_into: Vec<&str> = ["closed", "open", "plain"]
+    let typed_into: Vec<&str> = ["closed", question, "plain"]
         .into_iter()
         .filter(|field| {
             inputs
@@ -1118,7 +1124,16 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
                 .any(|id| id.contains(&format!(".ask.{field}")))
         })
         .collect();
-    assert_eq!(typed_into, ["open", "plain"], "{:?}", inputs.0);
+    assert_eq!(typed_into, [question, "plain"], "{:?}", inputs.0);
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let names: Vec<_> = a11y_nodes(&nodes)
+        .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::TextInput)
+        .filter_map(|node| node.node().label())
+        .collect();
+    assert_eq!(names, [question, "plain"]);
 
     // This view denies without a note, so it offers no box for one.
     let approval = chat::Request {

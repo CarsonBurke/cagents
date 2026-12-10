@@ -109,9 +109,8 @@ impl FrameContext {
     }
 }
 
-/// Public prompts are provider-neutral here: Claude puts its question in the
-/// field label and Codex puts it in the description. Retain both, without
-/// copying field defaults or answers, under the same bounded Markdown scan.
+/// Summarize the public field labels and descriptions in a bounded Markdown
+/// scan. Field defaults and answers stay out of the preview.
 fn public_question_preview(request: &Request) -> Option<String> {
     if request.kind != RequestKind::Question {
         return None;
@@ -119,12 +118,14 @@ fn public_question_preview(request: &Request) -> Option<String> {
     // Some providers put the question in the request message and repeat its
     // heading as the field label (OMP); those fields contain input help, not
     // a replacement for that message. Keep the existing meaningful message
-    // first in that shape. Claude/Codex have distinct public question labels.
-    let message_first = request
-        .fields
-        .iter()
-        .filter(|field| !field.secret)
-        .all(|field| field.label.is_empty() || field.label == request.title);
+    // first in that shape. Claude and Codex put their questions in the
+    // fields and use the request message to say that they're waiting.
+    let message_first = !crate::chat::QUESTION_WAITING.contains(&request.description.as_str())
+        && request
+            .fields
+            .iter()
+            .filter(|field| !field.secret)
+            .all(|field| field.label.is_empty() || field.label == request.title);
     let mut text = if message_first {
         bounded(&request.description, RETAINED_BYTES)
     } else {
@@ -361,8 +362,8 @@ mod tests {
                 fields: vec![
                     Field {
                         id: "public".into(),
-                        label: "Which `config_file.rs` strategy?".into(),
-                        description: "Migration".into(),
+                        label: "Migration".into(),
+                        description: "Which `config_file.rs` strategy?".into(),
                         choices: vec![Choice {
                             id: "keep".into(),
                             label: "Keep".into(),

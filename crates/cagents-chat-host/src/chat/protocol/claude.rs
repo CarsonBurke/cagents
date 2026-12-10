@@ -2974,14 +2974,14 @@ impl Claude {
                         let matching: Vec<_> =
                             answers.iter().filter(|a| a.field == field.id).collect();
                         if matching.len() != 1 {
-                            return Err(format!("Missing or duplicate answer for {}", field.label));
+                            return Err(format!("Missing or duplicate answer for “{}”", field.id));
                         }
                         let values = &matching[0].values;
                         if values.is_empty()
                             || (!field.multiple && values.len() != 1)
                             || values.iter().any(|s| s.trim().is_empty())
                         {
-                            return Err(format!("Invalid answer for {}", field.label));
+                            return Err(format!("Invalid answer for “{}”", field.id));
                         }
                         result.insert(field.id, Value::String(values.join(", ")));
                     }
@@ -10024,8 +10024,10 @@ fn question_fields(input: &Value) -> Result<Vec<Field>, String> {
         }
         fields.push(Field {
             id: text.into(),
-            label: text.into(),
-            description: string(question, "header").into(),
+            // The chip-sized header ("Report") names the question as Codex's
+            // does; the question itself is what the reader answers.
+            label: string(question, "header").into(),
+            description: text.into(),
             choices,
             multiple: question["multiSelect"].as_bool().unwrap_or(false),
             secret: false,

@@ -10686,8 +10686,11 @@ fn field_view<'a>(
             .unwrap_or("");
         let request_id = request.id.clone();
         let field_id = field.id.clone();
-        // A field with only its question, as Antigravity's are, is named by it.
-        let name = if field.label.is_empty() {
+        // Claude uses the whole question as the field ID and the label as a
+        // short heading. Name its answer box after the question.
+        let claude_prompt =
+            request.description == chat::CLAUDE_QUESTION_WAITING && field.description == field.id;
+        let name = if field.label.is_empty() || claude_prompt {
             field.description.as_str()
         } else {
             field.label.as_str()
