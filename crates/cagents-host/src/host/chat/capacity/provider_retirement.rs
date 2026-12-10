@@ -553,6 +553,8 @@ mod tests {
         let (host, request, path) = fixture();
         let _lease = lease(&host);
         let _notifications = notifications(&host);
+        host.lock().unwrap().chat_deliveries =
+            Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
         let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
@@ -617,7 +619,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(refusal.code, ProtocolErrorCode::NotAdmitted);
+        assert_eq!(refusal.code, ProtocolErrorCode::NotAdmitted, "{refusal:?}");
         assert_eq!(refusal.message, chat::failure::PARKED_BEFORE_INPUT);
         assert_eq!(
             std::fs::read_to_string(path.parent().unwrap().join("prompts"))
