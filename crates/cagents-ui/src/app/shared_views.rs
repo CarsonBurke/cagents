@@ -4901,6 +4901,13 @@ impl Cagents {
             ViewProjection::Structural(scopes) => Some(scopes),
             _ => None,
         };
+        // Both startup admission and projection use raw registry membership.
+        // Withdraw hidden automation panes before trying to seed local cards
+        // into a scope the daemon already says does not hold them.
+        let listed = self.registry_listed_panes();
+        if !presentation {
+            self.detach_hidden_automation_panes(selected, &listed);
+        }
         // A selected pass reports its own stages; a structural pass reports
         // finer ones, since it is the one every changing edge pays.
         let mut phase = WorkspaceProjectionTiming::new(true);
@@ -5152,9 +5159,6 @@ impl Cagents {
         }
         phase.mark(stage("selected_prepare", "shared_worktrees"));
         let projection_timing = measure(Stage::Projection);
-        // Whether the registry lists a pane, read once for every pane this
-        // pass projects rather than by a walk of every view for each.
-        let listed = self.registry_listed_panes();
         // A full overlay leaves existing views in canonical order. A pending
         // transfer can append a scope, which uses the live checks.
         let mut facts = canonical_rows.map(|count| {
@@ -6075,10 +6079,6 @@ impl Cagents {
             {
                 continue;
             }
-            if self.hidden_automation_pane(id, view, listed) {
-                self.detach_automation_pane(id);
-                continue;
-            }
             // A refused new terminal says so in its pane until it is
             // retried or closed; no view was ever asked to list it.
             if self.awaits_first_publication(id, view)
@@ -6897,21 +6897,54 @@ impl Cagents {
         )
     }
 
-    /// The host can withdraw an automatically published pane for a later
-    /// headless firing without retiring its reusable agent. Only committed
-    /// membership and the same live agent authorize detaching the local copy.
-    fn hidden_automation_pane(&self, id: CardId, view: &View, listed: &HashSet<CardId>) -> bool {
-        !listed.contains(&id)
-            && self.shared_views.attached.contains(&id)
-            && !view.retired.contains(&id)
-            && self
-                .workspace_model
-                .views
-                .iter()
-                .any(|canonical| canonical.scope == view.scope)
-            && self.workspace_model.agents.iter().any(|agent| {
-                agent.placement == view.scope && self.matches_live_automation_pane(id, agent)
+    /// A cached automatic pane does not get to seed itself into a view after
+    /// a headless firing removed it. An explicitly opening or moving pane
+    /// still has its ordinary publication pending.
+    fn detach_hidden_automation_panes(
+        &mut self,
+        selected: Option<&HashSet<Scope>>,
+        listed: &HashSet<CardId>,
+    ) {
+        let hidden = self
+            .workspace_model
+            .agents
+            .iter()
+            .filter_map(|agent| {
+                let id = CardId::from_uuid(agent.id.as_uuid());
+                let scope = &agent.placement;
+                if listed.contains(&id)
+                    || !self.shared_views.attached.contains(&id)
+                    || self.shared_views.quarantined.contains(&id)
+                    || self.reopen_pending(id)
+                    || selected.is_some_and(|selected| !selected.contains(scope))
+                    || !self.matches_live_automation_pane(id, agent)
+                    || self.shared_views.pending.iter().any(|(_, _, change)| {
+                        change.pane_id() == id
+                            && matches!(
+                                change,
+                                Change::Insert { .. }
+                                    | Change::InsertIfEmpty { .. }
+                                    | Change::Transfer { .. }
+                            )
+                    })
+                {
+                    return None;
+                }
+                let view = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .find(|view| &view.scope == scope)?;
+                if view.retired.contains(&id) || !self.local_view_cards(scope).contains(&id) {
+                    return None;
+                }
+                Some(id)
             })
+            .collect::<Vec<_>>();
+        for id in hidden {
+            self.detach_automation_pane(id);
+            self.remove_shared_channel_member(id);
+        }
     }
 
     /// A channel can disappear while a reusable automation is still bound to
@@ -7001,6 +7034,8 @@ impl Cagents {
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.retain(|card| card.id != id);
         durable.card_scopes.remove(&id);
+        durable.local_only_cards.remove(&id);
+        durable.pending_chat_admissions.remove(&id);
         durable.worktree_focus.retain(|_, focused| *focused != id);
         self.worktree_owners.remove(&id);
     }

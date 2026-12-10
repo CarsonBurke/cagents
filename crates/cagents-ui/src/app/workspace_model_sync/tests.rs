@@ -4637,7 +4637,8 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
         ))),
     )));
     assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
-    let restored_state = app.durable.clone();
+    let restored_state = app.persistent_workspace();
+    assert_eq!(restored_state.chat_drafts[&pane.id], draft);
     // A newer canonical view withdraws the automatic presentation without a
     // user close. The same agent and its exact conversation are still live.
     model.sequence += 1;
@@ -4654,14 +4655,25 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
     restored.durable = restored_state;
     restored.sidebar_model = app.sidebar_model.clone();
     restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+    restored.chat_ui = super::super::chat_ui::State::for_workspace(&restored.durable);
     restored.shared_views = super::super::shared_views::State::for_workspace(&restored.durable);
+    let published = intercept_publishes(&mut restored);
     assert!(restored.shared_views.attached.contains(&pane.id));
     drop(restored.initialize_runtimes());
     assert!(!restored.chat_start_pending(pane.id));
+    assert!(restored.chat_awaiting_admission(pane.id));
     drop(restored.apply_workspace_model_update(connected(model.clone())));
     assert!(restored.card_state(pane.id).is_none());
     assert!(!restored.cards.contains_key(&pane.id));
     assert!(!restored.chat_start_pending(pane.id));
+    assert!(!restored.durable.pending_chat_admissions.contains_key(&pane.id));
+    assert_eq!(restored.durable.kept_chat_drafts[&pane.id].text, draft);
+    assert!(restored.shared_views.scope_settled(&Scope::Channel(destination)));
+    assert!(drain(&published).iter().all(|edit| match edit {
+        ModelEdit::SeedView { panes, .. } => panes.iter().all(|saved| saved.id != pane.id),
+        ModelEdit::ChangeView { change, .. } => change.pane_id() != pane.id,
+        _ => true,
+    }));
 
     let hidden = app.persistent_workspace();
     let directory = tempfile::tempdir().unwrap();
