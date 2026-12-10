@@ -9020,12 +9020,10 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
         collapsed_tree.find(&selection_row_focus_id(row)).is_none(),
         "the wait must be exposed by the header while its child is unmounted"
     );
+    let collapsed_name = format!("{}, 2 rows", model.projects[0].chrome.open_name);
     let names = accessible_names(&headless_renderer(), collapsed);
     assert!(
-        names.contains(&format!(
-            "{}, 2 rows, agent waiting for your input",
-            model.projects[0].chrome.open_name
-        )),
+        names.contains(&format!("{collapsed_name}, agent waiting for your input")),
         "the collapsed project button describes its waiting indicator: {names:?}"
     );
     // The working pane's own row, under In progress, draws a spinner;
@@ -9045,7 +9043,7 @@ fn attention_keeps_a_waiting_pane_visible_beside_a_working_pane() {
             &headless_renderer(),
             project_section(&model, &all, project, false)
         )
-        .contains(&model.projects[0].chrome.open_name.to_string())
+        .contains(&collapsed_name)
     );
     state.apply(&SidebarAction::ToggleProject(project));
     for compact in [false, true] {
