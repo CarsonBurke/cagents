@@ -1072,10 +1072,9 @@ class Evidence(unittest.TestCase):
 
     def shared_checkout(self, name: str = "before", *, on_main: bool = True,
                         arguments: str | None = None) -> Path:
-        """A clean checkout of a main commit that builds through this tool's
-        gate and lane, from the arguments its own tool lists, as a main commit
-        does when the tool is run from a recent branch, where a sentinel keeps
-        main's builds."""
+        """A clean checkout of a main commit, with the arguments its own tool
+        lists, as a main commit has when the tool is run from a recent branch,
+        where a sentinel keeps main's builds."""
         path = self.checkout(name)
         for script in ("cargo-lane", "cargo-gate"):
             shutil.copy(REPOSITORY / "scripts" / script, path / "scripts" / script)
@@ -1119,8 +1118,6 @@ class Evidence(unittest.TestCase):
     def test_only_a_clean_before_side_built_by_its_own_scripts_is_kept(self) -> None:
         # The after side is the change under review.
         self.run_tool("build", "after", str(self.shared_checkout("after")))
-        # A checkout whose gate differs from this tool's would build it otherwise.
-        self.run_tool("build", "before", str(self.checkout("before")))
         dirty = self.shared_checkout("dirty")
         (dirty / "edited").write_text("new")
         self.run_tool("build", "before", str(dirty))
@@ -1134,6 +1131,19 @@ class Evidence(unittest.TestCase):
         branch = self.root / "branch"
         self.assertIn("for other tasks", self.run_tool("build", "before", str(branch), "--main", extra={
             "CAGENTS_EVIDENCE_TASK": str(self.root / "other-task")}).stdout)
+
+    def test_a_build_is_kept_across_gate_and_lane_edits(self) -> None:
+        # This tool's gate builds the commit either way, and an edit that
+        # gates or reports builds differently changes nothing it compiles.
+        checkout = self.shared_checkout()
+        for script in ("cargo-lane", "cargo-gate"):
+            with (checkout / "scripts" / script).open("a") as edited:
+                edited.write("\n# An unrelated edit since.\n")
+        git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "commit", "-qam", "gate"], check=True, env=self.env)
+        subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, env=self.env)
+        self.assertIn("for other tasks", self.run_tool("build", "before", str(checkout)).stdout)
+        self.assertTrue((self.main_builds / self.head(checkout)).is_dir())
 
     def test_without_a_sentinel_nothing_is_kept(self) -> None:
         checkout = self.shared_checkout()

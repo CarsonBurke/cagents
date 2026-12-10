@@ -667,19 +667,23 @@ take_main_build() {
 
 # The commit whose build CHECKOUT would make for every task, where a main
 # build sentinel keeps main's builds: a clean checkout of a commit on main,
-# as MAIN says or the checkout's origin/main shows, compiled through the same
-# gate and lane, from the same arguments, as the commit's own tool would, so
-# the sentinel and every task take it as their own.
+# as MAIN says or the checkout's origin/main shows, built from the same
+# arguments as the commit's own tool would, so the sentinel and every task
+# take it as their own.
+#
+# The checkout's gate and lane don't count. This tool's gate builds it, or
+# the newer one installed in its place, as the sentinel's builds of main
+# came from whichever gate was installed then; the lane only chooses how
+# Cargo reports. What the executables hold comes from the commit's source,
+# its toolchain pin and Cargo settings, the build arguments compared here,
+# and the compiler settings, with which nothing is kept.
 shareable_build() {
-    local checkout=$1 main=$2 script
+    local checkout=$1 main=$2
     [ -f "$main_builds/.lock" ] || return 1
     [ "$main" = true ] ||
         git -C "$checkout" merge-base --is-ancestor HEAD refs/remotes/origin/main 2>/dev/null || return 1
     [ -z "$(cd -- "$checkout" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
         git -c core.excludesFile=/dev/null status --porcelain=v1)" ] || return 1
-    for script in cargo-lane cargo-gate; do
-        cmp -s -- "$tool_root/scripts/$script" "$checkout/scripts/$script" || return 1
-    done
     [ "$(cd -- "$checkout" && scripts/native-evidence __build-arguments 2>/dev/null)" = \
         "$(build_arguments browserless "$checkout")" ] || return 1
     git -C "$checkout" rev-parse HEAD
