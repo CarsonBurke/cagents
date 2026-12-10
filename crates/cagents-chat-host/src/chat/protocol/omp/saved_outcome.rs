@@ -1,6 +1,6 @@
 //! Record the current confirmed turn and its unknown outcome, if any.
 //! An outcome can restore only against the exchange it originally ended.
-use crate::chat::Launch;
+use crate::chat::{Launch, UnknownTurnOutcome};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -175,7 +175,8 @@ impl Exchange {
 #[derive(Clone, Serialize, Deserialize)]
 struct Receipt {
     exchange: Exchange,
-    finished_at: u64,
+    #[serde(flatten)]
+    outcome: UnknownTurnOutcome,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -287,7 +288,7 @@ pub(super) struct SavedOutcome {
     live: Exchange,
     settled: Option<Exchange>,
     saved_at: Option<u64>,
-    unknown: Option<u64>,
+    unknown: Option<UnknownTurnOutcome>,
     save_retry: Option<SaveRetry>,
     turn: Option<uuid::Uuid>,
     /// This turn's Started record has yet to be published. Until it is, a
@@ -336,7 +337,11 @@ impl SavedOutcome {
         }
     }
 
-    pub(super) fn finish_history(&mut self, session: &str, idle: bool) -> Option<u64> {
+    pub(super) fn finish_history(
+        &mut self,
+        session: &str,
+        idle: bool,
+    ) -> Option<UnknownTurnOutcome> {
         let restore = std::mem::take(&mut self.restore);
         self.live = self.history.take()?;
         self.settled = Some(self.live.clone());
@@ -357,8 +362,8 @@ impl SavedOutcome {
         if receipt.exchange != self.live {
             return None;
         }
-        self.saved_at = Some(receipt.finished_at);
-        self.saved_at
+        self.saved_at = Some(receipt.outcome.finished_at);
+        Some(receipt.outcome)
     }
 
     pub(super) fn live_item(&mut self, message: &serde_json::Value, key: &str) {
@@ -475,10 +480,10 @@ impl SavedOutcome {
     pub(super) fn maintain(
         &mut self,
         session: Option<&str>,
-        finished_at: Option<u64>,
+        outcome: Option<UnknownTurnOutcome>,
         now: Instant,
     ) {
-        self.unknown = finished_at;
+        self.unknown = outcome;
         self.retry(session, now);
     }
 
@@ -486,7 +491,7 @@ impl SavedOutcome {
         let save = self
             .save_retry
             .as_ref()
-            .filter(|retry| self.unknown == Some(retry.receipt.finished_at))
+            .filter(|retry| self.unknown == Some(retry.receipt.outcome))
             .map(|retry| retry.at);
         let start = self.start_retry_at.filter(|_| self.start_on_identity);
         save.into_iter().chain(start).min()
@@ -499,19 +504,19 @@ impl SavedOutcome {
             // preceding turn's record and be dropped as displaced.
             return;
         }
-        if let (Some(session), Some(finished_at)) = (session, self.unknown) {
-            self.save(session, finished_at, now);
+        if let (Some(session), Some(outcome)) = (session, self.unknown) {
+            self.save(session, outcome, now);
         }
     }
 
-    fn save(&mut self, session: &str, finished_at: u64, now: Instant) {
-        if self.saved_at == Some(finished_at) {
+    fn save(&mut self, session: &str, outcome: UnknownTurnOutcome, now: Instant) {
+        if self.saved_at == Some(outcome.finished_at) {
             return;
         }
         let retry = self
             .save_retry
             .as_ref()
-            .filter(|retry| retry.receipt.finished_at == finished_at);
+            .filter(|retry| retry.receipt.outcome == outcome);
         if retry.is_some_and(|retry| now < retry.at) {
             return;
         }
@@ -533,7 +538,7 @@ impl SavedOutcome {
                 };
                 Receipt {
                     exchange: exchange.clone(),
-                    finished_at,
+                    outcome,
                 }
             }
         };
@@ -547,7 +552,7 @@ impl SavedOutcome {
         );
         match result {
             Ok(()) => {
-                self.saved_at = Some(finished_at);
+                self.saved_at = Some(outcome.finished_at);
                 self.save_retry = None;
             }
             Err(error) => {
@@ -567,7 +572,24 @@ impl SavedOutcome {
 mod tests {
     use super::*;
 
+    fn unknown(finished_at: u64) -> UnknownTurnOutcome {
+        UnknownTurnOutcome {
+            finished_at,
+            stopped_by_reader: false,
+        }
+    }
+
     const SESSION: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    #[test]
+    fn an_older_receipt_restores_without_reader_attribution() {
+        let receipt: Receipt = serde_json::from_value(serde_json::json!({
+            "exchange": { "prompt": vec![1u8; 32], "reply": null },
+            "finished_at": 42,
+        }))
+        .unwrap();
+        assert_eq!(receipt.outcome, unknown(42));
+    }
 
     #[test]
     fn an_old_outcome_cannot_replace_a_newer_turn() {
@@ -587,7 +609,7 @@ mod tests {
                         prompt: Some([1; 32]),
                         reply: None,
                     },
-                    finished_at: 42,
+                    outcome: unknown(42),
                 },
             },
         )
@@ -606,7 +628,7 @@ mod tests {
                         prompt: Some([1; 32]),
                         reply: None,
                     },
-                    finished_at: 42,
+                    outcome: unknown(42),
                 },
             },
         )
@@ -630,14 +652,14 @@ mod tests {
         saved.start(Some(OTHER));
         saved.live_item(&prompt, "user:1");
         saved.settle();
-        saved.maintain(Some(OTHER), Some(42), Instant::now());
+        saved.maintain(Some(OTHER), Some(unknown(42)), Instant::now());
         assert_eq!(saved.retry_at(), None);
         drop(saved);
 
         let mut reopened = SavedOutcome::new(directory, true);
         reopened.begin_history();
         reopened.history_item(&prompt, "user:1");
-        assert_eq!(reopened.finish_history(OTHER, true), Some(42));
+        assert_eq!(reopened.finish_history(OTHER, true), Some(unknown(42)));
     }
 
     #[test]
@@ -650,7 +672,7 @@ mod tests {
         saved.start(Some(SESSION));
         saved.live_item(&prompt, "user:1");
         saved.settle();
-        saved.maintain(Some(SESSION), Some(42), now);
+        saved.maintain(Some(SESSION), Some(unknown(42)), now);
         let path = saved.path(SESSION).unwrap();
         let active = lock_current(&path, libc::LOCK_EX).unwrap().unwrap();
         assert_eq!(
@@ -679,7 +701,7 @@ mod tests {
         });
         let path = saved.path(SESSION).unwrap();
         let active = lock_current(&path, libc::LOCK_EX).unwrap().unwrap();
-        saved.maintain(Some(SESSION), Some(42), now);
+        saved.maintain(Some(SESSION), Some(unknown(42)), now);
         assert_eq!(saved.retry_at(), Some(now + RETRY_INTERVAL));
 
         saved.prepare_prompt(Some(SESSION)).unwrap();
@@ -704,7 +726,7 @@ mod tests {
         });
         let path = old.path(SESSION).unwrap();
         let held = lock_current(&path, libc::LOCK_EX).unwrap().unwrap();
-        old.maintain(Some(SESSION), Some(42), now);
+        old.maintain(Some(SESSION), Some(unknown(42)), now);
         assert_eq!(old.retry_at(), Some(now + RETRY_INTERVAL));
         drop(held);
 
@@ -732,12 +754,12 @@ mod tests {
             reply: None,
         });
         let now = Instant::now();
-        saved.maintain(Some(SESSION), Some(42), now);
+        saved.maintain(Some(SESSION), Some(unknown(42)), now);
         assert_eq!(saved.retry_at(), Some(now + RETRY_INTERVAL));
 
         fs::remove_file(&directory).unwrap();
         fs::rename(moved, directory).unwrap();
-        saved.maintain(Some(SESSION), Some(42), now);
+        saved.maintain(Some(SESSION), Some(unknown(42)), now);
         let path = saved.path(SESSION).unwrap();
         assert!(matches!(
             SessionTurn::read(&fs::File::open(&path).unwrap()).unwrap(),
@@ -765,7 +787,7 @@ mod tests {
                 prompt: Some([2; 32]),
                 reply: None,
             },
-            finished_at: 7,
+            outcome: unknown(7),
         };
         let old = uuid::Uuid::new_v4();
         publish(&path, &SessionTurn::Started { turn: old }).unwrap();
@@ -789,7 +811,7 @@ mod tests {
             prompt: Some([1; 32]),
             reply: None,
         });
-        saved.maintain(Some(SESSION), Some(42), now);
+        saved.maintain(Some(SESSION), Some(unknown(42)), now);
         let retry = saved.retry_at().expect("the start write retries");
 
         fs::remove_file(&directory).unwrap();

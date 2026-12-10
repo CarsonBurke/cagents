@@ -2428,11 +2428,14 @@ fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
     assert_eq!(state.detail, "Working");
     apply_event(&mut state, &mut indices, status(false, "Ready"));
     assert_eq!(state.detail, crate::chat::TURN_OUTCOME_UNKNOWN);
-    // Compaction between turns neither hides nor clears it.
+    // Stop during idle compaction cannot relabel the preceding turn.
     apply_event(&mut state, &mut indices, status(true, "Compacting"));
     assert_eq!(state.detail, "Compacting");
+    apply_event(&mut state, &mut indices, Event::ReaderStopAccepted);
     apply_event(&mut state, &mut indices, status(false, "Ready"));
     assert_eq!(state.detail, crate::chat::TURN_OUTCOME_UNKNOWN);
+    assert!(!state.reader_stop_accepted);
+    assert!(!state.unknown_turn_stopped_by_reader);
 
     // The next turn starts afresh, back in the provider's own words.
     apply_event(&mut state, &mut indices, Event::TurnStarted);
@@ -2497,6 +2500,93 @@ fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
     );
     apply_event(&mut state, &mut indices, status(false, "Ready"));
     assert_eq!(state.detail, "Ready");
+}
+
+#[test]
+fn a_delayed_reader_stop_is_attributed_to_the_turn_it_ends() {
+    use crate::notifications::Kind;
+
+    struct NextTurn;
+    impl Adapter for NextTurn {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::TurnStarted,
+                    Event::Status {
+                        busy: true,
+                        detail: "Working".into(),
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            assert_eq!(command, Command::Refresh);
+            Ok(Step {
+                events: vec![
+                    Event::TurnFinished {
+                        key: None,
+                        outcome: Kind::Succeeded,
+                    },
+                    Event::TurnStarted,
+                ],
+                ..Step::default()
+            })
+        }
+
+        fn interrupt_by_reader(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::ReaderStopAccepted,
+                    Event::TurnFinished {
+                        key: None,
+                        outcome: Kind::Interrupted,
+                    },
+                    Event::Status {
+                        busy: false,
+                        detail: "Ready".into(),
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter = Box::new(NextTurn);
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    let first = until(&handle, |snapshot| snapshot.busy);
+    handle.command(Command::Refresh).unwrap();
+    until(&handle, |snapshot| {
+        snapshot.turn_generation == first.turn_generation + 1
+    });
+
+    handle.command(Command::Interrupt).unwrap();
+    let stopped = until(&handle, |snapshot| {
+        snapshot.detail == crate::chat::TURN_OUTCOME_UNKNOWN
+    });
+    assert_eq!(stopped.turn_generation, first.turn_generation + 1);
+    assert!(stopped.unknown_turn_stopped_by_reader);
 }
 
 /// A provider can say how a turn ended after the conversation came to rest.

@@ -2618,6 +2618,11 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub turn_awaits_outcome: bool,
+    /// The provider accepted a reader Stop for this parent turn.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub reader_stop_accepted: bool,
     /// The provider's own last status detail, which `detail` returns to
     /// once no outcome is said in its place. Absent until the provider has
     /// given one in this process.
@@ -2763,6 +2768,12 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_provider_parking"
     )]
     pub provider_parked: bool,
+    /// The last turn ended with an unknown outcome after the reader stopped it.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_reader_stop_attribution"
+    )]
+    pub unknown_turn_stopped_by_reader: bool,
 }
 
 impl Serialize for Snapshot {
@@ -2774,23 +2785,26 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, PROVIDER_PARKING, SCHEDULES,
-            SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
+            ACP_REASONING_OBSERVATIONS, HISTORY_EXTENTS, PROVIDER_PARKING, READER_STOP_ATTRIBUTION,
+            SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(PROVIDER_PARKING) {
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+        }
+        if decoding_before(READER_STOP_ATTRIBUTION) {
             return Self::deserialize(WithoutTrailing::new(deserializer, 1));
         }
         Self::deserialize(deserializer)
@@ -4408,6 +4422,15 @@ pub const TURN_INTERRUPTED: &str = "Turn interrupted";
 /// [`TURN_INTERRUPTED`]; an older client takes it for an ordinary finish.
 pub const TURN_OUTCOME_UNKNOWN: &str = "Turn outcome unknown";
 
+/// Evidence kept when a turn settled without a confirmed provider outcome.
+#[cfg(feature = "host")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownTurnOutcome {
+    pub finished_at: u64,
+    #[serde(default)]
+    pub stopped_by_reader: bool,
+}
+
 /// What a person can ask a conversation whose last turn ended with
 /// [`TURN_OUTCOME_UNKNOWN`]: to look at what it got done before going on,
 /// rather than repeat work that may already have happened.
@@ -5614,12 +5637,14 @@ pub enum Event {
     #[cfg(feature = "host")]
     #[serde(skip)]
     TurnAdopted,
+    /// The provider accepted a reader's Stop for the parent turn awaiting its outcome.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    ReaderStopAccepted,
     /// The provider's confirmed history matches a saved unknown outcome.
     #[cfg(feature = "host")]
     #[serde(skip)]
-    UnknownTurnRestored {
-        finished_at: u64,
-    },
+    UnknownTurnRestored(UnknownTurnOutcome),
     /// Append bytes to a running tool's input in the daemon's transcript store.
     #[cfg(feature = "host")]
     #[serde(skip)]

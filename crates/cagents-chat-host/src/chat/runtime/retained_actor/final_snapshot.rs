@@ -659,6 +659,7 @@ fn retired_remnant(snapshot: &Snapshot) -> Snapshot {
         generation: snapshot.generation,
         turn_generation: snapshot.turn_generation,
         finished_at: snapshot.finished_at,
+        unknown_turn_stopped_by_reader: snapshot.unknown_turn_stopped_by_reader,
         detail: snapshot.detail.clone(),
         session_id: snapshot.session_id.clone(),
         native_continuity: snapshot.native_continuity.clone(),
