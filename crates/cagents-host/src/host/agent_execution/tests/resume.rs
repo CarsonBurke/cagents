@@ -113,7 +113,7 @@ pub(in crate::host) fn save_confirmed_claude_history(path: &Path, confirmed: &st
 }
 
 /// Shows `chat` in pane `card` of a new channel of `project`.
-fn pane_in_a_new_channel(
+pub(super) fn pane_in_a_new_channel(
     host: &SharedHost,
     project: &Path,
     card: crate::model::CardId,
