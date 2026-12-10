@@ -61,6 +61,10 @@ impl Handle {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
+    pub(super) fn author_lineages(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        self.store().author_lineages()
+    }
+
     pub(super) fn process(
         &self,
         host: &SharedHost,

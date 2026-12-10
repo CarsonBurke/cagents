@@ -51,6 +51,11 @@ const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 const SCOPED_CLOSE: &str = "retained-close-scope-1";
 const PROVIDER_RETIREMENT: &str = "retained-provider-retirement-1";
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Explicit close waits for the provider to acknowledge interruption and exit,
+/// then allows time for the helper to reap orphans and publish the final state.
+const CLOSE_TIMEOUT: Duration = chat::INTERRUPT_TIMEOUT
+    .saturating_add(chat::TERMINATE_GRACE)
+    .saturating_add(Duration::from_secs(8));
 /// How often the serve loop checks admitted inputs for completion.
 const INPUT_COMPLETION_POLL: Duration = Duration::from_millis(20);
 /// How long a caller waits for an input's acknowledgement before reporting
@@ -3277,11 +3282,16 @@ impl RemoteActor {
             }
         }
     }
-    fn close_method(&self, method: &str, args: Value, require_exact: bool) -> Result<(), String> {
-        self.publish_close_result(
-            self.call(method, self.close_args(args, require_exact)),
-            require_exact,
-        )
+    fn close_method(
+        &self,
+        method: &str,
+        args: Value,
+        require_exact: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let args = self.close_args(args, require_exact);
+        let result = self.call_until(method, args, Instant::now() + timeout);
+        self.publish_close_result(result, require_exact)
     }
 
     fn close_args(&self, args: Value, require_exact: bool) -> Value {
@@ -3312,7 +3322,7 @@ impl RemoteActor {
         detached: DetachedWork,
     ) -> Result<(), String> {
         if detached == DetachedWork::Stop {
-            return self.close_method("close_if_idle", json!([generation]), true);
+            return self.close_method("close_if_idle", json!([generation]), true, TIMEOUT);
         }
         let args = self.close_args(json!([generation, true]), false);
         match self.call("close_if_idle_for_resume", args) {
@@ -3449,7 +3459,7 @@ impl RemoteActor {
     /// A helper from before sparing ignores the decision and stops it all.
     pub fn close(&self) -> Result<(), String> {
         let spare = self.0.spare_detached.load(Ordering::Acquire);
-        self.close_method("close", json!([spare]), !spare)
+        self.close_method("close", json!([spare]), !spare, CLOSE_TIMEOUT)
     }
 }
 impl RemoteActor {

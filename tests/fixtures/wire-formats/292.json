@@ -1726,6 +1726,14 @@
               ]
             ]
           }
+        ],
+        [
+          "Hook",
+          {
+            "Newtype": {
+              "Container": "cagents::agent_execution::mailbox::Hook"
+            }
+          }
         ]
       ]
     },
@@ -1972,6 +1980,14 @@
           {
             "Newtype": {
               "Container": "cagents::agent_execution::directory::SessionsWithPlacement"
+            }
+          }
+        ],
+        [
+          "Hook",
+          {
+            "Newtype": {
+              "Option": "Str"
             }
           }
         ]
@@ -2933,6 +2949,22 @@
         ]
       ]
     },
+    "cagents::agent_execution::mailbox::Hook": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "take_until_ms",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
     "cagents::agent_execution::mailbox::Inbox": {
       "Struct": [
         [
@@ -3047,6 +3079,10 @@
         ],
         [
           "Offline",
+          "Unit"
+        ],
+        [
+          "Hooked",
           "Unit"
         ]
       ]

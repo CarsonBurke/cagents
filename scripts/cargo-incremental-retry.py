@@ -18,6 +18,8 @@ import time
 
 BUILD_DIR = "CAGENTS_BUILD_OFFLOAD_BUILD_DIR"
 WORKSPACE_DIRS = "CAGENTS_BUILD_OFFLOAD_WORKSPACE_DIRS"
+FRONTEND_THREADS = "CAGENTS_FRONTEND_THREADS"
+DEFAULT_FRONTEND_THREADS = 8
 UNDEFINED = re.compile(rb"\bundefined (?:hidden symbol|symbol|reference to)\b", re.I)
 COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
@@ -55,10 +57,37 @@ def codegen(arguments, name):
     return value
 
 
-def invocation(arguments):
+def workspace_member():
     manifest = os.environ.get("CARGO_MANIFEST_DIR")
     workspace = os.environ.get(WORKSPACE_DIRS)
-    if not manifest or not workspace or str(Path(manifest).resolve()) not in json.loads(workspace):
+    return bool(manifest and workspace and str(Path(manifest).resolve()) in json.loads(workspace))
+
+
+def parallel_frontend(arguments):
+    """Run a workspace crate's type checking and borrow checking on threads.
+
+    Our largest crates spend most of a check in the single-threaded frontend.
+    Rustc's parallel frontend shares Cargo's jobserver tokens, so it uses
+    cores that would otherwise idle while one large crate compiles. It is an
+    unstable flag on our stable toolchain, so allow no language features
+    alongside it: code must still build on stable without this wrapper.
+    Leave invocations that already choose unstable options, or keep their
+    options in an argument file, alone.
+    """
+    setting = os.environ.get(FRONTEND_THREADS) or str(DEFAULT_FRONTEND_THREADS)
+    threads = int(setting) if setting.isdecimal() else 0
+    crate = flag(arguments, "--crate-name")
+    if (threads <= 1 or "RUSTC_BOOTSTRAP" in os.environ or not re.fullmatch(r"\w+", crate)
+            or not workspace_member() or any(word.startswith(("-Z", "@")) for word in arguments[1:])):
+        return arguments
+    # Naming the crate keeps the bootstrap to this compile, should anything
+    # it runs start another compiler.
+    os.environ["RUSTC_BOOTSTRAP"] = crate
+    return [*arguments, f"-Zthreads={threads}", "-Zallow-features="]
+
+
+def invocation(arguments):
+    if not workspace_member():
         return None
     crate = flag(arguments, "--crate-name")
     incremental = codegen(arguments, "incremental")
@@ -341,7 +370,7 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
                  sorted((key, None if value is None else normalize(value))
                         for key, value in tracked.items())]
     entry = {
-        "version": 1, "crate": SHADOW_CRATE, "kind": "metadata",
+        "version": 2, "crate": SHADOW_CRATE, "kind": "metadata",
         "started_ns": started, "elapsed_ms": elapsed_ms,
         "unproven_candidate": digest(candidate),
         "compiler": digest(compiler_id),
@@ -357,6 +386,7 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
 
 
 def main(arguments):
+    arguments = parallel_frontend(arguments)
     target = invocation(arguments)
     if target is None:
         os.execvp(arguments[0], arguments)
@@ -372,11 +402,11 @@ def main(arguments):
         from hashlib import sha256
 
         started, monotonic = time.time_ns(), time.monotonic_ns()
-        diagnostic_digest = sha256()
+        diagnostic_records = []
     with compiler(arguments) as rustc:
         for record in diagnostics(rustc.stderr):
             if shadow and not artifact_notification(record):
-                diagnostic_digest.update(record)
+                diagnostic_records.append(record)
             plain = COLOR.sub(b"", record)
             human_link = human_link or plain.startswith(b"error: linking with ")
             undefined = undefined or diagnostic(record) or (human_link and bool(UNDEFINED.search(plain)))
@@ -414,7 +444,9 @@ def main(arguments):
         forward(line)
     if shadow and status == 0 and not undefined and not human_link:
         with contextlib.suppress(OSError, ValueError, KeyError, IndexError, RuntimeError):
-            record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest.hexdigest())
+            # The parallel frontend may report diagnostics in any order.
+            diagnostic_digest = sha256(b"".join(sorted(diagnostic_records))).hexdigest()
+            record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest)
     if status < 0:
         ctypes.CDLL(None).prctl(4, 0)  # PR_SET_DUMPABLE
         number = -status

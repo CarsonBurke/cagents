@@ -269,6 +269,8 @@ fn agent_access(operation: &AgentOperation) -> Access<'static> {
         | O::Inbox(_)
         | O::PeekInbox(_)
         | O::AcknowledgeInbox(_)
+        // A terminal's own messages; never a retained conversation's.
+        | O::Hook(_)
         | O::Transcript(_)
         | O::Members(_)
         | O::Sessions(_)
@@ -352,6 +354,7 @@ fn device_access(operation: &DeviceOperation) -> Access<'static> {
         // Source control reads and changes the index, as Git's Stage and
         // Commit above do, and removes nothing a recovery holds.
         | O::Repository(_)
+        | O::RepositorySave(_)
         // Reads transcripts and asks an agent for its conversations, as an
         // account probe does.
         | O::ConversationHistory(_) => Access::Open,

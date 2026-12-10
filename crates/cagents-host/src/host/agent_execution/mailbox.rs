@@ -31,6 +31,8 @@
 mod account_watch;
 mod compact;
 pub(super) use compact::{compact, status as compaction_status};
+mod hook;
+pub(in crate::host) use hook::take as take_for_hook;
 mod wait;
 
 use super::{SharedHost, SharedRegistry, caller, directory, registry};
@@ -745,6 +747,7 @@ fn leave(
         true,
     )?;
     let live = directory::live_sessions(host);
+    let hooked = hook::hooked_terminals(host);
     let registry = registry(host)?;
     let now = super::now();
     let (message, reach, recipient) = {
@@ -815,6 +818,8 @@ fn leave(
                     Reach::Conversation
                 } else if members.is_empty() {
                     Reach::Offline
+                } else if members.iter().any(|entry| hooked.contains(&entry.id)) {
+                    Reach::Hooked
                 } else {
                     Reach::Inbox
                 }
@@ -1012,17 +1017,23 @@ fn terminal_attention(
         TerminalId,
         crate::agent_execution::directory::Surface,
         Option<crate::agent::Provider>,
+        crate::agent::ActivityState,
     )],
     lineages: &std::collections::BTreeMap<TerminalId, Lineage>,
+    hooked: &BTreeSet<TerminalId>,
 ) -> Vec<crate::notifications::Event> {
     use crate::notifications::{Event, Evidence, Kind, Target};
     // Work scales with currently hosted sessions, not every retained offline
     // recipient. Any second live member makes a lineage ambiguous.
     let mut recipients = std::collections::BTreeMap::new();
-    for (id, surface, provider) in live {
+    for (id, surface, provider, state) in live {
+        // A working agent whose hook takes its messages has them before its
+        // next step; the person has nothing to do. Idle, it waits for them.
+        let taking = hooked.contains(id) && *state == crate::agent::ActivityState::Working;
         let candidate = (*surface == crate::agent_execution::directory::Surface::Terminal
-            && provider.is_some())
-        .then_some(*id);
+            && provider.is_some()
+            && !taking)
+            .then_some(*id);
         recipients
             .entry(lineages.get(id).copied().unwrap_or(Lineage(*id)))
             .and_modify(|owner| *owner = None)
@@ -1984,9 +1995,10 @@ impl Handle {
                 &heads,
                 &live
                     .iter()
-                    .map(|entry| (entry.id, entry.surface, entry.provider))
+                    .map(|entry| (entry.id, entry.surface, entry.provider, entry.state))
                     .collect::<Vec<_>>(),
                 &lineages,
+                &hook::hooked_terminals(host),
             );
             notifications.reconcile_inboxes(pending_lineages, events);
         }
@@ -3351,15 +3363,24 @@ mod tests {
 
     #[test]
     fn terminal_attention_requires_a_unique_live_provider_and_tracks_successor() {
-        use crate::{agent::Provider, agent_execution::directory::Surface};
+        use crate::{
+            agent::{ActivityState, Provider},
+            agent_execution::directory::Surface,
+        };
         let original = TerminalId::new();
         let successor = TerminalId::new();
         let lineage = Lineage(original);
         let heads = std::collections::BTreeMap::from([(lineage, MessageId::new())]);
         let lineages =
             std::collections::BTreeMap::from([(successor, lineage), (original, lineage)]);
-        let terminal = (successor, Surface::Terminal, Some(Provider::Claude));
-        let events = terminal_attention(&heads, &[terminal], &lineages);
+        let none = BTreeSet::new();
+        let terminal = (
+            successor,
+            Surface::Terminal,
+            Some(Provider::Claude),
+            ActivityState::Working,
+        );
+        let events = terminal_attention(&heads, &[terminal], &lineages, &none);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].source_session(), Some(successor));
         assert_eq!(
@@ -3367,30 +3388,71 @@ mod tests {
             crate::notifications::Target::SessionInbox(lineage)
         );
         assert!(events[0].validate().is_ok());
-        assert!(terminal_attention(&heads, &[], &lineages).is_empty());
+        assert!(terminal_attention(&heads, &[], &lineages, &none).is_empty());
         assert!(
             terminal_attention(
                 &heads,
-                &[(successor, Surface::Chat, Some(Provider::Claude))],
-                &lineages
+                &[(
+                    successor,
+                    Surface::Chat,
+                    Some(Provider::Claude),
+                    ActivityState::Working
+                )],
+                &lineages,
+                &none
             )
             .is_empty()
         );
         assert!(
-            terminal_attention(&heads, &[(successor, Surface::Terminal, None)], &lineages)
-                .is_empty()
+            terminal_attention(
+                &heads,
+                &[(successor, Surface::Terminal, None, ActivityState::Working)],
+                &lineages,
+                &none
+            )
+            .is_empty()
         );
         assert!(
             terminal_attention(
                 &heads,
                 &[
                     terminal,
-                    (original, Surface::Terminal, Some(Provider::Claude))
+                    (
+                        original,
+                        Surface::Terminal,
+                        Some(Provider::Claude),
+                        ActivityState::Working
+                    )
                 ],
-                &lineages
+                &lineages,
+                &none
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_working_agent_whose_hook_takes_its_messages_raises_no_inbox_alert() {
+        use crate::{
+            agent::{ActivityState, Provider},
+            agent_execution::directory::Surface,
+        };
+        let id = TerminalId::new();
+        let heads = std::collections::BTreeMap::from([(Lineage(id), MessageId::new())]);
+        let hooked = BTreeSet::from([id]);
+        let alerts = |state| {
+            terminal_attention(
+                &heads,
+                &[(id, Surface::Terminal, Some(Provider::Antigravity), state)],
+                &Default::default(),
+                &hooked,
+            )
+            .len()
+        };
+        assert_eq!(alerts(ActivityState::Working), 0);
+        // Idle, its hook has no step to take them into.
+        assert_eq!(alerts(ActivityState::Idle), 1);
+        assert_eq!(alerts(ActivityState::Unknown), 1);
     }
 
     #[test]

@@ -73,7 +73,7 @@ def shadow(slots, start, end):
             started, elapsed = row.get("started_ns"), row.get("elapsed_ms")
             identity = row.get("unproven_candidate")
             output = row.get("rmeta"), row.get("diagnostics")
-            if (row.get("version") == 1 and type(started) is int and type(elapsed) is int
+            if (row.get("version") == 2 and type(started) is int and type(elapsed) is int
                     and 0 <= elapsed and isinstance(identity, str)
                     and all(isinstance(digest, str) for digest in output)):
                 samples.append((started, started + elapsed * 1_000_000, slot.name, identity, output))

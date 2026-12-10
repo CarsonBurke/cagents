@@ -83,6 +83,41 @@ impl AgentProcessIdentity {
     }
 }
 
+/// The `provider` process that ran hook process `pid`: the nearest of `pid`
+/// and its ancestors that runs a provider, within the few generations a
+/// shell between them adds, when that is `provider` and still runs.
+#[cfg(feature = "host")]
+fn hook_provider(
+    pid: i32,
+    provider: Provider,
+) -> Option<(i32, crate::pinned_process::PinnedProcess, ForegroundLaunch)> {
+    let mut pid = pid;
+    for _ in 0..8 {
+        if pid <= 1 {
+            break;
+        }
+        let pin = crate::pinned_process::PinnedProcess::open(pid.try_into().ok()?).ok()?;
+        let launch =
+            read_process_launch(&ProcessView::native(pid), ForegroundRequest::process_only())?;
+        if let Some(recognized) = launch.recognized {
+            return (recognized == provider && !pin.exited().ok()?).then_some((pid, pin, launch));
+        }
+        pid = pin.parent_pid().ok()?.try_into().ok()?;
+    }
+    None
+}
+
+/// The `provider` process that ran the hook process `pid`, as
+/// [`hook_provider`] finds it.
+#[cfg(feature = "host")]
+pub fn hook_provider_process(pid: u32, provider: Provider) -> Option<AgentProcessIdentity> {
+    let (pid, _, launch) = hook_provider(pid.try_into().ok()?, provider)?;
+    Some(AgentProcessIdentity {
+        pid,
+        start: launch.start,
+    })
+}
+
 /// A hint version: the exact conversation, ready to resume.
 const EXACT: u8 = 1;
 /// A hint version: the agent was recognized, but nothing confirmed which

@@ -4154,6 +4154,7 @@ impl Worker {
                 }
                 crate::agent_execution::bundled::install(
                     crate::agent::Provider::from_program(&execution.program),
+                    &execution.arguments,
                     &skill_environment,
                     &execution.working_directory,
                 );

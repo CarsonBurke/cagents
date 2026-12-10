@@ -1729,6 +1729,34 @@ for name in BINS:
         self.assertFalse((self.state / "builds" / ".abandoned.new").exists())
 
 
+class ToolchainPathTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="sentinel-path-")
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+
+    def rustup(self):
+        proxies = self.home / "bin"
+        proxies.mkdir()
+        rustup = proxies / "rustup"
+        rustup.write_text("#!/bin/sh\n")
+        rustup.chmod(0o755)
+        return proxies
+
+    def test_rustup_proxies_come_before_a_system_cargo_once(self):
+        proxies = self.rustup()
+        environment = {"CARGO_HOME": str(self.home),
+                       "PATH": os.pathsep.join(["/shims", "/usr/bin", str(proxies)])}
+        first = sentinel.rustup_first(environment)
+        self.assertEqual(first["PATH"], os.pathsep.join([str(proxies), "/shims", "/usr/bin"]))
+        self.assertEqual(sentinel.rustup_first(first), first)
+        self.assertEqual(environment["PATH"], os.pathsep.join(["/shims", "/usr/bin", str(proxies)]))
+
+    def test_path_is_unchanged_without_rustup(self):
+        environment = {"CARGO_HOME": str(self.home), "PATH": "/usr/bin"}
+        self.assertEqual(sentinel.rustup_first(environment), environment)
+
+
 class DarwinCompilerTests(unittest.TestCase):
     def test_the_version_probe_discards_its_output_file(self):
         wrapper = ROOT / "scripts/darwin-cc"

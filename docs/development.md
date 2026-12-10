@@ -862,15 +862,21 @@ is set, as for a lock used as a mutex). A build takes extra shares only when
 they complete what it needs. The incoming peak estimate plus the unspent
 reservations for other admitted builds must fit in `MemAvailable` less
 8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
-over 10 seconds) must be at most 1%. The slice credits each scope's
-`memory.current`. The host credits unreclaimable memory because
-`MemAvailable` already treats reclaimable cache as available. The estimate uses the maximum recent
-kernel `memory.peak` for the same command kind and share count with 25%
-headroom, at least 2 GiB per share. Idle builds, combined doctests and
-commands with fewer than six recent observations reserve 4 GiB per share.
-The extra
-shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,
-it throttles builds whose peaks coincide after all.
+over 10 seconds) must be at most 1%. Both limits leave out reclaimable
+cache: `MemAvailable` already counts it as available, and the slice's charge
+counts its inactive page cache only up to what the cache trimmer below
+keeps, 3 GiB, since the trimmer drops the rest as builds need it. So
+each admitted build is credited only with the memory reclaim cannot free,
+and the estimate measures the same: the maximum recent peak, for the same
+command kind and share count, of what reclaim could not free in a build's
+scope, swap included, sampled every quarter second, with 25% headroom and at
+least 2 GiB per share. The kernel's `memory.peak` would also count the page
+cache a build's outputs fill, gigabytes for a compile of the `cagents` crate,
+which overstated builds' needs until no extra share could be admitted. Idle
+builds, combined doctests and commands with fewer than six recent
+observations reserve 4 GiB per share. The extra shares overcommit the
+slice's `MemoryHigh`, below: where builds run in scopes, it throttles builds
+whose peaks coincide after all.
 
 The main sentinel tries background checks, bisection and tests at idle CPU
 priority with private Cargo jobs and opportunistic memory admission. On a
@@ -1136,7 +1142,12 @@ Environment=PATH=%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/
 The user manager's default `PATH` has no mise shims, and without them the
 host and daemon lanes fail in `ghostty-vt-sys`'s build script because it can't
 find Zig. Adjust the shim directory if mise keeps its data elsewhere, or set
-`Environment=ZIG=` to a Zig 0.17.1 executable instead.
+`Environment=ZIG=` to a Zig 0.17.1 executable instead. Nor does it have
+rustup's proxies, so the sentinel puts `$CARGO_HOME/bin` (by default
+`~/.cargo/bin`) first on its `PATH` itself whenever rustup is there. Without
+that it would check main with whatever Cargo the system installs, not the
+toolchain `rust-toolchain.toml` pins, and could not build the executables
+native evidence takes its Before side from, so every Before would compile.
 
 Put this in `~/.config/systemd/user/cagents-main-sentinel.timer`:
 
@@ -1585,6 +1596,23 @@ the gate's default compiler wrapper, an undefined-symbol link error in a
 workspace crate moves out that crate's incremental cache and retries the
 compiler once, suppressing repeated diagnostics. The compiler fix is tracked in
 [rust-lang/rust#159287](https://github.com/rust-lang/rust/pull/159287).
+
+The same wrapper runs each workspace crate's frontend (type checking, borrow
+checking and lints) on eight threads with `-Zthreads=8`. The root crate's
+check spends most of its time there on one core: threads cut its library
+check from 32 to 18 seconds and its test check from 39 to 24. The threads take
+Cargo's jobserver tokens, so they use cores left idle while one large crate
+compiles rather than adding to the build's parallelism. The flag is unstable
+on our stable toolchain, so the wrapper sets `RUSTC_BOOTSTRAP` to the crate's
+name for that compiler process and passes `-Zallow-features=` with it: a
+`#![feature]` still fails to compile, and code that builds on fw16 builds on
+stable. Set `CAGENTS_FRONTEND_THREADS` to choose the thread count; `0`, `1` or
+any other value that isn't a number turns this off, and is the first thing to
+try if a compile hangs or the compiler panics, since the parallel frontend is
+still unstable. Rustc tracks `-Zallow-features`, so turning this off or on
+discards the workspace crates' incremental state once. Dependencies, commands
+that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set yourself are
+left as they are.
 
 Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
 debug library metadata compiles of `cagents-git-watch` through this wrapper.

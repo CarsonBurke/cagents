@@ -60,7 +60,7 @@ fn daemon_on(boot: BootId) -> SharedHost {
 
 /// Shows the agent's conversation in a channel's pane, saved with the
 /// conversation its provider confirmed, as the window showing it saves it.
-fn show_in_a_channel(host: &SharedHost, path: &Path, accepted: &Accepted) -> String {
+pub(super) fn show_in_a_channel(host: &SharedHost, path: &Path, accepted: &Accepted) -> String {
     let (chat, confirmed) = confirmed_conversation(host, path, accepted);
     let project = path.parent().unwrap().join("project");
     pane_in_a_new_channel(
@@ -572,6 +572,121 @@ fn ran(outcome: AfterBoot) -> Pass {
         AfterBoot::Ran(pass) => pass,
         other => panic!("the resume did not run: {other:?}"),
     }
+}
+
+#[test]
+fn ready_restore_leaves_an_unopened_idle_agent_for_its_next_prompt() {
+    if in_child("ready_restore_leaves_an_unopened_idle_agent_for_its_next_prompt") {
+        return;
+    }
+    use crate::upgrade::handoff::{Chat, Checkpoint, Phase, Store};
+
+    let (host, request, path) = fixture();
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let (confirmed, conversation) = confirmed_conversation(&host, &path, &accepted);
+    let source = session_of(&host, accepted.agent.id);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .bind_agent(
+            accepted.agent.id,
+            Some(&HostedSession::Chat(source.clone())),
+            HostedSession::Chat(confirmed.clone()),
+        )
+        .unwrap();
+    let (proof, handle) = {
+        let state = host.lock().unwrap();
+        (
+            state.proof().clone(),
+            state.chats[&source.id].handle.clone(),
+        )
+    };
+    // The accepted update has an exact conversation and its provider has
+    // stopped. Leave the agent bound as it was when the daemon prepared it.
+    assert!(!source.native_continuity.retains_provider());
+    let mut launch = confirmed.launch;
+    chat::protocol::align_resume_identity(&mut launch).unwrap();
+    let store = Store::discover().unwrap();
+    let mut checkpoint = Checkpoint::new(
+        proof.clone(),
+        vec![],
+        vec![],
+        vec![Chat {
+            source: source.clone(),
+            previous_sources: vec![],
+            launch,
+        }],
+    );
+    handle.close().unwrap();
+    checkpoint.phase = Phase::Ready;
+    store.save(&checkpoint).unwrap();
+    drop(host);
+
+    let root = path.parent().unwrap();
+    let processes = root.join("proc");
+    std::fs::create_dir(&processes).unwrap();
+    let replacement = daemon_on(proof.boot_id.clone());
+    let restored =
+        crate::host::state::restore_upgrade_with_digest(&replacement, &processes, None).unwrap();
+    assert!(restored.unattached.is_empty());
+    assert!(!replacement.lock().unwrap().chats.contains_key(&source.id));
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let model = registry(&replacement).unwrap();
+    assert!(
+        model
+            .lock()
+            .unwrap()
+            .agent_process_ended(accepted.agent.id)
+            .unwrap()
+    );
+    assert!(store.load().unwrap().is_none());
+    drop(model);
+    drop(replacement);
+
+    // The process proof survives another daemon restart, without needing the
+    // original Ready checkpoint or an in-memory parked attachment.
+    let replacement = daemon_on(proof.boot_id);
+    let (next, receipt) = prompt(
+        &replacement,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::Existing(accepted.agent.id),
+            prompt: "Continue the deferred conversation".into(),
+            idempotency_key: "after-deferred-startup".into(),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(receipt, Start::Sent { resumed: true });
+    assert_eq!(settled(&replacement, next.run.id).state, State::Succeeded);
+    let (reopened, identity) = confirmed_conversation(&replacement, &path, &next);
+    assert_eq!(reopened.id, source.id);
+    assert_eq!(identity, conversation);
+    assert_eq!(
+        std::fs::read_to_string(root.join("spawns"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("prompts"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    crate::host::finish_chat_shutdown(&replacement).unwrap();
 }
 
 /// The boot whose resume ran to the end, as the daemon recorded it.
