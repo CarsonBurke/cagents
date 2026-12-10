@@ -204,6 +204,21 @@ pub struct Event {
 }
 
 impl Event {
+    pub fn review_requested(request: review::ReviewRequest, destination: Destination) -> Self {
+        Self {
+            content: None,
+            evidence: Evidence {
+                key: request.request.clone(),
+                kind: Kind::ReviewRequested,
+            },
+            target: Target::PullRequest(request),
+            source_session: None,
+            provider: None,
+            directory: None,
+            destination: Some(destination),
+        }
+    }
+
     pub fn session(
         session: TerminalId,
         provider: Provider,

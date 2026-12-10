@@ -6,15 +6,21 @@
 //! not recompile it. The shared library re-exports each module under its old
 //! path.
 
+pub mod commands;
 #[doc(hidden)]
 pub mod github_failure;
 pub mod github_identity;
 #[doc(hidden)]
 pub mod github_rate_limit;
 pub mod github_status;
+pub mod project_location;
+pub mod review;
 pub mod worktree_content;
 
 use cagents_os::{process, user_runtime};
+
+/// Clone-local default shared by the local and device creation paths.
+pub const DEFAULT_MANAGED_WORKTREE_DIRECTORY: &str = ".worktrees/";
 
 // The host lane's killed-owner fixture runs beneath the supervisor the
 // shared library's tests use.

@@ -25,7 +25,7 @@ use crate::{
 };
 
 mod template;
-pub use template::UntrustedContext;
+pub use cagents_repository::commands::{Subject, SubjectKind, UntrustedContext};
 
 pub const MAX_INPUT_BYTES: usize = 4 * 1024;
 pub const MAX_PAGE: usize = 100;
@@ -225,21 +225,6 @@ pub enum ProposalState {
     Pending,
     Approved { command: Uuid, revision: u64 },
     Rejected,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SubjectKind {
-    PullRequest,
-    Issue,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Subject {
-    pub kind: SubjectKind,
-    /// Omitted for a number relative to the selected project.
-    pub repository: Option<GitHubRepoKey>,
-    pub number: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

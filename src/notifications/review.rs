@@ -1,134 +1,9 @@
 //! Exact GitHub review-request authority, independent of a provider session.
-use crate::github_identity::GitHubRepoKey;
+pub use cagents_repository::review::{Census, ObservedRequest, ReviewRequest, ScanPoint};
+use cagents_repository::review::{validate_observed, validate_stamped};
 use serde::{Deserialize, Serialize};
 
-fn valid_node(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= 256
-        && id.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'+' | b'/' | b'=')
-        })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct ReviewRequest {
-    pub host: String,
-    pub port: Option<u16>,
-    pub owner: String,
-    pub repository: String,
-    pub number: u64,
-    pub viewer: String,
-    pub request: String,
-}
-
-impl ReviewRequest {
-    pub fn validate(&self) -> Result<(), String> {
-        let component = |s: &str| {
-            !s.is_empty()
-                && s.len() <= 100
-                && s != "."
-                && s != ".."
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-        };
-        if self.host.is_empty()
-            || self.host.len() > 253
-            || self.host != self.host.to_ascii_lowercase()
-            || self.owner != self.owner.to_ascii_lowercase()
-            || self.repository != self.repository.to_ascii_lowercase()
-            || !component(&self.owner)
-            || !component(&self.repository)
-            || self.number == 0
-            || self.number > i32::MAX as u64
-            || !valid_node(&self.viewer)
-            || !valid_node(&self.request)
-        {
-            return Err("Invalid review-request identity".into());
-        }
-        let url = url::Url::parse(&self.url()).map_err(|_| "Invalid review repository host")?;
-        if url.host_str() != Some(self.host.as_str())
-            || url.username() != ""
-            || url.password().is_some()
-            || url.port_or_known_default() != Some(self.port.unwrap_or(443))
-        {
-            return Err("Invalid review repository host".into());
-        }
-        Ok(())
-    }
-
-    pub fn url(&self) -> String {
-        let authority = self
-            .port
-            .map_or_else(|| self.host.clone(), |port| format!("{}:{port}", self.host));
-        format!(
-            "https://{authority}/{}/{}/pull/{}",
-            self.owner, self.repository, self.number
-        )
-    }
-
-    /// Request IDs are immutable GitHub nodes. Route text may change (repository
-    /// rename), but the same viewer/request must never be charged a second alert.
-    #[cfg(any(feature = "host", test))]
-    pub(crate) fn storage_key(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let mut digest = Sha256::new();
-        for part in [
-            self.host.as_bytes(),
-            self.viewer.as_bytes(),
-            self.request.as_bytes(),
-        ] {
-            digest.update((part.len() as u64).to_le_bytes());
-            digest.update(part);
-        }
-        digest.update(self.port.unwrap_or(443).to_le_bytes());
-        format!("review:{:x}", digest.finalize())
-    }
-}
-
-/// The point in the credential-scoped shared cache that supplied evidence.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScanPoint {
-    pub incarnation: String,
-    pub revision: u64,
-    pub at: u64,
-}
-
-impl ScanPoint {
-    const CLOCK_ONLY: &str = "00000000-0000-0000-0000-000000000000";
-
-    /// Older shared caches record when a settled scan began, but have no
-    /// stored revision checkpoint for that start.
-    #[cfg(any(feature = "ui", feature = "host"))]
-    pub(crate) fn legacy_census(at: u64) -> Self {
-        Self {
-            incarnation: Self::CLOCK_ONLY.into(),
-            revision: 0,
-            at,
-        }
-    }
-
-    fn valid(&self) -> bool {
-        self.at > 0 && uuid::Uuid::parse_str(&self.incarnation).is_ok_and(|id| !id.is_nil())
-    }
-
-    fn valid_census(&self) -> bool {
-        self.valid() || self.at > 0 && self.incarnation == Self::CLOCK_ONLY && self.revision == 0
-    }
-
-    pub fn precedes_census(&self, start: &Self) -> bool {
-        if self.incarnation == start.incarnation && self.incarnation != Self::CLOCK_ONLY {
-            self.revision <= start.revision
-        } else {
-            self.at < start.at
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ObservedRequest {
-    pub request: ReviewRequest,
-    pub point: ScanPoint,
-}
+use crate::github_identity::GitHubRepoKey;
 
 // Kept at its original postcard shape for older carried clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,29 +14,15 @@ pub struct ObservedRequests {
 
 impl ObservedRequests {
     pub fn validate(&self) -> Result<(), String> {
-        validate_observed(&self.destination, &self.requests, self.requests.len())
+        self.destination.validate()?;
+        validate_observed(&self.requests)
     }
 
     pub fn events(self) -> impl Iterator<Item = super::Event> {
         self.requests
             .into_iter()
-            .map(move |request| request.notification(self.destination.clone()))
+            .map(move |request| super::Event::review_requested(request, self.destination.clone()))
     }
-}
-
-fn validate_observed<'a>(
-    destination: &super::Destination,
-    requests: impl IntoIterator<Item = &'a ReviewRequest>,
-    count: usize,
-) -> Result<(), String> {
-    destination.validate()?;
-    if count > 50 {
-        return Err("Review-request batch exceeds one page".into());
-    }
-    for request in requests {
-        request.validate()?;
-    }
-    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,77 +33,48 @@ pub struct StampedRequests {
 
 impl StampedRequests {
     pub fn validate(&self) -> Result<(), String> {
-        validate_observed(
-            &self.destination,
-            self.requests.iter().map(|request| &request.request),
-            self.requests.len(),
-        )?;
-        if self.requests.iter().any(|request| !request.point.valid()) {
-            return Err("Review observation has no cache identity".into());
-        }
-        Ok(())
+        self.destination.validate()?;
+        validate_stamped(&self.requests)
     }
-}
 
-impl StampedRequests {
     pub fn events(self) -> impl Iterator<Item = (super::Event, ScanPoint)> {
         self.requests
             .into_iter()
             .map(move |ObservedRequest { request, point }| {
-                (request.notification(self.destination.clone()), point)
+                (
+                    super::Event::review_requested(request, self.destination.clone()),
+                    point,
+                )
             })
     }
 }
 
-impl ReviewRequest {
-    pub fn notification(self, destination: super::Destination) -> super::Event {
-        super::Event {
-            content: None,
-            evidence: super::Evidence {
-                key: self.request.clone(),
-                kind: super::Kind::ReviewRequested,
-            },
-            target: super::Target::PullRequest(self),
-            source_session: None,
-            provider: None,
-            directory: None,
-            destination: Some(destination),
-        }
+/// Activation is a fresh authorization read, not a replay of notification
+/// content under a potentially different GitHub account.
+#[cfg(feature = "ui")]
+fn verify_current(request: &ReviewRequest) -> Result<(), String> {
+    request.validate()?;
+    let key = crate::github::PullRequestKey {
+        repository: request.repository_key(),
+        number: request.number,
+    };
+    let page = crate::github::GitHubService::system("gh")
+        .review_request_history_page(&key, None, &crate::repository::CancellationToken::new())
+        .map_err(|error| error.to_string())?;
+    if page.viewer.id != request.viewer {
+        return Err("This review alert belongs to a different GitHub account. Refresh review requests with the intended account.".into());
     }
-
-    pub fn repository_key(&self) -> GitHubRepoKey {
-        GitHubRepoKey {
-            host: self.host.clone(),
-            port: self.port,
-            owner: self.owner.clone(),
-            name: self.repository.clone(),
-        }
+    if page
+        .current
+        .as_ref()
+        .is_none_or(|current| current.id != request.request)
+    {
+        return Err(
+            "This review request is no longer current. Refresh the repository's review requests."
+                .into(),
+        );
     }
-
-    /// Activation is a fresh authorization read, not a replay of notification
-    /// content under a potentially different GitHub account.
-    #[cfg(feature = "ui")]
-    pub fn verify_current(&self) -> Result<(), String> {
-        self.validate()?;
-        let key = crate::github::PullRequestKey {
-            repository: self.repository_key(),
-            number: self.number,
-        };
-        let page = crate::github::GitHubService::system("gh")
-            .review_request_history_page(&key, None, &crate::repository::CancellationToken::new())
-            .map_err(|error| error.to_string())?;
-        if page.viewer.id != self.viewer {
-            return Err("This review alert belongs to a different GitHub account. Refresh review requests with the intended account.".into());
-        }
-        if page
-            .current
-            .as_ref()
-            .is_none_or(|request| request.id != self.request)
-        {
-            return Err("This review request is no longer current. Refresh the repository's review requests.".into());
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 /// A monitor's scope is the repository behind the exact GitHub viewer,
@@ -252,15 +84,6 @@ pub enum MonitorUpdate {
     Watching(Vec<GitHubRepoKey>),
     Completed(Census),
     Observations(StampedRequests),
-}
-
-/// Complete GitHub pagination, cached in the same credential scope as its pages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Census {
-    pub repository: GitHubRepoKey,
-    pub start: ScanPoint,
-    pub viewer: String,
-    pub current: std::collections::BTreeMap<u64, String>,
 }
 
 impl MonitorUpdate {
@@ -275,24 +98,7 @@ impl MonitorUpdate {
                 }
             }
             Self::Observations(observed) => observed.validate()?,
-            Self::Completed(census) => {
-                census
-                    .repository
-                    .validate()
-                    .map_err(|error| error.to_string())?;
-                if !census.start.valid_census()
-                    || !valid_node(&census.viewer)
-                    || census.current.len() > 4096
-                    || census
-                        .current
-                        .iter()
-                        .any(|(&number, request)| number == 0 || !valid_node(request))
-                {
-                    return Err(
-                        "Review census has invalid cache, viewer or request identities".into(),
-                    );
-                }
-            }
+            Self::Completed(census) => census.validate()?,
         }
         Ok(())
     }
@@ -327,7 +133,7 @@ pub async fn report(observed: StampedRequests) -> Result<(), String> {
 #[cfg(feature = "ui")]
 pub async fn verify(request: ReviewRequest) -> Result<ReviewRequest, String> {
     tokio::task::spawn_blocking(move || {
-        request.verify_current()?;
+        verify_current(&request)?;
         Ok(request)
     })
     .await
