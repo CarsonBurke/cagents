@@ -8748,6 +8748,56 @@ fn project_header_row<'a>(
         .into()
 }
 
+/// What a folded project holds: the badge's short form, and the full
+/// description its accessible name reads.
+struct FoldedContents {
+    badge: String,
+    described: String,
+}
+
+impl FoldedContents {
+    /// `channels` channels and `others` of `noun` (worktrees or panes). One
+    /// kind is named; a mix is counted as items in the badge, and broken
+    /// down in the description.
+    fn of(channels: usize, others: usize, noun: &str) -> Self {
+        let counted = |count: usize, noun: &str| match count {
+            1 => format!("1 {noun}"),
+            count => format!("{count} {noun}s"),
+        };
+        match (channels, others) {
+            (channels, 0) => {
+                let text = counted(channels, "channel");
+                Self {
+                    badge: text.clone(),
+                    described: text,
+                }
+            }
+            (0, others) => {
+                let text = counted(others, noun);
+                Self {
+                    badge: text.clone(),
+                    described: text,
+                }
+            }
+            (channels, others) => Self {
+                badge: counted(channels + others, "item"),
+                described: format!(
+                    "{}, {}",
+                    counted(channels, "channel"),
+                    counted(others, noun)
+                ),
+            },
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProjectIdentityDetails<'a> {
+    contents: Option<&'a str>,
+    scheduled: Option<&'a str>,
+    activity: Option<crate::agent::ActivityState>,
+}
+
 /// A project header's identity row: its icon and its name, across the whole
 /// row.
 ///
@@ -8761,8 +8811,7 @@ fn project_identity_row(
     modal_open: bool,
     compact: bool,
     query: &str,
-    scheduled: Option<&str>,
-    activity: Option<crate::agent::ActivityState>,
+    details: ProjectIdentityDetails<'_>,
 ) -> Element<'static, SidebarAction> {
     let chrome = &project.chrome;
     let grid = RowGrid::project(compact);
@@ -8772,7 +8821,11 @@ fn project_identity_row(
     } else {
         chrome.open_name.to_string()
     };
-    match activity {
+    if let Some(contents) = details.contents {
+        name.push_str(", ");
+        name.push_str(contents);
+    }
+    match details.activity {
         Some(state) if state.waits_on_user() => {
             name.push_str(", agent ");
             name.push_str(agent_wait_name(state));
@@ -8780,7 +8833,7 @@ fn project_identity_row(
         Some(crate::agent::ActivityState::Working) => name.push_str(", agent working"),
         _ => {}
     }
-    if let Some(scheduled) = scheduled {
+    if let Some(scheduled) = details.scheduled {
         name.push_str(", ");
         name.push_str(&scheduled_line(scheduled));
     }
@@ -9345,10 +9398,10 @@ fn worktree_group_row(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        let status = attention_indicator(attention)
-            .or_else(|| scheduled.map(|scheduled| scheduled_status(scheduled).element))
-            .map(|indicator| {
-                widget::container(indicator)
+        let status = attention_status(attention, StatusTooltip::Row)
+            .or_else(|| scheduled.map(|_| scheduled_status()))
+            .map(|status| {
+                widget::container(status.element)
                     .id(entity_id("worktrees.attention", project.id))
                     .into()
             });
@@ -9560,20 +9613,37 @@ fn project_view<'a>(
         None
     }
     .filter(|_| header_attention.state().is_none());
+    // A folded project says what it holds in words, so the count can't be
+    // read as a count of the status mark beside it.
+    let contents = (!expanded).then(|| {
+        let (others, noun) = if project.state.lists_panes(entity) {
+            (entity.panes.len(), "pane")
+        } else {
+            (entity.worktrees.len(), "worktree")
+        };
+        FoldedContents::of(entity.channels.len(), others, noun)
+    });
+    let activity = if project.state.worktree_display(project_id)
+        == crate::settings::SidebarWorktrees::Hidden
+        || project.state.filter == SidebarFilter::Attention
+        || (expanded && entity.kind == ProjectKind::Folder)
+    {
+        header_attention.activity()
+    } else {
+        None
+    };
     let project_identity = project_identity_row(
         entity,
         selection == Some(SidebarSelection::Project(project_id)),
         modal_open,
         false,
         &project.state.query,
-        scheduled,
-        if project.state.worktree_display(project_id) == crate::settings::SidebarWorktrees::Hidden
-            || project.state.filter == SidebarFilter::Attention
-            || (expanded && entity.kind == ProjectKind::Folder)
-        {
-            header_attention.activity()
-        } else {
-            None
+        ProjectIdentityDetails {
+            contents: contents
+                .as_ref()
+                .map(|contents| contents.described.as_str()),
+            scheduled,
+            activity,
         },
     );
 
@@ -9620,23 +9690,18 @@ fn project_view<'a>(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-    // A folded project says how many rows it holds in the neutral badge
-    // every count beside a name wears, ahead of its news: a bare figure
-    // beside a spinner or an unread badge read as a count of either.
-    if !expanded {
-        let rows = if project.state.lists_panes(entity) {
-            entity.panes.len()
-        } else {
-            entity.worktrees.len()
-        };
+    if let Some(contents) = contents {
         identity = identity.push(crate::ui_controls::count_badge(
-            (entity.channels.len() + rows).to_string(),
+            contents.badge,
             Default::default(),
         ));
     }
-    if let Some(indicator) = attention_indicator(header_attention)
-        .or_else(|| scheduled.map(|scheduled| scheduled_status(scheduled).element))
-    {
+    // The adjacent identity's tooltip shows the project path.
+    if let Some(indicator) = attention_indicator(header_attention).or_else(|| {
+        scheduled.map(|scheduled| {
+            crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
+        })
+    }) {
         identity = identity.push(indicator);
     }
     let header = project_header_row(
@@ -10390,8 +10455,8 @@ fn channel_status(
     chats: usize,
     scheduled: Option<&str>,
 ) -> Option<RowStatus<SidebarAction>> {
-    attention_status(attention)
-        .or_else(|| scheduled.map(scheduled_status))
+    attention_status(attention, StatusTooltip::Row)
+        .or_else(|| scheduled.map(|_| scheduled_status()))
         .or_else(|| {
             (chats > 1).then(|| {
                 let label = rail::count_label(chats);
@@ -10408,19 +10473,21 @@ fn channel_status(
 /// the user; without it a looping chat's row reads as finished between runs.
 fn worktree_status(row_state: &WorktreeRowState) -> Option<RowStatus<SidebarAction>> {
     match worktree_indicator(row_state)? {
-        WorktreeIndicator::Attention(summary) => attention_status(summary),
-        WorktreeIndicator::Scheduled(scheduled) => Some(scheduled_status(scheduled)),
+        // The row tooltip describes the checkout and its schedule. Live
+        // attention still needs the mark's own tooltip.
+        WorktreeIndicator::Attention(summary) => attention_status(summary, StatusTooltip::Mark),
+        WorktreeIndicator::Scheduled => Some(scheduled_status()),
     }
 }
 
 /// Which of its states a worktree row's slot shows; see [`worktree_status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WorktreeIndicator<'a> {
+enum WorktreeIndicator {
     Attention(AttentionSummary),
-    Scheduled(&'a str),
+    Scheduled,
 }
 
-fn worktree_indicator(row_state: &WorktreeRowState) -> Option<WorktreeIndicator<'_>> {
+fn worktree_indicator(row_state: &WorktreeRowState) -> Option<WorktreeIndicator> {
     [
         row_state.attention,
         AttentionSummary::card(row_state.activity, row_state.unread, None),
@@ -10428,12 +10495,10 @@ fn worktree_indicator(row_state: &WorktreeRowState) -> Option<WorktreeIndicator<
     .into_iter()
     .find(|summary| summary.state().is_some())
     .map(WorktreeIndicator::Attention)
-    .or_else(|| {
-        row_state
-            .scheduled
-            .as_deref()
-            .map(WorktreeIndicator::Scheduled)
-    })
+    .or(row_state
+        .scheduled
+        .is_some()
+        .then_some(WorktreeIndicator::Scheduled))
 }
 
 /// What a row's tooltip and accessible name say of its chats the provider
@@ -10444,13 +10509,10 @@ fn scheduled_line(scheduled: &str) -> String {
 
 /// The loop mark of a row whose idle chats the provider will run again by
 /// themselves. It is muted and asks nothing of the user, so it gives way to
-/// every attention state, and its tooltip says when the next run is.
-fn scheduled_status<Message: Clone + 'static>(scheduled: &str) -> RowStatus<Message> {
+/// every attention state. Rows describe the schedule in their own tooltip.
+fn scheduled_status<Message: Clone + 'static>() -> RowStatus<Message> {
     RowStatus {
-        element: crate::interaction::tooltip(
-            crate::ui_controls::passive_icon(Icon::Repeat.handle(), ROW_ICON_SIZE),
-            scheduled_line(scheduled),
-        ),
+        element: crate::ui_controls::passive_icon(Icon::Repeat.handle(), ROW_ICON_SIZE),
         width_bound: ROW_STATUS_WIDTH,
     }
 }
@@ -10529,7 +10591,13 @@ pub(crate) fn agent_wait_name(state: crate::agent::ActivityState) -> &'static st
 pub fn attention_indicator<Message: Clone + 'static>(
     summary: AttentionSummary,
 ) -> Option<Element<'static, Message>> {
-    attention_status(summary).map(|status| status.element)
+    attention_status(summary, StatusTooltip::Mark).map(|status| status.element)
+}
+
+/// Which tooltip describes the status when the pointer rests on its mark.
+enum StatusTooltip {
+    Row,
+    Mark,
 }
 
 /// What a row draws at its end, with the most room it can take there, for a
@@ -10550,14 +10618,16 @@ impl<Message> RowStatus<Message> {
 
 fn attention_status<Message: Clone + 'static>(
     summary: AttentionSummary,
+    tooltip: StatusTooltip,
 ) -> Option<RowStatus<Message>> {
     let state = summary.state()?;
     if summary.unread == 0 {
+        let mark = attention_mark(state, ROW_ICON_SIZE);
         return Some(RowStatus {
-            element: crate::interaction::tooltip(
-                attention_mark(state, ROW_ICON_SIZE),
-                state.look().label,
-            ),
+            element: match tooltip {
+                StatusTooltip::Row => mark,
+                StatusTooltip::Mark => crate::interaction::tooltip(mark, state.look().label),
+            },
             width_bound: ROW_STATUS_WIDTH,
         });
     }
@@ -10580,7 +10650,10 @@ fn attention_status<Message: Clone + 'static>(
         )
     };
     Some(RowStatus {
-        element: crate::interaction::tooltip(indicator, summary.description()),
+        element: match tooltip {
+            StatusTooltip::Row => indicator,
+            StatusTooltip::Mark => crate::interaction::tooltip(indicator, summary.description()),
+        },
         width_bound,
     })
 }
@@ -10763,8 +10836,8 @@ fn channel_view(
             // The mark and its badge show who is there, and the tooltip
             // lists them, so the row's end keeps to news.
             _ if has_members => RowStatus::split(
-                attention_status(attention)
-                    .or_else(|| channel.scheduled.as_deref().map(scheduled_status)),
+                attention_status(attention, StatusTooltip::Row)
+                    .or_else(|| channel.scheduled.as_ref().map(|_| scheduled_status())),
             ),
             _ => RowStatus::split(channel_status(
                 attention,
@@ -10922,8 +10995,9 @@ fn card_view(
         grid.content(
             glyph,
             Some(titled_label(&card.title, checkout, &state.query, ink)),
-            attention_indicator(shown)
-                .or_else(|| scheduled.map(|scheduled| scheduled_status(scheduled).element)),
+            attention_status(shown, StatusTooltip::Row)
+                .or_else(|| scheduled.map(|_| scheduled_status()))
+                .map(|status| status.element),
         )
     };
     let place = checkout.map_or_else(String::new, |checkout| format!(" in {checkout}"));
@@ -11131,7 +11205,7 @@ fn in_progress_row(
                 &state.query,
                 RowInk::Full,
             )),
-            attention_indicator(attention),
+            attention_status(attention, StatusTooltip::Row).map(|status| status.element),
         )
     };
     let news = attention.description();
