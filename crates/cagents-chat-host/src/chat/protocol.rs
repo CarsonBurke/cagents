@@ -768,6 +768,10 @@ pub trait Adapter: Send {
     fn outcome_pending(&self) -> bool {
         false
     }
+    /// The current conversation can be reopened safely after an idle close.
+    fn can_reopen_after_idle_retirement(&self) -> bool {
+        true
+    }
     /// A user operation outside the parent turn still awaits the provider.
     fn control_pending(&self) -> bool {
         false
@@ -1086,7 +1090,7 @@ pub fn create_for_antigravity_restart(
         .map_err(SetupError::Invalid)
 }
 
-pub fn create_for_antigravity_login_resume(
+pub fn create_for_antigravity_policy_resume(
     launch: &Launch,
     policy: &acp::antigravity::StartupPermissionPolicy,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {

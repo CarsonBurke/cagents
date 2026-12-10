@@ -7890,6 +7890,10 @@
           {
             "Container": "cagents::chat::schedule::Schedule"
           }
+        ],
+        [
+          "provider_parked",
+          "Bool"
         ]
       ]
     },

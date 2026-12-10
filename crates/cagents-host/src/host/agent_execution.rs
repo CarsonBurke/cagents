@@ -1927,6 +1927,37 @@ pub(super) fn begin_work(
     begin_work_locked(&mut state, chat, handle).unwrap_or_default()
 }
 
+/// Admit new interactive work and exclude an idle close under the same
+/// host lock. A previously admitted delivery never goes through here again.
+pub(super) fn admit_chat_input(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, chat::runtime::Rejection> {
+    use chat::runtime::Rejection;
+    let until = Instant::now() + Duration::from_secs(6);
+    loop {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(completion) = state.retiring_providers.get(&chat).cloned() {
+            drop(state);
+            if completion.wait(until) {
+                continue;
+            }
+            return Err(Rejection::Refused(
+                "The chat is still pausing. Send again when it settles.".into(),
+            ));
+        }
+        if handle.provider_parked() {
+            return Err(Rejection::Refused(
+                chat::failure::PARKED_BEFORE_INPUT.into(),
+            ));
+        }
+        return begin_work_locked(&mut state, chat, handle).ok_or_else(|| {
+            Rejection::Refused("The chat changed before it took this command".into())
+        });
+    }
+}
+
 /// Reserve the attempt before a courier claims messages or admits a compaction.
 /// Retirement checks this count under the same host lock as its close fence.
 pub(super) fn begin_courier_work(

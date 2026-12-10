@@ -121,7 +121,13 @@ struct Spare {
 
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle;
-    if !can_stop(state, id, record) || record.subscribers.values().any(|&visible| visible) {
+    if !matches!(
+        handle.native_continuity(),
+        chat::NativeContinuity::RetainedClaudeActor { .. }
+    ) || handle.actor_identity().is_none()
+        || !can_stop(state, id, record)
+        || record.subscribers.values().any(|&visible| visible)
+    {
         return None;
     }
     Some(Spare {
@@ -135,11 +141,7 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
 
 fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
     let handle = &record.handle;
-    let settled = matches!(
-        handle.native_continuity(),
-        chat::NativeContinuity::RetainedClaudeActor { .. }
-    ) && handle.actor_identity().is_some()
-        && !handle.is_close_only()
+    let settled = !handle.is_close_only()
         && holds_slot(record)
         && !handle.is_completed()
         && handle.takes_courier()

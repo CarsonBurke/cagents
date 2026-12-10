@@ -647,6 +647,7 @@ pub enum Action {
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
+    ProviderParkedBeforeSend(Target, u64),
     /// Sends again the message whose outcome was never confirmed under its
     /// key, which delivers it at most once.
     RetryUnconfirmed(Target, chat::DeliveryKey),
@@ -1312,6 +1313,7 @@ impl Action {
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
+            Self::ProviderParkedBeforeSend(..) => "ProviderParkedBeforeSend",
             Self::RetryUnconfirmed(..) => "RetryUnconfirmed",
             Self::DismissUnconfirmed(..) => "DismissUnconfirmed",
             Self::CommandsDue(..) => "CommandsDue",
@@ -1513,6 +1515,7 @@ impl Action {
                 | Self::UpdateRecoveryReady
                 | Self::UpdatesAcknowledged(..)
                 | Self::CommandFinished(..)
+                | Self::ProviderParkedBeforeSend(..)
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
                 | Self::ChangesRecoloured(..)
@@ -3834,17 +3837,33 @@ fn run_chat_command(
         delivery,
     } = dispatch;
     cosmic::task::future(async move {
+        let prompt = matches!(
+            &command,
+            Command::Prompt {
+                mode: PromptMode::Send,
+                ..
+            }
+        );
         let result = match handle {
             Some(handle) => tokio::task::spawn_blocking(move || match delivery {
-                Some(key) => handle.send_once(command, key),
-                None => handle.send(command),
+                Some(key) => handle.send_once_with_receipt(command, key),
+                None => handle.send(command).map_err(chat::StartFailure::from),
             })
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| chat::StartFailure::from(error.to_string()))
             .and_then(|result| result),
-            None => Err("The conversation disconnected before this was sent.".to_owned()),
+            None => Err("The conversation disconnected before this was sent.".into()),
         };
-        Message::ChatUi(Action::CommandFinished(target, id, result))
+        let action = if prompt
+            && result.as_ref().err().is_some_and(|failure| {
+                failure.recovery == chat::Recovery::NotAdmitted
+                    && failure.message == chat::failure::PARKED_BEFORE_INPUT
+            }) {
+            Action::ProviderParkedBeforeSend(target, id)
+        } else {
+            Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
+        };
+        Message::ChatUi(action)
     })
 }
 
@@ -4442,6 +4461,8 @@ pub(super) struct Runtime {
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,
+    /// The composer revision and send mode awaiting an exact idle resume.
+    idle_resume_send: Option<(Target, u64, PromptMode)>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
@@ -6320,6 +6341,7 @@ impl Runtime {
             view_refused: None,
             close_refusal: None,
             resume_failed: false,
+            idle_resume_send: None,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
@@ -6635,6 +6657,13 @@ impl Runtime {
         self.terminal_handoff_stopped || self.resume_failed || self.snapshot.exited
     }
 
+    fn can_send_after_idle_resume(&self) -> bool {
+        self.snapshot.provider_parked
+            && self.resumes_in_place()
+            && !self.resume_failed
+            && self.commands.is_idle()
+    }
+
     /// A conversation attached to here whose first start has yet to finish. Its
     /// provider would refuse a message, so one waits in the composer until it
     /// can go. One with history that isn't ready has lost its provider instead,
@@ -6656,7 +6685,7 @@ impl Runtime {
         !transitioning
             && !self.closed_elsewhere
             && !self.disconnected
-            && !self.provider_stopped()
+            && (!self.provider_stopped() || self.can_send_after_idle_resume())
             && self.queued.is_none()
     }
 
@@ -7088,7 +7117,7 @@ impl Runtime {
             && self.queued.is_none()
             && (self.is_draft()
                 || (!self.disconnected
-                    && !self.provider_stopped()
+                    && (!self.provider_stopped() || self.can_send_after_idle_resume())
                     && self.snapshot.read_only_reason.is_none()
                     && !self.provider_coming_up()))
     }
@@ -9202,10 +9231,11 @@ impl Runtime {
                 || self.resume_failed
                 || (self.connected()
                     && self.snapshot.exited
-                    && matches!(
-                        self.session.native_continuity,
-                        chat::NativeContinuity::RetainedClaudeActor { .. }
-                    )))
+                    && (self.snapshot.provider_parked
+                        || matches!(
+                            self.session.native_continuity,
+                            chat::NativeContinuity::RetainedClaudeActor { .. }
+                        ))))
     }
     /// Whether this runtime still has a daemon connection to its own actor.
     fn connected(&self) -> bool {
@@ -18539,7 +18569,9 @@ impl Cagents {
             _ => action.mutation_target(),
         };
         let recovery_target = match &action {
-            Action::CommandFinished(target, ..) => Some(*target),
+            Action::CommandFinished(target, ..) | Action::ProviderParkedBeforeSend(target, _) => {
+                Some(*target)
+            }
             _ => mutation,
         };
         let insertion_before = mutation.filter(|target| {
@@ -19931,6 +19963,12 @@ impl Cagents {
                                 .history_chat_readers
                                 .remove(&target.card);
                         }
+                        let confirmed_idle_resume = resumed_source.is_some()
+                            || (attempt.intent == chat::Intent::Resume
+                                && session.id == attempt.session.id
+                                && snapshot.session_id == attempt.session.launch.session_id
+                                && snapshot.ready
+                                && !snapshot.exited);
                         self.chat_ui.explicit_starts.remove(&target.card);
                         self.resolve_notice(NoticeKey::ChatAttach(target.card));
                         if account_source.is_some()
@@ -20032,6 +20070,18 @@ impl Cagents {
                                 ));
                             }
                         }
+                        let idle_resume_mode = match self.cards.get_mut(&target.card) {
+                            Some(CardRuntime::Chat(runtime)) if confirmed_idle_resume => runtime
+                                .idle_resume_send
+                                .take()
+                                .filter(|(attempt, revision, _)| {
+                                    !disconnected
+                                        && *attempt == target
+                                        && *revision == runtime.revision
+                                })
+                                .map(|(_, _, mode)| mode),
+                            _ => None,
+                        };
                         let submitted = automatic_submit
                             .filter(|send| !disconnected && send.cancelled.is_none())
                             .and_then(|send| match self.cards.get(&target.card) {
@@ -20043,6 +20093,7 @@ impl Cagents {
                                 }
                                 _ => None,
                             })
+                            .or(idle_resume_mode)
                             .map(|mode| self.handle_chat_ui(Action::Submit(target, mode)))
                             .unwrap_or_else(Task::none);
                         // The focused pane's input takes the keyboard once it
@@ -21482,6 +21533,19 @@ impl Cagents {
                 if runtime.is_draft() {
                     return self.start_chat_draft(target);
                 }
+                if runtime.can_send_after_idle_resume() {
+                    let revision = runtime.revision;
+                    let reconnect = self.handle_chat_ui(Action::Reconnect(target));
+                    if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
+                        && attempt.intent == chat::Intent::Resume
+                    {
+                        let attempted = attempt.target;
+                        if let Some(runtime) = self.chat_runtime_mut(target) {
+                            runtime.idle_resume_send = Some((attempted, revision, mode));
+                        }
+                    }
+                    return reconnect;
+                }
                 // A confirmed update holds new turns: the prompt waits in
                 // the queue like any other until the update is installed.
                 if runtime.holds_composer_prompt(mode, held_for_update) {
@@ -22368,6 +22432,38 @@ impl Cagents {
                     },
                     false,
                 );
+            }
+            Action::ProviderParkedBeforeSend(target, id) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                let Some(pending) = runtime
+                    .commands
+                    .in_flight()
+                    .filter(|pending| pending.id == id)
+                else {
+                    return Task::none();
+                };
+                // Preserve any later draft or messages. The in-flight prompt
+                // itself is the first unsent entry until its refusal is applied.
+                let can_resubmit = pending.has_fresh_unsent_prompt()
+                    && !runtime.composer_has_draft()
+                    && runtime.commands.unsent().nth(1).is_none()
+                    && runtime.followups.is_empty();
+                let snapshot = Arc::make_mut(&mut runtime.snapshot);
+                snapshot.provider_parked = true;
+                snapshot.exited = true;
+                let restored = self.handle_chat_ui_inner(Action::CommandFinished(
+                    target,
+                    id,
+                    Err(chat::failure::PARKED_BEFORE_INPUT.into()),
+                ));
+                let submit = if can_resubmit {
+                    self.handle_chat_ui(Action::Submit(target, PromptMode::Send))
+                } else {
+                    Task::none()
+                };
+                return Task::batch([restored, submit]);
             }
             Action::CommandFinished(target, id, result) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

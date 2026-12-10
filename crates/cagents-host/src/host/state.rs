@@ -381,7 +381,8 @@ pub(crate) struct HostState {
     pub(super) chat_work_instances:
         BTreeMap<TerminalId, (uuid::Uuid, super::agent_execution::ChatWork)>,
     /// Conditional provider closes awaiting a definitive outcome.
-    pub(super) retiring_providers: BTreeSet<TerminalId>,
+    pub(super) retiring_providers:
+        BTreeMap<TerminalId, Arc<super::chat::capacity::provider_retirement::Completion>>,
     /// The provider process in each terminal that showed, by calling it, that
     /// it runs the hook cagents installs for it. Lost with the daemon; the
     /// provider's next hook call shows it again.
@@ -549,7 +550,7 @@ impl HostState {
     pub(super) fn chat_availability(&self, id: TerminalId) -> super::chat::Availability {
         use super::chat::Availability;
         self.chats.get(&id).map_or(Availability::Exited, |record| {
-            Availability::of(&record.handle, self.retiring_providers.contains(&id))
+            Availability::of(&record.handle, self.retiring_providers.contains_key(&id))
         })
     }
 
@@ -586,10 +587,11 @@ impl HostState {
             return false;
         }
         self.chat_spawning.remove(&source.id);
-        if self.retiring_providers.remove(&source.id)
-            && let Some(courier) = &self.mailbox
-        {
-            courier.wake();
+        if let Some(retirement) = self.retiring_providers.remove(&source.id) {
+            retirement.finish();
+            if let Some(courier) = &self.mailbox {
+                courier.wake();
+            }
         }
         if !self.chat_releases.remove(&source.id)
             && self
@@ -670,7 +672,7 @@ impl HostState {
             reopened_runs: std::collections::VecDeque::new(),
             idle_adoptions: BTreeMap::new(),
             chat_work_instances: BTreeMap::new(),
-            retiring_providers: BTreeSet::new(),
+            retiring_providers: BTreeMap::new(),
             terminal_hooks: BTreeMap::new(),
             execution_startups: BTreeMap::new(),
             model_watchers: BTreeSet::new(),

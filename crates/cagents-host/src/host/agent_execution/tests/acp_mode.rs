@@ -446,6 +446,103 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
 }
 
 #[test]
+fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
+    if isolated("host::agent_execution::tests::acp_mode::parked_antigravity_reopens_the_confirmed_model_and_permission_mode").is_some() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("plan".into());
+
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let Some(HostedSession::Chat(source)) = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent(accepted.agent.id)
+        .unwrap()
+        .session
+    else {
+        panic!("Antigravity did not bind the conversation");
+    };
+    let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+    handle
+        .command(Command::SetModel {
+            model: "gemini-3.8-flash".into(),
+            reasoning: Some("medium".into()),
+        })
+        .unwrap();
+    eventually(
+        || {
+            handle.local_model_settings()
+                == Some((Some("gemini-3.8-flash".into()), Some("medium".into())))
+        },
+        "Antigravity did not confirm its new model",
+    );
+    let process = handle.provider_process().unwrap();
+    assert!(handle.supports_provider_retirement());
+    assert!(
+        handle
+            .try_retire_idle_provider(
+                handle.resident_generation(),
+                crate::daemon::owned_children::DetachedWork::Spare
+            )
+            .unwrap()
+    );
+    assert!(process.reaped());
+    assert!(handle.provider_parked());
+
+    let (next, receipt) = prompt(
+        &host,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::Existing(accepted.agent.id),
+            prompt: "Continue under the confirmed settings".into(),
+            idempotency_key: "after-antigravity-idle".into(),
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(receipt, Start::Sent { resumed: true });
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+    let reopened = host.lock().unwrap().chats[&source.id].handle.clone();
+    assert_eq!(
+        reopened.confirmed_session_id(),
+        handle.confirmed_session_id()
+    );
+    assert_eq!(reopened.permission_mode().as_deref(), Some("plan"));
+    assert_eq!(
+        reopened.local_model_settings(),
+        handle.local_model_settings()
+    );
+    let recorded = frames(&provider);
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|frame| frame["method"] == "session/load")
+            .count(),
+        1
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|frame| frame["method"] == "session/prompt")
+            .count(),
+        2
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+#[test]
 fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
     if isolated("host::agent_execution::tests::acp_mode::stopped_named_acp_load_resumes_with_the_exact_identity_and_account").is_some() {
         return;

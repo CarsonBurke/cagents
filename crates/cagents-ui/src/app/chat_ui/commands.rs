@@ -190,6 +190,12 @@ impl PendingCommand {
             .is_some_and(|outgoing| outgoing.again.is_some())
     }
 
+    pub(super) fn has_fresh_unsent_prompt(&self) -> bool {
+        self.outgoing
+            .as_ref()
+            .is_some_and(|outgoing| !outgoing.arrived && outgoing.again.is_none())
+    }
+
     /// The key the message this command carries is sent under, which stays
     /// the same each time it is sent.
     fn delivery(&self) -> Option<chat::DeliveryKey> {
@@ -570,7 +576,6 @@ impl Commands {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn in_flight(&self) -> Option<&PendingCommand> {
         self.in_flight.as_ref()
     }
