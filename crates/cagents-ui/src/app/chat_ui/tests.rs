@@ -15492,9 +15492,6 @@ fn cancelling_background_agents_requires_confirmation_and_disarms_at_idle() {
     drop(app.handle_chat_ui(Action::Interrupt(target)));
     assert!(chat_runtime(&app, card).interrupt_armed.is_none());
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
-    // The Stop is remembered against the running turn.
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.stopped_turn, Some(runtime.snapshot.turn_generation));
     settle(&mut app, card, Ok(()));
     drop(app.handle_chat_ui(Action::Interrupt(target)));
     let runtime = app.chat_runtime_mut(target).unwrap();

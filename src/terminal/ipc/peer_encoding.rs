@@ -197,6 +197,13 @@ pub fn before_terminal_scheduled_runs<T>(_: &T) -> bool {
     encoding_before(TERMINAL_SCHEDULED_RUNS)
 }
 
+/// Chat snapshots can attribute an unknown turn outcome to a reader Stop.
+pub const READER_STOP_ATTRIBUTION: u16 = 299;
+
+pub fn before_reader_stop_attribution<T>(_: &T) -> bool {
+    encoding_before(READER_STOP_ATTRIBUTION)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -576,6 +583,8 @@ mod tests {
             composer: Some("draft".into()),
             history_loading: true,
             provider_parked: true,
+            detail: crate::chat::TURN_OUTCOME_UNKNOWN.into(),
+            unknown_turn_stopped_by_reader: true,
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -589,6 +598,8 @@ mod tests {
             HISTORY_EXTENTS,
             PROVIDER_PARKING - 1,
             PROVIDER_PARKING,
+            READER_STOP_ATTRIBUTION - 1,
+            READER_STOP_ATTRIBUTION,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -608,6 +619,9 @@ mod tests {
             }
             if protocol < PROVIDER_PARKING {
                 expected.provider_parked = false;
+            }
+            if protocol < READER_STOP_ATTRIBUTION {
+                expected.unknown_turn_stopped_by_reader = false;
             }
             assert_eq!(following, 42);
             assert_eq!(read, expected, "protocol {protocol}");

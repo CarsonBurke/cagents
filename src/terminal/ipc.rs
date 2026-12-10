@@ -532,7 +532,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 296 includes the mailbox state of candidate author feedback.
 /// Version 297 gives terminal copy failures the same request ID as successes.
 /// Version 298 distinguishes empty conversation lists from unread ones.
-pub const PROTOCOL_VERSION: u16 = 298;
+/// Version 299 appends reader Stop attribution to chat snapshots.
+pub const PROTOCOL_VERSION: u16 = 299;
 const TERMINAL_COPY_ERRORS: u16 = 297;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
@@ -586,15 +587,15 @@ pub use peer_encoding::{
     CHOICES_ONLY, CONVERSATION_ISSUES, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH,
     ENDED_TOOL_STATUS, HISTORY_EXTENTS, INTERNAL_CHANNELS, NOT_RESUMED_NOTICES, PATCH_LINE_ORIGIN,
     PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING,
-    PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, RESUMED_PANE_MOVES, SCHEDULES,
-    SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_SCHEDULED_RUNS, USAGE_COMPACT_LIMIT,
-    WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
-    before_acp_reasoning_observations, before_browser_agents, before_choices_only,
+    PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT, READER_STOP_ATTRIBUTION, RESUMED_PANE_MOVES,
+    SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, TERMINAL_HOOKS, TERMINAL_SCHEDULED_RUNS,
+    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WORKTREE_HEAD_COMPARISON,
+    WithoutTrailing, before_acp_reasoning_observations, before_browser_agents, before_choices_only,
     before_conversation_issues, before_conversation_taking, before_history_extents,
     before_project_order, before_provider_parking, before_pull_request_reads, before_queue_holds,
-    before_resumed_pane_moves, before_schedules, before_send_queued_now, before_side_questions,
-    before_terminal_scheduled_runs, before_worktree_head_comparison, decoding_before,
-    decoding_from, encoding_before, encoding_for,
+    before_reader_stop_attribution, before_resumed_pane_moves, before_schedules,
+    before_send_queued_now, before_side_questions, before_terminal_scheduled_runs,
+    before_worktree_head_comparison, decoding_before, decoding_from, encoding_before, encoding_for,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]

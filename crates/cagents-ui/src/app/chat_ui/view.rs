@@ -3855,10 +3855,10 @@ impl Runtime {
         if self.finished_outcome() != TurnOutcome::Unknown {
             return None;
         }
-        let (caption, full) = self.closing_caption()?;
+        let (_, full) = self.closing_caption()?;
         let when = &self.finished_stamp.as_ref()?.when;
         let severity = crate::app::NoticeSeverity::Warning;
-        let own_stop = self.ended_by_own_stop();
+        let own_stop = self.snapshot.unknown_turn_stopped_by_reader;
         let body = widget::tooltip(
             crate::app::notice_body(self.unknown_outcome_text(when)),
             design::caption(full),
@@ -3887,29 +3887,23 @@ impl Runtime {
                 )
             }
         });
-        Some(crate::ui_controls::labelled(
+        Some(
             widget::container(crate::app::notice_surface(
                 severity,
                 body.into(),
                 check,
                 false,
             ))
-            .max_width(super::layout::READING_COLUMN),
-            caption,
-        ))
-    }
-
-    /// Whether the turn that ended without saying how is one the reader
-    /// pressed Stop on: the likeliest reason it said nothing.
-    pub(super) fn ended_by_own_stop(&self) -> bool {
-        self.stopped_turn == Some(self.snapshot.turn_generation)
+            .max_width(super::layout::READING_COLUMN)
+            .into(),
+        )
     }
 
     /// What the unknown-outcome notice says. After the reader's own Stop it
     /// says so first, and the way on is offered as the lesser choice, so it
     /// doesn't read as a push to resume what they just stopped.
     pub(super) fn unknown_outcome_text(&self, when: &str) -> String {
-        let mut text = if self.ended_by_own_stop() {
+        let mut text = if self.snapshot.unknown_turn_stopped_by_reader {
             format!(
                 "Stopped {when}. Some of its work may have finished first, so check what it did before relying on it."
             )

@@ -2005,19 +2005,6 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
             .unknown_outcome_text("5 min ago")
             .starts_with("This turn ended 5 min ago without reporting")
     );
-    // After the reader's own Stop on this turn, the notice says so first.
-    runtime.stopped_turn = Some(runtime.snapshot.turn_generation);
-    assert!(
-        runtime
-            .unknown_outcome_text("5 min ago")
-            .starts_with("Stopped 5 min ago.")
-    );
-    assert!(runtime.unknown_outcome_notice().is_some());
-    // A Stop on an earlier turn says nothing about this one.
-    runtime.stopped_turn = Some(runtime.snapshot.turn_generation.wrapping_sub(1));
-    assert!(!runtime.ended_by_own_stop());
-    runtime.stopped_turn = None;
-
     // An outcome said after the turn came to rest moves an ordinary finish
     // of the same turn, though a later detail of any other kind does not.
     runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
@@ -2038,6 +2025,110 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
     assert!(runtime.closing_footer(&answer).is_some());
     assert!(runtime.unknown_outcome_notice().is_none());
+}
+
+fn unknown_turn_snapshot(stopped_by_reader: bool) -> chat::Snapshot {
+    chat::Snapshot {
+        ready: true,
+        generation: 2,
+        turn_generation: 1,
+        finished_at: Some(42),
+        detail: chat::TURN_OUTCOME_UNKNOWN.into(),
+        unknown_turn_stopped_by_reader: stopped_by_reader,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_stop_while_the_turn_is_starting_uses_the_hosts_attribution() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.install_snapshot(
+        Arc::new(chat::Snapshot {
+            busy: true,
+            generation: 1,
+            ..Default::default()
+        }),
+        None,
+    );
+    runtime.install_snapshot(Arc::new(unknown_turn_snapshot(true)), None);
+    assert!(
+        runtime
+            .unknown_outcome_text("just now")
+            .starts_with("Stopped just now.")
+    );
+}
+
+#[test]
+fn idle_compaction_keeps_the_unknown_outcome_generic() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let mut snapshot = unknown_turn_snapshot(false);
+    runtime.install_snapshot(Arc::new(snapshot.clone()), None);
+    runtime.install_snapshot(
+        Arc::new(chat::Snapshot {
+            generation: 3,
+            busy: true,
+            detail: "Compacting".into(),
+            ..snapshot.clone()
+        }),
+        None,
+    );
+    snapshot.generation = 4;
+    runtime.install_snapshot(Arc::new(snapshot), None);
+    assert!(
+        runtime
+            .unknown_outcome_text("just now")
+            .starts_with("This turn ended just now")
+    );
+}
+
+#[test]
+fn a_repeated_turn_generation_carries_no_stop_attribution() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.install_snapshot(Arc::new(unknown_turn_snapshot(true)), None);
+    assert!(
+        runtime
+            .unknown_outcome_text("just now")
+            .starts_with("Stopped just now.")
+    );
+    runtime.install_snapshot(
+        Arc::new(chat::Snapshot {
+            generation: 3,
+            ..unknown_turn_snapshot(false)
+        }),
+        None,
+    );
+    assert!(
+        runtime
+            .unknown_outcome_text("just now")
+            .starts_with("This turn ended just now")
+    );
+}
+
+#[test]
+fn a_reopened_stop_notice_exposes_its_wording_and_button_separately() {
+    use super::super::test_support::{a11y_nodes, button_bounds, laid_out};
+    use cosmic::iced::{Size, advanced::Layout, mouse};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.install_snapshot(Arc::new(unknown_turn_snapshot(true)), None);
+    let when = &runtime
+        .finished_stamp
+        .as_ref()
+        .expect("the restored finish time")
+        .when;
+    let wording = runtime.unknown_outcome_text(when);
+    assert!(wording.starts_with("Stopped "));
+    let mut notice = runtime
+        .unknown_outcome_notice()
+        .expect("the restored notice");
+    let renderer = crate::app::tests::headless_renderer();
+    let (tree, layout) = laid_out(&mut notice, &renderer, Size::new(640.0, 400.0));
+    let nodes =
+        notice
+            .as_widget()
+            .a11y_nodes(Layout::new(&layout), &tree, mouse::Cursor::Unavailable);
+    assert!(a11y_nodes(&nodes).any(|node| node.node().label() == Some(wording.as_str())));
+    assert!(button_bounds(&nodes, "Ask the agent to check its work, then carry on").is_some());
 }
 
 #[test]

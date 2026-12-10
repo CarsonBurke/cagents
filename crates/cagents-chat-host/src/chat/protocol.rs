@@ -745,7 +745,7 @@ pub trait Adapter: Send {
 
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
-    fn maintain_turn_outcome(&mut self, _unknown: Option<u64>) {}
+    fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
 
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
@@ -804,6 +804,12 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// A Stop requested through the chat surface. An adapter holding the
+    /// stop for a not-yet-started turn can attribute it when that turn starts.
+    fn interrupt_by_reader(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
     /// Called after the actor checks the observed parent turn. A provider
     /// that can start independent turns needs a turn-addressed stop on the
     /// wire, since it may have advanced before the actor sees that event.

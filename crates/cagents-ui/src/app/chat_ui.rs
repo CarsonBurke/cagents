@@ -4519,9 +4519,6 @@ pub(super) struct Runtime {
     /// When a cancel that would also stop background subagents was pressed,
     /// until it is pressed again or lapses.
     pub(super) interrupt_armed: Option<Instant>,
-    /// The turn the reader last pressed Stop on, so a turn that then ends
-    /// without saying how it went is told as their own stop.
-    pub(super) stopped_turn: Option<u64>,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,
@@ -6356,7 +6353,6 @@ impl Runtime {
             find_navigation: find_navigation::State::default(),
             copy_feedback: None,
             interrupt_armed: None,
-            stopped_turn: None,
             drop_hover: false,
             cache: HashMap::new(),
             child_cache: HashMap::new(),
@@ -22628,14 +22624,6 @@ impl Cagents {
                     });
                 }
                 runtime.interrupt_armed = None;
-                // A Stop pressed before the turn has begun ends the turn
-                // about to start.
-                let generation = runtime.snapshot.turn_generation;
-                runtime.stopped_turn = Some(if runtime.snapshot.busy {
-                    generation
-                } else {
-                    generation.wrapping_add(1)
-                });
                 // Before the turn has begun, Stop also takes back what was
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
