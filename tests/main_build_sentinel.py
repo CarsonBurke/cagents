@@ -1669,6 +1669,7 @@ with open(os.environ["SENTINEL_CALLS"], "a") as out:
         "admission_timeout": os.environ.get("CAGENTS_BUILD_ADMISSION_TIMEOUT_SECONDS"),
         "yield": os.environ.get("CAGENTS_BUILD_YIELD"),
         "idle": os.environ.get("CAGENTS_BUILD_IDLE"),
+        "incremental": os.environ.get("CARGO_INCREMENTAL"),
     }]) + "\\n")
 if Path(sys.argv[5], "busy-evidence").exists():
     sys.exit(124)
@@ -1701,6 +1702,8 @@ for name in BINS:
         build = self.state / "builds" / sha
         self.assertEqual((build / "cagents-ui").read_text(), sha)
         self.assertEqual((build / "arguments").read_text().splitlines()[-1], "--profile dev-runtime --bin cagents-ui")
+        # Other tasks run them, so they never start from a slot's incremental state.
+        self.assertEqual([call[2]["incremental"] for call in self.recorded() if call[1] == "evidence"], ["0"])
         self.assertTrue((self.state / "builds" / ".lock").exists())
         self.now += 120
         self.tick()

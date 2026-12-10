@@ -585,6 +585,10 @@ def keep_main_build(repository, directory, state):
             # Building this once in the background saves each subsequent
             # evidence request from building the same baseline.
             environment = background_environment(yielding=False)
+            # Other tasks run these executables. Compile them without the
+            # slot's incremental state, which the parallel frontend may have
+            # left wrong in a way rustc doesn't detect.
+            environment["CARGO_INCREMENTAL"] = "0"
             with (directory / "logs" / f"{sha}-evidence.log").open("w") as log:
                 attempts[sha] = attempts.get(sha, 0) + 1
                 state["evidence_attempts"] = attempts
