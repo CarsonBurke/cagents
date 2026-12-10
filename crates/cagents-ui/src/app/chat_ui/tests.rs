@@ -8364,7 +8364,7 @@ fn selected_child_find_refreshes_on_live_changes_and_child_retirement() {
 }
 
 #[test]
-fn selected_presentation_admits_only_current_child_and_prunes_old_backing() {
+fn selected_presentation_keeps_only_the_recent_children_and_prunes_old_backing() {
     let (mut app, card, target, handle) = history_app();
     let parent = presentation_text("parent-answer", "Parent answer");
     let output = "complete tool output\n".repeat(8192);
@@ -8436,11 +8436,34 @@ fn selected_presentation_admits_only_current_child_and_prunes_old_backing() {
         child_revision
     );
     drop(app.handle_chat_ui(Action::SelectSubagent(target, Some("child-1".into()))));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
     preparation::retirement_barrier();
-    let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.child_cache.len(), 1);
     assert!(runtime.child_cache.contains_key("answer-1"));
-    assert!(backing.upgrade().is_none());
+    assert!(
+        backing.upgrade().is_some(),
+        "the recently left tool is kept"
+    );
+
+    for child in ["child-2", "child-3"] {
+        drop(app.handle_chat_ui(Action::SelectSubagent(target, Some(child.into()))));
+        preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
+    }
+    preparation::retirement_barrier();
+    let runtime = chat_runtime(&app, card);
+    assert!(
+        backing.upgrade().is_none(),
+        "the least recently left child is evicted"
+    );
+    assert_eq!(
+        runtime
+            .kept_children
+            .iter()
+            .map(|child| child.id.as_str())
+            .collect::<Vec<_>>(),
+        ["child-1", "child-2"]
+    );
     assert_eq!(runtime.snapshot.subagents.len(), 16);
     assert!(Arc::ptr_eq(&runtime.snapshot.subagents[0].items[0], &tool));
     drop(app.handle_chat_ui(Action::SelectSubagent(target, None)));
@@ -8450,6 +8473,63 @@ fn selected_presentation_admits_only_current_child_and_prunes_old_backing() {
         parent_revision
     );
 }
+#[test]
+fn selected_presentation_refreshes_changed_rows_and_finalizes_a_kept_growing_answer() {
+    let (mut app, card, target, handle) = history_app();
+    let stable = presentation_text("stable", "A **stable** row");
+    let old = presentation_text("changed", "An earlier row");
+    let tail = presentation_text("tail", "One **complete** paragraph.\n\nAn unfinished tail");
+    let mut child = subagent(
+        "scout",
+        chat::ToolStatus::Running,
+        vec![stable.clone(), old, tail.clone()],
+    );
+    let parent = presentation_text("parent", "The main transcript");
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![parent];
+        snapshot.subagents = vec![child.clone()];
+    });
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.select_subagent(Some("scout".into()));
+    preparation::drain_fixture(runtime);
+    let stable_revision = runtime.child_cache[&stable.id].revision;
+    let tail_revision = runtime.child_cache[&tail.id].revision;
+    assert!(runtime.child_cache[&tail.id].prepared_while_growing);
+    runtime.select_subagent(None);
+
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.select_subagent(Some("scout".into()));
+    assert_eq!(runtime.child_cache[&tail.id].revision, tail_revision);
+    assert!(!runtime.preparation.contains(&tail.id));
+    runtime.select_subagent(None);
+
+    let replacement = presentation_text("changed", "The replaced row");
+    child.items[1] = replacement.clone();
+    child.status = chat::ToolStatus::Succeeded;
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.subagents = vec![child];
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.select_subagent(Some("scout".into()));
+    assert_eq!(runtime.child_cache[&stable.id].revision, stable_revision);
+    assert!(!runtime.preparation.contains(&stable.id));
+    assert!(runtime.child_cache[&replacement.id].placeholder);
+    assert!(runtime.preparation.contains(&tail.id));
+    preparation::drain_fixture(runtime);
+    let refreshed = &runtime.child_cache[&replacement.id];
+    assert!(!refreshed.placeholder);
+    assert_eq!(refreshed.item.as_deref(), Some(replacement.as_ref()));
+    let tail = &runtime.child_cache[&tail.id];
+    assert!(!tail.prepared_while_growing && !tail.source.provisional());
+    assert_ne!(tail.revision, tail_revision);
+
+    runtime.select_subagent(None);
+    runtime.release_transcript_caches();
+    assert!(runtime.kept_children.is_empty());
+    assert!(chat_runtime(&app, card).child_cache.is_empty());
+}
+
 #[test]
 fn row_actions_distinguish_colliding_ids_and_refuse_a_replacement() {
     let (mut app, card, target, handle) = history_app();

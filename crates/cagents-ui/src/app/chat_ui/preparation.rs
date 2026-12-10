@@ -874,6 +874,10 @@ impl State {
     pub(super) fn contains(&self, id: &str) -> bool {
         self.entries.contains_key(id)
     }
+    /// Whether the current worker input already has an accepted presentation.
+    pub(super) fn is_idle(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|entry| !entry.running)
+    }
     /// Rank a staged item's wait for a parser: lower ranks are parsed first.
     /// One already waiting moves to its new place; one already parsing keeps
     /// its parser.
@@ -1514,6 +1518,7 @@ impl Prepared {
         cached.prose_start = self.request.prose_start;
         cached.reference_rows = self.request.reference_rows.as_ref().map(Arc::downgrade);
         cached.preparing = self.request.growing || managed;
+        cached.prepared_while_growing = self.request.growing;
         cached.placeholder = false;
         cached.revision = CachedItem::next_revision();
         retire(retired);

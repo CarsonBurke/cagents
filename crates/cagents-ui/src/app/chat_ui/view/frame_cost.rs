@@ -192,10 +192,7 @@ fn a_turn_gaining_a_message_builds_only_that_message() {
 }
 
 /// Switching between a subagent and its parent with nothing selected
-/// catalogs neither transcript, and showing the parent again puts back the
-/// rows it showed rather than building them. The catalog of a long answer is its whole
-/// document, and its rows thousands of blocks: building both made every return
-/// to the parent one long frame (#7496).
+/// catalogs neither transcript, and both restore their rows on a return.
 #[test]
 fn switching_between_a_subagent_and_its_parent_catalogs_neither() {
     let mut pane = Pane::new(transcript(4));
@@ -227,17 +224,32 @@ fn switching_between_a_subagent_and_its_parent_catalogs_neither() {
     {
         let views = text_views();
         pane.select(selected.map(str::to_owned));
-        pane.frame();
-        pane.frame();
         let shown = selected.unwrap_or("the parent");
+        if round == 0 {
+            pane.settle_geometry();
+        } else if selected.is_some() {
+            assert!(
+                pane.runtime
+                    .child_cache
+                    .values()
+                    .all(|cached| !cached.placeholder)
+            );
+            for item in pane.runtime.active_items().unwrap() {
+                assert!(
+                    !pane.runtime.preparation.contains(&item.id),
+                    "returning to {shown} schedules no preparation for {}",
+                    item.id
+                );
+            }
+        }
+        pane.frame();
+        pane.frame();
         assert!(!built(&pane), "showing {shown} catalogs nothing");
-        // A subagent's presentation is prepared again on each visit, so
-        // only the parent's rows are the same ones it showed before.
-        if round >= 2 && selected.is_none() {
+        if round >= 2 {
             assert_eq!(
                 text_views(),
                 views,
-                "showing the parent again puts its rows back rather than building them"
+                "showing {shown} again builds no text views"
             );
         }
     }
