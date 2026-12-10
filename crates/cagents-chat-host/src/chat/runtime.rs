@@ -1180,6 +1180,7 @@ impl LocalHandle {
                     preserve_native: preserve_native.clone(),
                     native_installed: native_installed.clone(),
                     adapter,
+                    provider_policy,
                     state,
                     confirmed_session,
                     agent_addresses,
@@ -1297,7 +1298,6 @@ impl LocalHandle {
                                             .as_ref()
                                             .and_then(|wake| wake.try_clone().ok()),
                                         &provider_process,
-                                        &provider_policy,
                                     )?;
                                 }
                             }
@@ -3679,6 +3679,7 @@ struct Actor {
     preserve_native: Arc<AtomicBool>,
     native_installed: Arc<AtomicBool>,
     adapter: Box<dyn Adapter>,
+    provider_policy: Arc<Mutex<ProviderPolicy>>,
     state: Arc<Mutex<Snapshot>>,
     confirmed_session: Arc<Mutex<Option<String>>>,
     agent_addresses: AgentAddresses,
@@ -4305,7 +4306,6 @@ impl Actor {
         restart: super::protocol::ProviderRestart,
         wake: Option<UnixStream>,
         provider_process: &Mutex<Option<crate::daemon::holder_registry::Process>>,
-        provider_policy: &Mutex<ProviderPolicy>,
     ) -> Result<Step, String> {
         let mut arguments = spec.arguments.clone();
         let applied = restart.apply(&mut arguments);
@@ -4349,7 +4349,7 @@ impl Actor {
                 .map_err(|error| error.to_string())?,
         );
         self.child = Some(child);
-        *provider_policy.lock().unwrap_or_else(|p| p.into_inner()) =
+        *self.provider_policy.lock().unwrap_or_else(|p| p.into_inner()) =
             ProviderPolicy::of(self.adapter.as_ref());
         Ok(initial)
     }
