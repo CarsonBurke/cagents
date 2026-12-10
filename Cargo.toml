@@ -35,7 +35,7 @@ workspace = true
 
 [features]
 default = ["full"]
-development = []
+development = ["cagents-os/development"]
 # Opt-in local redraw-scheduling fixture; ordinary builds use a zero-state recorder.
 latency-harness = ["ui"]
 # Product identity only. Keep this separate from the embedded-browser

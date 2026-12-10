@@ -19,6 +19,7 @@ pub mod fs_safety;
 /// Watches on open files that wake only the subscribers of the changed inode.
 pub mod fs_watch;
 pub mod git_marker;
+pub mod instance_identity;
 pub mod pinned_process;
 pub mod process;
 pub mod recovery_authority;
