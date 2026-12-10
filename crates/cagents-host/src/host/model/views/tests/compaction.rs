@@ -113,7 +113,7 @@ fn sweep_keeps_every_guard_including_disabled_automation_targets() {
         .unwrap();
     let populated = worktree(&repository, "has-pane");
     let retired = worktree(&repository, "retired-pane");
-    let operation = worktree(&repository, "recent-operation");
+    let operation = worktree(&repository, "operation-history");
     let existing_path = repository.with_file_name("existing-directory");
     let existing = Scope::Worktree {
         repository: repository.clone(),
@@ -182,20 +182,14 @@ fn sweep_keeps_every_guard_including_disabled_automation_targets() {
 
     let compactor = registry.execution_connection().unwrap();
     let mut retained = registry.model().unwrap().views;
-    retained.retain(|view| view.scope != eligible);
+    retained.retain(|view| view.scope != eligible && view.scope != operation);
     let (_, effects) = compactor.compact_worktree_views().unwrap().unwrap();
-    assert_eq!(effects.views.len(), 1);
-    assert_eq!(effects.views[0].scope, eligible);
+    assert_eq!(effects.views.len(), 2);
+    assert!(effects.views.iter().any(|view| view.scope == eligible));
+    assert!(effects.views.iter().any(|view| view.scope == operation));
     assert_eq!(registry.model().unwrap().views, retained);
     assert!(registry.view_operation_seen(operation_id).unwrap());
 
-    registry
-        .db
-        .execute(
-            "UPDATE view_operations SET applied_at_unix_ms = 0 WHERE operation = ?1",
-            [operation_id.to_string()],
-        )
-        .unwrap();
     registry.close_agent(&Origin::User, open_agent).unwrap();
     registry
         .remove_automation(by_directory.id, by_directory.revision, 2)
@@ -204,12 +198,6 @@ fn sweep_keeps_every_guard_including_disabled_automation_targets() {
     let (_, effects) = compactor.compact_worktree_views().unwrap().unwrap();
     assert_eq!(effects.views.len(), 2);
     assert_eq!(registry.model().unwrap().views, retained);
-
-    assert_eq!(compactor.collect_view_operations().unwrap(), 1);
-    let (_, effects) = compactor.compact_worktree_views().unwrap().unwrap();
-    assert_eq!(effects.views.len(), 1);
-    assert_eq!(effects.views[0].scope, operation);
-    assert!(registry.view_snapshot(&operation).unwrap().0.is_none());
 }
 
 #[test]
@@ -320,14 +308,17 @@ fn sweep_rechecks_revision_and_durable_guards_at_deletion() {
     });
 
     let (sequence, effects) = compactor.compact_worktree_views().unwrap().unwrap();
-    assert_eq!(
-        effects.views,
-        [ViewRevision {
-            scope: eligible.clone(),
-            before: Some(eligible_revision),
-            after: None,
-        }]
-    );
+    assert_eq!(effects.views.len(), 2);
+    assert!(effects.views.contains(&ViewRevision {
+        scope: eligible.clone(),
+        before: Some(eligible_revision),
+        after: None,
+    }));
+    assert!(effects.views.contains(&ViewRevision {
+        scope: operation.clone(),
+        before: Some(operation_revision),
+        after: None,
+    }));
     assert!(effects.closed.is_empty());
     assert_eq!(registry.view_snapshot(&eligible).unwrap(), (None, sequence));
     let view = |scope: &Scope| registry.view_snapshot(scope).unwrap().0.unwrap();
@@ -340,7 +331,10 @@ fn sweep_rechecks_revision_and_durable_guards_at_deletion() {
     assert!(view(&source).panes.is_empty());
     assert_eq!(view(&retired).revision, retired_revision);
     assert_eq!(view(&retired).retired, [tombstone]);
-    assert_eq!(view(&operation).revision, operation_revision);
+    assert_eq!(
+        registry.view_snapshot(&operation).unwrap(),
+        (None, sequence)
+    );
     assert!(registry.view_operation_seen(new_operation).unwrap());
     assert_eq!(view(&placement).revision, placement_revision);
 }
@@ -481,27 +475,18 @@ fn targeted_removal_preserves_registered_worktrees_and_publishes_the_later_delet
 #[test]
 fn a_scopes_operations_are_found_by_index() {
     let (registry, _root, _repository) = fixture(ProjectKind::Folder);
-    // The compaction guard and the cascade from a removed scope both look up
-    // its operations by scope, which a busy week's retention made a scan.
-    for query in [
-        "SELECT 1 FROM view_operations WHERE scope = 7",
-        &format!(
-            "SELECT s.id FROM view_scopes s WHERE s.id = 7 AND {}",
-            super::super::compaction::UNUSED_WORKTREE
-        ),
-    ] {
-        let plan: Vec<String> = registry
-            .db
-            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
-            .unwrap()
-            .query_map([], |row| row.get(3))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("view_operations_by_scope")),
-            "{query}: {plan:?}"
-        );
-    }
+    let query = "SELECT operation FROM view_operations WHERE scope = 7";
+    let plan: Vec<String> = registry
+        .db
+        .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+        .unwrap()
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step
+            .contains("SEARCH view_operations USING COVERING INDEX view_operations_by_scope")),
+        "{query}: {plan:?}"
+    );
 }

@@ -244,6 +244,7 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            54 => super::views::store::downgrade_operation_tombstones(&tx)?,
             53 => super::views::store::downgrade_scope_retirements(&tx)?,
             52 => tx
                 .execute_batch("DROP TABLE local_pane_chat_replacements;")
@@ -523,6 +524,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FIFTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static FIFTY_THREE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static FIFTY_FOUR: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -566,6 +568,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         51 => &FIFTY_ONE,
         52 => &FIFTY_TWO,
         53 => &FIFTY_THREE,
+        54 => &FIFTY_FOUR,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published
@@ -1546,6 +1549,7 @@ mod tests {
                 "pane_chat_prepared_resumes",
                 "local_pane_chat_replacements",
                 "scope_retired_panes",
+                "detached_view_operations",
                 "deleted_channels",
                 "agent_runs_by_message",
                 "agent_runs_unfinished_by_agent",
@@ -1602,6 +1606,7 @@ mod tests {
                 "pane_chat_prepared_resumes",
                 "local_pane_chat_replacements",
                 "scope_retired_panes",
+                "detached_view_operations",
                 "deleted_channels",
                 "chat_pane_successions",
                 "agent_run_continuations",
@@ -2211,7 +2216,7 @@ mod tests {
         for step in [
             1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
             26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
-            48, 49, 50, 51, 52, 53,
+            48, 49, 50, 51, 52, 53, 54,
         ] {
             let dir = fixture_dir();
             let path = dir.path().join("rollback.sqlite3");
