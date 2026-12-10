@@ -435,9 +435,9 @@ fn ended_actor_collection_removes_only_unnamed_verified_retirements() {
 
 #[test]
 fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes() {
-    let Some(root) = isolated_root() else {
+    if isolated_root().is_none() {
         return;
-    };
+    }
     let proof = HostSessionProof {
         host_session_id: crate::model::HostSessionId::new("final-storage"),
         boot_id: crate::daemon::read_boot_id().unwrap(),
@@ -455,7 +455,8 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
     let filename = closed.final_receipt.file_name().unwrap();
     let old_path = runtime.join(filename);
     assert!(!old_path.exists());
-    assert!(closed.final_receipt.starts_with(root.join("cache")));
+    let dirs = crate::instance::project_dirs().unwrap();
+    assert!(closed.final_receipt.starts_with(dirs.cache_dir()));
     let disk = closed.final_receipt.parent().unwrap();
     let expected = fixture::recover_lost_close(instance, &closed, &proof).unwrap();
     let original_bytes = fs::read(&closed.final_receipt).unwrap();
@@ -498,6 +499,17 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
             .exists()
     );
     assert_eq!(fs::read(&closed.final_receipt).unwrap(), original_bytes);
+
+    let retired = fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
+    assert!(Handle::compact_retired_receipt(&retired.record, &replacement).unwrap() > 0);
+    assert!(fixture::compacted(&retired.final_receipt));
+    fs::remove_file(&retired.retirement_receipt).unwrap();
+    assert!(Handle::remove_retired_receipts(&retired.record, &replacement).unwrap() > 0);
+    assert!(!retired.final_receipt.exists());
+    assert_eq!(
+        Handle::remove_retired_receipts(&retired.record, &replacement).unwrap(),
+        0
+    );
 
     // Model a rollback stopped after rename and before unlink. The retry
     // preserves the complete legacy copy and relinquishes the disk copy.
