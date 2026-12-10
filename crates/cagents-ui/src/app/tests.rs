@@ -16938,6 +16938,79 @@ fn a_visible_pull_request_browser_refreshes_beside_the_focused_chat() {
 }
 
 #[test]
+fn pull_request_browser_expires_through_the_app_and_recovers_after_a_successful_read() {
+    use crate::pull_request_review::{Action, test_support::browser_reply};
+    use crate::sidebar::WorktreePullRequestState;
+
+    let (mut app, _) = pull_request_test_app(&[]);
+    app.active_workspace = Some("/repo".into());
+    let (card, _) = app.add_pull_requests_card("/repo".into());
+    let receive = |app: &mut Cagents, read_at, result| {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+            panic!("expected a PR browser");
+        };
+        let action = browser_reply(&mut pane.review, read_at, result);
+        drop(app.update(Message::PullRequestReview { card, action }));
+    };
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let name = |app: &Cagents| {
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("expected a PR browser");
+        };
+        assert!(pane.review.listed_target(20).is_some());
+        accessible_nodes(
+            &mut pane.review.browser(false),
+            &renderer,
+            iced::Size::new(400.0, 600.0),
+        )
+        .iter()
+        .filter_map(|node| node.node().label())
+        .find(|name| name.starts_with("Review pull request #20 "))
+        .expect("browser row")
+        .to_owned()
+    };
+    let page = || {
+        Ok(crate::github::PullRequestPage {
+            pull_requests: vec![crate::github::fixture_pull_request(20)],
+            next_cursor: None,
+        })
+    };
+    let first = unix_ms() - 1_000;
+    receive(&mut app, first, page());
+    assert!(name(&app).ends_with(", open"));
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: Action::LoadList,
+    }));
+    receive(&mut app, unix_ms(), Err("GitHub is offline".into()));
+    assert!(name(&app).ends_with(", open"));
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: Action::BrowserLapsed(WorktreePullRequestState::Open.holds_until(Some(first))),
+    }));
+    let lapsed = name(&app);
+    assert!(lapsed.contains(", open as of "), "{lapsed}");
+    assert!(lapsed.ends_with(", not confirmed since"), "{lapsed}");
+
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: Action::Select(20),
+    }));
+    assert_eq!(reviewed_number(&app, card), Some(20));
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: Action::Close,
+    }));
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: Action::LoadList,
+    }));
+    receive(&mut app, unix_ms(), page());
+    assert!(name(&app).ends_with(", open"));
+}
+
+#[test]
 fn a_sidebar_pull_request_opens_one_review_pane_per_repository() {
     let (mut app, project) = pull_request_test_app(&[7, 8]);
 
