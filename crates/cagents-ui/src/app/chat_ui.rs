@@ -17,6 +17,7 @@ use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
 use cagents_ui_composer::{admission as draft_input, history::message_key};
 use cosmic::widget::text_editor;
+use std::collections::VecDeque;
 use std::sync::{
     Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -2880,6 +2881,10 @@ fn contains_text(content: &ItemContent, directory: &str, query: &str) -> bool {
 /// hints; exact content comparisons authorize parser and presentation reuse.
 struct CachedItem {
     preparing: bool,
+    /// The worker produced this presentation with the answer still open.
+    /// Finalize it when the answer ends, even if switching tabs retired its
+    /// streaming parser.
+    prepared_while_growing: bool,
     /// A nonselectable loading caption, never conversation content.
     placeholder: bool,
     stamp: Option<(u64, String, String)>,
@@ -3178,6 +3183,14 @@ impl CachedItem {
                 .sum::<usize>()
     }
 
+    fn estimated_heap_bytes(&self) -> usize {
+        let [text, nodes, _] = self
+            .document
+            .as_ref()
+            .map_or([0; 3], prose_document::Document::census);
+        self.retained_bytes() + text + nodes * warm::NODE_BYTES + warm::ITEM_BYTES
+    }
+
     fn next_revision() -> u64 {
         static REVISION: AtomicU64 = AtomicU64::new(1);
         REVISION.fetch_add(1, Ordering::Relaxed)
@@ -3436,6 +3449,7 @@ impl CachedItem {
         };
         let mut cached = Self {
             preparing: false,
+            prepared_while_growing: false,
             placeholder: false,
             diagnostic: false,
             report_expanded: matches!(
@@ -4580,10 +4594,11 @@ pub(super) struct Runtime {
     /// them then and not before.
     stamps_change_at: Option<jiff::Timestamp>,
     cache: HashMap<String, CachedItem>,
-    /// Only the selected child has presentation. Parent grouping continues to
+    /// Only the selected child uses this cache. Parent grouping continues to
     /// use its own cache, even when a child uses the same opaque item IDs.
     child_cache: HashMap<String, CachedItem>,
     child_cache_context: Option<String>,
+    kept_children: VecDeque<KeptChild>,
     presentation_revision: u64,
     presentation_evicted: bool,
     /// Small tail identity survives body eviction so rehydrating an unchanged
@@ -4823,6 +4838,14 @@ pub(super) struct Runtime {
     completion_typing: Option<completion::Typing>,
     suggestion_dismissed: Option<(Option<String>, u64)>,
 }
+/// A recently left child's prepared rows. Its worker and preview interests
+/// belong to the selected transcript and stop when the reader leaves.
+struct KeptChild {
+    id: String,
+    cache: HashMap<String, CachedItem>,
+    bytes: usize,
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
@@ -6326,6 +6349,7 @@ impl Runtime {
             cache: HashMap::new(),
             child_cache: HashMap::new(),
             child_cache_context: None,
+            kept_children: VecDeque::new(),
             presentation_revision: 0,
             presentation_evicted: false,
             last_presented_tail: None,
@@ -6451,6 +6475,7 @@ impl Runtime {
         self.cache.clear();
         self.child_cache.clear();
         self.child_cache_context = None;
+        self.kept_children.clear();
         self.presentation_evicted = false;
         self.last_presented_tail = None;
         self.turns = Revised::default();
@@ -7215,15 +7240,21 @@ impl Runtime {
         self.pull_request_live.publish(&labels);
         let previous = std::mem::replace(&mut self.pull_request_labels, labels.clone());
         self.preparation.set_labels(labels.clone());
+        let reads_alike = |cached: &CachedItem| {
+            cached
+                .pull_request_links
+                .iter()
+                .all(|key| previous.reads_alike(&labels, key))
+        };
+        for child in &mut self.kept_children {
+            child.cache.retain(|_, cached| reads_alike(cached));
+        }
+        self.kept_children.retain(|child| !child.cache.is_empty());
         let mut changed = false;
         // Each prepared message knows what it links to, so this reads no
         // text. One still being prepared is checked when it arrives.
         for (id, cached) in self.cache.iter_mut().chain(self.child_cache.iter_mut()) {
-            if cached
-                .pull_request_links
-                .iter()
-                .all(|key| previous.reads_alike(&labels, key))
-            {
+            if reads_alike(cached) {
                 continue;
             }
             if cached.relabel() {
@@ -7260,6 +7291,7 @@ impl Runtime {
             return;
         }
         self.syntax_theme = theme;
+        self.kept_children.clear();
         self.preparation.clear();
         for plan in self.plans.values_mut() {
             plan.fences.sync(theme, [&plan.items]);
@@ -7519,17 +7551,9 @@ impl Runtime {
             self.restore_find_disclosures();
             self.find_matches.clear();
             self.find_index = 0;
+            self.switch_child_cache(selected.as_deref());
             self.selected_subagent = selected;
             self.row_owners.clear();
-            self.child_cache.clear();
-            self.child_cache_context = None;
-            // Selection is a presentation change, including when
-            // the current publication/Arc has not changed.
-            if self.visible.load(Ordering::Relaxed) {
-                let snapshot = self.snapshot.clone();
-                self.prepare_child_cache(&snapshot);
-            }
-            self.refresh_find();
         }
         // Paging toward a reader waiting in the main transcript's
         // history waits while they read a subagent, and resumes
@@ -7548,6 +7572,68 @@ impl Runtime {
         images::sync(self);
     }
 
+    fn switch_child_cache(&mut self, selected: Option<&str>) {
+        let returning = self
+            .kept_children
+            .iter()
+            .position(|child| Some(child.id.as_str()) == selected)
+            .and_then(|index| self.kept_children.remove(index));
+        let mut left = std::mem::replace(
+            &mut self.child_cache,
+            returning.map(|child| child.cache).unwrap_or_default(),
+        );
+        let Some(id) = self.child_cache_context.take() else {
+            return;
+        };
+        self.child_cache_keys.clear();
+        left.retain(|key, cached| {
+            // A growing answer's last accepted presentation can outlive its
+            // idle parser. Pending work and image reads restart on demand.
+            if cached.placeholder
+                || cached.image_item.is_some()
+                || (cached.preparing && !self.preparation.is_idle(key))
+            {
+                return false;
+            }
+            cached.preparing = false;
+            true
+        });
+        if left.is_empty() {
+            return;
+        }
+        // A prepared row can still own its source after a new publication
+        // replaces it in the snapshot. Include that backing in the budget.
+        let bytes = left
+            .values()
+            .map(|cached| {
+                cached.estimated_heap_bytes()
+                    + cached
+                        .item
+                        .as_ref()
+                        .map_or(0, |item| item.content.byte_len())
+            })
+            .sum::<usize>();
+        if bytes > warm::CHAT_BYTES {
+            return;
+        }
+        let mut kept_bytes = self
+            .kept_children
+            .iter()
+            .map(|child| child.bytes)
+            .sum::<usize>();
+        while self.kept_children.len() >= crate::context_tree::KEPT
+            || kept_bytes + bytes > warm::CHAT_BYTES
+        {
+            kept_bytes -= self.kept_children.pop_front().unwrap().bytes;
+        }
+        self.kept_children.push_back(KeptChild {
+            id,
+            cache: left,
+            bytes,
+        });
+    }
+
+    #[cfg(test)]
     fn prepare_child_cache(&mut self, snapshot: &Snapshot) {
         self.prepare_transcript_cache(snapshot);
     }
@@ -7570,7 +7656,16 @@ impl Runtime {
             return;
         }
         let mut changes = None;
-        for cached in self.cache.values_mut().chain(self.child_cache.values_mut()) {
+        for cached in self
+            .cache
+            .values_mut()
+            .chain(self.child_cache.values_mut())
+            .chain(
+                self.kept_children
+                    .iter_mut()
+                    .flat_map(|child| child.cache.values_mut()),
+            )
+        {
             let Some((at, label, _)) = cached.stamp.as_mut() else {
                 continue;
             };
@@ -7728,8 +7823,8 @@ impl Runtime {
             );
         let aliases_changed = resume.is_none() && (had_aliases || !aliases.is_empty());
         if (context_changed || aliases_changed) && !cache.is_empty() {
-            // The same opaque item ID may exist in two different transcripts.
-            // Never display another actor/child's old prose while loading it.
+            // Reused rows must belong to the exact source in this context, at
+            // their current key. A duplicate ID's alias may have disappeared.
             let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
             cache.retain(|key, cached| {
                 let Some(item) = cached.item.as_ref() else {
@@ -7739,8 +7834,7 @@ impl Runtime {
                 if context_changed && (cached.reader_context != context || !listed) {
                     return false;
                 }
-                !aliases_changed
-                    || (key == row_cache_key(aliases, item) && (key == &item.id || listed))
+                key == row_cache_key(aliases, item) && (key == &item.id || listed)
             });
         }
         presentation_changed |= context_changed;
@@ -7915,7 +8009,7 @@ impl Runtime {
                         item,
                         growing,
                         theme,
-                        cache[key].preparing,
+                        cache[key].preparing || cache[key].prepared_while_growing,
                         cache[key].source.provisional(),
                         &mut retired_metadata,
                     );
@@ -7936,8 +8030,10 @@ impl Runtime {
                 // A presentation of a growing answer keeps no unfinished
                 // lines, so an answer it read provisionally can only be
                 // finished by parsing it whole: that is the worker's to do.
-                let owes_parser =
-                    !growing && current.is_some_and(|cached| cached.source.provisional());
+                let owes_parser = !growing
+                    && current.is_some_and(|cached| {
+                        cached.prepared_while_growing || cached.source.provisional()
+                    });
                 let pending = current.is_some_and(|cached| cached.preparing)
                     || owes_parser
                     || self.preparation.contains(key);
@@ -8416,6 +8512,14 @@ impl Runtime {
             }
         }
         self.follow_resolved_subagent(&snapshot);
+        if self.snapshot.session_id != snapshot.session_id {
+            self.kept_children.clear();
+        } else {
+            self.kept_children.retain(|kept| {
+                self.selected_subagent.as_ref() != Some(&kept.id)
+                    && snapshot.subagents.iter().any(|child| child.id == kept.id)
+            });
+        }
         self.subagent_scroll
             .retain(|id, _| snapshot.subagents.iter().any(|agent| &agent.id == id));
         self.observed_scroll.borrow_mut().retain(|id, _| {
@@ -9039,19 +9143,17 @@ impl Runtime {
     /// prepared from it, with parsed documents estimated from their size
     /// (see [`warm::NODE_BYTES`]). Constant work per item.
     pub(super) fn warm_bytes(&self) -> usize {
-        let prepared = |cached: &CachedItem| {
-            let [text, nodes, _] = cached
-                .document
-                .as_ref()
-                .map_or([0; 3], prose_document::Document::census);
-            cached.retained_bytes() + text + nodes * warm::NODE_BYTES + warm::ITEM_BYTES
-        };
         self.snapshot.transcript_bytes()
             + self
                 .cache
                 .values()
                 .chain(self.child_cache.values())
-                .map(prepared)
+                .map(CachedItem::estimated_heap_bytes)
+                .sum::<usize>()
+            + self
+                .kept_children
+                .iter()
+                .map(|child| child.bytes)
                 .sum::<usize>()
     }
 
@@ -9100,6 +9202,7 @@ impl Runtime {
             && (changed
                 || !self.cache.is_empty()
                 || !self.child_cache.is_empty()
+                || !self.kept_children.is_empty()
                 || !self.snapshot.items.is_empty()
                 || self
                     .snapshot
@@ -9111,6 +9214,7 @@ impl Runtime {
         } else if self.handle().is_some()
             && (!self.cache.is_empty()
                 || !self.child_cache.is_empty()
+                || !self.kept_children.is_empty()
                 || !self.selection_document.borrow().is_empty())
         {
             // An unreachable daemon cannot restore its body yet. Keep that
@@ -9131,6 +9235,7 @@ impl Runtime {
         self.preparation.clear();
         self.cache = HashMap::new();
         self.child_cache = HashMap::new();
+        self.kept_children.clear();
         self.row_owners.clear();
         self.child_cache_context = None;
         self.selection_document.get_mut().clear();
@@ -19211,6 +19316,12 @@ impl Cagents {
                         .cache
                         .values_mut()
                         .chain(runtime.child_cache.values_mut())
+                        .chain(
+                            runtime
+                                .kept_children
+                                .iter_mut()
+                                .flat_map(|child| child.cache.values_mut()),
+                        )
                     {
                         let owns = cached.flow_cache.find(request.id).is_some()
                             || cached

@@ -4284,6 +4284,7 @@ impl Runtime {
         (
             self.row_owners.identity(item),
             cached.revision,
+            cached.stamp.as_ref().map(|(_, label, full)| (label, full)),
             self.row_expanded(item),
             self.child_find_revision(),
             dark,
@@ -4628,11 +4629,11 @@ impl Runtime {
                                     self.coordination_card(item, coordinated, raw)
                                 } else {
                                     match &item.content {
-                                        ItemContent::Text { .. } => self.prose_view(
+                                        ItemContent::Text { .. } => self.kept_child_prose(
                                             index,
                                             item,
                                             cached,
-                                            turn::slot_of(item),
+                                            revision,
                                             markdown_settings,
                                         ),
                                         ItemContent::Image { .. } => {
@@ -9801,25 +9802,24 @@ impl Runtime {
         delivery_actions(has_body, monitor, long, self.row_expanded(item))
     }
 
-    /// An assistant answer, its reasoning, its narration, or a system notice.
-    ///
-    /// Every prose phase shares the message body size and Markdown renderer,
-    /// including partial streaming paragraphs.
-    fn prose_view<'a>(
+    fn kept_child_prose<'a>(
         &'a self,
         index: usize,
         item: &'a chat::Item,
         cached: &'a CachedItem,
-        slot: turn::Slot,
+        revision: u64,
         settings: markdown::Settings,
     ) -> Element<'a, Message> {
-        let ItemContent::Text { .. } = &item.content else {
-            // Anything else in the answer slot is a step the grouping did not
-            // recognize; render it the way a step renders rather than
-            // inventing a second treatment for it.
-            return self.step_view(item, cached, settings);
-        };
-        self.text_view(index, item, cached, slot, settings)
+        use std::hash::{Hash, Hasher};
+        let mut fingerprint = crate::fingerprint::hasher();
+        revision.hash(&mut fingerprint);
+        prose::inks(&settings.style).hash(&mut fingerprint);
+        self.message_copy_source(item)
+            .map(|source| (source.cache, source.token, source.revision, source.bytes))
+            .hash(&mut fingerprint);
+        retained::kept(fingerprint.finish(), move || {
+            self.text_view(index, item, cached, turn::slot_of(item), settings)
+        })
     }
 
     /// A text item in its slot, as an element that owns what it draws.

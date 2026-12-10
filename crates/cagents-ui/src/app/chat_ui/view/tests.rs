@@ -1504,7 +1504,7 @@ fn recorded_selected_child_actions_preserve_disclosure_of_colliding_parent() {
     let inspect = |runtime: &Runtime| {
         let item = runtime.active_item("shared-thought").unwrap();
         let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
-        let mut element = runtime.prose_view(
+        let mut element = runtime.text_view(
             0,
             item,
             &runtime.presentation_cache()[&item.id],
