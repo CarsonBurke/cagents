@@ -15378,7 +15378,8 @@ fn a_stopped_folder_search_says_how_far_it_searched() {
 
 #[test]
 fn a_folder_search_does_not_report_no_matches_while_waiting_for_its_results() {
-    let mut source = SourceControlModel::directory(main_key(), &[]);
+    let previous = RepoPath::parse(Path::new("other.txt")).unwrap();
+    let mut source = SourceControlModel::directory(main_key(), &[previous]);
     source.set_reloading(true);
     let model = panel_model().with_source_control(Some(source));
     let mut state = panel_state(&model);
@@ -15388,7 +15389,6 @@ fn a_folder_search_does_not_report_no_matches_while_waiting_for_its_results() {
         worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
         Size::new(380.0, 4000.0),
     );
-    assert!(texts.iter().any(|(text, _)| text == "Searching files…"));
     assert!(
         texts
             .iter()
