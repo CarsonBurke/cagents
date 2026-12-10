@@ -1919,11 +1919,15 @@ impl State {
             self.api
                 .polling_ready(&target.repository.authority(), manual)
         }) {
-            self.notice = self
+            let notice = self
                 .target
                 .as_ref()
                 .and_then(|target| self.api.polling_rate_limit(&target.repository.authority()))
                 .map(|limit| limit.to_string());
+            match (&mut self.load, notice) {
+                (LoadState::Failed(message), Some(notice)) => *message = notice,
+                (_, notice) => self.notice = notice,
+            }
             return ActionTask::none();
         }
         match self.load {
@@ -5558,6 +5562,60 @@ pub(crate) mod tests {
             "{texts:?}"
         );
         assert!(crate::github::polling::ready(host, false));
+    }
+
+    #[test]
+    fn a_devices_rate_limit_replaces_the_selected_review_load_error_on_retry() {
+        use crate::repository::{
+            RepositoryReply, RepositoryRequest, ReviewFailure, ReviewOperation,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reset = crate::github::polling::now() + 600;
+        let limit = crate::github::polling::RateLimit::primary("graphql", reset);
+        let load_error = "The device checkout is unavailable";
+        let asked = Arc::new(AtomicUsize::new(0));
+        let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
+            "/repo".into(),
+            Some("rate-limited-selected-review".into()),
+            Arc::new({
+                let asked = asked.clone();
+                let limit = limit.clone();
+                move |request| {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    let RepositoryRequest::Review { operation, .. } = request else {
+                        panic!("expected a review request");
+                    };
+                    let failure = match operation {
+                        ReviewOperation::Refresh(_) => ReviewFailure::Failed(load_error.into()),
+                        ReviewOperation::Context(_) => ReviewFailure::RateLimited(limit.clone()),
+                        other => panic!("unexpected review operation {other:?}"),
+                    };
+                    Ok(RepositoryReply::Review(Err(failure)))
+                }
+            }),
+        ));
+        let mut target = target(1);
+        target.repository =
+            GitHubRepoKey::new("selected-review-cooldown.invalid", None, "o", "r").unwrap();
+        let key = PullRequestKey::new(target.repository.clone(), 2).unwrap();
+        let mut state = State::with_git(device.clone(), device.clone());
+        let task = state.open(target);
+        settle(&mut state, task);
+        assert_eq!(state.load, LoadState::Failed(load_error.into()));
+
+        assert!(matches!(
+            device.review_context(&key, &CancellationToken::new()),
+            Err(crate::github::GitHubError::RateLimited { .. })
+        ));
+        let task = state.update(Action::Refresh);
+        settle(&mut state, task);
+        let texts = element_texts(state.notice(false));
+        assert!(
+            texts.contains(&format!("Couldn’t load this pull request. {limit}")),
+            "{texts:?}"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
     /// A pane whose repository nothing watches for review requests, as in a
