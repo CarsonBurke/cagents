@@ -75,7 +75,7 @@ pub(super) struct Worker {
 
 impl Worker {
     pub(super) fn start(
-        settings: PathBuf,
+        settings_path: PathBuf,
         journal: PathBuf,
         keys: AuthorizedKeys,
     ) -> io::Result<Self> {
@@ -86,7 +86,7 @@ impl Worker {
             .spawn(move || {
                 let http = Http::new();
                 run(
-                    &settings,
+                    &settings_path,
                     &journal,
                     commands,
                     stopping,
@@ -96,7 +96,13 @@ impl Worker {
                         {
                             alert.title = None;
                         }
-                        publish(&http, settings, &keys, alert)
+                        publish(
+                            &settings_path,
+                            settings,
+                            &keys,
+                            alert,
+                            |server, topic, alert| http.post(server, topic, alert),
+                        )
                     },
                 );
             })?;
@@ -199,13 +205,6 @@ fn run(
             if let Some(reader) = &mut journal
                 && delivery
                     .poll(Instant::now, reader, settings, |alert| {
-                        if !Settings::load(settings_path).is_ok_and(|current| &current == settings)
-                        {
-                            return Err(Failure {
-                                message: "Mobile notification settings changed",
-                                retry: None,
-                            });
-                        }
                         send(settings, alert)
                     })
                     .is_err()
@@ -413,10 +412,11 @@ struct Failure {
 }
 
 fn publish(
-    http: &Http,
+    settings_path: &Path,
     settings: &Settings,
     keys: &AuthorizedKeys,
     alert: Alert,
+    post: impl FnOnce(&Url, &str, Alert) -> Result<(), Failure>,
 ) -> Result<(), Failure> {
     let topic = settings
         .selected_phone()
@@ -427,7 +427,15 @@ fn publish(
             message,
             retry: None,
         })?;
-    http.post(&settings.server, &topic, alert)
+    // A journal decision or test command may have selected the destination
+    // before an opt-out or a new relay selection was saved.
+    if !Settings::load(settings_path).is_ok_and(|current| current.enabled && &current == settings) {
+        return Err(Failure {
+            message: "Mobile notification settings changed",
+            retry: None,
+        });
+    }
+    post(&settings.server, &topic, alert)
 }
 
 /// Validate the exact addresses ureq hands to its connector. No separate

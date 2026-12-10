@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     agent::Provider,
-    mobile::pairing::{Pairing, PublicKey, Request},
+    mobile::pairing::{NotificationTopicError, Pairing, PublicKey, Request},
     notifications::{Content, Evidence},
 };
 
@@ -77,6 +77,14 @@ impl Fixture {
         });
         self.journal.record(event, false).unwrap().unwrap()
     }
+
+    fn save_settings(&mut self, path: &Path) {
+        self.settings = Settings::update(path, |settings| {
+            *settings = self.settings.clone();
+            Ok(())
+        })
+        .unwrap();
+    }
 }
 
 /// An isolated HTTP peer for the production POST codec. Only tests can use
@@ -133,6 +141,8 @@ fn local_http() -> Http {
 #[test]
 fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
     let mut fixture = Fixture::new();
+    let config = fixture._root.path().join("settings.json");
+    fixture.save_settings(&config);
     fixture.record(Kind::Waiting); // startup backlog
     let now = Instant::now();
     let mut delivery = Delivery::default();
@@ -152,7 +162,6 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
     fixture.record(Kind::Succeeded); // completion is another opt-in
     fixture.record(Kind::Interrupted);
     let (server, response) = endpoint("200 OK", "");
-    fixture.settings.server = server;
     let (phone, generation) = fixture.settings.selected_phone().unwrap();
     let topic = fixture
         .keys
@@ -163,7 +172,15 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
             || now + COALESCE,
             &mut fixture.journal,
             &fixture.settings,
-            |alert| publish(&local_http(), &fixture.settings, &fixture.keys, alert),
+            |alert| {
+                publish(
+                    &config,
+                    &fixture.settings,
+                    &fixture.keys,
+                    alert,
+                    |_, topic, alert| local_http().post(&server, topic, alert),
+                )
+            },
         )
         .unwrap();
     assert_eq!(
@@ -194,11 +211,18 @@ fn delivers_one_minimal_alert_for_the_latest_unread_conversation() {
 
     fixture.settings.detail = Detail::Titles;
     fixture.settings.finished = true;
+    fixture.save_settings(&config);
     let alert =
         Alert::from_event(fixture.record(Kind::Succeeded).event, &fixture.settings).unwrap();
     let (server, response) = endpoint("200 OK", "");
-    fixture.settings.server = server;
-    publish(&local_http(), &fixture.settings, &fixture.keys, alert).unwrap();
+    publish(
+        &config,
+        &fixture.settings,
+        &fixture.keys,
+        alert,
+        |_, topic, alert| local_http().post(&server, topic, alert),
+    )
+    .unwrap();
     let payload = response.join().unwrap();
     assert_eq!(payload["title"], "Private title");
     assert_eq!(payload["message"], GENERIC);
@@ -368,9 +392,13 @@ fn worker_starts_off_and_rechecks_opt_out_before_a_test() {
             commands,
             stopping,
             |settings, alert| {
-                let mut fixture = settings.clone();
-                fixture.server = server.clone();
-                publish(&http, &fixture, &keys, alert)
+                publish(
+                    &worker_settings,
+                    settings,
+                    &keys,
+                    alert,
+                    |_, topic, alert| http.post(&server, topic, alert),
+                )
             },
         );
     });
@@ -392,6 +420,78 @@ fn worker_starts_off_and_rechecks_opt_out_before_a_test() {
     assert!(matches!(test(), TestOutcome::Unavailable(message) if message.contains("Enable")));
     stop.send(()).unwrap();
     worker.join().unwrap();
+}
+
+#[test]
+fn worker_refuses_a_test_after_its_loaded_settings_are_disabled() {
+    let mut fixture = Fixture::new();
+    let config = fixture._root.path().join("settings.json");
+    fixture.save_settings(&config);
+    let journal = fixture._root.path().join("agent-attention.sqlite3");
+    let (tests, commands) = bounded(1);
+    let (stop, stopping) = bounded(1);
+    let worker = thread::spawn(move || {
+        let posted = Cell::new(false);
+        run(&config, &journal, commands, stopping, |settings, alert| {
+            // The worker has admitted the test but has not resolved its
+            // destination. Disable delivery without removing the pairing.
+            assert!(settings.enabled);
+            Settings::update(&config, |settings| {
+                settings.enabled = false;
+                Ok(())
+            })
+            .unwrap();
+            publish(&config, settings, &fixture.keys, alert, |_, _, _| {
+                posted.set(true);
+                Ok(())
+            })
+        });
+        posted.into_inner()
+    });
+    let handle = Handle(tests);
+    let outcome = handle.test().unwrap().recv_timeout(HTTP_TIMEOUT).unwrap();
+    stop.send(()).unwrap();
+    assert!(
+        !worker.join().unwrap(),
+        "stale settings reached the relay transport"
+    );
+    assert_eq!(
+        outcome,
+        TestOutcome::Unavailable("Mobile notification settings changed".into())
+    );
+}
+
+#[test]
+fn publish_refuses_saved_consent_after_the_same_phone_pairs_again() {
+    let mut fixture = Fixture::new();
+    let config = fixture._root.path().join("settings.json");
+    fixture.save_settings(&config);
+    let phone = fixture.keys.phones().unwrap().pop().unwrap();
+    fixture.keys.remove_phone(&phone.key).unwrap();
+    fixture
+        .keys
+        .add_phone(
+            &phone.key,
+            &phone.name,
+            "/fixture/cagents daemon bridge --mobile",
+        )
+        .unwrap();
+    let generation = fixture.keys.prepare_notification_phone(&phone.key).unwrap();
+    assert_ne!(fixture.settings.phone_generation, Some(generation));
+
+    let alert = Alert::from_event(fixture.record(Kind::Waiting).event, &fixture.settings).unwrap();
+    let failure = publish(
+        &config,
+        &fixture.settings,
+        &fixture.keys,
+        alert,
+        |_, _, _| panic!("the old selection reached the relay transport"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        failure.message,
+        NotificationTopicError::ConsentOutdated.message()
+    );
 }
 
 #[test]
