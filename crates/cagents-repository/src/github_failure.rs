@@ -2,7 +2,7 @@
 
 /// `line` with each prefixed GitHub token, `Authorization` value and address's
 /// user information replaced by `[redacted]`.
-pub(crate) fn without_credentials(line: &str) -> String {
+pub fn without_credentials(line: &str) -> String {
     const TOKENS: [&str; 6] = ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
     let mut out = String::with_capacity(line.len());
     let mut rest = line;

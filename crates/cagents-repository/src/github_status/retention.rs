@@ -13,7 +13,7 @@ const SWEEP_LOCK: &str = ".retention.lock";
 
 /// A status read reclaims old records opportunistically without waiting for
 /// maintenance or interrupting any deadline or in-flight publication.
-pub(crate) fn prune_cache(root: &Path, requested: &str) {
+pub fn prune_cache(root: &Path, requested: &str) {
     let _ = prune_at(root, requested, SystemTime::now());
 }
 
@@ -22,7 +22,7 @@ fn prune_at(root: &Path, requested: &str, at: SystemTime) -> io::Result<()> {
     if fs::symlink_metadata(&marker).is_ok_and(|metadata| swept_recently(&metadata, at)) {
         return Ok(());
     }
-    let sweep = crate::instance::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB)?;
+    let sweep = crate::user_runtime::owned_lock(&marker, libc::LOCK_EX | libc::LOCK_NB)?;
     let metadata = sweep.metadata()?;
     if metadata.nlink() != 1 || swept_recently(&metadata, at) {
         return Ok(());
@@ -39,7 +39,7 @@ fn prune_at(root: &Path, requested: &str, at: SystemTime) -> io::Result<()> {
         if key == requested || !entry.metadata().is_ok_and(|found| expired(&found, uid, at)) {
             continue;
         }
-        let Ok(_flight) = crate::instance::owned_lock(
+        let Ok(_flight) = crate::user_runtime::owned_lock(
             &root.join(format!("{key}.lock")),
             libc::LOCK_EX | libc::LOCK_NB,
         ) else {
@@ -165,9 +165,10 @@ mod tests {
         super::super::store(&fresh, &json!({"due": 0})).unwrap();
         let link = record_path("f", "cooldown");
         symlink(record_path("b", "cooldown"), &link).unwrap();
-        let busy = crate::instance::owned_lock(&record_path("c", "lock"), libc::LOCK_EX).unwrap();
+        let busy =
+            crate::user_runtime::owned_lock(&record_path("c", "lock"), libc::LOCK_EX).unwrap();
         let unlocked = record_path("1", "lock");
-        let lock = crate::instance::owned_lock(&unlocked, libc::LOCK_EX).unwrap();
+        let lock = crate::user_runtime::owned_lock(&unlocked, libc::LOCK_EX).unwrap();
         let inode = lock.metadata().unwrap().ino();
         drop(lock);
 
