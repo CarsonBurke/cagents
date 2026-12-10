@@ -99,6 +99,17 @@ class LeaseTiming(unittest.TestCase):
             "version": 1, "conditional_shares": 3, "conditional_blockers": ["pressure", "slice_memory"],
         })
 
+    def test_a_lease_reports_its_largest_forecast_and_peak(self):
+        for event, value in (("forecast_bytes", 5 << 30), ("peak_bytes", 3 << 30),
+                             ("forecast_bytes", 4 << 30), ("peak_bytes", 6 << 30),
+                             ("peak_bytes", 0), ("peak_bytes", 2**51), ("peak_bytes", 1.5),
+                             ("conditional_blocker", "settling")):
+            timing.record(self.journal, event, value)
+        self.assertEqual(timing.summarize(self.journal), {
+            "version": 1, "forecast_bytes": 5 << 30, "peak_bytes": 6 << 30,
+            "conditional_blockers": ["settling"],
+        })
+
     def test_completed_and_partial_phases_keep_exact_and_sampled_times_separate(self):
         timing.record(None, "status", 0)
         timing.record(str(self.journal), "sync_ms", 19)

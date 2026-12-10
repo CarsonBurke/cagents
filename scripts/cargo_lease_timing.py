@@ -22,7 +22,10 @@ SUMMARY_BYTES = 8 * 1024
 MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000
 DURATIONS = {"sync_ms", "prepare_ms", "build_ms", "probe_ms", "share_wait_ms", "combined_ms"}
 REPEATED = {"build_ms", "combined_ms", "probe_ms", "share_wait_ms", "conditional_shares"}
-CONDITIONAL_BLOCKERS = {"host_memory", "slice_memory", "pressure", "memory_unavailable", "reservation"}
+CONDITIONAL_BLOCKERS = {"host_memory", "slice_memory", "pressure", "settling", "swap_unknown",
+                        "memory_unavailable", "reservation"}
+# A build's memory forecast and the peak it reached; a hold reports its largest.
+BYTES = {"forecast_bytes", "peak_bytes"}
 RUN_MARKERS = {"run_started_ns", "run_finished_ns"}
 PACKAGE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}")
 VERSION = re.compile(r"[0-9][a-zA-Z0-9.+-]{0,47}")
@@ -93,6 +96,8 @@ def valid(event, values):
         return type(value) is int and 0 <= value <= 1024
     if event == "conditional_blocker":
         return isinstance(value, str) and value in CONDITIONAL_BLOCKERS
+    if event in BYTES:
+        return type(value) is int and 0 < value <= 2**50
     if event in RUN_MARKERS:
         return type(value) is int and 0 <= value < 2**63
     if event == "status":
@@ -160,6 +165,8 @@ def summarize(path):
             blockers.add(values[0])
         elif event in REPEATED:
             summary[event] = summary.get(event, 0) + values[0]
+        elif event in BYTES:
+            summary[event] = max(summary.get(event, 0), values[0])
         else:
             summary[event] = values[0]
     if blockers:
