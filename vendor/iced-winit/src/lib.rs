@@ -206,6 +206,8 @@ where
                 iced_accessibility::accesskit_winit::Adapter,
             ),
         >,
+        #[cfg(feature = "a11y")]
+        host_focus: crate::a11y::HostFocus,
 
         #[cfg(target_arch = "wasm32")]
         is_booted: std::rc::Rc<std::cell::RefCell<bool>>,
@@ -233,6 +235,8 @@ where
 
         #[cfg(feature = "a11y")]
         adapters: Default::default(),
+        #[cfg(feature = "a11y")]
+        host_focus: Default::default(),
 
         #[cfg(target_arch = "wasm32")]
         canvas: None,
@@ -286,10 +290,18 @@ where
             };
 
             #[cfg(feature = "a11y")]
-            for (_, window, adapter) in self.adapters.values_mut() {
-                if window.id() == window_id {
+            if let Some((&id, (_, window, adapter))) = self
+                .adapters
+                .iter_mut()
+                .find(|(_, (_, window, _))| window.id() == window_id)
+            {
+                // Whether the window tells the reader it is focused also
+                // depends on its popups: see `a11y::HostFocus`.
+                if let WindowEvent::Focused(focused) = event {
+                    self.host_focus.keyboard(id, focused);
+                    self.tell_host_focus();
+                } else {
                     adapter.process_event(window.as_ref(), &event);
-                    break;
                 }
             }
 
@@ -542,6 +554,7 @@ where
                                     event_loop,
                                     id,
                                     window.clone(),
+                                    None,
                                 );
 
                                 self.process_event(
@@ -656,8 +669,8 @@ where
                                     .expect("Send event");
                             }
                             #[cfg(feature = "a11y")]
-                            Control::InitAdapter(id, window) => {
-                                self.init_adapter(event_loop, id, window);
+                            Control::InitAdapter(id, window, owner) => {
+                                self.init_adapter(event_loop, id, window, owner);
 
                                 self.process_event(
                                     event_loop,
@@ -672,11 +685,20 @@ where
                                 if let Some((_, _, adapter)) =
                                     self.adapters.get_mut(&id)
                                 {
+                                    let claims =
+                                        crate::a11y::modal_holds_focus(&update);
                                     adapter.update_if_active(|| update);
+                                    self.host_focus.claims(id, claims);
+                                    self.tell_host_focus();
                                 }
                             }
                             #[cfg(feature = "a11y")]
                             Control::Cleanup(id) => {
+                                // A popup that held the reader's focus gives
+                                // it back to its window before it goes.
+                                self.host_focus.claims(id, false);
+                                self.tell_host_focus();
+                                self.host_focus.remove(id);
                                 _ = self.adapters.remove(&id);
                                 let _ = self
                                     .sender
@@ -696,13 +718,30 @@ where
             }
         }
 
+        /// Tells each surface whose reader focus changed: see
+        /// [`crate::a11y::HostFocus`].
+        #[cfg(feature = "a11y")]
+        fn tell_host_focus(&mut self) {
+            let changes = self.host_focus.changes(self.adapters.keys().copied());
+            for (id, focused) in changes {
+                if let Some((_, window, adapter)) = self.adapters.get_mut(&id) {
+                    adapter.process_event(
+                        window.as_ref(),
+                        &WindowEvent::Focused(focused),
+                    );
+                }
+            }
+        }
+
         #[cfg(feature = "a11y")]
         fn init_adapter(
             &mut self,
             event_loop: &(dyn winit::event_loop::ActiveEventLoop + 'static),
             id: core::window::Id,
             window: Arc<dyn winit::window::Window + 'static>,
+            owner: Option<core::window::Id>,
         ) {
+            self.host_focus.add(id, owner);
             use crate::a11y::*;
             use iced_accessibility::accesskit::{
                 ActivationHandler, Node, NodeId, Role, Tree, TreeUpdate,
@@ -896,7 +935,8 @@ enum Control {
     #[cfg(feature = "a11y")]
     AccessibilityEnabled(window::Id, bool),
     #[cfg(feature = "a11y")]
-    InitAdapter(window::Id, Arc<dyn winit::window::Window>),
+    /// A surface's adapter, with the window it is a popup of, if it is one.
+    InitAdapter(window::Id, Arc<dyn winit::window::Window>, Option<window::Id>),
     #[cfg(feature = "a11y")]
     UpdateAccessibility(window::Id, iced_accessibility::accesskit::TreeUpdate),
     PlatformSpecific(crate::platform_specific::Event),

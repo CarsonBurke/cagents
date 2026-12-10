@@ -9,6 +9,12 @@
 //! it is the selected one. Build the highlighted result's control with the
 //! [`option_id`] the field names, so both refer to the same node.
 //!
+//! A list whose keys arrive while widget focus stays somewhere else, with
+//! no field of its own, such as a switcher held open by a modifier or a menu
+//! whose keys its window steers, is a [`held_listbox`] or a [`held_menu`]: it
+//! holds the reader's focus as a modal and names its highlighted item as its
+//! active descendant, while widget focus waits underneath to be returned to.
+//!
 //! [`TextInput::combobox`]: super::field::TextInput::combobox
 
 use std::{borrow::Cow, cell::RefCell, collections::HashMap};
@@ -18,7 +24,7 @@ use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, ov
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector};
 use cosmic::{Element, Renderer, Theme};
 use iced_accessibility::{
-    A11yNode, A11yTree,
+    A11yId, A11yNode, A11yTree,
     accesskit::{Node, Rect, Role},
 };
 
@@ -72,9 +78,68 @@ pub fn listbox<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Semantics {
         content: content.into(),
-        role: Kind::ListBox {
+        role: Kind::List {
+            role: Role::ListBox,
             id,
-            label: label.into(),
+            label: Some(label.into()),
+            held: None,
+        },
+    })
+}
+
+/// A [`listbox`] whose keys move its highlight while widget focus stays
+/// elsewhere, with no field of its own to name the highlighted option: it
+/// holds the reader's focus while it shows, as a modal, and names `active`,
+/// the highlighted option's ID from [`option_id`], as its active descendant.
+/// Widget focus is untouched, so it is where it was when the list goes, and
+/// so is the reader.
+pub fn held_listbox<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    id: Id,
+    label: impl Into<Cow<'a, str>>,
+    active: Option<Id>,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::List {
+            role: Role::ListBox,
+            id,
+            label: Some(label.into()),
+            held: Some(active),
+        },
+    })
+}
+
+/// `content`, a column of [`menu_item`]s, as a menu that, like a
+/// [`held_listbox`], holds the reader's focus while widget focus stays where
+/// the menu was opened from, and names `active`, the highlighted item's ID
+/// from [`option_id`], as its active descendant.
+pub fn held_menu<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    id: Id,
+    active: Option<Id>,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::List {
+            role: Role::Menu,
+            id,
+            label: None,
+            held: Some(active),
+        },
+    })
+}
+
+/// `content`, a menu row's button, as an item of a [`held_menu`].
+pub fn menu_item<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::Item {
+            role: Role::MenuItem,
+            selected: None,
+            place: None,
         },
     })
 }
@@ -88,8 +153,9 @@ pub fn option<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Semantics {
         content: content.into(),
-        role: Kind::Option {
-            selected,
+        role: Kind::Item {
+            role: Role::ListBoxOption,
+            selected: Some(selected),
             place: None,
         },
     })
@@ -107,20 +173,29 @@ pub fn option_of<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(Semantics {
         content: content.into(),
-        role: Kind::Option {
-            selected,
+        role: Kind::Item {
+            role: Role::ListBoxOption,
+            selected: Some(selected),
             place: Some((index, count)),
         },
     })
 }
 
 enum Kind<'a> {
-    ListBox {
+    List {
+        /// A list box or a menu.
+        role: Role,
         id: Id,
-        label: Cow<'a, str>,
+        label: Option<Cow<'a, str>>,
+        /// When the list holds the reader's focus, its highlighted item.
+        held: Option<Option<Id>>,
     },
-    Option {
-        selected: bool,
+    Item {
+        /// An option or a menu item.
+        role: Role,
+        /// Whether an option is the selected one; a menu item is not
+        /// selected, only highlighted.
+        selected: Option<bool>,
         /// Its index among all of the list's options, and how many there
         /// are, when the list builds only some of them.
         place: Option<(usize, usize)>,
@@ -271,10 +346,25 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
             .as_widget()
             .a11y_nodes(layout, &tree.children[0], cursor);
         match &self.role {
-            Kind::ListBox { id, label } => {
+            Kind::List {
+                role,
+                id,
+                label,
+                held,
+            } => {
                 let bounds = layout.bounds() - layout.virtual_offset();
-                let mut node = Node::new(Role::ListBox);
-                node.set_label(label.as_ref());
+                let mut node = Node::new(*role);
+                if let Some(label) = label {
+                    node.set_label(label.as_ref());
+                }
+                if let Some(active) = held {
+                    // The window publishes a modal as the reader's focus
+                    // while widget focus is outside it.
+                    node.set_modal();
+                    if let Some(active) = active {
+                        node.set_active_descendant(A11yId::from(active.clone()).into());
+                    }
+                }
                 node.set_bounds(Rect::new(
                     f64::from(bounds.x),
                     f64::from(bounds.y),
@@ -283,7 +373,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
                 ));
                 A11yTree::node_with_child_tree(A11yNode::new(node, id.clone()), accessible)
             }
-            Kind::Option { selected, place } => {
+            Kind::Item {
+                role,
+                selected,
+                place,
+            } => {
                 // The result's own button: the first one its tree leads with.
                 if let Some(button) = accessible
                     .root_mut()
@@ -291,8 +385,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
                     .find(|node| node.node().role() == Role::Button)
                 {
                     let node = button.node_mut();
-                    node.set_role(Role::ListBoxOption);
-                    node.set_selected(*selected);
+                    node.set_role(*role);
+                    if let Some(selected) = selected {
+                        node.set_selected(*selected);
+                    }
                     if let Some((index, count)) = *place {
                         node.set_position_in_set(index);
                         node.set_size_of_set(count);
@@ -309,7 +405,7 @@ mod tests {
     use super::*;
     use crate::ui_controls::accessibility_probe::headless_renderer;
     use cosmic::widget;
-    use iced_accessibility::{A11yId, IdEq, accesskit::NodeId};
+    use iced_accessibility::{IdEq, accesskit::NodeId};
 
     fn accessible(element: Element<'_, ()>) -> A11yTree {
         let renderer = headless_renderer();
@@ -397,6 +493,87 @@ mod tests {
         assert_eq!(option.role(), Role::ListBoxOption);
         assert_eq!(option.position_in_set(), Some(40));
         assert_eq!(option.size_of_set(), Some(120));
+    }
+
+    /// A held list box is a modal naming its highlighted option, so the
+    /// window gives it the reader's focus; with nothing highlighted it names
+    /// none.
+    #[test]
+    fn a_held_listbox_is_a_modal_naming_its_highlighted_option() {
+        let list = option_id("listbox-test.held");
+        let ids = [
+            option_id("listbox-test.held.a"),
+            option_id("listbox-test.held.b"),
+        ];
+        let held = |active: Option<Id>| {
+            accessible(held_listbox(
+                widget::column::with_children(
+                    ids.iter()
+                        .enumerate()
+                        .map(|(index, id)| {
+                            option(
+                                widget::button::text(format!("Result {index}"))
+                                    .id(id.clone())
+                                    .on_press(()),
+                                Some(id) == active.as_ref(),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                list.clone(),
+                "Workspaces",
+                active,
+            ))
+        };
+        let tree = held(Some(ids[1].clone()));
+        let shown = node(&tree, &list);
+        assert_eq!(shown.role(), Role::ListBox);
+        assert!(shown.is_modal());
+        assert_eq!(
+            shown.active_descendant(),
+            Some(NodeId::from(A11yId::from(ids[1].clone())))
+        );
+        assert_eq!(node(&tree, &ids[1]).is_selected(), Some(true));
+        let tree = held(None);
+        assert!(node(&tree, &list).is_modal());
+        assert_eq!(node(&tree, &list).active_descendant(), None);
+        // A picker's list box, which its field names, is no modal.
+        let tree = accessible(listbox(
+            widget::column::with_children(Vec::<Element<'_, ()>>::new()),
+            list.clone(),
+            "Results",
+        ));
+        assert!(!node(&tree, &list).is_modal());
+    }
+
+    /// A held menu's rows are menu items, which say nothing of selection.
+    #[test]
+    fn a_held_menu_names_its_highlighted_item() {
+        let menu = option_id("listbox-test.menu");
+        let ids = [
+            option_id("listbox-test.menu.a"),
+            option_id("listbox-test.menu.b"),
+        ];
+        let tree = accessible(held_menu(
+            widget::column::with_children(
+                ids.iter()
+                    .map(|id| menu_item(widget::button::text("Copy").id(id.clone()).on_press(())))
+                    .collect::<Vec<_>>(),
+            ),
+            menu.clone(),
+            Some(ids[0].clone()),
+        ));
+        let node_of = |id: &Id| node(&tree, id);
+        assert_eq!(node_of(&menu).role(), Role::Menu);
+        assert!(node_of(&menu).is_modal());
+        assert_eq!(
+            node_of(&menu).active_descendant(),
+            Some(NodeId::from(A11yId::from(ids[0].clone())))
+        );
+        for id in &ids {
+            assert_eq!(node_of(id).role(), Role::MenuItem);
+            assert_eq!(node_of(id).is_selected(), None);
+        }
     }
 
     /// An option's ID names the same node in every snapshot, so the field's

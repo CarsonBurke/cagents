@@ -22,6 +22,13 @@ use cosmic::Theme;
 /// to go back to the last workspace, brings none of them up.
 const PREVIEW_DWELL: Duration = Duration::from_millis(90);
 const SCROLL_ID: &str = "workspace-switcher.rows";
+/// The button of `destination`'s row, the same node in every snapshot: the
+/// list names the selected one to a screen reader. The rows name distinct
+/// workspaces, so no two share one.
+fn row_id(destination: WorkspaceDestination) -> widget::Id {
+    crate::ui_controls::listbox::option_id(format!("workspace-switcher.row.{destination:?}"))
+}
+
 /// Rows have one height so the list can be scrolled to a row by its index.
 const ROW_HEIGHT: f32 = 52.0;
 const ROW_GAP: f32 = space::XXS;
@@ -952,7 +959,7 @@ impl Cagents {
         let geometry = self.workspace_switcher_geometry();
         let active = self.active_workspace_destination();
         let all = &self.chrome_ui.workspace_switcher_rows;
-        let rows = ROWS.column(
+        let rows = ROWS.options(
             self.chrome_ui.workspace_switcher_scroll,
             geometry.list_height + 2.0 * LIST_PADDING,
             all.len(),
@@ -960,6 +967,15 @@ impl Cagents {
                 let row = &all[index];
                 self.workspace_switcher_row(index, row, row.destination == selected, since)
             },
+        );
+        // The keys steer the list while widget focus stays in the workspace
+        // beneath, where it is when the switcher goes, so the list holds a
+        // screen reader's focus meanwhile and names the selected workspace.
+        let rows = crate::ui_controls::listbox::held_listbox(
+            rows,
+            crate::ui_controls::listbox::option_id("workspace-switcher.list"),
+            "Workspaces",
+            Some(row_id(selected)),
         );
         // Rows passing an edge fade into the panel. The rail stays clear of
         // the rows, so the fade, which leaves the rail at full strength,
@@ -1102,10 +1118,12 @@ impl Cagents {
         .width(Length::Fill)
         .align_y(Alignment::Center);
         let status = attention.description();
+        // The option says whether it is selected, so its name stays the same
+        // as the selection moves.
         let button = widget::button::custom(content)
+            .id(row_id(row.destination))
             .name(format!(
-                "{} workspace: {}, {}{}{}",
-                if selected { "Selected" } else { "Open" },
+                "{}, {}{}{}",
                 row.name,
                 row.place,
                 if status.is_empty() { "" } else { ", " },
@@ -1116,10 +1134,16 @@ impl Cagents {
             .padding(0)
             .width(Length::Fill)
             .on_press(Message::WorkspaceSwitcherActivate { since, index });
-        widget::mouse_area(button)
-            .on_enter(Message::WorkspaceSwitcherSelected { since, index })
-            .on_exit(Message::WorkspaceSwitcherLeft { since, index })
-            .into()
+        // Only the rows in and near view are built, so each says where it
+        // is among them all.
+        crate::ui_controls::listbox::option_of(
+            widget::mouse_area(button)
+                .on_enter(Message::WorkspaceSwitcherSelected { since, index })
+                .on_exit(Message::WorkspaceSwitcherLeft { since, index }),
+            selected,
+            index,
+            self.chrome_ui.workspace_switcher_rows.len(),
+        )
     }
 
     /// What needs attention in a row's workspace, as its sidebar row shows

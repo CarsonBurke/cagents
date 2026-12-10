@@ -8196,34 +8196,64 @@ fn persisted_workspace_history_keeps_the_current_scope_and_bounds_old_visits() {
     assert_eq!(restarted.recent(), saved.workspace_history);
 }
 
+/// The switcher's keys move its selection while widget focus stays in the
+/// workspace beneath, so its list holds a screen reader's focus as a modal
+/// and names the selected workspace, each row an option that says whether
+/// it is selected and where it is among them all.
 #[test]
-fn workspace_switcher_rows_expose_actions_and_the_selected_workspace() {
+fn workspace_switcher_names_the_selected_workspace_to_assistive_technologies() {
+    use iced_accessibility::accesskit::{Action, NodeId, Role};
     let mut app = workspace_switcher_test_app(3);
     app.cycle_right();
-    let accessible = accessible_nodes(
-        &mut app.workspace_switcher().unwrap(),
-        &crate::ui_controls::accessibility_probe::headless_renderer(),
-        iced::Size::new(600.0, 600.0),
-    );
-    let buttons = accessible
-        .iter()
-        .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::Button)
-        .collect::<Vec<_>>();
-    assert_eq!(buttons.len(), 3);
-    assert_eq!(
-        buttons
+    let read = |app: &mut Cagents| {
+        accessible_nodes(
+            &mut app.workspace_switcher().unwrap(),
+            &crate::ui_controls::accessibility_probe::headless_renderer(),
+            iced::Size::new(600.0, 600.0),
+        )
+    };
+    let check = |app: &mut Cagents| {
+        let accessible = read(app);
+        let selected = app.workspace_switcher_selection().unwrap();
+        let lists = accessible
             .iter()
-            .filter(|node| node
-                .node()
-                .label()
-                .is_some_and(|label| label.starts_with("Selected workspace:")))
-            .count(),
-        1
-    );
-    assert!(buttons.iter().all(|node| {
-        node.node()
-            .supports_action(iced_accessibility::accesskit::Action::Click)
-    }));
+            .filter(|node| node.node().role() == Role::ListBox)
+            .collect::<Vec<_>>();
+        assert_eq!(lists.len(), 1);
+        let list = lists[0].node();
+        assert!(list.is_modal());
+        assert_eq!(list.label(), Some("Workspaces"));
+        let options = accessible
+            .iter()
+            .filter(|node| node.node().role() == Role::ListBoxOption)
+            .collect::<Vec<_>>();
+        assert_eq!(options.len(), 3);
+        assert!(options.iter().all(|node| {
+            node.node().supports_action(Action::Click) && node.node().size_of_set() == Some(3)
+        }));
+        let chosen = options
+            .iter()
+            .filter(|node| node.node().is_selected() == Some(true))
+            .collect::<Vec<_>>();
+        assert_eq!(chosen.len(), 1);
+        let index = app
+            .chrome_ui
+            .workspace_switcher_rows
+            .iter()
+            .position(|row| row.destination == selected)
+            .unwrap();
+        assert_eq!(chosen[0].node().position_in_set(), Some(index));
+        let active = NodeId::from(chosen[0].id().clone());
+        assert_eq!(list.active_descendant(), Some(active));
+        assert!(list.children().contains(&active));
+        active
+    };
+    let first = check(&mut app);
+    // The same row is the same node when the list is drawn again, and the
+    // next step names another.
+    assert_eq!(check(&mut app), first);
+    app.cycle_right();
+    assert_ne!(check(&mut app), first);
 }
 
 /// A killed session used to take its pane with it: `fail_runtime` replaced
