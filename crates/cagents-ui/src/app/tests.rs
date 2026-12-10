@@ -10286,6 +10286,71 @@ fn hibernating_a_repository_pane_releases_its_document_until_it_returns() {
     assert_eq!(app.lsp_document(hidden), Some(reopened));
 }
 
+#[test]
+fn hibernating_a_repository_pane_reopens_language_tools_in_the_visible_duplicate() {
+    let executor = current_thread_runtime();
+    let _entered = executor.enter();
+    let mut app = lsp_test_app();
+    app.lsp = LspManager::new(AppSettings::default().language_servers);
+    let grace = Duration::from_secs(30);
+    app.lifecycle = LifecycleManager::new(LifecycleBudget {
+        max_hot_cards: 6,
+        offscreen_grace: grace,
+    });
+    let now = Instant::now();
+    let mut open = |exposure, last_visible| {
+        let card = repository_card(&mut app, "/repo");
+        let (runtime, _) = RepositoryRuntime::open_fixture(card, "shared.rs", "fn main() {}\n");
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        app.lifecycle
+            .register_unbudgeted(card, exposure, Residency::Hot, last_visible);
+        drop(app.drain_lsp_intents(card));
+        card
+    };
+    let owner = open(Exposure::Offscreen, now - grace);
+    let hidden = open(Exposure::Offscreen, now);
+    let visible = open(Exposure::Visible, now);
+    let original = app.lsp_document(owner).unwrap();
+    for card in [hidden, visible] {
+        assert!(app.lsp_contexts[&card].blocked_by_other_buffer);
+        assert_eq!(app.lsp_document(card), None);
+    }
+
+    let runtime = repository_runtime_mut(&mut app, visible);
+    runtime.move_cursor_to(LspPosition::new(0, 0));
+    drop(runtime.update(RepositoryAction::EditorAction {
+        card: visible,
+        action: widget::text_editor::Action::Edit(widget::text_editor::Edit::Paste(Arc::new(
+            "// unsaved\n".into(),
+        ))),
+    }));
+    drop(app.drain_lsp_intents(visible));
+
+    drop(app.reconcile_lifecycle(&HashSet::from([visible]), &HashSet::new(), &HashSet::new()));
+
+    assert_eq!(
+        app.lifecycle.state(owner),
+        Some((&Exposure::Offscreen, &Residency::Hibernated))
+    );
+    assert_eq!(app.lsp_document(owner), None);
+    assert_eq!(app.lsp.document_version(original), None);
+    assert_eq!(
+        app.lifecycle.state(hidden),
+        Some((&Exposure::Offscreen, &Residency::Hot))
+    );
+    assert_eq!(app.lsp_document(hidden), None);
+    assert!(app.lsp_contexts[&hidden].blocked_by_other_buffer);
+    let reopened = app.lsp_document(visible).unwrap();
+    assert_ne!(reopened, original);
+    assert_eq!(app.lsp.document_version(reopened), Some(2));
+    assert!(!app.lsp_contexts[&visible].blocked_by_other_buffer);
+    assert!(!matches!(
+        app.lsp_context(visible).unwrap().status,
+        Some(LspStatus::Unavailable { .. })
+    ));
+}
+
 /// A repository pane is opened like any other, so the lifecycle has to hold
 /// it for hibernation to ever release its language server.
 #[test]

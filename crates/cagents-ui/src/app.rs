@@ -12130,6 +12130,7 @@ impl Cagents {
         // Exposure and residency are this run's presence, not the workspace's,
         // so a sweep saves nothing of its own.
         let mut tasks = Vec::new();
+        let mut released_lsp_paths = Vec::new();
         let mut schedule_sweep = false;
         for action in actions {
             match action {
@@ -12277,7 +12278,7 @@ impl Cagents {
                         Ok(()) => {
                             self.lifecycle.hibernation_finished(card, epoch);
                             self.set_residency(card, Residency::Hibernated);
-                            self.suspend_lsp_document(card);
+                            released_lsp_paths.extend(self.suspend_lsp_document(card));
                         }
                         Err(message) => {
                             if let Some(residency) =
@@ -12291,6 +12292,11 @@ impl Cagents {
                     }
                 }
             }
+        }
+        // Settle the sweep before retrying so a pane hibernating or waking in
+        // this sweep has already released or reopened its own document.
+        for path in released_lsp_paths {
+            tasks.push(self.retry_visible_lsp_document(&path, visible));
         }
         if schedule_sweep {
             let delay = Duration::from_millis(self.settings.hibernation_delay_ms);
@@ -14502,17 +14508,20 @@ impl Cagents {
     /// alive for the whole session and, one worktree at a time, fill the
     /// session cap. Only the protocol copy goes: unsaved edits stay in the
     /// buffer and are what [`Self::resume_lsp_document`] reopens.
-    fn suspend_lsp_document(&mut self, card: CardId) {
+    fn suspend_lsp_document(&mut self, card: CardId) -> Option<PathBuf> {
         if !matches!(self.cards.get(&card), Some(CardRuntime::Repository(_))) {
-            return;
+            return None;
         }
-        let Some(state) = self.lsp_contexts.get(&card) else {
-            return;
-        };
+        let state = self.lsp_contexts.get_mut(&card)?;
         // A file no server claims holds nothing, and its status says so.
         if state.context.attachment.document.is_none() && !state.blocked_by_other_buffer {
-            return;
+            return None;
         }
+        let released_path = state
+            .context
+            .attachment
+            .document
+            .and_then(|_| state.path.take());
         self.close_lsp_document(card);
         let state = self.lsp_contexts.entry(card).or_default();
         // The reopened document is analysed afresh, so nothing the old one
@@ -14521,6 +14530,28 @@ impl Cagents {
         state.progress = None;
         state.refresh_notice();
         state.dormant = true;
+        released_path
+    }
+
+    fn retry_visible_lsp_document(
+        &mut self,
+        path: &Path,
+        visible: &HashSet<CardId>,
+    ) -> Task<Message> {
+        let focused = self.workspace.focused();
+        let waiter = visible
+            .iter()
+            .copied()
+            .filter(|card| {
+                self.lsp_contexts.get(card).is_some_and(|state| {
+                    state.blocked_by_other_buffer && state.path.as_deref() == Some(path)
+                })
+            })
+            .min_by_key(|&card| (Some(card) != focused, card));
+        match waiter {
+            Some(card) => self.resync_lsp_document(card),
+            None => Task::none(),
+        }
     }
 
     /// Reopens the document a hibernated pane closed, from the buffer as it
@@ -14532,6 +14563,10 @@ impl Cagents {
         if !std::mem::take(&mut state.dormant) {
             return Task::none();
         }
+        self.resync_lsp_document(card)
+    }
+
+    fn resync_lsp_document(&mut self, card: CardId) -> Task<Message> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -14946,10 +14981,8 @@ impl Cagents {
                         .lsp_contexts
                         .get(&card)
                         .is_some_and(|state| state.blocked_by_other_buffer)
-                        && let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
                     {
-                        runtime.resync_lsp();
-                        return self.drain_lsp_intents(card);
+                        return self.resync_lsp_document(card);
                     }
                     return Task::none();
                 };
