@@ -284,11 +284,15 @@ impl From<&Proposal> for ProposalSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct RunDetail {
     pub definition: Definition,
     pub firing: Firing,
     pub agent: Option<agent_execution::Agent>,
     pub run: Option<agent_execution::Run>,
+    /// The chat belongs to the workspace after interactive takeover.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chat_detached: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

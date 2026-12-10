@@ -193,11 +193,12 @@ mod tests {
         else {
             panic!("expected a named reply recording");
         };
-        let detail = recorded
+        let mut detail = recorded
             .decode_payload::<AutomationRunDetailReply>()
             .unwrap()
             .0;
         assert_eq!(detail.definition.visibility, Some(Visibility::Headless));
+        assert!(!detail.chat_detached);
         let id = uuid::Uuid::from_u128(1);
         assert_eq!(detail.firing.id, id);
         let proof = HostSessionProof {
@@ -228,6 +229,7 @@ mod tests {
             assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
         }
 
+        detail.chat_detached = true;
         for capability in [feature, Capability::AutomationVisibility] {
             let (stream, mut daemon) = UnixStream::pair().unwrap();
             daemon
@@ -305,6 +307,7 @@ mod tests {
             let mut expected = detail.clone();
             if capability != feature {
                 expected.definition.visibility = None;
+                expected.chat_detached = false;
             }
             assert_eq!(received, expected);
             peer.join().unwrap();

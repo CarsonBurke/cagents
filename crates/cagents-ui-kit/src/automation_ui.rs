@@ -215,6 +215,10 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, &'static str> {
     Ok(agent)
 }
 
+fn can_cancel_run(detail: &RunDetail) -> bool {
+    detail.firing.state.is_active() && !detail.chat_detached
+}
+
 /// The execution state shown by an explicit receipt open.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RunRead {
@@ -1044,7 +1048,8 @@ impl State {
             Action::Edit | Action::Enable | Action::Pause | Action::RunNow | Action::Remove => {
                 self.selected.is_some()
             }
-            Action::CloseRun | Action::CancelRun => self.run.is_some(),
+            Action::CloseRun => self.run.is_some(),
+            Action::CancelRun => self.run.as_ref().is_some_and(can_cancel_run),
             Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
             Action::CancelEdit
             | Action::Save
@@ -2175,7 +2180,7 @@ impl State {
                 self.run = None;
             }
             Action::CancelRun => {
-                if let Some(run) = &self.run {
+                if let Some(run) = self.run.as_ref().filter(|run| can_cancel_run(run)) {
                     return self.request(
                         Pending::Mutate,
                         Request::Cancel {
@@ -3056,7 +3061,7 @@ impl State {
                         button(
                             "Cancel run",
                             Action::CancelRun,
-                            !busy && run.firing.state.is_active(),
+                            !busy && can_cancel_run(run),
                         ),
                         crate::ui_controls::button::secondary("Open agent")
                             .id(open_run_agent_id(run.firing.id))
@@ -3068,6 +3073,11 @@ impl State {
                     .spacing(space::S)
                     .wrap(),
                 );
+                if run.firing.state.is_active() && run.chat_detached {
+                    content = content.push(crate::design::caption(
+                        "This chat is now managed from the workspace.",
+                    ));
+                }
                 if let Err(reason) = open_agent {
                     content = content.push(crate::design::caption(reason));
                 }
@@ -4263,6 +4273,7 @@ mod tests {
             state.update(Action::Received {
                 sequence,
                 result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
+                    chat_detached: false,
                     definition: owner.definition,
                     firing,
                     agent: None,
@@ -4407,6 +4418,7 @@ mod tests {
         state.update(Action::Received {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Detail(Box::new(RunDetail {
+                chat_detached: false,
                 definition: automation.definition,
                 firing: old,
                 agent: None,
@@ -4457,6 +4469,7 @@ mod tests {
     #[test]
     fn periodic_run_reads_allow_navigation_and_ignore_superseded_replies() {
         let detail = RunDetail {
+            chat_detached: false,
             definition: automation().definition,
             firing: history_firing(100, crate::automations::FiringState::Running),
             agent: None,
@@ -4922,6 +4935,7 @@ mod tests {
         state.history = vec![firing.clone()];
         state.history_status = HistoryStatus::Loaded;
         let detail = RunDetail {
+            chat_detached: false,
             definition: automation().definition,
             firing: firing.clone(),
             agent: None,
@@ -5094,6 +5108,7 @@ mod tests {
         let mut firing = history_firing(100, crate::automations::FiringState::Succeeded);
         firing.automation = owner.id;
         RunDetail {
+            chat_detached: false,
             definition: owner.definition.clone(),
             firing,
             agent: None,
@@ -8003,6 +8018,7 @@ mod tests {
             }
             let response = if bad == "detail" {
                 Response::Detail(Box::new(RunDetail {
+                    chat_detached: false,
                     definition: automation().definition,
                     firing: original[0].clone(),
                     agent: None,
@@ -8131,6 +8147,7 @@ mod tests {
             }
             let response = if bad == "detail" {
                 Response::Detail(Box::new(RunDetail {
+                    chat_detached: false,
                     definition: automation().definition,
                     firing: original[PAGE].clone(),
                     agent: None,
@@ -8372,6 +8389,21 @@ mod tests {
         assert_eq!(state.error.as_deref(), Some(refusal));
         state.update(Action::Browse);
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn active_detached_chat_disables_cancellation_in_run_history() {
+        let mut detail = run_of(&automation());
+        detail.firing.state = crate::automations::FiringState::Running;
+        detail.chat_detached = true;
+        let mut state = State {
+            run: Some(detail),
+            ..Default::default()
+        };
+        assert!(buttons(&state, 900.0).contains(&("Cancel run".into(), false)));
+        Outline::of(&state, 900.0, 700.0).text("This chat is now managed from the workspace.");
+        assert!(state.update(Action::CancelRun).is_none());
+        assert!(state.pending.is_none());
     }
 
     #[test]

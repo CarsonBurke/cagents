@@ -589,11 +589,18 @@ impl Registry {
         {
             return Err("Automation history and execution identity disagree".into());
         }
+        let chat_detached = match &agent {
+            Some(agent) if agent.spec.surface == crate::agent_execution::Surface::Chat => {
+                automation_chat_detached(&self.db, agent.id)?
+            }
+            _ => false,
+        };
         Ok(crate::automations::RunDetail {
             definition,
             firing,
             agent,
             run,
+            chat_detached,
         })
     }
 
@@ -4652,6 +4659,9 @@ mod tests {
             .unwrap();
         registry.discard_execution_delta().unwrap();
         assert!(registry.claim_chat_interaction(&agent).unwrap());
+        let detail = registry.automation_detail_for_run(accepted.run.id).unwrap();
+        assert!(detail.firing.state.is_active());
+        assert!(detail.chat_detached);
         let (_, effects) = registry.execution_delta().unwrap();
         assert!(
             effects

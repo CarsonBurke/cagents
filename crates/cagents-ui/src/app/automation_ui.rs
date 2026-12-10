@@ -232,13 +232,13 @@ impl Cagents {
                         let activity = super::request_failure::Activity::automation(&request);
                         let scoped = context.is_scoped();
                         let mut client = context.connect(activity)?;
-                        let response =
+                        let mut response =
                             client.request_with_visibility(request).map_err(|error| {
                                 super::request_failure::message(error, activity, scoped)
                             })?;
                         let mut opened_model = None;
                         if opens_writable_pane
-                            && let crate::automations::Response::Detail(detail) = &response
+                            && let crate::automations::Response::Detail(detail) = &mut response
                             && let Some(agent) = openable_run_agent(detail)
                         {
                             use crate::agent_execution::{HostedSession, Surface};
@@ -248,6 +248,7 @@ impl Cagents {
                                     agent.console.clone().map(HostedSession::Terminal)
                                 }
                             };
+                            let opens_chat = agent.spec.surface == Surface::Chat;
                             if let Some(session) = session.filter(HostedSession::has_complete_proof)
                                 && client.open_automation_pane(agent.id, session).map_err(
                                     |error| {
@@ -255,6 +256,7 @@ impl Cagents {
                                     },
                                 )?
                             {
+                                detail.chat_detached |= opens_chat;
                                 // This read follows the explicit open on the
                                 // same host. Its canonical placement and proof
                                 // can reach this window before the watcher.

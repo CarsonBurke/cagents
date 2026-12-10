@@ -32,6 +32,17 @@ struct BaselineSummary {
     visibility: Visibility,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RunDetail", rename = "RunDetail")]
+struct BaselineRunDetail {
+    definition: Definition,
+    firing: Firing,
+    agent: Option<agent_execution::Agent>,
+    run: Option<agent_execution::Run>,
+    #[serde(skip)]
+    chat_detached: bool,
+}
+
 fn baseline_visibility() -> Visibility {
     Visibility::Headless
 }
@@ -72,6 +83,26 @@ impl<'de> Deserialize<'de> for Summary {
             Summary::deserialize(deserializer)
         } else {
             BaselineSummary::deserialize(deserializer)
+        }
+    }
+}
+
+impl Serialize for RunDetail {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            RunDetail::serialize(self, serializer)
+        } else {
+            BaselineRunDetail::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RunDetail {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            RunDetail::deserialize(deserializer)
+        } else {
+            BaselineRunDetail::deserialize(deserializer)
         }
     }
 }
