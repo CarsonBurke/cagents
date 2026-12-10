@@ -45,6 +45,17 @@ const MAX_FRAME: usize = 16 << 20;
 const CLEANUP_PROVED: i32 = 73;
 #[cfg(target_os = "linux")]
 const CODEX_HELPER_SPARE: &str = "codex-helper-spare-1";
+#[cfg(all(target_os = "linux", test))]
+const LEGACY_CODEX_HELPER_TEST: &str = "CAGENTS_LEGACY_CODEX_HELPER_TEST";
+
+#[cfg(target_os = "linux")]
+fn holder_releases_codex_helpers() -> bool {
+    #[cfg(test)]
+    if std::env::var_os(LEGACY_CODEX_HELPER_TEST).is_some() {
+        return false;
+    }
+    true
+}
 
 struct StartupOwner {
     control: UnixStream,
@@ -1265,7 +1276,9 @@ impl Residence {
         #[cfg(target_os = "linux")]
         let build = {
             let mut build = build;
-            build.capabilities.push(CODEX_HELPER_SPARE.into());
+            if holder_releases_codex_helpers() {
+                build.capabilities.push(CODEX_HELPER_SPARE.into());
+            }
             build
         };
         #[cfg(target_os = "macos")]
@@ -1583,6 +1596,7 @@ impl Residence {
                             .map_err(|error| error.to_string())?;
                         #[cfg(target_os = "linux")]
                         if detached == DetachedWork::Spare
+                            && holder_releases_codex_helpers()
                             && let Some(server) = self.recovery.server_process.as_ref()
                         {
                             let repls = codex_helpers::node_repls(server);
@@ -4404,20 +4418,26 @@ exec /bin/sleep 60
     fn sparing_close_reaps_the_bundled_codex_repl_but_spares_a_user_command() {
         const STAGE: &str = "CAGENTS_NATIVE_HOLDER_REPL_TEST";
         if std::env::var_os(STAGE).is_none() {
-            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
             let name = std::thread::current().name().unwrap().to_owned();
-            let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", &name, "--nocapture"])
-                .env(STAGE, "1")
-                .env("XDG_RUNTIME_DIR", directory.path())
-                .env("XDG_DATA_HOME", directory.path().join("data"))
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stdout)
-            );
+            for legacy in [false, true] {
+                let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+                let mut fixture = Command::new(std::env::current_exe().unwrap());
+                fixture
+                    .args(["--exact", &name, "--nocapture"])
+                    .env(STAGE, "1")
+                    .env("XDG_RUNTIME_DIR", directory.path())
+                    .env("XDG_DATA_HOME", directory.path().join("data"));
+                if legacy {
+                    fixture.env(LEGACY_CODEX_HELPER_TEST, "1");
+                }
+                let output = fixture.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "legacy={legacy}\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+            }
             return;
         }
 
@@ -4460,6 +4480,10 @@ time.sleep(20)
             crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
         let mut holder = spawn(spec, source).unwrap();
         let server = holder.identity.record.root.clone();
+        assert_eq!(
+            super::super::cleanup::supports_capability(&holder.identity.record, CODEX_HELPER_SPARE),
+            holder_releases_codex_helpers()
+        );
         holder
             .confirm(
                 uuid::Uuid::new_v4().to_string(),

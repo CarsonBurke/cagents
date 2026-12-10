@@ -328,6 +328,7 @@ mod tests {
         let home = root.join("home/.codex");
         let alternate = root.join("home/alternate-codex");
         std::fs::create_dir(&alternate).unwrap();
+        std::fs::write(alternate.join("fixture-idle-goal.json"), "null").unwrap();
         let program = root.join("bin/codex");
         let peer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/codex-tool-rows.py");
@@ -416,6 +417,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert_eq!(
             successor.launch_account_scope().unwrap().canonical_home,
             home.canonicalize().unwrap()
+        );
+        assert_eq!(
+            successor.recovery_environment().get("OPENAI_BASE_URL"),
+            handle.recovery_environment().get("OPENAI_BASE_URL")
         );
         assert_eq!(
             std::fs::read_to_string(home.join("fixture-resume-audit")).unwrap(),
