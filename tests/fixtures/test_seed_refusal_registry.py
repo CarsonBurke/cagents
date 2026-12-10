@@ -178,5 +178,73 @@ class SeedRefusalRegistryWithoutChannelWork(SeedRefusalRegistry):
     PLACEMENT = False
 
 
+class SeedRefusalRegistryWithScopeRetirements(SeedRefusalRegistryWithoutChannelWork):
+    """A schema 53 registry retains pane identities after scope deletion."""
+
+    def setUp(self):
+        super().setUp()
+        self.existing_retirement = str(uuid.uuid4())
+        with sqlite3.connect(self.db) as db:
+            db.executescript("""
+                PRAGMA user_version=53;
+                CREATE TABLE scope_retired_panes(pane TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+                CREATE TRIGGER preserve_scope_retirements BEFORE DELETE ON view_scopes
+                BEGIN
+                    INSERT INTO scope_retired_panes(pane)
+                    SELECT id FROM panes WHERE scope = OLD.id
+                    UNION ALL
+                    SELECT r.pane FROM retired_panes r WHERE r.scope = OLD.id
+                        AND NOT EXISTS (SELECT 1 FROM panes p WHERE p.id = r.pane)
+                    ON CONFLICT(pane) DO NOTHING;
+                END;
+            """)
+            db.execute("INSERT INTO scope_retired_panes VALUES(?)", (self.existing_retirement,))
+
+    def test_arm_leaves_only_real_retirements_and_preserves_the_published_trigger(self):
+        with sqlite3.connect(self.db) as db:
+            old_closed, = db.execute("SELECT pane FROM retired_panes WHERE scope = 1").fetchone()
+            trigger, = db.execute(
+                "SELECT sql FROM sqlite_schema WHERE name = 'preserve_scope_retirements'"
+            ).fetchone()
+        armed = self.run_script("arm", self.channel)
+        self.assertEqual(armed.returncode, 0, armed.stderr)
+        allowed = self.run_script("allow")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(
+                db.execute("SELECT sql FROM sqlite_schema WHERE name = 'preserve_scope_retirements'").fetchone(),
+                (trigger,),
+            )
+            self.assertCountEqual(
+                db.execute("SELECT pane FROM scope_retired_panes").fetchall(),
+                [(self.existing_retirement,), (old_closed,)],
+            )
+            # This is the daemon's retirement fence for Retry's seed attempt.
+            for pane in self.selected:
+                self.assertEqual(db.execute(
+                    "SELECT EXISTS (SELECT 1 FROM retired_panes WHERE pane = ?) "
+                    "OR EXISTS (SELECT 1 FROM scope_retired_panes WHERE pane = ?)",
+                    (pane, pane),
+                ).fetchone(), (0,))
+
+    def test_arm_preserves_prior_evidence_for_a_selected_identity(self):
+        with sqlite3.connect(self.db) as db:
+            # This scope's current chat still has a transfer tombstone in
+            # another view. The scene cannot discard that evidence.
+            db.execute("INSERT INTO retired_panes VALUES(2,?,1,100)", (self.selected[0],))
+            db.execute("INSERT INTO scope_retired_panes VALUES(?)", (self.selected[1],))
+        armed = self.run_script("arm", self.channel)
+        self.assertEqual(armed.returncode, 0, armed.stderr)
+        with sqlite3.connect(self.db) as db:
+            self.assertEqual(
+                db.execute("SELECT scope FROM retired_panes WHERE pane = ?", (self.selected[0],)).fetchall(),
+                [(2,)],
+            )
+            self.assertEqual(
+                db.execute("SELECT pane FROM scope_retired_panes WHERE pane = ?", (self.selected[1],)).fetchall(),
+                [(self.selected[1],)],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

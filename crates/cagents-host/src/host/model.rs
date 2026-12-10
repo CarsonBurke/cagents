@@ -91,7 +91,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 52;
+const SCHEMA_VERSION: u32 = 53;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -101,6 +101,7 @@ const COMMAND_RUNTIME_TABLES: &[&str] = &[
 ];
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
 const INTERNAL_CHANNELS_SCHEMA: u32 = 51;
+const SCOPE_RETIREMENTS_SCHEMA: u32 = 53;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -1837,6 +1838,10 @@ fn migrate_through(
     if version < 52 && target >= 52 {
         pane_chat_starts::migrate_local_replacements(tx)?;
         schema::migration_checkpoint(52)?;
+    }
+    if version < SCOPE_RETIREMENTS_SCHEMA && target >= SCOPE_RETIREMENTS_SCHEMA {
+        views::store::migrate_scope_retirements(tx)?;
+        schema::migration_checkpoint(SCOPE_RETIREMENTS_SCHEMA)?;
     }
     Ok(())
 }
