@@ -15,13 +15,34 @@ use crate::{
         AcceptanceError, Authority, Lineage, MAX_PROMPT_BYTES,
         mailbox::{FramedPrompt, Hook},
     },
-    model::TerminalId,
+    model::{TerminalId, agent_recovery::AgentProcessIdentity},
+    terminal::TerminalHandle,
 };
 use std::collections::BTreeSet;
 
 /// How long before the hook stops waiting the daemon stops handing messages
 /// over, for the reply to reach it.
 const REPLY_MARGIN_MS: u64 = 500;
+
+#[derive(Clone, Copy)]
+pub(in crate::host) struct Proof {
+    process: AgentProcessIdentity,
+    worker: uuid::Uuid,
+    activity: Option<(u64, bool)>,
+}
+
+impl Proof {
+    pub(in crate::host) fn current(self, handle: &TerminalHandle) -> bool {
+        self.worker == handle.execution_instance()
+            && handle
+                .cached_agent_process()
+                .is_some_and(|agent| agent.identity() == self.process)
+    }
+
+    pub(in crate::host) fn working(self) -> Option<bool> {
+        self.activity.map(|(_, working)| working)
+    }
+}
 
 /// The framed messages waiting for the caller, settled as delivered to it,
 /// for its hook to put into its agent's turn. `peer` is the process that
@@ -33,6 +54,7 @@ pub(in crate::host) fn take(
     authority: &Authority,
     hook: Hook,
     peer: Option<u32>,
+    activity: Option<(u64, bool)>,
 ) -> Result<Option<String>, AcceptanceError> {
     let (_, session) = caller(host, authority)?;
     let Some(session) = session else {
@@ -63,7 +85,7 @@ pub(in crate::host) fn take(
     if !own(handle.cached_agent_process()) && !own(handle.observe_agent_process()) {
         return Ok(None);
     }
-    {
+    let changed = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !state
             .terminals
@@ -72,11 +94,42 @@ pub(in crate::host) fn take(
         {
             return Ok(None);
         }
-        state.terminal_hooks.insert(session, process);
-    }
-    let Some(until) = hook.take_until_ms else {
-        return Ok(None);
+        let worker = handle.execution_instance();
+        let previous = state
+            .terminal_hooks
+            .get(&session)
+            .copied()
+            .filter(|proof| proof.worker == worker && proof.process == process);
+        let old_activity = previous.and_then(|proof| proof.activity);
+        let now = super::super::now();
+        let activity = activity
+            .filter(|(deadline, _)| {
+                *deadline > now && old_activity.is_none_or(|(old, _)| *deadline >= old)
+            })
+            .or(old_activity);
+        let proof = Proof {
+            process,
+            worker,
+            activity,
+        };
+        state.terminal_hooks.insert(session, proof);
+        previous.and_then(Proof::working) != proof.working()
     };
+    let text = match hook.take_until_ms {
+        Some(until) => hand_waiting_messages(host, session, until),
+        None => Ok(None),
+    };
+    if changed || text.as_ref().is_ok_and(Option::is_some) {
+        wake(host);
+    }
+    text
+}
+
+fn hand_waiting_messages(
+    host: &SharedHost,
+    session: TerminalId,
+    until: u64,
+) -> Result<Option<String>, AcceptanceError> {
     let registry = registry(host)?;
     let now = super::super::now();
     let given = {
@@ -100,8 +153,6 @@ pub(in crate::host) fn take(
     if given.is_empty() {
         return Ok(None);
     }
-    // Inbox attention for these messages is over.
-    wake(host);
     Ok(Some(FramedPrompt::batch(&given, now).text))
 }
 
@@ -133,13 +184,10 @@ pub(in crate::host) fn hooked_terminals(host: &SharedHost) -> BTreeSet<TerminalI
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let state = &mut *state;
     let terminals = &state.terminals;
-    state.terminal_hooks.retain(|id, process| {
-        terminals.get(id).is_some_and(|record| {
-            record
-                .handle
-                .cached_agent_process()
-                .is_some_and(|agent| agent.pid == process.pid && agent.start == process.start)
-        })
+    state.terminal_hooks.retain(|id, proof| {
+        terminals
+            .get(id)
+            .is_some_and(|record| proof.current(&record.handle))
     });
     state.terminal_hooks.keys().copied().collect()
 }

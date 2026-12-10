@@ -28,6 +28,7 @@ pub enum Capability {
     ArtifactShow,
     DeviceRepositorySaveParts,
     DeviceTerminalFilePart,
+    TerminalHookActivity,
 }
 
 impl Capability {
@@ -48,6 +49,7 @@ impl Capability {
         Self::ArtifactShow,
         Self::DeviceRepositorySaveParts,
         Self::DeviceTerminalFilePart,
+        Self::TerminalHookActivity,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -68,6 +70,7 @@ impl Capability {
             Self::ArtifactShow => "conversation.artifact.show.v1",
             Self::DeviceRepositorySaveParts => "device.repository.save_parts.v1",
             Self::DeviceTerminalFilePart => "device.terminal_file.part.v1",
+            Self::TerminalHookActivity => "terminal.hook_activity.v1",
         }
     }
 

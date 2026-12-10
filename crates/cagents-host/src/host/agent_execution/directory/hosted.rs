@@ -51,6 +51,7 @@ enum Worker {
         /// not named, as its pane does.
         display_title: Option<String>,
         handle: TerminalHandle,
+        hook: Option<super::super::mailbox::TerminalHookProof>,
     },
 }
 
@@ -84,6 +85,7 @@ impl Hosted {
                     title: record.conversation_title().map(str::to_owned),
                     display_title: record.display_title().map(str::to_owned),
                     handle: record.handle.clone(),
+                    hook: state.terminal_hooks.get(id).copied(),
                 },
             });
         }
@@ -122,11 +124,25 @@ impl Hosted {
                 title,
                 display_title,
                 handle,
+                hook,
             } => {
                 if handle.is_completed() {
                     return None;
                 }
                 let activity = handle.agent_activity();
+                let state = hook
+                    .filter(|proof| proof.current(&handle))
+                    .and_then(|proof| proof.working())
+                    .map_or_else(
+                        || activity.map_or(ActivityState::Unknown, |activity| activity.state),
+                        |working| {
+                            if working {
+                                ActivityState::Working
+                            } else {
+                                ActivityState::Idle
+                            }
+                        },
+                    );
                 // A plain shell's title is a command or a location, never a
                 // name, so only an agent's stands in for one.
                 let terminal_title = activity.zip(display_title).and_then(|(activity, title)| {
@@ -141,7 +157,7 @@ impl Hosted {
                     provider: activity.map(|activity| activity.provider),
                     title,
                     terminal_title,
-                    state: activity.map_or(ActivityState::Unknown, |activity| activity.state),
+                    state,
                     directory: self.directory,
                     exited: false,
                     failure: None,

@@ -32,7 +32,7 @@ mod account_watch;
 mod compact;
 pub(super) use compact::{compact, status as compaction_status};
 mod hook;
-pub(in crate::host) use hook::take as take_for_hook;
+pub(in crate::host) use hook::{Proof as TerminalHookProof, take as take_for_hook};
 mod wait;
 
 use super::{SharedHost, SharedRegistry, caller, directory, registry};

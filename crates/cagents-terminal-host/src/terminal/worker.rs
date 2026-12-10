@@ -4136,6 +4136,23 @@ impl Worker {
                     &execution.arguments,
                 )
                 .map_err(|error| error.to_string())?;
+                use crate::agent_execution::terminal_hook::launch as terminal_hook;
+                command.env_remove(terminal_hook::OPTION_ENV);
+                if conversation_reports.is_some() && config.agent_authority.token().is_some() {
+                    match terminal_hook::option(
+                        &execution,
+                        command.get_env("CODEX_HOME").map(std::path::Path::new),
+                    ) {
+                        Ok(Some(argument)) => {
+                            command.env(terminal_hook::OPTION_ENV, &argument);
+                            command.get_argv_mut().insert(1, argument.into());
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::debug!(%error, "Could not install the terminal message hook")
+                        }
+                    }
+                }
                 if conversation_reports.is_some()
                     && account_lease.is_some()
                     && let Some(homes) = crate::account::home::Homes::installation()
