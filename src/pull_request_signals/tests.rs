@@ -664,9 +664,10 @@ fn a_reference_the_chat_links_is_a_mention() {
 }
 
 #[test]
-fn non_pull_request_urls_are_not_mentions() {
+fn non_numbered_urls_are_not_mentions() {
     let text = "See https://github.com/o/r/issues/new, https://github.com/o/r/pull/new/feat, \
-        https://api.github.com/repos/o/r/issues/5 and https://github.com/o/r/pulls.";
+        https://api.github.com/repos/o/r/issues/5, https://github.com/o/r/issues/6draft, \
+        https://github.com/o/r/pull/7draft and https://github.com/o/r/pulls.";
     assert!(prose(text).is_empty());
 }
 
@@ -683,11 +684,13 @@ fn prose_names_issues_by_their_addresses() {
     };
     let text = "Filed [the crash](https://github.com/acme/tools/issues/41), see \
         <https://github.com/Octo/Stats/issues/7#issuecomment-1> and \
-        https://github.com/acme/tools/pull/42, also in https://github.com/issues/issues/issues/3.";
+        https://github.com/acme/tools/pull/42, also in https://github.com/issues/issues/issues/3 \
+        and https://github.com/acme/issues/issues/4.";
     assert_eq!(
         of(&prose(text)),
         vec![
             (key("acme", "tools", 42), Relation::Mentioned),
+            (issue("acme", "issues", 4), Relation::Mentioned),
             (issue("acme", "tools", 41), Relation::Mentioned),
             (issue("issues", "issues", 3), Relation::Mentioned),
             (issue("octo", "stats", 7), Relation::Mentioned),

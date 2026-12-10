@@ -3027,7 +3027,7 @@ mod tests {
             format!("#32 Support Windows paths\nClosed as not planned · {declined}")
         );
         assert_eq!(tip.card().kind, ReferenceKind::Issue);
-        let card = labels.card(tip.key(), ReferenceKind::PullRequest);
+        let card = labels.card(tip.key(), ReferenceKind::PullRequest, declined);
         assert_eq!(
             (
                 card.kind,
@@ -3148,6 +3148,7 @@ mod tests {
         let card = labels.card(
             &PullRequestKey::from_issue_url(&issue_at(77)).unwrap(),
             ReferenceKind::Issue,
+            &issue_at(77),
         );
         assert_eq!(
             (card.kind, card.state, card.address.as_str()),

@@ -476,7 +476,7 @@ impl LinkTip {
     /// label said where the chat has none.
     pub fn card(&self) -> Card {
         match self.live.current().0 {
-            Some(labels) => labels.card(&self.key, self.kind),
+            Some(labels) => labels.card(&self.key, self.kind, &self.address),
             None => Card {
                 title: self.title.clone(),
                 state: self.glyph,
@@ -518,9 +518,9 @@ impl Labels {
     }
 
     /// What the window holds of `key`: each fact from the freshest source
-    /// that has it, and status only from a source that still holds. A `kind`
-    /// it is until a source says what it is.
-    pub fn card(&self, key: &PullRequestKey, kind: ReferenceKind) -> Card {
+    /// that has it, and status only from a source that still holds. Until a
+    /// source identifies the target, the card uses the link's kind and address.
+    pub fn card(&self, key: &PullRequestKey, kind: ReferenceKind, address: &str) -> Card {
         let id = Id::of(key);
         let window = self.window.get();
         let known = self.fact(&id);
@@ -533,18 +533,8 @@ impl Labels {
                 .get(&id)
                 .cloned()
                 .unwrap_or_else(|| Arc::from([])),
-            ..Card::bare(key, known.map_or("", |known| known.address), kind)
+            ..Card::bare(key, known.map_or(address, |known| known.address), kind)
         };
-        if card.address.is_empty() {
-            let path = match kind {
-                ReferenceKind::PullRequest => "pull",
-                ReferenceKind::Issue => "issues",
-            };
-            card.address = format!(
-                "https://{}/{}/{}/{path}/{}",
-                key.repository.host, key.repository.owner, key.repository.name, key.number
-            );
-        }
         // Each source with what it read, when, and whether its state still
         // holds; the freshest first.
         let polled = window.polled(&id.repository);
@@ -749,7 +739,7 @@ mod tests {
         // The poll alone: its verdict on the checks, with when it read them.
         let card = board
             .labels(None, &Inspected::default(), &Tooled::default(), false)
-            .card(&key, ReferenceKind::PullRequest);
+            .card(&key, ReferenceKind::PullRequest, ADDRESS);
         assert_eq!(card.repository, "acme/widgets");
         assert_eq!(
             card.title.as_deref(),
@@ -782,7 +772,7 @@ mod tests {
         inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
         let card = board
             .labels(None, &inspected, &Tooled::default(), true)
-            .card(&key, ReferenceKind::PullRequest);
+            .card(&key, ReferenceKind::PullRequest, ADDRESS);
         let Some(Checks::Counted { counts, failing }) = &card.status.checks else {
             panic!("counted checks, not {:?}", card.status.checks);
         };
@@ -814,7 +804,7 @@ mod tests {
         );
         let card = board
             .labels(None, &inspected, &Tooled::default(), true)
-            .card(&key, ReferenceKind::PullRequest);
+            .card(&key, ReferenceKind::PullRequest, ADDRESS);
         assert_eq!(
             card.state,
             Some(ReferenceState::PullRequest(
@@ -842,7 +832,7 @@ mod tests {
             board.refresh(&[project], |_| Some(&acme), |_| Some(2_000), 2_500);
             board
                 .labels(None, &inspected, &Tooled::default(), true)
-                .card(&key, ReferenceKind::PullRequest)
+                .card(&key, ReferenceKind::PullRequest, ADDRESS)
         };
 
         // The poll agrees the checks fail: the counts and the failing check
@@ -895,7 +885,7 @@ mod tests {
             board.refresh(&[project], |_| Some(&acme), |_| Some(1_000), 2_000);
             board
                 .labels(None, &inspected, &Tooled::default(), true)
-                .card(&key, ReferenceKind::PullRequest)
+                .card(&key, ReferenceKind::PullRequest, ADDRESS)
                 .size
         };
         assert_eq!(
@@ -929,7 +919,11 @@ mod tests {
         board.refresh(&projects, |_| Some(&acme), |_| Some(1_000), now);
         let card = board
             .labels(None, &Inspected::default(), &Tooled::default(), false)
-            .card(&addressed(ADDRESS).unwrap().0, ReferenceKind::PullRequest);
+            .card(
+                &addressed(ADDRESS).unwrap().0,
+                ReferenceKind::PullRequest,
+                ADDRESS,
+            );
         assert_eq!(card.state, None);
         assert!(card.status.is_empty());
         assert_eq!(card.author.as_deref(), Some("ada"), "who opened it holds");
@@ -984,7 +978,11 @@ mod tests {
         board.observe_work(&projects);
         let card = board
             .labels(None, &Inspected::default(), &Tooled::default(), false)
-            .card(&addressed(ADDRESS).unwrap().0, ReferenceKind::PullRequest);
+            .card(
+                &addressed(ADDRESS).unwrap().0,
+                ReferenceKind::PullRequest,
+                ADDRESS,
+            );
         let [place] = &*card.places else {
             panic!("one place, not {:?}", card.places);
         };
@@ -1006,6 +1004,24 @@ mod tests {
         let window = board.window.get();
         board.observe_work(&projects);
         assert!(Arc::ptr_eq(&window, &board.window.get()));
+    }
+
+    #[test]
+    fn an_unread_enterprise_issue_card_keeps_the_link_destination() {
+        let address = "https://ghe.example.test:8443/acme/widgets/issues/77/";
+        let key = PullRequestKey::from_issue_url(address).unwrap();
+        let live = Live::default();
+        let labels = Arc::new(Labels::default().live_in(&live));
+        live.publish(&labels);
+        let tip = LinkTip::new(
+            key.clone(),
+            address,
+            &labels.label(&key, ReferenceKind::Issue),
+            &labels,
+        );
+        let card = tip.card();
+        assert_eq!(card.kind, ReferenceKind::Issue);
+        assert_eq!(card.address, address);
     }
 
     #[test]

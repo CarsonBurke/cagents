@@ -926,13 +926,14 @@ fn numbered_urls(
         let url = url.split(['?', '#']).next().unwrap_or(url);
         let url = url.trim_end_matches(['.', ',', ';', ':', '!', '*']);
         // An owner or a repository may itself be called `pull` or `issues`.
-        let key = url.match_indices(segment).find_map(|(index, _)| {
-            let end = index + segment.len();
-            let number_len = url[end..].bytes().take_while(u8::is_ascii_digit).count();
-            (number_len > 0)
-                .then(|| parse(&url[..end + number_len]).ok())
-                .flatten()
-        });
+        let key = url
+            .match_indices(segment.trim_end_matches('/'))
+            .find_map(|(index, kind)| {
+                let tail = url[index + kind.len()..].strip_prefix('/')?;
+                let number_len = tail.find('/').unwrap_or(tail.len());
+                let end = url.len() - tail.len() + number_len;
+                parse(&url[..end]).ok()
+            });
         keys.extend(key);
     }
     keys

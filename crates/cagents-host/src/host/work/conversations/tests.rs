@@ -3999,6 +3999,7 @@ fn issues_named_by_address_are_read_in_batches_and_listed_as_what_they_are() {
     let watched = watched(&[
         (Reference::Issue(key("me", 902)), Relation::Mentioned, false),
         (Reference::Issue(key("me", 20)), Relation::Mentioned, false),
+        (Reference::Number(901), Relation::Mentioned, false),
         (
             Reference::Issue(key("octo", 903)),
             Relation::Mentioned,
@@ -4039,7 +4040,7 @@ fn issues_named_by_address_are_read_in_batches_and_listed_as_what_they_are() {
     assert!(unread.pull_requests.is_empty() && unread.issues.is_empty());
 
     let lookups = work.conversations().due_lookups(&[conversation], &facts).0;
-    assert_eq!(lookups.len(), 3);
+    assert_eq!(lookups.len(), 4);
     let forge = Arc::new(BatchForge::default());
     let gh = GitHubService::new("gh", forge.clone());
     polling::with_scope("conversation-issue-addresses-test", || {
@@ -4060,7 +4061,10 @@ fn issues_named_by_address_are_read_in_batches_and_listed_as_what_they_are() {
         .iter()
         .map(|issue| (issue.repository.owner.as_str(), issue.number))
         .collect::<BTreeSet<_>>();
-    assert_eq!(issues, BTreeSet::from([("me", 902), ("octo", 903)]));
+    assert_eq!(
+        issues,
+        BTreeSet::from([("me", 901), ("me", 902), ("octo", 903)])
+    );
     assert!(
         work.conversations()
             .due_lookups(&[conversation], &facts)
