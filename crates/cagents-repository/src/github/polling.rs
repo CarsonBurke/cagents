@@ -236,7 +236,7 @@ pub fn ready_at(host: &str) -> Option<u64> {
         })
 }
 
-pub(crate) fn rate_limit_for(host: &str, resource: &str) -> Option<RateLimit> {
+pub fn rate_limit_for(host: &str, resource: &str) -> Option<RateLimit> {
     with_resource(resource, || rate_limit(host))
 }
 
@@ -270,6 +270,19 @@ pub fn failed(host: &str, error: &GitHubError) {
         budget.rate_limited = false;
     }
 }
+
+/// Waits out a rate limit a gh elsewhere met for `host`, such as a device's,
+/// in the current scope only. Unlike [`failed`], it tells no other process,
+/// whose gh it doesn't describe, and counts no failure of this one's.
+pub fn pause(host: &str, limit: RateLimit) {
+    BUDGETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(budget_key(host))
+        .or_default()
+        .pause(limit);
+}
+
 pub fn succeeded(host: &str) {
     let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
     let key = budget_key(host);

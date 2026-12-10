@@ -252,3 +252,144 @@ fn a_device_review_is_answered_by_the_devices_services() {
             .all(|text| !text.contains("\"git\"") && !text.contains("\"gh\""))
     );
 }
+
+/// A rate limit the device's gh meets pauses that device's reviews in this
+/// window until its reset, without asking the device again, and never this
+/// computer's gh or another device's, which may use other accounts.
+#[test]
+fn a_devices_rate_limit_pauses_only_that_device() {
+    let host = "device-rate-limit-test.invalid";
+    let key = PullRequestKey::new(GitHubRepoKey::new(host, None, "o", "r").unwrap(), 7).unwrap();
+    let reset = polling::now() + 600;
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let limited = DeviceReview::with_transport(
+        "/srv/demo".into(),
+        Some("rate-limited-studio".into()),
+        Arc::new({
+            let asked = asked.clone();
+            move |_| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(RepositoryReply::Review(Err(ReviewFailure::RateLimited(
+                    RateLimit::primary("graphql", reset),
+                ))))
+            }
+        }),
+    );
+    let other = DeviceReview::with_transport(
+        "/srv/demo".into(),
+        Some("other-studio".into()),
+        Arc::new(|_| unreachable!()),
+    );
+    let cancellation = CancellationToken::new();
+    assert!(limited.polling_ready(host, false));
+
+    let Err(GitHubError::RateLimited { limit }) = limited.review_context(&key, &cancellation)
+    else {
+        panic!("the device's refusal reaches the pane as a rate limit");
+    };
+    assert_eq!(limit.retry_at, reset);
+    assert!(!limited.polling_ready(host, false));
+    assert!(!limited.polling_ready(host, true), "Try again waits too");
+    assert_eq!(
+        limited.polling_rate_limit(host).map(|limit| limit.retry_at),
+        Some(reset)
+    );
+
+    // Until the reset, the window answers for the device.
+    assert!(matches!(
+        limited.pull_request_page(&key.repository, None, &cancellation),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // This computer's gh and another device keep their own budgets.
+    assert!(polling::ready(host, false));
+    assert!(polling::rate_limit(host).is_none());
+    assert!(other.polling_ready(host, false));
+    assert!(other.polling_rate_limit(host).is_none());
+}
+
+#[test]
+fn a_devices_graphql_limit_leaves_rest_and_git_available() {
+    let host = "device-resource-limit-test.invalid";
+    let key = PullRequestKey::new(GitHubRepoKey::new(host, None, "o", "r").unwrap(), 7).unwrap();
+    let reset = polling::now() + 600;
+    let merge_base = "a".repeat(40);
+    let device = DeviceReview::with_transport(
+        "/srv/demo".into(),
+        Some("resource-limited-studio".into()),
+        Arc::new({
+            let merge_base = merge_base.clone();
+            move |request| {
+                let RepositoryRequest::Review { operation, .. } = request else {
+                    panic!("expected a review request");
+                };
+                let answer = match operation {
+                    ReviewOperation::Context(_) => Err(ReviewFailure::RateLimited(
+                        RateLimit::primary("graphql", reset),
+                    )),
+                    ReviewOperation::MergeBase { .. } => {
+                        Ok(ReviewAnswer::MergeBase(merge_base.clone()))
+                    }
+                    ReviewOperation::MatchRemote(_) => {
+                        Ok(ReviewAnswer::MatchedRemote(Some("origin".into())))
+                    }
+                    _ => panic!("unexpected review operation {operation:?}"),
+                };
+                Ok(RepositoryReply::Review(answer))
+            }
+        }),
+    );
+    let cancellation = CancellationToken::new();
+    assert!(matches!(
+        device.review_context(&key, &cancellation),
+        Err(GitHubError::RateLimited { .. })
+    ));
+    assert_eq!(
+        device
+            .review_merge_base(&key, &"b".repeat(40), &"c".repeat(40), &cancellation)
+            .unwrap(),
+        merge_base
+    );
+    assert!(matches!(
+        device.ask(
+            Path::new("/srv/demo"),
+            ReviewOperation::MatchRemote(key.repository),
+            &cancellation
+        ).unwrap(),
+        ReviewAnswer::MatchedRemote(Some(remote)) if remote == "origin"
+    ));
+    assert!(!device.polling_ready(host, false));
+}
+
+#[test]
+fn a_typed_rate_limit_in_a_batch_pauses_the_device() {
+    let host = "device-change-rate-limit-test.invalid";
+    let repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    let reset = polling::now() + 600;
+    let device = DeviceReview::with_transport(
+        "/srv/demo".into(),
+        Some("change-limited-studio".into()),
+        Arc::new(move |_| {
+            Ok(RepositoryReply::Review(Ok(ReviewAnswer::Viewed(vec![(
+                "example.rs".into(),
+                Err(ReviewFailure::RateLimited(RateLimit::primary(
+                    "graphql", reset,
+                ))),
+            )]))))
+        }),
+    );
+    let outcomes = device.set_files_viewed(
+        &repository,
+        "PR_1",
+        &["example.rs".into()],
+        true,
+        &CancellationToken::new(),
+    );
+    assert!(matches!(
+        outcomes[0].1,
+        Err(GitHubError::RateLimited { .. })
+    ));
+    assert!(!device.polling_ready(host, false));
+    assert!(polling::ready(host, false));
+}

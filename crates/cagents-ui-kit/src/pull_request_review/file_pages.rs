@@ -244,7 +244,9 @@ impl State {
             || self.pages.error.is_some()
             || self.refreshing
             || self.target.as_ref().is_some_and(|target| {
-                !crate::github::polling::ready(&target.repository.authority(), false)
+                !self
+                    .api
+                    .polling_ready(&target.repository.authority(), false)
             })
             || self.load != LoadState::Ready
             || self.context.is_none()
