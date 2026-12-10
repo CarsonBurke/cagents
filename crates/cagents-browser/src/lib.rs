@@ -6,7 +6,9 @@
 //! paints into a DMA-BUF of its own, and passes those buffers' file
 //! descriptors to the UI, which attaches them to the pane's Wayland
 //! subsurface. Without its `engine` feature this package is only that
-//! protocol, which the UI depends on.
+//! protocol, which the UI depends on. The transport, a Unix socket pair
+//! carrying sealed memfds, is Linux's; elsewhere the protocol's types remain
+//! for the UI to share.
 
 pub mod agent;
 #[cfg(feature = "engine")]
@@ -16,4 +18,5 @@ pub mod frames;
 pub mod keys;
 pub mod protocol;
 pub mod snapshot;
+#[cfg(target_os = "linux")]
 pub mod transport;

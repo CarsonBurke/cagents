@@ -3244,7 +3244,7 @@ fn the_cli_and_a_window_derive_one_repository_key_for_one_checkout() {
     // And the name the CLI supplies for that key has to be the checkout, not
     // the key's own last component, which is `.git` and names nothing.
     assert_eq!(
-        cagents::workspace_model::repository_display_name(&published),
+        cagents::workspace_model::repository_display_name(&published, None),
         fixture
             .work()
             .file_name()
