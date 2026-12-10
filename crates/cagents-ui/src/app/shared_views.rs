@@ -7038,7 +7038,8 @@ impl Cagents {
                 || !self.card_state(id).is_some_and(|card| {
                     matches!((&card.kind, &pane.kind),
                         (CardKind::Chat(local), CardKind::Chat(seeded))
-                            if crate::agent_execution::same_chat_process(local, seeded))
+                            if crate::agent_execution::same_chat_process(local, seeded)
+                                || local.is_saved_history_projection_of(seeded))
                 })
             {
                 continue;
@@ -7143,7 +7144,8 @@ impl Cagents {
                         CardKind::Chat(current) => {
                             current.proof.as_ref().is_some_and(|proof| proof.is_complete())
                                 && matches!(&agent.session, Some(HostedSession::Chat(session))
-                                    if crate::agent_execution::same_chat_process(current, session))
+                                    if crate::agent_execution::same_chat_process(current, session)
+                                        || self.automation_history_matches(id, session, current))
                         }
                         CardKind::Terminal(current) => {
                             (current.continuity.live_proof().is_some_and(|proof| proof.is_complete())

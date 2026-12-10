@@ -337,12 +337,12 @@ fn edit_then_guarded<T, G>(
     // Carry the checked pair into the transaction without repeating that read
     // while holding the workspace writer or HostState.
     let retained_resume = retained_resume_update(&edit);
-    // A canonical automation chat uses its agent ID as its card ID. A move
-    // takes that pane over, so serialize it with decisions to stop the actor.
+    // Transferring a canonical automation chat takes that pane over, so
+    // serialize the transfer with decisions to stop the actor.
     // Agent gates must be acquired before the workspace writer.
     let move_gate = match &edit {
         ModelEdit::ChangeView {
-            change: Change::Move { id, .. } | Change::Transfer { id, .. },
+            change: Change::Transfer { id, .. },
             ..
         } => Some(super::agent_execution::agent_gate(
             host,

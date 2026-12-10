@@ -721,7 +721,7 @@ fn agent_retirement_view(
     agent: &crate::agent_execution::Agent,
 ) -> Result<Option<View>, String> {
     use crate::{
-        agent_execution::HostedSession,
+        agent_execution::{HostedSession, Origin},
         model::{CardId, CardKind},
     };
     let id = CardId::from_uuid(agent.id.as_uuid());
@@ -747,6 +747,12 @@ fn agent_retirement_view(
             .is_some_and(|source| HostedSession::Terminal(source.clone()).same_process(&current));
     let retained = if retained {
         true
+    } else if let (CardKind::Chat(reader), Some(HostedSession::Chat(source))) =
+        (&pane.kind, &agent.session)
+    {
+        matches!(agent.origin, Origin::Automation { .. })
+            && reader.is_saved_history_projection_of(source)
+            && super::execution::process_ended(db, agent.id)?
     } else if let CardKind::Terminal(ended) = &pane.kind {
         let original = agent
             .session

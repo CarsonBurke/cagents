@@ -2245,6 +2245,28 @@ pub fn recorded_codex_socket(recipe: &LaunchRecipe) -> Option<std::path::PathBuf
 }
 
 impl Session {
+    /// Compare a read-only projection with its saved source. The daemon still
+    /// verifies that the saved source ended before admitting history access.
+    pub fn is_saved_history_projection_of(&self, source: &Self) -> bool {
+        if self.id != source.id
+            || self.native_continuity != NativeContinuity::ReconnectOnly
+            || !self
+                .proof
+                .as_ref()
+                .is_some_and(crate::model::HostSessionProof::is_complete)
+            || !source
+                .proof
+                .as_ref()
+                .is_some_and(crate::model::HostSessionProof::is_complete)
+        {
+            return false;
+        }
+        let mut reader = source.clone();
+        reader.proof = self.proof.clone();
+        reader.native_continuity = NativeContinuity::ReconnectOnly;
+        reader == *self
+    }
+
     /// Whether no daemon has ever held this conversation: it has no provider
     /// identity, no proof of a host that ran it, and no terminal it came
     /// from. A conversation is proven the moment its start is answered, which

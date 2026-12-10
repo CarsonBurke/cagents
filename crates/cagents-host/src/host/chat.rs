@@ -8255,8 +8255,10 @@ pub(super) fn detach_stopped_automation_chats(
         .iter()
         .filter_map(|source| {
             let record = state.chats.get(&source.id)?;
-            if state.automation_chat_stopped(record)
-                && crate::agent_execution::same_chat_process(&record.session, source)
+            if (state.automation_chat_stopped(record)
+                && crate::agent_execution::same_chat_process(&record.session, source))
+                || (record.handle.is_read_only_history()
+                    && record.session.is_saved_history_projection_of(source))
             {
                 remove_closed_chat(&mut state, source.id)
             } else {

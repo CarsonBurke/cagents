@@ -343,15 +343,9 @@ impl Registry {
             let CardKind::Chat(current) = pane.kind else {
                 return false;
             };
-            [bound, &current].into_iter().any(|saved| {
-                if saved == source {
-                    return true;
-                }
-                let mut reader = saved.clone();
-                reader.proof = source.proof.clone();
-                reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
-                reader == *source
-            })
+            [bound, &current]
+                .into_iter()
+                .any(|saved| saved == source || source.is_saved_history_projection_of(saved))
         });
         tx.commit().map_err(|e| e.to_string())?;
         Ok(matches)
@@ -4620,11 +4614,12 @@ mod tests {
     fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
         use crate::{
             agent_execution::HostedSession,
-            model::{CardId, CardKind, TerminalId},
+            model::{CardId, CardKind, HostSessionProof, TerminalId},
             workspace_model::views::{self, Change, Pane},
         };
 
-        for drag_run in [true, false] {
+        for (drag_run, saved_reader) in [(true, false), (false, false), (true, true), (false, true)]
+        {
             let (mut registry, _directory, mut definition) = fixture();
             definition.session_mode = SessionMode::Fresh;
             definition.visibility = Some(Visibility::Headfull);
@@ -4666,6 +4661,35 @@ mod tests {
                     },
                 })
                 .unwrap();
+
+            if saved_reader {
+                // An earlier window may have saved its read-only attachment
+                // under a new daemon proof while the agent still names the writer.
+                let view = registry.pane_view(run_pane).unwrap().unwrap();
+                let before = view
+                    .panes
+                    .into_iter()
+                    .find(|pane| pane.id == run_pane)
+                    .unwrap();
+                let mut pane = before.clone();
+                let CardKind::Chat(reader) = &mut pane.kind else {
+                    unreachable!("the run pane holds a chat");
+                };
+                reader.proof = Some(HostSessionProof {
+                    host_session_id: "restarted-daemon".into(),
+                    boot_id: "new-boot".into(),
+                    host_incarnation: "new-incarnation".into(),
+                });
+                reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+                registry
+                    .apply(&ModelEdit::ChangeView {
+                        scope: scope.clone(),
+                        expected_revision: view.revision,
+                        operation: Uuid::new_v4(),
+                        change: Change::Update { before, pane },
+                    })
+                    .unwrap();
+            }
 
             // The UI claims the actual dragged run before sending its layout.
             if drag_run {

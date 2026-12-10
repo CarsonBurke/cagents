@@ -121,8 +121,8 @@ impl Cagents {
         }
     }
 
-    /// An ended terminal still presents its proved original launch. Send that
-    /// original descriptor, so the daemon checks the same ownership as Close.
+    /// A stopped pane can show a reader with its own proof. Claim the agent's
+    /// original source so the daemon checks ownership of the saved run.
     fn automation_pane_source(&self, card: CardId) -> Option<HostedSession> {
         let state = self
             .card_state(card)
@@ -144,6 +144,7 @@ impl Cagents {
                     && match (&state.kind, owner) {
                         (CardKind::Chat(current), HostedSession::Chat(source)) => {
                             crate::agent_execution::same_chat_process(current, source)
+                                || self.automation_history_matches(card, source, current)
                         }
                         (CardKind::Terminal(current), HostedSession::Terminal(source)) => {
                             crate::agent_execution::same_terminal_process(current, source)
@@ -153,6 +154,28 @@ impl Cagents {
                         }
                         _ => false,
                     }
+            })
+    }
+
+    pub(super) fn automation_history_matches(
+        &self,
+        card: CardId,
+        source: &crate::chat::Session,
+        current: &crate::chat::Session,
+    ) -> bool {
+        if current.id != source.id
+            || current.native_continuity != crate::chat::NativeContinuity::ReconnectOnly
+        {
+            return false;
+        }
+        current.is_saved_history_projection_of(source)
+            || self.workspace_model.views.iter().any(|view| {
+                view.panes.iter().any(|pane| {
+                    pane.id == card
+                        && matches!(&pane.kind, CardKind::Chat(saved)
+                        if crate::agent_execution::same_chat_process(saved, source)
+                            && current.is_saved_history_projection_of(saved))
+                })
             })
     }
 
@@ -387,5 +410,32 @@ impl Cagents {
             ));
         }
         Task::batch(tasks)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stopped_run_reader_claims_the_saved_agent_source() {
+        let (mut app, model, pane, _) =
+            super::super::workspace_model_sync::tests::mounted_automation_chat();
+        let CardKind::Chat(saved) = pane.kind else {
+            unreachable!("the fixture represents an automation chat");
+        };
+        let mut reader = saved;
+        reader.proof = Some(HostSessionProof {
+            host_session_id: "restarted-daemon".into(),
+            boot_id: "new-boot".into(),
+            host_incarnation: "new-incarnation".into(),
+        });
+        reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+        app.card_state_mut(pane.id).unwrap().kind = CardKind::Chat(reader.clone());
+
+        assert_eq!(app.automation_pane_source(pane.id), model.agents[0].session);
+        reader.launch.session_id = Some("different-provider-thread".into());
+        app.card_state_mut(pane.id).unwrap().kind = CardKind::Chat(reader);
+        assert!(app.automation_pane_source(pane.id).is_none());
     }
 }
