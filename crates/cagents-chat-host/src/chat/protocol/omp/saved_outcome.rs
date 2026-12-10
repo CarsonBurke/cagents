@@ -290,7 +290,11 @@ pub(super) struct SavedOutcome {
     unknown: Option<u64>,
     save_retry: Option<SaveRetry>,
     turn: Option<uuid::Uuid>,
+    /// This turn's Started record has yet to be published. Until it is, a
+    /// receipt from the preceding turn can remain restorable, and this
+    /// turn's own outcome has no record to replace.
     start_on_identity: bool,
+    start_retry_at: Option<Instant>,
 }
 
 impl SavedOutcome {
@@ -313,6 +317,7 @@ impl SavedOutcome {
             save_retry: None,
             turn: None,
             start_on_identity: false,
+            start_retry_at: None,
         }
     }
 
@@ -374,6 +379,7 @@ impl SavedOutcome {
         self.save_retry = None;
         self.turn = None;
         self.start_on_identity = false;
+        self.start_retry_at = None;
         self.live = Exchange::default();
         self.history = None;
         self.settled = None;
@@ -395,6 +401,7 @@ impl SavedOutcome {
             // after a new request is admitted, even before its start arrives.
             self.turn = None;
             self.start_on_identity = false;
+            self.start_retry_at = None;
             self.save_retry = None;
         }
         Ok(())
@@ -436,17 +443,31 @@ impl SavedOutcome {
         self.restore = false;
         self.turn = Some(uuid::Uuid::new_v4());
         self.start_on_identity = true;
-        self.publish_start(session);
+        self.start_retry_at = None;
+        self.publish_start(session, Instant::now());
     }
 
-    fn publish_start(&mut self, session: Option<&str>) {
-        if self.start_on_identity
-            && let Some(path) = session.and_then(|session| self.path(session))
-            && let Some(turn) = self.turn
-        {
-            self.start_on_identity = false;
-            if let Err(error) = publish(&path, &SessionTurn::Started { turn }) {
-                tracing::warn!(%error, "Cannot record Oh My Pi's new turn");
+    /// Publishes this turn's Started record, retrying a failed write on its
+    /// deadline: an autonomous start has no prompt that superseded the
+    /// preceding receipt, so this record is what withdraws it.
+    fn publish_start(&mut self, session: Option<&str>, now: Instant) {
+        if !self.start_on_identity || self.start_retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        let (Some(path), Some(turn)) = (session.and_then(|session| self.path(session)), self.turn)
+        else {
+            return;
+        };
+        match publish(&path, &SessionTurn::Started { turn }) {
+            Ok(()) => {
+                self.start_on_identity = false;
+                self.start_retry_at = None;
+            }
+            Err(error) => {
+                if self.start_retry_at.is_none() {
+                    tracing::warn!(%error, "Cannot record Oh My Pi's new turn");
+                }
+                self.start_retry_at = Some(now + RETRY_INTERVAL);
             }
         }
     }
@@ -457,19 +478,27 @@ impl SavedOutcome {
         finished_at: Option<u64>,
         now: Instant,
     ) {
-        self.publish_start(session);
         self.unknown = finished_at;
         self.retry(session, now);
     }
 
     pub(super) fn retry_at(&self) -> Option<Instant> {
-        self.save_retry
+        let save = self
+            .save_retry
             .as_ref()
             .filter(|retry| self.unknown == Some(retry.receipt.finished_at))
-            .map(|retry| retry.at)
+            .map(|retry| retry.at);
+        let start = self.start_retry_at.filter(|_| self.start_on_identity);
+        save.into_iter().chain(start).min()
     }
 
     pub(super) fn retry(&mut self, session: Option<&str>, now: Instant) {
+        self.publish_start(session, now);
+        if self.start_on_identity {
+            // Until this turn's record exists, its outcome would find the
+            // preceding turn's record and be dropped as displaced.
+            return;
+        }
         if let (Some(session), Some(finished_at)) = (session, self.unknown) {
             self.save(session, finished_at, now);
         }
@@ -722,6 +751,65 @@ mod tests {
         else {
             panic!("expected the saved unknown outcome");
         };
+        assert_eq!(receipt.exchange.prompt, Some([1; 32]));
+        assert_eq!(saved.retry_at(), None);
+    }
+
+    #[test]
+    fn a_failed_start_write_retries_before_its_outcome_can_save() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("outcomes");
+        let path = directory.join(format!("{SESSION}.json"));
+        let previous = Receipt {
+            exchange: Exchange {
+                prompt: Some([2; 32]),
+                reply: None,
+            },
+            finished_at: 7,
+        };
+        let old = uuid::Uuid::new_v4();
+        publish(&path, &SessionTurn::Started { turn: old }).unwrap();
+        publish(
+            &path,
+            &SessionTurn::Unknown {
+                turn: old,
+                receipt: previous,
+            },
+        )
+        .unwrap();
+        let moved = root.path().join("moved");
+        fs::rename(&directory, &moved).unwrap();
+        fs::write(&directory, "namespace unavailable").unwrap();
+
+        // An autonomous start: no prompt superseded the preceding receipt.
+        let mut saved = SavedOutcome::new(directory.clone(), false);
+        let now = Instant::now();
+        saved.start(Some(SESSION));
+        saved.settled = Some(Exchange {
+            prompt: Some([1; 32]),
+            reply: None,
+        });
+        saved.maintain(Some(SESSION), Some(42), now);
+        let retry = saved.retry_at().expect("the start write retries");
+
+        fs::remove_file(&directory).unwrap();
+        fs::rename(moved, &directory).unwrap();
+        // Before the deadline, neither record is written.
+        saved.retry(Some(SESSION), now);
+        assert_eq!(
+            SessionTurn::read(&fs::File::open(&path).unwrap())
+                .unwrap()
+                .id(),
+            Some(old)
+        );
+        saved.retry(Some(SESSION), retry);
+        let SessionTurn::Unknown { turn, receipt } =
+            SessionTurn::read(&fs::File::open(&path).unwrap()).unwrap()
+        else {
+            panic!("expected this turn's unknown outcome");
+        };
+        assert_eq!(Some(turn), saved.turn);
+        assert_ne!(turn, old);
         assert_eq!(receipt.exchange.prompt, Some([1; 32]));
         assert_eq!(saved.retry_at(), None);
     }
