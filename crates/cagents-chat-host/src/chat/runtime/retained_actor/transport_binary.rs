@@ -233,6 +233,27 @@ impl RemoteActor {
         after: Option<u64>,
         deadline: Instant,
     ) -> Result<Result<PreparedResponse, String>, String> {
+        // A visible pane can ask for its body after attaching offscreen and
+        // evicting it. The exact final publication survives helper teardown.
+        let final_snapshot = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(snapshot) = final_snapshot {
+            if id != self.0.source.id {
+                return Ok(Err("Retained presentation names another chat".into()));
+            }
+            if let Some(loss) = &self.state().continuity_loss {
+                return Ok(Err(loss.reason.clone()));
+            }
+            return Ok(Ok(ServerResponse::ChatSnapshot {
+                chat_id: id,
+                snapshot: (after != Some(snapshot.generation)).then(|| snapshot.as_ref().clone()),
+            }
+            .into()));
+        }
         let binary = if let Some(binary) = self.0.binary_codec.get() {
             *binary
         } else {

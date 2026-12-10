@@ -377,10 +377,45 @@ fn visible_fresh_automation_releases_capacity_and_keeps_the_exact_transcript() {
         },
     )
     .unwrap();
-    assert!(
-        matches!(response, ServerResponse::ChatAttached { session, snapshot }
-        if session.id == source.id && !snapshot.items.is_empty())
-    );
+    let ServerResponse::ChatAttached { session, snapshot } = response else {
+        panic!("the finished conversation did not attach");
+    };
+    assert_eq!(session.id, source.id);
+    assert!(snapshot.exited);
+    assert!(!snapshot.items.is_empty());
+
+    // A window may restore this pane offscreen and discard the attachment's
+    // body. Revealing it hydrates the same final snapshot without a helper.
+    crate::host::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatVisibility {
+            chat_id: source.id,
+            visible: true,
+        },
+    )
+    .unwrap();
+    let read = |after_generation| {
+        crate::host::chat::process(
+            &host,
+            17,
+            ClientRequest::ChatRead {
+                chat_id: source.id,
+                after_generation,
+            },
+        )
+        .unwrap()
+    };
+    assert!(matches!(
+        read(None),
+        ServerResponse::ChatSnapshot { chat_id, snapshot: Some(body) }
+            if chat_id == source.id && body.exited
+                && body.generation == snapshot.generation && body.items == snapshot.items
+    ));
+    assert!(matches!(
+        read(Some(snapshot.generation)),
+        ServerResponse::ChatSnapshot { chat_id, snapshot: None } if chat_id == source.id
+    ));
     assert_eq!(
         std::fs::read_to_string(path.parent().unwrap().join("prompts"))
             .unwrap()
