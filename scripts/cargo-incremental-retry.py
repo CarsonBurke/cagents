@@ -29,7 +29,9 @@ HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
 # helper thread instead, and a race can also end in a memory fault.
 COMPILER_PANIC = 101
 COMPILER_CRASHES = (-signal.SIGABRT, -signal.SIGSEGV, -signal.SIGBUS)
-PANIC_MARKERS = (b"internal compiler error", b"thread 'rustc' panicked", b"query stack during panic")
+# Any of rustc's threads may panic: its workers, or the query cycle handler
+# that reports a deadlock.
+PANIC_MARKERS = (b"internal compiler error", b"' panicked at ", b"query stack during panic")
 CRASH_JOURNAL = "frontend-crashes.jsonl"
 CRASH_JOURNAL_BYTES = 1024 * 1024
 SHADOW_CRATE = "cagents_git_watch"

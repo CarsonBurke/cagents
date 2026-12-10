@@ -329,7 +329,10 @@ class ParallelFrontend(unittest.TestCase):
                               "message": "unused variable"}}), file=sys.stderr, flush=True)
             if {always!r} or "-Zthreads=8" in sys.argv:
                 if {abort!r}:
-                    print("error: internal compiler error: query cycle handler thread panicked, "
+                    print("thread 'rustc query cycle handler' panicked at "
+                          "compiler/rustc_query_system/src/query/job.rs:1:1:", file=sys.stderr)
+                    print("deadlock detected as we're unable to find a query cycle to break", file=sys.stderr)
+                    print("internal compiler error: query cycle handler thread panicked, "
                           "aborting process", file=sys.stderr, flush=True)
                     ctypes.CDLL(None).prctl(4, 0)  # No core dump.
                     signal.signal(signal.SIGABRT, signal.SIG_DFL)
@@ -366,8 +369,10 @@ class ParallelFrontend(unittest.TestCase):
                 self.assertNotIn("panicked at", result.stderr)
                 self.assertNotIn("internal compiler error", result.stderr)
                 self.assertIn("retrying it on one thread", result.stderr)
+                self.assertNotIn("deadlock", result.stderr)
                 self.assertEqual([(crash["slot"], crash["crate"], crash["threads"], crash["retry_status"])
                                   for crash in crashes], [("slot-2", "fixture", "8", 0)])
+                self.assertIn("rustc_query_system" if abort else "rustc_middle", crashes[0]["panic"])
                 (self.root / "calls").unlink()
                 shutil.rmtree(self.root / "offload")
 
@@ -387,6 +392,7 @@ class ParallelFrontend(unittest.TestCase):
         self.assertEqual(received, [[["--crate-name", "fixture"], None]])
         self.assertIn("thread 'rustc' panicked", result.stderr)
         self.assertEqual(crashes, [])
+
 
 class MetadataShadow(unittest.TestCase):
     def setUp(self):
