@@ -1480,6 +1480,7 @@ impl Cagents {
             })
             .and_then(|row| row.path.file_name())
             .map(std::ffi::OsStr::to_string_lossy)
+            .filter(|name| name != &project.name)
             .map(std::borrow::Cow::into_owned);
         let records = navigation
             .worktrees
@@ -1526,24 +1527,26 @@ impl Cagents {
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
+        // Publish only a name this read just learned: local windows still
+        // name the project after its metadata folder, and republishing on
+        // every read would keep the two rewriting the shared name.
         if let Some(name) = name {
-            if project.name != name {
-                project.set_name(name);
-                if let Some(session) = &self.session {
-                    session.save_project(ProjectState {
-                        id: project_id,
-                        generation: 0,
-                        name: project.name.clone(),
-                        repository: project.repository.clone(),
-                        kind: project.kind,
-                        existence: Existence::Open,
-                    });
-                }
+            project.set_name(name);
+            if let Some(session) = &self.session {
+                session.save_project(ProjectState {
+                    id: project_id,
+                    generation: 0,
+                    name: project.name.clone(),
+                    repository: project.repository.clone(),
+                    kind: project.kind,
+                    existence: Existence::Open,
+                });
             }
-            if self
-                .workspace_model
-                .project(&project.repository)
-                .is_none_or(|shared| shared.name != project.name)
+            let shared = &self.workspace_model;
+            if !shared.closed_projects.contains(&project.repository)
+                && shared
+                    .project(&project.repository)
+                    .is_none_or(|held| held.name != project.name)
             {
                 let edit = crate::workspace_model::ModelEdit::OpenProject {
                     repository: project.repository.clone(),
@@ -6495,6 +6498,10 @@ mod tests {
             );
 
             app.repository_generations.insert(id, 3);
+            drop(app.device_project_loaded(id, 3, Ok(navigation(main))));
+            assert_eq!(app.sidebar_model.project(id).unwrap().name, "primary");
+            assert!(requests.try_recv().is_err());
+
             let unresolved = crate::workspace_model::primary_checkout(&repository);
             drop(app.device_project_loaded(id, 3, Ok(navigation(unresolved))));
             assert_eq!(app.sidebar_model.project(id).unwrap().name, "primary");
