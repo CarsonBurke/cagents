@@ -19424,11 +19424,10 @@ impl Cagents {
                     Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
                     None => (None, false, None),
                 };
-                let upgrade_source = result
+                let upgrade = result
                     .as_ref()
                     .ok()
-                    .and_then(|handle| handle.upgrade_recovery())
-                    .map(|(source, _)| source);
+                    .and_then(|handle| handle.authenticated_upgrade_recovery());
                 let resumed_source = result
                     .as_ref()
                     .ok()
@@ -19442,10 +19441,16 @@ impl Cagents {
                                     || {
                                         account_source
                                             .as_ref()
-                                            .or(upgrade_source)
+                                            .or(upgrade.map(|recovery| recovery.source()))
                                             .or(resumed_source.as_ref())
                                             .map_or(session.id == attempt.session.id, |source| {
                                                 session == source
+                                                    || upgrade.is_some_and(|recovery| {
+                                                        // The workspace can publish the exact
+                                                        // successor before this reply arrives.
+                                                        source == recovery.source()
+                                                            && session == recovery.replacement()
+                                                    })
                                             })
                                     },
                                     |attachment| session == attachment.session(),

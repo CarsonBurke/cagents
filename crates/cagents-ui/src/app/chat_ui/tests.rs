@@ -24608,6 +24608,79 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
 }
 
 #[test]
+fn explicit_codex_reopen_attaches_after_the_workspace_projects_its_successor() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    app.workspace.resize_viewport(1_600.0);
+    let mut source = chat_runtime(&app, card).session.clone();
+    source.launch.provider = Provider::Codex;
+    source.launch.recipe.program = "codex".into();
+    source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+    source.launch.session_id = None;
+    let allocator = source.proof.clone().unwrap();
+    assert!(
+        source.claim_owned_codex_listener(std::path::Path::new("/run/test-native"), &allocator)
+    );
+    source.launch.session_id = Some(KNOWN_THREAD.into());
+    source.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+    app.fail_runtime(card, "The previous owner stopped".into());
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    app.persist();
+    flush_session(&app);
+
+    let target = app.chat_ui.next_target(card);
+    app.chat_ui.phases.insert(
+        card,
+        Phase::Starting(Box::new(Attempt {
+            target,
+            intent: chat::Intent::RetryStart,
+            session: source.clone(),
+            recovery: None,
+            disconnect: None,
+            upgrade_committed: false,
+            resume_committed: false,
+            shared_attachment: None,
+            reopening_admission: None,
+        })),
+    );
+    let mut successor = source.clone();
+    successor.proof.as_mut().unwrap().host_incarnation = "successor-daemon".into();
+    // The registry publishes the exact descriptor before Resolve returns.
+    app.shared_views.attached.insert(card);
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(successor.clone());
+    let history = vec![presentation_text(
+        "existing-answer",
+        "The saved transcript returns",
+    )];
+    let snapshot = Snapshot {
+        session_id: successor.launch.session_id.clone(),
+        ready: true,
+        items: history.clone(),
+        ..Snapshot::default()
+    };
+    let handle = Arc::new(ClientHandle::fixture_upgrade(
+        source,
+        successor.clone(),
+        snapshot,
+    ));
+    let checkpoint = app.update(Message::ChatUi(Action::Ready(
+        target,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    let receipt = account_commit_reply(checkpoint);
+    assert!(matches!(
+        &receipt,
+        Message::ChatUi(Action::UpgradeCommitted(_, _, Ok(())))
+    ));
+    drop(app.update(receipt));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.connected());
+    assert_eq!(runtime.session, successor);
+    assert_eq!(runtime.snapshot.items, history);
+}
+
+#[test]
 fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
     for close_before_ack in [false, true] {
         let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
