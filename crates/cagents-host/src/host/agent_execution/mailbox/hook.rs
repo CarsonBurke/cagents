@@ -23,6 +23,10 @@ use std::collections::BTreeSet;
 /// How long before the hook stops waiting the daemon stops handing messages
 /// over, for the reply to reach it.
 const REPLY_MARGIN_MS: u64 = 500;
+/// The hook fails open, so a missed Stop cannot silence later inbox alerts
+/// forever. Each new lead model step renews the proof that it is working.
+const WORKING_LEASE_MS: u64 = 30 * 60 * 1000;
+const MAX_HOOK_DEADLINE_MS: u64 = 2_000;
 
 #[derive(Clone, Copy)]
 pub(in crate::host) struct Proof {
@@ -39,8 +43,17 @@ impl Proof {
                 .is_some_and(|agent| agent.identity() == self.process)
     }
 
-    pub(in crate::host) fn working(self) -> Option<bool> {
-        self.activity.map(|(_, working)| working)
+    pub(in crate::host) fn working(self, now: u64) -> Option<bool> {
+        let (_, working) = self.activity?;
+        if working && self.work_expires_at()? <= now {
+            return None;
+        }
+        Some(working)
+    }
+
+    pub(in crate::host) fn work_expires_at(self) -> Option<u64> {
+        let (deadline, working) = self.activity?;
+        working.then(|| deadline.saturating_add(WORKING_LEASE_MS))
     }
 }
 
@@ -104,7 +117,8 @@ pub(in crate::host) fn take(
         let now = super::super::now();
         let activity = activity
             .filter(|(deadline, _)| {
-                *deadline > now && old_activity.is_none_or(|(old, _)| *deadline >= old)
+                (now..=now.saturating_add(MAX_HOOK_DEADLINE_MS)).contains(deadline)
+                    && old_activity.is_none_or(|(old, _)| *deadline >= old)
             })
             .or(old_activity);
         let proof = Proof {
@@ -113,7 +127,7 @@ pub(in crate::host) fn take(
             activity,
         };
         state.terminal_hooks.insert(session, proof);
-        previous.and_then(Proof::working) != proof.working()
+        previous.and_then(|proof| proof.working(now)) != proof.working(now)
     };
     let text = match hook.take_until_ms {
         Some(until) => hand_waiting_messages(host, session, until),
@@ -190,4 +204,30 @@ pub(in crate::host) fn hooked_terminals(host: &SharedHost) -> BTreeSet<TerminalI
             .is_some_and(|record| proof.current(&record.handle))
     });
     state.terminal_hooks.keys().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missed_stop_expires_working_evidence_without_forgetting_the_hook() {
+        let deadline = 1500;
+        let busy = Proof {
+            process: AgentProcessIdentity { pid: 1, start: 1 },
+            worker: uuid::Uuid::nil(),
+            activity: Some((deadline, true)),
+        };
+        let expires = deadline + WORKING_LEASE_MS;
+        assert_eq!(busy.work_expires_at(), Some(expires));
+        assert_eq!(busy.working(expires - 1), Some(true));
+        assert_eq!(busy.working(expires), None);
+
+        let idle = Proof {
+            activity: Some((deadline, false)),
+            ..busy
+        };
+        assert_eq!(idle.work_expires_at(), None);
+        assert_eq!(idle.working(expires + 1), Some(false));
+    }
 }

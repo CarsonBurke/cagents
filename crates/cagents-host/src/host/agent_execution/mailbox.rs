@@ -1990,6 +1990,7 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .notifications
             .clone();
+        let mut due = released;
         if let Some(notifications) = notifications {
             let events = terminal_attention(
                 &heads,
@@ -2001,12 +2002,25 @@ impl Handle {
                 &hook::hooked_terminals(host),
             );
             notifications.reconcile_inboxes(pending_lineages, events);
+            // Visit suppressed pending mail again when its last working
+            // report expires, even if the provider missed its Stop hook.
+            let expiry = live
+                .iter()
+                .filter_map(|entry| {
+                    let until = entry.hook_work_expires_at?;
+                    let lineage = lineages
+                        .get(&entry.id)
+                        .copied()
+                        .unwrap_or(Lineage(entry.id));
+                    heads.contains_key(&lineage).then_some(until)
+                })
+                .min();
+            due = [due, expiry].into_iter().flatten().min();
         }
         if pending.is_empty() {
-            return Ok((released, false));
+            return Ok((due, false));
         }
         let (chats, lineages) = self.conversations(host)?;
-        let mut due = released;
         let mut failed = false;
         let mut prompted = BTreeSet::new();
         for head in pending {
