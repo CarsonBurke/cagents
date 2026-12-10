@@ -4666,9 +4666,18 @@ fn an_automatic_pane_can_disappear_for_a_headless_run_and_reopen_later() {
     assert!(restored.card_state(pane.id).is_none());
     assert!(!restored.cards.contains_key(&pane.id));
     assert!(!restored.chat_start_pending(pane.id));
-    assert!(!restored.durable.pending_chat_admissions.contains_key(&pane.id));
+    assert!(
+        !restored
+            .durable
+            .pending_chat_admissions
+            .contains_key(&pane.id)
+    );
     assert_eq!(restored.durable.kept_chat_drafts[&pane.id].text, draft);
-    assert!(restored.shared_views.scope_settled(&Scope::Channel(destination)));
+    assert!(
+        restored
+            .shared_views
+            .scope_settled(&Scope::Channel(destination))
+    );
     assert!(drain(&published).iter().all(|edit| match edit {
         ModelEdit::SeedView { panes, .. } => panes.iter().all(|saved| saved.id != pane.id),
         ModelEdit::ChangeView { change, .. } => change.pane_id() != pane.id,

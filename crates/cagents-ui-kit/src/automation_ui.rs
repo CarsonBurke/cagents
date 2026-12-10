@@ -6108,7 +6108,7 @@ mod tests {
     #[test]
     fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
         for (saved, show, expected) in [
-            (None, true, Visibility::Headfull),
+            (None, false, Visibility::Headless),
             (Some(Visibility::Headless), true, Visibility::Headfull),
             (Some(Visibility::Headfull), false, Visibility::Headless),
         ] {
