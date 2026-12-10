@@ -141,6 +141,14 @@ const NO_ATTRIBUTE: libc::c_int = libc::ENODATA;
 #[cfg(target_os = "macos")]
 const NO_ATTRIBUTE: libc::c_int = libc::ENOATTR;
 
+/// Whether opening a directory failed because its path names a symbolic link
+/// or something other than a directory, so the path no longer names the
+/// directory the caller expected, rather than being unreadable.
+#[must_use]
+pub fn names_no_directory(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotADirectory || error.raw_os_error() == Some(libc::ELOOP)
+}
+
 /// A directory a path may be resolved beneath.
 ///
 /// The descriptor is a [`DIRECTORY_HANDLE`], which cannot be used for anything
@@ -243,6 +251,18 @@ impl Root {
     /// stat'ed.
     pub fn metadata(&self) -> io::Result<Metadata> {
         metadata_of_descriptor(&self.directory)
+    }
+
+    /// Whether the original path still names this directory. A final symlink,
+    /// a missing path, or a metadata error cannot establish identity.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let (Ok(opened), Ok(named)) = (self.metadata(), self.path.symlink_metadata()) else {
+            return false;
+        };
+        named.is_dir() && (opened.dev(), opened.ino()) == (named.dev(), named.ino())
     }
 
     /// Address this retained directory from a synchronous child without
@@ -2455,6 +2475,30 @@ pub(crate) mod tests {
         io::Write,
         os::unix::fs::{MetadataExt, PermissionsExt},
     };
+
+    #[test]
+    fn a_replaced_root_path_is_named_rather_than_unreadable() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().join("checkout");
+        fs::create_dir(&checkout).unwrap();
+        let opened = Root::open_local(&checkout).unwrap();
+        assert!(opened.is_current());
+
+        fs::rename(&checkout, directory.path().join("moved")).unwrap();
+        std::os::unix::fs::symlink("moved", &checkout).unwrap();
+        assert!(!opened.is_current());
+        let linked = Root::open_local(&checkout).unwrap_err();
+        assert!(names_no_directory(&linked), "{linked}");
+
+        fs::remove_file(&checkout).unwrap();
+        fs::write(&checkout, "").unwrap();
+        let file = Root::open_local(&checkout).unwrap_err();
+        assert!(names_no_directory(&file), "{file}");
+
+        fs::remove_file(&checkout).unwrap();
+        let missing = Root::open_local(&checkout).unwrap_err();
+        assert!(!names_no_directory(&missing), "{missing}");
+    }
 
     #[test]
     fn ownership_transfer_uses_descriptors_and_rejects_unusable_destination() {
