@@ -975,6 +975,13 @@ struct IdleRetirement {
     launch_tier: Value,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct IdleResumePolicy {
+    approval: Value,
+    sandbox: Value,
+    service_tier: Value,
+}
+
 impl IdleRetirement {
     fn policy_confirmed(&self) -> bool {
         !self.launch_approval.is_null() && self.launch_sandbox.is_object()
@@ -3564,6 +3571,16 @@ impl Codex {
 }
 
 impl Adapter for Codex {
+    fn codex_idle_policy(&self) -> Option<IdleResumePolicy> {
+        self.idle_retirement
+            .policy_confirmed()
+            .then(|| IdleResumePolicy {
+                approval: self.idle_retirement.launch_approval.clone(),
+                sandbox: self.idle_retirement.launch_sandbox.clone(),
+                service_tier: self.idle_retirement.launch_tier.clone(),
+            })
+    }
+
     fn can_reopen_after_idle_retirement(&self) -> bool {
         self.idle_retirement.goal_finished
             && !self.idle_retirement.changed_settings

@@ -186,8 +186,10 @@ description = "Check every bundled asset's current hash is the last its append-o
 run = "scripts/check-bundled-assets"
 
 # Tests ----------------------------------------------------------------------
-# The gate builds each lane's tests in a slot and runs them afterwards under a
-# memory limit. HOST tests get their matched daemon helper automatically.
+# The gate builds each lane's tests in a slot, through Clippy's driver, and
+# runs them afterwards under a memory limit. With --all-targets the host and UI
+# lanes add the opt-in targets their checks add, whose tests are all ignored,
+# so a lane's tests lint everything its check does. HOST tests get their matched daemon helper automatically.
 # A lane narrowed with arguments may build its library only under cfg(test),
 # where an item only tests use looks used. So once those tests pass, it checks
 # the lane's library, binaries and examples as main's build check does.
@@ -205,7 +207,7 @@ run = [
 description = "Test the terminal daemon lane: the daemon and the shared library it builds on"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.host}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-host/qualification ;; esac; exec scripts/cargo-lane test {{vars.host}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.host}} --lib --bins --examples ;; esac',
 ]
 
@@ -229,7 +231,7 @@ run = [
 description = "Test the browserless UI lane"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = [
-  'eval "set -- $usage_cargo_args"; exec scripts/cargo-lane test {{vars.ui}} "$@"',
+  'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) set -- "$@" --features cagents-ui/measurements ;; esac; exec scripts/cargo-lane test {{vars.ui}} "$@"',
   'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) ;; *) exec scripts/cargo-lane clippy {{vars.ui}} --lib --bins --examples ;; esac',
 ]
 

@@ -708,6 +708,7 @@ pub(super) struct ProviderPolicy {
     pub(super) delegation_restriction: Option<&'static str>,
     pub(super) antigravity_startup:
         Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
+    codex_idle: Option<super::protocol::codex::IdleResumePolicy>,
 }
 
 impl ProviderPolicy {
@@ -715,6 +716,7 @@ impl ProviderPolicy {
         Self {
             delegation_restriction: adapter.delegation_restriction(),
             antigravity_startup: adapter.antigravity_startup_policy(),
+            codex_idle: adapter.codex_idle_policy(),
         }
     }
 }
@@ -6571,6 +6573,14 @@ impl Actor {
         content: Option<crate::notifications::Content>,
         preview_observed: bool,
     ) {
+        if matches!(&event, Event::Session { .. })
+            && let Some(policy) = self.adapter.codex_idle_policy()
+        {
+            self.provider_policy
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .codex_idle = Some(policy);
+        }
         // The Store consumes parent bodies. Child bodies still project here,
         // and Claude repeats the same identity on ordinary body frames.
         // Neither should turn hidden streaming into metadata RPCs.

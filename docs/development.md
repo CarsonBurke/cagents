@@ -60,7 +60,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
 | `check:bundled` | That each bundled asset's current SHA-256, such as the cagents skill's, is the last entry of its append-only list ([`scripts/check-bundled-assets`](#testing)) |
-| `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default |
+| `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default, linting them as its check does ([feature boundaries](#feature-boundaries)) |
 | `test:contracts` | Test the focused vendored-crate contract packages |
 | `test` | The three lane test suites, one after another |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
@@ -316,7 +316,19 @@ downloaded or copied there with `env`, and dictates from
 
 Without arguments, `check:cli`, `check:host`, `check:ui` and `check:browser`
 check all targets, tests included, and `check` runs the first three: what a
-change needs before review. A change to code the shared library compiles only
+change needs before review. A lane's test task, without arguments, does the
+same and runs the tests: the gate compiles `test` builds through Clippy's
+driver, so one build lints every target and makes the tests, and its warnings
+fail the task as the check's do. `test:host` and `test:ui` add the opt-in
+targets their checks add, the Codex qualification and the timing workloads,
+whose tests are ignored unless asked for. Run `test:cli`, `test:host` or
+`test:ui` in place of the matching check, not after it: the check would compile
+everything again, after another wait for the build host. A narrowed test task
+still checks the lane's library, binaries and examples afterwards.
+On fw16, Clippy added about a fifth to a library's type checking and two fifths
+to its test harness's; a separate check costs that compile again plus another
+lease. Benchmarks, `test:lib` and the main build sentinel's tests build with
+rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build. A change to code the shared library compiles only
 for tests (`cfg(test)` or its `test-support` feature) should also run
 `mise run check:host -- --lib --bins`, main's `daemon` lane, which lints the
 library as the daemon ships it. The integrated-browser lane compiles the
@@ -3319,15 +3331,23 @@ scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs clean
 ```
 
 `pair` takes minutes: it builds two sides and may wait up to 30 minutes for
-a native slot while other sessions hold them all. Run it in the background,
-or with a command timeout of at least an hour. A command killed by a short
-tool timeout drops the SSH connection, and that ends the work on the host too.
-TERM, HUP or INT sent to the wrapper alone also ends and reaps its SSH
-connections, Git's and rsync's included, and then the wrapper dies by that
-signal; the host ends the build or comparison they started. A signal its
-caller ignores stays ignored. If the invoking shell exits, the wrapper ends
-the connections it owns. A session detached by an explicit `start` keeps
-running until `stop`.
+a native slot while other sessions hold them all. So it runs as a job of its
+own, with its output and exit status kept in the task's `pair-job/`, and the
+command only follows it. A command that a tool's timeout ends, or that you
+stop, leaves the pair running: `wait` follows it again, from its last lines,
+and exits with its status, and `wait --timeout SECONDS` exits 75 if the pair
+is still running then, so a short tool call can check on it. It runs the
+steps file as it was when the pair started. The same `pair`, with the same
+sources and steps, asked again while one runs follows it; a different one
+refuses until the first finishes or `cancel` ends it, its builds and its
+session.
+
+The other commands end with the command that runs them. TERM, HUP or INT sent
+to the wrapper ends and reaps its SSH connections, Git's and rsync's
+included, and then the wrapper dies by that signal; the host ends the build
+or session they started. A signal its caller ignores stays ignored. If the
+invoking shell exits, the wrapper ends the connections it owns. A session
+detached by an explicit `start` keeps running until `stop`.
 
 `pair` builds both sides, then for each starts a session, runs the steps file
 on the host with `SIDE` set and `evidence` standing for `native-evidence` there,
