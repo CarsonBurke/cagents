@@ -129,12 +129,16 @@ fn state_chip(kind: ReferenceKind, state: Option<ReferenceState>) -> Element<'st
         design::muted_icon_color as fn(&cosmic::Theme) -> iced::Color,
         ReferenceState::tone,
     );
-    let mut children = vec![crate::ui_controls::named_reference_state_glyph(
-        kind,
-        state,
-        design::COMPACT_ICON_SIZE,
-    )];
-    if let Some(word) = state.and_then(chip_word) {
+    let word = state.and_then(chip_word);
+    // A worded chip's caption says the state; naming its glyph too would
+    // read it twice.
+    let glyph = if word.is_some() {
+        crate::ui_controls::reference_state_glyph(kind, state, design::COMPACT_ICON_SIZE)
+    } else {
+        crate::ui_controls::named_reference_state_glyph(kind, state, design::COMPACT_ICON_SIZE)
+    };
+    let mut children = vec![glyph];
+    if let Some(word) = word {
         // Inked by the chip, in its state's tone.
         children.push(
             design::caption(word)
