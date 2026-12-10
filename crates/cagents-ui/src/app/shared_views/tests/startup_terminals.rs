@@ -2,7 +2,7 @@
 //! terminal it hosts off screen, without anyone opening those panes (#2028).
 use super::*;
 use crate::{
-    app::workspace_model_sync::ModelUpdate,
+    app::{RestoredAttachError, workspace_model_sync::ModelUpdate},
     model::{BootId, HostIncarnation, HostSessionId},
     terminal::ipc::{
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
@@ -39,12 +39,24 @@ fn descriptor(session: &TerminalSession) -> TerminalDescriptor {
 }
 
 /// A replacement daemon hosting `hosted`, answering one client connection.
-fn serve(mut stream: std::os::unix::net::UnixStream, hosted: Vec<TerminalSession>) {
+fn serve(stream: std::os::unix::net::UnixStream, hosted: Vec<TerminalSession>) {
+    serve_in(stream, hosted, StartupState::Ready);
+}
+
+/// [`serve`], from a daemon whose startup recovery is in `startup`.
+fn serve_in(
+    mut stream: std::os::unix::net::UnixStream,
+    hosted: Vec<TerminalSession>,
+    startup: StartupState,
+) {
     let proof = replacement_proof();
+    let mut hosted: Vec<_> = hosted.iter().map(descriptor).collect();
+    // A daemon lists in identity order.
+    hosted.sort_by_key(|terminal| terminal.session.id);
     std::thread::spawn(move || {
         let workers: std::collections::HashMap<_, _> = hosted
             .iter()
-            .map(|s| (s.id, uuid::Uuid::new_v4()))
+            .map(|terminal| (terminal.session.id, uuid::Uuid::new_v4()))
             .collect();
         while let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut stream) {
             if let ClientRequest::Attach { terminal_id, .. } = &request.request {
@@ -66,23 +78,18 @@ fn serve(mut stream: std::os::unix::net::UnixStream, hosted: Vec<TerminalSession
                     proof: proof.clone(),
                     resumed: Vec::new(),
                 },
-                // A daemon lists in identity order.
                 ClientRequest::ListPage { after: None } => ServerResponse::ListedPage {
-                    terminals: {
-                        let mut terminals = hosted.iter().map(descriptor).collect::<Vec<_>>();
-                        terminals.sort_by_key(|terminal| terminal.session.id);
-                        terminals
-                    },
+                    terminals: hosted.clone(),
                     complete: true,
                 },
                 ClientRequest::Attach { terminal_id, .. } => ServerResponse::Attached {
-                    terminal: descriptor(
-                        hosted
-                            .iter()
-                            .find(|session| session.id == terminal_id)
-                            .expect("only a hosted terminal is attached"),
-                    ),
+                    terminal: hosted
+                        .iter()
+                        .find(|terminal| terminal.session.id == terminal_id)
+                        .expect("only a hosted terminal is attached")
+                        .clone(),
                 },
+                ClientRequest::StartupState => ServerResponse::StartupState(startup.clone()),
                 _ => ServerResponse::Accepted,
             };
             let reply = ServerEnvelope {
@@ -202,6 +209,18 @@ fn reopened_window(with_projected: bool) -> Window {
 }
 
 fn reopened_window_saving(with_projected: bool, saved: TerminalSession) -> Window {
+    reopened_window_for_policy(
+        with_projected,
+        saved,
+        crate::instance::WindowRestorePolicy::Ordinary,
+    )
+}
+
+fn reopened_window_for_policy(
+    with_projected: bool,
+    saved: TerminalSession,
+    policy: crate::instance::WindowRestorePolicy,
+) -> Window {
     let (mut app, active, hidden, _) = fixture();
     let identity = app.workspace_model.identity;
     let cached = offscreen(&saved);
@@ -220,6 +239,9 @@ fn reopened_window_saving(with_projected: bool, saved: TerminalSession) -> Windo
     app.shared_views = State::for_workspace(&app.durable);
     app.workspace_model = crate::workspace_model::WorkspaceModel::default().into();
     app.startup_gate = crate::app::startup_gate::State::fixture_opened();
+    app.startup_gate
+        .initial_panes
+        .capture(policy, &app.durable.cards);
     drop(app.initialize_runtimes());
     // What opening the window does for the gate.
     drop(app.qualify_startup_terminals());
@@ -323,6 +345,15 @@ fn complete_attaches(window: &mut Window, directory: &Path, refuse_cached: bool)
 /// One gate check, then the cached pane's attach, if one started, refused
 /// with `reason`. Whether an attempt started.
 fn refused_attempt(window: &mut Window, reason: &str) -> bool {
+    attempt(window, || Err(reason.to_owned()))
+}
+
+/// Lets the gate check its panes and, if that starts the cached pane's
+/// attach-only attempt, finishes it with `result`.
+fn attempt(
+    window: &mut Window,
+    result: impl FnOnce() -> Result<RestoredAgentAttachment, String>,
+) -> bool {
     drop(window.app.update(Message::VerifyStartupPanes));
     let started = window.app.terminal_start_in_flight(window.cached.id);
     if started {
@@ -330,7 +361,7 @@ fn refused_attempt(window: &mut Window, reason: &str) -> bool {
         drop(window.app.update(Message::RestoredAgentAttached {
             card: window.cached.id,
             terminal,
-            result: Err(reason.to_owned()),
+            result: result(),
         }));
     }
     started
@@ -701,10 +732,25 @@ fn fixture_daemon(client: crate::control::ControlClient) -> crate::terminal::Rea
     }
 }
 
-/// The refusals a shared pane's own attach produces, through the choice
-/// `attach_restored_agent` makes for it: a daemon that no longer hosts the
-/// exact terminal, and one that cannot be reached. Each is retried after its
-/// pause, and the latest is reported once the window passes.
+/// A fixture daemon, in `startup`, hosting `hosted` for one connection.
+fn daemon_in(
+    startup: StartupState,
+    hosted: Vec<TerminalSession>,
+) -> impl FnOnce() -> Result<crate::terminal::ReadyDaemon, String> {
+    move || {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        serve_in(server, hosted, startup);
+        crate::control::ControlClient::from_stream(client)
+            .map(fixture_daemon)
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// A shared pane's refusals that waiting can still change, through the choice
+/// `attach_restored_agent` makes for it: a daemon still restoring, whose
+/// inventory can't yet show the terminal is gone, and one that cannot be
+/// reached. Each is retried after its pause, and the latest is reported once
+/// the window passes.
 #[test]
 fn a_shared_attach_refusal_is_retried_and_then_reported() {
     let mut window = reopened_window(false);
@@ -712,30 +758,196 @@ fn a_shared_attach_refusal_is_retried_and_then_reported() {
     let shared = window.app.attaches_as_shared(window.cached.id);
     assert!(shared);
     let saved = session(&window.cached);
-    let unhosted = || {
-        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
-        serve(server, Vec::new());
-        crate::control::ControlClient::from_stream(client)
-            .map(fixture_daemon)
-            .map_err(|error| error.to_string())
-    };
-    let disconnected = crate::app::restored_attachment(shared, saved.clone(), unhosted)
-        .err()
-        .unwrap();
-    assert_eq!(disconnected, crate::app::SHARED_TERMINAL_DISCONNECTED);
+    let restoring = crate::app::restored_attachment(
+        shared,
+        saved.clone(),
+        daemon_in(StartupState::Restoring { awaiting: 1 }, Vec::new()),
+    )
+    .err()
+    .unwrap()
+    .into_reason();
+    assert_eq!(restoring, crate::app::terminal_failure::TERMINALS_RESTORING);
     let unreachable = crate::app::restored_attachment(shared, saved, || {
         Err("could not connect to the daemon: Connection refused (os error 111)".to_owned())
     })
     .err()
-    .unwrap();
-    for reason in [&disconnected, &unreachable, &disconnected] {
+    .unwrap()
+    .into_reason();
+    for reason in [&restoring, &unreachable, &restoring] {
         window.app.startup_gate.retries.expire_delay();
         assert!(refused_attempt(&mut window, reason));
         assert_eq!(window.app.startup_pane_check(), Ok(false), "{reason}");
     }
     window.app.startup_gate.retries.expire_window();
     let report = window.app.startup_pane_check().unwrap_err();
-    assert!(report.contains(&disconnected), "{report}");
+    assert!(report.contains(&restoring), "{report}");
+}
+
+/// Several reopened windows can share one terminal their daemon lost. Once
+/// that daemon has finished restoring and still doesn't list it, attaching
+/// again can't find it, so each window reports it at once rather than
+/// spending its own retry window on it in turn (#2411).
+#[test]
+fn a_shared_terminal_a_restored_daemon_does_not_host_is_reported_at_once() {
+    let mut window = reopened_window(false);
+    admit(&mut window);
+    let shared = window.app.attaches_as_shared(window.cached.id);
+    assert!(shared);
+    let saved = session(&window.cached);
+    let outcome = crate::app::restored_attachment(
+        shared,
+        saved.clone(),
+        daemon_in(StartupState::Ready, vec![rehosted(&live_terminal())]),
+    );
+    let Err(RestoredAttachError::Unhosted { source, reason }) = outcome else {
+        panic!("a restored daemon's inventory settles the attach");
+    };
+    assert_eq!(
+        reason,
+        crate::app::terminal_failure::missing_terminal_message(
+            &saved,
+            &replacement_proof(),
+            &[descriptor(&rehosted(&live_terminal()))],
+        ),
+        "the pane says what Retry will find, as opening it does"
+    );
+    assert!(attempt(&mut window, || Ok(
+        RestoredAgentAttachment::Unhosted { source, reason }
+    )));
+    let report = window.app.startup_pane_check().unwrap_err();
+    assert!(report.contains(reason), "{report}");
+    assert!(
+        !attempt(&mut window, || unreachable!("reported, not retried")),
+        "reported, not retried"
+    );
+}
+
+#[test]
+fn an_existing_only_restore_reports_an_offscreen_terminal_missing_from_a_ready_daemon() {
+    for (state, conclusive) in [
+        (StartupState::Ready, true),
+        (StartupState::Restoring { awaiting: 1 }, false),
+    ] {
+        let mut window = reopened_window_for_policy(
+            false,
+            live_terminal(),
+            crate::instance::WindowRestorePolicy::ExistingOnly,
+        );
+        admit(&mut window);
+        let card = window.cached.id;
+        let source = session(&window.cached);
+        assert!(
+            window
+                .app
+                .startup_gate
+                .initial_panes
+                .existing_only(card, source.id)
+        );
+        let daemon = daemon_in(state, Vec::new())().unwrap();
+        let outcome = crate::app::attach_initial_terminal_over(
+            card,
+            source,
+            window.app.terminal_wake_tx.clone(),
+            daemon.socket,
+            daemon.client,
+        )
+        .map(RestoredAgentAttachment::attached);
+        let outcome = RestoredAgentAttachment::from_attempt(outcome);
+        assert!(attempt(&mut window, || outcome));
+        if conclusive {
+            let report = window.app.startup_pane_check().unwrap_err();
+            assert!(
+                report.contains(crate::app::terminal_failure::TERMINAL_DAEMON_RESTARTED),
+                "{report}"
+            );
+            assert!(!attempt(&mut window, || unreachable!(
+                "reported, not retried"
+            )));
+        } else {
+            assert_eq!(window.app.startup_pane_check(), Ok(false));
+            window.app.startup_gate.retries.expire_delay();
+            assert!(refused_attempt(
+                &mut window,
+                crate::app::terminal_failure::TERMINALS_RESTORING
+            ));
+            assert_eq!(window.app.startup_pane_check(), Ok(false));
+        }
+    }
+}
+
+/// A daemon that reports restoring again is not the one that answered: it
+/// may yet host the terminal, so the pane is given its window once more.
+#[test]
+fn a_daemon_restoring_again_reopens_an_unhosted_terminal_window() {
+    let mut window = reopened_window(false);
+    admit(&mut window);
+    let source = Box::new(session(&window.cached));
+    let reason = crate::app::terminal_failure::TERMINAL_NOT_HOSTED;
+    assert!(attempt(&mut window, || Ok(
+        RestoredAgentAttachment::Unhosted { source, reason }
+    )));
+    assert!(window.app.startup_pane_check().is_err());
+    window.app.startup_gate.retries.restart_windows();
+    assert_eq!(window.app.startup_pane_check(), Ok(false));
+    window.app.startup_gate.retries.expire_delay();
+    assert!(refused_attempt(&mut window, reason), "tried again");
+    assert_eq!(window.app.startup_pane_check(), Ok(false));
+    window.app.startup_gate.retries.expire_window();
+    assert!(window.app.startup_pane_check().is_err());
+}
+
+#[test]
+fn an_unhosted_result_does_not_settle_an_updated_terminal_descriptor() {
+    for update_before_attempt in [true, false] {
+        let mut window = reopened_window(false);
+        admit(&mut window);
+        let card = window.cached.id;
+        let source = session(window.app.card_state(card).unwrap());
+        let updated = rehosted(&source);
+        assert_ne!(source, updated);
+        let update_descriptor = |window: &mut Window| {
+            window.app.card_state_mut(card).unwrap().kind = CardKind::Terminal(updated.clone());
+        };
+        drop(window.app.update(Message::VerifyStartupPanes));
+        assert!(window.app.terminal_start_in_flight(card));
+        if update_before_attempt {
+            update_descriptor(&mut window);
+        }
+        drop(window.app.update(Message::RestoredAgentAttached {
+            card,
+            terminal: source.id,
+            result: Ok(RestoredAgentAttachment::Unhosted {
+                source: Box::new(source),
+                reason: crate::app::terminal_failure::TERMINAL_NOT_HOSTED,
+            }),
+        }));
+        if !update_before_attempt {
+            assert!(window.app.startup_pane_check().is_err());
+            update_descriptor(&mut window);
+        }
+        assert_eq!(window.app.startup_pane_check(), Ok(false));
+        assert_eq!(window.app.startup_terminal_latest(card), None);
+    }
+}
+
+/// A live terminal carrying on this one's work is one the registry may yet
+/// move the pane to, so that refusal keeps its window.
+#[test]
+fn a_shared_terminal_whose_work_continues_elsewhere_keeps_its_window() {
+    let saved = live_terminal();
+    let mut successor = rehosted(&live_terminal());
+    successor.launch = saved.launch.clone();
+    successor.recovery_origin = Some(saved.id);
+    let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+    serve(server, vec![successor]);
+    let client = crate::control::ControlClient::from_stream(client).unwrap();
+    let refusal = crate::app::hosted_shared_terminal(fixture_daemon(client), &saved)
+        .err()
+        .expect("not settled");
+    assert_eq!(
+        refusal,
+        RestoredAttachError::Retryable(crate::app::terminal_failure::TERMINAL_MOVED.into())
+    );
 }
 
 /// A daemon that cannot open its shared model still hosts the terminals.
@@ -802,7 +1014,7 @@ fn a_shared_pane_attaches_its_exact_hosted_terminal_under_the_current_proof() {
     serve(server, vec![rehosted(&other), rehosted(&saved)]);
     let client = crate::control::ControlClient::from_stream(client).unwrap();
     let (recovered, mode) =
-        crate::app::hosted_shared_terminal(fixture_daemon(client), saved.id).unwrap();
+        crate::app::hosted_shared_terminal(fixture_daemon(client), &saved).unwrap();
     assert_eq!(recovered.session, rehosted(&saved));
     assert_eq!(recovered.expected_host, Some(replacement_proof()));
     assert!(recovered.recovery_lease.is_none());
@@ -819,11 +1031,11 @@ fn a_shared_pane_attaches_its_exact_hosted_terminal_under_the_current_proof() {
     let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
     serve(server, vec![rehosted(&other)]);
     let client = crate::control::ControlClient::from_stream(client).unwrap();
-    assert_eq!(
-        crate::app::hosted_shared_terminal(fixture_daemon(client), saved.id)
-            .err()
-            .as_deref(),
-        Some(crate::app::SHARED_TERMINAL_DISCONNECTED),
+    assert!(
+        matches!(
+            crate::app::hosted_shared_terminal(fixture_daemon(client), &saved),
+            Err(RestoredAttachError::Unhosted { .. })
+        ),
         "a different terminal is never attached in its place"
     );
 }

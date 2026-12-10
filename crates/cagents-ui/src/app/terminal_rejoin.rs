@@ -586,7 +586,8 @@ fn rejoin(
         // Read before anything else of the device's opens a stream.
         Refused::connecting(error, crate::device::existing_daemon_missing())
     })?;
-    attach_initial_terminal_over(card, session, sender, socket, client).map_err(Refused::Answered)
+    attach_initial_terminal_over(card, session, sender, socket, client)
+        .map_err(|failure| Refused::Answered(failure.into_reason()))
 }
 
 #[cfg(test)]

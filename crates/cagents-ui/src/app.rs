@@ -338,11 +338,64 @@ pub struct StartedTerminal {
 pub enum RestoredAgentAttachment {
     Attached(Box<StartedTerminal>),
     Absent(Box<TerminalSession>),
+    /// A daemon that has finished restoring doesn't host this terminal.
+    Unhosted {
+        source: Box<TerminalSession>,
+        reason: &'static str,
+    },
 }
 
 impl RestoredAgentAttachment {
     fn attached(started: StartedTerminal) -> Self {
         Self::Attached(Box::new(started))
+    }
+
+    fn from_attempt(result: Result<Self, RestoredAttachError>) -> Result<Self, String> {
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(RestoredAttachError::Retryable(reason)) => Err(reason),
+            Err(RestoredAttachError::Unhosted { source, reason }) => {
+                Ok(Self::Unhosted { source, reason })
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RestoredAttachError {
+    Retryable(String),
+    /// The daemon was ready and a fresh inventory ruled out an attachment.
+    Unhosted {
+        source: Box<TerminalSession>,
+        reason: &'static str,
+    },
+}
+
+impl RestoredAttachError {
+    fn missing(source: &TerminalSession, reason: &'static str) -> Self {
+        match reason {
+            terminal_failure::TERMINAL_NOT_HOSTED
+            | terminal_failure::TERMINAL_RETIRED
+            | terminal_failure::TERMINAL_DAEMON_RESTARTED => Self::Unhosted {
+                source: Box::new(source.clone()),
+                reason,
+            },
+            // The registry can still retarget a pane whose work is elsewhere.
+            _ => Self::Retryable(reason.into()),
+        }
+    }
+
+    fn into_reason(self) -> String {
+        match self {
+            Self::Retryable(reason) => reason,
+            Self::Unhosted { reason, .. } => reason.into(),
+        }
+    }
+}
+
+impl From<String> for RestoredAttachError {
+    fn from(reason: String) -> Self {
+        Self::Retryable(reason)
     }
 }
 
@@ -6479,7 +6532,8 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let Some(admission) = admission else {
-                    return attach_initial_terminal(card, session, sender);
+                    return attach_initial_terminal(card, session, sender)
+                        .map_err(RestoredAttachError::into_reason);
                 };
                 let mut created = false;
                 let mut save_failure = None;
@@ -6583,10 +6637,11 @@ impl Cagents {
                 };
                 open_terminal(None, card, recovered, mode, config, sender, false, None)
                     .map(RestoredAgentAttachment::attached)
+                    .map_err(RestoredAttachError::from)
             })
             .await
             .map_err(|error| format!("terminal worker join failed: {error}"))
-            .and_then(|result| result);
+            .and_then(RestoredAgentAttachment::from_attempt);
             Message::RestoredAgentAttached {
                 card,
                 terminal,
@@ -19813,6 +19868,16 @@ impl Cagents {
                         self.startup_terminal_confirmed_absent(card, *source);
                         self.finish_terminal_start(card)
                     }
+                    Ok(RestoredAgentAttachment::Unhosted { source, reason }) => {
+                        if self.card_state(card).is_some_and(|state| {
+                            state.existence.is_open()
+                                && matches!(&state.kind, CardKind::Terminal(session) if session == source.as_ref())
+                        }) {
+                            self.startup_gate.initial_panes.settled(card, terminal);
+                            self.startup_attach_unhosted(card, source, reason);
+                        }
+                        self.finish_terminal_start(card)
+                    }
                     Err(reason) => {
                         if self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal)) {
                             self.startup_gate.initial_panes.settled(card, terminal);
@@ -22898,7 +22963,7 @@ fn attach_initial_terminal(
     card: CardId,
     source: TerminalSession,
     sender: async_channel::Sender<TerminalWakeup>,
-) -> Result<StartedTerminal, String> {
+) -> Result<StartedTerminal, RestoredAttachError> {
     let socket =
         crate::terminal::existing_daemon_socket_path().map_err(|error| error.to_string())?;
     let client =
@@ -22913,7 +22978,7 @@ fn attach_initial_terminal_over(
     sender: async_channel::Sender<TerminalWakeup>,
     socket: PathBuf,
     mut client: crate::control::ControlClient,
-) -> Result<StartedTerminal, String> {
+) -> Result<StartedTerminal, RestoredAttachError> {
     let proof = client.proof().clone();
     let session = initial_terminal_from_daemon(&source, &mut client)?;
     saved_terminal::attach_existing(
@@ -22929,13 +22994,14 @@ fn attach_initial_terminal_over(
         proof,
         sender,
     )
+    .map_err(RestoredAttachError::from)
 }
 
 /// [`initial_terminal_proving_absence`], asked of a connected daemon.
 fn initial_terminal_from_daemon(
     source: &TerminalSession,
     client: &mut crate::control::ControlClient,
-) -> Result<TerminalSession, String> {
+) -> Result<TerminalSession, RestoredAttachError> {
     let proof = client.proof().clone();
     initial_terminal_proving_absence(
         source,
@@ -22956,7 +23022,7 @@ fn initial_terminal_proving_absence<C>(
     client: &mut C,
     list: impl Fn(&mut C) -> Result<Vec<crate::terminal::ipc::TerminalDescriptor>, String>,
     ready: impl Fn(&mut C) -> Result<(), String>,
-) -> Result<TerminalSession, String> {
+) -> Result<TerminalSession, RestoredAttachError> {
     if let Some(session) = initial_terminal_attachment(source, &list(client)?, proof)? {
         return Ok(session);
     }
@@ -22970,9 +23036,12 @@ fn initial_terminal_or_missing(
     source: &TerminalSession,
     terminals: &[crate::terminal::ipc::TerminalDescriptor],
     proof: &HostSessionProof,
-) -> Result<TerminalSession, String> {
+) -> Result<TerminalSession, RestoredAttachError> {
     initial_terminal_attachment(source, terminals, proof)?.ok_or_else(|| {
-        terminal_failure::missing_terminal_message(source, proof, terminals).to_owned()
+        RestoredAttachError::missing(
+            source,
+            terminal_failure::missing_terminal_message(source, proof, terminals),
+        )
     })
 }
 
@@ -23032,11 +23101,11 @@ fn restored_attachment(
     shared: bool,
     session: TerminalSession,
     connect: impl FnOnce() -> Result<crate::terminal::ReadyDaemon, String>,
-) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, String> {
+) -> Result<Option<(daemon_recovery::RecoveredTerminal, TerminalStartMode)>, RestoredAttachError> {
     let (recovered, mode) = if shared {
-        hosted_shared_terminal(connect()?, session.id)?
+        hosted_shared_terminal(connect()?, &session)?
     } else if crate::device::is_remote() && session.continuity.live_proof().is_some() {
-        return recover_device_terminal(session, None);
+        return recover_device_terminal(session, None).map_err(RestoredAttachError::from);
     } else {
         recover_terminal(session, false)?
     };
@@ -23044,22 +23113,29 @@ fn restored_attachment(
 }
 
 /// The exact shared terminal the ready `daemon` hosts, ready to attach.
+///
+/// A terminal it doesn't list is asked about again once the daemon says it
+/// has finished restoring, as opening the pane does, so the answer is not one
+/// a restore still in progress gave. Only an answer that waiting can't change
+/// is `Unhosted`: a terminal that continues under another identity, or whose
+/// work another live terminal claims, may yet be followed by the registry,
+/// and a daemon still restoring or out of reach may yet list it, so those stay
+/// refusals the startup gate retries.
 fn hosted_shared_terminal(
     daemon: crate::terminal::ReadyDaemon,
-    terminal: TerminalId,
-) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), String> {
+    session: &TerminalSession,
+) -> Result<(daemon_recovery::RecoveredTerminal, TerminalStartMode), RestoredAttachError> {
     let crate::terminal::ReadyDaemon { socket, mut client } = daemon;
-    let hosted = client
-        .list()
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .find(|hosted| hosted.session.id == terminal)
-        .ok_or(SHARED_TERMINAL_DISCONNECTED)?;
-    Ok(shared_terminal_attachment(
-        hosted.session,
-        client.proof().clone(),
-        socket,
-    ))
+    let terminals = daemon_recovery::inventory_proving_absence(
+        session,
+        &mut client,
+        daemon_recovery::list_terminals,
+        daemon_recovery::ensure_admitted,
+    )?;
+    let proof = client.proof().clone();
+    let hosted = daemon_recovery::hosted_or_missing(session, &proof, terminals)
+        .map_err(|reason| RestoredAttachError::missing(session, reason))?;
+    Ok(shared_terminal_attachment(hosted.session, proof, socket))
 }
 
 /// Finds the terminal a start should attach to, or the launch it should make.
