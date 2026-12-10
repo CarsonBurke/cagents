@@ -317,17 +317,18 @@ downloaded or copied there with `env`, and dictates from
 Without arguments, `check:cli`, `check:host`, `check:ui` and `check:browser`
 check all targets, tests included, and `check` runs the first three: what a
 change needs before review. A lane's test task, without arguments, does the
-same and runs the tests: the gate compiles `test` and `bench` builds through
-Clippy's driver, so one build lints every target and makes the tests, and its
-warnings fail the task as the check's do. Run `test:cli`, `test:host` or
-`test:ui` in place of the matching check, not after it: the check would
-compile everything again, and wait for the build host again. Only the opt-in
-targets a test build leaves out need the check as well:
-`check:host` for the Codex qualification and `check:ui` for the timing
-workloads. On fw16, Clippy added about a fifth to a library's compile and two
-fifths to its test harness's type checking; a separate check costs that
-compile again plus another lease. `CAGENTS_LINT_TESTS=0` builds tests with
-rustc alone. A change to code the shared library compiles only
+same and runs the tests: the gate compiles `test` builds through Clippy's
+driver, so one build lints every target and makes the tests, and its warnings
+fail the task as the check's do. `test:host` and `test:ui` add the opt-in
+targets their checks add, the Codex qualification and the timing workloads,
+whose tests are ignored unless asked for. Run `test:cli`, `test:host` or
+`test:ui` in place of the matching check, not after it: the check would compile
+everything again, after another wait for the build host. A narrowed test task
+still checks the lane's library, binaries and examples afterwards.
+On fw16, Clippy added about a fifth to a library's type checking and two fifths
+to its test harness's; a separate check costs that compile again plus another
+lease. Benchmarks, `test:lib` and the main build sentinel's tests build with
+rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build. A change to code the shared library compiles only
 for tests (`cfg(test)` or its `test-support` feature) should also run
 `mise run check:host -- --lib --bins`, main's `daemon` lane, which lints the
 library as the daemon ships it. The integrated-browser lane compiles the
