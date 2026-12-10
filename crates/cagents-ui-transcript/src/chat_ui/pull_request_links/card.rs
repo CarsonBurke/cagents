@@ -476,7 +476,7 @@ impl LinkTip {
     /// label said where the chat has none.
     pub fn card(&self) -> Card {
         match self.live.current().0 {
-            Some(labels) => labels.card(&self.key),
+            Some(labels) => labels.card(&self.key, self.kind),
             None => Card {
                 title: self.title.clone(),
                 state: self.glyph,
@@ -518,12 +518,13 @@ impl Labels {
     }
 
     /// What the window holds of `key`: each fact from the freshest source
-    /// that has it, and status only from a source that still holds.
-    pub fn card(&self, key: &PullRequestKey) -> Card {
+    /// that has it, and status only from a source that still holds. A `kind`
+    /// it is until a source says what it is.
+    pub fn card(&self, key: &PullRequestKey, kind: ReferenceKind) -> Card {
         let id = Id::of(key);
         let window = self.window.get();
         let known = self.fact(&id);
-        let kind = known.map_or(ReferenceKind::PullRequest, |known| known.kind);
+        let kind = known.map_or(kind, |known| known.kind);
         let mut card = Card {
             title: known.map(|known| known.title.to_owned()),
             state: known.and_then(|known| known.glyph),
@@ -653,7 +654,7 @@ impl Labels {
 #[cfg(test)]
 mod tests {
     use super::super::fixture::{fixture_list, repository, row};
-    use super::super::{Board, Inspected, Tooled, pull_request};
+    use super::super::{Board, Inspected, Tooled, addressed};
     use super::*;
     use crate::sidebar::{CheckStatus, PullRequestSize, SidebarCard, SidebarChannel};
     use crate::work::{Check, CheckState, ConversationPullRequests, DiffStat, PullRequestState};
@@ -743,12 +744,12 @@ mod tests {
         let acme = repository("acme", "widgets");
         let mut board = Board::default();
         board.refresh(&projects, |_| Some(&acme), |_| Some(1_000), 2_000);
-        let key = pull_request(ADDRESS).unwrap();
+        let key = addressed(ADDRESS).unwrap().0;
 
         // The poll alone: its verdict on the checks, with when it read them.
         let card = board
             .labels(None, &Inspected::default(), &Tooled::default(), false)
-            .card(&key);
+            .card(&key, ReferenceKind::PullRequest);
         assert_eq!(card.repository, "acme/widgets");
         assert_eq!(
             card.title.as_deref(),
@@ -781,7 +782,7 @@ mod tests {
         inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
         let card = board
             .labels(None, &inspected, &Tooled::default(), true)
-            .card(&key);
+            .card(&key, ReferenceKind::PullRequest);
         let Some(Checks::Counted { counts, failing }) = &card.status.checks else {
             panic!("counted checks, not {:?}", card.status.checks);
         };
@@ -813,7 +814,7 @@ mod tests {
         );
         let card = board
             .labels(None, &inspected, &Tooled::default(), true)
-            .card(&key);
+            .card(&key, ReferenceKind::PullRequest);
         assert_eq!(
             card.state,
             Some(ReferenceState::PullRequest(
@@ -827,7 +828,7 @@ mod tests {
     #[test]
     fn a_fresher_verdict_keeps_the_counts_that_reach_it() {
         let acme = repository("acme", "widgets");
-        let key = pull_request(ADDRESS).unwrap();
+        let key = addressed(ADDRESS).unwrap().0;
         let mut inspected = Inspected::default();
         inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
         let card_polled_as = |checks, updated_at| {
@@ -841,7 +842,7 @@ mod tests {
             board.refresh(&[project], |_| Some(&acme), |_| Some(2_000), 2_500);
             board
                 .labels(None, &inspected, &Tooled::default(), true)
-                .card(&key)
+                .card(&key, ReferenceKind::PullRequest)
         };
 
         // The poll agrees the checks fail: the counts and the failing check
@@ -876,7 +877,7 @@ mod tests {
     #[test]
     fn a_fresher_diff_keeps_the_file_count_of_the_same_lines() {
         let acme = repository("acme", "widgets");
-        let key = pull_request(ADDRESS).unwrap();
+        let key = addressed(ADDRESS).unwrap().0;
         // The conversation reads +10 -2 after the poll, without files.
         let mut inspected = Inspected::default();
         inspected.accept(CONVERSATION, &listed(PullRequestState::Open, 1_500), 1_500);
@@ -894,7 +895,7 @@ mod tests {
             board.refresh(&[project], |_| Some(&acme), |_| Some(1_000), 2_000);
             board
                 .labels(None, &inspected, &Tooled::default(), true)
-                .card(&key)
+                .card(&key, ReferenceKind::PullRequest)
                 .size
         };
         assert_eq!(
@@ -928,7 +929,7 @@ mod tests {
         board.refresh(&projects, |_| Some(&acme), |_| Some(1_000), now);
         let card = board
             .labels(None, &Inspected::default(), &Tooled::default(), false)
-            .card(&pull_request(ADDRESS).unwrap());
+            .card(&addressed(ADDRESS).unwrap().0, ReferenceKind::PullRequest);
         assert_eq!(card.state, None);
         assert!(card.status.is_empty());
         assert_eq!(card.author.as_deref(), Some("ada"), "who opened it holds");
@@ -983,7 +984,7 @@ mod tests {
         board.observe_work(&projects);
         let card = board
             .labels(None, &Inspected::default(), &Tooled::default(), false)
-            .card(&pull_request(ADDRESS).unwrap());
+            .card(&addressed(ADDRESS).unwrap().0, ReferenceKind::PullRequest);
         let [place] = &*card.places else {
             panic!("one place, not {:?}", card.places);
         };
@@ -1019,8 +1020,13 @@ mod tests {
                 .live_in(&live),
         );
         live.publish(&old);
-        let key = pull_request(ADDRESS).unwrap();
-        let tip = LinkTip::new(key.clone(), ADDRESS, &old.label(&key), &old);
+        let key = addressed(ADDRESS).unwrap().0;
+        let tip = LinkTip::new(
+            key.clone(),
+            ADDRESS,
+            &old.label(&key, ReferenceKind::PullRequest),
+            &old,
+        );
         assert_eq!(tip.card().state, None);
         let stamp = tip.stamp();
         let new = Arc::new(

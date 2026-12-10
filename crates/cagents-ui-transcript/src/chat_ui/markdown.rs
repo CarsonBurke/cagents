@@ -1964,15 +1964,15 @@ impl SpanBuffer {
     }
 }
 
-/// A paragraph's pull request links, and its references to known pull
-/// requests, as their labels show them.
+/// A paragraph's pull request and issue links, and its references to known
+/// pull requests and issues, as their labels show them.
 ///
 /// A link whose text is its own address, which is how a bare address, an
 /// autolink and `[address](address)` all arrive, is shown by its pull
-/// request's glyph and label instead. A link with words of its own keeps
-/// them and gains the glyph before them, which says what it opens and in
-/// what state without rewording the author's sentence. A pull request
-/// address set in code is the author's literal text and stays as written.
+/// request's or issue's glyph and label instead. A link with words of its own
+/// keeps them and gains the glyph before them, which says what it opens and
+/// in what state without rewording the author's sentence. An address set in
+/// code is the author's literal text and stays as written.
 ///
 /// A reference such as `#20` in plain text, outside code and links, is shown
 /// by the same glyph and label, linked to the pull request, once the labels
@@ -2002,7 +2002,7 @@ fn labelled(
             && run
                 .link
                 .as_deref()
-                .and_then(pull_request_links::pull_request)
+                .and_then(pull_request_links::addressed)
                 .is_some())
             || (plain(run) && text[from..run.end].contains('#') && known_reference(from, run))
     });
@@ -2052,7 +2052,7 @@ fn labelled(
                 {
                     return None;
                 }
-                (pull_request_links::pull_request(destination)?, shown.len())
+                (pull_request_links::addressed(destination)?.0, shown.len())
             };
             pull_request_links::same(key, &other).then_some(length)
         };
@@ -2105,16 +2105,16 @@ fn labelled(
             .link
             .as_deref()
             .filter(|_| runs[index..=last].iter().any(|run| !run.attributes.code))
-            .and_then(pull_request_links::pull_request);
-        let Some(key) = key else {
+            .and_then(pull_request_links::addressed);
+        let Some((key, kind)) = key else {
             shown.push(&text[start..run.end], run);
             start = run.end;
             index += 1;
             continue;
         };
         let mut end = runs[last].end;
-        let destination = run.link.clone().expect("a pull request link");
-        let label = labels.label(&key);
+        let destination = run.link.clone().expect("a pull request or issue link");
+        let label = labels.label(&key, kind);
         if text[start..end].trim_end_matches('/') == destination.trim_end_matches('/') {
             let copy = match echoed(end, &key, run.attributes) {
                 Some(echo) => {

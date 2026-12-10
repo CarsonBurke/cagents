@@ -665,9 +665,41 @@ fn a_reference_the_chat_links_is_a_mention() {
 
 #[test]
 fn non_pull_request_urls_are_not_mentions() {
-    let text = "See https://github.com/o/r/issues/5, https://github.com/o/r/pull/new/feat \
-        and https://github.com/o/r/pulls.";
+    let text = "See https://github.com/o/r/issues/new, https://github.com/o/r/pull/new/feat, \
+        https://api.github.com/repos/o/r/issues/5 and https://github.com/o/r/pulls.";
     assert!(prose(text).is_empty());
+}
+
+/// An issue's address in prose is asked about as the issue, or the pull
+/// request, its number names, as a chat links it; a command's or a tool's
+/// is not, as nothing shows it.
+#[test]
+fn prose_names_issues_by_their_addresses() {
+    let issue = |owner: &str, name: &str, number| {
+        let Reference::PullRequest(key) = key(owner, name, number) else {
+            unreachable!()
+        };
+        Reference::Issue(key)
+    };
+    let text = "Filed [the crash](https://github.com/acme/tools/issues/41), see \
+        <https://github.com/Octo/Stats/issues/7#issuecomment-1> and \
+        https://github.com/acme/tools/pull/42.";
+    assert_eq!(
+        of(&prose(text)),
+        vec![
+            (key("acme", "tools", 42), Relation::Mentioned),
+            (issue("acme", "tools", 41), Relation::Mentioned),
+            (issue("octo", "stats", 7), Relation::Mentioned),
+        ]
+    );
+    assert!(
+        command(
+            "gh issue view https://github.com/acme/tools/issues/41",
+            "",
+            Some(true)
+        )
+        .is_empty()
+    );
 }
 
 #[test]

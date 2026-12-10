@@ -15417,7 +15417,7 @@ impl PullRequestSurfaces {
         [
             runtime
                 .pull_request_labels
-                .label(&key)
+                .label(&key, crate::ui_controls::ReferenceKind::PullRequest)
                 .glyph
                 .and_then(|glyph| match glyph {
                     crate::ui_controls::ReferenceState::PullRequest(state) => Some(state),
@@ -15530,7 +15530,7 @@ fn a_link_drops_a_state_only_an_old_daemon_read_gives() {
         .unwrap();
         chat_runtime(&window.app, window.card)
             .pull_request_labels
-            .label(&key)
+            .label(&key, crate::ui_controls::ReferenceKind::PullRequest)
             .glyph
     };
     assert_eq!(deliver(&list), None);

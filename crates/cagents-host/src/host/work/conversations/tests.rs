@@ -3989,3 +3989,68 @@ fn issues_named_by_number_are_read_with_the_pull_requests_and_listed_apart() {
             .is_empty()
     );
 }
+
+/// An issue's address in prose is read in the same batched request as a
+/// number, one per repository, and listed as the issue it names, or as the
+/// pull request GitHub says its number is. Until GitHub says, it is listed
+/// as neither, as a bare number is not.
+#[test]
+fn issues_named_by_address_are_read_in_batches_and_listed_as_what_they_are() {
+    let watched = watched(&[
+        (Reference::Issue(key("me", 902)), Relation::Mentioned, false),
+        (Reference::Issue(key("me", 20)), Relation::Mentioned, false),
+        (
+            Reference::Issue(key("octo", 903)),
+            Relation::Mentioned,
+            false,
+        ),
+    ]);
+    let conversation = TerminalId::new();
+    let facts = BTreeMap::from([(conversation, Some(Arc::new(facts("/w/app"))))]);
+    let work = Handle::idle(Weak::new());
+    work.conversations().watched.insert(conversation, watched);
+    let assembled = |work: &Handle| {
+        let state = work.conversations();
+        assemble(
+            &state.watched[&conversation],
+            facts[&conversation].as_deref(),
+            &state.observed,
+            &state.branches,
+            None,
+            &BTreeMap::new(),
+            &bases::Heads::default(),
+        )
+    };
+    let unread = assembled(&work);
+    assert!(unread.pull_requests.is_empty() && unread.issues.is_empty());
+
+    let lookups = work.conversations().due_lookups(&[conversation], &facts).0;
+    assert_eq!(lookups.len(), 3);
+    let forge = Arc::new(BatchForge::default());
+    let gh = GitHubService::new("gh", forge.clone());
+    polling::with_scope("conversation-issue-addresses-test", || {
+        work.run_lookups(&gh, lookups)
+    });
+    let commands = forge.0.lock().unwrap().clone();
+    assert_eq!(commands.len(), 2, "{commands:#?}");
+    assert!(
+        commands
+            .iter()
+            .all(|command| command.contains("issueOrPullRequest(number:"))
+    );
+
+    let list = assembled(&work);
+    assert_eq!(rows(&list), vec![(20, Relation::Mentioned, false, false)]);
+    let issues = list
+        .issues
+        .iter()
+        .map(|issue| (issue.repository.owner.as_str(), issue.number))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(issues, BTreeSet::from([("me", 902), ("octo", 903)]));
+    assert!(
+        work.conversations()
+            .due_lookups(&[conversation], &facts)
+            .0
+            .is_empty()
+    );
+}

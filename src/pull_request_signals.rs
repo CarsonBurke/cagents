@@ -20,6 +20,10 @@ pub use crate::work::Relation;
 pub enum Reference {
     /// A full URL, or `owner/repo#N`, or a number qualified by `--repo`.
     PullRequest(PullRequestKeyOrd),
+    /// An issue's address in prose. GitHub shares numbers between issues
+    /// and pull requests, so it names whichever the forge says that number
+    /// is, and, like [`Self::Number`], a pull request only once it says so.
+    Issue(PullRequestKeyOrd),
     /// `#N` or a bare number: the conversation's own repository, and only if
     /// the forge says it is a pull request rather than an issue.
     Number(u64),
@@ -310,6 +314,11 @@ pub fn prose(text: &str) -> Vec<Signal> {
     let mut signals = pull_request_urls(text)
         .into_iter()
         .map(|key| signal(key_reference(&key), Relation::Mentioned))
+        .chain(
+            issue_urls(text)
+                .into_iter()
+                .map(|key| signal(Reference::Issue((&key).into()), Relation::Mentioned)),
+        )
         .collect::<Vec<_>>();
     for line in outside_code(text) {
         hash_references(&line, &mut signals);
@@ -884,7 +893,26 @@ fn selector_reference(selector: &str, repository: Option<&GitHubRepoKey>) -> Opt
 /// without a trailing `/files`, query or fragment, and wrapped in Markdown,
 /// quotes or punctuation.
 pub fn pull_request_urls(text: &str) -> Vec<PullRequestKey> {
+    numbered_urls(text, "/pull/", PullRequestKey::from_url)
+}
+
+/// Issue URLs in free text, `https://HOST/OWNER/REPO/issues/N`, read as
+/// [`pull_request_urls`] reads a pull request's.
+pub fn issue_urls(text: &str) -> Vec<PullRequestKey> {
+    numbered_urls(text, "/issues/", PullRequestKey::from_issue_url)
+}
+
+/// The addresses in `text` whose path has `segment` before a number, as
+/// `parse` reads one.
+fn numbered_urls(
+    text: &str,
+    segment: &str,
+    parse: fn(&str) -> Result<PullRequestKey, String>,
+) -> Vec<PullRequestKey> {
     let mut keys = Vec::new();
+    if !text.contains(segment) {
+        return keys;
+    }
     let mut rest = text;
     while let Some(start) = rest.find("https://") {
         let candidate = &rest[start..];
@@ -897,16 +925,15 @@ pub fn pull_request_urls(text: &str) -> Vec<PullRequestKey> {
         rest = &candidate[end..];
         let url = url.split(['?', '#']).next().unwrap_or(url);
         let url = url.trim_end_matches(['.', ',', ';', ':', '!', '*']);
-        let Some(index) = url.find("/pull/") else {
+        let Some(index) = url.find(segment) else {
             continue;
         };
-        let after = &url[index + "/pull/".len()..];
+        let after = &url[index + segment.len()..];
         let number_len = after.bytes().take_while(u8::is_ascii_digit).count();
         if number_len == 0 {
             continue;
         }
-        let url = &url[..index + "/pull/".len() + number_len];
-        if let Ok(key) = PullRequestKey::from_url(url) {
+        if let Ok(key) = parse(&url[..index + segment.len() + number_len]) {
             keys.push(key);
         }
     }

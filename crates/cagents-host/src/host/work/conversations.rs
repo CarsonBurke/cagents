@@ -2282,7 +2282,7 @@ fn resolve_using<'a>(
         }
     };
     match reference {
-        Reference::PullRequest(key) => Resolved::Key(key.clone()),
+        Reference::PullRequest(key) | Reference::Issue(key) => Resolved::Key(key.clone()),
         Reference::Number(number) => match repository {
             Some(repository) => Resolved::Key(PullRequestKeyOrd {
                 repository: repository.into(),
@@ -2348,7 +2348,7 @@ fn numbered_elsewhere(
         .references
         .keys()
         .filter_map(|reference| match reference {
-            Reference::PullRequest(key)
+            Reference::PullRequest(key) | Reference::Issue(key)
                 if !same_repository(&key.repository, own)
                     && !observed.get(key).is_some_and(|read| {
                         read.missing
@@ -2514,14 +2514,15 @@ fn assemble(
                     return None;
                 }
             }
-            // A bare number is shown only once GitHub says it names a pull
-            // request; a URL or a branch names one already.
+            // A bare number, or an issue's address, is shown only once
+            // GitHub says it names a pull request; a pull request's address
+            // or a branch names one already.
             let named_by_number = watched.references.iter().any(|(reference, _)| {
                 matches!(
                     reference,
                     Reference::Number(number) | Reference::Bare { number, .. }
                         if *number == key.number
-                )
+                ) || matches!(reference, Reference::Issue(other) if *other == key)
             }) && !watched.references.iter().any(|(reference, _)| {
                 matches!(reference, Reference::PullRequest(other) if *other == key)
             });
