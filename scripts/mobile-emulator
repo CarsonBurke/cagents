@@ -180,19 +180,23 @@ stop_emulator() {
     rm -f "$state/supervisor.pid" "$state/ready" "$state/stopping" "$state/stop"
 }
 
-# A fixed clock, full battery, wifi and no notification icons in the status
-# bar. A System UI that restarts, as it can when the guest is busy, forgets it.
 # The run's disk is a copy of the AVD's, and the AVD may already hold the
 # app from a run that wrote to it, along with whichever computer and host
 # keys it knew. Each session starts without it, so the app first opens as on
-# a new phone rather than alarming at another run's host key.
+# a new phone rather than alarming at another run's host key. It's done once
+# a session: a later start keeps what was installed since.
 forget_app() {
-    local package
-    for package in $(device shell pm list packages dev.cagents.mobile | tr -d '\r' | sed -n 's/^package://p'); do
-        device uninstall "$package" >/dev/null
+    [ ! -e "$state/forgot-app" ] || return 0
+    local packages package
+    packages=$(device shell pm list packages dev.cagents.mobile) || die "couldn't list the emulator's packages"
+    for package in $(printf '%s\n' "$packages" | tr -d '\r' | sed -n 's/^package://p'); do
+        device uninstall "$package" >/dev/null || die "couldn't uninstall $package left on the AVD's disk"
     done
+    touch "$state/forgot-app"
 }
 
+# A fixed clock, full battery, wifi and no notification icons in the status
+# bar. A System UI that restarts, as it can when the guest is busy, forgets it.
 demo_mode() {
     device shell settings put global sysui_demo_allowed 1
     local entry
@@ -319,7 +323,8 @@ start)
         load_ports
         echo "the emulator for $owner already runs on $serial"
     else
-        rm -f "$state/supervisor.pid" "$state/ready" "$state/stopping" "$state/stop" "$state/ended"
+        rm -f "$state/supervisor.pid" "$state/ready" "$state/stopping" "$state/stop" "$state/ended" \
+            "$state/forgot-app"
         deadline=$((SECONDS + wait_lock))
         waited=
         while :; do
