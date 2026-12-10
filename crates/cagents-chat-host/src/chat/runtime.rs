@@ -2938,22 +2938,41 @@ impl LocalHandle {
             *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
             return Err(error);
         }
-        {
+        let parked_generation = {
             let mut retained = self
                 .0
                 .retained_native
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(holder) = retained.as_mut() {
+                let parked = holder.codex_park_pending()
+                    && self.0.detached_work.holder() == DetachedWork::Spare;
                 self.0.detached_work.close_holder(
                     holder,
                     self.0.retain_cleanup_receipt.load(Ordering::Acquire),
                     None,
                 )?;
                 retained.take();
+                let generation = parked.then(|| {
+                    // The actor has already exited. Publish its parked
+                    // presentation once the retained receipt proves teardown.
+                    self.0
+                        .failure
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take();
+                    let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.native_continuity = super::NativeContinuity::ReconnectOnly;
+                    state.provider_parked = true;
+                    state.generation += 1;
+                    state.generation
+                });
                 self.0.completed.store(true, Ordering::Release);
+                generation
+            } else {
+                None
             }
-        }
+        };
         if !preserving && self.0.native_installed.load(Ordering::Acquire) {
             let mut detached = self
                 .0
@@ -2966,6 +2985,13 @@ impl LocalHandle {
                     self.0.detached_work.holder(),
                 )?;
                 detached.take();
+            }
+        }
+        if let Some(generation) = parked_generation {
+            drop(worker);
+            (self.0.notify)(Update::Observed { generation });
+            if self.0.visible.load(Ordering::Acquire) {
+                (self.0.notify)(Update::Presentation);
             }
         }
         if self.is_completed() {

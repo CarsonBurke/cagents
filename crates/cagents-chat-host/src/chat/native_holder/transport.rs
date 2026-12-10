@@ -254,6 +254,9 @@ pub struct Holder {
     directory_pin: bool,
     /// Whether the holder accepts `ReleaseSparing`.
     sparing_release: bool,
+    /// A timed release follows this owner through teardown retries, even
+    /// when its caller no longer has the actor's original request.
+    pending_codex_park: Option<super::CodexParkedProof>,
     #[cfg(target_os = "linux")]
     legacy_repls: Vec<crate::pinned_process::PinnedProcess>,
     control_peer: Process,
@@ -287,6 +290,10 @@ impl Holder {
         {
             false
         }
+    }
+
+    pub(in crate::chat) fn codex_park_pending(&self) -> bool {
+        self.pending_codex_park.is_some()
     }
 
     #[cfg(target_os = "linux")]
@@ -601,10 +608,22 @@ impl Holder {
         detached: DetachedWork,
         parked: Option<&super::CodexParkedProof>,
     ) -> Result<(), String> {
-        if parked.is_some() && (detached != DetachedWork::Spare || !self.can_park_codex_on_idle()) {
-            return Err("The native Codex holder cannot prove a timed idle release".into());
+        if let Some(parked) = parked {
+            if let Some(pending) = &self.pending_codex_park {
+                if pending != parked {
+                    return Err("The timed Codex release already has different settings".into());
+                }
+            } else if detached == DetachedWork::Spare && self.can_park_codex_on_idle() {
+                self.pending_codex_park = Some(parked.clone());
+            } else {
+                return Err("The native Codex holder cannot prove a timed idle release".into());
+            }
         }
-        let retain = retain || parked.is_some();
+        let pending_park = self.pending_codex_park.clone();
+        let parked = pending_park
+            .as_ref()
+            .filter(|_| detached == DetachedWork::Spare);
+        let retain = retain || pending_park.is_some();
         #[cfg(target_os = "macos")]
         if self.releasing_update {
             return self.close_for_update();
@@ -618,6 +637,34 @@ impl Holder {
         }
         if self.control_poisoned {
             self.control.take();
+        }
+        if self.control.is_none()
+            && let Some(parked) = parked
+        {
+            let new = adopt_for_close(
+                &self.identity.record,
+                &self.identity.source,
+                &self.identity.proof,
+            );
+            match new {
+                Ok(mut new) => {
+                    new.pending_codex_park = self.pending_codex_park.take();
+                    self.release_on_drop = false;
+                    *self = new;
+                }
+                Err(error) => {
+                    // Release can settle while the new control connection
+                    // is trying to reach the original holder.
+                    if self
+                        .identity
+                        .release_receipt(true, detached, Some(parked))?
+                    {
+                        self.release_on_drop = false;
+                        return Ok(());
+                    }
+                    return Err(error);
+                }
+            }
         }
         let Some(control) = self.control.as_ref() else {
             self.identity.close_with(retain, detached)?;
@@ -699,6 +746,12 @@ impl Holder {
         // A holder that exited with its provider closes its control connection
         // without answering, and never will. If it wrote its receipt first,
         // that receipt settles the close as a reply would have.
+        if parked.is_some() {
+            // A partial frame cannot be continued after retry. The next
+            // attempt can read the original receipt or adopt the exact holder.
+            self.control.take();
+            self.release_on_drop = false;
+        }
         if !self.identity.release_receipt(retain, detached, parked)? {
             if parked.is_some() {
                 return Err(unanswered);
@@ -754,7 +807,12 @@ impl Holder {
 impl Drop for Holder {
     fn drop(&mut self) {
         if self.release_on_drop {
-            let _ = self.close();
+            let detached = if self.codex_park_pending() {
+                DetachedWork::Spare
+            } else {
+                DetachedWork::Stop
+            };
+            let _ = self.close_inner(false, detached);
         }
     }
 }
@@ -975,6 +1033,7 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
             durable: false,
             directory_pin: capabilities.directory_pin,
             sparing_release: capabilities.sparing_release,
+            pending_codex_park: None,
             #[cfg(target_os = "linux")]
             legacy_repls: Vec::new(),
             // The holder has already answered on its end.
@@ -1174,6 +1233,7 @@ fn adopt_with_history(
                     durable: true,
                     directory_pin: capabilities.directory_pin,
                     sparing_release: capabilities.sparing_release,
+                    pending_codex_park: None,
                     #[cfg(target_os = "linux")]
                     legacy_repls: Vec::new(),
                     control_peer: record.holder.clone(),
@@ -1629,6 +1689,10 @@ impl Residence {
                 Request::ReleaseSparingScoped => Some(DetachedWork::Spare),
                 _ => None,
             };
+            // After we accepted a timed park, any sparing request continues
+            // its original cleanup policy and exact persisted settings.
+            let retrying_park =
+                self.codex_parked.is_some() && detached == Some(DetachedWork::Spare);
             let response = if prepared || detached.is_some() {
                 let result = (|| {
                     #[cfg(target_os = "linux")]
@@ -1639,6 +1703,10 @@ impl Residence {
                             && self.recovery.source.owns_codex_listener()
                             && self.recovery.source.terminal.is_none()
                             && self.recovery.paired_holder.is_none()
+                            && self
+                                .codex_parked
+                                .as_ref()
+                                .is_none_or(|pending| pending == proof)
                             && proof.names_thread(self.recovery.confirmed_thread.as_deref()))
                     {
                         return Err("Timed release does not match the confirmed Codex owner".into());
@@ -1649,7 +1717,7 @@ impl Residence {
                     } else {
                         ReleaseScope::Ordinary
                     })?;
-                    if let Some(detached) = detached {
+                    if let Some(detached) = detached.filter(|_| !retrying_park) {
                         // A server its launcher started is the provider's own.
                         let server: Vec<Process> =
                             self.recovery.server_process.iter().cloned().collect();
@@ -1668,7 +1736,7 @@ impl Residence {
                         }
                     }
                     #[cfg(target_os = "linux")]
-                    {
+                    if !retrying_park {
                         self.codex_parked = parked.cloned();
                     }
                     self.release()
@@ -4586,6 +4654,7 @@ exec /bin/sleep 60
             // The holder must persist the settings without a daemon reading
             // the reply or writing to the receipt.
             drop(control);
+            holder.pending_codex_park = Some(parked.clone());
             holder.release_on_drop = false;
         } else {
             assert!(
@@ -4603,6 +4672,12 @@ exec /bin/sleep 60
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(server.reaped());
+        if capable {
+            // Runtime teardown retries with the usual flags after the actor
+            // has gone. The retained exact owner must keep the timed receipt.
+            holder.close_inner(false, DetachedWork::Spare).unwrap();
+            holder.close_inner(false, DetachedWork::Spare).unwrap();
+        }
         assert!(
             super::super::closed_source(&source, &proof)
                 .unwrap()
