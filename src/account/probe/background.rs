@@ -3,10 +3,12 @@
 use std::{
     collections::BTreeSet,
     io,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
 use super::*;
+
+const SPAWN_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
 tokio::task_local! {
     static PROCESSES: Processes;
@@ -74,15 +76,13 @@ struct RefreshState {
     active: Option<Processes>,
 }
 
-struct Active<'a> {
-    owner: &'a BackgroundProbes,
+struct Active {
     processes: Processes,
 }
 
-impl Drop for Active<'_> {
+impl Drop for Active {
     fn drop(&mut self) {
         self.processes.close();
-        self.owner.lock().active = None;
     }
 }
 
@@ -91,17 +91,19 @@ impl BackgroundProbes {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
-    fn start(&self) -> Option<Active<'_>> {
+    fn start(&self) -> Option<Active> {
         let mut state = self.lock();
-        if state.closed || state.active.is_some() {
+        if state.closed
+            || state
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.is_finished())
+        {
             return None;
         }
         let processes = Processes::default();
         state.active = Some(processes.clone());
-        Some(Active {
-            owner: self,
-            processes,
-        })
+        Some(Active { processes })
     }
 
     /// Take one opportunistic reading. The daemon supplies a dedicated runtime
@@ -148,13 +150,17 @@ impl BackgroundProbes {
             .await
     }
 
-    /// Close admission, waiting for an in-progress spawn to register before
-    /// signaling its group. The group owner still reaps the leader.
+    /// Close admission and signal existing groups. An unfinished spawn gets
+    /// a short grace period to kill its group before the daemon can exit.
     pub fn shutdown(&self) {
-        let mut state = self.lock();
-        state.closed = true;
-        if let Some(processes) = &state.active {
+        let processes = {
+            let mut state = self.lock();
+            state.closed = true;
+            state.active.clone()
+        };
+        if let Some(processes) = processes {
             processes.close();
+            processes.wait_for_spawns();
         }
     }
 
@@ -187,7 +193,10 @@ async fn wait_for_routing(cache: &Cache, key: &Arc<str>) {
 #[derive(Default)]
 struct State {
     closed: bool,
+    spawning: usize,
     groups: BTreeSet<i32>,
+    #[cfg(test)]
+    before_spawn: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     after_spawn: Option<AfterSpawn>,
 }
@@ -195,54 +204,95 @@ struct State {
 #[cfg(test)]
 type AfterSpawn = Box<dyn FnOnce(&mut Child) + Send>;
 
+#[derive(Default)]
+struct Registry {
+    state: Mutex<State>,
+    spawn_finished: Condvar,
+}
+
 #[derive(Clone, Default)]
-pub(super) struct Processes(Arc<Mutex<State>>);
+pub(super) struct Processes(Arc<Registry>);
 
 impl Processes {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(|error| error.into_inner())
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn is_finished(&self) -> bool {
+        let state = self.lock();
+        state.closed && state.spawning == 0
     }
 
     fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
-        for &id in &state.groups {
+        // Keep the lock until after signaling so the owners cannot reap
+        // their leaders and release the group IDs in the meantime.
+        for id in std::mem::take(&mut state.groups) {
             kill_group(id);
         }
     }
 
+    fn wait_for_spawns(&self) {
+        drop(
+            self.0
+                .spawn_finished
+                .wait_timeout_while(self.lock(), SPAWN_SHUTDOWN_WAIT, |state| state.spawning > 0),
+        );
+    }
+
     pub(super) fn spawn(&self, command: &mut Command) -> io::Result<Child> {
-        // Shutdown must either refuse this spawn or see its entire group.
         let mut state = self.lock();
         if state.closed {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        let child = command.spawn()?;
+        state.spawning += 1;
         #[cfg(test)]
-        let child = {
-            let mut child = child;
-            if let Some(hook) = state.after_spawn.take() {
+        let (before_spawn, after_spawn) = (state.before_spawn.take(), state.after_spawn.take());
+        drop(state);
+
+        #[cfg(test)]
+        if let Some(hook) = before_spawn {
+            hook();
+        }
+        let spawned = command.spawn();
+        #[cfg(test)]
+        let spawned = spawned.map(|mut child| {
+            if let Some(hook) = after_spawn {
                 hook(&mut child);
             }
             child
-        };
-        if let Some(id) = child.id().and_then(|id| i32::try_from(id).ok()) {
-            state.groups.insert(id);
+        });
+
+        let mut state = self.lock();
+        state.spawning -= 1;
+        self.0.spawn_finished.notify_all();
+        let child = spawned?;
+        let id = child.id().and_then(|id| i32::try_from(id).ok());
+        if state.closed {
+            if let Some(id) = id {
+                kill_group(id);
+            }
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
+        state.groups.extend(id);
         Ok(child)
     }
 
     pub(super) fn kill(&self, id: i32) {
         let mut state = self.lock();
-        kill_group(id);
-        state.groups.remove(&id);
+        if state.groups.remove(&id) {
+            kill_group(id);
+        }
     }
 }
 
 pub(super) fn current(command: &mut Command) -> Option<Processes> {
     let processes = PROCESSES.try_with(Clone::clone).ok()?;
-    #[cfg(not(target_os = "linux"))]
-    let _ = command;
+    command.process_group(0).kill_on_drop(true);
     #[cfg(target_os = "linux")]
     {
         // SAFETY: only async-signal-safe libc calls run between fork and exec.
@@ -267,20 +317,18 @@ pub(super) fn current(command: &mut Command) -> Option<Processes> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::{fs::PermissionsExt, process::ExitStatusExt};
+    use std::os::unix::fs::PermissionsExt;
 
     fn waiting_command() -> Command {
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", "/bin/sleep 30 & printf 'ready\n'; wait"])
-            .process_group(0)
-            .kill_on_drop(true)
             .stdout(Stdio::piped());
         command
     }
 
     #[tokio::test]
-    async fn daemon_shutdown_waits_for_spawn_registration_and_kills_the_group() {
+    async fn a_spawn_returning_during_shutdown_kills_the_group() {
         let probes = BackgroundProbes::default();
         let active = probes.start().unwrap();
         let (spawned, stdout) = tokio::sync::oneshot::channel();
@@ -312,10 +360,14 @@ mod tests {
             let probes = probes.clone();
             move || probes.shutdown()
         });
-        // Only shutdown takes this lock while spawn is paused. It holds
-        // the lock until it can close the process registry.
         tokio::time::timeout(Duration::from_secs(5), async {
-            while probes.state.try_lock().is_ok() {
+            while !active
+                .processes
+                .0
+                .state
+                .try_lock()
+                .is_ok_and(|state| state.closed)
+            {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
@@ -323,7 +375,7 @@ mod tests {
         .expect("shutdown reached the paused spawn");
         resume.send(()).unwrap();
         shutdown.await.unwrap();
-        let mut group = spawning.await.unwrap().unwrap();
+        assert!(spawning.await.unwrap().is_err());
         line.clear();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
@@ -333,15 +385,6 @@ mod tests {
             0,
             "a descendant retained the provider's pipe after shutdown"
         );
-        group.kill();
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), group.wait())
-                .await
-                .expect("the provider stopped")
-                .unwrap()
-                .signal(),
-            Some(libc::SIGKILL)
-        );
         assert!(
             PROCESSES
                 .scope(active.processes.clone(), Group::spawn(waiting_command()))
@@ -350,6 +393,43 @@ mod tests {
         );
         drop(active);
         assert!(probes.start().is_none());
+    }
+
+    #[tokio::test]
+    async fn daemon_shutdown_is_bounded_while_spawn_is_stuck() {
+        let probes = BackgroundProbes::default();
+        let active = probes.start().unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        active.processes.lock().before_spawn = Some(Box::new(move || {
+            let _ = entered.send(());
+            let _ = paused.recv();
+        }));
+        let spawning = tokio::spawn(
+            PROCESSES.scope(active.processes.clone(), Group::spawn(waiting_command())),
+        );
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let shutdown = tokio::task::spawn_blocking({
+            let probes = probes.clone();
+            move || {
+                // A timed-out probe still owns its unfinished spawn.
+                drop(active);
+                assert!(probes.start().is_none());
+                probes.shutdown();
+            }
+        });
+        tokio::time::timeout(SPAWN_SHUTDOWN_WAIT + Duration::from_secs(2), shutdown)
+            .await
+            .expect("shutdown must finish while spawn is still blocked")
+            .unwrap();
+        assert!(probes.is_closed());
+
+        resume.send(()).unwrap();
+        assert!(spawning.await.unwrap().is_err());
     }
 
     #[test]
