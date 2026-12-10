@@ -173,21 +173,21 @@ impl UniformRows {
             if index < count {
                 let (key, element) = row(index);
                 children.push((RowKey::Row(key), element));
-                sources.push(Some(index));
+                sources.push(Some((index, key)));
             }
             next = index + 1;
         }
 
-        let positions: Rc<[_]> = sources.into();
-        let focus_positions = Rc::clone(&positions);
+        let accessible_rows: super::keyed_list::ListRows = sources.into();
+        let focus_rows = Rc::clone(&accessible_rows);
         super::keyed_list::vertical_observed(
             children,
             self.gap,
             self.column_padding(),
             Some(Box::new(move |child| {
-                on_focus(child.and_then(|index| focus_positions[index]))
+                on_focus(child.and_then(|index| focus_rows[index].map(|(position, _)| position)))
             })),
-            Some((count, positions)),
+            Some((count, accessible_rows)),
         )
     }
 
@@ -387,6 +387,95 @@ mod tests {
             assert_eq!(next.root(), first.root());
             assert_eq!(next.children(), first.children());
         }
+    }
+
+    #[test]
+    fn keyed_list_items_keep_their_accessible_ids_when_reload_shifts_rows() {
+        use cosmic::iced::{
+            Size,
+            advanced::{Layout, layout, widget::Tree},
+            mouse,
+        };
+        use iced_accessibility::accesskit::{NodeId, Role};
+
+        let column = |files: &[(u8, &'static str)], built| {
+            ROWS.keyed_column(
+                built,
+                files.len(),
+                [],
+                |index| {
+                    let (key, name) = files[index];
+                    (
+                        [key; 32],
+                        widget::button::text(name).name(name).on_press(name).into(),
+                    )
+                },
+                |_| {},
+            )
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let snapshot = |element: &mut Element<'_, &'static str>, tree: &mut Tree| {
+            let node = element.as_widget_mut().layout(
+                tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(300.0, f32::INFINITY)),
+            );
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), tree, mouse::Cursor::Unavailable)
+        };
+        let rows = |snapshot: iced_accessibility::A11yTree| {
+            let node = |id| {
+                snapshot
+                    .children()
+                    .iter()
+                    .find(|node| NodeId::from(node.id().clone()) == id)
+                    .unwrap()
+                    .node()
+            };
+            snapshot.root()[0]
+                .node()
+                .children()
+                .iter()
+                .map(|&id| {
+                    let item = node(id);
+                    assert_eq!(item.role(), Role::ListItem);
+                    let [button] = item.children() else {
+                        panic!("expected the row button");
+                    };
+                    (
+                        node(*button).label().unwrap().to_owned(),
+                        (id, *button, item.position_in_set().unwrap()),
+                    )
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+
+        let files = [(1, "a"), (2, "b"), (3, "c"), (3, "d"), (4, "e")];
+        let mut before = column(&files, 1..4);
+        let mut tree = Tree::new(before.as_widget());
+        let before = rows(snapshot(&mut before, &mut tree));
+        assert_ne!(before["c"].0, before["d"].0, "equal keys need distinct IDs");
+
+        let mut reloaded = files.to_vec();
+        reloaded.insert(1, (5, "aa"));
+        let mut after = column(&reloaded, 1..5);
+        tree.diff(after.as_widget_mut());
+        let after = rows(snapshot(&mut after, &mut tree));
+
+        for (name, position) in [("b", 1), ("c", 2), ("d", 3)] {
+            let (item, button, old_position) = before[name];
+            assert_eq!(old_position, position);
+            assert_eq!(
+                after[name],
+                (item, button, position + 1),
+                "the accessible button and ListItem must move together for {name}"
+            );
+        }
+        assert!(
+            before.values().all(|(id, _, _)| *id != after["aa"].0),
+            "the inserted row needs its own accessible identity"
+        );
     }
 
     #[test]

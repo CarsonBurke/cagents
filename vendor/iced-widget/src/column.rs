@@ -43,13 +43,34 @@ pub struct Column<'a, Message, Theme = crate::Theme, Renderer = crate::Renderer>
     clip: bool,
     children: Vec<Element<'a, Message, Theme, Renderer>>,
     #[cfg(feature = "a11y")]
-    accessible_list: Option<(usize, std::rc::Rc<[Option<usize>]>)>,
+    accessible_list: Option<AccessibleList>,
+}
+
+#[cfg(feature = "a11y")]
+struct AccessibleList {
+    count: usize,
+    rows: AccessibleListRows,
+}
+
+#[cfg(feature = "a11y")]
+enum AccessibleListRows {
+    Positional(std::rc::Rc<[Option<usize>]>),
+    Keyed(std::rc::Rc<[Option<(usize, [u8; 32])>]>),
+}
+
+#[cfg(feature = "a11y")]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AccessibleRowKey {
+    Position(usize),
+    Item([u8; 32], usize),
 }
 
 #[cfg(feature = "a11y")]
 struct AccessibleListState {
     id: crate::core::widget::Id,
-    rows: std::cell::RefCell<std::collections::HashMap<usize, crate::core::widget::Id>>,
+    rows: std::cell::RefCell<
+        std::collections::HashMap<AccessibleRowKey, crate::core::widget::Id>,
+    >,
 }
 
 impl<'a, Message, Theme, Renderer> Column<'a, Message, Theme, Renderer>
@@ -156,7 +177,28 @@ where
     ) -> Self {
         let positions = positions.into();
         assert_eq!(positions.len(), self.children.len());
-        self.accessible_list = Some((count, positions));
+        self.accessible_list = Some(AccessibleList {
+            count,
+            rows: AccessibleListRows::Positional(positions),
+        });
+        self
+    }
+
+    /// Exposes a virtualized list with accessibility IDs that follow mounted
+    /// items by key. Supply a zero-based position and key for each row and
+    /// use `None` for spacers. Equal keys are matched in child order.
+    #[cfg(feature = "a11y")]
+    pub fn a11y_keyed_virtual_list(
+        mut self,
+        count: usize,
+        rows: impl Into<std::rc::Rc<[Option<(usize, [u8; 32])>]>>,
+    ) -> Self {
+        let rows = rows.into();
+        assert_eq!(rows.len(), self.children.len());
+        self.accessible_list = Some(AccessibleList {
+            count,
+            rows: AccessibleListRows::Keyed(rows),
+        });
         self
     }
 
@@ -452,7 +494,7 @@ where
                     child_layout.with_virtual_offset(layout.virtual_offset());
                 (child.as_widget(), child_layout, state)
             });
-        let Some((count, positions)) = &self.accessible_list else {
+        let Some(AccessibleList { count, rows }) = &self.accessible_list else {
             return A11yTree::join(children.map(|(child, layout, state)| {
                 child.a11y_nodes(layout, state, cursor)
             }));
@@ -460,19 +502,35 @@ where
 
         let list = state.state.downcast_ref::<AccessibleListState>();
         let mut previous = list.rows.borrow_mut();
-        let mut mounted = std::collections::HashMap::with_capacity(positions.len());
+        let mut mounted =
+            std::collections::HashMap::with_capacity(self.children.len());
+        let mut occurrences = std::collections::HashMap::new();
         let bounds = |layout: Layout<'_>| {
             let Rectangle { x, y, width, height } =
                 layout.bounds() - layout.virtual_offset();
             Rect::new(x.into(), y.into(), (x + width).into(), (y + height).into())
         };
-        let items = A11yTree::join(children.zip(positions.iter()).filter_map(
-            |((child, layout, state), &position)| {
-                let position = position?;
+        let items = A11yTree::join(children.enumerate().filter_map(
+            |(index, (child, layout, state))| {
+                let (position, key) = match rows {
+                    AccessibleListRows::Positional(positions) => {
+                        let position =
+                            positions.get(index).copied().flatten()?;
+                        (position, AccessibleRowKey::Position(position))
+                    }
+                    AccessibleListRows::Keyed(rows) => {
+                        let (position, key) =
+                            rows.get(index).copied().flatten()?;
+                        let occurrence = occurrences.entry(key).or_insert(0);
+                        let identity = AccessibleRowKey::Item(key, *occurrence);
+                        *occurrence += 1;
+                        (position, identity)
+                    }
+                };
                 let id = previous
-                    .remove(&position)
+                    .remove(&key)
                     .unwrap_or_else(crate::core::widget::Id::unique);
-                mounted.insert(position, id.clone());
+                mounted.insert(key, id.clone());
                 let mut item = Node::new(Role::ListItem);
                 item.set_bounds(bounds(layout));
                 item.set_position_in_set(position);
