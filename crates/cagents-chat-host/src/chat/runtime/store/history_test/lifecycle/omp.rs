@@ -189,6 +189,12 @@ fn legacy_omp_model_invocations_keep_the_terminal_and_idle_fallback() {
 
 #[test]
 fn legacy_omp_stop_interrupts_a_yielded_run_and_admits_the_next_prompt() {
+    for (late_ack, stop_during_loop) in [(false, false), (true, false), (false, true)] {
+        assert_legacy_stop_releases_the_run(late_ack, stop_during_loop);
+    }
+}
+
+fn assert_legacy_stop_releases_the_run(late_ack: bool, stop_during_loop: bool) {
     let directory = tempfile::tempdir().unwrap();
     let mut live = Replay::new(Provider::Omp, directory.path(), None);
     let first_page = open(&mut live);
@@ -198,12 +204,30 @@ fn legacy_omp_stop_interrupts_a_yielded_run_and_admits_the_next_prompt() {
     let writes = live.start_run(run, FIRST_PROMPT);
     let prompt = request(&writes, "type", "prompt");
     let key = format!("omp-request:{}", prompt["id"].as_str().unwrap());
-    assert!(live.receive(reply(prompt, json!({}))).is_empty());
+    let accepted = reply(prompt, json!({}));
+    if !late_ack {
+        assert!(live.receive(accepted.clone()).is_empty());
+    }
     assert!(live.receive(json!({"type": "agent_start"})).is_empty());
-    assert!(
-        live.receive(json!({"type": "agent_end", "isTerminal": false, "messages": []}))
-            .is_empty()
-    );
+    if late_ack {
+        assert!(live.receive(accepted).is_empty());
+    }
+    let pause = |live: &mut Replay| {
+        let step = live
+            .adapter
+            .receive(json!({"type": "agent_end", "isTerminal": false, "messages": []}))
+            .unwrap();
+        if late_ack {
+            assert!(!step.events.contains(&Event::Execution {
+                run,
+                event: ProviderEvent::Scope,
+            }));
+        }
+        assert!(live.apply(step).is_empty());
+    };
+    if !stop_during_loop {
+        pause(&mut live);
+    }
 
     let refresh = live.adapter.command(Command::Refresh).unwrap();
     let reads = live.apply(refresh);
@@ -211,6 +235,9 @@ fn legacy_omp_stop_interrupts_a_yielded_run_and_admits_the_next_prompt() {
     let interrupt = live.adapter.command(Command::Interrupt).unwrap();
     let writes = live.apply(interrupt);
     let abort = request(&writes, "type", "abort");
+    if stop_during_loop {
+        pause(&mut live);
+    }
     let ack = reply(abort, json!({}));
     let checks = live.receive(ack.clone());
     let probe = request(&checks, "type", "get_state");
@@ -218,7 +245,10 @@ fn legacy_omp_stop_interrupts_a_yielded_run_and_admits_the_next_prompt() {
     assert!(live.stored.busy);
     assert!(live.stored.completions.is_empty());
 
-    assert!(live.receive(idle(probe)).is_empty());
+    let mut stopped = idle(probe);
+    // OMP can leave its separate follow-up queue parked after Stop.
+    stopped["data"]["queuedMessageCount"] = 1.into();
+    assert!(live.receive(stopped).is_empty());
     assert!(!live.stored.busy);
     assert_eq!(
         live.execution.as_slice(),
