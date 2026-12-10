@@ -67,12 +67,15 @@ CAGENTS_EVIDENCE_TASK. DIR's name, at most 18 letters, digits, dots, hyphens
 or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
 
   pair --before SOURCE --after SOURCE --steps FILE [--integrated | --cef] [START OPTIONS]
-                  The whole comparison in one command: build both sides, then
-                  for each side start a session, run FILE, stop it, and bring
-                  back its shots. FILE is a Bash script that runs on HOST with
-                  SIDE set and `evidence` standing for native-evidence there,
-                  as in `evidence drive click 'Open repository'`, `evidence
-                  shot channel-prs`. A session that FILE leaves running is
+                  The whole comparison in one command: for each side, build
+                  it, start a session, run FILE, stop it, and bring back its
+                  shots. The after side goes first, so FILE failing there ends
+                  the pair before the before side is built or run; with
+                  --keep-state the before side goes first. FILE must parse
+                  before anything is built. It is a Bash script that runs on
+                  HOST with SIDE set and `evidence` standing for
+                  native-evidence there, as in `evidence drive click 'Open
+                  repository'`, `evidence shot channel-prs`. A session that FILE leaves running is
                   stopped. A revision baseline may use a nearby sentinel build
                   and stays pinned for retries. START OPTIONS, such as --width PX, --portal gtk or
                   --codex tool-rows, --ui-scoped-fixture or --codex-executable /host/path/codex,
@@ -679,7 +682,8 @@ build_source() {
     local side=$1 source=$2 checkout
     shift 2
     local -a build_options=("$@")
-    tool_commit=$(snapshot "$tool_source")
+    # A pair snapshots the tool once, so both sides run the same one.
+    tool_commit=${pair_tool_commit:-$(snapshot "$tool_source")}
     # Take the task's name on the host, or be refused, before anything is
     # sent there; and not while a session runs from what would be rewritten.
     local running=0 prebuilt=false answer
@@ -899,6 +903,9 @@ cmd_pair() {
         pin=true
     fi
     local before_checkout=$source_checkout before_head=$source_head before_commit=$source_commit
+    # The tool as the pair started, even if its checkout changes meanwhile.
+    local pair_tool_commit
+    pair_tool_commit=$(snapshot "$tool_source")
     # The after side, the change under review, runs first, so steps that
     # fail on it end the pair before the before side is built or takes a
     # native slot. A state kept for the next session goes from before to after.

@@ -3362,7 +3362,9 @@ it builds the side, starts a session, runs the steps file on the host with
 session even when a step fails, and brings back the shots. The after side
 runs first, so steps that fail on the change under review end the pair
 before the before side is built or waits for a native slot; fix the steps and
-run the same `pair` again, which reuses the after build. With `--keep-state`,
+run the same `pair` again, which reuses the after build but starts a new
+after session. A before side that then fails to build has cost that after
+session too. With `--keep-state`,
 which carries the fixture's state from one session to the next, the before
 side runs first.
 
