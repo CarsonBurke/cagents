@@ -17,7 +17,7 @@ fn create(tracker: &mut Tracker, call: &str, cron: &str, recurring: bool, result
         CREATE,
         &json!({"cron": cron, "prompt": "Reply with the word TICK only.", "recurring": recurring}),
     );
-    tracker.result(call, false, &result, "", now);
+    tracker.result(call, false, &result, "", now, None);
 }
 
 fn every_minute(tracker: &mut Tracker) {
@@ -113,7 +113,7 @@ fn a_deleted_job_and_a_failed_call_leave_the_schedule_as_it_was() {
     every_minute(&mut tracker);
     tracker.take_change();
     tracker.call("toolu_failed", DELETE, &json!({"id": "8dfac2d3"}));
-    tracker.result("toolu_failed", true, &Value::Null, "", NOW);
+    tracker.result("toolu_failed", true, &Value::Null, "", NOW, None);
     assert_eq!(tracker.take_change(), None);
     tracker.call("toolu_delete", DELETE, &json!({"id": "8dfac2d3"}));
     tracker.result(
@@ -122,6 +122,7 @@ fn a_deleted_job_and_a_failed_call_leave_the_schedule_as_it_was() {
         &json!({"id": "8dfac2d3"}),
         "",
         NOW + MINUTE,
+        None,
     );
     assert!(tracker.take_change().unwrap().is_empty());
 }
@@ -159,6 +160,7 @@ fn a_job_is_known_from_its_results_text() {
         "Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to \
          disk, dies when Claude exits). Auto-expires after 7 days.",
         NOW,
+        None,
     );
     let schedule = tracker.take_change().unwrap();
     assert_eq!(schedule.jobs[0].id, "4cdd16d5");
@@ -192,6 +194,7 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
         ]}),
         "",
         NOW + 2 * MINUTE + 30_000,
+        None,
     );
     let schedule = tracker.take_change().unwrap();
     assert_eq!(schedule.jobs.len(), 2);
@@ -211,6 +214,7 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
         &json!({"id": "8dfac2d3"}),
         "",
         NOW + 3 * MINUTE,
+        None,
     );
     fire(
         &mut tracker,
@@ -230,6 +234,7 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
         &json!({"jobs": []}),
         "",
         NOW + 16 * MINUTE,
+        None,
     );
     assert!(tracker.take_change().unwrap().is_empty());
 }
@@ -250,6 +255,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         &json!({"scheduledFor": at, "clampedDelaySeconds": 60, "wasClamped": false}),
         "",
         NOW + 30_000,
+        None,
     );
     let wakeup = tracker.take_change().unwrap().wakeup.unwrap();
     assert_eq!((wakeup.at, wakeup.reason.as_str()), (at, "check build"));
@@ -273,7 +279,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         WAKEUP,
         &json!({"delaySeconds": 600, "reason": "r", "prompt": "<<autonomous-loop-dynamic>>"}),
     );
-    tracker.result("toolu_again", false, &json!({}), "", at + MINUTE);
+    tracker.result("toolu_again", false, &json!({}), "", at + MINUTE, None);
     assert_eq!(
         tracker.take_change().unwrap().wakeup.unwrap().at,
         at + MINUTE + 600_000
@@ -285,6 +291,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         &json!({"stopped": true, "cancelledWakeups": 1}),
         "",
         at + 2 * MINUTE,
+        None,
     );
     assert!(tracker.take_change().unwrap().is_empty());
 }
@@ -389,12 +396,21 @@ fn a_resume_publishes_only_its_own_unexpired_durable_jobs_before_the_next_prompt
     adapter.schedule.result(
         "list",
         false,
-        &json!({"jobs":[{"id":"bdbf8078","cron":"*/10 * * * *","prompt":"Check the build",
-                        "recurring":true,"nextFireAt": NOW + MINUTE}]}),
+        &json!({"jobs":[
+            {"id":"bdbf8078","cron":"*/10 * * * *","prompt":"Check the build",
+             "recurring":true,"nextFireAt": NOW + MINUTE},
+            {"id":"aaaaaaaa","cron":"*/10 * * * *","prompt":"Another conversation’s build",
+             "recurring":true,"nextFireAt": NOW + MINUTE},
+            {"id":"a3a3a3a3","cron":"*/5 * * * *","prompt":"Session-only job",
+             "recurring":true,"durable":false,"nextFireAt": NOW + 2 * MINUTE}
+        ]}),
         "",
         NOW,
+        Some((cwd, SESSION)),
     );
     let listed = adapter.schedule.take_change().unwrap();
+    let ids: Vec<_> = listed.jobs.iter().map(|job| job.id.as_str()).collect();
+    assert_eq!(ids, ["bdbf8078", "a3a3a3a3"]);
     assert!(listed.jobs[0].durable);
     assert_eq!(listed.jobs[0].expires_at, job.expires_at);
     assert_eq!(listed.jobs[0].next_at, Some(NOW + MINUTE));

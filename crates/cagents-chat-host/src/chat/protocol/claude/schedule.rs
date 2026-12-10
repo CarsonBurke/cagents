@@ -25,9 +25,10 @@
 
 use crate::chat::{self, DeliveryKind, Item, ItemContent, Role, Schedule, ScheduledJob, Wakeup};
 use cagents::fs_safety::{Root, open_beneath, read_bounded};
+use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
 };
 
@@ -122,6 +123,7 @@ impl Tracker {
         structured: &Value,
         said: &str,
         now: u64,
+        conversation: Option<(&Path, &str)>,
     ) {
         let Some(index) = self.calls.iter().position(|(known, ..)| known == id) else {
             return;
@@ -138,7 +140,7 @@ impl Tracker {
                     self.remove(job);
                 }
             }
-            LIST => self.listed(structured, now),
+            LIST => self.listed(structured, now, conversation),
             WAKEUP => {
                 if input["stop"].as_bool() == Some(true)
                     || structured["stopped"].as_bool() == Some(true)
@@ -210,14 +212,22 @@ impl Tracker {
     /// Takes a full listing as the set of jobs, keeping what only their
     /// creation said: when a recurring job expires. A job never seen created
     /// expires no later than a lifetime from now.
-    fn listed(&mut self, structured: &Value, now: u64) {
+    fn listed(&mut self, structured: &Value, now: u64, conversation: Option<(&Path, &str)>) {
         let Some(listed) = structured["jobs"].as_array() else {
             return;
         };
+        // CronList on Claude 2.1.325 can see another conversation's durable
+        // jobs in this project. Its result can even omit the durable flag.
+        let foreign = conversation
+            .filter(|_| !listed.is_empty())
+            .map_or_else(HashSet::new, |(cwd, session)| foreign_jobs(cwd, session));
         let jobs = listed
             .iter()
             .filter_map(|job| {
                 let id = job["id"].as_str().filter(|id| !id.is_empty())?;
+                if foreign.contains(id) && job["durable"] != false {
+                    return None;
+                }
                 let known = self.schedule.jobs.iter().find(|known| known.id == id);
                 let recurring = job["recurring"].as_bool().unwrap_or(true);
                 let cron = text(&job["cron"]);
@@ -367,11 +377,16 @@ impl Tracker {
     }
 }
 
-fn durable_jobs(cwd: &Path, session: &str, now: u64) -> Option<Vec<ScheduledJob>> {
+fn durable_tasks(cwd: &Path) -> Option<Vec<Value>> {
+    #[derive(Deserialize)]
+    struct Store {
+        tasks: Vec<Value>,
+    }
+
     // Claude limits the number of jobs. Cap the bytes as the project owns
     // this path and a replacement may be larger or a special file.
     const MAX_BYTES: u64 = 1024 * 1024;
-    if !cwd.is_absolute() || uuid::Uuid::parse_str(session).is_err() {
+    if !cwd.is_absolute() {
         return None;
     }
     let root = Root::open(cwd).ok()?;
@@ -383,20 +398,41 @@ fn durable_jobs(cwd: &Path, session: &str, now: u64) -> Option<Vec<ScheduledJob>
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
-    let store: Value = serde_json::from_slice(&bytes).ok()?;
-    let jobs = store["tasks"]
-        .as_array()?
+    Some(serde_json::from_slice::<Store>(&bytes).ok()?.tasks)
+}
+
+fn saved_owner(task: &Value) -> Option<(&Path, &str)> {
+    let project = Path::new(task["createdInProject"].as_str()?);
+    let session = task["createdBySessionId"].as_str()?;
+    (project.is_absolute() && uuid::Uuid::parse_str(session).is_ok()).then_some((project, session))
+}
+
+fn saved_id(task: &Value) -> Option<&str> {
+    let id = task["id"].as_str()?;
+    (id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
+fn foreign_jobs(cwd: &Path, session: &str) -> HashSet<String> {
+    durable_tasks(cwd)
+        .unwrap_or_default()
         .iter()
         .filter_map(|task| {
-            if task["createdBySessionId"].as_str()? != session
-                || Path::new(task["createdInProject"].as_str()?) != cwd
-            {
+            if saved_owner(task)? == (cwd, session) {
                 return None;
             }
-            let id = task["id"].as_str()?;
-            if id.len() != 8 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            saved_id(task).map(str::to_owned)
+        })
+        .collect()
+}
+
+fn durable_jobs(cwd: &Path, session: &str, now: u64) -> Option<Vec<ScheduledJob>> {
+    let jobs = durable_tasks(cwd)?
+        .iter()
+        .filter_map(|task| {
+            if saved_owner(task)? != (cwd, session) {
                 return None;
             }
+            let id = saved_id(task)?;
             let created = task["createdAt"]
                 .as_u64()
                 .filter(|created| *created <= now)?;

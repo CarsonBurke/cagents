@@ -6402,6 +6402,9 @@ impl Claude {
                         structured,
                         &content_text(&block["content"]),
                         now,
+                        self.session_id
+                            .as_deref()
+                            .map(|session| (self.cwd.as_path(), session)),
                     );
                 }
                 _ => {}
