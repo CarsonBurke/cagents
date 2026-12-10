@@ -2,13 +2,19 @@
 
 use std::{
     collections::BTreeSet,
-    io,
+    io::{self, Read, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{net::UnixStream, process::CommandExt},
+    },
     sync::{Arc, Condvar, Mutex, MutexGuard},
 };
 
 use super::*;
 
 const SPAWN_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+const PROBE_LAUNCHER: &str = "--internal-account-probe-launch";
+const LAUNCH: &[u8] = b"1";
 
 tokio::task_local! {
     static PROCESSES: Processes;
@@ -244,7 +250,8 @@ impl Processes {
         );
     }
 
-    pub(super) fn spawn(&self, command: &mut Command) -> io::Result<Child> {
+    pub(super) fn spawn(&self, command: &Command, piped_stdin: bool) -> io::Result<Child> {
+        let (mut launcher, mut parent, peer) = launcher(command, piped_stdin)?;
         let mut state = self.lock();
         if state.closed {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -258,7 +265,8 @@ impl Processes {
         if let Some(hook) = before_spawn {
             hook();
         }
-        let spawned = command.spawn();
+        let spawned = launcher.spawn();
+        drop(peer);
         #[cfg(test)]
         let spawned = spawned.map(|mut child| {
             if let Some(hook) = after_spawn {
@@ -271,15 +279,24 @@ impl Processes {
         state.spawning -= 1;
         self.0.spawn_finished.notify_all();
         let child = spawned?;
-        let id = child.id().and_then(|id| i32::try_from(id).ok());
+        let id = child.id().expect("a new launcher has not been reaped") as i32;
         if state.closed {
-            if let Some(id) = id {
-                kill_group(id);
-            }
+            kill_group(id);
+            drop(state);
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        state.groups.extend(id);
-        Ok(child)
+        state.groups.insert(id);
+        let released = parent.write_all(LAUNCH);
+        drop(state);
+        // Successful exec closes the helper's control FD. Keep the account
+        // lease and unreaped group until exec reports success or failure.
+        match released.and_then(|()| exec_result(&mut parent)) {
+            Ok(()) => Ok(child),
+            Err(error) => {
+                self.kill(id);
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn kill(&self, id: i32) {
@@ -290,28 +307,129 @@ impl Processes {
     }
 }
 
-pub(super) fn current(command: &mut Command) -> Option<Processes> {
-    let processes = PROCESSES.try_with(Clone::clone).ok()?;
-    command.process_group(0).kill_on_drop(true);
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: only async-signal-safe libc calls run between fork and exec.
-        // The parent PID check covers daemon death before prctl arms. The
-        // dedicated runtime keeps the spawning thread alive while probes run.
-        unsafe {
-            let parent = libc::getpid();
-            command.pre_exec(move || {
+pub(super) fn current() -> Option<Processes> {
+    PROCESSES.try_with(Clone::clone).ok()
+}
+
+// Start an inert group leader. Command::spawn can finish exec after shutdown's
+// deadline. Only an already registered leader may execute the provider.
+fn launcher(command: &Command, piped_stdin: bool) -> io::Result<(Command, UnixStream, UnixStream)> {
+    let original = command.as_std();
+    let (parent_socket, peer_socket) = UnixStream::pair()?;
+    parent_socket.set_write_timeout(Some(Duration::from_millis(10)))?;
+    let peer = peer_socket.as_raw_fd();
+    #[cfg(not(test))]
+    let mut launch = {
+        #[cfg(target_os = "linux")]
+        let executable = PathBuf::from("/proc/self/exe");
+        #[cfg(not(target_os = "linux"))]
+        let executable = std::env::current_exe()?;
+        let mut launch = Command::new(executable);
+        launch.args([PROBE_LAUNCHER, &peer.to_string()]);
+        launch
+    };
+    #[cfg(test)]
+    let mut launch = {
+        let mut launch = Command::new("/usr/bin/python3");
+        launch.args([
+            "-I", "-S", "-c",
+            "import os, sys\nfd = int(sys.argv[1])\nif os.read(fd, 1) == b'1':\n os.close(fd)\n os.execvp(sys.argv[2], sys.argv[2:])",
+            &peer.to_string(),
+        ]);
+        launch
+    };
+    launch.arg(original.get_program()).args(original.get_args());
+    for (key, value) in original.get_envs() {
+        match value {
+            Some(value) => launch.env(key, value),
+            None => launch.env_remove(key),
+        };
+    }
+    if let Some(directory) = original.get_current_dir() {
+        launch.current_dir(directory);
+    }
+    launch
+        .stdin(if piped_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true);
+    // SAFETY: peer stays open until spawn returns. The hook does only
+    // async-signal-safe descriptor and parent-death setup.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        let parent = libc::getpid();
+        launch.pre_exec(move || {
+            crate::daemon::seal_inherited_descriptors()?;
+            if libc::fcntl(peer, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            #[cfg(target_os = "linux")]
+            {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(io::Error::last_os_error());
                 }
                 if libc::getppid() != parent {
                     return Err(io::Error::from_raw_os_error(libc::ECHILD));
                 }
-                Ok(())
-            });
-        }
+            }
+            Ok(())
+        });
     }
-    Some(processes)
+    Ok((launch, parent_socket, peer_socket))
+}
+
+fn exec_result(parent: &mut UnixStream) -> io::Result<()> {
+    let mut errno = [0; size_of::<i32>()];
+    let count = loop {
+        match parent.read(&mut errno) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => break result?,
+        }
+    };
+    if count == 0 {
+        return Ok(());
+    }
+    parent.read_exact(&mut errno[count..])?;
+    Err(io::Error::from_raw_os_error(i32::from_ne_bytes(errno)))
+}
+
+/// Internal cagentsd entry point, before it opens daemon state.
+pub fn run_probe_launcher() -> Option<std::process::ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()?.as_os_str() != PROBE_LAUNCHER {
+        return None;
+    }
+    let run = || -> io::Result<()> {
+        let fd = args
+            .next()
+            .and_then(|arg| arg.to_str()?.parse::<libc::c_int>().ok())
+            .filter(|fd| *fd > libc::STDERR_FILENO)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        crate::descriptor::validate_connected_unix_stream(fd)?;
+        // SAFETY: the helper owns the inherited control socket, validated above.
+        let mut peer = unsafe { UnixStream::from_raw_fd(fd) };
+        peer.set_read_timeout(Some(ROUTING_TIMEOUT))?;
+        let mut permission = [0; LAUNCH.len()];
+        peer.read_exact(&mut permission)?;
+        if permission != LAUNCH {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        // SAFETY: the descriptor belongs to this socket. Provider exec
+        // closes it, so the parent sees EOF only once the launch is settled.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let program = args.next().ok_or(io::ErrorKind::InvalidInput)?;
+        let error = std::process::Command::new(program).args(args).exec();
+        peer.write_all(&error.raw_os_error().unwrap_or(libc::EIO).to_ne_bytes())
+    };
+    let _ = run();
+    Some(std::process::ExitCode::FAILURE)
 }
 
 #[cfg(test)]
@@ -328,7 +446,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_spawn_returning_during_shutdown_kills_the_group() {
+    async fn daemon_shutdown_kills_a_running_probe_and_its_helper() {
+        let probes = BackgroundProbes::default();
+        let active = probes.start().unwrap();
+        let mut group = PROCESSES
+            .scope(active.processes.clone(), Group::spawn(waiting_command()))
+            .await
+            .unwrap();
+        let mut stdout = BufReader::new(group.stdout().unwrap());
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+            .await
+            .expect("the provider forked a helper")
+            .unwrap();
+        assert_eq!(line, "ready\n");
+        probes.shutdown();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
+                .await
+                .expect("the entire group closed the output pipe")
+                .unwrap(),
+            0
+        );
+        group.wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_launcher_returning_after_shutdown_cannot_start_the_provider() {
         let probes = BackgroundProbes::default();
         let active = probes.start().unwrap();
         let (spawned, stdout) = tokio::sync::oneshot::channel();
@@ -346,44 +490,27 @@ mod tests {
         let mut stdout = BufReader::new(
             tokio::time::timeout(Duration::from_secs(5), stdout)
                 .await
-                .expect("the provider spawned")
+                .expect("the launcher spawned")
                 .unwrap(),
         );
         let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
-            .await
-            .expect("the provider forked a helper")
-            .unwrap();
-        assert_eq!(line, "ready\n");
-
         let shutdown = tokio::task::spawn_blocking({
             let probes = probes.clone();
             move || probes.shutdown()
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !active
-                .processes
-                .0
-                .state
-                .try_lock()
-                .is_ok_and(|state| state.closed)
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("shutdown reached the paused spawn");
+        tokio::time::timeout(SPAWN_SHUTDOWN_WAIT + Duration::from_secs(2), shutdown)
+            .await
+            .expect("shutdown must finish before the launcher returns")
+            .unwrap();
         resume.send(()).unwrap();
-        shutdown.await.unwrap();
         assert!(spawning.await.unwrap().is_err());
-        line.clear();
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut line))
                 .await
                 .unwrap()
                 .unwrap(),
             0,
-            "a descendant retained the provider's pipe after shutdown"
+            "the provider ran without launch permission"
         );
         assert!(
             PROCESSES

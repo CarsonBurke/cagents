@@ -136,7 +136,7 @@ pub use super::observations::{Outcome, cli_name};
 #[cfg(feature = "host")]
 mod background;
 #[cfg(feature = "host")]
-pub use background::BackgroundProbes;
+pub use background::{BackgroundProbes, run_probe_launcher};
 
 /// Probes `account`, sharing the answer with other windows through `cache`.
 ///
@@ -1293,7 +1293,7 @@ async fn run_provider_command_with_output(
 
     let admission = signing_out.map_or(AccountAdmission::Launch, AccountAdmission::SignOut);
     let kind = signing_out.map(|_| super::login_activity::ProcessKind::SignOut);
-    let mut group = Group::spawn_inner(command, false, admission, kind).await?;
+    let mut group = Group::spawn_inner(command, false, false, admission, kind).await?;
     let read = tokio::time::timeout(timeout, async {
         let mut stdout = group
             .child
@@ -1367,19 +1367,23 @@ impl Group {
     /// another thread is forking - is busy rather than missing, so it is
     /// tried again a few times before the start counts as failed.
     async fn spawn(command: Command) -> Result<Self, String> {
-        Self::spawn_inner(command, false, AccountAdmission::Launch, None).await
+        Self::spawn_inner(command, false, false, AccountAdmission::Launch, None).await
     }
 
     async fn spawn_inner(
         mut command: Command,
         codex_temp: bool,
+        piped_stdin: bool,
         admission: AccountAdmission,
         kind: Option<super::login_activity::ProcessKind>,
     ) -> Result<Self, String> {
         use crate::daemon::codex_temp::{PrivateDir, TEMP_ENV_KEYS};
 
         #[cfg(feature = "host")]
-        let background = background::current(&mut command);
+        let background = background::current();
+        if piped_stdin {
+            command.stdin(Stdio::piped());
+        }
         let mut delay = Duration::from_millis(10);
         loop {
             #[cfg(feature = "host")]
@@ -1434,7 +1438,7 @@ impl Group {
                 });
                 #[cfg(feature = "host")]
                 let spawned = match &background {
-                    Some(background) => background.spawn(&mut command),
+                    Some(background) => background.spawn(&command, piped_stdin),
                     None => command.spawn(),
                 };
                 #[cfg(not(feature = "host"))]
@@ -1591,12 +1595,12 @@ impl Session {
         Self::spawn_inner(command, true).await
     }
 
-    async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
-        command.stdin(Stdio::piped());
+    async fn spawn_inner(command: Command, codex_temp: bool) -> Result<Self, String> {
         Self::from_group(
             Group::spawn_inner(
                 command,
                 codex_temp,
+                true,
                 AccountAdmission::Launch,
                 Some(super::login_activity::ProcessKind::UsageProbe),
             )
@@ -1605,9 +1609,8 @@ impl Session {
     }
 
     /// Used only under the enclosing Antigravity probe deadline.
-    async fn spawn_waiting_for_account(mut command: Command) -> Result<Self, String> {
-        command.stdin(Stdio::piped());
-        let group = Group::spawn_inner(command, false, AccountAdmission::Probe, None).await?;
+    async fn spawn_waiting_for_account(command: Command) -> Result<Self, String> {
+        let group = Group::spawn_inner(command, false, true, AccountAdmission::Probe, None).await?;
         Self::from_group(group)
     }
 
@@ -1680,6 +1683,7 @@ fn spawn_failure(error: &io::Error) -> String {
 async fn run_json(command: Command) -> Result<Observed<Value>, String> {
     let mut group = Group::spawn_inner(
         command,
+        false,
         false,
         AccountAdmission::Launch,
         Some(super::login_activity::ProcessKind::LoginStatus),
