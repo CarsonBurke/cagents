@@ -6155,7 +6155,7 @@ fn defer_interactive_claim(
     true
 }
 
-fn is_pane_continuation(command: &chat::Command) -> bool {
+pub(super) fn is_pane_continuation(command: &chat::Command) -> bool {
     matches!(
         command,
         chat::Command::Prompt { text, mode: chat::PromptMode::Send, attachments }
@@ -6260,7 +6260,8 @@ fn chat_command(
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
-    let continuation_prompt = is_pane_continuation(&command);
+    let continuation_prompt =
+        client != super::agent_execution::EXECUTION_CLIENT && is_pane_continuation(&command);
     let (handle, deliveries, registry, awaits_prompt_receipt, instance) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down {
@@ -6316,18 +6317,17 @@ fn chat_command(
         )?;
         return Ok(response);
     }
+    // Recovery can route an attachment before the registry writer returns.
+    // That path holds no agent gate. It can admit only an unmanaged pane.
     #[cfg(target_os = "linux")]
     if continuation_prompt && matches!(dispatch, ChatDispatch::Deferred) {
-        // The deferred route bypassed the dispatch gate even if recovery has
-        // finished. Refuse before reserving a key: this reconnect refusal
-        // cannot settle an earlier managed attempt with the same key.
         let bound = match &registry {
             Some(registry) => registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .agent_for_session(chat_id),
+                .pane_continuation_agent(chat_id),
             None => super::model::Registry::read_reopening_workspace(|registry| {
-                registry.agent_for_session(chat_id)
+                registry.pane_continuation_agent(chat_id)
             }),
         }
         .map_err(unavailable)?;
@@ -6338,39 +6338,60 @@ fn chat_command(
         }
     }
     let parked_before_input = std::cell::Cell::new(false);
-    let continuation = std::cell::Cell::new(None);
-    let begin = |delivery| {
-        use chat::runtime::Rejection;
-        let work = super::agent_execution::admit_chat_input(host, chat_id, &handle).inspect_err(
-            |error| {
-                parked_before_input.set(matches!(
-                    error,
-                    Rejection::Refused(reason) if reason == chat::failure::PARKED_BEFORE_INPUT
-                ));
-            },
-        )?;
-        if continuation_prompt && let ChatDispatch::Interactive(Some(agent)) = dispatch {
-            let recorded = super::agent_execution::flush_observations(host, chat_id, instance)
-                .and_then(|()| {
-                    registry
-                        .as_ref()
-                        .ok_or("The agent registry is unavailable".to_owned())?
+    let took_over = std::cell::Cell::new(false);
+    let begin =
+        || {
+            use chat::runtime::Rejection;
+            let work = super::agent_execution::admit_chat_input(host, chat_id, &handle)
+                .inspect_err(|error| {
+                    parked_before_input.set(matches!(
+                        error,
+                        Rejection::Refused(reason) if reason == chat::failure::PARKED_BEFORE_INPUT
+                    ));
+                })?;
+            if continuation_prompt {
+                let recorded = match (dispatch, &registry) {
+                    (ChatDispatch::Interactive(agent), Some(registry)) => {
+                        super::agent_execution::flush_observations(host, chat_id, instance)
+                            .and_then(|()| {
+                                registry
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .admit_pane_continuation(
+                                        chat_id,
+                                        agent,
+                                        super::agent_execution::now(),
+                                    )
+                            })
+                    }
+                    (ChatDispatch::Interactive(_), None) => {
+                        Err("The agent registry is unavailable".into())
+                    }
+                    #[cfg(target_os = "linux")]
+                    (ChatDispatch::Deferred, Some(registry)) => registry
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
-                        .begin_pane_continuation(agent, delivery)
-                });
-            match recorded {
-                Ok(recorded) => continuation.set(recorded),
-                Err(error) => {
-                    work.finish(false);
-                    return Err(Rejection::Refused(error));
+                        .admit_pane_continuation(chat_id, None, super::agent_execution::now()),
+                    #[cfg(target_os = "linux")]
+                    (ChatDispatch::Deferred, None) => Ok(false),
+                };
+                match recorded {
+                    Ok(true) => {
+                        if let Some(registry) = &registry {
+                            super::agent_execution::announce(host, registry);
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        work.finish(false);
+                        return Err(Rejection::Refused(error));
+                    }
                 }
             }
-        }
-        Ok(work)
-    };
+            Ok(work)
+        };
     let outcome = if let Some(key) = delivery {
-        use chat::failure::delivery::{DELIVERY_NOT_SENT, LOST_DELIVERY_OUTCOME};
+        use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries
             .as_ref()
             .ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
@@ -6396,44 +6417,11 @@ fn chat_command(
             unavailable(DELIVERY_NOT_SENT)
         })?
         .map_or(chat_id, |lineage| lineage.0);
-        if continuation_prompt
-            && let ChatDispatch::Interactive(Some(agent)) = dispatch
-            && let Some(registry) = &registry
-        {
-            use chat::runtime::DeliveryEvidence;
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some((run, pending)) = registry
-                .pending_agent_pane_delivery(agent)
-                .map_err(unavailable)?
-            {
-                let evidence = super::agent_execution::settle_pane_continuation(
-                    &mut registry,
-                    deliveries,
-                    run,
-                    pending,
-                )
-                .map_err(unavailable)?;
-                if pending == (lineage, key) {
-                    // Consult the previous attempt before the ledger can
-                    // replace a refusal or create a fresh reservation for a
-                    // key whose original outcome is no longer retained.
-                    match evidence {
-                        Some(DeliveryEvidence::Accepted) => return Ok(ServerResponse::Accepted),
-                        Some(DeliveryEvidence::Refused) => {}
-                        None => return Err(unavailable(LOST_DELIVERY_OUTCOME)),
-                    }
-                } else if evidence.is_none() {
-                    return Err(unavailable(
-                        "Delivery of the earlier continuation is still unconfirmed.",
-                    ));
-                }
-            }
-        }
         handle.deliver(deliveries, lineage, command, key, || {
-            begin(Some((lineage, key))).map(|work| move |accepted| work.finish(accepted))
+            begin().map(|work| move |accepted| work.finish(accepted))
         })
     } else if gives_work {
-        begin(None).and_then(|work| {
+        begin().and_then(|work| {
             let result = handle.try_command(command);
             work.finish(!matches!(
                 &result,
@@ -6444,21 +6432,11 @@ fn chat_command(
     } else {
         handle.try_command(command)
     };
-    if let (Some(continuation), Some(registry)) = (continuation.get(), &registry) {
-        use chat::runtime::{DeliveryEvidence, Rejection};
-        let evidence = match &outcome {
-            Ok(()) => Some(DeliveryEvidence::Accepted),
-            Err(Rejection::Refused(_)) => Some(DeliveryEvidence::Refused),
-            Err(Rejection::Unacknowledged(_)) => None,
-        };
-        if let Some(evidence) = evidence
-            && let Err(error) = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .finish_pane_continuation(continuation, evidence)
-        {
-            tracing::error!(%chat_id, %error, "cannot settle the pane's agent continuation receipt");
-        }
+    if took_over.get()
+        && let Some(registry) = &registry
+    {
+        // The durable change precedes enqueue. Wake the mailbox only
+        // after the person's command has had its chance to enter the actor.
         super::agent_execution::announce(host, registry);
     }
     outcome.map_err(|error| {

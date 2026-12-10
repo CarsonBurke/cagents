@@ -1096,7 +1096,7 @@ fn open_chat_deliveries(
             tracing::warn!(%error, "cannot open the message delivery ledger; using memory")
         }
     }
-    let deliveries = match Deliveries::without_persistent_history() {
+    let deliveries = match Deliveries::in_memory() {
         Ok(deliveries) => Arc::new(deliveries),
         Err(error) => {
             tracing::error!(%error, "cannot open an in-memory message delivery ledger");

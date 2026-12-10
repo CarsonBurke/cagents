@@ -37,7 +37,7 @@ pub mod courier_tests;
 mod delivery;
 mod login_probe;
 use crate::chat::DeliveryKey;
-pub use delivery::{Deliveries, DeliveryEvidence};
+pub use delivery::Deliveries;
 mod execution;
 mod handle;
 #[cfg(target_os = "linux")]

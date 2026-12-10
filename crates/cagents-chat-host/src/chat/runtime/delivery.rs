@@ -31,9 +31,6 @@ const KEPT_PER_CHAT: i64 = 64;
 const KEPT_TOTAL: i64 = 16_384;
 const MAX_ERROR_BYTES: usize = 1024;
 const SCHEMA_VERSION: u32 = 1;
-// Keep this marker in the existing schema. An older reader treats it as
-// uncertainty, which is conservative when reopening the ledger after rollback.
-const REFUSED: &str = "The chat refused this delivery before sending.";
 const CROWDED: &str = "Too many messages are awaiting confirmation, so this was not sent.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,13 +52,6 @@ enum Pending {
 struct Ledger {
     db: Connection,
     _lock: Option<OwnedLock>,
-    complete_history: bool,
-}
-
-#[derive(Clone, Copy)]
-pub enum DeliveryEvidence {
-    Accepted,
-    Refused,
 }
 
 pub struct Deliveries {
@@ -79,44 +69,9 @@ impl Deliveries {
     }
 
     pub fn in_memory() -> Result<Self, String> {
-        Self::memory(true)
-    }
-
-    /// The real ledger could not be opened. Its older deliveries may
-    /// contradict refusals from this process until the ledger is restored.
-    pub fn without_persistent_history() -> Result<Self, String> {
-        Self::memory(false)
-    }
-
-    fn memory(complete_history: bool) -> Result<Self, String> {
         let db = Connection::open_in_memory().map_err(|error| error.to_string())?;
         initialize(&db).map_err(|error| error.to_string())?;
-        Ok(Self::new(Ledger {
-            db,
-            _lock: None,
-            complete_history,
-        }))
-    }
-
-    /// A missing row can mean retention expired and cannot prove refusal.
-    pub fn evidence(&self, chat: TerminalId, delivery: DeliveryKey) -> Option<DeliveryEvidence> {
-        self.collect_replies();
-        let (chat, delivery) = Key(chat, delivery).sql();
-        let ledger = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
-        let error = ledger
-            .db
-            .query_row(
-                "SELECT error FROM chat_deliveries WHERE chat=?1 AND key=?2 AND settled=1",
-                params![chat, delivery],
-                |row| row.get::<_, Option<String>>(0),
-            )
-            .optional()
-            .ok()??;
-        match error.as_deref() {
-            None => Some(DeliveryEvidence::Accepted),
-            Some(REFUSED) if ledger.complete_history => Some(DeliveryEvidence::Refused),
-            Some(_) => None,
-        }
+        Ok(Self::new(Ledger { db, _lock: None }))
     }
 
     fn new(ledger: Ledger) -> Self {
@@ -239,8 +194,8 @@ impl Deliveries {
         };
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         if retry_settlement {
-            // The old attempt was refused. Record that against its existing
-            // reservation once the ledger can be written again.
+            // The old attempt was refused. Release its existing reservation
+            // once the ledger can be written again.
             pending.insert(key, Pending::Settled(result.clone()));
         } else {
             pending.remove(&key);
@@ -330,11 +285,7 @@ fn history_unavailable() -> Rejection {
 }
 
 fn stored_outcome(error: Option<String>) -> Outcome {
-    match error {
-        None => Ok(()),
-        Some(error) if error == REFUSED => Err(Rejection::Refused(error)),
-        Some(error) => Err(Rejection::Unacknowledged(error)),
-    }
+    error.map_or(Ok(()), |error| Err(Rejection::Unacknowledged(error)))
 }
 
 enum Reservation {
@@ -406,7 +357,6 @@ impl Ledger {
         Ok(Self {
             db,
             _lock: Some(lock),
-            complete_history: true,
         })
     }
 
@@ -418,13 +368,9 @@ impl Ledger {
         {
             let mut write = tx.prepare(
                 "INSERT INTO chat_deliveries(chat, key, settled, error) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(chat, key) DO UPDATE SET ordinal=excluded.ordinal,
-                     settled=CASE WHEN chat_deliveries.error=?5 THEN excluded.settled
-                         ELSE chat_deliveries.settled END,
-                     error=CASE
-                         WHEN chat_deliveries.error=?5 THEN excluded.error
-                         WHEN excluded.settled=1 AND excluded.error IS NULL THEN NULL
-                         ELSE chat_deliveries.error END",
+                 ON CONFLICT(chat, key) DO UPDATE SET ordinal=excluded.ordinal, error=CASE
+                     WHEN excluded.settled=1 AND excluded.error IS NULL THEN NULL
+                     ELSE chat_deliveries.error END",
             )?;
             // A key used during the outage may already have a disk outcome.
             // A later uncertain send cannot erase that history.
@@ -435,7 +381,6 @@ impl Ledger {
                     row.get::<_, String>(1)?,
                     row.get::<_, bool>(2)?,
                     row.get::<_, Option<String>>(3)?,
-                    REFUSED,
                 ])?;
             }
         }
@@ -473,13 +418,6 @@ impl Ledger {
             .optional()?
         {
             let result = match (settled, error) {
-                (true, Some(error)) if error == REFUSED => {
-                    self.db.execute(
-                        "UPDATE chat_deliveries SET settled=0, error=NULL WHERE chat=?1 AND key=?2",
-                        params![chat, delivery],
-                    )?;
-                    return Ok(Reservation::New);
-                }
                 (true, error) => stored_outcome(error),
                 (false, _) if retry => return Ok(Reservation::New),
                 // A reservation outlives a failed attempt to write its outcome.
@@ -530,20 +468,22 @@ impl Ledger {
         let error = match result {
             Ok(()) => None,
             Err(Rejection::Unacknowledged(error)) => {
-                let error = &error[..error.floor_char_boundary(MAX_ERROR_BYTES)];
-                Some(if error == REFUSED {
-                    LOST_DELIVERY_OUTCOME
-                } else {
-                    error
-                })
+                Some(&error[..error.floor_char_boundary(MAX_ERROR_BYTES)])
             }
-            Err(Rejection::Refused(_)) => Some(REFUSED),
+            Err(Rejection::Refused(_)) => None,
         };
-        let updated = self.db.execute(
-            "UPDATE chat_deliveries SET settled=1, error=?3 WHERE chat=?1 AND key=?2
-               AND (settled=0 OR (error IS NOT NULL AND ?3 IS NULL))",
-            params![chat, delivery, error],
-        )?;
+        let updated = if matches!(result, Err(Rejection::Refused(_))) {
+            self.db.execute(
+                "DELETE FROM chat_deliveries WHERE chat=?1 AND key=?2 AND settled=0",
+                params![chat, delivery],
+            )?
+        } else {
+            self.db.execute(
+                "UPDATE chat_deliveries SET settled=1, error=?3 WHERE chat=?1 AND key=?2
+                   AND (settled=0 OR (error IS NOT NULL AND ?3 IS NULL))",
+                params![chat, delivery, error],
+            )?
+        };
         // A settled row from disk outranks a fallback refusal or uncertainty.
         if updated > 0 {
             return Ok(None);
@@ -639,51 +579,6 @@ mod tests {
         let (acknowledge, admit) = admitted();
         acknowledge.send(Ok(())).unwrap();
         assert_eq!(deliveries.deliver(chat, key, WAIT, unknown, admit), Ok(()));
-    }
-
-    #[test]
-    fn a_late_refusal_leaves_durable_evidence_until_the_key_is_retried() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("deliveries.sqlite3");
-        let chat = TerminalId::new();
-        let key = DeliveryKey::new_v4();
-        {
-            let deliveries = Deliveries::at(&path).unwrap();
-            let (acknowledge, admit) = admitted();
-            assert_eq!(
-                deliveries.deliver(chat, key, Duration::ZERO, unknown, admit),
-                Err(unknown()),
-            );
-            assert!(deliveries.evidence(chat, key).is_none());
-            acknowledge
-                .send(Err(Rejection::Refused("busy".into())))
-                .unwrap();
-            assert!(matches!(
-                deliveries.evidence(chat, key),
-                Some(DeliveryEvidence::Refused)
-            ));
-        }
-        let reopened = Deliveries::at(&path).unwrap();
-        assert!(matches!(
-            reopened.evidence(chat, key),
-            Some(DeliveryEvidence::Refused)
-        ));
-        assert!(reopened.evidence(chat, DeliveryKey::new_v4()).is_none());
-
-        let (acknowledge, admit) = admitted();
-        let fallback = Deliveries::in_memory().unwrap();
-        assert_eq!(
-            fallback.deliver(chat, key, Duration::ZERO, unknown, admit),
-            Err(unknown()),
-        );
-        drop(reopened);
-        fallback.restore_at(&path).unwrap();
-        assert!(fallback.evidence(chat, key).is_none());
-        acknowledge.send(Ok(())).unwrap();
-        assert!(matches!(
-            fallback.evidence(chat, key),
-            Some(DeliveryEvidence::Accepted)
-        ));
     }
 
     #[test]
@@ -929,32 +824,6 @@ mod tests {
             fallback.deliver(chat, key, WAIT, unknown, || panic!("disk receipt was lost")),
             Ok(()),
         );
-    }
-
-    #[test]
-    fn a_fallback_refusal_is_inconclusive_until_the_disk_ledger_returns() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("deliveries.sqlite3");
-        let disk = Deliveries::at(&path).unwrap();
-        let chat = TerminalId::new();
-        let key = DeliveryKey::new_v4();
-        let (acknowledge, admit) = admitted();
-        acknowledge.send(Ok(())).unwrap();
-        assert_eq!(disk.deliver(chat, key, WAIT, unknown, admit), Ok(()));
-        drop(disk);
-
-        let fallback = Deliveries::without_persistent_history().unwrap();
-        let refuse = || Err(Rejection::Refused("busy".into()));
-        assert!(matches!(
-            fallback.deliver(chat, key, WAIT, unknown, refuse),
-            Err(Rejection::Refused(_))
-        ));
-        assert!(fallback.evidence(chat, key).is_none());
-        fallback.restore_at(&path).unwrap();
-        assert!(matches!(
-            fallback.evidence(chat, key),
-            Some(DeliveryEvidence::Accepted)
-        ));
     }
 
     #[test]

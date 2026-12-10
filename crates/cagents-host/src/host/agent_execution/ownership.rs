@@ -34,6 +34,11 @@ pub(in crate::host) fn interactive(
         ClientRequest::ChatClose { chat_id } => (*chat_id, false),
         _ => return apply(request, None),
     };
+    let continuation = matches!(
+        &request,
+        ClientRequest::ChatCommand { command, .. } | ClientRequest::ChatDeliver { command, .. }
+            if super::super::chat::is_pane_continuation(command)
+    );
     let registry = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -44,11 +49,15 @@ pub(in crate::host) fn interactive(
     };
     let unavailable =
         |message: String| ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true);
-    let agent = registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .agent_for_session(id)
-        .map_err(unavailable)?;
+    let agent = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if continuation {
+            registry.pane_continuation_agent(id)
+        } else {
+            registry.agent_for_session(id)
+        }
+        .map_err(unavailable)?
+    };
     let Some(agent) = agent else {
         return apply(request, None);
     };
@@ -97,6 +106,11 @@ pub(in crate::host) fn interactive(
             }
             Some(record)
                 if !agent.session.as_ref().is_some_and(|source| {
+                    if continuation && source.id() != id {
+                        // The admission transaction rechecks the lineage
+                        // while we hold this agent's gate.
+                        return true;
+                    }
                     source.same_process(&HostedSession::Chat(record.session.clone()))
                 }) =>
             {
@@ -107,11 +121,13 @@ pub(in crate::host) fn interactive(
         if let Some(refusal) = refusal {
             return Err(unavailable(refusal.into()));
         }
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .claim_agent_interaction(agent.id, None)
-            .map_err(unavailable)?;
+        if !continuation {
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .claim_agent_interaction(agent.id, None)
+                .map_err(unavailable)?;
+        }
         // Stopping a run whose provider is still starting withdraws its prompt;
         // otherwise its dispatcher would deliver it once the provider is ready.
         // The provider has no turn yet, so the interrupt stops there.

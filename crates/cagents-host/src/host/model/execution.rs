@@ -950,7 +950,8 @@ impl Registry {
                  WHERE a.closed = 0 AND a.session_id IS NOT NULL
                    AND EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND {UNSENT})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
-                       (r.state IN ('running', 'waiting', 'interrupted')
+                       (r.state IN ('running', 'waiting')
+                        OR ({UNACKNOWLEDGED_INTERRUPTION})
                         OR (r.state = 'accepted' AND NOT ({UNSENT}))))"
             ))
             .map_err(|error| error.to_string())?;
@@ -1726,10 +1727,7 @@ impl Registry {
         id: AgentId,
         run: Option<RunId>,
     ) -> Result<(), String> {
-        self.db.execute("INSERT INTO agent_policies(agent, interactive, interactive_run) VALUES (?1, 1, ?2)
-            ON CONFLICT(agent) DO UPDATE SET interactive = 1, interactive_run = excluded.interactive_run",
-            params![id.to_string(), run.map(|run| run.to_string())]).map_err(|error| error.to_string())?;
-        Ok(())
+        claim_agent_interaction_in(&self.db, id, run)
     }
 
     pub(crate) fn agent_is_interactive(&self, id: AgentId) -> Result<bool, String> {
@@ -2316,15 +2314,6 @@ impl Registry {
         Ok(read_agent_run(&self.db, id)?)
     }
 
-    pub(crate) fn owner_agent_run(&self, id: RunId) -> Result<Run, String> {
-        let record: OwnerRun = read_execution_record(
-            &self.db,
-            "SELECT record FROM agent_runs WHERE id = ?1",
-            id.to_string(),
-        )?;
-        Ok(record.into_run())
-    }
-
     pub(crate) fn agent(&self, id: AgentId) -> Result<Agent, String> {
         Ok(read_agent(&self.db, id)?)
     }
@@ -2477,7 +2466,7 @@ impl Registry {
     /// latest run.
     pub(crate) fn standing_agent_run(&self, agent: AgentId) -> Result<Run, String> {
         let record: String = self.standing_agent_run_value(agent, "r.record", |row| row.get(0))?;
-        Ok(decode::<OwnerRun>(&record)?.into_run())
+        decode(&record)
     }
 
     pub(crate) fn standing_agent_run_state(
@@ -2502,7 +2491,11 @@ impl Registry {
         self.db
             .prepare_cached(&format!(
                 "SELECT {columns} FROM agent_runs r WHERE r.agent = ?1
-                 ORDER BY ({UNACKNOWLEDGED_INTERRUPTION}) DESC, r.rowid DESC LIMIT 1"
+                 ORDER BY ({UNACKNOWLEDGED_INTERRUPTION}) DESC,
+                    COALESCE((SELECT tail.rowid FROM agent_runs tail
+                              WHERE tail.id = json_extract(r.record, '$.pane_takeover.last_admitted_run')),
+                             r.rowid) DESC,
+                    r.rowid ASC LIMIT 1"
             ))
             .and_then(|mut query| query.query_row([agent.to_string()], read))
             .map_err(|error| error.to_string())
@@ -3809,35 +3802,6 @@ fn read_agent_run(db: &Connection, id: RunId) -> Result<Run, ExecutionError> {
     )
 }
 
-#[derive(serde::Deserialize)]
-struct OwnerRun {
-    #[serde(flatten)]
-    run: Run,
-    pane_continuation: Option<String>,
-}
-
-impl OwnerRun {
-    fn into_run(self) -> Run {
-        let Self {
-            mut run,
-            pane_continuation,
-        } = self;
-        if let Some(continuation) = pane_continuation {
-            let mut diagnostic = admission::pane_continuation_message(&continuation).to_owned();
-            if let Some(original) = run.result.diagnostic.take() {
-                diagnostic.push(' ');
-                diagnostic.push_str(&original);
-            }
-            crate::agent_execution::truncate(
-                &mut diagnostic,
-                crate::agent_execution::MAX_DIAGNOSTIC_BYTES,
-            );
-            run.result.diagnostic = Some(diagnostic);
-        }
-        run
-    }
-}
-
 fn validate_run_update(run: &Run, update: &Update) -> Result<(), &'static str> {
     match update {
         Update::Started { provider_key } => {
@@ -4179,6 +4143,17 @@ pub(super) fn agent_for_session_in(
     .transpose()
 }
 
+fn claim_agent_interaction_in(
+    db: &Connection,
+    id: AgentId,
+    run: Option<RunId>,
+) -> Result<(), String> {
+    db.execute("INSERT INTO agent_policies(agent, interactive, interactive_run) VALUES (?1, 1, ?2)
+            ON CONFLICT(agent) DO UPDATE SET interactive = 1, interactive_run = excluded.interactive_run",
+            params![id.to_string(), run.map(|run| run.to_string())]).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Whether a person has prompted `id` in its pane, taking it over.
 pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bool, String> {
     db.query_row(
@@ -4194,6 +4169,7 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
 /// The same interruption blocks acceptance, determines standing and holds a
 /// slot. Its terminal result remains available even after acknowledgment.
 const UNACKNOWLEDGED_INTERRUPTION: &str = "r.state = 'interrupted'
+    AND json_extract(r.record, '$.pane_takeover.at_ms') IS NULL
     AND NOT EXISTS(SELECT 1 FROM agent_run_continuations c WHERE c.interrupted = r.id)";
 
 /// Why a prompt waiting behind a run that a stop cut short was not sent.
@@ -9226,93 +9202,77 @@ mod tests {
     }
 
     #[test]
-    fn an_unresolved_pane_continuation_admits_only_its_own_delivery_key() {
-        use crate::chat::runtime::DeliveryEvidence;
-        let (mut registry, _directory, request) = fixture();
-        let lost = registry.submit_agent(&Origin::User, &request, 10).unwrap();
-        let agent = lost.agent.id;
-        let run = lost.run.id;
-        assert!(registry.begin_pane_continuation(agent, None).is_err());
-        registry
-            .update_agent_run(
-                run,
-                1,
-                Update::Finished {
-                    state: State::Interrupted,
-                    result: Default::default(),
-                },
-                11,
-            )
-            .unwrap();
-        let first = registry
-            .begin_pane_continuation(agent, None)
-            .unwrap()
-            .unwrap();
-        assert!(
-            registry
-                .validate_agent_follow_up(&Origin::User, agent, Some(run))
-                .is_err()
-        );
-        registry
-            .finish_pane_continuation(first, DeliveryEvidence::Refused)
-            .unwrap();
-        registry
-            .validate_agent_follow_up(&Origin::User, agent, Some(run))
-            .unwrap();
+    fn a_crash_after_pane_admission_reopens_with_the_run_taken_over() {
+        use crate::agent_execution::concurrency::{Limits, Setting};
 
-        let key = crate::chat::DeliveryKey::new_v4();
-        let lineage = TerminalId::new();
-        let first = registry
-            .begin_pane_continuation(agent, Some((lineage, key)))
-            .unwrap()
+        let (mut registry, directory, spawn) = fixture();
+        registry.concurrency = std::sync::Arc::new(Setting::fixed(Limits {
+            per_caller: 1,
+            total: 1,
+        }));
+        let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+        let agent = head.agent.id;
+        let source = source();
+        let chat = source.id();
+        assert!(registry.claim_agent_dispatch(&head, 11).unwrap());
+        registry.bind_agent(agent, None, source).unwrap();
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(agent, "queued"), 12)
             .unwrap();
+        registry.interrupt_unproven_agent_runs(13).unwrap();
+        assert!(matches!(
+            registry.submit_agent(
+                &Origin::User,
+                &Submit {
+                    idempotency_key: "different-agent".into(),
+                    ..spawn.clone()
+                },
+                14
+            ),
+            Err(AcceptanceError::LimitReached(_)),
+        ));
+
         assert!(
             registry
-                .begin_pane_continuation(agent, Some((lineage, key)))
-                .is_err()
+                .admit_pane_continuation(chat, Some(agent), 15)
+                .unwrap()
         );
-        let other = crate::chat::DeliveryKey::new_v4();
+        // Simulate the crash at the dispatch boundary, after commit and
+        // before the actor has been enqueued. There is no delivery outcome.
+        drop(registry);
+        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+        registry.concurrency = std::sync::Arc::new(Setting::fixed(Limits {
+            per_caller: 1,
+            total: 1,
+        }));
+        assert!(!registry.agent_has_unverified_run(agent).unwrap());
+        assert!(registry.agent_is_interactive(agent).unwrap());
+        let run = registry.standing_agent_run(agent).unwrap();
+        assert_eq!((run.id, run.state), (head.run.id, State::Interrupted));
         assert!(
-            registry
-                .begin_pane_continuation(agent, Some((lineage, other)))
-                .unwrap_err()
-                .contains("Delivery is unconfirmed")
-        );
-        assert!(registry.begin_pane_continuation(agent, None).is_err());
-        registry
-            .finish_pane_continuation((run, Some((lineage, other))), DeliveryEvidence::Refused)
-            .unwrap();
-        let status = registry.standing_agent_run(agent).unwrap();
-        assert_eq!((status.id, status.state), (run, State::Interrupted));
-        assert!(
-            status
-                .result
+            run.result
                 .diagnostic
                 .unwrap()
-                .contains("Delivery is unconfirmed")
+                .contains("A person took over")
+        );
+        assert_eq!(
+            registry.agent_run(queued.run.id).unwrap().state,
+            State::Failed
         );
         assert!(
+            !registry
+                .admit_pane_continuation(chat, Some(agent), 16)
+                .unwrap()
+        );
+        let fresh = registry
+            .submit_agent(&Origin::User, &follow_up(agent, "fresh"), 17)
+            .unwrap();
+        assert_eq!(registry.standing_agent_run(agent).unwrap().id, fresh.run.id);
+        assert!(
             registry
-                .validate_agent_follow_up(&Origin::User, agent, Some(run))
-                .is_err()
-        );
-        assert_eq!(
-            registry.pending_pane_continuation_delivery(run).unwrap(),
-            Some((lineage, key))
-        );
-        registry
-            .finish_pane_continuation(first, DeliveryEvidence::Refused)
-            .unwrap();
-        let later = registry
-            .begin_pane_continuation(agent, Some((lineage, other)))
-            .unwrap();
-        assert_eq!(later, Some((run, Some((lineage, other)))));
-        registry
-            .finish_pane_continuation(first, DeliveryEvidence::Refused)
-            .unwrap();
-        assert_eq!(
-            registry.pending_pane_continuation_delivery(run).unwrap(),
-            Some((lineage, other))
+                .agent_queues_ready_for_update()
+                .unwrap()
+                .contains(&chat)
         );
     }
 

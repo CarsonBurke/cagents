@@ -2028,31 +2028,56 @@ fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
 #[test]
 fn work_delivered_before_restart_adoption_retires_the_agent_on_close() {
     for keyed in [false, true] {
-        assert_close_after_work_before_adoption(true, keyed);
+        assert_close_after_work_before_adoption(true, keyed, false);
     }
 }
 
 #[test]
 fn work_refused_before_restart_adoption_leaves_the_agent_stopped_on_close() {
     for keyed in [false, true] {
-        assert_close_after_work_before_adoption(false, keyed);
+        assert_close_after_work_before_adoption(false, keyed, false);
     }
 }
 
-fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
+#[test]
+fn a_successor_can_take_over_the_interrupted_run_before_adoption() {
+    for keyed in [true, false] {
+        assert_close_after_work_before_adoption(true, keyed, true);
+    }
+}
+
+fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool, continuation: bool) {
     use crate::{
         agent_execution::HostedSession,
         terminal_ipc::{ClientRequest, ServerResponse},
     };
 
-    struct PromptFixture(bool);
+    struct PromptFixture {
+        accepted: bool,
+        takeover: Option<(std::path::PathBuf, crate::model::AgentId)>,
+    }
     impl Adapter for PromptFixture {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step::default())
         }
         fn command(&mut self, command: chat::Command) -> Result<Step, String> {
             assert!(matches!(command, chat::Command::Prompt { .. }));
-            self.0.then(Step::default).ok_or("Prompt refused".into())
+            if let Some((path, agent)) = &self.takeover {
+                // A separate reader must see the commit before the actor
+                // takes a prompt, even while the agent still names its predecessor.
+                let registry = model::Registry::at(path).unwrap();
+                let run = registry.standing_agent_run(*agent).unwrap();
+                assert!(
+                    run.result
+                        .diagnostic
+                        .unwrap()
+                        .contains("A person took over")
+                );
+                assert!(!registry.agent_has_unverified_run(*agent).unwrap());
+            }
+            self.accepted
+                .then(Step::default)
+                .ok_or("Prompt refused".into())
         }
         fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
             Ok(Step::default())
@@ -2078,7 +2103,10 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     let handle = fixture_chat(
         directory.path(),
         TransportSpec::JsonLines,
-        PromptFixture(accepted),
+        PromptFixture {
+            accepted,
+            takeover: continuation.then(|| (directory.path().join("model.sqlite3"), agent.id)),
+        },
         None,
     );
     let mut running = record(successor.clone(), handle);
@@ -2092,7 +2120,12 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     let request = |request| super::chat::process(&host, client, request);
 
     let command = chat::Command::Prompt {
-        text: "Carry on".into(),
+        text: if continuation {
+            chat::CHECK_AND_CONTINUE
+        } else {
+            "Carry on"
+        }
+        .into(),
         mode: chat::PromptMode::Send,
         attachments: Vec::new(),
     };
@@ -2116,9 +2149,19 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     let registry = agent_execution::registry(&host).unwrap();
     assert_eq!(
         registry.lock().unwrap().agent(agent.id).unwrap().session,
-        Some(HostedSession::Chat(previous))
+        Some(HostedSession::Chat(previous.clone()))
     );
     assert!(agent_execution::follow_restart(&host, &successor));
+    if continuation {
+        assert_eq!(
+            registry
+                .lock()
+                .unwrap()
+                .pane_continuation_agent(previous.id)
+                .unwrap_err(),
+            chat::failure::delivery::UNFOLLOWED_RESTART,
+        );
+    }
     assert!(matches!(
         request(ClientRequest::ChatClose {
             chat_id: successor.id,
@@ -2131,6 +2174,141 @@ fn assert_close_after_work_before_adoption(accepted: bool, keyed: bool) {
     if !accepted {
         assert!(store.agent_process_ended(agent.id).unwrap());
     }
+}
+
+#[test]
+fn a_late_pane_refusal_and_delivery_eviction_leave_takeover_intact() {
+    use crate::{
+        agent_execution::{Authority, Operation, Reply},
+        terminal_ipc::{ClientRequest, ServerResponse},
+    };
+
+    struct RefuseLate {
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+        first: bool,
+    }
+
+    impl Adapter for RefuseLate {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+
+        fn command(&mut self, command: chat::Command) -> Result<Step, String> {
+            assert!(matches!(command, chat::Command::Prompt { .. }));
+            if std::mem::take(&mut self.first) {
+                self.entered.send(()).unwrap();
+                self.release.recv_timeout(Duration::from_secs(25)).unwrap();
+                return Err("Prompt refused late".into());
+            }
+            Ok(Step::default())
+        }
+
+        fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (registry, agent, session, _) = reopenable_codex_agent(directory.path());
+    let interrupted = registry.standing_agent_run(agent.id).unwrap();
+    let chat_id = session.id;
+    let lineage = registry
+        .session_lineage(chat_id)
+        .unwrap()
+        .map_or(chat_id, |lineage| lineage.0);
+    let proof = session.proof.clone().unwrap();
+    let (entered, waiting) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let handle = fixture_chat(
+        directory.path(),
+        TransportSpec::JsonLines,
+        RefuseLate {
+            entered,
+            release: blocked,
+            first: true,
+        },
+        None,
+    );
+    let mut running = record(session, handle.clone());
+    let client = 17;
+    running.subscribers.insert(client, false);
+    let mut state = HostState::new(proof);
+    // Present the exact bound actor and keep the run's original interruption.
+    state.install_model(registry);
+    let deliveries = Arc::new(chat::runtime::Deliveries::in_memory().unwrap());
+    state.chat_deliveries = Some(deliveries.clone());
+    state.chats.insert(chat_id, running);
+    let host = Arc::new(state::HostLock::new(state));
+    let send = |text: &str, key| {
+        super::chat::process(
+            &host,
+            client,
+            ClientRequest::ChatDeliver {
+                chat_id,
+                command: chat::Command::Prompt {
+                    text: text.into(),
+                    mode: chat::PromptMode::Send,
+                    attachments: Vec::new(),
+                },
+                delivery: key,
+            },
+        )
+    };
+    let first = Uuid::new_v4();
+    std::thread::scope(|scope| {
+        let request = scope.spawn(|| send(chat::CHECK_AND_CONTINUE, first));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (agent, run) = agent_execution::status(&host, &Authority::default(), agent.id).unwrap();
+        assert!(!agent.closed);
+        assert!(
+            run.result
+                .diagnostic
+                .unwrap()
+                .contains("A person took over")
+        );
+        assert_eq!(
+            request.join().unwrap().unwrap_err().message,
+            "Provider command acknowledgement timed out; do not retry blindly"
+        );
+        release.send(()).unwrap();
+    });
+    assert!(matches!(
+        send(chat::CHECK_AND_CONTINUE, Uuid::new_v4()).unwrap(),
+        ServerResponse::Accepted
+    ));
+
+    // A real ledger admits 64 fresh keys, enough to evict this attempt
+    // even if the ledger retained a settled refusal.
+    for _ in 0..64 {
+        handle
+            .deliver(
+                &deliveries,
+                lineage,
+                chat::Command::Prompt {
+                    text: "Another message".into(),
+                    mode: chat::PromptMode::Send,
+                    attachments: Vec::new(),
+                },
+                Uuid::new_v4(),
+                || Ok(|_| {}),
+            )
+            .unwrap();
+    }
+
+    let authority = Authority::default();
+    let (_, run) = agent_execution::status(&host, &authority, agent.id).unwrap();
+    assert!(
+        run.result
+            .diagnostic
+            .unwrap()
+            .contains("A person took over")
+    );
+    assert_eq!(run.id, interrupted.id);
+    assert!(matches!(
+        agent_execution::process(&host, authority, Operation::CloseInterrupted { agent: agent.id, interrupted: run.id }).unwrap(),
+        Reply::Closed(agent) if agent.closed
+    ));
 }
 
 /// A window that is not attached to the restarted chat neither moves its

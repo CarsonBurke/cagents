@@ -254,14 +254,13 @@ impl Registry {
         let Some(lineage) = self.session_lineage(successor)? else {
             return Ok(Vec::new());
         };
-        let mut members = self.lineage_members(lineage)?;
-        if !members.contains(&lineage.0) {
-            members.push(lineage.0);
-        }
-        let mut agents = Vec::new();
-        for member in members.into_iter().filter(|member| *member != successor) {
-            agents.extend(self.agent_for_session(member)?);
-        }
+        let mut agents = lineage_agents_in(&self.db, lineage)?;
+        agents.retain(|agent| {
+            agent
+                .session
+                .as_ref()
+                .is_none_or(|session| session.id() != successor)
+        });
         Ok(agents)
     }
 
@@ -700,7 +699,7 @@ impl Registry {
     }
 }
 
-fn exact_predecessors(
+pub(super) fn exact_predecessors(
     db: &Connection,
     session: TerminalId,
 ) -> Result<(Option<Lineage>, Vec<TerminalId>), String> {
@@ -736,6 +735,18 @@ fn exact_predecessors(
     Ok((Some(lineage), predecessors))
 }
 
+pub(super) fn lineage_agents_in(db: &Connection, lineage: Lineage) -> Result<Vec<Agent>, String> {
+    let mut members = lineage_members_in(db, lineage)?;
+    if !members.contains(&lineage.0) {
+        members.push(lineage.0);
+    }
+    let mut agents = Vec::new();
+    for member in members {
+        agents.extend(super::execution::agent_for_session_in(db, member)?);
+    }
+    Ok(agents)
+}
+
 fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<Lineage>, String> {
     db.query_row(
         "SELECT lineage FROM session_lineages WHERE session_id = ?1",
@@ -769,18 +780,12 @@ fn lineage_members_in(db: &Connection, lineage: Lineage) -> Result<Vec<TerminalI
 }
 
 fn lineage_agent_in(db: &Connection, lineage: Lineage) -> Result<Option<Agent>, String> {
-    let mut members = lineage_members_in(db, lineage)?;
-    if !members.contains(&lineage.0) {
-        members.push(lineage.0);
-    }
-    let mut agents = Vec::new();
-    for member in members {
-        agents.extend(super::execution::agent_for_session_in(db, member)?);
-    }
-    Ok(match <[Agent; 1]>::try_from(agents) {
-        Ok([agent]) => Some(agent),
-        Err(_) => None,
-    })
+    Ok(
+        match <[Agent; 1]>::try_from(lineage_agents_in(db, lineage)?) {
+            Ok([agent]) => Some(agent),
+            Err(_) => None,
+        },
+    )
 }
 
 /// Whether a message to `agent`'s conversation becomes one of its runs: the

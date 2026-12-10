@@ -9677,10 +9677,8 @@ fn an_acknowledged_interruption_continues_as_an_owned_agent_run() {
 }
 
 #[test]
-fn a_person_continuing_an_interrupted_run_is_visible_to_its_owner_after_restart() {
-    if isolated("a_person_continuing_an_interrupted_run_is_visible_to_its_owner_after_restart")
-        .is_some()
-    {
+fn pane_takeover_survives_restart_and_the_owner_can_send_fresh_work() {
+    if isolated("pane_takeover_survives_restart_and_the_owner_can_send_fresh_work").is_some() {
         return;
     }
     let (host, request, path) = fixture();
@@ -9707,253 +9705,111 @@ fn a_person_continuing_an_interrupted_run_is_visible_to_its_owner_after_restart(
         };
         (store.agent_run(lost.run.id).unwrap(), session)
     };
-    let deliveries = Arc::new(chat::runtime::Deliveries::in_memory().unwrap());
-    host.lock().unwrap().chat_deliveries = Some(deliveries.clone());
+    host.lock().unwrap().chat_deliveries =
+        Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
     let client = 17;
-    let chat = session.id;
-    super::super::chat::process(&host, client, ClientRequest::ChatAttach { session }).unwrap();
-    let key = uuid::Uuid::new_v4();
+    let chat_id = session.id;
+    let send = |request| super::super::chat::process(&host, client, request);
+    send(ClientRequest::ChatAttach { session }).unwrap();
     let delivery = ClientRequest::ChatDeliver {
-        chat_id: chat,
+        chat_id,
         command: Command::Prompt {
             text: chat::CHECK_AND_CONTINUE.into(),
             attachments: Vec::new(),
             mode: PromptMode::Send,
         },
-        delivery: key,
+        delivery: uuid::Uuid::new_v4(),
     };
     #[cfg(target_os = "linux")]
     {
         {
             let mut state = host.lock().unwrap();
-            let instance = state.chats[&chat].execution_instance;
-            state.workspace_deferred_native.insert(chat, instance);
+            let instance = state.chats[&chat_id].execution_instance;
+            state.workspace_deferred_native.insert(chat_id, instance);
         }
         let refusal = super::super::chat::tests::deliver_across_deferred_reconnect(
             &host,
             client,
-            chat,
+            chat_id,
             delivery.clone(),
         )
         .unwrap_err();
         assert!(refusal.message.contains("still reconnecting"));
-        let lineage = store
-            .lock()
-            .unwrap()
-            .session_lineage(chat)
-            .unwrap()
-            .map_or(chat, |lineage| lineage.0);
-        assert!(deliveries.evidence(lineage, key).is_none());
+        assert_eq!(status(&host, &authority, agent).unwrap().1, interrupted);
         assert_eq!(prompts(path.parent().unwrap()), 1);
     }
+
     let database = rusqlite::Connection::open(&path).unwrap();
     database
         .execute_batch(
-            "CREATE TRIGGER delay_pane_receipt BEFORE UPDATE OF record ON agent_runs
-         WHEN json_extract(NEW.record, '$.pane_continuation') = 'accepted'
-         BEGIN SELECT RAISE(ABORT, 'fixture continuation write failure'); END;",
+            "CREATE TRIGGER refuse_pane_takeover BEFORE UPDATE OF record ON agent_runs
+         WHEN json_type(NEW.record, '$.pane_takeover') IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'fixture takeover write failure'); END;",
         )
         .unwrap();
-    assert!(matches!(
-        super::super::chat::process(&host, client, delivery.clone()).unwrap(),
-        ServerResponse::Accepted
-    ));
-    database
-        .execute_batch("DROP TRIGGER delay_pane_receipt;")
-        .unwrap();
     assert!(
-        store
-            .lock()
-            .unwrap()
-            .owner_agent_run(interrupted.id)
-            .unwrap()
-            .result
-            .diagnostic
-            .unwrap()
-            .contains("Delivery is unconfirmed")
+        send(delivery.clone())
+            .unwrap_err()
+            .message
+            .contains("fixture takeover write failure")
     );
+    assert_eq!(status(&host, &authority, agent).unwrap().1, interrupted);
+    assert_eq!(prompts(path.parent().unwrap()), 1);
+    database
+        .execute_batch("DROP TRIGGER refuse_pane_takeover;")
+        .unwrap();
 
-    // Status can recover acceptance from the ledger even without a retry
-    // from the pane that first sent the prompt.
+    for _ in 0..2 {
+        assert!(matches!(
+            send(delivery.clone()).unwrap(),
+            ServerResponse::Accepted
+        ));
+    }
     let (_, run) = status(&host, &authority, agent).unwrap();
     assert_eq!((run.id, run.state), (interrupted.id, State::Interrupted));
     let diagnostic = run.result.diagnostic.as_deref().unwrap();
-    assert!(diagnostic.starts_with("A person continued in the conversation."));
+    assert!(diagnostic.starts_with("A person took over this interrupted run"));
     assert!(diagnostic.ends_with(interrupted.result.diagnostic.as_deref().unwrap()));
-    assert!(matches!(
-        super::super::chat::process(&host, client, delivery).unwrap(),
-        ServerResponse::Accepted
-    ));
-    assert_eq!(
-        Registry::at(&path)
-            .unwrap()
-            .owner_agent_run(run.id)
-            .unwrap(),
-        run
-    );
+    let Reply::Status { run: waited, .. } =
+        process(&host, authority.clone(), Operation::Run(interrupted.id)).unwrap()
+    else {
+        panic!("expected the historical run");
+    };
+    assert_eq!(run, waited);
+    assert_eq!(Registry::at(&path).unwrap().agent_run(run.id).unwrap(), run);
 
+    let fresh = Submit {
+        idempotency_key: "fresh-owner-prompt".into(),
+        prompt: "Start a separate task".into(),
+        ..follow_up
+    };
     let refused = process(
         &host,
         authority.clone(),
         Operation::ContinueInterrupted {
-            request: Submit {
-                idempotency_key: "late-owner-retry".into(),
-                ..follow_up
-            },
+            request: fresh.clone(),
             interrupted: interrupted.id,
         },
     )
     .unwrap_err();
-    assert!(refused.contains("A person continued in the conversation."));
     assert!(
-        process(
-            &host,
-            authority,
-            Operation::CloseInterrupted {
-                agent,
-                interrupted: interrupted.id,
-            }
-        )
-        .is_err()
+        refused.starts_with(crate::agent_execution::ENDED)
+            && refused.contains("A person took over this interrupted run")
     );
     eventually(
         || prompts(path.parent().unwrap()) == 2,
         "the person continued once",
     );
-    assert_eq!(prompts(path.parent().unwrap()), 2);
-}
 
-#[test]
-fn an_explicit_pane_refusal_unblocks_status_and_the_owners_retry() {
-    use chat::runtime::{Deliveries, Rejection};
-
-    if isolated("an_explicit_pane_refusal_unblocks_status_and_the_owners_retry").is_some() {
-        return;
-    }
-    let (host, request, path) = fixture();
-    let authority = Authority::default();
-    let first = submit(&host, &authority, request.clone()).unwrap();
-    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
-    let agent = first.agent.id;
-    let lost_request = Submit {
-        destination: Destination::Existing(agent),
-        prompt: "Continue the work".into(),
-        idempotency_key: "lost-turn".into(),
-        ..request
-    };
-    let store = registry(&host).unwrap();
-    let (interrupted, chat_id, lineage) = {
-        let mut store = store.lock().unwrap();
-        let lost = store
-            .submit_agent(&Origin::User, &lost_request, now())
-            .unwrap();
-        assert!(store.claim_agent_dispatch(&lost, now()).unwrap());
-        store.interrupt_unproven_agent_runs(now()).unwrap();
-        let chat_id = store.agent(agent).unwrap().session.unwrap().id();
-        let lineage = store
-            .session_lineage(chat_id)
-            .unwrap()
-            .map_or(chat_id, |lineage| lineage.0);
-        (store.agent_run(lost.run.id).unwrap(), chat_id, lineage)
-    };
-    let deliveries = Arc::new(Deliveries::in_memory().unwrap());
-    let handle = {
-        let mut state = host.lock().unwrap();
-        state.chat_deliveries = Some(deliveries.clone());
-        state.chats[&chat_id].handle.clone()
-    };
-    let client = 17;
-    let HostedSession::Chat(session) = store.lock().unwrap().agent(agent).unwrap().session.unwrap()
-    else {
-        unreachable!()
-    };
-    super::super::chat::process(&host, client, ClientRequest::ChatAttach { session }).unwrap();
-    let continuation = || Command::Prompt {
-        text: chat::CHECK_AND_CONTINUE.into(),
-        attachments: Vec::new(),
-        mode: PromptMode::Send,
-    };
-    let send = |key| {
-        super::super::chat::process(
-            &host,
-            client,
-            ClientRequest::ChatDeliver {
-                chat_id,
-                command: continuation(),
-                delivery: key,
-            },
-        )
-    };
-    let retry = Operation::ContinueInterrupted {
-        request: Submit {
-            idempotency_key: "owner-retry".into(),
-            ..lost_request
-        },
-        interrupted: interrupted.id,
-    };
-    // Model an attempt whose admission returned without a final reply.
-    let begin = |key| {
-        assert!(
-            store
-                .lock()
-                .unwrap()
-                .begin_pane_continuation(agent, Some((lineage, key)))
-                .unwrap()
-                .is_some()
-        );
-    };
-    let record_refusal = |key| {
-        let refusal = Rejection::Refused("Fixture refused the send".into());
-        assert_eq!(
-            handle.deliver(&deliveries, lineage, continuation(), key, || Err::<
-                fn(bool),
-                _,
-            >(
-                refusal.clone()
-            )),
-            Err(refusal)
-        );
-    };
-    let key = uuid::Uuid::new_v4();
-    begin(key);
-    // No ledger row is not new work when the registry already tracks this key.
-    assert_eq!(
-        send(key).unwrap_err().message,
-        chat::failure::delivery::LOST_DELIVERY_OUTCOME,
-    );
-    assert!(
-        send(uuid::Uuid::new_v4())
-            .unwrap_err()
-            .message
-            .contains("earlier continuation is still unconfirmed")
-    );
-    assert_eq!(prompts(path.parent().unwrap()), 1);
-    let diagnostic = status(&host, &authority, agent)
-        .unwrap()
-        .1
-        .result
-        .diagnostic
-        .unwrap();
-    assert!(diagnostic.contains("Delivery is unconfirmed"));
-    assert!(
-        process(&host, authority.clone(), retry.clone())
-            .unwrap_err()
-            .contains("Delivery is unconfirmed")
-    );
-
-    record_refusal(key);
-    let (_, restored) = status(&host, &authority, agent).unwrap();
-    assert_eq!(restored.result.diagnostic, interrupted.result.diagnostic);
-    let later_key = uuid::Uuid::new_v4();
-    begin(later_key);
-    record_refusal(later_key);
-    // Acknowledging the interruption also reconciles a new refusal without
-    // requiring a status read first.
-    let Reply::Prompted { accepted, .. } = process(&host, authority, retry).unwrap() else {
-        panic!("expected the owner's continuation");
-    };
+    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    eventually(|| handle.is_idle(), "the person's continuation finished");
+    let accepted = submit(&host, &authority, fresh).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
-    assert_eq!(prompts(path.parent().unwrap()), 2);
+    assert_eq!(
+        status(&host, &authority, agent).unwrap().1.id,
+        accepted.run.id
+    );
+    assert_eq!(prompts(path.parent().unwrap()), 3);
 }
 
 /// Retrying a follow-up whose run the agent received and that has since

@@ -250,14 +250,8 @@ fn accept_with_acknowledgment(
         return Err(crate::agent_execution::AcceptanceError::UpdateInProgress);
     }
     let registry = registry(host)?;
-    let deliveries = acknowledge_interrupted.and_then(|_| {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chat_deliveries
-            .clone()
-    });
     let previous = {
-        let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let previous = match acknowledge_interrupted {
             Some(run) => store.previous_agent_continuation(&origin, &request, run)?,
             None => store.previous_agent_acceptance(&origin, &request)?,
@@ -267,13 +261,6 @@ fn accept_with_acknowledgment(
         {
             // Report the interruption before examining the usage limit or
             // handing pending messages to the provider.
-            if let (Some(deliveries), Some(interrupted)) = (&deliveries, acknowledge_interrupted)
-                && store.agent(agent)?.origin == origin
-                && let Some((run, delivery)) = store.pending_agent_pane_delivery(agent)?
-                && run == interrupted
-            {
-                settle_pane_continuation(&mut store, deliveries, run, delivery)?;
-            }
             store.validate_agent_follow_up(&origin, agent, acknowledge_interrupted)?;
         }
         previous
@@ -352,14 +339,13 @@ fn accept_with_acknowledgment(
         {
             mailbox::hand_earlier(host, &registry, &origin, agent, limited)?;
         }
-        // A conditional close holds the same gate from checking the
-        // interruption through teardown. Release it before calling start.
+        // A conditional close holds this gate from checking its standing
+        // run through teardown. Even a fresh prompt can change that run
+        // after the person took over. Release the gate before calling start.
         let accepted = {
             let gate = match request.destination {
-                Destination::Existing(agent) if acknowledge_interrupted.is_some() => {
-                    Some(agent_gate(host, agent))
-                }
-                _ => None,
+                Destination::Existing(agent) => Some(agent_gate(host, agent)),
+                Destination::New(_) => None,
             };
             let _guard = gate
                 .as_ref()
@@ -1832,53 +1818,14 @@ pub(super) fn status(
     id: AgentId,
 ) -> Result<(Agent, Run), String> {
     let origin = origin(host, authority)?;
-    let deliveries = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chat_deliveries
-        .clone();
     let registry = registry(host)?;
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let agent = registry.agent(id)?;
     if agent.origin != origin {
         return Err("This caller does not own the agent".into());
     }
     let run = registry.standing_agent_run(id)?;
-    let run = reconcile_pane_continuation(&mut registry, deliveries.as_deref(), run)?;
     Ok((agent, run))
-}
-
-fn reconcile_pane_continuation(
-    registry: &mut Registry,
-    deliveries: Option<&chat::runtime::Deliveries>,
-    run: Run,
-) -> Result<Run, String> {
-    if run.state == State::Interrupted
-        && let Some(deliveries) = deliveries
-        && let Some(delivery) = registry.pending_pane_continuation_delivery(run.id)?
-        && settle_pane_continuation(registry, deliveries, run.id, delivery)?.is_some()
-    {
-        return registry.owner_agent_run(run.id);
-    }
-    Ok(run)
-}
-
-pub(super) fn settle_pane_continuation(
-    registry: &mut Registry,
-    deliveries: &chat::runtime::Deliveries,
-    run: RunId,
-    (lineage, key): (TerminalId, chat::DeliveryKey),
-) -> Result<Option<chat::runtime::DeliveryEvidence>, String> {
-    let Some(evidence) = deliveries.evidence(lineage, key) else {
-        return Ok(None);
-    };
-    match registry.finish_pane_continuation((run, Some((lineage, key))), evidence) {
-        Ok(()) => Ok(Some(evidence)),
-        Err(error) => {
-            tracing::warn!(%error, %run, "Cannot reconcile pane continuation");
-            Ok(None)
-        }
-    }
 }
 
 /// A live parent turn can be working ahead of the standing run. Preserve
@@ -2667,10 +2614,7 @@ pub(super) fn close_owned(
             && !agent.closed
         {
             let standing = store.standing_agent_run(id)?;
-            if standing.id != expected
-                || standing.state != State::Interrupted
-                || store.agent_run_has_pane_continuation(expected)?
-            {
+            if standing.id != expected || standing.state != State::Interrupted {
                 return Err("The listed interruption no longer blocks this agent. Check its current status before closing it".into());
             }
         }
@@ -2915,19 +2859,13 @@ pub(super) fn process(
         }
         Operation::Run(id) => {
             let origin = origin(host, &authority)?;
-            let deliveries = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .chat_deliveries
-                .clone();
             let registry = registry(host)?;
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let run = registry.owner_agent_run(id)?;
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let run = registry.agent_run(id)?;
             let agent = registry.agent(run.agent)?;
             if agent.origin != origin {
                 return Err("This caller does not own the agent".into());
             }
-            let run = reconcile_pane_continuation(&mut registry, deliveries.as_deref(), run)?;
             Ok(Reply::Status { agent, run })
         }
         Operation::List => {

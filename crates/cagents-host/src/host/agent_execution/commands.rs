@@ -70,10 +70,18 @@ pub(in crate::host) fn submit_command(
             mailbox::hand_earlier(host, &registry, origin, agent, false)
                 .map_err(|error| RunError::Unavailable(error.to_string()))?;
         }
-        let result = registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .submit_command_agent(origin, &request, None, recorded, command, now());
+        // Like agent send, a saved command can change the standing run
+        // that a conditional close already checked under this gate.
+        let gate = agent.map(|agent| agent_gate(host, agent));
+        let result = {
+            let _dispatch = gate
+                .as_ref()
+                .map(|gate| gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+            registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .submit_command_agent(origin, &request, None, recorded, command, now())
+        };
         match result {
             Err(SubmissionError::Execution(crate::agent_execution::AcceptanceError::Invalid(
                 message,

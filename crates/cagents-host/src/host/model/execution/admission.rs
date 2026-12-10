@@ -9,16 +9,15 @@ use super::super::{
 };
 use super::{
     Registry, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND, active_run,
-    advance_agent_run_in, decode, encode, pin_agent_directory_in, read_agent, require_checkout,
-    require_placement,
+    advance_agent_run_in, claim_agent_interaction_in, decode, encode, pin_agent_directory_in,
+    read_agent, read_agent_run, require_checkout, require_placement,
 };
 use crate::{
     agent_execution::{
-        AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_CHILDREN,
+        AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, Lineage, MAX_CHILDREN,
         MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Update,
         concurrency::{self, Holder, LimitReached, Limits},
     },
-    chat::runtime::DeliveryEvidence,
     commands::RunError,
     model::{AgentId, ChannelId, RunId, TerminalId},
 };
@@ -30,80 +29,99 @@ struct Selection<'a> {
     directory: Option<DirectoryIdentity>,
 }
 
-type PaneDelivery = (TerminalId, crate::chat::DeliveryKey);
-type PaneContinuationAttempt = (RunId, Option<PaneDelivery>);
+const PANE_TAKEOVER: &str = "A person took over this interrupted run from the conversation. Check their progress before sending new work.";
 
 impl Registry {
-    /// Fence an owner's retry before delivering a person's follow-up. This
-    /// fact belongs to the interrupted run and leaves its outcome intact.
-    /// The caller holds the agent's dispatch gate through delivery.
-    pub(crate) fn begin_pane_continuation(
+    /// Find the agent a pane can take over, including a successor whose
+    /// lineage is recorded before the agent has adopted it.
+    pub(crate) fn pane_continuation_agent(
+        &self,
+        chat: TerminalId,
+    ) -> Result<Option<Agent>, String> {
+        pane_continuation_agent_in(&self.db, chat)
+    }
+
+    /// Called under the agent's dispatch gate for newly admitted pane work,
+    /// before enqueue. The old outcome stays Interrupted. Taking ownership,
+    /// withdrawing work queued behind it, and releasing its slot commit
+    /// together, regardless of how the subsequent delivery ends.
+    pub(crate) fn admit_pane_continuation(
         &mut self,
-        agent: AgentId,
-        delivery: Option<PaneDelivery>,
-    ) -> Result<Option<PaneContinuationAttempt>, String> {
+        chat: TerminalId,
+        expected: Option<AgentId>,
+        now_ms: u64,
+    ) -> Result<bool, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let Some(run) = unacknowledged_interruption(&tx, agent)? else {
-            if active_run(&tx, agent)?.is_some() {
+        let agent = pane_continuation_agent_in(&tx, chat)?;
+        if agent.as_ref().map(|agent| agent.id) != expected {
+            return Err(
+                "The conversation's agent changed. Check its status before continuing".into(),
+            );
+        }
+        let Some(agent) = agent else {
+            return Ok(false);
+        };
+        let Some(interrupted) = unacknowledged_interruption(&tx, agent.id)? else {
+            if active_run(&tx, agent.id)?.is_some() {
                 return Err(
                     "The managed run has not settled. Check its status before continuing".into(),
                 );
             }
-            return Ok(None);
+            if agent
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id() == chat)
+            {
+                claim_agent_interaction_in(&tx, agent.id, None)?;
+                tx.commit().map_err(|error| error.to_string())?;
+            }
+            return Ok(false);
         };
-        match pane_continuation(&tx, run)?.as_deref() {
-            None => set_pane_continuation(&tx, run, Some("pending"), delivery)?,
-            Some("accepted") => return Ok(None),
-            Some(state) => return Err(pane_continuation_message(state).into()),
+        fail_queued_after_interruption(&tx, agent.id, now_ms)?;
+        claim_agent_interaction_in(&tx, agent.id, None)?;
+        let mut run = read_agent_run(&tx, interrupted)?;
+        run.revision = run
+            .revision
+            .checked_add(1)
+            .ok_or("Agent run revision exhausted")?;
+        let mut diagnostic = PANE_TAKEOVER.to_owned();
+        if let Some(original) = run.result.diagnostic.take() {
+            diagnostic.push(' ');
+            diagnostic.push_str(&original);
         }
+        crate::agent_execution::truncate(
+            &mut diagnostic,
+            crate::agent_execution::MAX_DIAGNOSTIC_BYTES,
+        );
+        run.result.diagnostic = Some(diagnostic);
+        // Earlier queued work may have later run IDs. Keep the interrupted
+        // run standing until a new run is admitted, including for bulk close.
+        tx.execute(
+            "UPDATE agent_runs SET revision = ?2,
+             record = json_set(record, '$.revision', ?2, '$.result', json(?3), '$.pane_takeover',
+                 json_object('at_ms', ?4, 'last_admitted_run', (
+                     SELECT tail.id FROM agent_runs tail WHERE tail.agent = agent_runs.agent
+                     ORDER BY tail.rowid DESC LIMIT 1
+                 )))
+             WHERE id = ?1",
+            params![
+                interrupted.to_string(),
+                run.revision,
+                encode(&run.result)?,
+                now_ms
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(Some((run, delivery)))
-    }
-
-    pub(crate) fn pending_agent_pane_delivery(
-        &self,
-        agent: AgentId,
-    ) -> Result<Option<(RunId, PaneDelivery)>, String> {
-        let Some(run) = unacknowledged_interruption(&self.db, agent)? else {
-            return Ok(None);
-        };
-        Ok(pending_pane_delivery(&self.db, run)?.map(|delivery| (run, delivery)))
-    }
-
-    pub(crate) fn pending_pane_continuation_delivery(
-        &self,
-        run: RunId,
-    ) -> Result<Option<PaneDelivery>, String> {
-        pending_pane_delivery(&self.db, run)
-    }
-
-    pub(crate) fn finish_pane_continuation(
-        &mut self,
-        (run, delivery): PaneContinuationAttempt,
-        evidence: DeliveryEvidence,
-    ) -> Result<(), String> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        if pane_continuation(&tx, run)?.as_deref() != Some("pending")
-            || pending_pane_delivery(&tx, run)? != delivery
-        {
-            return Ok(());
-        }
-        let continuation = match evidence {
-            DeliveryEvidence::Accepted => Some("accepted"),
-            DeliveryEvidence::Refused => None,
-        };
-        set_pane_continuation(&tx, run, continuation, None)?;
-        tx.commit().map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn agent_run_has_pane_continuation(&self, run: RunId) -> Result<bool, String> {
-        Ok(pane_continuation(&self.db, run)?.is_some())
+        Ok(true)
     }
 
     /// Durable acceptance precedes any process creation or prompt delivery.
@@ -627,6 +645,35 @@ pub(crate) const EARLIER_MESSAGES: &str =
 /// The most prompts an agent holds while its current run continues.
 pub(super) const MAX_QUEUED: usize = 8;
 
+fn pane_continuation_agent_in(db: &Connection, chat: TerminalId) -> Result<Option<Agent>, String> {
+    if let Some(agent) = super::agent_for_session_in(db, chat)? {
+        return Ok(Some(agent));
+    }
+    let (lineage, predecessors) = lineage::exact_predecessors(db, chat)?;
+    let mut agents = lineage::lineage_agents_in(db, lineage.unwrap_or(Lineage(chat)))?.into_iter();
+    let agent = agents.next();
+    if agents.next().is_some() {
+        return Err("More than one open agent claims the resumed conversation's lineage".into());
+    }
+    if let Some(agent) = &agent
+        && let Some(source) = &agent.session
+        && !predecessors.contains(&source.id())
+    {
+        return Err(crate::chat::failure::delivery::UNFOLLOWED_RESTART.into());
+    }
+    Ok(agent)
+}
+
+fn pane_took_over(db: &Connection, agent: AgentId, run: RunId) -> Result<bool, String> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND agent = ?2
+         AND json_extract(record, '$.pane_takeover.at_ms') IS NOT NULL)",
+        params![run.to_string(), agent.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
 fn unacknowledged_interruption(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {
     db.query_row(
         &format!(
@@ -642,83 +689,6 @@ fn unacknowledged_interruption(db: &Connection, agent: AgentId) -> Result<Option
     .transpose()
 }
 
-fn pane_continuation(db: &Connection, run: RunId) -> Result<Option<String>, String> {
-    db.query_row(
-        "SELECT json_extract(record, '$.pane_continuation') FROM agent_runs WHERE id = ?1",
-        [run.to_string()],
-        |row| row.get(0),
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn pending_pane_delivery(db: &Connection, run: RunId) -> Result<Option<PaneDelivery>, String> {
-    db.query_row(
-        "SELECT json_extract(record, '$.pane_continuation_lineage'),
-                    json_extract(record, '$.pane_continuation_delivery')
-             FROM agent_runs WHERE id = ?1
-             AND json_extract(record, '$.pane_continuation') = 'pending'
-             AND json_type(record, '$.pane_continuation_lineage') = 'text'",
-        [run.to_string()],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )
-    .optional()
-    .map_err(|error| error.to_string())?
-    .map(|(lineage, delivery)| {
-        Ok((
-            lineage
-                .parse()
-                .map_err(|_| "Invalid pane continuation lineage")?,
-            delivery
-                .parse()
-                .map_err(|_| "Invalid pane continuation delivery key")?,
-        ))
-    })
-    .transpose()
-}
-
-fn set_pane_continuation(
-    tx: &Transaction<'_>,
-    run: RunId,
-    continuation: Option<&str>,
-    delivery: Option<PaneDelivery>,
-) -> Result<(), String> {
-    // The terminal run's record permits private metadata without changing the
-    // wire representation of Run. Its original result stays available.
-    let changed = tx
-        .execute(
-            "UPDATE agent_runs SET revision = revision + 1, record = CASE WHEN ?2 IS NULL
-            THEN json_remove(json_set(record, '$.revision', revision + 1),
-                '$.pane_continuation', '$.pane_continuation_delivery', '$.pane_continuation_lineage')
-            ELSE json_set(record, '$.revision', revision + 1, '$.pane_continuation', ?2,
-                '$.pane_continuation_delivery', ?3, '$.pane_continuation_lineage', ?4)
-            END WHERE id = ?1 AND state = 'interrupted'
-            AND json_extract(record, '$.pane_continuation') IS NOT ?2",
-            params![
-                run.to_string(),
-                continuation,
-                delivery.map(|(_, key)| key.to_string()),
-                delivery.map(|(lineage, _)| lineage.to_string()),
-            ],
-        )
-        .map_err(|error| error.to_string())?;
-    if changed != 0 {
-        tx.execute(
-            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
-            [],
-        )
-        .map_err(|error| error.to_string())?;
-    }
-    Ok(())
-}
-
-pub(super) fn pane_continuation_message(state: &str) -> &'static str {
-    if state == "accepted" {
-        "A person continued in the conversation. Check their progress before retrying this work."
-    } else {
-        "A person tried to continue in the conversation. Delivery is unconfirmed. Check the conversation before retrying this work."
-    }
-}
-
 fn validate_follow_up(
     db: &Connection,
     origin: &Origin,
@@ -732,16 +702,17 @@ fn validate_follow_up(
     if agent.closed {
         return Err("The agent is closed".into());
     }
+    if let Some(run) = acknowledge_interrupted
+        && pane_took_over(db, id, run)?
+    {
+        return Err(format!("{}{PANE_TAKEOVER}", crate::agent_execution::ENDED));
+    }
     let Some(run) = unacknowledged_interruption(db, id)? else {
         if acknowledge_interrupted.is_some() {
             return Err("This agent has no unacknowledged interrupted run. Check its latest status before sending more work".into());
         }
         return Ok(agent);
     };
-
-    if let Some(continuation) = pane_continuation(db, run)? {
-        return Err(pane_continuation_message(&continuation).into());
-    }
 
     let pending_launch: bool = db
         .query_row(
