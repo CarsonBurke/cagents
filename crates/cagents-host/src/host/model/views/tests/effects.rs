@@ -324,6 +324,87 @@ fn a_new_primary_conversation_carries_the_channel_title_it_reset() {
 }
 
 #[test]
+fn replay_preserves_a_codex_panes_confirmed_thread() {
+    use crate::chat::{Launch, NativeContinuity, Session};
+
+    let (mut registry, _directory, channel, _) = setup();
+    let mut pane = live_source_pane();
+    let CardKind::Terminal(terminal) = &pane.kind else {
+        unreachable!()
+    };
+    let proof = terminal.continuity.live_proof().unwrap();
+    let mut unnamed = Session {
+        id: terminal.id,
+        launch: Launch {
+            provider: crate::agent::Provider::Codex,
+            recipe: crate::model::LaunchRecipe {
+                program: "codex".into(),
+                arguments: vec!["--remote".into(), "unix://".into()],
+                ..terminal.launch.clone()
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(proof.clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: NativeContinuity::ReconnectOnly,
+    };
+    assert!(unnamed.claim_owned_codex_listener(std::path::Path::new("/run/fixture"), &proof));
+    pane.kind = CardKind::Chat(unnamed.clone());
+    let scope = Scope::Channel(channel);
+    seed(&mut registry, channel, vec![pane.clone()]);
+    let mut subscriber = Subscriber::new(&registry);
+
+    let mut renamed = pane.clone();
+    renamed.user_title = Some("Review".into());
+    let rename = edit(
+        &mut registry,
+        channel,
+        Change::Update {
+            before: pane,
+            pane: renamed.clone(),
+        },
+    );
+    assert_eq!(
+        subscriber.follow(&mut registry, &rename).1,
+        vec![scope.clone()]
+    );
+
+    let mut named = unnamed;
+    named.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    named.native_continuity = NativeContinuity::Durable {
+        provider_version: "0.172.0".into(),
+    };
+    let mut confirmed = renamed.clone();
+    confirmed.kind = CardKind::Chat(named.clone());
+    let learn = edit(
+        &mut registry,
+        channel,
+        Change::Update {
+            before: renamed.clone(),
+            pane: confirmed.clone(),
+        },
+    );
+    subscriber.follow(&mut registry, &learn);
+
+    renamed.user_title = Some("Review tomorrow".into());
+    let stale = edit(
+        &mut registry,
+        channel,
+        Change::Update {
+            before: confirmed,
+            pane: renamed,
+        },
+    );
+    assert!(subscriber.follow(&mut registry, &stale).1.is_empty());
+    let (view, _) = registry.view_snapshot(&scope).unwrap();
+    let view = view.unwrap();
+    assert_eq!(view.panes[0].kind, CardKind::Chat(named));
+    assert_eq!(view.panes[0].user_title.as_deref(), Some("Review tomorrow"));
+}
+
+#[test]
 fn an_unchanged_edit_carries_no_effects() {
     let (mut r, _directory, a, _) = setup();
     let first = pane();
