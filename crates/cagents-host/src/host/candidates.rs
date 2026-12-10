@@ -239,10 +239,9 @@ impl Handle {
                         if let Some(author) = &candidate.author {
                             let message = MessageId::from_uuid(*feedback_id);
                             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-                            agent_execution::candidates::author_message(
+                            agent_execution::candidates::previous_author_feedback(
                                 &registry, author, message, &text,
                             )?
-                            .map(|_| FeedbackDelivery::Sent { message })
                         } else {
                             None
                         }

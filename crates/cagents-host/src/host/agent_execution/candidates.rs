@@ -161,10 +161,9 @@ pub(in crate::host) fn deliver_author(
     };
     {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-        if author_message(&store, author, message.id, &message.body)?.is_some() {
-            return Ok(FeedbackDelivery::Sent {
-                message: message.id,
-            });
+        if let Some(delivery) = previous_author_feedback(&store, author, message.id, &message.body)?
+        {
+            return Ok(delivery);
         }
         let lineage = store
             .session_lineage(author.session)?
@@ -206,21 +205,24 @@ pub(in crate::host) fn deliver_author(
 
 /// An idempotent handoff may already have posted its message before the
 /// daemon saved the candidate's receipt.
-pub(in crate::host) fn author_message(
+pub(in crate::host) fn previous_author_feedback(
     store: &Registry,
     author: &Author,
     id: MessageId,
     text: &str,
-) -> Result<Option<Message>, String> {
-    let posted = store.message(id)?;
-    if posted.as_ref().is_some_and(|posted| {
-        posted.from.lineage.is_some()
-            || posted.to.lineage != Some(author.lineage)
-            || !same_feedback(&posted.body, text)
-    }) {
-        return Err("This feedback ID already belongs to another message".into());
+) -> Result<Option<FeedbackDelivery>, String> {
+    let Some(posted) = store.message(id)? else {
+        return Ok(None);
+    };
+    if posted.from.lineage.is_some()
+        || posted.to.lineage != Some(author.lineage)
+        || !same_feedback(&posted.body, text)
+    {
+        return Ok(Some(FeedbackDelivery::Failed(
+            "This feedback ID already belongs to another message".into(),
+        )));
     }
-    Ok(posted)
+    Ok(Some(FeedbackDelivery::Sent { message: id }))
 }
 
 /// Whether a retry's text is the feedback already delivered under its ID.
@@ -264,7 +266,9 @@ pub(in crate::host) fn previous_new_feedback(
                 && provider.is_none_or(|provider| spec.provider == provider)
                 && account.is_none_or(|account| spec.account.as_ref() == Some(account)))
     {
-        return Err("The feedback ID already identifies another agent request".into());
+        return Ok(Some(FeedbackDelivery::Failed(
+            "The feedback ID already identifies another agent request".into(),
+        )));
     }
     Ok(store
         .previous_agent_acceptance(&origin, &request)?

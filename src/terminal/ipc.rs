@@ -529,7 +529,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// subscriber of a chat, shown or not, what the provider will run in it by
 /// itself, so its sidebar row can say it is not finished.
 /// Version 295 appends the terminal agent's last scheduled run time.
-pub const PROTOCOL_VERSION: u16 = 295;
+/// Version 296 includes the mailbox state of candidate author feedback.
+pub const PROTOCOL_VERSION: u16 = 296;
 pub const FILE_DOWNLOAD_PROTOCOL: u16 = 281;
 /// Version 284 appends the `ListPage` device operation and its
 /// `DirectoryPage` reply, which read a device folder a page at a time.

@@ -716,11 +716,19 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
     let posted = begin(FeedbackDestination::Author);
     let message = MessageId::from_uuid(posted);
     let interrupted = begin(FeedbackDestination::Author);
+    let conflicting = begin(FeedbackDestination::Author);
     let started = begin(new_session.clone());
     let unstarted = begin(new_session);
 
     let text = feedback_text(&candidate, &feedback).unwrap();
     agent_execution::candidates::deliver_author(&host, &author, posted, text.clone()).unwrap();
+    agent_execution::candidates::deliver_author(
+        &host,
+        &author,
+        conflicting,
+        "An unrelated message using that ID".into(),
+    )
+    .unwrap();
     let accepted = registry
         .lock()
         .unwrap()
@@ -787,6 +795,10 @@ fn startup_repairs_feedback_from_durable_handoffs_without_sending_again() {
     for missing in [interrupted, unstarted] {
         assert!(matches!(deliveries[&missing], FeedbackDelivery::Failed(_)));
     }
+    assert_eq!(
+        deliveries[&conflicting],
+        &FeedbackDelivery::Failed("This feedback ID already belongs to another message".into()),
+    );
     assert_eq!(
         repaired
             .events
