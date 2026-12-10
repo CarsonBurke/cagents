@@ -90,8 +90,8 @@ pub struct ChangesDigest {
     pub untracked: usize,
     /// `None` when no conversation's edits were given to compare with.
     pub chat: Option<ChatShare>,
-    /// The first change in the order the list shows them, which a review
-    /// opens on.
+    /// The change a review opens on: the first this conversation made, else
+    /// the first the list shows.
     pub first: Option<(ChangeArea, RepoPath)>,
     pub next: NextStep,
     /// Where the branch stands whatever is uncommitted: push, publish, up
@@ -208,6 +208,9 @@ fn digest_of(
         return None;
     }
     let totals = source.totals;
+    // A review starts at what this conversation changed, else at the
+    // first change listed.
+    let mut chat_first = None;
     let chat = edited.map(|edited| {
         let mut share = ChatShare::default();
         let mut seen = BTreeSet::new();
@@ -215,6 +218,7 @@ fn digest_of(
             for row in &group.rows {
                 let path = source.key.canonical_path.join(row.entry.path.as_path());
                 if edited(&path) {
+                    chat_first.get_or_insert_with(|| (row.entry.area, row.entry.path.clone()));
                     share.added += row.entry.added_lines.unwrap_or(0);
                     share.removed += row.entry.removed_lines.unwrap_or(0);
                     if seen.insert(&row.entry.path) {
@@ -225,11 +229,13 @@ fn digest_of(
         }
         share
     });
-    let first = source.groups.iter().find_map(|group| {
-        group
-            .rows
-            .first()
-            .map(|row| (row.entry.area, row.entry.path.clone()))
+    let first = chat_first.or_else(|| {
+        source.groups.iter().find_map(|group| {
+            group
+                .rows
+                .first()
+                .map(|row| (row.entry.area, row.entry.path.clone()))
+        })
     });
     Some(ChangesDigest {
         key: source.key.clone(),
