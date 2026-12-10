@@ -6031,4 +6031,4 @@ pub(in crate::app) fn test_model_channel() -> (ModelPublisher, TestModelRequests
 #[cfg(test)]
 pub(super) mod test_server;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

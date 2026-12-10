@@ -3058,11 +3058,12 @@ impl State {
                             Action::CancelRun,
                             !busy && run.firing.state.is_active(),
                         ),
-                        button(
-                            "Open agent",
-                            Action::OpenSession,
-                            !busy && open_agent.is_ok(),
-                        ),
+                        crate::ui_controls::button::secondary("Open agent")
+                            .id(open_run_agent_id(run.firing.id))
+                            .on_press_maybe(
+                                (!busy && open_agent.is_ok()).then_some(Action::OpenSession),
+                            )
+                            .into(),
                     ])
                     .spacing(space::S)
                     .wrap(),
@@ -3650,6 +3651,9 @@ fn button_owned(label: String, action: Action, enabled: bool) -> Element<'static
 }
 fn refresh_id() -> widget::Id {
     widget::Id::new("automation.refresh")
+}
+pub fn open_run_agent_id(firing: Uuid) -> widget::Id {
+    widget::Id::new(format!("automation.open-run-agent-{firing}"))
 }
 /// Where the discard question opens: on keeping the draft, since
 /// discarding it loses the changes for good.

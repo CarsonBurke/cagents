@@ -127,7 +127,55 @@ fn reply_to(
         sequence,
         result: Arc::new(Ok(Response::Detail(Box::new(detail)))),
         receipt_source: Some(receipt_source),
+        open_from: None,
     }));
+}
+
+#[test]
+fn a_history_open_reply_keeps_sidebar_search_focused() {
+    use super::super::{tests::AppFrames, workspace_model_sync::tests::mounted_automation_chat};
+
+    let (mut app, model, pane, _) = mounted_automation_chat();
+    drop(app.open_utility_card(CardKind::Automations));
+    let automation_card = app.utility_card(&CardKind::Automations).unwrap();
+    let mut detail = receipt();
+    let agent = model.agents[0].clone();
+    let crate::agent_execution::Origin::Automation { id } = agent.origin else {
+        unreachable!("the fixture has an automation agent");
+    };
+    detail.firing.automation = id;
+    detail.firing.agent = Some(agent.id);
+    detail.run.as_mut().unwrap().agent = agent.id;
+    detail.agent = Some(agent);
+    run_notice(&mut detail, 3, Kind::Succeeded);
+    let open = HistoryOpen {
+        firing: detail.firing.id,
+        card: automation_card,
+        generation: app.workspace_view_generation,
+    };
+    drop(app.update_automation_ui(Action::Run(open.firing)));
+    reply(&mut app, 1, detail.clone(), &host("history"));
+    drop(app.update_automation_ui(Action::OpenSession));
+    assert!(!app.automation_ui.can_open_run());
+
+    let mut frames = AppFrames::new();
+    frames.settle(&mut app, open.focus());
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::open_run_agent_id(open.firing))
+    );
+    let search = app.update(Message::FocusProjectSearch);
+    frames.settle(&mut app, search);
+    assert_eq!(frames.focused, Some(sidebar::search_focus_id()));
+
+    frames.settle(
+        &mut app,
+        automation_reply(2, Ok(Response::Detail(Box::new(detail))), None, Some(open)),
+    );
+    assert!(app.automation_ui.can_open_run());
+    assert!(app.card_state(pane.id).is_some());
+    assert_eq!(app.workspace.focused(), Some(automation_card));
+    assert_eq!(frames.focused, Some(sidebar::search_focus_id()));
 }
 
 #[test]

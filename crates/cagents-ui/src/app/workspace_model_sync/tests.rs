@@ -4716,7 +4716,7 @@ fn a_saved_automation_title_that_normalizes_to_empty_uses_a_pane_title() {
     }
 }
 
-fn mounted_automation_chat() -> (
+pub(in crate::app) fn mounted_automation_chat() -> (
     Cagents,
     crate::workspace_model::WorkspaceModel,
     crate::workspace_model::views::Pane,

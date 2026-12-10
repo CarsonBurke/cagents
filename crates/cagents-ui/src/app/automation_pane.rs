@@ -4,6 +4,7 @@ use super::automation_ui::transport;
 use super::request_failure::Activity;
 use super::*;
 use crate::agent_execution::{HostedSession, Origin};
+use crate::model::ChannelId;
 
 #[derive(Clone, Default)]
 pub(super) struct State {

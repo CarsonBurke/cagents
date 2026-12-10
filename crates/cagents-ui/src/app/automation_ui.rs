@@ -6,6 +6,50 @@ pub(super) mod transport;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone, Copy)]
+struct HistoryOpen {
+    firing: uuid::Uuid,
+    card: CardId,
+    generation: u64,
+}
+
+impl HistoryOpen {
+    fn focus(self) -> Task<Message> {
+        iced::widget::operation::focus(crate::automation_ui::open_run_agent_id(self.firing))
+            .map(cosmic::Action::App)
+    }
+}
+
+fn automation_reply(
+    sequence: u64,
+    result: Result<crate::automations::Response, String>,
+    receipt_source: Option<(CardId, HostSessionProof)>,
+    history_open: Option<HistoryOpen>,
+) -> Task<Message> {
+    let result = Arc::new(result);
+    if let Some(open) = history_open {
+        let opener = crate::automation_ui::open_run_agent_id(open.firing);
+        // The control may have disappeared while the request was pending.
+        // Always deliver the receipt so the history leaves its busy state.
+        crate::ui_controls::focused_control()
+            .map(move |focused| Message::AutomationReceived {
+                sequence,
+                result: Arc::clone(&result),
+                receipt_source: receipt_source.clone(),
+                open_from: (focused.as_ref() == Some(&opener))
+                    .then_some((open.card, open.generation)),
+            })
+            .map(cosmic::Action::App)
+    } else {
+        cosmic::task::message(Message::AutomationReceived {
+            sequence,
+            result,
+            receipt_source,
+            open_from: None,
+        })
+    }
+}
+
 impl Cagents {
     pub(super) fn automation_subscription(&self) -> Subscription<Message> {
         if self.refresh_ui.focused
@@ -90,13 +134,14 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([self.apply_automation_ui(action, None), reviewer])
+        Task::batch([self.apply_automation_ui(action, None, None), reviewer])
     }
 
     pub(super) fn apply_automation_ui(
         &mut self,
         action: Action,
         receipt_source: Option<(CardId, HostSessionProof)>,
+        open_from: Option<(CardId, u64)>,
     ) -> Task<Message> {
         let starts_work = matches!(action, Action::RunNow | Action::CancelRun)
             || matches!(action, Action::Confirm(token)
@@ -169,9 +214,20 @@ impl Cagents {
                 Task::none()
             }
             Some(Effect::Request { sequence, request }) => {
+                let history_open = match &request {
+                    crate::automations::Request::ShowFiring { id } if opens_run => self
+                        .utility_card(&CardKind::Automations)
+                        .map(|card| HistoryOpen {
+                            firing: *id,
+                            card,
+                            generation: self.workspace_view_generation,
+                        }),
+                    _ => None,
+                };
+                let focus = history_open.map_or_else(Task::none, HistoryOpen::focus);
                 let context = transport::Context::capture();
                 let opens_writable_pane = opens_run && !self.workspace_write_held();
-                iced::Task::future(async move {
+                let request = iced::Task::future(async move {
                     tokio::task::spawn_blocking(move || {
                         let activity = super::request_failure::Activity::automation(&request);
                         let scoped = context.is_scoped();
@@ -229,11 +285,8 @@ impl Cagents {
                         }
                         Err(error) => (Err(error), Vec::new(), None, None),
                     };
-                    let received = cosmic::task::message(Message::AutomationReceived {
-                        sequence,
-                        result: Arc::new(result),
-                        receipt_source: receipt_card.zip(host),
-                    });
+                    let received =
+                        automation_reply(sequence, result, receipt_card.zip(host), history_open);
                     let model = opened_model.map_or_else(Task::none, |model| {
                         cosmic::task::message(Message::WorkspaceModelObserved(
                             super::workspace_model_sync::ModelUpdate::Read(model),
@@ -247,9 +300,22 @@ impl Cagents {
                         ))
                     };
                     labels.chain(model).chain(received)
-                })
+                });
+                focus.chain(request)
             }
             Some(Effect::OpenRun(detail)) => {
+                if !open_from.is_some_and(|(card, generation)| {
+                    generation == self.workspace_view_generation
+                        && self.utility_card(&CardKind::Automations) == Some(card)
+                        && self
+                            .workspace
+                            .visibility(card)
+                            .is_some_and(VisibilityClass::is_mounted)
+                }) || self.workspace_inputs_blocked()
+                    || self.navigation_completion_blocked()
+                {
+                    return Task::none();
+                }
                 let Some(agent) = openable_run_agent(&detail) else {
                     self.status = Some(TransientNotice::warning(
                         "This run has no agent to open. Its result remains in history.",
@@ -309,13 +375,9 @@ impl Cagents {
                     }
                 };
                 let adopted = self.adopt_execution_agent(agent).unwrap_or_else(Task::none);
-                Task::batch([
-                    adopted,
-                    selected,
-                    cosmic::task::message(Message::FocusCard(CardId::from_uuid(
-                        agent.id.as_uuid(),
-                    ))),
-                ])
+                let focus =
+                    self.dispatch(Message::FocusCard(CardId::from_uuid(agent.id.as_uuid())));
+                Task::batch([adopted, selected, focus])
             }
         }
     }

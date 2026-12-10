@@ -4752,6 +4752,7 @@ pub enum Message {
         sequence: u64,
         result: Arc<Result<crate::automations::Response, String>>,
         receipt_source: Option<(CardId, HostSessionProof)>,
+        open_from: Option<(CardId, u64)>,
     },
     WorkUi(crate::work_ui::Action),
     /// A new reading of this window's device's load.
@@ -22048,9 +22049,11 @@ impl Cagents {
                 sequence,
                 result,
                 receipt_source,
+                open_from,
             } => self.apply_automation_ui(
                 crate::automation_ui::Action::Received { sequence, result },
                 receipt_source,
+                open_from,
             ),
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
