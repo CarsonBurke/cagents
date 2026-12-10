@@ -14,9 +14,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-// The current schema has 130 named objects. Read one extra row to detect
-// oversized input without walking arbitrary objects from an unknown store.
-const MAX_SCHEMA_OBJECTS: usize = 130;
+// The current schema has 130 named objects. Keep room to diagnose a small
+// layout mismatch and read one extra row to detect oversized input.
+const MAX_SCHEMA_OBJECTS: usize = 132;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Inspection {
