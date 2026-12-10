@@ -354,6 +354,7 @@ pub fn inspect(
     // A lost Spawn reply is not evidence that Spawn failed. Use one stable
     // candidate per source/daemon and discover it before authorizing a replay.
     let mut replacement_id = recovery_terminal_id(session.id, &proof);
+    let mut holder_checks = vec![(session.id, original)];
     while let Some(candidate) = terminals
         .iter()
         .find(|terminal| terminal.session.id == replacement_id)
@@ -379,26 +380,27 @@ pub fn inspect(
         {
             return Err("the recovered command already ran or its state is uncertain; use Retry only after checking its result".into());
         }
+        holder_checks.push((replacement_id, Some(candidate)));
         replacement_id = recovery_terminal_id(replacement_id, &proof);
     }
     if conversation_hosted_elsewhere(session, &proof, &terminals) {
         return Err(CONVERSATION_HELD.into());
     }
-    // A holder doesn't carry the terminal's markers, so the scan below can't see
-    // one. Only a terminal the daemon saw exit keeps a holder with nothing running
-    // in it, there to keep the output. A terminal handed over lists without an
-    // exit and may still be running. A native provider can outlive its terminal.
+    // A skipped replacement may still have a holder, which carries none of the
+    // markers the process scan looks for. Only a recorded exit for that exact
+    // terminal lets us ignore its output holder. A native provider can outlive
+    // its terminal.
     use crate::daemon::holder_registry::Kind;
-    for terminal in [session.id, replacement_id] {
-        let exited = terminals.iter().any(|listed| {
-            listed.session.id == terminal
-                && matches!(
-                    listed.session.continuity,
-                    crate::model::TerminalContinuity::RelaunchAvailable {
-                        last_exit: Some(_),
-                        ..
-                    }
-                )
+    holder_checks.push((replacement_id, None));
+    for (terminal, listed) in holder_checks {
+        let exited = listed.is_some_and(|listed| {
+            matches!(
+                listed.session.continuity,
+                TerminalContinuity::RelaunchAvailable {
+                    last_exit: Some(_),
+                    ..
+                }
+            )
         });
         for kind in [Kind::Terminal, Kind::Native] {
             if exited && kind == Kind::Terminal {
