@@ -245,6 +245,18 @@ impl Root {
         metadata_of_descriptor(&self.directory)
     }
 
+    /// Whether the original path still names this directory. A final symlink,
+    /// a missing path, or a metadata error cannot establish identity.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let (Ok(opened), Ok(named)) = (self.metadata(), self.path.symlink_metadata()) else {
+            return false;
+        };
+        named.is_dir() && (opened.dev(), opened.ino()) == (named.dev(), named.ino())
+    }
+
     /// Address this retained directory from a synchronous child without
     /// inheriting a descriptor. The caller must keep this root alive until
     /// that child exits; `/proc/self` would name the child's different FD table.

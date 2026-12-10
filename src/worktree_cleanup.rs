@@ -12,6 +12,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A local or device removal that needs fresh confirmation.
+pub const WORKTREE_CHANGED: &str =
+    "The worktree changed before it could be removed. Refresh and retry.";
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RemovalRequest {
     pub repository: PathBuf,
@@ -45,13 +49,12 @@ pub struct PreparedRemoval {
 /// removal confirms again once it holds them.
 #[cfg(feature = "host")]
 pub struct FencedTarget {
-    pub(crate) repository: PathBuf,
-    pub(crate) path: PathBuf,
+    repository: PathBuf,
     /// The checked-out branch's short name; `None` when detached.
-    pub(crate) branch: Option<String>,
-    pub(crate) common_dir: PathBuf,
-    pub(crate) admin_dir: PathBuf,
-    pub(crate) directory_identity: (u64, u64),
+    branch: Option<String>,
+    common_dir: PathBuf,
+    checkout: crate::fs_safety::Root,
+    admin: crate::fs_safety::Root,
 }
 
 #[cfg(feature = "host")]
@@ -59,7 +62,7 @@ impl FencedTarget {
     /// Identifies the worktree at `path`, a canonical directory registered
     /// with `repository`, as it is now.
     pub fn capture(repository: &Path, path: &Path, branch: Option<String>) -> Result<Self, String> {
-        use std::os::unix::fs::MetadataExt;
+        let checkout = crate::fs_safety::Root::open(path).map_err(|error| error.to_string())?;
         let cancellation = crate::process::CancellationToken::new();
         let service = crate::repository::RepositoryService::system("git");
         let common_dir = service
@@ -87,18 +90,30 @@ impl FencedTarget {
         let admin_dir = service
             .git_dir(path, &cancellation)
             .map_err(|error| error.to_string())?;
-        let metadata = path.symlink_metadata().map_err(|error| error.to_string())?;
-        if !metadata.is_dir() {
-            return Err("Worktree is not a directory".into());
-        }
-        Ok(Self {
+        let admin = crate::fs_safety::Root::open(&admin_dir).map_err(|error| error.to_string())?;
+        let target = Self {
             repository: repository.to_owned(),
-            path: path.to_owned(),
             branch,
             common_dir,
-            admin_dir,
-            directory_identity: (metadata.dev(), metadata.ino()),
-        })
+            checkout,
+            admin,
+        };
+        target.ensure_directories_current()?;
+        Ok(target)
+    }
+
+    pub fn checkout(&self) -> &crate::fs_safety::Root {
+        &self.checkout
+    }
+
+    fn ensure_directories_current(&self) -> Result<(), String> {
+        if !self.admin.is_current() {
+            return Err("Worktree administrative identity changed".into());
+        }
+        if !self.checkout.is_current() {
+            return Err("Worktree directory was replaced".into());
+        }
+        Ok(())
     }
 }
 
@@ -300,8 +315,6 @@ pub fn remove_fenced(
     force: bool,
     timeout: std::time::Duration,
 ) -> Result<crate::repository::RemovedWorktree, String> {
-    use crate::process::ProcessExecutor;
-    use std::os::unix::fs::MetadataExt;
     let launch = crate::instance::worktree_mutation_launch_fence().map_err(|_| {
         "An update or another worktree removal is in progress; retry shortly".to_owned()
     })?;
@@ -322,16 +335,38 @@ pub fn remove_fenced(
         crate::instance::verified_running_editors().map_err(|error| error.to_string())?;
     let _directory = acquire(
         &crate::instance::runtime_directory().map_err(|error| error.to_string())?,
-        &target.path,
+        target.checkout.path(),
         true,
     )
     .map_err(|_| "Worktree is selected or open in an editor".to_owned())?;
     // A window launched from here on cannot take the shared lease that showing
     // the worktree needs, as a running window that selects it now cannot.
     drop(launch);
+    remove_fenced_checkout(
+        target,
+        verify,
+        force,
+        timeout,
+        &crate::repository::RepositoryService::system("git"),
+    )
+}
+
+#[cfg(feature = "host")]
+fn remove_fenced_checkout(
+    target: FencedTarget,
+    verify: impl FnOnce() -> Result<(), String>,
+    force: bool,
+    timeout: std::time::Duration,
+    service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
+) -> Result<RemovedWorktree, String> {
+    let path = target.checkout.path();
+    target.ensure_directories_current()?;
     // Git's own metadata locks prevent checkout, commit, and packed-ref
     // maintenance from changing the confirmed head during removal.
-    let mut head = crate::repository::GitFileLock::acquire(&target.admin_dir.join("HEAD"))?;
+    let mut head = crate::repository::GitFileLock::acquire_beneath(
+        &target.admin,
+        std::ffi::OsStr::new("HEAD"),
+    )?;
     let branch = target
         .branch
         .as_ref()
@@ -355,20 +390,16 @@ pub fn remove_fenced(
     if let Some(branch) = &branch {
         branch.check()?;
     }
-    let metadata = target.path.metadata().map_err(|error| error.to_string())?;
-    if (metadata.dev(), metadata.ino()) != target.directory_identity {
-        return Err("Worktree directory was replaced".into());
-    }
+    target.ensure_directories_current()?;
     let cancellation = crate::process::CancellationToken::new();
-    let service = crate::repository::RepositoryService::system("git");
     if service
         .common_dir(&target.repository, &cancellation)
         .map_err(|error| error.to_string())?
         != target.common_dir
         || service
-            .git_dir(&target.path, &cancellation)
+            .git_dir(path, &cancellation)
             .map_err(|error| error.to_string())?
-            != target.admin_dir
+            != target.admin.path()
     {
         return Err("Worktree administrative identity changed".into());
     }
@@ -389,9 +420,12 @@ pub fn remove_fenced(
     let records = service
         .list_worktrees(&target.repository, &cancellation)
         .map_err(|error| error.to_string())?;
-    crate::repository::refuse_nested_worktrees(&target.path, &records)?;
-    let command = cleanup_removal_command(&target.repository, &target.path, force, timeout);
-    let result = crate::process::SystemProcessExecutor
+    crate::repository::refuse_nested_worktrees(path, &records)?;
+    // Git's registration can still name the path after a checkout swap.
+    let command = cleanup_removal_command(&target.repository, path, force, timeout);
+    target.ensure_directories_current()?;
+    let result = service
+        .executor()
         .execute(&command, &cancellation)
         .and_then(|output| output.require_success(&command.program));
     if let Err(error) = result {
@@ -400,15 +434,15 @@ pub fn remove_fenced(
         let records = service
             .list_worktrees(&target.repository, &cancellation)
             .map_err(|_| error.reported_detail())?;
-        if target.path.exists() || records.iter().any(|record| record.path == target.path) {
+        if path.exists() || records.iter().any(|record| record.path == path) {
             return Err(error.reported_detail());
         }
     }
     head.retired_with_directory();
     Ok(crate::repository::RemovedWorktree {
         common_dir: target.common_dir,
-        admin_dir: target.admin_dir,
-        path: target.path,
+        admin_dir: target.admin.path().to_owned(),
+        path: path.to_owned(),
         branch: target.branch.map(|branch| format!("refs/heads/{branch}")),
     })
 }
@@ -1058,6 +1092,104 @@ mod tests {
                 _ => pr.head_repository = None,
             }
             assert!(!exact_merged_head(&request, &pr));
+        }
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn fenced_removal_rechecks_checkout_after_registration_read() {
+        use crate::{
+            process::{
+                CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput,
+                SystemProcessExecutor,
+            },
+            repository::RepositoryService,
+        };
+        use std::{os::unix::fs::symlink, sync::Arc, time::Duration};
+
+        struct ChangeCheckout {
+            path: PathBuf,
+            symlink: bool,
+        }
+
+        impl ProcessExecutor for ChangeCheckout {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                token: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                let output = SystemProcessExecutor.execute(command, token)?;
+                if command
+                    .arguments
+                    .ends_with(&["worktree", "list", "--porcelain", "-z"].map(Into::into))
+                {
+                    assert!(output.success);
+                    let moved = self.path.with_file_name("moved");
+                    std::fs::rename(&self.path, &moved).unwrap();
+                    if self.symlink {
+                        symlink(&moved, &self.path).unwrap();
+                    } else {
+                        std::fs::create_dir(&self.path).unwrap();
+                        std::fs::copy(moved.join(".git"), self.path.join(".git")).unwrap();
+                    }
+                    std::fs::write(self.path.join("notes.txt"), "new work").unwrap();
+                }
+                Ok(output)
+            }
+        }
+
+        let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+            module_path!(),
+            "::fenced_removal_rechecks_checkout_after_registration_read"
+        )) else {
+            return;
+        };
+        for symlink in [false, true] {
+            let fixture = crate::repository::retained_managed_fixture_directory();
+            let repository = fixture.path().canonicalize().unwrap();
+            let checkout = repository.join("linked");
+            for arguments in [
+                &["init", "-b", "main"][..],
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "initial",
+                ],
+                &["worktree", "add", "-b", "feature", "linked"],
+            ] {
+                let output = fixture_git(&repository).args(arguments).output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            let target =
+                FencedTarget::capture(&repository, &checkout, Some("feature".into())).unwrap();
+            let service = RepositoryService::new(
+                "git",
+                Arc::new(ChangeCheckout {
+                    path: checkout.clone(),
+                    symlink,
+                }),
+            );
+
+            let failure =
+                remove_fenced_checkout(target, || Ok(()), true, Duration::from_secs(30), &service)
+                    .unwrap_err();
+
+            assert_eq!(failure, "Worktree directory was replaced");
+            assert!(checkout.with_file_name("moved").join(".git").is_file());
+            assert_eq!(
+                std::fs::read(checkout.join("notes.txt")).unwrap(),
+                b"new work"
+            );
+            assert!(repository.join(".git/worktrees/linked/gitdir").is_file());
         }
     }
 
