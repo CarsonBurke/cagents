@@ -250,6 +250,45 @@ fn native_permissions_opens_locally_even_while_busy_and_preserves_attachments() 
     );
 }
 
+/// Check and continue, offered after a turn that ended without an outcome,
+/// sends its request as the reader's message, through the same send as the
+/// composer's. It never sets aside a draft the reader has written since, and
+/// does nothing once the outcome is no longer in question.
+#[test]
+fn check_and_continue_sends_only_into_an_empty_composer_after_an_unknown_outcome() {
+    let (mut app, card, target) = live_app(Some("unknown-outcome"));
+    let sent = |app: &Cagents| {
+        chat_runtime(app, card)
+            .commands
+            .iter()
+            .filter_map(|pending| pending.sent.clone())
+            .collect::<Vec<_>>()
+    };
+    let runtime = chat_runtime_mut(&mut app, card);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.finished_at = Some(42);
+    snapshot.detail = "Ready".into();
+    // An ordinary finish has nothing to check.
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    assert!(sent(&app).is_empty());
+    assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+
+    Arc::make_mut(&mut chat_runtime_mut(&mut app, card).snapshot).detail =
+        chat::TURN_OUTCOME_UNKNOWN.into();
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("My own words"));
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    assert!(sent(&app).is_empty());
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "My own words"
+    );
+
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(""));
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    assert_eq!(sent(&app), [chat::CHECK_AND_CONTINUE.to_owned()]);
+    assert!(chat_runtime(&app, card).composer.text().trim().is_empty());
+}
+
 /// Something tried at the composer that didn't happen is said there, as
 /// a note about that try. The conversation did nothing wrong, so it reports
 /// no error, and its turn keeps its own outcome.
@@ -15479,7 +15518,7 @@ fn a_declined_send_is_a_notice_unless_the_conversation_cannot_go_on() {
             runtime.conversation_status(false)
         );
         assert_eq!(
-            runtime.finished_label(),
+            runtime.finished_outcome().label(),
             if conversation_error {
                 "Finished with error"
             } else {

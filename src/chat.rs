@@ -2604,6 +2604,27 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub parent_turn_active: bool,
+    /// How the provider said the parent's last turn ended, until the next
+    /// one starts. A conversation at rest says it in its `detail`, whatever
+    /// the provider's own idle status reads; see [`TURN_OUTCOME_UNKNOWN`].
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub turn_outcome: Option<crate::notifications::Kind>,
+    /// Whether a parent turn has started and not yet said how it ended:
+    /// only such a turn's outcome is said, not that of a message withdrawn
+    /// before it started.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub turn_awaits_outcome: bool,
+    /// The provider's own last status detail, which `detail` returns to
+    /// once no outcome is said in its place. Absent until the provider has
+    /// given one in this process.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub provider_detail: Option<String>,
     /// Daemon wall-clock time when a provider-confirmed turn and its delegated
     /// work finished. Historical imports without an observed turn have no time.
     #[serde(default)]
@@ -4379,6 +4400,18 @@ pub const STOPPED_NOTICE: &str = "You stopped this turn";
 /// The status detail of a conversation whose last turn was stopped before it
 /// finished, whichever provider ran it.
 pub const TURN_INTERRUPTED: &str = "Turn interrupted";
+
+/// The status detail of a conversation whose last turn ended without its
+/// provider saying how: its work may have finished, partly or not at all.
+///
+/// Clients read it from a snapshot's `detail`, as they read
+/// [`TURN_INTERRUPTED`]; an older client takes it for an ordinary finish.
+pub const TURN_OUTCOME_UNKNOWN: &str = "Turn outcome unknown";
+
+/// What a person can ask a conversation whose last turn ended with
+/// [`TURN_OUTCOME_UNKNOWN`]: to look at what it got done before going on,
+/// rather than repeat work that may already have happened.
+pub const CHECK_AND_CONTINUE: &str = "Your last turn ended without reporting whether it finished. Check what you had already done, then carry on from where you left off.";
 
 /// The status detail of a turn the provider has been asked to stop and has
 /// not yet ended. It takes no message meanwhile: what is queued waits for

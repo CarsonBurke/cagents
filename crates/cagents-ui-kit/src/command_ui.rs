@@ -1040,7 +1040,8 @@ fn run_state(state: crate::agent_execution::State) -> &'static str {
         State::Succeeded => "Finished",
         State::Failed => "Failed",
         State::Cancelled => "Cancelled",
-        State::Interrupted => "Interrupted",
+        // Its effects may have happened: it was not simply cut short.
+        State::Interrupted => "Outcome unknown",
     }
 }
 

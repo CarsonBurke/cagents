@@ -8,6 +8,11 @@ use crate::{agent::ActivityState, ui_controls::Icon};
 pub enum State {
     Unread,
     Working,
+    /// Unread news of a run that ended without its provider saying how:
+    /// its work may have finished, partly or not at all, so the user should
+    /// look. Not a failure, since nothing is known to have gone wrong, and
+    /// less pressing than a limit, which stops the agent until it resets.
+    Unconfirmed,
     /// A provider usage limit stops the agent until it resets.
     Limited,
     Failed,
@@ -61,9 +66,10 @@ pub struct Look {
 }
 
 impl State {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Unread,
         Self::Working,
+        Self::Unconfirmed,
         Self::Limited,
         Self::Failed,
         Self::Waiting,
@@ -103,6 +109,11 @@ impl State {
                 Mark::Glyph(Icon::Error),
                 Tone::Failure,
                 "Unread failed update",
+            ),
+            Self::Unconfirmed => (
+                Mark::Glyph(Icon::Unconfirmed),
+                Tone::Attention,
+                "Unread update with an unknown outcome",
             ),
             Self::Working => (Mark::Spinner, Tone::Activity, "Working"),
             Self::Unread => (Mark::Dot, Tone::News, "Unread update"),
@@ -164,11 +175,22 @@ impl State {
     }
 }
 
+/// What an unread update says about how its run ended, beyond its being
+/// news, from least to most serious. A card with several says the worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Concern {
+    /// The run ended without its provider saying how.
+    Unconfirmed,
+    Failed,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Summary {
     pub unread: usize,
     pub working: usize,
     pub failed: usize,
+    /// Unread news of runs whose outcome is unknown; see [`State::Unconfirmed`].
+    pub unconfirmed: usize,
     /// Agents waiting on the user, whatever for; `approval`, `plan` and
     /// `question` count those whose provider said what for.
     pub waiting: usize,
@@ -179,11 +201,19 @@ pub struct Summary {
 }
 
 impl Summary {
-    pub fn card(activity: Option<ActivityState>, unread: bool, failed: bool) -> Self {
+    pub fn card(activity: Option<ActivityState>, unread: bool, concern: Option<Concern>) -> Self {
+        let working = activity == Some(ActivityState::Working);
+        // A turn that ended without an outcome is followed by the next one:
+        // once the card works again, that turn's own end will say how it
+        // went. A failure still stands, since it says what went wrong.
+        let concern = concern
+            .filter(|_| unread)
+            .filter(|concern| !(working && *concern == Concern::Unconfirmed));
         Self {
             unread: usize::from(unread),
-            working: usize::from(activity == Some(ActivityState::Working)),
-            failed: usize::from(unread && failed),
+            working: usize::from(working),
+            failed: usize::from(concern == Some(Concern::Failed)),
+            unconfirmed: usize::from(concern == Some(Concern::Unconfirmed)),
             waiting: usize::from(activity.is_some_and(ActivityState::waits_on_user)),
             approval: usize::from(activity == Some(ActivityState::Approval)),
             plan: usize::from(activity == Some(ActivityState::Plan)),
@@ -231,6 +261,8 @@ impl Summary {
             Some(State::Failed)
         } else if self.limited != 0 {
             Some(State::Limited)
+        } else if self.unconfirmed != 0 {
+            Some(State::Unconfirmed)
         } else if self.working != 0 {
             Some(State::Working)
         } else if self.unread != 0 {
@@ -241,10 +273,15 @@ impl Summary {
     }
 
     /// What the Attention list puts in front of the user: an agent waiting
-    /// for input, an unread failure, a usage limit, or unread news. Work in
-    /// progress alone is not; it waits in its own section.
+    /// for input, an unread failure or unknown outcome, a usage limit, or
+    /// unread news. Work in progress alone is not; it waits in its own
+    /// section.
     pub fn needs_attention(self) -> bool {
-        self.waiting != 0 || self.failed != 0 || self.limited != 0 || self.unread != 0
+        self.waiting != 0
+            || self.failed != 0
+            || self.unconfirmed != 0
+            || self.limited != 0
+            || self.unread != 0
     }
 
     /// Whether an agent is held up until the user does something: an
@@ -285,6 +322,7 @@ impl Summary {
         self.unread = self.unread.max(other.unread);
         self.working = self.working.max(other.working);
         self.failed = self.failed.max(other.failed);
+        self.unconfirmed = self.unconfirmed.max(other.unconfirmed);
         self.waiting = self.waiting.max(other.waiting);
         // The kinds stay a part of the waits, even where two summaries of
         // one agent disagree on its kind.
@@ -301,6 +339,7 @@ impl Summary {
         self.unread += other.unread;
         self.working += other.working;
         self.failed += other.failed;
+        self.unconfirmed += other.unconfirmed;
         self.waiting += other.waiting;
         self.approval += other.approval;
         self.plan += other.plan;
@@ -320,6 +359,7 @@ impl Summary {
             unread: self.unread.saturating_sub(other.unread),
             working: self.working.saturating_sub(other.working),
             failed: self.failed.saturating_sub(other.failed),
+            unconfirmed: self.unconfirmed.saturating_sub(other.unconfirmed),
             waiting,
             approval,
             plan,
@@ -335,6 +375,7 @@ impl Summary {
         self.unread -= other.unread;
         self.working -= other.working;
         self.failed -= other.failed;
+        self.unconfirmed -= other.unconfirmed;
         self.waiting -= other.waiting;
         self.approval -= other.approval;
         self.plan -= other.plan;
@@ -371,6 +412,13 @@ impl Summary {
         }
         if self.limited != 0 {
             parts.push(format!("{} stopped by a usage limit", self.limited));
+        }
+        if self.unconfirmed != 0 {
+            parts.push(format!(
+                "{} conversation{} with unread updates of unknown outcome",
+                self.unconfirmed,
+                if self.unconfirmed == 1 { "" } else { "s" }
+            ));
         }
         if self.working != 0 {
             parts.push(format!("{} working", self.working));
@@ -418,34 +466,37 @@ mod tests {
                 }
             }
         }
-        assert_eq!(Summary::card(None, false, true).state(), None);
+        assert_eq!(
+            Summary::card(None, false, Some(Concern::Failed)).state(),
+            None
+        );
     }
 
     #[test]
     fn a_usage_limit_replaces_working_and_its_own_failure_and_yields_to_waiting() {
-        let limited = Summary::card(Some(ActivityState::Working), false, false).limited(true);
+        let limited = Summary::card(Some(ActivityState::Working), false, None).limited(true);
         assert_eq!(limited.state(), Some(State::Limited));
         assert_eq!(limited.working, 0);
         assert_eq!(limited.activity(), None);
         assert_eq!(limited.description(), "1 stopped by a usage limit");
         assert_eq!(
-            Summary::card(Some(ActivityState::Working), false, false)
+            Summary::card(Some(ActivityState::Working), false, None)
                 .limited(false)
                 .state(),
             Some(State::Working)
         );
         assert_eq!(
-            Summary::card(Some(ActivityState::Waiting), false, false)
+            Summary::card(Some(ActivityState::Waiting), false, None)
                 .limited(true)
                 .state(),
             Some(State::Waiting)
         );
-        let stopped = Summary::card(None, true, true).limited(true);
+        let stopped = Summary::card(None, true, Some(Concern::Failed)).limited(true);
         assert_eq!(stopped.state(), Some(State::Limited));
         assert_eq!(stopped.unread, 1);
         let mut worktree = Summary::default();
         worktree.add(limited);
-        worktree.add(Summary::card(Some(ActivityState::Working), false, false));
+        worktree.add(Summary::card(Some(ActivityState::Working), false, None));
         assert_eq!(worktree.state(), Some(State::Limited));
         assert_eq!(
             worktree.description(),
@@ -453,6 +504,49 @@ mod tests {
         );
         worktree.remove(limited);
         assert_eq!(worktree.state(), Some(State::Working));
+    }
+
+    /// Unread news of a run without an outcome asks the user to look, below a
+    /// failure and a usage limit, is said in a row's description, and leaves
+    /// a worktree's total once that card is read.
+    #[test]
+    fn an_unknown_outcome_ranks_below_a_limit_and_leaves_totals_when_read() {
+        let unknown = Summary::card(None, true, Some(Concern::Unconfirmed));
+        assert_eq!((unknown.unconfirmed, unknown.failed), (1, 0));
+        assert_eq!(unknown.state(), Some(State::Unconfirmed));
+        assert!(unknown.needs_attention());
+        assert_eq!(
+            Summary::card(None, false, Some(Concern::Unconfirmed)).state(),
+            None
+        );
+        assert_eq!(
+            unknown.limited(true).state(),
+            Some(State::Limited),
+            "a limit stops the agent; it says more"
+        );
+        assert_eq!(
+            Summary::card(
+                Some(ActivityState::Working),
+                true,
+                Some(Concern::Unconfirmed)
+            )
+            .state(),
+            Some(State::Working),
+            "the next turn will say how it ends"
+        );
+        let mut worktree = Summary::default();
+        worktree.add(unknown);
+        worktree.add(Summary::card(None, true, Some(Concern::Failed)));
+        assert_eq!(worktree.state(), Some(State::Failed));
+        assert_eq!(
+            worktree.description(),
+            "1 conversation with unread failed updates, \
+             1 conversation with unread updates of unknown outcome, 2 unread conversations"
+        );
+        worktree.remove(Summary::card(None, true, Some(Concern::Failed)));
+        assert_eq!(worktree.state(), Some(State::Unconfirmed));
+        worktree.remove(unknown);
+        assert_eq!(worktree, Summary::default());
     }
 
     /// Every state has a mark of its own, so it is told apart without its
@@ -463,6 +557,11 @@ mod tests {
         let expected = [
             (State::Unread, Mark::Dot, Tone::News),
             (State::Working, Mark::Spinner, Tone::Activity),
+            (
+                State::Unconfirmed,
+                Mark::Glyph(Icon::Unconfirmed),
+                Tone::Attention,
+            ),
             (
                 State::Limited,
                 Mark::Glyph(Icon::UsageLimit),
@@ -517,20 +616,20 @@ mod tests {
             (ActivityState::Question, State::Question),
             (ActivityState::Waiting, State::Waiting),
         ] {
-            let card = Summary::card(Some(activity), true, true);
+            let card = Summary::card(Some(activity), true, Some(Concern::Failed));
             assert_eq!(card.state(), Some(state));
             assert_eq!(card.activity(), Some(activity));
             assert_eq!(State::of_activity(activity), Some(state));
         }
         let mut worktree = Summary::default();
-        worktree.add(Summary::card(Some(ActivityState::Waiting), false, false));
+        worktree.add(Summary::card(Some(ActivityState::Waiting), false, None));
         assert_eq!(worktree.state(), Some(State::Waiting));
-        worktree.add(Summary::card(Some(ActivityState::Question), false, false));
+        worktree.add(Summary::card(Some(ActivityState::Question), false, None));
         assert_eq!(worktree.state(), Some(State::Question));
-        let plan = Summary::card(Some(ActivityState::Plan), false, false);
+        let plan = Summary::card(Some(ActivityState::Plan), false, None);
         worktree.add(plan);
         assert_eq!(worktree.state(), Some(State::Plan));
-        let approval = Summary::card(Some(ActivityState::Approval), false, false);
+        let approval = Summary::card(Some(ActivityState::Approval), false, None);
         worktree.add(approval);
         assert_eq!(worktree.state(), Some(State::Approval));
         assert_eq!(
@@ -548,8 +647,8 @@ mod tests {
     #[test]
     fn taking_out_waits_takes_their_kinds_with_them() {
         let mut channel = Summary::default();
-        channel.add(Summary::card(Some(ActivityState::Approval), false, false));
-        channel.add(Summary::card(Some(ActivityState::Question), false, false));
+        channel.add(Summary::card(Some(ActivityState::Approval), false, None));
+        channel.add(Summary::card(Some(ActivityState::Question), false, None));
         let unnamed = Summary {
             waiting: 2,
             ..Summary::default()
@@ -573,17 +672,17 @@ mod tests {
             "1 waiting for your permission"
         );
         let mut planning = Summary::default();
-        planning.add(Summary::card(Some(ActivityState::Plan), false, false));
-        planning.add(Summary::card(Some(ActivityState::Question), false, false));
+        planning.add(Summary::card(Some(ActivityState::Plan), false, None));
+        planning.add(Summary::card(Some(ActivityState::Question), false, None));
         assert_eq!(planning.without(unnamed).description(), "");
         assert_eq!(
             planning.without(named).description(),
             "1 with a plan to review"
         );
         let mut both = planning;
-        both.union(Summary::card(Some(ActivityState::Plan), false, false));
+        both.union(Summary::card(Some(ActivityState::Plan), false, None));
         assert_eq!(both, planning, "one agent's plan is counted once");
-        both.add(Summary::card(Some(ActivityState::Plan), false, false));
+        both.add(Summary::card(Some(ActivityState::Plan), false, None));
         assert_eq!(
             both.description(),
             "2 with plans to review, 1 waiting for your answer"

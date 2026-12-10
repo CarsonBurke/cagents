@@ -43,7 +43,9 @@ use crate::{
 use row_interaction::RowInteraction;
 
 mod attention;
-pub use attention::{State as AttentionState, Summary as AttentionSummary};
+pub use attention::{
+    Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
+};
 
 mod attention_inputs;
 
@@ -963,7 +965,7 @@ impl SidebarChannel {
             selected,
             activity,
             unread,
-            attention: AttentionSummary::card(activity, unread, false),
+            attention: AttentionSummary::card(activity, unread, None),
             notification_preview: None,
             scheduled: None,
             members: ChannelMembers::default(),
@@ -4215,7 +4217,9 @@ pub struct SidebarState {
     worktree_sort: crate::settings::WorktreeSort,
     hide_worktree_changes_icons: bool,
     agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
-    failed_updates: BTreeSet<CardId>,
+    /// What each card's unread updates say about how its runs ended, where
+    /// they say more than that there is news.
+    update_concerns: BTreeMap<CardId, UpdateConcern>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
@@ -4689,7 +4693,7 @@ impl SidebarState {
             if state.agent_updates.remove(&card).is_some() {
                 state.retain_attention_rows(row, placement, Listing::Read);
             }
-            state.failed_updates.remove(&card);
+            state.update_concerns.remove(&card);
         });
     }
 
@@ -4897,7 +4901,7 @@ impl SidebarState {
                     state.agent_updates.insert(card, *owner);
                 } else {
                     state.agent_updates.remove(&card);
-                    state.failed_updates.remove(&card);
+                    state.update_concerns.remove(&card);
                 }
             });
         }
@@ -4909,7 +4913,7 @@ impl SidebarState {
     pub fn forget_card_attention(&mut self, card: CardId) {
         self.change_attention(card, |state| {
             state.agent_updates.remove(&card);
-            state.failed_updates.remove(&card);
+            state.update_concerns.remove(&card);
             state.approval_requests.remove(&card);
             state.agent_activity.remove(&card);
         });
@@ -4923,15 +4927,16 @@ impl SidebarState {
     /// instead of carrying the alias's historical worktree into another view.
     pub fn transfer_card_update(&mut self, alias: CardId, canonical: CardId) {
         if alias != canonical && self.has_card_update(alias) {
-            let failed = self.failed_updates.contains(&alias);
+            let concern = self.update_concerns.get(&alias).copied();
             self.change_attention(alias, |state| {
                 state.agent_updates.remove(&alias);
-                state.failed_updates.remove(&alias);
+                state.update_concerns.remove(&alias);
             });
             self.change_attention(canonical, |state| {
                 state.agent_updates.entry(canonical).or_insert(None);
-                if failed {
-                    state.failed_updates.insert(canonical);
+                if let Some(concern) = concern {
+                    let kept = state.update_concerns.entry(canonical).or_insert(concern);
+                    *kept = (*kept).max(concern);
                 }
             });
         }
@@ -5061,7 +5066,7 @@ impl SidebarState {
         AttentionSummary::card(
             activity.map(|entry| entry.activity.state),
             self.has_card_update(card),
-            self.failed_updates.contains(&card),
+            self.update_concerns.get(&card).copied(),
         )
         .limited(activity.is_some_and(|entry| entry.limited))
         .requesting(self.approval_requests.contains(&card))
@@ -5274,21 +5279,28 @@ impl SidebarState {
         self.row_schedules.get(&row).map(AsRef::as_ref)
     }
 
-    /// Replaces explicit unacknowledged Failed journal news. This never
-    /// changes live activity or treats cancellation/observation loss as failure.
-    pub fn set_failed_updates(&mut self, cards: BTreeSet<CardId>) -> bool {
+    /// Replaces what explicit unacknowledged journal news says about how
+    /// each card's runs ended: Failed, or ended without an outcome. This
+    /// never changes live activity, and never treats cancellation or an
+    /// unknown outcome as failure.
+    pub fn set_update_concerns(&mut self, concerns: BTreeMap<CardId, UpdateConcern>) -> bool {
         let changed: Vec<_> = self
-            .failed_updates
-            .symmetric_difference(&cards)
+            .update_concerns
+            .keys()
+            .chain(concerns.keys())
             .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|card| self.update_concerns.get(card) != concerns.get(card))
             .collect();
         let did_change = !changed.is_empty();
         for card in changed {
-            self.change_attention(card, |state| {
-                if cards.contains(&card) {
-                    state.failed_updates.insert(card);
-                } else {
-                    state.failed_updates.remove(&card);
+            self.change_attention(card, |state| match concerns.get(&card) {
+                Some(concern) => {
+                    state.update_concerns.insert(card, *concern);
+                }
+                None => {
+                    state.update_concerns.remove(&card);
                 }
             });
         }
@@ -7037,7 +7049,7 @@ struct NavigationSnapshot {
     agent_updates: BTreeMap<CardId, Option<(ProjectId, WorktreeId)>>,
     retained_attention: BTreeMap<SelectionRow, Listing>,
     list_hold: crate::interaction::hover_hold::Hold<ListHold>,
-    failed_updates: BTreeSet<CardId>,
+    update_concerns: BTreeMap<CardId, UpdateConcern>,
     project_attention: BTreeMap<ProjectId, AttentionSummary>,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
@@ -7074,7 +7086,7 @@ impl NavigationSnapshot {
             && self.agent_updates == state.agent_updates
             && self.retained_attention == state.retained_attention
             && self.list_hold == state.list_hold
-            && self.failed_updates == state.failed_updates
+            && self.update_concerns == state.update_concerns
             && self.project_attention == *state.project_attention_map()
             && self.worktree_attention == *state.worktree_attention_map()
             && self.agent_activity == state.agent_activity
@@ -7108,7 +7120,7 @@ impl NavigationSnapshot {
             agent_updates: state.agent_updates.clone(),
             retained_attention: state.retained_attention.clone(),
             list_hold: state.list_hold.clone(),
-            failed_updates: state.failed_updates.clone(),
+            update_concerns: state.update_concerns.clone(),
             project_attention: state.project_attention_map().clone(),
             worktree_attention: state.worktree_attention_map().clone(),
             agent_activity: state.agent_activity.clone(),
@@ -10337,7 +10349,7 @@ enum WorktreeIndicator<'a> {
 fn worktree_indicator(row_state: &WorktreeRowState) -> Option<WorktreeIndicator<'_>> {
     [
         row_state.attention,
-        AttentionSummary::card(row_state.activity, row_state.unread, false),
+        AttentionSummary::card(row_state.activity, row_state.unread, None),
     ]
     .into_iter()
     .find(|summary| summary.state().is_some())
@@ -11370,7 +11382,7 @@ fn worktree_view(
         // name and in the expanded row; drawn here they made every worktree
         // look like it wanted attention.
         let mut attention = row_state.attention;
-        attention.union(AttentionSummary::card(activity, agent_update, false));
+        attention.union(AttentionSummary::card(activity, agent_update, None));
         let glyph = if deleting {
             worktree_glyph_muted(rail::CHILD_GLYPH)
         } else {

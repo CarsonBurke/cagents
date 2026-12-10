@@ -2402,6 +2402,174 @@ fn a_waiting_agent_keeps_its_conversation_at_work_and_is_counted_as_background_w
     assert!(state.subagents[0].status.is_live());
 }
 
+/// A conversation at rest says how its last turn ended in the words every
+/// client reads, whatever the provider calls its idle state, until the next
+/// turn starts. A turn without an outcome must not read as finished.
+#[test]
+fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
+    use crate::notifications::Kind;
+    let mut state = Snapshot::default();
+    let mut indices = BTreeMap::new();
+    let status = |busy, detail: &str| Event::Status {
+        busy,
+        detail: detail.into(),
+    };
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(&mut state, &mut indices, status(true, "Working"));
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Interrupted,
+        },
+    );
+    // Still busy: the provider's own words stand until it is at rest.
+    assert_eq!(state.detail, "Working");
+    apply_event(&mut state, &mut indices, status(false, "Ready"));
+    assert_eq!(state.detail, crate::chat::TURN_OUTCOME_UNKNOWN);
+    // Compaction between turns neither hides nor clears it.
+    apply_event(&mut state, &mut indices, status(true, "Compacting"));
+    assert_eq!(state.detail, "Compacting");
+    apply_event(&mut state, &mut indices, status(false, "Ready"));
+    assert_eq!(state.detail, crate::chat::TURN_OUTCOME_UNKNOWN);
+
+    // The next turn starts afresh, back in the provider's own words.
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    assert_eq!(state.detail, "Ready");
+    apply_event(&mut state, &mut indices, status(false, "Ready"));
+    assert_eq!(state.detail, "Ready");
+
+    // An outcome that arrives once the conversation is at rest is said at
+    // once, and a stop reads as stopped whatever the provider calls idle.
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Cancelled,
+        },
+    );
+    assert_eq!(state.detail, crate::chat::TURN_INTERRUPTED);
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Succeeded,
+        },
+    );
+    apply_event(
+        &mut state,
+        &mut indices,
+        status(false, "Claude turn complete"),
+    );
+    assert_eq!(state.detail, "Claude turn complete");
+
+    // A message withdrawn before it started, with no turn of its own, says
+    // nothing about the turn already settled.
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Cancelled,
+        },
+    );
+    assert_eq!(state.detail, "Claude turn complete");
+
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::TurnFinished {
+            key: None,
+            outcome: Kind::Interrupted,
+        },
+    );
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Reset {
+            reason: "New conversation".into(),
+        },
+    );
+    apply_event(&mut state, &mut indices, status(false, "Ready"));
+    assert_eq!(state.detail, "Ready");
+}
+
+/// A provider can say how a turn ended after the conversation came to rest.
+/// That account alone must still reach clients.
+#[test]
+fn an_outcome_after_the_turn_settles_is_published() {
+    struct LateOutcome(usize);
+    impl Adapter for LateOutcome {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            use crate::notifications::Kind;
+            self.0 += 1;
+            let finished = |outcome| Event::TurnFinished { key: None, outcome };
+            let events = match self.0 {
+                1 => vec![
+                    Event::TurnStarted,
+                    Event::Status {
+                        busy: false,
+                        detail: "Ready".into(),
+                    },
+                    Event::TurnSettled,
+                ],
+                2 => vec![finished(Kind::Interrupted)],
+                // A withdrawn message, with no turn of its own.
+                3 => vec![finished(Kind::Cancelled)],
+                _ => unreachable!(),
+            };
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter: Box<dyn Adapter> = Box::new(LateOutcome(0));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    handle.command(Command::Refresh).unwrap();
+    let settled = handle.snapshot(None).unwrap();
+    assert_eq!(settled.detail, "Ready");
+    handle.command(Command::Refresh).unwrap();
+    let unknown = handle.snapshot(None).unwrap();
+    assert_eq!(unknown.detail, crate::chat::TURN_OUTCOME_UNKNOWN);
+    assert!(unknown.generation > settled.generation);
+    handle.command(Command::Refresh).unwrap();
+    assert_eq!(
+        handle.snapshot(None).unwrap().detail,
+        crate::chat::TURN_OUTCOME_UNKNOWN
+    );
+}
+
 /// Readiness is what a sender waits on, so it ends with the provider.
 #[test]
 fn a_snapshot_is_ready_from_its_providers_word_until_it_exits() {
@@ -2449,6 +2617,7 @@ fn permission_denials_are_bounded_deduplicated_and_dismissible() {
         postcard::from_bytes::<Snapshot>(&encoded).unwrap(),
         Snapshot {
             parent_turn_active: false,
+            turn_awaits_outcome: false,
             ..state.clone()
         }
     );

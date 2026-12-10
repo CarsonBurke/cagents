@@ -972,6 +972,24 @@ impl Omp {
                     TurnBoundary::Finished { key: None, outcome }.publish(&mut step.events);
                 }
                 self.unresolved_legacy_slash = Some(execution.request);
+            } else if !matches!(
+                &execution.phase,
+                ExecutionPhase::Settled {
+                    yielded: Some(PromptYield::EndedParent {
+                        failure_reported: true
+                    }),
+                    ..
+                }
+            ) {
+                // The turn has ended without a correlated outcome: say so for
+                // the conversation, as for the run, so it neither reads as an
+                // ordinary finish nor ends without telling its owner. A parent
+                // turn whose failure was already announced is not told twice.
+                TurnBoundary::Finished {
+                    key: Some(format!("omp-request:{}", execution.request)),
+                    outcome,
+                }
+                .publish(&mut step.events);
             }
             RunActivity::Interrupted.publish(execution.run, &mut step.events);
         } else {
@@ -2552,7 +2570,8 @@ impl Adapter for Omp {
                                 {
                                     *yielded = None;
                                 }
-                                if self.retire_parent_turn() {
+                                let retired = self.retire_parent_turn();
+                                if retired {
                                     TurnBoundary::Settled.publish(&mut step.events);
                                 }
                                 // 18.2.9 can rewrite a terminal end as this
@@ -2570,6 +2589,14 @@ impl Adapter for Omp {
                                         crate::notifications::Kind::Interrupted,
                                         &mut step,
                                     );
+                                } else if retired {
+                                    // A turn of the reader's own, with no run
+                                    // to answer for it, still says so.
+                                    TurnBoundary::Finished {
+                                        key: None,
+                                        outcome: crate::notifications::Kind::Interrupted,
+                                    }
+                                    .publish(&mut step.events);
                                 }
                             }
                         }
@@ -5941,11 +5968,16 @@ mod tests {
                 run,
                 event: ProviderEvent::Finished { outcome: expected },
             }));
+            // Every outcome reaches the conversation, an unknown one too.
             assert_eq!(
                 idle.events
                     .iter()
-                    .any(|event| matches!(event, Event::TurnFinished { .. })),
-                expected != Kind::Interrupted
+                    .filter_map(|event| match event {
+                        Event::TurnFinished { outcome, .. } => Some(*outcome),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                [expected]
             );
             assert!(adapter.command_for_run(RunId::new(), prompt()).is_ok());
         }
@@ -6588,11 +6620,21 @@ mod tests {
                 busy: false,
                 detail: "Ready".into(),
             }));
-            assert!(
-                !ready
+            assert!(!ready.events.contains(&Event::TurnSettled));
+            // The reply came before the acknowledgment that would tie it to
+            // a managed prompt, so that turn ends without a known outcome.
+            assert_eq!(
+                ready
                     .events
                     .iter()
-                    .any(|event| matches!(event, Event::TurnSettled | Event::TurnFinished { .. }))
+                    .filter_map(|event| match event {
+                        Event::TurnFinished { outcome, .. } => Some(*outcome),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                run.map(|_| Kind::Interrupted)
+                    .into_iter()
+                    .collect::<Vec<_>>()
             );
             assert_eq!(
                 ready.events.iter().find_map(|event| match event {
@@ -9518,7 +9560,21 @@ mod tests {
             !stopped
                 .events
                 .iter()
-                .any(|event| matches!(event, Event::Execution { .. } | Event::TurnFinished { .. }))
+                .any(|event| matches!(event, Event::Execution { .. }))
+        );
+        // With no run to answer for it, the turn itself still says that its
+        // outcome is unknown, once.
+        assert_eq!(
+            stopped
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    Event::TurnFinished { key: None, outcome } => Some(*outcome),
+                    Event::TurnFinished { .. } => unreachable!(),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [crate::notifications::Kind::Interrupted]
         );
         assert!(
             adapter
@@ -9644,13 +9700,18 @@ mod tests {
                 outcome: Kind::Interrupted
             },
         }));
-        // The original prompt may have succeeded before OMP rewrote its end.
-        assert!(
-            !idle
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::TurnFinished { key: Some(_), .. }))
-        );
+        // The original prompt may have succeeded before OMP rewrote its end,
+        // so the conversation is told its outcome is unknown: neither a
+        // success nor a cancellation, and not left to read as a finish.
+        let outcomes: Vec<_> = idle
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::TurnFinished { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes, [Kind::Interrupted]);
         assert_eq!(idle.execution_without_usage, Some(run));
         assert!(
             adapter
