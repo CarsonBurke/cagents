@@ -2984,6 +2984,94 @@ fn pinned_viewport_follows_output_after_scrollback_clear() {
 }
 
 #[test]
+fn frozen_viewport_keeps_the_row_of_an_unresolved_absolute_anchor() {
+    use super::super::ipc::TerminalScroll;
+
+    let (mut worker, events) = capture_worker();
+    let rows = 1;
+    let (pinned, scroll) = pin_viewport_near_bottom(&mut worker, rows);
+    let pending = Arc::new(ViewportAnchor::at(scroll.offset, scroll.max_offset()).unwrap());
+    let live = read_anchored_viewport(&mut worker, &pinned, rows);
+
+    let handle = finish_worker_with_archive_budget(worker, &events, 4096);
+    let omitted = live.scroll.total - handle.snapshot().scroll.total;
+    assert!(omitted > 0 && omitted < live.scroll.offset);
+    for anchor in [Arc::clone(&pending), pinned] {
+        let frozen = handle
+            .viewport_snapshot_admitted(Some(anchor), Some(rows), true, false, || ())
+            .unwrap();
+        assert_eq!(frozen.scroll.offset, live.scroll.offset - omitted);
+        assert_eq!(frozen.lines[0].cells, live.lines[0].cells);
+    }
+
+    let read_after_scroll = |previous, scroll| {
+        let (anchor, _) = handle.scroll_viewport_anchor(previous, scroll, Some(rows));
+        handle
+            .viewport_snapshot_admitted(anchor.map(Arc::new), Some(rows), true, false, || ())
+            .unwrap()
+            .scroll
+            .offset
+    };
+    assert_eq!(read_after_scroll(None, TerminalScroll::Row(1)), 1);
+    assert_eq!(
+        read_after_scroll(Some(&pending), TerminalScroll::Lines(-1)),
+        live.scroll.offset - omitted - 1
+    );
+}
+
+#[test]
+fn frozen_viewport_clamps_a_pending_relative_target_in_omitted_history() {
+    let (mut worker, events) = capture_worker();
+    let rows = 1;
+    let (_, scroll) = pin_viewport_near_bottom(&mut worker, rows);
+    let top = Arc::new(ViewportAnchor::at(0, scroll.max_offset()).unwrap());
+    let live = read_anchored_viewport(&mut worker, &top, rows);
+    assert_eq!(live.scroll.offset, 0);
+    let pending = Arc::new(top.scroll_by(1, scroll.max_offset()).unwrap());
+
+    let handle = finish_worker_with_archive_budget(worker, &events, 4096);
+    assert!(scroll.total - handle.snapshot().scroll.total > 1);
+    let frozen = handle
+        .viewport_snapshot_admitted(Some(pending), Some(rows), true, false, || ())
+        .unwrap();
+    assert_eq!(frozen.scroll.offset, 0);
+}
+
+#[test]
+fn frozen_viewport_keeps_the_row_shown_on_the_alternate_screen() {
+    let (mut worker, events) = capture_worker();
+    let rows = 1;
+    let (_, scroll) = pin_viewport_near_bottom(&mut worker, rows);
+    let screen_rows = worker.current_size.rows;
+    let offset = u64::from(screen_rows) - 3;
+    let pinned = Arc::new(ViewportAnchor::at(offset, scroll.max_offset()).unwrap());
+    let primary = read_anchored_viewport(&mut worker, &pinned, rows);
+    assert_eq!(primary.scroll.offset, offset);
+
+    let alternate = (0..screen_rows)
+        .map(|row| format!("alternate output row {row}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    worker.process_output(format!("\x1b[?1049h{alternate}").into_bytes());
+    let pending = Arc::new(ViewportAnchor::at(offset, u64::from(screen_rows) - 1).unwrap());
+    let live = read_anchored_viewport(&mut worker, &pending, rows);
+    assert!(live.scroll.alternate_screen);
+    assert_eq!(live.scroll.offset, offset);
+
+    let handle = finish_worker_with_archive_budget(worker, &events, 4096);
+    let omitted = live.scroll.total - handle.snapshot().scroll.total;
+    assert!(omitted > 0 && omitted < offset);
+    for anchor in [pending, pinned] {
+        let frozen = handle
+            .viewport_snapshot_admitted(Some(anchor), Some(rows), true, false, || ())
+            .unwrap();
+        assert!(frozen.scroll.alternate_screen);
+        assert_eq!(frozen.scroll.offset, offset - omitted);
+        assert_eq!(frozen.lines[0].cells, live.lines[0].cells);
+    }
+}
+
+#[test]
 fn independent_viewport_reads_share_a_window_until_the_parser_changes() {
     let (mut worker, _) = capture_worker();
     let history = (0..65)
@@ -3349,29 +3437,37 @@ fn completed_without_history(hibernated: bool) -> (TerminalHandle, Receiver<Term
         Command::Hide
     });
     worker.process_output(b"\r\nfinished while away".to_vec());
-    let published = Arc::clone(&worker.published);
-    // Observe natural PTY EOF and child exit, rather than shutting down
-    // through the command channel. Fault only the archive byte budget.
-    let (commands, receiver) = command_channel(8);
-    worker.commands = receiver;
-    archive::with_capture_budget(0, || worker.run());
-    assert!(published.completed.load(Ordering::Acquire));
+    let handle = finish_worker_with_archive_budget(worker, &events, 0);
     assert!(matches!(
-        &*published.archive.lock().unwrap(),
+        &*handle.inner.published.archive.lock().unwrap(),
         ArchivePhase::Frozen {
             history: Err(_),
             ..
         }
     ));
-    let handle = TerminalHandle {
+    (handle, events)
+}
+
+fn finish_worker_with_archive_budget(
+    mut worker: Worker,
+    events: &Receiver<TerminalEvent>,
+    budget: usize,
+) -> TerminalHandle {
+    let published = Arc::clone(&worker.published);
+    // Observe natural PTY EOF and child exit, rather than shutting down
+    // through the command channel. Fault only the archive byte budget.
+    let (commands, receiver) = command_channel(8);
+    worker.commands = receiver;
+    archive::with_capture_budget(budget, || worker.run());
+    assert!(published.completed.load(Ordering::Acquire));
+    TerminalHandle {
         inner: Arc::new(HandleInner {
             commands,
             events: events.clone(),
             worker: joins::JoinOwner::empty(Arc::clone(&published)),
             published,
         }),
-    };
-    (handle, events)
+    }
 }
 
 #[test]

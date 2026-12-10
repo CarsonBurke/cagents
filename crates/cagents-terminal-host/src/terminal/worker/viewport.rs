@@ -9,8 +9,11 @@ use ghostty_vt::{
     terminal::{Point, PointCoordinate, TrackedGridRef},
 };
 
+use crate::terminal::ipc::TerminalScroll;
+
 /// A client's requested top row. The worker keeps the corresponding Ghostty
-/// pin on its own thread and records its last resolved position here.
+/// pin on its own thread and records its last resolved position here. All
+/// targets count from the live grid's origin, even after history is retained.
 ///
 /// When the requested row reaches the bottom, the view resumes following
 /// output. The worker does this for pinned rows as the grid changes and
@@ -45,6 +48,35 @@ impl AnchorRow {
 }
 
 impl ViewportAnchor {
+    pub(super) fn for_scroll(
+        previous: Option<&Self>,
+        scroll: TerminalScroll,
+        maximum: u64,
+        archive_omitted: Option<u64>,
+    ) -> Option<Self> {
+        let offset = match scroll {
+            TerminalScroll::Bottom => return None,
+            TerminalScroll::Top => 0,
+            TerminalScroll::Row(row) => row,
+            TerminalScroll::Lines(lines) => {
+                let from = match (previous, archive_omitted) {
+                    (Some(anchor), None) => return anchor.scroll_by(lines, maximum),
+                    (Some(anchor), Some(omitted)) => anchor
+                        .archived_offset(omitted)
+                        .unwrap_or(maximum)
+                        .min(maximum),
+                    (None, _) => maximum,
+                };
+                from.saturating_add_signed(lines)
+            }
+        };
+        let omitted = archive_omitted.unwrap_or(0);
+        Self::at(
+            offset.saturating_add(omitted),
+            maximum.saturating_add(omitted),
+        )
+    }
+
     /// The view whose top row is `offset`, or none, to follow output, when
     /// that row is at or below `maximum`, the top row of the bottom view.
     pub fn at(offset: u64, maximum: u64) -> Option<Self> {
@@ -104,6 +136,10 @@ impl ViewportAnchor {
             }
         }))
     }
+
+    fn archived_offset(&self, omitted: u64) -> Option<u64> {
+        self.offset().map(|offset| offset.saturating_sub(omitted))
+    }
 }
 
 #[derive(Debug)]
@@ -113,10 +149,17 @@ pub(super) enum ViewportPosition {
 }
 
 impl ViewportPosition {
-    pub(super) fn offset(&self) -> Option<u64> {
+    fn offset(&self) -> Option<u64> {
         match self {
             Self::Absolute(offset) => *offset,
             Self::Anchored(anchor) => anchor.offset(),
+        }
+    }
+
+    pub(super) fn archived_offset(&self, omitted: u64) -> Option<u64> {
+        match self {
+            Self::Absolute(offset) => *offset,
+            Self::Anchored(anchor) => anchor.archived_offset(omitted),
         }
     }
 }
@@ -192,14 +235,13 @@ impl ViewportAnchors {
         Ok(Some(offset))
     }
 
-    /// Translates the remaining live pins into offsets for the completed
-    /// terminal, which may retain a smaller suffix of the grid.
-    pub(super) fn freeze(&mut self, omitted: u64) {
+    /// Records the final positions of the live pins before destroying the grid.
+    pub(super) fn freeze(&mut self) {
         for (owner, pin) in self.0.drain(..) {
             if let Some(anchor) = owner.upgrade()
                 && let Ok(offset) = pin_offset(&pin)
             {
-                anchor.store(offset.saturating_sub(omitted));
+                anchor.store(offset);
             }
         }
     }
