@@ -1552,6 +1552,14 @@ fn preserved_native_environment(
     provider: Provider,
     explicit: &std::collections::BTreeMap<String, String>,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
+    use std::{borrow::Cow, ffi::OsStr, os::unix::ffi::OsStrExt};
+
+    let report_plugin = bytes.split(|byte| *byte == 0).find_map(|entry| {
+        entry
+            .strip_prefix(crate::agent::claude::REPORT_PLUGIN_ENV.as_bytes())?
+            .strip_prefix(b"=")
+            .map(OsStr::from_bytes)
+    });
     let mut environment = std::collections::BTreeMap::new();
     for entry in bytes
         .split(|byte| *byte == 0)
@@ -1570,6 +1578,18 @@ fn preserved_native_environment(
         let value = if name == crate::agent::coauthor::ENVIRONMENT {
             match crate::agent::coauthor::without_hook(value) {
                 Some(value) => value,
+                None => continue,
+            }
+        } else if name == crate::agent::claude::PLUGIN_DIRS_ENV
+            && let Some(plugin) = report_plugin
+        {
+            match crate::agent::claude::without_report_plugin(OsStr::new(value), plugin) {
+                Some(Cow::Borrowed(_)) => Cow::Borrowed(value),
+                Some(Cow::Owned(original)) => Cow::Owned(
+                    original
+                        .into_string()
+                        .map_err(|_| "The source plugin directory list is not UTF-8")?,
+                ),
                 None => continue,
             }
         } else {
@@ -2839,6 +2859,34 @@ mod tests {
             native_environment_parts(changed, Provider::Omp, &BTreeMap::new(), Some(&transient))
                 .unwrap_err();
         assert!(!failure.contains("another-account"));
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn native_handoff_preserves_only_the_users_claude_plugins() {
+        use crate::agent::claude::{PLUGIN_DIRS_ENV, REPORT_PLUGIN_ENV};
+
+        let report = "/run/cagents/terminal-conversation-reports";
+        let user_plugins = "/user/first:/user/second";
+        for (actual, original) in [
+            (
+                format!("/user/first:{report}:/user/second"),
+                Some(user_plugins),
+            ),
+            (format!(":{report}"), Some("")),
+            (report.to_owned(), None),
+        ] {
+            let explicit = original
+                .into_iter()
+                .map(|value| (PLUGIN_DIRS_ENV.into(), value.into()))
+                .collect();
+            let observed = format!("{PLUGIN_DIRS_ENV}={actual}\0{REPORT_PLUGIN_ENV}={report}\0");
+            let (durable, execution) =
+                native_environment_parts(observed.as_bytes(), Provider::Claude, &explicit, None)
+                    .unwrap();
+            assert_eq!(durable, explicit);
+            assert_eq!(execution, explicit);
+        }
     }
 
     #[cfg(feature = "host")]

@@ -4222,13 +4222,21 @@ impl Worker {
                     && account_lease.is_some()
                     && let Some(homes) = crate::account::home::Homes::installation()
                     && let Some(home) = environment.get("CLAUDE_CONFIG_DIR")
-                    && let Err(error) = reports::install(
-                        &homes,
-                        crate::agent::Provider::Claude,
-                        std::path::Path::new(home),
-                    )
                 {
-                    tracing::debug!(%error, "Could not install the managed conversation hook");
+                    match reports::terminal_plugin(
+                        &homes,
+                        std::path::Path::new(home),
+                        command.get_env(reports::PLUGIN_DIRS_ENV),
+                    ) {
+                        Ok(Some((plugin, paths))) => {
+                            command.env(reports::REPORT_PLUGIN_ENV, plugin);
+                            command.env(reports::PLUGIN_DIRS_ENV, paths);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::debug!(%error, "Could not prepare the managed Claude report plugin");
+                        }
+                    }
                 }
                 let mut skill_environment: std::collections::BTreeMap<String, String> = environment;
                 if let Some(home) = command.get_env("HOME").and_then(|value| value.to_str()) {

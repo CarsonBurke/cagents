@@ -5,8 +5,9 @@ use super::{
 };
 use crate::{account::home::Homes, agent::Provider, model::LaunchRecipe};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::{fs::MetadataExt, net::UnixDatagram},
@@ -21,6 +22,9 @@ pub const REPORTER_ENV: &str = "CAGENTS_CONVERSATION_REPORTER";
 const HOOK_ARG: &str = "--terminal-conversation-report";
 pub const MAX_REPORT_BYTES: usize = 8192;
 const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+const EVENTS: [&str; 2] = ["SessionStart", "SessionEnd"];
+
+pub use crate::agent::claude::{PLUGIN_DIRS_ENV, REPORT_PLUGIN_ENV};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Report {
@@ -176,15 +180,77 @@ fn configuration(provider: Provider) -> Option<&'static str> {
     }
 }
 
-/// Install in a selected managed home while the caller holds its launch lease.
-pub fn install(homes: &Homes, provider: Provider, home: &Path) -> io::Result<()> {
-    let Some(name) = configuration(provider) else {
-        return Ok(());
-    };
+/// Prepare the terminal's hook layer while the caller holds the account launch
+/// lease. Claude Code 2.1.280+ loads the local plugin alongside its normal
+/// settings, including when someone starts Claude from a terminal's shell.
+pub fn terminal_plugin(
+    homes: &Homes,
+    home: &Path,
+    existing: Option<&OsStr>,
+) -> io::Result<Option<(PathBuf, OsString)>> {
+    let provider = Provider::Claude;
     let Some(root) = managed_root(homes, provider, home) else {
-        return Ok(());
+        return Ok(None);
     };
-    install_at(provider, &root, name, false)
+    // Keep provisioning missing settings for Claude releases that predate the
+    // plugin environment. The chosen sources or a save during launch can
+    // leave Claude without the hooks provisioned in the user settings.
+    if let Err(error) = install_at(provider, &root, "settings.json", false) {
+        tracing::debug!(%error, "Could not provision Claude account settings");
+    }
+
+    let plugin = crate::agent::claude::report_plugin_path().map_err(io::Error::other)?;
+    let mut paths = existing
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .collect::<Vec<_>>();
+    let append = !paths.contains(&plugin);
+    if append {
+        paths.push(plugin.clone());
+    }
+    let paths = std::env::join_paths(paths).map_err(io::Error::other)?;
+    let manifest = plugin.join(".claude-plugin");
+    let hooks_dir = plugin.join("hooks");
+    crate::secure_file::prepare_private_directory(&manifest)?;
+    crate::secure_file::prepare_private_directory(&hooks_dir)?;
+    publish_plugin_file(
+        &manifest,
+        "plugin.json",
+        br#"{"name":"cagents-terminal-conversation-reports"}"#,
+    )?;
+    let hooks = EVENTS
+        .into_iter()
+        .map(|event| {
+            (
+                event.to_owned(),
+                serde_json::json!([hook_group(provider, event)]),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    publish_plugin_file(
+        &hooks_dir,
+        "hooks.json",
+        &serde_json::to_vec(&serde_json::json!({ "hooks": hooks }))?,
+    )?;
+    Ok(append.then_some((plugin, paths)))
+}
+
+fn publish_plugin_file(directory: &Path, name: &str, contents: &[u8]) -> io::Result<()> {
+    let path = directory.join(name);
+    let mut bytes = Vec::new();
+    if let Ok(file) = crate::secure_file::open_existing_private_file_readonly(&path)
+        && file
+            .take(contents.len() as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+        && bytes == contents
+    {
+        return Ok(());
+    }
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(contents)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 pub(crate) fn install_in_new_home(provider: Provider, root: &Path) -> io::Result<()> {
@@ -209,16 +275,14 @@ fn install_at(provider: Provider, root: &Path, name: &str, new_home: bool) -> io
         Some(bytes) => serde_json::from_slice(bytes)?,
         None => serde_json::json!({}),
     };
-    let command = format!(
-        r#"if [ -x "${{{REPORTER_ENV}:-}}" ]; then "${REPORTER_ENV}" {HOOK_ARG} {} 2>/dev/null; fi"#,
-        provider.executable()
-    );
     let hooks = object(&mut settings)?
         .entry("hooks")
         .or_insert_with(|| serde_json::json!({}));
     let hooks = object(hooks)?;
     let mut changed = false;
-    for event in ["SessionStart", "SessionEnd"] {
+    for event in EVENTS {
+        let group = hook_group(provider, event);
+        let command = &group["hooks"][0]["command"];
         let handlers = hooks
             .entry(event)
             .or_insert_with(|| serde_json::json!([]))
@@ -227,15 +291,9 @@ fn install_at(provider: Provider, root: &Path, name: &str, new_home: bool) -> io
         if handlers.iter().any(|group| {
             group["hooks"]
                 .as_array()
-                .is_some_and(|hooks| hooks.iter().any(|hook| hook["command"] == command))
+                .is_some_and(|hooks| hooks.iter().any(|hook| &hook["command"] == command))
         }) {
             continue;
-        }
-        let mut group = serde_json::json!({
-            "hooks": [{"type": "command", "command": command, "timeout": 1}]
-        });
-        if event == "SessionEnd" {
-            group["matcher"] = serde_json::json!("clear|resume");
         }
         handlers.push(group);
         changed = true;
@@ -267,6 +325,20 @@ fn install_at(provider: Provider, root: &Path, name: &str, new_home: bool) -> io
         let _ = crate::fs_safety::unlink_within(&directory, &temp_name);
     }
     result
+}
+
+fn hook_group(provider: Provider, event: &str) -> Value {
+    let command = format!(
+        r#"if [ -x "${{{REPORTER_ENV}:-}}" ]; then "${REPORTER_ENV}" {HOOK_ARG} {} 2>/dev/null; fi"#,
+        provider.executable()
+    );
+    let mut group = serde_json::json!({
+        "hooks": [{"type": "command", "command": command, "timeout": 1}]
+    });
+    if event == "SessionEnd" {
+        group["matcher"] = serde_json::json!("clear|resume");
+    }
+    group
 }
 
 fn object(
@@ -571,11 +643,11 @@ mod tests {
     #[test]
     fn installation_keeps_other_hooks_and_refuses_linked_settings() {
         let temp = tempfile::tempdir().unwrap();
-        let (homes, account, _) = managed_launch(temp.path());
+        let (_, account, _) = managed_launch(temp.path());
         let settings = account.join("settings.json");
         let original = r#"{"theme":"dark","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"local-hook"}]}]}}"#;
         fs::write(&settings, original).unwrap();
-        install(&homes, Provider::Claude, &account).unwrap();
+        install_at(Provider::Claude, &account, "settings.json", false).unwrap();
         assert_eq!(fs::read_to_string(&settings).unwrap(), original);
         install_in_new_home(Provider::Claude, &account).unwrap();
         let installed = fs::read(&settings).unwrap();
@@ -599,10 +671,10 @@ mod tests {
         fs::write(&system, original).unwrap();
         fs::remove_file(&settings).unwrap();
         std::os::unix::fs::symlink(&system, &settings).unwrap();
-        assert!(install(&homes, Provider::Claude, &account).is_err());
+        assert!(install_at(Provider::Claude, &account, "settings.json", false).is_err());
         fs::remove_file(&settings).unwrap();
         fs::hard_link(&system, &settings).unwrap();
-        install(&homes, Provider::Claude, &account).unwrap();
+        install_at(Provider::Claude, &account, "settings.json", false).unwrap();
         assert!(install_in_new_home(Provider::Claude, &account).is_err());
         assert_eq!(fs::read_to_string(&system).unwrap(), original);
     }

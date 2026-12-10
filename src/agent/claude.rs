@@ -6,6 +6,48 @@ use std::path::PathBuf;
 #[cfg(feature = "host")]
 pub mod attribution;
 
+pub const PLUGIN_DIRS_ENV: &str = "CLAUDE_CODE_PLUGIN_DIRS";
+pub const REPORT_PLUGIN_ENV: &str = "CAGENTS_CONVERSATION_PLUGIN";
+const REPORT_PLUGIN_NAME: &str = "terminal-conversation-reports";
+
+#[cfg(feature = "host")]
+pub(crate) fn report_plugin_path() -> Result<PathBuf, crate::daemon::PlatformError> {
+    Ok(crate::daemon::RuntimePaths::discover()?
+        .directory
+        .join(REPORT_PLUGIN_NAME))
+}
+
+/// Drop the terminal's plugin while retaining the rest of the provider's
+/// list, including an explicitly empty value and edits made in the shell.
+pub(crate) fn without_report_plugin<'a>(
+    value: &'a std::ffi::OsStr,
+    marker: &std::ffi::OsStr,
+) -> Option<std::borrow::Cow<'a, std::ffi::OsStr>> {
+    use std::{
+        borrow::Cow,
+        os::unix::ffi::{OsStrExt, OsStringExt},
+        path::Path,
+    };
+
+    let path = Path::new(marker);
+    if !path.is_absolute()
+        || path
+            .file_name()
+            .is_none_or(|name| name != REPORT_PLUGIN_NAME)
+    {
+        return Some(Cow::Borrowed(value));
+    }
+    let mut paths = value
+        .as_bytes()
+        .split(|byte| *byte == b':')
+        .collect::<Vec<_>>();
+    let Some(position) = paths.iter().rposition(|path| *path == marker.as_bytes()) else {
+        return Some(Cow::Borrowed(value));
+    };
+    paths.remove(position);
+    (!paths.is_empty()).then(|| Cow::Owned(std::ffi::OsString::from_vec(paths.join(&b':'))))
+}
+
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Claude,
     executable: "claude",

@@ -6133,6 +6133,132 @@ fn env_recipe(environment: BTreeMap<String, String>) -> LaunchRecipe {
 }
 
 #[test]
+fn managed_claude_terminal_reports_preserve_existing_settings() {
+    const FIXTURE: &str = "CAGENTS_MANAGED_CLAUDE_REPORT_FIXTURE";
+    let Some(fixture) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let directory = tempfile::tempdir_in(parent).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal::worker::tests::managed_claude_terminal_reports_preserve_existing_settings",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", directory.path())
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_RUNTIME_DIR", directory.path())
+            .env(FIXTURE, directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    };
+
+    let homes = crate::account::home::Homes::installation().unwrap();
+    let store = crate::account::registry::Store::installation().unwrap();
+    let provider = crate::agent::Provider::Claude;
+    let (_, account) = store
+        .create_pending(&homes, provider, 1, || homes.create(provider, None))
+        .unwrap();
+    let foreign = fixture.join("linked-home");
+    fs::create_dir(&foreign).unwrap();
+    let original = r#"{"theme":"dark","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"user-hook"}]}]}}"#;
+    let saved = r#"{"theme":"light","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"saved-hook"}]}]}}"#;
+    let explicit =
+        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"explicit-hook"}]}]}}"#;
+    fs::write(fixture.join("explicit.json"), explicit).unwrap();
+    let program = fixture.join("claude");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+set -eu
+cp "$CLAUDE_CONFIG_DIR/settings.json" settings-at-start
+mv settings-save "$CLAUDE_CONFIG_DIR/settings.json"
+printf '%s\n' "$CLAUDE_CODE_PLUGIN_DIRS" "$@" > received.part
+mv received.part received
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let settings_args = ["--settings", "explicit.json", "--setting-sources=project"];
+    let provisioned = fs::read_to_string(account.join("settings.json")).unwrap();
+    for (home, through_shell, original) in [
+        (&account, false, original),
+        (&account, true, original),
+        (&account, false, provisioned.as_str()),
+        (&foreign, false, original),
+    ] {
+        let settings = home.join("settings.json");
+        fs::write(&settings, original).unwrap();
+        fs::write(fixture.join("settings-save"), saved).unwrap();
+        let mut recipe = env_recipe(BTreeMap::from([
+            ("CLAUDE_CONFIG_DIR".into(), home.to_str().unwrap().into()),
+            ("CLAUDE_CODE_PLUGIN_DIRS".into(), "~/user-plugin".into()),
+        ]));
+        recipe.working_directory = fixture.clone();
+        if !through_shell {
+            recipe.program = program.to_str().unwrap().into();
+            recipe.arguments = settings_args.map(str::to_owned).to_vec();
+        }
+        let (worker, _) = capture_worker_with(recipe, TerminalConfig::default());
+        if through_shell {
+            std::io::Write::write_all(
+                &mut File::from(worker.master.duplicate().unwrap()),
+                b"exec ./claude --settings explicit.json --setting-sources=project\n",
+            )
+            .unwrap();
+        }
+        let received = fixture.join("received");
+        crate::test_timing::eventually("the Claude fixture's launch settings", || {
+            received.is_file()
+        });
+        worker.run();
+        assert_eq!(
+            fs::read_to_string(fixture.join("settings-at-start")).unwrap(),
+            original
+        );
+        assert_eq!(fs::read_to_string(settings).unwrap(), saved);
+        assert_eq!(
+            fs::read_to_string(fixture.join("explicit.json")).unwrap(),
+            explicit
+        );
+        let output = fs::read_to_string(&received).unwrap();
+        fs::remove_file(received).unwrap();
+        let mut lines = output.lines();
+        let plugins = std::env::split_paths(lines.next().unwrap()).collect::<Vec<_>>();
+        assert!(lines.eq(settings_args));
+        assert_eq!(
+            plugins.first().unwrap(),
+            std::path::Path::new("~/user-plugin")
+        );
+        if home == &account {
+            assert_eq!(plugins.len(), 2, "the managed launch needs a report plugin");
+            let hooks = fs::read_to_string(plugins[1].join("hooks/hooks.json")).unwrap();
+            let hooks: serde_json::Value = serde_json::from_str(&hooks).unwrap();
+            for event in ["SessionStart", "SessionEnd"] {
+                assert!(
+                    hooks["hooks"][event][0]["hooks"][0]["command"]
+                        .as_str()
+                        .unwrap()
+                        .contains("--terminal-conversation-report claude")
+                );
+            }
+        } else {
+            assert_eq!(plugins.len(), 1);
+        }
+    }
+}
+
+#[test]
 fn codex_terminal_uses_private_temp_variables_and_cleans_up_on_exit() {
     use std::path::Path;
 
