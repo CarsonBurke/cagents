@@ -14438,6 +14438,99 @@ fn a_model_search_spans_providers_and_marks_those_with_matches() {
     ));
 }
 
+/// The keyboard stays in the model search while it narrows the list, so
+/// the search names the model Enter takes to a screen reader: a combo box
+/// over the models' list box whose active descendant is that row, while the
+/// option marked selected is the model the conversation is on.
+#[test]
+fn the_model_search_names_the_model_enter_takes_to_assistive_technologies() {
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    let codex = [
+        model("gpt-5.5", "GPT-5.5"),
+        model("gpt-5.5-mini", "GPT-5.5 mini"),
+    ];
+    let claude = [model("opus", "Opus 5.5")];
+    let offers = picker_offers(&codex, &claude);
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let row = |control: &str| NodeId::from(A11yId::from(card_option_id(target.card, control)));
+    let read = |query: &str| {
+        let (mut list, _) = model_list(
+            target,
+            &offers,
+            true,
+            (Provider::Codex, Some("gpt-5.5-mini")),
+            query,
+            Provider::Codex,
+        );
+        let (tree, node) = laid_out(&mut list, &renderer, iced::Size::new(500.0, 800.0));
+        list.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        )
+    };
+    let accessible = read("gpt");
+    let nodes: Vec<_> = a11y_nodes(&accessible).collect();
+    let by_id = |id: NodeId| {
+        let id = A11yId::from(id);
+        nodes
+            .iter()
+            .find(|node| IdEq::eq(node.id(), &id))
+            .map(|node| node.node())
+            .expect("the node is in the tree")
+    };
+    let field = nodes
+        .iter()
+        .map(|node| node.node())
+        .find(|node| node.role() == Role::EditableComboBox)
+        .expect("the search reads as a combo box");
+    let top = row("chat-model-choice-Codex-named-gpt-5.5");
+    let current = row("chat-model-choice-Codex-named-gpt-5.5-mini");
+    assert_eq!(field.active_descendant(), Some(top));
+    let [list] = field.controls() else {
+        panic!("the search controls one list: {:?}", field.controls());
+    };
+    let list = by_id(*list);
+    assert_eq!(list.role(), Role::ListBox);
+    assert!(list.children().contains(&top) && list.children().contains(&current));
+    assert_eq!(by_id(top).role(), Role::ListBoxOption);
+    assert_eq!(by_id(top).is_selected(), Some(false));
+    assert_eq!(by_id(current).is_selected(), Some(true));
+
+    // An empty search takes nothing on Enter, so names no model.
+    let accessible = read("");
+    let field = a11y_nodes(&accessible)
+        .map(|node| node.node())
+        .find(|node| node.role() == Role::EditableComboBox)
+        .expect("the search reads as a combo box");
+    assert_eq!(field.active_descendant(), None);
+}
+
+/// A provider that lists the same completion twice gets a node for each
+/// row, since one node in two places is a tree assistive technology
+/// refuses, and each keeps its node from one frame to the next.
+#[test]
+fn repeated_completions_are_distinct_options() {
+    let row = completion::Candidate {
+        kind: completion::Kind::Command,
+        name: "review",
+        insertion: Cow::Borrowed("/review"),
+        description: "",
+    };
+    let rows = [row.clone(), row];
+    let card = CardId::new();
+    let ids = completion_row_ids(card, &rows);
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(ids, completion_row_ids(card, &rows));
+}
+
 /// A started conversation can switch only among its own provider's models,
 /// so its rail holds that provider alone, selected.
 #[test]

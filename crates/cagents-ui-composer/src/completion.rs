@@ -147,7 +147,7 @@ impl Token {
 }
 
 /// What a row names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// One of the provider's commands, which the provider reads only as the
     /// whole of a message.
