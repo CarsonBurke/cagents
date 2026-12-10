@@ -6704,6 +6704,41 @@ fn antigravity_records(
 }
 
 #[test]
+fn the_actor_handle_observes_the_records_pin_when_it_becomes_available() {
+    use crate::chat::{protocol::TransportSpec, runtime::Handle};
+    use std::fs;
+
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let launch = antigravity_launch(home.path(), &[]);
+    let state = home.path().join(".gemini/antigravity-cli");
+    let records =
+        antigravity_records::Records::for_launch_at(data.path().into(), &launch.recipe).unwrap();
+    let mut acp = adapter(&[], None);
+    acp.antigravity_records = Some(records.clone());
+    let mut spec = ProcessSpec::from(&launch.recipe);
+    spec.working_directory = home.path().into();
+    spec.transport = TransportSpec::History;
+    let mut initial = Step::default();
+    let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
+    let handle = Handle::start(spec, Box::new(acp), initial, store, None, |_| {}).unwrap();
+    let roster_home = handle.antigravity_transcript_home().unwrap();
+    let id = "4590b66d-d8d1-47f1-87ce-9c3dad11817f";
+    assert_eq!(records.scope(id), None);
+    assert_eq!(roster_home.scope(id), None);
+
+    fs::create_dir_all(&state).unwrap();
+    assert_eq!(roster_home.scope(id), None);
+    let original = records.scope(id).unwrap();
+    assert_eq!(roster_home.scope(id).as_deref(), Some(original.as_str()));
+
+    fs::rename(&state, home.path().join("original")).unwrap();
+    let replacement = antigravity_records(data.path(), home.path());
+    assert_ne!(replacement.scope(id), Some(original.clone()));
+    assert_eq!(roster_home.scope(id), Some(original));
+}
+
+#[test]
 fn an_answer_to_a_field_marked_secret_is_not_saved() {
     let data = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();

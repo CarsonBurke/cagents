@@ -172,9 +172,10 @@ impl HostedTranscriptSessions {
             Provider::Claude => self.claude.contains(&conversation.name),
             Provider::Antigravity => conversation.scopes.iter().any(|scope| match &scope.source {
                 Some(Source::Antigravity { session, .. }) => self.antigravity.contains(session),
-                // An adapter pins its hash to the account root it opened.
-                // The current path can name a different root from that one.
-                _ => self.antigravity_hosted,
+                _ => {
+                    self.antigravity_scope_unknown
+                        || self.antigravity_legacy_scopes.contains(&conversation.name)
+                }
             }),
         }
     }
