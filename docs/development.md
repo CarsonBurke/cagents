@@ -1597,6 +1597,23 @@ workspace crate moves out that crate's incremental cache and retries the
 compiler once, suppressing repeated diagnostics. The compiler fix is tracked in
 [rust-lang/rust#159287](https://github.com/rust-lang/rust/pull/159287).
 
+The same wrapper runs each workspace crate's frontend (type checking, borrow
+checking and lints) on eight threads with `-Zthreads=8`. The root crate's
+check spends most of its time there on one core: threads cut its library
+check from 32 to 18 seconds and its test check from 39 to 24. The threads take
+Cargo's jobserver tokens, so they use cores left idle while one large crate
+compiles rather than adding to the build's parallelism. The flag is unstable
+on our stable toolchain, so the wrapper sets `RUSTC_BOOTSTRAP` to the crate's
+name for that compiler process and passes `-Zallow-features=` with it: a
+`#![feature]` still fails to compile, and code that builds on fw16 builds on
+stable. Set `CAGENTS_FRONTEND_THREADS` to choose the thread count; `0`, `1` or
+any other value that isn't a number turns this off, and is the first thing to
+try if a compile hangs or the compiler panics, since the parallel frontend is
+still unstable. Rustc tracks `-Zallow-features`, so turning this off or on
+discards the workspace crates' incremental state once. Dependencies, commands
+that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set yourself are
+left as they are.
+
 Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
 debug library metadata compiles of `cagents-git-watch` through this wrapper.
 An eligible successful compile can append fingerprints, compile duration and
