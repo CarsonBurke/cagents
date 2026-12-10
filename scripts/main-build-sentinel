@@ -152,6 +152,10 @@ TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUSTFLAGS$|RUST
 EXCERPT_CHARACTERS = 12000
 # How many main commits keep their native-evidence executables, about 0.6 GiB each.
 BUILDS_KEPT = 6
+# While a test pass runs a lane a tick, each tick may check a newer tip. Keep
+# at most one of those built per interval, so the kept builds still reach back
+# a few hours and the builds cost a fraction of a slot.
+EVIDENCE_INTERVAL = 30 * 60
 EVIDENCE_BUILD_ATTEMPTS = 3
 # How often the sentinel's own build directory is trimmed. The guard before
 # each of its builds keeps that build's directory out of the pruner's runs,
@@ -556,6 +560,9 @@ def keep_main_build(repository, directory, state):
     # Warnings fail the check, not the build evidence starts from.
     if not sha or state.get("compiled") != sha or state.get("built") == sha:
         return
+    passing = state.get("background_tests", {}).get("sha")
+    if passing not in (None, sha) and time.time() < state.get("built_at", 0) + EVIDENCE_INTERVAL:
+        return
     builds = directory / "builds"
     builds.mkdir(exist_ok=True)
     (builds / ".lock").touch()
@@ -609,6 +616,7 @@ def keep_main_build(repository, directory, state):
                 return
     attempts.pop(sha, None)
     state["built"] = sha
+    state["built_at"] = time.time()
     save(directory / "state.json", state)
     with (builds / ".lock").open("a") as lock:
         # native-evidence holds this shared while it copies from a build.
@@ -932,13 +940,13 @@ def report_tests(directory, state, verdict):
 
 
 def test_main(repository, directory, state):
-    """Run the automatic test pass. Return whether a fetch is now due."""
+    """Run the automatic test pass."""
     path = directory / "state.json"
     sha = state.get("checked")
     if state.get("tests_pending") or not sha:
-        return False
+        return
     if state.get("compiled") != sha:
-        return False
+        return
     # Once a lane completed, finish that exact pass even as new tips arrive.
     # A pass deferred before running can still pick up the newest compiled tip.
     progress = state.get("background_tests", {})
@@ -946,16 +954,15 @@ def test_main(repository, directory, state):
         sha = progress["sha"]
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
-    postpone_evidence = False
     if tested == sha and verdict is not None:
         if progress.get("sha") == sha:
             del state["background_tests"]
             save(path, state)
-        return False
+        return
     if verdict is None:
         now = time.time()
         if now < state.get("tests_retry_after", 0):
-            return False
+            return
         # Only a different, previously reported verdict can delay this pass.
         # Deleting the last reported verdict requests a rerun of that tip.
         if tested and tested != sha:
@@ -964,21 +971,19 @@ def test_main(repository, directory, state):
                 if isinstance(previous, dict) and previous.get("sha") == tested:
                     finished = previous.get("finished")
                     if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
-                        return False
+                        return
         verdict = test_commit(repository, directory, state, sha, background=True)
-        postpone_evidence = main_fetch_due(state)
     if verdict.get("deferred"):
-        return postpone_evidence
+        return
     state.pop("background_tests", None)
     if verdict.get("outside_code"):
         # Not the code's verdict; tested again after a pause.
         state["tests_retry_after"] = time.time() + 1800
         save(path, state)
-        return postpone_evidence
+        return
     state.pop("tests_retry_after", None)
     state["tests_pending"] = sha
     save(path, state)
-    return postpone_evidence
 
 
 def report_pending_tests(directory, state):
@@ -1027,9 +1032,9 @@ def require_tests(repository, directory, revision):
                 break
             except BlockingIOError:
                 fcntl.flock(checkout_lock, fcntl.LOCK_UN)
-                # The watcher publishes the verdict before building its native
-                # evidence. An exact commit can return while that work still
-                # holds the checkout and state locks.
+                # The watcher may be building native evidence or running
+                # another commit's tests. An exact commit with a verdict can
+                # return while that work still holds the checkout and state locks.
                 if known_sha is not None and revision == known_sha:
                     verdict = read_verdict(directory, known_sha)
                     if verdict is not None:
@@ -1252,7 +1257,6 @@ def tick_locked(repository, directory, github_repository):
             save(path, state)
         # Before the tests, which take long enough to bundle the commit beside.
         start_prebuild()
-        postpone_evidence = test_main(repository, directory, state)
         if state.get("bisect"):
             bisect(repository, directory, state)
         # A build-slot wait for optional evidence must not hide a verdict.
@@ -1261,8 +1265,15 @@ def tick_locked(repository, directory, github_repository):
         try:
             report_pending_tests(directory, state)
         finally:
-            if not postpone_evidence:
+            # The checks proved the tip compiles, and a test pass, run a lane
+            # a tick over the next hours, would keep evidence waiting for it.
+            # Evidence is optional: its failure must not stop the tests.
+            try:
                 keep_main_build(repository, directory, state)
+            except Exception as error:
+                print(f"main-build-sentinel: native-evidence build failed: {error!r}", flush=True)
+        test_main(repository, directory, state)
+        report_pending_tests(directory, state)
         return True
 
 
