@@ -531,7 +531,17 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
     let report = directory.join(report_name);
     let output = fixture.run(reply.clone().env(report_env, &report));
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
-    assert_eq!(error["error"]["message"], REPLY_REFUSAL, "{error}");
+    assert_eq!(
+        error["error"]["details"]["code"], "invalid_request",
+        "{error}"
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with(REPLY_REFUSAL),
+        "{error}"
+    );
 
     let output = fixture.run(
         reply
