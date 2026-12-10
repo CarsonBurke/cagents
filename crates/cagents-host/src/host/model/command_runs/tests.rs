@@ -595,3 +595,132 @@ fn context_free_commands_in_two_existing_agents_have_distinct_subjects() {
     assert_ne!(key_for(Some(first)), key_for(Some(second)));
     assert_ne!(key_for(Some(first)), key_for(None));
 }
+
+#[test]
+fn downgrade_preserves_command_history_and_receipts_without_redispatch() {
+    let mut fixture = Fixture::new();
+    let user = Origin::User;
+    let first = fixture.request();
+    let alias = fixture.request();
+    let mut queued = fixture.request();
+    queued.input = Some("another subject".into());
+    let first_run = fixture
+        .submit(&user, &first, 10)
+        .unwrap()
+        .accepted
+        .unwrap()
+        .run;
+    assert!(
+        fixture
+            .submit(&user, &alias, 11)
+            .unwrap()
+            .accepted
+            .is_none()
+    );
+    let queued_run = fixture
+        .submit(&user, &queued, 12)
+        .unwrap()
+        .accepted
+        .unwrap()
+        .run;
+    fixture
+        .registry
+        .update_agent_run(
+            first_run.id,
+            first_run.revision,
+            Update::Started {
+                provider_key: "provider-turn".into(),
+            },
+            13,
+        )
+        .unwrap();
+
+    let edit_key = Uuid::new_v4();
+    let mut definition = fixture
+        .registry
+        .command(fixture.command)
+        .unwrap()
+        .definition;
+    definition.description = "Revised command".into();
+    let revision = fixture
+        .registry
+        .edit_command(edit_key, fixture.command, 1, definition.clone())
+        .unwrap();
+    let database = fixture.project.join("workspace.sqlite3");
+    drop(fixture.registry);
+
+    // A second downgrade must keep the runs archived at the first boundary.
+    assert!(Registry::downgrade_at(&database, 44).unwrap().is_some());
+    assert_eq!(Registry::downgrade_at(&database, 44).unwrap(), None);
+    assert_eq!(Registry::downgrade_at(&database, 42).unwrap(), Some(44));
+
+    let older = Connection::open(&database).unwrap();
+    older.pragma_update(None, "foreign_keys", true).unwrap();
+    let states = |id: RunId| {
+        older
+            .query_row(
+                "SELECT state, json_extract(record, '$.state') FROM agent_runs WHERE id=?1",
+                [id.to_string()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap()
+    };
+    assert_eq!(
+        states(first_run.id),
+        ("interrupted".into(), "Interrupted".into())
+    );
+    assert_eq!(
+        states(queued_run.id),
+        ("cancelled".into(), "Cancelled".into())
+    );
+    older
+        .execute(
+            "UPDATE agent_runs SET revision=revision+1,
+             record=json_set(record, '$.revision', revision+1, '$.result.text', 'older result')
+         WHERE id=?1",
+            [first_run.id.to_string()],
+        )
+        .unwrap();
+    older
+        .execute(
+            "DELETE FROM agent_runs WHERE id=?1",
+            [queued_run.id.to_string()],
+        )
+        .unwrap();
+    drop(older);
+
+    let mut registry = Registry::at(&database).unwrap();
+    assert_eq!(
+        registry
+            .edit_command(edit_key, fixture.command, 1, definition)
+            .unwrap(),
+        revision
+    );
+    for (request, id, state) in [
+        (&first, first_run.id, State::Interrupted),
+        (&alias, first_run.id, State::Interrupted),
+        (&queued, queued_run.id, State::Cancelled),
+    ] {
+        assert!(matches!(
+            registry.replay_command_run(&user, request).unwrap(),
+            Some(RunOutcome::Replayed(run)) if run.id == id && run.state == state
+        ));
+        assert!(!registry.agent_run_is_queued(id).unwrap());
+    }
+    assert_eq!(
+        registry
+            .command_run(&user, first_run.id)
+            .unwrap()
+            .execution
+            .result
+            .text,
+        "older result"
+    );
+    assert_eq!(
+        registry
+            .command_run_history(&user, fixture.command, None, 10)
+            .unwrap()
+            .len(),
+        2
+    );
+}

@@ -98,14 +98,6 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
-    let retained = tx
-        .query_row("SELECT EXISTS(SELECT 1 FROM command_runs)", [], |row| {
-            row.get::<_, bool>(0)
-        })
-        .map_err(|error| error.to_string())?;
-    if retained {
-        return Err("Saved command run receipts require a newer installation".into());
-    }
     tx.execute_batch(
         "DROP TRIGGER command_run_activity;
          DROP TABLE command_run_receipts;

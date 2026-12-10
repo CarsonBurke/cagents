@@ -51,16 +51,6 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
-    if tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM command_edit_receipts)",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?
-    {
-        return Err("Saved command edit receipts require a newer installation".into());
-    }
     tx.execute_batch("DROP TABLE command_edit_receipts; DROP TABLE command_project_defaults;")
         .map_err(|error| error.to_string())
 }
