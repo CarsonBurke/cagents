@@ -207,9 +207,18 @@ impl Cagents {
     }
 
     fn workspace_open(&self, card: CardId) -> bool {
-        self.context_sections
-            .workspace_open_in(self.workspace_view())
-            || self.workspace_alone(card)
+        self.section_open(Section::Workspace) || self.workspace_alone(card)
+    }
+
+    /// Whether `section` is open, the workspace section judged by the view
+    /// it shows, which a folder makes Files whatever was saved.
+    fn section_open(&self, section: Section) -> bool {
+        match section {
+            Section::Workspace => self
+                .context_sections
+                .workspace_open_in(self.workspace_view()),
+            section => self.context_sections.is_open(section),
+        }
     }
 
     /// The workspace section's view while the inspector that draws source
@@ -232,7 +241,7 @@ impl Cagents {
         let before = self.workspace_view_shown();
         match action {
             Action::Toggle(section) => {
-                let open = !self.context_sections.is_open(section);
+                let open = !self.section_open(section);
                 self.context_sections.set_open(section, open);
             }
             Action::ToggleChangesList => {
@@ -264,7 +273,7 @@ impl Cagents {
         card: CardId,
         section: Section,
     ) -> Task<Message> {
-        if !self.context_sections.is_open(section) {
+        if !self.section_open(section) {
             self.context_sections.set_open(section, true);
             // The same save as the inspector's, if it opens too.
             self.owe_projection(OwedProjection::full().saving_view());

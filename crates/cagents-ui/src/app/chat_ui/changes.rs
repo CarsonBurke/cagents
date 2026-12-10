@@ -378,10 +378,12 @@ impl Runtime {
     /// partial list is not one the conversation left alone. Edits replayed
     /// from a conversation this one was forked from are not its own.
     ///
-    /// A path through `..`, or one that is now a symbolic link, is left out:
-    /// an edit made through a link changed the file it names, and crediting
-    /// the link's own change would point at the wrong diff. The set is read
-    /// again only when the summary it comes from changes.
+    /// Only a path that is a regular file on this computer now is credited:
+    /// an edit made through a link changed the file it names, so a link's
+    /// own change, a path through `..`, and a path since deleted, whose
+    /// last kind is unknown here, are left out. A remote device's files
+    /// aren't this computer's to check, so a device window credits none.
+    /// The set is read again only when the summary it comes from changes.
     pub(in crate::app) fn edited_set(&self) -> Option<Rc<HashSet<PathBuf>>> {
         let snapshot = self.snapshot.file_changes.as_ref();
         // A page the changes view read is the fuller list once it is newer
@@ -403,7 +405,10 @@ impl Runtime {
         {
             return edited.clone();
         }
-        let edited = edited_in(summary).map(Rc::new);
+        let edited = (!crate::device::is_remote())
+            .then(|| edited_in(summary))
+            .flatten()
+            .map(Rc::new);
         *cached = Some((from, edited.clone()));
         edited
     }
@@ -1120,7 +1125,9 @@ fn edited_in(summary: &chat::FileChangesSummary) -> Option<HashSet<PathBuf>> {
             return None;
         }
         if let Some(path) = lexical_normal(path)
-            && !path.is_symlink()
+            && path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_file())
         {
             edited.insert(path);
         }
@@ -1148,8 +1155,9 @@ fn lexical_normal(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// Only the conversation's own completed edits are credited, and none
-    /// through `..` or a symbolic link, whose own change is another diff.
+    /// Only the conversation's own completed edits are credited, and only
+    /// to regular files: none through `..`, a symbolic link, whose own
+    /// change is another diff, or a path since removed.
     #[test]
     fn the_edited_set_credits_only_files_edited_here_by_their_own_path() {
         let directory = tempfile::tempdir().unwrap();
@@ -1178,6 +1186,7 @@ mod tests {
             file(&at("src/../src/actual"), 1, 0, false),
             file(&at("forked"), 1, 1, false),
             file(&at("unverified"), 1, 0, true),
+            file(&at("removed"), 1, 0, false),
         ];
         let summary = chat::FileChangesSummary {
             total_files: files.len(),
