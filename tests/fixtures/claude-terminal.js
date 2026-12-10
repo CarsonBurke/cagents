@@ -540,9 +540,17 @@ function startTurn(text) {
     if (!turn) return false;
     append({ type: 'user', message: { role: 'user', content: text } });
     activeTurn = { text, turn };
-    // Claude Code names the terminal after the task it is working on.
+    // Claude Code names the terminal after the task it is working on, and
+    // leads the name with its activity: 2.1.325 alternates "◐" and "◑"
+    // every 960 ms while it works, and shows "✳" otherwise.
     if (turn.title) out(`\x1b]0;✳ ${turn.title}\x07`);
     drawTurn(text, turn);
+    if (turn.title && !turn.permission) {
+        let frame = 0;
+        setInterval(() => {
+            out(`\x1b]0;${frame++ % 2 ? '◑' : '◐'} ${turn.title}\x07`);
+        }, 960).unref();
+    }
     if (turn.permission) {
         setTimeout(() => {
             status = 'waiting';

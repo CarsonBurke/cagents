@@ -732,9 +732,14 @@ fn a_recognized_agent_replaces_the_shells_title() {
 
     worker.process_output("\x1b]2;⠂ Offline-mode cleanup\x07".as_bytes().to_vec());
     assert_eq!(titles(&events), ["Offline-mode cleanup"]);
-    // Its spinner's next frame renames nothing.
-    worker.process_output("\x1b]2;⠐ Offline-mode cleanup\x07".as_bytes().to_vec());
-    assert_eq!(titles(&events), Vec::<String>::new());
+    // Its spinner's next frames rename nothing, whether Braille, as earlier
+    // Claude Code drew them, or the circles Claude Code 2.1.325 alternates, nor
+    // does its idle star.
+    for frame in ["⠐", "◐", "◑", "✳"] {
+        worker.process_output(format!("\x1b]2;{frame} Offline-mode cleanup\x07").into_bytes());
+        assert_eq!(titles(&events), Vec::<String>::new(), "{frame}");
+        assert_eq!(worker.display_title, "Offline-mode cleanup");
+    }
     // A placeholder of its own gives way to its provider's name for it,
     // until the provider reports a conversation with none, as after /clear.
     worker.process_output("\x1b]2;✳ Claude Code\x07".as_bytes().to_vec());

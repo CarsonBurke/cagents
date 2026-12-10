@@ -886,10 +886,12 @@ fn placeholder_title(label: &str, cwd: &std::path::Path) -> bool {
         .any(|default| label.eq_ignore_ascii_case(default))
 }
 
-/// A spinner frame (a Braille pattern) or Claude Code's idle star, which
-/// agents put before their terminal title to show whether they are working.
+/// A glyph agents put before their terminal title to show whether they are
+/// working: a spinner frame, a Braille pattern (Codex, and earlier Claude
+/// Code) or a half-filled circle (Claude Code 2.1.325 alternates "◐" and "◑"),
+/// or Claude Code's idle star.
 fn is_activity_glyph(glyph: char) -> bool {
-    matches!(glyph, '\u{2800}'..='\u{28ff}' | '✳')
+    matches!(glyph, '\u{2800}'..='\u{28ff}' | '◐'..='◓' | '✳')
 }
 
 /// `title` without the glyph an agent leads it with to animate its activity,
@@ -1090,6 +1092,9 @@ mod tests {
             "✳ Offline-mode cleanup",
             "⠂ Offline-mode cleanup",
             "⠐ Offline-mode cleanup",
+            // Claude Code 2.1.325's working frames, alternating.
+            "◐ Offline-mode cleanup",
+            "◑ Offline-mode cleanup",
         ] {
             assert_eq!(
                 Provider::Claude.terminal_title(title, cwd),
@@ -1102,6 +1107,7 @@ mod tests {
         );
         for placeholder in [
             "✳ Claude Code",
+            "◐ Claude Code",
             "⠂ project",
             "/repo/project",
             "✳",
