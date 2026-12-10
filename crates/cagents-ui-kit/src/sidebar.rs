@@ -11,7 +11,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -2474,6 +2474,16 @@ impl PublishDraft {
     }
 }
 
+/// The highest-priority Git change among a folder's descendants.
+/// Variants are ordered from lowest to highest priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FolderGitStatus {
+    Untracked,
+    /// A staged or unstaged change.
+    Modified,
+    Conflicted,
+}
+
 /// One row of the `Files` tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileRow {
@@ -2481,6 +2491,8 @@ pub struct FileRow {
     pub depth: usize,
     pub directory: bool,
     pub ignored: bool,
+    /// Present for folder rows with a changed descendant in the snapshot.
+    pub folder_git_status: Option<FolderGitStatus>,
     chrome: FileRowChrome,
 }
 
@@ -3036,14 +3048,51 @@ fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>) -> Vec<Fi
                 depth: entry.depth,
                 directory: entry.directory,
                 ignored: false,
+                folder_git_status: None,
                 chrome,
             }
         })
         .collect()
 }
 
-/// The Files tree's rows for one snapshot: tracked and untracked files, plus
-/// the ignored ones a Files read listed, dimmed.
+fn folder_git_statuses(status: &StatusSnapshot) -> HashMap<&Path, FolderGitStatus> {
+    let mut folders = HashMap::new();
+    for entry in &status.entries {
+        let status = match entry.area {
+            ChangeArea::Untracked => FolderGitStatus::Untracked,
+            ChangeArea::Staged | ChangeArea::Unstaged => FolderGitStatus::Modified,
+            ChangeArea::Conflict => FolderGitStatus::Conflicted,
+        };
+        // A rename changes the source folder as well as the destination.
+        let rename_source = entry
+            .old_path
+            .as_ref()
+            .filter(|_| entry.kind == ChangeKind::Renamed);
+        for path in std::iter::once(&entry.path).chain(rename_source) {
+            for folder in path
+                .as_path()
+                .ancestors()
+                .skip(1)
+                .take_while(|folder| !folder.as_os_str().is_empty())
+            {
+                match folders.entry(folder) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(status);
+                    }
+                    Entry::Occupied(mut slot) if *slot.get() < status => {
+                        slot.insert(status);
+                    }
+                    // A previous change already propagated at least this far
+                    // and gave every higher ancestor at least this status.
+                    Entry::Occupied(_) => break,
+                }
+            }
+        }
+    }
+    folders
+}
+
+/// The Files tree's rows and folder statuses built together from one snapshot.
 fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> {
     let mut paths;
     let paths = if snapshot.files.ignored.is_empty() {
@@ -3064,6 +3113,7 @@ fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> {
         .iter()
         .map(|path| path.as_path())
         .collect();
+    let folder_statuses = folder_git_statuses(&snapshot.status);
     for row in &mut files {
         row.ignored = ignored.contains(&row.path)
             || row
@@ -3074,6 +3124,9 @@ fn snapshot_file_rows(snapshot: &RepositorySnapshot) -> Vec<FileRow> {
         // A force-added file inside an ignored folder is still tracked.
         if row.ignored && !row.directory && snapshot.files.paths.binary_search(&row.path).is_ok() {
             row.ignored = false;
+        }
+        if row.directory {
+            row.folder_git_status = folder_statuses.get(row.path.as_path()).copied();
         }
     }
 
