@@ -11157,6 +11157,7 @@ mod tests {
             added_lines: Some(1),
             removed_lines: Some(0),
             index_oid: None,
+            link: None,
         }
     }
 
