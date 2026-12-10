@@ -1054,6 +1054,13 @@ fn interruption_preserves_review(previous: &impact::Preview, current: &impact::P
     approved.preserves_consent(current)
 }
 
+#[derive(Debug)]
+pub(super) struct ApprovedStop {
+    pub(super) preview: impact::Preview,
+    pub(super) list: floor_display::StopList,
+    pub(super) renewed: bool,
+}
+
 /// Destructive consent is separate from the ordinary review, and bound to the
 /// source proof, candidate and exact displayed items. A refreshed capability
 /// alone is harmless; a different process or command needs another typed word.
@@ -1063,14 +1070,14 @@ pub(super) fn wait_stop(
     job: &mut UpdateJob,
     terminal: bool,
     mut observe: impl FnMut() -> Result<(impact::Preview, Option<floor_display::StopList>), UpdateError>,
-) -> Result<(impact::Preview, Option<floor_display::StopList>), UpdateError> {
+) -> Result<Option<ApprovedStop>, UpdateError> {
     let deadline = Instant::now() + CONFIRMATION_LIFETIME;
     let expires = now_ms().saturating_add(CONFIRMATION_LIFETIME.as_millis() as u64);
     check_review_closed(state, job)?;
     let (mut preview, initial_list) = observe()?;
     check_review_closed(state, job)?;
     let Some(mut list) = initial_list else {
-        return Ok((preview, None));
+        return Ok(None);
     };
     if !terminal {
         return Err(invalid(format!(
@@ -1081,6 +1088,7 @@ pub(super) fn wait_stop(
     }
     let mut nonce = uuid::Uuid::new_v4().to_string();
     let mut answered = None;
+    let mut renewed = false;
     loop {
         if Instant::now() >= deadline {
             return Err(invalid(
@@ -1140,16 +1148,21 @@ pub(super) fn wait_stop(
         let (current, current_list) = observe()?;
         check_review_closed(state, job)?;
         let Some(current_list) = current_list else {
-            return Ok((current, None));
+            return Ok(None);
         };
         let unchanged =
             preview.preserves_stop_consent(&current) && list.digest() == current_list.digest();
         if unchanged && approved {
             // Keep this nonce cancellable through snapshot capture and the
             // final inventory checks. Only prepared() closes admission.
-            return Ok((current, Some(current_list)));
+            return Ok(Some(ApprovedStop {
+                preview: current,
+                list: current_list,
+                renewed,
+            }));
         }
         if !unchanged {
+            renewed = true;
             nonce = uuid::Uuid::new_v4().to_string();
         }
         preview = current;
@@ -2731,9 +2744,10 @@ mod tests {
             },
         )
         .unwrap();
-        let (confirmed, returned) = worker.join().unwrap().unwrap();
-        assert_eq!(returned, Some(expected));
-        assert_eq!(confirmed, preview(false));
+        let approved = worker.join().unwrap().unwrap().unwrap();
+        assert_eq!(approved.list, expected);
+        assert_eq!(approved.preview, preview(false));
+        assert!(!approved.renewed);
     }
 
     #[test]
@@ -2794,8 +2808,9 @@ mod tests {
             },
         )
         .unwrap();
-        let (_, returned) = worker.join().unwrap().unwrap();
-        let returned = returned.unwrap();
+        let approved = worker.join().unwrap().unwrap().unwrap();
+        assert!(approved.renewed);
+        let returned = approved.list;
         assert_eq!(returned.digest(), current_digest);
         assert_eq!(returned.items[0].identity, "a replacement foreground owner");
     }

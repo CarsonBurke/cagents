@@ -247,6 +247,20 @@ pub enum ControlError {
     DeviceAccess(String),
 }
 
+/// Distinguishes failures before a complete ChatClose request was written
+/// from failures that leave its outcome unconfirmed.
+#[derive(Debug)]
+pub(crate) struct ChatCloseError<E> {
+    pub(crate) error: E,
+    pub(crate) sent: bool,
+}
+
+impl<E> ChatCloseError<E> {
+    pub(crate) fn not_sent(error: E) -> Self {
+        Self { error, sent: false }
+    }
+}
+
 pub fn remote_display(code: ProtocolErrorCode, message: &str, retryable: bool) -> String {
     if Refusal::from_class(crate::terminal_ipc::FailureClass::new(code, retryable)).is_some()
         || crate::agent_execution::concurrency::LimitReached::recognize(message, retryable)
@@ -2011,7 +2025,9 @@ impl ControlClient {
     /// close removes it - the interrupt the close delivers is itself reported
     /// as activity - so they are expected between the requests' responses.
     pub fn close_chat(&mut self, session: crate::chat::Session) -> Result<(), ControlError> {
-        self.close_attached_chat(session, |_| true).map(|_| ())
+        self.close_attached_chat(session, |_| true)
+            .map(|_| ())
+            .map_err(|failure| failure.error)
     }
 
     /// The updater keeps the source's final transcript page after its own
@@ -2020,6 +2036,14 @@ impl ControlClient {
         &mut self,
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ControlError> {
+        self.close_chat_with_snapshot_tracked(session)
+            .map_err(|failure| failure.error)
+    }
+
+    pub(crate) fn close_chat_with_snapshot_tracked(
+        &mut self,
+        session: crate::chat::Session,
+    ) -> Result<crate::chat::Snapshot, ChatCloseError<ControlError>> {
         let reviewed = session.clone();
         self.close_attached_chat(session, |attached| attached == &reviewed)
     }
@@ -2028,31 +2052,38 @@ impl ControlClient {
         &mut self,
         session: crate::chat::Session,
         accepts_attachment: impl Fn(&crate::chat::Session) -> bool,
-    ) -> Result<crate::chat::Snapshot, ControlError> {
+    ) -> Result<crate::chat::Snapshot, ChatCloseError<ControlError>> {
         let chat_id = session.id;
         // The daemon subscribes this connection before it answers the
         // attachment, so the chat's notifications can arrive ahead of that
         // answer.
         self.attached_chats.insert(chat_id);
-        let closed = match self.request_strict(ClientRequest::ChatAttach { session }) {
+        let (closed, sent) = match self.request_strict(ClientRequest::ChatAttach { session }) {
             Ok(ServerResponse::ChatAttached {
                 session: attached, ..
-            }) if accepts_attachment(&attached) => self
-                .request_with_deadline(
-                    ClientRequest::ChatClose { chat_id },
-                    Instant::now() + CHAT_CLOSE_TIMEOUT,
-                )
-                .and_then(|response| match response {
-                    ServerResponse::ChatClosed { snapshot, .. } => Ok(snapshot),
-                    response => Err(unexpected_response("a native chat close", &response)),
-                }),
-            Ok(response) => Err(unexpected_response("a native chat attachment", &response)),
+            }) if accepts_attachment(&attached) => {
+                let written = self.requests_written;
+                let closed = self
+                    .request_with_deadline(
+                        ClientRequest::ChatClose { chat_id },
+                        Instant::now() + CHAT_CLOSE_TIMEOUT,
+                    )
+                    .and_then(|response| match response {
+                        ServerResponse::ChatClosed { snapshot, .. } => Ok(snapshot),
+                        response => Err(unexpected_response("a native chat close", &response)),
+                    });
+                (closed, self.requests_written != written)
+            }
+            Ok(response) => (
+                Err(unexpected_response("a native chat attachment", &response)),
+                false,
+            ),
             // The daemon refuses an attachment before it subscribes anyone.
             Err(error @ ControlError::Remote { .. }) => {
                 self.attached_chats.remove(&chat_id);
-                return Err(error);
+                return Err(ChatCloseError::not_sent(error));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(ChatCloseError::not_sent(error)),
         };
         let detached = match &closed {
             // The daemon removed the chat, and every notification about it,
@@ -2069,7 +2100,7 @@ impl ControlClient {
         if detached {
             self.attached_chats.remove(&chat_id);
         }
-        closed
+        closed.map_err(|error| ChatCloseError { error, sent })
     }
 
     pub fn begin_chat_close(
@@ -6099,8 +6130,8 @@ mod tests {
     }
 
     #[test]
-    fn update_never_closes_a_replaced_chat_descriptor() {
-        for exact_review in [false, true] {
+    fn reviewed_chat_close_distinguishes_attachment_changes_from_lost_replies() {
+        for (exact_review, lose_reply) in [(false, false), (true, false), (true, true)] {
             let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
             let pinned = proof("session", "boot", "incarnation");
             let source = crate::chat::Session {
@@ -6123,7 +6154,9 @@ mod tests {
                 native_continuity: Default::default(),
             };
             let mut replaced = source.clone();
-            replaced.launch.session_id = Some("replacement".into());
+            if !lose_reply {
+                replaced.launch.session_id = Some("replacement".into());
+            }
             let chat_id = source.id;
             let server = thread::spawn(move || {
                 let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
@@ -6152,12 +6185,15 @@ mod tests {
                 let detach: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
                 assert_eq!(
                     detach.request,
-                    if exact_review {
+                    if exact_review && !lose_reply {
                         ClientRequest::ChatDetach { chat_id }
                     } else {
                         ClientRequest::ChatClose { chat_id }
                     }
                 );
+                if lose_reply {
+                    return;
+                }
                 write_frame(
                     &mut server_stream,
                     &ServerEnvelope {
@@ -6184,17 +6220,30 @@ mod tests {
                 );
             });
             let mut client = ControlClient::from_stream(client_stream).unwrap();
-            if exact_review {
+            if lose_reply {
                 assert!(matches!(
-                    client.close_chat_with_snapshot(source),
-                    Err(ControlError::UnexpectedResponse { .. })
+                    client.close_chat_with_snapshot_tracked(source),
+                    Err(ChatCloseError {
+                        error: ControlError::ConnectionClosed,
+                        sent: true,
+                    })
+                ));
+            } else if exact_review {
+                assert!(matches!(
+                    client.close_chat_with_snapshot_tracked(source),
+                    Err(ChatCloseError {
+                        error: ControlError::UnexpectedResponse { .. },
+                        sent: false,
+                    })
                 ));
             } else {
                 client
                     .close_chat(source)
                     .expect("ordinary pane close accepts an authenticated resolved alias");
             }
-            assert!(client.attached_chats.is_empty());
+            if !lose_reply {
+                assert!(client.attached_chats.is_empty());
+            }
             drop(client);
             server.join().unwrap();
         }
