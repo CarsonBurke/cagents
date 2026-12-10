@@ -872,19 +872,22 @@ if Path('warning-' + lane).exists():
         with self.slow_test_lanes():
             expected = []
             tips = [tested]
+            built = [tested]
             for lane in sentinel.TEST_LANES:
                 if expected:
                     self.assertIsNone(sentinel.read_verdict(self.state, tested))
                     tips.append(self.commit(f"merge while waiting for {lane}"))
+                    if len(expected) == 2:
+                        self.now += sentinel.EVIDENCE_INTERVAL
+                        built.append(tips[-1])
                 self.tick()
                 expected.append([tested, lane])
                 self.assertEqual(self.recorded_tests(), expected)
                 state = json.loads((self.state / "state.json").read_text())
                 self.assertEqual(state["checked"], tips[-1])
-                # Each checked tip is kept built as soon as it compiles,
-                # without waiting for the pass in progress.
-                self.assertEqual(self.evidence_builds(), tips)
-                self.assertTrue((self.state / "builds" / tips[-1]).is_dir())
+                # A checked tip is kept built without waiting for the pass in
+                # progress, at most one each interval.
+                self.assertEqual(self.evidence_builds(), built)
         verdict = sentinel.read_verdict(self.state, tested)
         self.assertTrue(verdict["passed"])
         self.assertEqual(list(verdict["lanes"]), list(sentinel.TEST_LANES))
@@ -902,6 +905,10 @@ if Path('warning-' + lane).exists():
         self.assertEqual(self.recorded_tests(), [[tested, "cli"], *[[tip, lane] for lane in sentinel.TEST_LANES]])
         self.assertIsNone(sentinel.read_verdict(self.state, tested))
         self.assertTrue(sentinel.read_verdict(self.state, tip)["passed"])
+        # Within the interval of the deferred pass's own build.
+        self.assertEqual(self.evidence_builds(), [tested])
+        self.now += sentinel.EVIDENCE_INTERVAL
+        self.tick()
         self.assertEqual(self.evidence_builds(), [tested, tip])
 
     def test_infrastructure_results_yield_and_an_exact_request_retries_them(self):
@@ -1079,6 +1086,35 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertEqual(sum(call[:2] == [tip, "evidence"] for call in self.recorded()), 2)
+
+    def test_an_earlier_verdict_is_reported_before_the_next_evidence_build(self):
+        self.with_evidence_tool()
+        self.tick()
+        (self.origin / "failing-cli").touch()
+        (self.origin / "busy-evidence").touch()
+        failed = self.commit("break a test while evidence slots are busy")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        with patch.object(sentinel, "report_tests", side_effect=RuntimeError("API rate limit exceeded")):
+            with self.assertRaisesRegex(RuntimeError, "rate limit"):
+                self.tick()
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["tests_pending"], failed)
+        self.assertFalse((self.state / "builds" / failed).exists())
+        (self.origin / "busy-evidence").unlink()
+        before = len(self.recorded())
+        self.now += 120
+        self.tick()
+        calls = self.recorded()[before:]
+        report = next(index for index, call in enumerate(calls)
+                      if call[:4] == ["issue", "create", "--title", sentinel.TEST_TITLE])
+        evidence = next(index for index, call in enumerate(calls) if call[:2] == [failed, "evidence"])
+        self.assertLess(report, evidence)
+
+    def test_a_failing_evidence_build_leaves_the_tests_running(self):
+        tested = self.with_evidence_tool()
+        with patch.object(sentinel, "keep_main_build", side_effect=PermissionError("native-evidence")):
+            self.tick()
+        self.assertEqual([lane for sha, lane in self.recorded_tests() if sha == tested], list(sentinel.TEST_LANES))
+        self.assertTrue(sentinel.read_verdict(self.state, tested)["passed"])
 
     def test_a_required_commit_is_tested_once_and_its_verdict_returned(self):
         self.tick()

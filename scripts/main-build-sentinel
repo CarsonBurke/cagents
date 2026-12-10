@@ -152,6 +152,10 @@ TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUSTFLAGS$|RUST
 EXCERPT_CHARACTERS = 12000
 # How many main commits keep their native-evidence executables, about 0.6 GiB each.
 BUILDS_KEPT = 6
+# While a test pass runs a lane a tick, each tick may check a newer tip. Keep
+# at most one of those built per interval, so the kept builds still reach back
+# a few hours and the builds cost a fraction of a slot.
+EVIDENCE_INTERVAL = 30 * 60
 EVIDENCE_BUILD_ATTEMPTS = 3
 # How often the sentinel's own build directory is trimmed. The guard before
 # each of its builds keeps that build's directory out of the pruner's runs,
@@ -556,6 +560,9 @@ def keep_main_build(repository, directory, state):
     # Warnings fail the check, not the build evidence starts from.
     if not sha or state.get("compiled") != sha or state.get("built") == sha:
         return
+    passing = state.get("background_tests", {}).get("sha")
+    if passing not in (None, sha) and time.time() < state.get("built_at", 0) + EVIDENCE_INTERVAL:
+        return
     builds = directory / "builds"
     builds.mkdir(exist_ok=True)
     (builds / ".lock").touch()
@@ -609,6 +616,7 @@ def keep_main_build(repository, directory, state):
                 return
     attempts.pop(sha, None)
     state["built"] = sha
+    state["built_at"] = time.time()
     save(directory / "state.json", state)
     with (builds / ".lock").open("a") as lock:
         # native-evidence holds this shared while it copies from a build.
@@ -1024,9 +1032,9 @@ def require_tests(repository, directory, revision):
                 break
             except BlockingIOError:
                 fcntl.flock(checkout_lock, fcntl.LOCK_UN)
-                # The watcher publishes the verdict before building its native
-                # evidence. An exact commit can return while that work still
-                # holds the checkout and state locks.
+                # The watcher may be building native evidence or running
+                # another commit's tests. An exact commit with a verdict can
+                # return while that work still holds the checkout and state locks.
                 if known_sha is not None and revision == known_sha:
                     verdict = read_verdict(directory, known_sha)
                     if verdict is not None:
@@ -1259,7 +1267,11 @@ def tick_locked(repository, directory, github_repository):
         finally:
             # The checks proved the tip compiles, and a test pass, run a lane
             # a tick over the next hours, would keep evidence waiting for it.
-            keep_main_build(repository, directory, state)
+            # Evidence is optional: its failure must not stop the tests.
+            try:
+                keep_main_build(repository, directory, state)
+            except Exception as error:
+                print(f"main-build-sentinel: native-evidence build failed: {error!r}", flush=True)
         test_main(repository, directory, state)
         report_pending_tests(directory, state)
         return True
