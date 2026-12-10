@@ -171,12 +171,15 @@ def crashed_session(cache, started):
     """Whether a compiler that started at `started` and has exited left a
     session in this cache.
 
-    Rustc locks a new session before it loads the cache, and a crash leaves
-    the session behind. A unit of the same name still compiling holds its lock.
+    Rustc locks a new `-working` session before it loads the cache and
+    renames it once it finishes, so a crash leaves it unfinished. A unit of
+    the same name still compiling holds its lock.
     """
     for lock in cache.glob("s-*.lock"):
         try:
-            if lock.is_symlink() or lock.stat().st_mtime_ns < started:
+            working = lock.with_name(lock.stem + "-working")
+            if (lock.is_symlink() or lock.stat().st_mtime_ns < started
+                    or not working.is_dir() or working.is_symlink()):
                 continue
             with lock.open("rb") as held:
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
