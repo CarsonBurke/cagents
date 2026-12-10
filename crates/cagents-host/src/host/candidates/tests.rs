@@ -627,6 +627,126 @@ fn lazy_channel_links_both_ways_and_reopens_a_closed_project() {
 }
 
 #[test]
+fn a_feedback_session_can_update_and_promote_only_its_candidate() {
+    use crate::{
+        agent::Provider,
+        agent_execution::{Destination, HostedSession, Placement, Spec, Submit, Surface, Target},
+        chat::{self, runtime::Handle as ChatHandle},
+        host::chat::Record,
+        model::LaunchRecipe,
+    };
+
+    let (temp, host, _repo, worktree) = fixture();
+    host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&temp.path().join("workspace.sqlite3")).unwrap(),
+    );
+    let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let candidate = create(&host, id, &worktree);
+    create(&host, other, &worktree);
+    let channel = show(&host, Request::EnsureChannel { id }).channel.unwrap();
+    show(&host, Request::EnsureChannel { id: other });
+
+    // New-session feedback binds a managed session before any window adopts
+    // its pane. Use the daemon's acceptance, binding and authority records.
+    let session = chat::Session {
+        id: TerminalId::new(),
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: LaunchRecipe {
+                program: "claude".into(),
+                arguments: vec![],
+                working_directory: worktree,
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(host.lock().unwrap().proof().clone()),
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+    };
+    let request = Submit {
+        name: None,
+        destination: Destination::New(Spec {
+            provider: Provider::Claude,
+            account: None,
+            target: Target {
+                repository: candidate.project,
+                directory: candidate.worktree,
+                placement: Some(Placement::Channel(channel)),
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        }),
+        prompt: "Revise this candidate".into(),
+        idempotency_key: "candidate-feedback-fixture".into(),
+    };
+    let hosted = HostedSession::Chat(session.clone());
+    let authority = {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+        registry
+            .bind_agent(accepted.agent.id, None, hosted.clone())
+            .unwrap();
+        registry.register_agent_authority(&hosted).unwrap()
+    };
+    host.lock().unwrap().chats.insert(
+        session.id,
+        Record {
+            execution_instance: Uuid::new_v4(),
+            console_recipe: None,
+            paired_terminal: None,
+            session,
+            handle: ChatHandle::fixture_waiting_remote(),
+            source_process: None,
+            subscribers: Default::default(),
+            observations: Default::default(),
+            completion_observed: false,
+            returning_terminal: false,
+        },
+    );
+    let send_as_agent = |request| {
+        client::process_request(
+            &host,
+            AGENT,
+            ClientRequest::Candidates {
+                authority: authority.clone(),
+                request,
+            },
+        )
+    };
+    let update = |id| Request::Update {
+        id,
+        title: Some("Revised candidate".into()),
+        description: None,
+    };
+    let pull_request = "https://example.invalid/project/pull/42";
+    let promote = |id| Request::Promote {
+        id,
+        pull_request: pull_request.into(),
+    };
+
+    for request in [update(other), promote(other), Request::Discard { id }] {
+        assert!(send_as_agent(request).is_err());
+    }
+    send_as_agent(update(id)).unwrap();
+    assert_eq!(show(&host, Request::Show { id }).title, "Revised candidate");
+    send_as_agent(promote(id)).unwrap();
+    assert_eq!(
+        show(&host, Request::Show { id }).state,
+        State::Promoted {
+            pull_request: pull_request.into(),
+        }
+    );
+    assert_eq!(show(&host, Request::Show { id: other }).state, State::Open);
+}
+
+#[test]
 fn a_late_stewarding_result_cannot_finish_the_current_attempt() {
     let (_temp, host, _repo, worktree) = fixture();
     let id = Uuid::new_v4();
