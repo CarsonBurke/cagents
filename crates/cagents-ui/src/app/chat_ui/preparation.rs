@@ -885,6 +885,17 @@ impl State {
                 .rank(&entry.shared.priority, &entry.shared.place, rank);
         }
     }
+    /// The capacity of the unfinished lines `id`'s parser keeps for its next
+    /// append. A growing answer's parser lives here, on its preparation, and
+    /// its presentations carry none of that scratch.
+    #[cfg(test)]
+    pub(super) fn parser_scratch_for_test(&self, id: &str) -> Option<usize> {
+        let entry = self.entries.get(id)?;
+        let canonical = entry.shared.canonical.lock().unwrap();
+        canonical
+            .as_ref()
+            .map(|canonical| canonical.parsed.source.retained_tail_capacity())
+    }
     #[cfg(test)]
     pub(super) fn growing_canonical_for_test(&self, item: &Arc<chat::Item>) -> Option<usize> {
         let entry = self.entries.get(&item.id)?;
