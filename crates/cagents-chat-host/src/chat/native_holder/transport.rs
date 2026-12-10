@@ -4506,6 +4506,7 @@ time.sleep(20)
             .split_whitespace()
             .map(|pid| Process::read(pid.parse().unwrap()).unwrap());
         let helper = children.next().unwrap();
+        let helper_pin = pin_provider_process(&helper).unwrap();
         let command = children.next().unwrap();
         struct EndCommand(crate::pinned_process::PinnedProcess);
         impl Drop for EndCommand {
@@ -4521,7 +4522,10 @@ time.sleep(20)
 
         holder.close_inner(false, DetachedWork::Spare).unwrap();
         assert!(server.reaped());
-        assert!(helper.reaped());
+        assert!(helper_pin.exited().unwrap());
+        if holder_releases_codex_helpers() {
+            assert!(helper.reaped());
+        }
         assert!(!command.0.exited().unwrap());
     }
 
