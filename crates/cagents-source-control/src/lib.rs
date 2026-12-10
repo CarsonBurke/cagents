@@ -5,6 +5,7 @@
 pub mod device;
 #[cfg(feature = "ui")]
 mod device_review;
+mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
@@ -20,6 +21,7 @@ mod scale_support;
 
 #[cfg(feature = "ui")]
 pub use device_review::{DeviceReview, review_outdated, window_review};
+pub use discard_recovery::DiscardRecovery;
 pub use history_mutations::HistoryMutations;
 pub use index::Index;
 
