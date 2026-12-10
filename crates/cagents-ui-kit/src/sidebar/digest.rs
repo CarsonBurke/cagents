@@ -94,6 +94,9 @@ pub struct ChangesDigest {
     /// opens on.
     pub first: Option<(ChangeArea, RepoPath)>,
     pub next: NextStep,
+    /// Where the branch stands whatever is uncommitted: push, publish, up
+    /// to date or nothing.
+    pub branch: NextStep,
 }
 
 impl ChangesDigest {
@@ -117,10 +120,10 @@ impl ChangesDigest {
         let chat = self.chat?;
         let earlier = self.files.saturating_sub(chat.files);
         match (chat.files, earlier) {
-            (_, 0) if chat.files > 0 => Some("All from this chat".to_owned()),
-            (0, _) => Some("None from this chat".to_owned()),
+            (_, 0) if chat.files > 0 => Some("Made in this chat".to_owned()),
+            (0, _) => Some("Made before this chat".to_owned()),
             (chat, earlier) => Some(format!(
-                "{} from this chat · {} from before",
+                "{} made in this chat · {} before",
                 grouped_count(chat as u64),
                 grouped_count(earlier as u64)
             )),
@@ -145,7 +148,7 @@ impl ChangesDigest {
     /// Where the branch stands after its changes: "1,797 commits not
     /// pushed to origin/main".
     pub fn branch_state(&self) -> Option<String> {
-        match &self.next {
+        match &self.branch {
             NextStep::Push {
                 ahead,
                 behind,
@@ -238,6 +241,7 @@ fn digest_of(
         chat,
         first,
         next: next_step(source, totals),
+        branch: branch_step(source),
     })
 }
 
@@ -248,6 +252,11 @@ fn next_step(source: &SourceControlModel, totals: Totals) -> NextStep {
     if totals.files > 0 {
         return NextStep::Commit;
     }
+    branch_step(source)
+}
+
+/// The branch's own next step, as if nothing were uncommitted.
+fn branch_step(source: &SourceControlModel) -> NextStep {
     if source.branch.is_none() || source.unpushable_reason().is_some() {
         return NextStep::Nothing;
     }
@@ -293,7 +302,7 @@ pub fn next_step_control<'a>(
 ) -> Option<Element<'a, SidebarAction>> {
     let source = bound_source_control(model, state)?;
     let branch = source.branch.as_ref()?;
-    match next_step(source, source.totals) {
+    match branch_step(source) {
         NextStep::Push { ahead, .. } if ahead > 0 => {
             let target = source.upstream.as_ref()?;
             Some(
@@ -499,6 +508,11 @@ mod tests {
         assert_eq!(digest.untracked, 1);
         assert_eq!(digest.provenance(), None, "no conversation, no share");
         assert_eq!(digest.next, NextStep::Resolve(1), "a conflict comes first");
+        assert_eq!(
+            digest.branch_state().as_deref(),
+            Some("2 commits not pushed to origin/main"),
+            "where the branch stands is said whatever is uncommitted"
+        );
     }
 
     #[test]
@@ -516,11 +530,14 @@ mod tests {
         );
         assert_eq!(
             digest.provenance().as_deref(),
-            Some("1 from this chat · 3 from before")
+            Some("1 made in this chat · 3 before")
         );
         let none = |_: &Path| false;
         let digest = digest_of(&source, Some(&none)).expect("digest");
-        assert_eq!(digest.provenance().as_deref(), Some("None from this chat"));
+        assert_eq!(
+            digest.provenance().as_deref(),
+            Some("Made before this chat")
+        );
     }
 
     /// Once nothing is uncommitted, the next step is the branch's: pushing
