@@ -1657,7 +1657,9 @@ exec sleep {10 * HANG_GUARD}
                 with contextlib.suppress(FileNotFoundError):
                     if os.readlink(descriptor) == queue:
                         return True
-        except (FileNotFoundError, ProcessLookupError):
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            # A process that is exiting or executing can briefly refuse its
+            # descriptor table; the caller polls again.
             pass
         return False
 
