@@ -1467,6 +1467,7 @@ impl<'a, Message: 'a> MenuItem<'a, Message> {
             element: self.element.map(map),
             width: self.width,
             divider: self.divider,
+            steer: self.steer,
         }
     }
 }
