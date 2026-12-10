@@ -156,10 +156,9 @@ fn sources_match(runtime: &Runtime, pending: &Pending) -> bool {
             .is_some_and(|item| source.as_ptr() == Arc::as_ptr(item))
     })
 }
-fn document(runtime: &Runtime) -> (DocumentEpoch, Arc<selection::Catalog>) {
-    let (catalog, _) = runtime.selection_document();
-    let epoch = runtime.find_navigation.document_epoch();
-    (epoch, catalog)
+fn document_epoch(runtime: &Runtime) -> DocumentEpoch {
+    runtime.observe_selection_document();
+    runtime.find_navigation.document_epoch()
 }
 fn later(target: Target, intent: Intent, geometry_changed: bool) -> Task<Message> {
     cosmic::task::future(async move {
@@ -316,7 +315,7 @@ impl Cagents {
             runtime.find_navigation.pending = Some(pending);
             return Task::none();
         }
-        let epoch = runtime.find_navigation.document_epoch();
+        let epoch = document_epoch(runtime);
         if pending.document != Some(epoch) {
             pending.hit = None;
             pending.document = Some(epoch);
@@ -338,18 +337,18 @@ impl Cagents {
                 },
             )
         } else {
-            // No waiting worker queue and no source capture before admission:
-            // rapid queries cannot accumulate whole-context Arc catalogs.
+            let Some(catalog) = runtime.ready_selection_catalog() else {
+                runtime.find_navigation.pending = Some(pending);
+                return runtime.start_selection_catalog();
+            };
+            // No waiting worker queue: rapid queries cannot accumulate
+            // whole-context Arc catalogs.
             let Some(permit) = admit() else {
                 runtime.find_navigation.pending = Some(pending);
                 return later(target, intent, false);
             };
             let ids = current.iter().map(|item| item.id.clone()).collect();
-            // Building a cold selection catalog can bind a new document epoch.
-            // Certify the captured catalog after that binding, under admission.
-            let (epoch, catalog) = document(runtime);
-            pending.document = Some(epoch);
-            let work = Work::new(Input::Catalog(catalog.owned_search_blocks(&ids)), permit);
+            let work = Work::new(Input::Catalog { catalog, ids }, permit);
             let attempt = work.alive();
             pending.worker_alive = Some(attempt.clone());
             let plan = runtime
@@ -364,10 +363,10 @@ impl Cagents {
             cosmic::task::future(async move {
                 let hit = tokio::task::spawn_blocking(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let Input::Catalog(blocks) = work.input() else {
+                        let Input::Catalog { catalog, ids } = work.input() else {
                             unreachable!()
                         };
-                        for (item, identity, text) in blocks {
+                        for (item, identity, text) in catalog.search_blocks_for(ids) {
                             let found =
                                 find::matched_pattern_checked(text, &plan.pattern, 1, &|| {
                                     proof.document_current(epoch)
@@ -376,7 +375,7 @@ impl Cagents {
                             if let Some(range) = found.ranges.first() {
                                 return Ok(Some(Hit {
                                     item: item.to_string(),
-                                    identity: *identity,
+                                    identity,
                                     byte: range.start,
                                 }));
                             }
@@ -446,7 +445,7 @@ impl Cagents {
             runtime.find_navigation.cancel();
             return Task::none();
         }
-        let (now, _) = document(runtime);
+        let now = document_epoch(runtime);
         let Some(pending) = runtime.find_navigation.pending.as_mut() else {
             return Task::none();
         };
@@ -502,7 +501,7 @@ impl Cagents {
             runtime.find_navigation.cancel();
             return Task::none();
         }
-        let (now, _) = document(runtime);
+        let now = document_epoch(runtime);
         pending.in_flight = false;
         if epoch != now || !sources_match(runtime, &pending) {
             pending.hit = None;
@@ -612,7 +611,10 @@ fn admit() -> Option<Slot> {
 }
 enum Input {
     Raw(RawInput),
-    Catalog(Vec<(Arc<str>, u64, Arc<str>)>),
+    Catalog {
+        catalog: Arc<selection::Catalog>,
+        ids: HashSet<String>,
+    },
     Highlight(Arc<str>),
     /// A finished result, held only so it drops here with its admission.
     Output {
@@ -2216,26 +2218,6 @@ mod tests {
             "actual admitted Find worker returned its typed result"
         );
     }
-    fn completion_reply(task: Task<Message>) -> Action {
-        use iced::futures::StreamExt;
-        let executor = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        executor.block_on(async {
-            let mut stream =
-                iced::runtime::task::into_stream(task).expect("actual admitted completion task");
-            while let Some(effect) = stream.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
-                    reply @ (Action::FindIndexed(..) | Action::FindHighlighted(..)),
-                ))) = effect
-                {
-                    return reply;
-                }
-            }
-            panic!("admitted Catalog/Highlight returns its typed completion")
-        })
-    }
     #[test]
     fn typed_failure_find_uses_its_real_anchor_and_keeps_child_context_guard() {
         let (mut app, target, handle) = runtime("unrelated original text");
@@ -2349,7 +2331,8 @@ mod tests {
             .unwrap()
             .find_navigation
             .guard();
-        let reply = completion_reply(app.resume_find_navigation(target, intent.clone(), false));
+        let task = app.resume_find_navigation(target, intent.clone(), false);
+        let reply = finish_indexing_for_test(&mut app, task);
         let duplicate = reply.clone();
         let Action::FindIndexed(_, _, old_document, old_attempt, _) = &reply else {
             panic!("actual Catalog reply")
@@ -2410,7 +2393,8 @@ mod tests {
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.refresh();
         preparation::drain_fixture(runtime);
-        let newer = app.resume_find_navigation(target, intent.clone(), false);
+        let task = app.resume_find_navigation(target, intent.clone(), false);
+        let newer = finish_indexing_for_test(&mut app, task);
         let pending = app
             .chat_runtime_mut(target)
             .unwrap()
@@ -2425,7 +2409,10 @@ mod tests {
         let current = pending.worker_alive.as_ref().unwrap().clone();
         let passes = pending.passes;
         assert!(!Arc::ptr_eq(&current, &old_attempt));
-        assert!(current.load(Ordering::Acquire));
+        assert!(
+            !current.load(Ordering::Acquire),
+            "the ready result is queued for delivery"
+        );
         // Body-free exceptional completion injection is a consumer control;
         // the runtime is not claimed to have generated a JoinError here.
         drop(app.handle_chat_ui(Action::FindIndexed(
@@ -2448,8 +2435,7 @@ mod tests {
             "old Catalog None and duplicate consumed Some cannot clear a newer same-intent attempt"
         );
         assert_eq!(pending.passes, passes);
-        let reply = completion_reply(newer);
-        drop(app.handle_chat_ui(reply));
+        drop(app.handle_chat_ui(newer));
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert_eq!(
             runtime
@@ -2484,7 +2470,8 @@ mod tests {
         entry.borrow_mut().set_find_visible(true);
         assert!(cache.complete_fixture());
         let id = entry.borrow_mut().find_request_id(target).unwrap();
-        let reply = completion_reply(app.find_highlight(target, id));
+        let task = app.find_highlight(target, id);
+        let reply = finish_indexing_for_test(&mut app, task);
         let duplicate = reply.clone();
         let Action::FindHighlighted(_, _, old_attempt, _) = &reply else {
             panic!("actual Highlight reply")
@@ -2509,7 +2496,7 @@ mod tests {
         );
         assert!(!entry.borrow_mut().needs_find_highlights(target));
         assert!(app.chat_runtime_mut(target).unwrap().find_error().is_none());
-        let reply = completion_reply(newer);
+        let reply = finish_indexing_for_test(&mut app, newer);
         drop(app.handle_chat_ui(reply));
         assert_eq!(entry.borrow_mut().find_highlights(target).len(), 80);
         assert!(entry.borrow_mut().find_request_id(target).is_none());
@@ -3457,6 +3444,46 @@ mod tests {
         assert!(runtime.find_error().is_none());
         assert_ne!(runtime.find_navigation.search.load(Ordering::Acquire), old);
     }
+}
+
+/// Drive catalog preparation and keep the worker's Find reply for the test
+/// to deliver through the same handler (possibly after another publication).
+#[cfg(test)]
+pub(super) fn finish_indexing_for_test(app: &mut Cagents, mut task: Task<Message>) -> Action {
+    use iced::futures::StreamExt;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for _ in 0..64 {
+        let reply = executor.block_on(async {
+            let mut stream =
+                iced::runtime::task::into_stream(task).expect("actual admitted completion task");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(effect) = stream.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        reply @ (Action::SelectionPrepared(..)
+                        | Action::FindResume(..)
+                        | Action::FindIndexed(..)
+                        | Action::FindHighlighted(..)),
+                    ))) = effect
+                    {
+                        return reply;
+                    }
+                }
+                panic!("admitted Catalog/Highlight returns its typed completion");
+            })
+            .await
+            .unwrap()
+        });
+        match reply {
+            Action::SelectionPrepared(..) | Action::FindResume(..) => {
+                task = app.handle_chat_ui(reply)
+            }
+            reply => return reply,
+        }
+    }
+    panic!("catalog and Find workers did not settle");
 }
 
 #[cfg(test)]

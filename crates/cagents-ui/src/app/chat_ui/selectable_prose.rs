@@ -371,6 +371,20 @@ impl State {
 pub(super) struct Logical {
     pub identity: u64,
     pub start: usize,
+    /// The whole source is already shared by the code reader. Mounted
+    /// physical lines need it for word/paragraph boundaries and final carets
+    /// before the selection catalog is ready.
+    pub block: Option<Arc<str>>,
+}
+
+impl Logical {
+    pub(super) fn new(identity: u64, start: usize) -> Self {
+        Self {
+            identity,
+            start,
+            block: None,
+        }
+    }
 }
 
 pub(super) fn logical_text(
@@ -2001,10 +2015,7 @@ mod tests {
                 generation: 0,
             },
             None,
-            Logical {
-                identity,
-                start: 100,
-            },
+            Logical::new(identity, 100),
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -2663,10 +2674,7 @@ mod flow_tests {
             iced::Font::DEFAULT,
             target,
             None,
-            Logical {
-                identity: 99,
-                start: 0,
-            },
+            Logical::new(99, 0),
             flow,
         );
         let mut tree = Tree::new(&element);
@@ -2758,10 +2766,7 @@ mod flow_tests {
                             iced::Font::default(),
                             target,
                             None,
-                            Logical {
-                                identity: 7,
-                                start: 0,
-                            },
+                            Logical::new(7, 0),
                             flow,
                         ))
                         .height(height)

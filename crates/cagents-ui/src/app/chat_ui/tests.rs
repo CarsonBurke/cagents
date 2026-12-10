@@ -27767,6 +27767,7 @@ fn hidden_selected_child_resumes_actual_appended_body_after_scratch_release() {
         end: Some(end),
         anchor_prefix: catalog.fingerprint(anchor),
         end_prefix: catalog.fingerprint(end),
+        document: None,
     };
     drop(catalog);
     runtime.set_visible(false).unwrap();
@@ -32535,10 +32536,7 @@ fn flow_dispatch_prepares_cached_tools_and_recreated_temporary_contexts() {
                         None,
                         target,
                         None,
-                        selectable_prose::Logical {
-                            identity: 42,
-                            start: 0,
-                        },
+                        selectable_prose::Logical::new(42, 0),
                         scroll::Memory::default(),
                         None,
                     )
@@ -32943,6 +32941,7 @@ fn hidden_chat_releases_all_transcript_owners_and_rehydrates_reader_state() {
         end: Some(end),
         anchor_prefix: document.fingerprint(anchor),
         end_prefix: document.fingerprint(end),
+        document: None,
     }));
     let key = runtime.selection_key();
     runtime.selection_document.get_mut().install(key, document);

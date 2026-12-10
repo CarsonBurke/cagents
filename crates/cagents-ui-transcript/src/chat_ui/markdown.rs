@@ -44,6 +44,16 @@ use std::{
 use unicase::UniCase;
 pub type Uri = Arc<str>;
 
+/// An immutable snapshot of parsed blocks, sharing the parser's persistent
+/// sequence without taking its mutable state or its flattened view.
+pub struct Items(pub(crate) Vector<Arc<Item>>);
+
+impl Items {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &Item> {
+        self.0.iter().map(Arc::as_ref)
+    }
+}
+
 /// A bunch of Markdown that has been parsed.
 #[derive(Debug, Default, Clone)]
 pub struct Content {
@@ -589,6 +599,10 @@ impl Content {
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &Item> {
         self.items.iter().map(Arc::as_ref)
+    }
+
+    pub fn snapshot_items(&self) -> Items {
+        Items(self.items.clone())
     }
 
     /// Returns the Markdown items, ready to be rendered.

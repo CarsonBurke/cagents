@@ -1018,10 +1018,7 @@ mod tests {
                     limit,
                     target,
                     None,
-                    selectable_prose::Logical {
-                        identity: 42,
-                        start: 0,
-                    },
+                    selectable_prose::Logical::new(42, 0),
                     memory.clone(),
                     None,
                 ))
@@ -1131,10 +1128,7 @@ mod tests {
                 Some((120.0, false)),
                 target,
                 None,
-                selectable_prose::Logical {
-                    identity: 42,
-                    start: 0,
-                },
+                selectable_prose::Logical::new(42, 0),
                 memory.clone(),
                 None,
             )

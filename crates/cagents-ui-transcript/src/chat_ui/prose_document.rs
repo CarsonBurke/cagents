@@ -649,6 +649,10 @@ impl Document {
         self.data().items.iter().map(Arc::as_ref)
     }
 
+    pub fn snapshot_items(&self) -> markdown::Items {
+        markdown::Items(self.data().items.clone())
+    }
+
     /// A contiguous slice for callers that require one. Routine row rendering
     /// indexes the shared blocks via [`Self::node`].
     pub fn items(&self) -> &[markdown::Item] {

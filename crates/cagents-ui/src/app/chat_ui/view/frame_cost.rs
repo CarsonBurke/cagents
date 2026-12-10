@@ -263,6 +263,175 @@ fn switching_between_a_subagent_and_its_parent_catalogs_neither() {
     );
 }
 
+/// About 0.9 MiB of rich Markdown, as the #7496 native workload answers:
+/// sections of a heading, a paragraph, a list, a fenced block and a table.
+fn rich_report(sections: usize) -> String {
+    let mut body = String::new();
+    for n in 1..=sections {
+        body.push_str(&format!(
+            "## Step {n}: scoring the submission\n\n\
+             The scorer reads each **submission** in turn and compares it with `expected/{n}.json`. \
+             When a run exceeds its *time limit*, the harness records a timeout and \
+             [the log](https://example.com/logs/{n}) keeps the partial output.\n\n\
+             - Load the archive and verify its checksum.\n\
+             - Run the model with `--budget {n}` and collect its answers.\n\
+             - Compare against the reference and record the score.\n\n\
+             ```python\ndef score(answers, expected):\n    \
+             return sum(a == e for a, e in zip(answers, expected)) / len(expected)\n```\n\n\
+             | run | score | seconds |\n| --- | ----- | ------- |\n| {n} | 0.{n} | {n}.5 |\n\n"
+        ));
+    }
+    body
+}
+
+fn switching_pane(report: String) -> Pane {
+    let items = vec![
+        item(
+            "prompt".into(),
+            chat::Role::User,
+            prose(
+                "Why did the submission time out?".into(),
+                false,
+                chat::Phase::Final,
+            ),
+        ),
+        item(
+            "answer".into(),
+            chat::Role::Assistant,
+            prose(report, false, chat::Phase::Final),
+        ),
+    ];
+    let mut pane = Pane::new(items);
+    pane.metadata.subagents.push(chat::Subagent {
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        id: "scout".into(),
+        kind: "Explore".into(),
+        description: "Scout".into(),
+        status: chat::ToolStatus::Succeeded,
+        background: true,
+        items: vec![
+            item(
+                "scout-prompt".into(),
+                chat::Role::User,
+                prose("Look around.".into(), false, chat::Phase::Final),
+            )
+            .into(),
+            item(
+                "scout-answer".into(),
+                chat::Role::Assistant,
+                prose(answer(1), false, chat::Phase::Final),
+            )
+            .into(),
+        ],
+    });
+    pane.publish();
+    pane.settle_geometry();
+    pane.frame();
+    pane
+}
+
+/// The cold press is the actual widget event after restoring the parent.
+/// Count materializations on this thread instead of imposing a wall clock
+/// deadline that would depend on the renderer and other build-host work.
+#[test]
+fn first_press_after_returning_to_a_long_answer_only_reads_mounted_text() {
+    let mut pane = switching_pane(rich_report(1_499));
+    pane.select(Some("scout".into()));
+    pane.frame();
+    pane.select(None);
+    pane.frame();
+    assert!(pane.runtime.ready_selection_catalog().is_none());
+
+    let before = markdown::materialized_bytes();
+    let (_, messages) = pane.press_transcript();
+    assert!(messages.iter().any(|message| matches!(
+        message,
+        Message::ChatUi(Action::SelectionRequested(_, None))
+    )));
+    let bookmark = *pane.runtime.selection_bookmark().borrow();
+    let anchor = bookmark
+        .anchor
+        .expect("text hit immediately on the cold press");
+    assert!(
+        markdown::materialized_bytes() - before < 4096,
+        "press must not materialize offscreen paragraphs"
+    );
+    assert!(pane.runtime.ready_selection_catalog().is_none());
+
+    let ready = await_selection_catalog(pane.runtime.start_selection_catalog());
+    assert!(
+        markdown::materialized_bytes() - before < 4096,
+        "worker materialization was off this thread"
+    );
+    drop(pane.runtime.accept_selection_catalog(ready));
+    let catalog = pane
+        .runtime
+        .ready_selection_catalog()
+        .expect("current catalog installed");
+    assert!(
+        catalog.fingerprint(anchor).is_some(),
+        "mounted hit kept its logical identity and UTF-8 offset"
+    );
+    let (first, last) = catalog.endpoints().unwrap();
+    let copied = catalog.copy(first, last).unwrap();
+    assert!(copied.contains("Step 1: scoring the submission"));
+    assert!(copied.contains("Step 1499: scoring the submission"));
+    assert_eq!(copied.matches("scoring the submission").count(), 1_499);
+}
+
+fn await_selection_catalog(task: Task<Message>) -> selection::Prepared {
+    use iced::futures::StreamExt;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    executor.block_on(async {
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        while let Some(effect) = stream.next().await {
+            if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                Action::SelectionPrepared(_, ready),
+            ))) = effect
+            {
+                return ready;
+            }
+        }
+        panic!("catalog worker did not produce its result");
+    })
+}
+
+#[test]
+fn selection_catalog_replies_cannot_install_for_a_rewrite_or_a_retarget() {
+    let mut pane = Pane::new(transcript(1));
+    pane.frame();
+    let original = await_selection_catalog(pane.runtime.start_selection_catalog());
+    pane.tail().push_str("\n\nA new version of the answer.");
+    pane.publish();
+    pane.prepare_publication();
+    pane.frame();
+    drop(pane.runtime.accept_selection_catalog(original));
+    assert!(pane.runtime.ready_selection_catalog().is_none());
+
+    let rewritten = await_selection_catalog(pane.runtime.start_selection_catalog());
+    pane.runtime.retarget(Target {
+        card: CardId::new(),
+        generation: 0,
+    });
+    let current = await_selection_catalog(pane.runtime.start_selection_catalog());
+    assert!(pane.runtime.accept_selection_catalog(rewritten).is_none());
+    drop(pane.runtime.accept_selection_catalog(current));
+    let catalog = pane.runtime.ready_selection_catalog().unwrap();
+    assert!(
+        catalog
+            .search_blocks()
+            .last()
+            .unwrap()
+            .1
+            .contains("A new version of the answer.")
+    );
+}
+
 /// A streamed chunk changes the selection document, so Find's document epoch
 /// moves with the frame that shows it, but nothing catalogs the transcript
 /// until something reads the catalog: a selection, a press, Copy or Find.
@@ -690,9 +859,27 @@ impl Pane {
         self.frame_with_pointer(false).0
     }
 
+    fn press_transcript(&mut self) -> (Duration, Vec<Message>) {
+        self.pending_events
+            .push(iced::Event::Mouse(mouse::Event::ButtonPressed(
+                mouse::Button::Left,
+            )));
+        let mut messages = Vec::new();
+        let (_, phases) = self.frame_with_events(false, Some(&mut messages));
+        (phases[0], messages)
+    }
+
     /// One frame, after a pointer move when `pointer_event`, and the pointer,
     /// paint and disposal phases of the event the last of its stages times.
     fn frame_with_pointer(&mut self, pointer_event: bool) -> ([Duration; 4], [Duration; 3]) {
+        self.frame_with_events(pointer_event, None)
+    }
+
+    fn frame_with_events(
+        &mut self,
+        pointer_event: bool,
+        press_messages: Option<&mut Vec<Message>>,
+    ) -> ([Duration; 4], [Duration; 3]) {
         let clock = Instant::now();
         self.runtime.refresh();
         let refreshed = clock.elapsed();
@@ -722,6 +909,12 @@ impl Pane {
             &mut self.renderer,
         );
         let laid_out = clock.elapsed();
+        let point = press_messages
+            .as_ref()
+            .map_or(iced::Point::new(400.0, 400.0), |_| {
+                selection::mounted_text_point(&mut ui, &self.renderer)
+                    .expect("a visible answer paragraph")
+            });
         let clock = Instant::now();
         let mut events = std::mem::take(&mut self.pending_events);
         if pointer_event {
@@ -733,13 +926,13 @@ impl Pane {
             );
         }
         if !events.is_empty() {
-            let point = cosmic::iced::Point::new(400.0, 400.0);
+            let mut ignored = Vec::new();
             ui.update(
                 &events,
                 mouse::Cursor::Available(point),
                 &mut self.renderer,
                 &mut cosmic::iced::advanced::clipboard::Null,
-                &mut Vec::new(),
+                press_messages.unwrap_or(&mut ignored),
             );
         }
         let pointer = clock.elapsed();

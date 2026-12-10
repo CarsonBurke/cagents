@@ -315,10 +315,7 @@ impl Renderer {
         self.logical_identity(start)
     }
     fn logical_identity(&self, start: usize) -> selectable_prose::Logical {
-        selectable_prose::Logical {
-            identity: selection::logical_identity(&self.item, &self.path),
-            start,
-        }
+        selectable_prose::Logical::new(selection::logical_identity(&self.item, &self.path), start)
     }
     fn items<'a>(
         &self,
@@ -891,6 +888,7 @@ fn code_text_with_lines(
         move |range| {
             let logical = logical.clone().map(|mut logical| {
                 logical.start += range.start;
+                logical.block = Some(text.clone());
                 logical
             });
             // Keep the real LF/CRLF bytes even for blank physical lines.
@@ -1553,10 +1551,7 @@ mod tests {
                 generation: 0,
             },
             None,
-            Some(selectable_prose::Logical {
-                identity: 7,
-                start: 0,
-            }),
+            Some(selectable_prose::Logical::new(7, 0)),
             Some(&cache),
         );
         let mut tree = Tree::new(&element);
@@ -1899,13 +1894,7 @@ mod tests {
                 reference
                     .as_widget_mut()
                     .layout(&mut reference_tree, &renderer, &limits);
-            for logical in [
-                None,
-                Some(selectable_prose::Logical {
-                    identity: 0xabba,
-                    start: 0,
-                }),
-            ] {
+            for logical in [None, Some(selectable_prose::Logical::new(0xabba, 0))] {
                 let mut actual = code_text(
                     Arc::from(source.as_str()),
                     None,
@@ -1959,7 +1948,7 @@ mod tests {
         }) {
             let source: Arc<str> =
                 format!("{}{}", "x".repeat(4096), ending.repeat(1 + blank_rows)).into();
-            let logical = selectable_prose::Logical { identity, start: 0 };
+            let logical = selectable_prose::Logical::new(identity, 0);
             let mut catalog = selection::Catalog::builder();
             catalog.plain("code", &[0, 0], source.clone());
             let catalog = catalog.finish();
@@ -2112,10 +2101,7 @@ mod tests {
                     generation: 0,
                 },
                 None,
-                Some(selectable_prose::Logical {
-                    identity: 0xabba,
-                    start: 0,
-                }),
+                Some(selectable_prose::Logical::new(0xabba, 0)),
                 Some(cache),
                 Some(reader_source::Source::new(&source)),
             );

@@ -18,7 +18,7 @@ mod document;
 pub(super) use boundary::{Kind, wrap};
 pub(super) use cagents_ui_transcript::chat_ui::virtualized::logical_identity;
 pub(super) use document::CatalogData;
-pub(super) use document::{Bookmark, Builder as DocumentBuilder, Catalog};
+pub(super) use document::{Bookmark, Catalog, Source};
 
 // Ctrl+A and Ctrl+C go to whichever selection, this or a rendered Markdown
 // scope's, a press or focus last landed in.
@@ -32,6 +32,8 @@ pub(super) fn transcript<'a>(
 ) -> Element<'a, Message> {
     Element::new(Selection {
         catalog: None,
+        request: None,
+        requested: std::cell::Cell::new(false),
         bookmark: None,
         content: content.into(),
         context: Some((target, subagent)),
@@ -39,29 +41,92 @@ pub(super) fn transcript<'a>(
     })
 }
 
-/// `catalog` builds the transcript's logical catalog. The widget asks for it
-/// only when a selection, a press or a copy needs it, so a streamed chunk
-/// with nothing selected does not catalog the whole transcript again.
+/// The current document and whether a catalog worker is already running.
+#[derive(Clone, Copy)]
+pub(super) struct RequestContext {
+    pub document: find_navigation::DocumentEpoch,
+    pub building: bool,
+}
+
+#[derive(Clone)]
+pub struct Prepared {
+    pub(super) job: u64,
+    pub(super) catalog: Option<Arc<Catalog>>,
+}
+
+#[derive(Clone)]
+pub struct CopyRequest {
+    pub(super) document: find_navigation::DocumentEpoch,
+    pub(super) intent: text_copy::Intent,
+    range: CopyRange,
+}
+
+#[derive(Clone)]
+enum CopyRange {
+    All,
+    Between(Bookmark),
+    FromStart(Bookmark),
+}
+
+impl CopyRequest {
+    pub(super) fn copy(
+        self,
+        catalog: impl FnOnce() -> Arc<Catalog> + Send + 'static,
+    ) -> Task<Message> {
+        iced::Task::future(async move {
+            let intent = self.intent;
+            if !intent.is_current() {
+                return None;
+            }
+            let current = intent.clone();
+            let text = tokio::task::spawn_blocking(move || {
+                if !current.is_current() {
+                    return None;
+                }
+                let catalog = catalog();
+                let (anchor, end) = match self.range {
+                    CopyRange::All => catalog.endpoints()?,
+                    CopyRange::Between(bookmark) if !bookmark.changed(&catalog) => {
+                        bookmark.anchor.zip(bookmark.end)?
+                    }
+                    CopyRange::FromStart(bookmark) if !bookmark.changed(&catalog) => {
+                        (catalog.endpoints()?.0, bookmark.end?)
+                    }
+                    CopyRange::Between(_) | CopyRange::FromStart(_) => return None,
+                };
+                catalog.copy(anchor, end).filter(|text| !text.is_empty())
+            })
+            .await
+            .ok()
+            .flatten()?;
+            Some((intent, text))
+        })
+        .then(|ready| ready.map_or_else(Task::none, |(intent, text)| intent.write_literal(text)))
+    }
+}
+
+/// Use the current logical catalog when available. A cold widget reads
+/// mounted prose and asks the app to index the rest on a worker.
 pub(super) fn transcript_virtualized<'a>(
     content: impl Into<Element<'a, Message>>,
     target: Target,
     subagent: Option<&'a str>,
-    catalog: impl Fn() -> Arc<Catalog> + 'a,
+    catalog: Option<Arc<Catalog>>,
+    request: Option<RequestContext>,
     bookmark: Rc<RefCell<Bookmark>>,
 ) -> Element<'a, Message> {
     Element::new(Selection {
         content: content.into(),
         context: Some((target, subagent)),
-        catalog: Some(Deferred {
-            built: std::cell::OnceCell::new(),
-            build: Box::new(catalog),
-        }),
+        catalog,
+        request,
+        requested: std::cell::Cell::new(false),
         bookmark: Some(bookmark),
         click_clock: iced::time::Instant::now,
     })
 }
 
-/// [`transcript_virtualized`] over a catalog that is already built.
+/// A widget test can supply a complete catalog without running an app task.
 #[cfg(test)]
 pub(super) fn transcript_catalogued<'a>(
     content: impl Into<Element<'a, Message>>,
@@ -70,17 +135,13 @@ pub(super) fn transcript_catalogued<'a>(
     catalog: Arc<Catalog>,
     bookmark: Rc<RefCell<Bookmark>>,
 ) -> Element<'a, Message> {
-    transcript_virtualized(content, target, subagent, move || catalog.clone(), bookmark)
-}
-
-/// A catalog built on first use and kept for the rest of this view.
-struct Deferred<'a> {
-    built: std::cell::OnceCell<Arc<Catalog>>,
-    build: Box<dyn Fn() -> Arc<Catalog> + 'a>,
+    transcript_virtualized(content, target, subagent, Some(catalog), None, bookmark)
 }
 
 struct Selection<'a> {
-    catalog: Option<Deferred<'a>>,
+    catalog: Option<Arc<Catalog>>,
+    request: Option<RequestContext>,
+    requested: std::cell::Cell<bool>,
     bookmark: Option<Rc<RefCell<Bookmark>>>,
     content: Element<'a, Message>,
     context: Option<(Target, Option<&'a str>)>,
@@ -88,9 +149,51 @@ struct Selection<'a> {
 }
 
 impl Selection<'_> {
-    fn catalog(&self) -> Option<&Arc<Catalog>> {
-        let deferred = self.catalog.as_ref()?;
-        Some(deferred.built.get_or_init(|| (deferred.build)()))
+    fn save_bookmark(&self, state: &State, read: &Read) {
+        let Some(bookmark) = &self.bookmark else {
+            return;
+        };
+        let mut bookmark = bookmark.borrow_mut();
+        let fingerprint = |point: Option<Endpoint>, previous, prefix: Option<[u8; 32]>| {
+            let point = point?;
+            if Some(point) == previous && prefix.is_some() {
+                return prefix;
+            }
+            self.catalog
+                .as_ref()
+                .and_then(|catalog| catalog.fingerprint(point))
+                .or_else(|| read.mounted_fingerprint(point))
+        };
+        *bookmark = Bookmark {
+            anchor: state.anchor,
+            end: state.end,
+            anchor_prefix: fingerprint(state.anchor, bookmark.anchor, bookmark.anchor_prefix),
+            end_prefix: fingerprint(state.end, bookmark.end, bookmark.end_prefix),
+            document: self.request.map(|request| request.document),
+        };
+    }
+
+    fn request_catalog(&self, shell: &mut Shell<'_, Message>) {
+        if let Some((target, _)) = self.context
+            && self.request.is_some_and(|request| !request.building)
+            && self.catalog.is_none()
+            && !self.requested.replace(true)
+        {
+            shell.publish(action(Action::SelectionRequested(target, None)));
+        }
+    }
+
+    fn read(&self, pointer: Option<Point>, selecting: bool) -> Read {
+        let mut read = Read::with_catalog(
+            pointer,
+            if selecting {
+                self.catalog.clone()
+            } else {
+                None
+            },
+        );
+        read.mounted_logical = self.request.is_some();
+        read
     }
 }
 
@@ -107,6 +210,7 @@ struct State {
     anchor: Option<Endpoint>,
     end: Option<Endpoint>,
     dragging: bool,
+    pending: Option<PendingSelection>,
     focused: bool,
     link: Option<(Target, markdown::Uri)>,
     pointer: Option<Point>,
@@ -117,6 +221,12 @@ struct State {
     unit: Unit,
     initial: Option<(Endpoint, Endpoint)>,
     next_scroll: Option<iced::time::Instant>,
+}
+
+#[derive(Clone, Copy)]
+enum PendingSelection {
+    All,
+    FromStart,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -155,8 +265,41 @@ impl Unit {
 }
 
 impl State {
+    fn use_catalog_endpoints(&mut self, catalog: &Catalog) {
+        let endpoints = catalog.endpoints();
+        self.anchor = endpoints.map(|(anchor, _)| anchor);
+        self.end = endpoints.map(|(_, end)| end);
+        self.pending = None;
+    }
+
+    fn ranges(&self, read: &Read) -> Option<Ranges> {
+        if matches!(self.pending, Some(PendingSelection::All)) {
+            return Some(Ranges {
+                lo: (0, 0),
+                hi: (read.blocks.len().saturating_sub(1), 0),
+                blocks: read
+                    .blocks
+                    .iter()
+                    .map(|block| block.start..block.start + block.plain.len())
+                    .collect(),
+                logical: None,
+            });
+        }
+        let anchor = match self.pending {
+            Some(PendingSelection::FromStart) => {
+                let first = read.blocks.first()?;
+                Some(Endpoint {
+                    identity: first.identity,
+                    byte: first.start,
+                })
+            }
+            _ => self.anchor,
+        };
+        read.ranges(anchor?, self.end?)
+    }
+
     fn extend(&mut self, read: &Read, block: &Block) {
-        let range = self.unit.range(&block.plain, block.hit);
+        let range = block.hit_range(self.unit);
         let low = Endpoint {
             identity: block.identity,
             byte: range.start,
@@ -174,7 +317,7 @@ impl State {
                 } else {
                     read.blocks
                         .iter()
-                        .position(|block| block.identity == point.identity)
+                        .position(|block| block.local_byte(point).is_some())
                         .map(|index| (index, point.byte))
                 }
             };
@@ -200,6 +343,7 @@ impl Default for State {
             anchor: None,
             end: None,
             dragging: false,
+            pending: None,
             focused: false,
             link: None,
             pointer: None,
@@ -271,7 +415,9 @@ impl std::ops::Deref for Ranges {
 
 struct Block {
     identity: u64,
+    start: usize,
     plain: Arc<str>,
+    block: Option<Arc<str>>,
     /// What parts of `plain` copy as instead; see [`markdown::Inlines`].
     copies: Option<Arc<markdown::Inlines>>,
     #[cfg(test)]
@@ -290,6 +436,20 @@ struct LogicalText {
 }
 
 impl Block {
+    fn hit_range(&self, unit: Unit) -> Range<usize> {
+        if let Some(block) = &self.block {
+            return unit.range(block, self.start + self.hit);
+        }
+        let range = unit.range(&self.plain, self.hit);
+        self.start + range.start..self.start + range.end
+    }
+
+    fn local_byte(&self, endpoint: Endpoint) -> Option<usize> {
+        (self.identity == endpoint.identity).then_some(())?;
+        let byte = endpoint.byte.checked_sub(self.start)?;
+        self.plain.is_char_boundary(byte).then_some(byte)
+    }
+
     /// `plain[range]` as Copy gives it.
     fn copied(&self, range: Range<usize>) -> String {
         match &self.copies {
@@ -378,6 +538,7 @@ impl RenderedEnd {
 
 struct Read {
     catalog: Option<Arc<Catalog>>,
+    mounted_logical: bool,
     blocks: Vec<Block>,
     pointer: Option<Point>,
     // Only an active drag supplies raw boundary intent. Ordinary hit testing
@@ -399,6 +560,7 @@ impl Read {
     fn new(pointer: Option<Point>) -> Self {
         Self {
             catalog: None,
+            mounted_logical: false,
             blocks: Vec::new(),
             pointer,
             drag_pointer: None,
@@ -439,7 +601,10 @@ impl Read {
         {
             return None;
         }
-        let source = self.catalog.as_ref()?.text(logical.identity)?;
+        let source = match &self.catalog {
+            Some(catalog) => catalog.text(logical.identity),
+            None => logical.block.clone(),
+        }?;
         let end = logical.start.checked_add(prose.plain.len())?;
         (end == source.len() && source.get(logical.start..end) == Some(prose.plain.as_ref()))
             .then_some(prose.plain.len())
@@ -482,6 +647,19 @@ impl Read {
             .min_by(|a, b| distance(a.visible.unwrap()).total_cmp(&distance(b.visible.unwrap())))
     }
 
+    fn mounted_fingerprint(&self, point: Endpoint) -> Option<[u8; 32]> {
+        self.blocks
+            .iter()
+            .filter(|block| block.identity == point.identity)
+            .find_map(|block| {
+                let source = block
+                    .block
+                    .as_deref()
+                    .or_else(|| (block.start == 0).then_some(block.plain.as_ref()))?;
+                document::mounted_fingerprint(source, point.byte)
+            })
+    }
+
     fn ranges(&self, anchor: Endpoint, end: Endpoint) -> Option<Ranges> {
         if let Some(catalog) = &self.catalog {
             catalog.bounds(anchor, end)?;
@@ -499,10 +677,8 @@ impl Read {
         let locate = |point: Endpoint| {
             self.blocks
                 .iter()
-                .position(|block| {
-                    block.identity == point.identity && block.plain.is_char_boundary(point.byte)
-                })
-                .map(|index| (index, point.byte))
+                .enumerate()
+                .find_map(|(index, block)| Some((index, block.local_byte(point)?)))
         };
         let anchor = locate(anchor)?;
         let end = locate(end)?;
@@ -529,7 +705,7 @@ impl Read {
                         } else {
                             block.plain.len()
                         };
-                        start..end
+                        block.start + start..block.start + end
                     }
                 })
                 .collect(),
@@ -832,10 +1008,11 @@ impl Operation for Read {
             y: bounds.y - self.translation.y,
             ..bounds
         };
-        let (identity, plain, copies, hit, link, mounted, empty_caret) =
+        let (identity, start, plain, block, copies, hit, link, mounted, empty_caret) =
             if let Some(prose) = state.downcast_mut::<Prose>() {
                 prose.managed = true;
-                prose.logical_active = self.catalog.is_some() && prose.logical.is_some();
+                prose.logical_active =
+                    (self.catalog.is_some() || self.mounted_logical) && prose.logical.is_some();
                 let logical = prose.logical.as_ref().filter(|_| prose.logical_active);
                 let position = self
                     .clip
@@ -848,16 +1025,26 @@ impl Operation for Read {
                         catalog.copies(logical.identity),
                     ))
                 });
+                let base = logical.map_or(0, |logical| logical.start);
+                let start = if catalogued.is_some() { 0 } else { base };
+                let block = if catalogued.is_some() {
+                    None
+                } else {
+                    logical.and_then(|logical| logical.block.clone())
+                };
                 let (plain, copies) =
                     catalogued.unwrap_or_else(|| (prose.plain.clone(), prose.inlines.clone()));
                 (
                     logical.map_or(prose.identity, |logical| logical.identity),
+                    start,
                     plain,
+                    block,
                     copies,
                     position.map_or(0, |point| {
                         self.terminal_caret_end(prose, native_bounds)
                             .unwrap_or_else(|| prose.hit(point))
-                            + logical.map_or(0, |logical| logical.start)
+                            + base
+                            - start
                     }),
                     position
                         .filter(|_| self.pointer.is_some_and(|point| bounds.contains(point)))
@@ -868,7 +1055,9 @@ impl Operation for Read {
             } else if let Some(logical) = state.downcast_ref::<LogicalText>() {
                 (
                     logical.identity,
+                    0,
                     logical.plain.clone(),
+                    None,
                     logical.copies.clone(),
                     0,
                     None,
@@ -924,6 +1113,8 @@ impl Operation for Read {
         };
         self.blocks.push(Block {
             identity,
+            start,
+            block,
             lists,
             cell,
             plain,
@@ -940,6 +1131,21 @@ impl Operation for Read {
             link,
         });
     }
+}
+
+#[cfg(test)]
+pub(super) fn mounted_text_point(
+    ui: &mut iced::runtime::UserInterface<'_, Message, cosmic::Theme, cosmic::Renderer>,
+    renderer: &cosmic::Renderer,
+) -> Option<Point> {
+    let mut read = Read::new(None);
+    ui.operate(renderer, &mut read);
+    read.blocks.iter().find_map(|block| {
+        block
+            .visible
+            .filter(|_| block.plain.contains("scoring the submission"))
+            .map(|bounds| bounds.center())
+    })
 }
 
 struct Apply<'a> {
@@ -1142,63 +1348,87 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits);
         let state = tree.state.downcast_mut::<State>();
-        // Copied out first: a borrow taken in the condition would live
-        // through the block, which clears the bookmark.
-        let saved = self.bookmark.as_ref().map(|bookmark| *bookmark.borrow());
-        if let Some(bookmark) = &self.bookmark
-            && let Some(saved) = saved
-            && (saved.anchor_prefix.is_some() || saved.end_prefix.is_some())
-            && let Some(catalog) = self.catalog()
+        let mut saved = self.bookmark.as_ref().map(|bookmark| *bookmark.borrow());
+        if let Some(bookmark) = saved
+            && (self
+                .request
+                .is_some_and(|request| bookmark.unverified_in(request.document))
+                || self
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|catalog| bookmark.changed(catalog)))
         {
-            let changed = saved
-                .anchor
-                .zip(saved.anchor_prefix)
-                .is_some_and(|(point, hash)| {
-                    catalog.fingerprint(point).is_some_and(|now| now != hash)
-                })
-                || saved
-                    .end
-                    .zip(saved.end_prefix)
-                    .is_some_and(|(point, hash)| {
-                        catalog.fingerprint(point).is_some_and(|now| now != hash)
-                    });
-            if changed {
-                state.anchor = None;
-                state.end = None;
-                *bookmark.borrow_mut() = Bookmark::default();
+            state.anchor = None;
+            state.end = None;
+            state.initial = None;
+            state.pending = None;
+            state.dragging = false;
+            state.link = None;
+            state.reset = true;
+            *self.bookmark.as_ref().unwrap().borrow_mut() = Bookmark::default();
+            saved = None;
+        }
+        if let Some(pending) = state.pending
+            && let Some(catalog) = self.catalog.as_ref()
+        {
+            match pending {
+                PendingSelection::All => state.use_catalog_endpoints(catalog),
+                PendingSelection::FromStart => {
+                    state.anchor = catalog.endpoints().map(|(anchor, _)| anchor);
+                    state.pending = None;
+                }
             }
         }
-        let selecting = state.anchor.is_some();
+        let selecting = state.pending.is_some() || state.anchor.is_some();
         if selecting || std::mem::take(&mut state.reset) {
             // A reset with nothing selected, as on opening a chat or showing
             // a subagent whose tree was not kept, only clears what the
             // mounted rows highlight and marks them managed. It needs no
             // catalog, which for a long answer is its whole document (#7496).
-            let mut read = Read::with_catalog(
-                None,
-                if selecting {
-                    self.catalog().cloned()
-                } else {
-                    None
-                },
-            );
+            let mut read = self.read(None, selecting);
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 Layout::new(&node),
                 renderer,
                 &mut read,
             );
-            let ranges = state
-                .anchor
-                .zip(state.end)
-                .and_then(|(anchor, end)| read.ranges(anchor, end));
+            // The catalog may still be catching up with a publication. Only
+            // paint its mounted replacements if they prove the old endpoints.
+            let needs_proof = self.catalog.is_none()
+                && saved.is_some_and(|bookmark| {
+                    bookmark
+                        .document
+                        .zip(self.request)
+                        .is_some_and(|(document, request)| {
+                            document != request.document
+                                && [
+                                    bookmark.anchor.zip(bookmark.anchor_prefix),
+                                    bookmark.end.zip(bookmark.end_prefix),
+                                ]
+                                .into_iter()
+                                .flatten()
+                                .any(|(point, hash)| read.mounted_fingerprint(point) != Some(hash))
+                        })
+                });
+            let ranges = if needs_proof {
+                None
+            } else {
+                state.ranges(&read)
+            };
             if ranges.is_none()
-                && (!selecting || !self.catalog().is_some_and(|catalog| catalog.is_empty()))
+                && (!selecting
+                    || read
+                        .catalog
+                        .as_ref()
+                        .map_or(!read.mounted_logical, |catalog| !catalog.is_empty()))
             {
                 state.anchor = None;
                 state.end = None;
                 state.dragging = false;
                 state.link = None;
+            }
+            if !needs_proof {
+                self.save_bookmark(state, &read);
             }
             let mut apply = Apply {
                 ranges: ranges.as_deref().unwrap_or(&[]),
@@ -1285,6 +1515,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             }
             _ => None,
         };
+        if (state.anchor.is_some() || state.pending.is_some()) && !press {
+            self.request_catalog(shell);
+        }
         let mut captured = false;
         let visible = layout.bounds().intersection(viewport).unwrap_or_default();
         if state
@@ -1331,17 +1564,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
             && cursor.is_over(*viewport)
             && !shell.is_event_captured();
         if press || (state.dragging && (motion || release)) || command.is_some() {
-            let mut read = Read::with_catalog(
+            let mut read = self.read(
                 if state.dragging && !press {
                     clipped_pointer(cursor.position(), visible)
                 } else {
                     cursor.position()
                 },
-                if press && !takes_press {
-                    None
-                } else {
-                    self.catalog().cloned()
-                },
+                !press || takes_press,
             );
             read.host_clip = Some(visible);
             read.drag_pointer = (state.dragging && !press)
@@ -1354,9 +1583,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 &mut read,
             );
             if press {
+                let from_start = state.pending.take().is_some() && state.modifiers.shift();
                 state.focused = takes_press && read.endpoint(true).is_some();
                 state.dragging = state.focused;
                 if state.focused {
+                    self.request_catalog(shell);
                     let block = read.endpoint(true).unwrap();
                     keyboard_owner::claim(state.identity);
                     let point = cursor.position().unwrap();
@@ -1370,12 +1601,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                         (self.click_clock)(),
                     );
                     state.click = Some(click);
-                    if state.modifiers.shift() && state.anchor.is_some() {
+                    if state.modifiers.shift() && (state.anchor.is_some() || from_start) {
+                        if from_start {
+                            state.pending = Some(PendingSelection::FromStart);
+                        }
                         state.unit = Unit::Character;
                         state.initial = None;
                         state.end = Some(Endpoint {
                             identity: block.identity,
-                            byte: block.hit,
+                            byte: block.start + block.hit,
                         });
                         state.link = None;
                     } else {
@@ -1384,7 +1618,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                             mouse::click::Kind::Double => Unit::Word,
                             mouse::click::Kind::Triple => Unit::Paragraph,
                         };
-                        let range = state.unit.range(&block.plain, block.hit);
+                        let range = block.hit_range(state.unit);
                         let start = Endpoint {
                             identity: block.identity,
                             byte: range.start,
@@ -1439,44 +1673,71 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 }
                 captured = true;
             } else if command == Some('a') {
-                if let Some(catalog) = self.catalog() {
-                    let endpoints = catalog.endpoints();
-                    state.anchor = endpoints.map(|(anchor, _)| anchor);
-                    state.end = endpoints.map(|(_, end)| end);
+                if let Some(catalog) = self.catalog.as_ref() {
+                    state.use_catalog_endpoints(catalog);
+                } else if self.request.is_some() {
+                    state.anchor = None;
+                    state.end = None;
+                    state.pending = Some(PendingSelection::All);
+                    self.request_catalog(shell);
                 } else {
                     state.anchor = read.blocks.first().map(|block| Endpoint {
                         identity: block.identity,
-                        byte: 0,
+                        byte: block.start,
                     });
                     state.end = read.blocks.last().map(|block| Endpoint {
                         identity: block.identity,
-                        byte: block.plain.len(),
+                        byte: block.start + block.plain.len(),
                     });
                 }
-                captured = state.anchor.is_some();
+                captured = state.pending.is_some() || state.anchor.is_some();
             }
-            let ranges = state
-                .anchor
-                .zip(state.end)
-                .and_then(|(anchor, end)| read.ranges(anchor, end));
-            // A press the transcript did not take has already cleared all this.
+            let ranges = state.ranges(&read);
+            // A mounted read may be missing the offscreen end of a selection.
+            // Only a complete, nonempty catalog can invalidate such an endpoint.
             if ranges.is_none()
-                && (press && !takes_press
-                    || !self.catalog().is_some_and(|catalog| catalog.is_empty()))
+                && (read
+                    .catalog
+                    .as_ref()
+                    .is_some_and(|catalog| !catalog.is_empty())
+                    || !read.mounted_logical && read.catalog.is_none())
             {
                 state.anchor = None;
                 state.end = None;
                 state.dragging = false;
                 state.link = None;
             }
-            if command == Some('c')
-                && let Some(ranges) = &ranges
-            {
-                let text = read.copy(ranges);
-                if !text.is_empty() {
-                    super::text_copy::invalidate();
-                    clipboard.write(iced::advanced::clipboard::Kind::Standard, text);
-                    captured = true;
+            self.save_bookmark(state, &read);
+            if command == Some('c') {
+                if let Some(request) = self.request {
+                    let saved = self.bookmark.as_ref().map(|bookmark| *bookmark.borrow());
+                    let range = match state.pending {
+                        Some(PendingSelection::All) => Some(CopyRange::All),
+                        Some(PendingSelection::FromStart) => saved.map(CopyRange::FromStart),
+                        None => saved
+                            .filter(|saved| saved.anchor != saved.end)
+                            .map(CopyRange::Between),
+                    };
+                    if let Some(range) = range
+                        && let Some((target, _)) = self.context
+                    {
+                        shell.publish(action(Action::SelectionRequested(
+                            target,
+                            Some(CopyRequest {
+                                document: request.document,
+                                intent: text_copy::Intent::begin(),
+                                range,
+                            }),
+                        )));
+                        captured = true;
+                    }
+                } else if let Some(ranges) = &ranges {
+                    let text = read.copy(ranges);
+                    if !text.is_empty() {
+                        text_copy::invalidate();
+                        clipboard.write(iced::advanced::clipboard::Kind::Standard, text);
+                        captured = true;
+                    }
                 }
             }
             let mut apply = Apply {
@@ -1512,9 +1773,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
         {
             // Scrollables update their native offsets above. Hit-test again
             // in that coordinate space even when the pointer stayed still.
-            let mut read = Read::with_catalog(
+            let mut read = self.read(
                 clipped_pointer(tree.state.downcast_ref::<State>().pointer, visible),
-                self.catalog().cloned(),
+                true,
             );
             read.host_clip = Some(visible);
             read.drag_pointer = tree.state.downcast_ref::<State>().pointer;
@@ -1529,10 +1790,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 state.extend(&read, block);
                 state.moved = true;
             }
-            let ranges = state
-                .anchor
-                .zip(state.end)
-                .and_then(|(anchor, end)| read.ranges(anchor, end));
+            let ranges = state.ranges(&read);
+            self.save_bookmark(state, &read);
             let mut apply = Apply {
                 ranges: ranges.as_deref().unwrap_or(&[]),
                 index: 0,
@@ -1549,19 +1808,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 shell.invalidate_layout();
                 shell.request_redraw();
             }
-        }
-        if let Some(bookmark) = &self.bookmark {
-            let state = tree.state.downcast_ref::<State>();
-            *bookmark.borrow_mut() = Bookmark {
-                anchor: state.anchor,
-                end: state.end,
-                anchor_prefix: state
-                    .anchor
-                    .and_then(|point| self.catalog()?.fingerprint(point)),
-                end_prefix: state
-                    .end
-                    .and_then(|point| self.catalog()?.fingerprint(point)),
-            };
         }
         if captured {
             shell.capture_event();
@@ -1839,7 +2085,7 @@ pub(in crate::app) mod tests {
                         iced::Font::MONOSPACE,
                         target,
                         None,
-                        selectable_prose::Logical { identity, start },
+                        selectable_prose::Logical::new(identity, start),
                     )
                 };
                 let inner = widget::scrollable(widget::column::with_children(vec![
@@ -2028,11 +2274,8 @@ pub(in crate::app) mod tests {
         }
     }
 
-    /// The catalog of a long answer is its whole document, so the transcript
-    /// builds it only for a selection: not for showing the transcript, which
-    /// starts a fresh selection state on opening a chat and on each switch
-    /// between a subagent and its parent, and not for a press it cannot take,
-    /// as on a subagent's tab below it (#7496).
+    /// An outside press leaves the cold transcript unread. A press on text
+    /// anchors in the mounted paragraph and requests the catalog.
     #[test]
     fn only_selecting_text_catalogs_the_transcript() {
         let renderer = crate::app::tests::headless_renderer();
@@ -2042,7 +2285,6 @@ pub(in crate::app) mod tests {
         };
         let text = "a transcript to select from";
         let identity = logical_identity("catalogued", &[0]);
-        let built = Rc::new(std::cell::Cell::new(0));
         let content = scroll::transcript(
             selectable_prose::logical_text(
                 vec![iced::widget::text::Span::new(text.to_owned())].into(),
@@ -2050,7 +2292,7 @@ pub(in crate::app) mod tests {
                 iced::Font::MONOSPACE,
                 target,
                 None,
-                selectable_prose::Logical { identity, start: 0 },
+                selectable_prose::Logical::new(identity, 0),
             ),
             target,
             None,
@@ -2062,15 +2304,11 @@ pub(in crate::app) mod tests {
             content,
             target,
             None,
-            {
-                let built = built.clone();
-                move || {
-                    built.set(built.get() + 1);
-                    let mut catalog = Catalog::builder();
-                    catalog.plain("catalogued", &[0], Arc::from(text));
-                    catalog.finish()
-                }
-            },
+            None,
+            Some(RequestContext {
+                document: find_navigation::State::default().document_epoch(),
+                building: false,
+            }),
             Default::default(),
         );
         let mut tree = Tree::new(&element);
@@ -2078,7 +2316,6 @@ pub(in crate::app) mod tests {
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        assert_eq!(built.get(), 0, "showing the transcript catalogs nothing");
         let mut press = |point: Point| {
             let mut messages = Vec::new();
             element.as_widget_mut().update(
@@ -2091,17 +2328,61 @@ pub(in crate::app) mod tests {
                 &mut Shell::new(&mut messages),
                 &Rectangle::with_size(Size::new(300.0, 400.0)),
             );
-            tree.state.downcast_ref::<State>().anchor
+            (tree.state.downcast_ref::<State>().anchor, messages)
         };
-        assert!(press(Point::new(20.0, 300.0)).is_none());
-        assert_eq!(
-            built.get(),
-            0,
-            "a press below the transcript catalogs nothing"
+        let (anchor, messages) = press(Point::new(20.0, 300.0));
+        assert!(
+            anchor.is_none()
+                && !messages.iter().any(|message| matches!(
+                    message,
+                    Message::ChatUi(Action::SelectionRequested(..))
+                )),
+            "an outside press requests no catalog"
         );
-        let anchor = press(Point::new(20.0, 8.0));
-        assert_eq!(built.get(), 1, "a press on its text catalogs it");
-        assert_eq!(anchor.map(|anchor| anchor.identity), Some(identity));
+        let (anchor, messages) = press(Point::new(20.0, 8.0));
+        assert_eq!(
+            anchor.unwrap().identity,
+            identity,
+            "the first press resolves immediately"
+        );
+        assert!(matches!(
+            messages
+                .iter()
+                .find(|message| matches!(message, Message::ChatUi(Action::SelectionRequested(..)))),
+            Some(Message::ChatUi(Action::SelectionRequested(_, None)))
+        ));
+
+        // These events run before a catalog task can reply. Copy must keep
+        // the full-document request rather than the mounted text.
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            command("a"),
+            command("c"),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(20.0, 8.0)),
+                &renderer,
+                &mut ClipboardText::default(),
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(Size::new(300.0, 400.0)),
+            );
+        }
+        assert!(matches!(
+            messages
+                .iter()
+                .find(|message| matches!(message, Message::ChatUi(Action::SelectionRequested(..)))),
+            Some(Message::ChatUi(Action::SelectionRequested(
+                _,
+                Some(CopyRequest {
+                    range: CopyRange::All,
+                    ..
+                })
+            )))
+        ));
     }
 
     #[test]
@@ -2123,6 +2404,7 @@ pub(in crate::app) mod tests {
             end: Some(end),
             anchor_prefix: saved.fingerprint(anchor),
             end_prefix: saved.fingerprint(end),
+            document: None,
         }));
         // The selection's end now falls inside different words.
         let current = catalog("other words now stand there instead");
@@ -2250,7 +2532,7 @@ pub(in crate::app) mod tests {
                     iced::Font::MONOSPACE,
                     target,
                     None,
-                    Some(selectable_prose::Logical { identity, start: 0 }),
+                    Some(selectable_prose::Logical::new(identity, 0)),
                     None,
                     None,
                 );
@@ -2955,10 +3237,9 @@ pub(in crate::app) mod tests {
             content: cosmic::widget::scrollable(rendered_markdown(&body, |_| {}))
                 .height(Length::Fixed(2000.0))
                 .into(),
-            catalog: Some(Deferred {
-                built: catalog.into(),
-                build: Box::new(|| -> Arc<Catalog> { unreachable!("a built catalog") }),
-            }),
+            catalog: Some(catalog),
+            request: None,
+            requested: std::cell::Cell::new(false),
             bookmark: None,
             context: None,
             click_clock: iced::time::Instant::now,
@@ -3162,6 +3443,8 @@ pub(in crate::app) mod tests {
     fn surface<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
         Element::new(Selection {
             catalog: None,
+            request: None,
+            requested: std::cell::Cell::new(false),
             bookmark: None,
             content: content.into(),
             context: None,
@@ -3174,6 +3457,8 @@ pub(in crate::app) mod tests {
             .into_iter()
             .enumerate()
             .map(|(index, plain)| Block {
+                start: 0,
+                block: None,
                 identity: index as u64 + 1,
                 lists: Vec::new(),
                 cell: None,
@@ -3358,6 +3643,8 @@ pub(in crate::app) mod tests {
         // parallel tests. Keep the actual event path with explicit click times.
         let mut element = Element::new(Selection {
             catalog: None,
+            request: None,
+            requested: std::cell::Cell::new(false),
             bookmark: None,
             content,
             context: None,

@@ -8047,7 +8047,6 @@ fn native_web_search_drag_copy_keeps_visible_field_boundaries() {
 
 #[test]
 fn actual_web_search_find_indexes_visible_result_snippet() {
-    use iced::futures::StreamExt;
     let (runtime, _handle, item, _) = web_search_selection_fixture();
     let target = runtime.target;
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -8062,27 +8061,7 @@ fn actual_web_search_find_indexes_visible_result_snippet() {
     ));
     drop(app.handle_chat_ui(Action::FindNext(target, true)));
     let task = app.resume_current_find(target, false);
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let reply = executor.block_on(async {
-        let mut stream =
-            iced::runtime::task::into_stream(task).expect("actual prepared Catalog Find task");
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(effect) = stream.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
-                    action @ Action::FindIndexed(..),
-                ))) = effect
-                {
-                    return action;
-                }
-            }
-            panic!("actual Catalog worker reply");
-        })
-        .await
-        .unwrap()
-    });
+    let reply = find_navigation::finish_indexing_for_test(&mut app, task);
     drop(app.handle_chat_ui(reply));
     let hit = app
         .chat_runtime_mut(target)
@@ -8144,9 +8123,9 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
     let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
     let renderer = crate::app::tests::headless_renderer();
     let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
-    let mut catalog = selection::Catalog::builder();
+    let mut catalog = selection::Source::default();
     runtime.selection_item(&mut catalog, &item, turn::Slot::Card, false);
-    assert_eq!(catalog.finish().retained_plain_bytes(), 0);
+    assert_eq!(catalog.build(None).retained_plain_bytes(), 0);
     for width in [280.0, 900.0] {
         let cached = &runtime.cache[&item.id];
         let coordinated = cached
@@ -8188,9 +8167,9 @@ fn cli_spawn_step_stays_one_row_and_discloses_its_launch_at_narrow_width() {
         );
     }
     runtime.expanded.edit().insert(item.id.clone());
-    let mut catalog = selection::Catalog::builder();
+    let mut catalog = selection::Source::default();
     runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
-    assert!(catalog.finish().retained_plain_bytes() > 0);
+    assert!(catalog.build(None).retained_plain_bytes() > 0);
     let cached = &runtime.cache[&item.id];
     let mut open = runtime.coordination_card(
         &item,
@@ -8590,10 +8569,10 @@ fn delivery_details_are_closed_at_narrow_width_and_preserve_literal_output() {
         node.size()
     );
     let closed_height = node.size().height;
-    let mut catalog = selection::Catalog::builder();
+    let mut catalog = selection::Source::default();
     runtime.selection_item(&mut catalog, &item, turn::Slot::Prose, false);
     assert_eq!(
-        catalog.finish().retained_plain_bytes(),
+        catalog.build(None).retained_plain_bytes(),
         0,
         "closed details cannot be selected"
     );
@@ -8605,10 +8584,10 @@ fn delivery_details_are_closed_at_narrow_width_and_preserve_literal_output() {
         node.size().height > closed_height,
         "disclosure reveals command"
     );
-    let mut catalog = selection::Catalog::builder();
+    let mut catalog = selection::Source::default();
     runtime.selection_item(&mut catalog, &item, turn::Slot::Prose, true);
     assert!(
-        catalog.finish().retained_plain_bytes() > 0,
+        catalog.build(None).retained_plain_bytes() > 0,
         "open literal output is selectable"
     );
 }
@@ -8637,10 +8616,10 @@ fn monitor_event_output_remains_visible_and_selectable_without_expanding() {
         node.size().height > 40.0,
         "monitor event output stays visible"
     );
-    let mut catalog = selection::Catalog::builder();
+    let mut catalog = selection::Source::default();
     runtime.selection_item(&mut catalog, item, turn::Slot::Prose, false);
     assert!(
-        catalog.finish().retained_plain_bytes() > 0,
+        catalog.build(None).retained_plain_bytes() > 0,
         "visible event has selection geometry"
     );
 }
@@ -8814,10 +8793,10 @@ fn pointer_copy_across_visual_paragraph_and_code_chunks_adds_no_separators() {
                     iced::Font::MONOSPACE,
                     target,
                     None,
-                    Some(selectable_prose::Logical {
-                        identity: selection::logical_identity(&item, &[0]),
-                        start: 0,
-                    }),
+                    Some(selectable_prose::Logical::new(
+                        selection::logical_identity(&item, &[0]),
+                        0,
+                    )),
                     Some(cached.flow_cache.clone()),
                     Some(reader_source.clone()),
                 );
