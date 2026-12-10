@@ -79,15 +79,20 @@ pub(in crate::host) fn confirmed_conversation(
     path: &Path,
     accepted: &Accepted,
 ) -> (chat::Session, String) {
-    let root = path.parent().unwrap();
-    let project = root.join("project");
     let mut chat = session_of(host, accepted.agent.id);
     let confirmed = host.lock().unwrap().chats[&chat.id]
         .handle
         .confirmed_session_id()
         .expect("the fixture provider confirmed its conversation");
     chat.launch.session_id = Some(confirmed.clone());
-    // The history Claude saved, which a resume reads before it starts.
+    save_confirmed_claude_history(path, &confirmed, "Read the owned fixture");
+    (chat, confirmed)
+}
+
+/// Writes the conversation history Claude would have saved before exiting.
+pub(in crate::host) fn save_confirmed_claude_history(path: &Path, confirmed: &str, prompt: &str) {
+    let root = path.parent().unwrap();
+    let project = root.join("project");
     let sanitized: String = project
         .to_str()
         .unwrap()
@@ -101,11 +106,10 @@ pub(in crate::host) fn confirmed_conversation(
         format!(
             "{}\n",
             serde_json::json!({"type":"user","uuid":"u1","sessionId":confirmed,
-                "message":{"role":"user","content":"Read the owned fixture"}})
+                "message":{"role":"user","content":prompt}})
         ),
     )
     .unwrap();
-    (chat, confirmed)
 }
 
 /// Shows `chat` in pane `card` of a new channel of `project`.
