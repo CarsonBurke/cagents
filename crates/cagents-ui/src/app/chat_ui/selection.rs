@@ -1168,8 +1168,20 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 *bookmark.borrow_mut() = Bookmark::default();
             }
         }
-        if state.anchor.is_some() || std::mem::take(&mut state.reset) {
-            let mut read = Read::with_catalog(None, self.catalog().cloned());
+        let selecting = state.anchor.is_some();
+        if selecting || std::mem::take(&mut state.reset) {
+            // A reset with nothing selected, as on opening a chat or
+            // switching between a subagent and its parent, only clears what
+            // the mounted rows highlight and marks them managed. It needs no
+            // catalog, which for a long answer is its whole document (#7496).
+            let mut read = Read::with_catalog(
+                None,
+                if selecting {
+                    self.catalog().cloned()
+                } else {
+                    None
+                },
+            );
             self.content.as_widget_mut().operate(
                 &mut tree.children[0],
                 Layout::new(&node),
@@ -1180,7 +1192,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 .anchor
                 .zip(state.end)
                 .and_then(|(anchor, end)| read.ranges(anchor, end));
-            if ranges.is_none() && !self.catalog().is_some_and(|catalog| catalog.is_empty()) {
+            if ranges.is_none()
+                && (!selecting || !self.catalog().is_some_and(|catalog| catalog.is_empty()))
+            {
                 state.anchor = None;
                 state.end = None;
                 state.dragging = false;
@@ -1310,6 +1324,12 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 state.next_scroll = Some(*now + std::time::Duration::from_millis(16));
             }
         }
+        // Every press reaches this widget, wherever it lands. One the
+        // transcript cannot take, as on a subagent's tab or another pane,
+        // only clears its selection, which needs no catalog (#7496).
+        let takes_press = cursor.is_over(layout.bounds())
+            && cursor.is_over(*viewport)
+            && !shell.is_event_captured();
         if press || (state.dragging && (motion || release)) || command.is_some() {
             let mut read = Read::with_catalog(
                 if state.dragging && !press {
@@ -1317,7 +1337,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 } else {
                     cursor.position()
                 },
-                self.catalog().cloned(),
+                if press && !takes_press {
+                    None
+                } else {
+                    self.catalog().cloned()
+                },
             );
             read.host_clip = Some(visible);
             read.drag_pointer = (state.dragging && !press)
@@ -1330,10 +1354,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 &mut read,
             );
             if press {
-                state.focused = cursor.is_over(layout.bounds())
-                    && cursor.is_over(*viewport)
-                    && read.endpoint(true).is_some()
-                    && !shell.is_event_captured();
+                state.focused = takes_press && read.endpoint(true).is_some();
                 state.dragging = state.focused;
                 if state.focused {
                     let block = read.endpoint(true).unwrap();
@@ -1438,7 +1459,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                 .anchor
                 .zip(state.end)
                 .and_then(|(anchor, end)| read.ranges(anchor, end));
-            if ranges.is_none() && !self.catalog().is_some_and(|catalog| catalog.is_empty()) {
+            // A press the transcript did not take has already cleared all this.
+            if ranges.is_none()
+                && (press && !takes_press
+                    || !self.catalog().is_some_and(|catalog| catalog.is_empty()))
+            {
                 state.anchor = None;
                 state.end = None;
                 state.dragging = false;
@@ -2001,6 +2026,82 @@ pub(in crate::app) mod tests {
                 prefix.len()
             );
         }
+    }
+
+    /// The catalog of a long answer is its whole document, so the transcript
+    /// builds it only for a selection: not for showing the transcript, which
+    /// starts a fresh selection state on opening a chat and on each switch
+    /// between a subagent and its parent, and not for a press it cannot take,
+    /// as on a subagent's tab below it (#7496).
+    #[test]
+    fn only_selecting_text_catalogs_the_transcript() {
+        let renderer = crate::app::tests::headless_renderer();
+        let target = Target {
+            card: CardId::new(),
+            generation: 0,
+        };
+        let text = "a transcript to select from";
+        let identity = logical_identity("catalogued", &[0]);
+        let built = Rc::new(std::cell::Cell::new(0));
+        let content = scroll::transcript(
+            selectable_prose::logical_text(
+                vec![iced::widget::text::Span::new(text.to_owned())].into(),
+                14.0.into(),
+                iced::Font::MONOSPACE,
+                target,
+                None,
+                selectable_prose::Logical { identity, start: 0 },
+            ),
+            target,
+            None,
+            vec![],
+            true,
+            vec![],
+        );
+        let mut element = transcript_virtualized(
+            content,
+            target,
+            None,
+            {
+                let built = built.clone();
+                move || {
+                    built.set(built.get() + 1);
+                    let mut catalog = Catalog::builder();
+                    catalog.plain("catalogued", &[0], Arc::from(text));
+                    catalog.finish()
+                }
+            },
+            Default::default(),
+        );
+        let mut tree = Tree::new(&element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(300.0, 200.0));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        assert_eq!(built.get(), 0, "showing the transcript catalogs nothing");
+        let mut press = |point: Point| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+                Layout::new(&node),
+                mouse::Cursor::Available(point),
+                &renderer,
+                &mut ClipboardText::default(),
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(Size::new(300.0, 400.0)),
+            );
+            tree.state.downcast_ref::<State>().anchor
+        };
+        assert!(press(Point::new(20.0, 300.0)).is_none());
+        assert_eq!(
+            built.get(),
+            0,
+            "a press below the transcript catalogs nothing"
+        );
+        let anchor = press(Point::new(20.0, 8.0));
+        assert_eq!(built.get(), 1, "a press on its text catalogs it");
+        assert_eq!(anchor.map(|anchor| anchor.identity), Some(identity));
     }
 
     #[test]

@@ -7488,6 +7488,48 @@ impl Runtime {
         self.item_copy_text(part, &item.content)
     }
 
+    /// Show `selected`'s transcript, or the conversation's own with `None`,
+    /// in place of the one shown: what choosing a subagent tab changes in the
+    /// chat itself, apart from resuming history navigation.
+    fn select_subagent(&mut self, selected: Option<String>) {
+        self.find_navigation.cancel_all();
+        self.child_picker = None;
+        if selected != self.selected_subagent {
+            self.scroll_memory.cancel_history_wheel();
+            self.dismiss_image_viewer();
+            self.deferred_hold = false;
+            self.restore_find_disclosures();
+            self.find_matches.clear();
+            self.find_index = 0;
+            self.selected_subagent = selected;
+            self.row_owners.clear();
+            self.child_cache.clear();
+            self.child_cache_context = None;
+            // Selection is a presentation change, including when
+            // the current publication/Arc has not changed.
+            if self.visible.load(Ordering::Relaxed) {
+                let snapshot = self.snapshot.clone();
+                self.prepare_child_cache(&snapshot);
+            }
+            self.refresh_find();
+        }
+        // Paging toward a reader waiting in the main transcript's
+        // history waits while they read a subagent, and resumes
+        // once they are back there; paging at an edge they
+        // scrolled to does not.
+        if !matches!(
+            self.deferred_page,
+            Some(HistoryNavigation::Seek | HistoryNavigation::ContinueSeek)
+        ) {
+            self.deferred_page = None;
+        }
+        self.selection_document.get_mut().clear();
+        let snapshot = self.snapshot.clone();
+        self.prepare_transcript_cache(&snapshot);
+        self.refresh_find();
+        images::sync(self);
+    }
+
     fn prepare_child_cache(&mut self, snapshot: &Snapshot) {
         self.prepare_transcript_cache(snapshot);
     }
@@ -23389,42 +23431,7 @@ impl Cagents {
                             Task::none()
                         };
                     }
-                    runtime.find_navigation.cancel_all();
-                    runtime.child_picker = None;
-                    if selected != runtime.selected_subagent {
-                        runtime.scroll_memory.cancel_history_wheel();
-                        runtime.dismiss_image_viewer();
-                        runtime.deferred_hold = false;
-                        runtime.restore_find_disclosures();
-                        runtime.find_matches.clear();
-                        runtime.find_index = 0;
-                        runtime.selected_subagent = selected;
-                        runtime.row_owners.clear();
-                        runtime.child_cache.clear();
-                        runtime.child_cache_context = None;
-                        // Selection is a presentation change, including when
-                        // the current publication/Arc has not changed.
-                        if runtime.visible.load(Ordering::Relaxed) {
-                            let snapshot = runtime.snapshot.clone();
-                            runtime.prepare_child_cache(&snapshot);
-                        }
-                        runtime.refresh_find();
-                    }
-                    // Paging toward a reader waiting in the main transcript's
-                    // history waits while they read a subagent, and resumes
-                    // once they are back there; paging at an edge they
-                    // scrolled to does not.
-                    if !matches!(
-                        runtime.deferred_page,
-                        Some(HistoryNavigation::Seek | HistoryNavigation::ContinueSeek)
-                    ) {
-                        runtime.deferred_page = None;
-                    }
-                    runtime.selection_document.get_mut().clear();
-                    let snapshot = runtime.snapshot.clone();
-                    runtime.prepare_transcript_cache(&snapshot);
-                    runtime.refresh_find();
-                    images::sync(runtime);
+                    runtime.select_subagent(selected);
                     if runtime.selected_subagent.is_none() {
                         return self.resume_history_navigation(target);
                     }
