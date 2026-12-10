@@ -633,7 +633,8 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
         agent_execution::{Destination, HostedSession, Placement, Spec, Submit, Surface, Target},
         chat::{self, runtime::Handle as ChatHandle},
         host::chat::Record,
-        model::LaunchRecipe,
+        model::{CardId, CardKind, LaunchRecipe},
+        workspace_model::views::{Change, Pane, Scope},
     };
 
     let (temp, host, _repo, worktree) = fixture();
@@ -673,8 +674,8 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
             provider: Provider::Claude,
             account: None,
             target: Target {
-                repository: candidate.project,
-                directory: candidate.worktree,
+                repository: candidate.project.clone(),
+                directory: candidate.worktree.clone(),
                 placement: Some(Placement::Channel(channel)),
             },
             surface: Surface::Chat,
@@ -701,7 +702,7 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
             execution_instance: Uuid::new_v4(),
             console_recipe: None,
             paired_terminal: None,
-            session,
+            session: session.clone(),
             handle: ChatHandle::fixture_waiting_remote(),
             source_process: None,
             subscribers: Default::default(),
@@ -736,6 +737,49 @@ fn a_feedback_session_can_update_and_promote_only_its_candidate() {
     }
     send_as_agent(update(id)).unwrap();
     assert_eq!(show(&host, Request::Show { id }).title, "Revised candidate");
+
+    // A saved pane takes precedence over the placement of the managed agent.
+    // Legacy workspace data can still show the session in a worktree view.
+    let strip = Scope::Worktree {
+        repository: candidate.project,
+        path: candidate.worktree,
+    };
+    let pane = CardId::new();
+    let registry = agent_execution::registry(&host).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: strip.clone(),
+            panes: vec![Pane {
+                id: pane,
+                title: "Review session".into(),
+                user_title: None,
+                pending_terminal_start: false,
+                width_fraction: 1.0,
+                scope: None,
+                kind: CardKind::Chat(session),
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+    assert!(send_as_agent(promote(id)).is_err());
+    let mut registry = registry.lock().unwrap();
+    let expected_revision = registry.view_revision(&strip).unwrap();
+    registry
+        .apply(&ModelEdit::ChangeView {
+            expected_revision,
+            scope: strip,
+            operation: Uuid::new_v4(),
+            change: Change::Transfer {
+                id: pane,
+                destination: Scope::Channel(channel),
+                before: None,
+            },
+        })
+        .unwrap();
+    drop(registry);
+
     send_as_agent(promote(id)).unwrap();
     assert_eq!(
         show(&host, Request::Show { id }).state,

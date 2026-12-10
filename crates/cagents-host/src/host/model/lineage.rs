@@ -6,7 +6,7 @@ use super::{Registry, pane_chat_starts::ResumePane};
 use crate::{
     agent_execution::{Agent, HostedSession, Lineage, Origin},
     chat::Session,
-    model::TerminalId,
+    model::{ChannelId, TerminalId},
     terminal_ipc::PaneResumeOrigin,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -665,6 +665,39 @@ impl Registry {
         }
         Ok(channels)
     }
+
+    /// Current exact-session placement. Every pane must be in the channel
+    /// when a session has both a chat and a terminal representation.
+    pub(crate) fn session_is_in_channel(
+        &self,
+        session: TerminalId,
+        channel: ChannelId,
+    ) -> Result<bool, String> {
+        let snapshot = self.db.unchecked_transaction().map_err(|e| e.to_string())?;
+        let pane_in_channel: Option<bool> = snapshot
+            .prepare_cached(
+                "SELECT MIN(v.channel IS ?2) FROM panes p JOIN view_scopes v ON v.id=p.scope
+                 WHERE p.kind IN ('chat', 'terminal') AND p.resource=?1",
+            )
+            .and_then(|mut statement| {
+                statement.query_row(params![session.to_string(), channel.to_string()], |row| {
+                    row.get(0)
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        let belongs = match pane_in_channel {
+            Some(belongs) => belongs,
+            // A managed session has a placement before its pane is adopted.
+            // The exact session must own it, and the destination must exist.
+            None => {
+                super::execution::agent_for_session_in(&snapshot, session)?
+                    .is_some_and(|agent| agent.channel() == Some(channel))
+                    && super::channel_row(&snapshot, channel)?.is_some()
+            }
+        };
+        snapshot.commit().map_err(|e| e.to_string())?;
+        Ok(belongs)
+    }
 }
 
 fn exact_predecessors(
@@ -1120,6 +1153,7 @@ mod tests {
             registry.session_channels(&[session]).unwrap()[&session].id,
             first
         );
+        assert!(registry.session_is_in_channel(session, first).unwrap());
 
         // Move to a second channel, then close the pane there. A missing
         // pane must not erase the lineage's last channel.
@@ -1150,6 +1184,28 @@ mod tests {
             registry.session_channels(&[session]).unwrap()[&session].id,
             second
         );
+        assert!(!registry.session_is_in_channel(session, second).unwrap());
+
+        // A legacy worktree pane can coexist with an old channel in the
+        // session history. Only the current pane grants channel membership.
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Worktree {
+                    repository: repository.clone(),
+                    path: repository,
+                },
+                panes: vec![Pane {
+                    id: CardId::new(),
+                    ..pane
+                }],
+                closed: vec![],
+            })
+            .unwrap();
+        assert_eq!(
+            registry.session_channels(&[session]).unwrap()[&session].id,
+            second
+        );
+        assert!(!registry.session_is_in_channel(session, second).unwrap());
         registry
             .apply(&ModelEdit::DeleteChannel { id: second })
             .unwrap();

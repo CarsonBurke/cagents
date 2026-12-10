@@ -940,18 +940,7 @@ impl Actor {
         };
         let registry = agent_execution::registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-        let belongs = match registry.session_channels(&[session])?.get(&session) {
-            Some(home) => home.id == channel,
-            // A feedback agent has a placement before a window adopts its
-            // pane. A different session of its lineage cannot borrow it.
-            None => {
-                registry
-                    .agent_for_session(session)?
-                    .is_some_and(|agent| agent.channel() == Some(channel))
-                    && registry.channel(channel)?.is_some()
-            }
-        };
-        if belongs {
+        if registry.session_is_in_channel(session, channel)? {
             Ok(Some(channel))
         } else {
             Err(PARTICIPANT_REQUIRED.into())
