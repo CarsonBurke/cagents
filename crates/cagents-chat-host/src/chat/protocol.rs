@@ -48,7 +48,9 @@ pub enum TranscriptPrune {
 pub fn prune_saved_transcripts<G>(
     hosted: impl Fn() -> Option<(HostedTranscriptSessions, G)>,
 ) -> std::io::Result<TranscriptPrune> {
-    saved::retention::collect(hosted)
+    let transcripts = saved::retention::collect(hosted);
+    let outcomes = omp::saved_outcome::prune();
+    transcripts.and_then(|status| outcomes.map(|()| status))
 }
 
 /// The step that shows context a hook added for the model, whichever
@@ -740,6 +742,10 @@ pub trait Adapter: Send {
     fn stopped_claude_settings(&self) -> Option<claude::ResumeSettings> {
         None
     }
+
+    /// Maintain the saved receipt for a turn whose outcome the provider
+    /// could not confirm. An idle unknown outcome supplies its finish time.
+    fn maintain_turn_outcome(&mut self, _unknown: Option<u64>) {}
 
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.

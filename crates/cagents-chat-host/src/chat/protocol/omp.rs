@@ -18,6 +18,7 @@ use std::{
 };
 
 mod chunks;
+pub(super) mod saved_outcome;
 
 const MAX_IMAGE: u64 =
     chat::AttachmentRules::for_provider(crate::agent::Provider::Omp).max_image_bytes;
@@ -112,6 +113,7 @@ pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String
         spec,
         Box::new(Omp {
             expected_session: launch.session_id.clone(),
+            saved_outcome: saved_outcome::SavedOutcome::for_launch(launch),
             ..Omp::default()
         }),
     ))
@@ -175,6 +177,7 @@ struct Omp {
     history_recovery_deadline: Option<Instant>,
     history_messages: MessageOccurrences,
     messages: MessageKeys,
+    saved_outcome: Option<saved_outcome::SavedOutcome>,
     /// The failure that ended the latest exchange across history pages. A live
     /// turn invalidates the outer option so a late page cannot restore an older
     /// turn's error.
@@ -1462,6 +1465,9 @@ impl Omp {
             self.history_error = Some(None);
             self.history_opening = Some(None);
             self.history_messages = MessageOccurrences::default();
+            if let Some(saved) = &mut self.saved_outcome {
+                saved.begin_history();
+            }
         }
         let mut request = self.request("get_messages_page");
         request["limit"] = 100.into();
@@ -1482,6 +1488,9 @@ impl Omp {
         self.history_error = None;
         self.history_opening = None;
         self.history_messages = MessageOccurrences::default();
+        if let Some(saved) = &mut self.saved_outcome {
+            saved.clear_history();
+        }
     }
 
     fn retry_history(&mut self, page: HistoryPage, stale: bool, now: Instant) -> Step {
@@ -1933,8 +1942,27 @@ impl Omp {
         }
         Ok(step)
     }
+
+    fn fence_previous_outcome(&mut self) -> Result<(), String> {
+        if let Some(saved) = &mut self.saved_outcome {
+            saved
+                .prepare_prompt(self.session_id.as_deref())
+                .map_err(|error| {
+                    tracing::warn!(%error, "Cannot close the preceding Oh My Pi turn before sending");
+                    "Could not save the previous Oh My Pi turn state. Try sending again.".to_owned()
+                })?;
+        }
+        Ok(())
+    }
 }
+
 impl Adapter for Omp {
+    fn maintain_turn_outcome(&mut self, unknown: Option<u64>) {
+        if let Some(saved) = &mut self.saved_outcome {
+            saved.maintain(self.session_id.as_deref(), unknown, Instant::now());
+        }
+    }
+
     fn tracked_compaction(&mut self) -> Result<Step, String> {
         let step = self.command(Command::Compact)?;
         self.track_compaction = true;
@@ -2030,17 +2058,29 @@ impl Adapter for Omp {
     }
 
     fn metadata_wake(&self) -> Option<MetadataWake<'_>> {
-        let deadline = self.history_recovery_deadline?;
-        let at = self
-            .history_retry
+        let history = self.history_recovery_deadline.map(|deadline| {
+            self.history_retry
+                .as_ref()
+                .and_then(|retry| retry.probe_at)
+                .map_or(deadline, |probe| probe.min(deadline))
+        });
+        let outcome = self
+            .saved_outcome
             .as_ref()
-            .and_then(|retry| retry.probe_at)
-            .map_or(deadline, |probe| probe.min(deadline));
-        Some(MetadataWake::retry(at))
+            .and_then(|saved| saved.retry_at());
+        history
+            .into_iter()
+            .chain(outcome)
+            .min()
+            .map(MetadataWake::retry)
     }
 
     fn refresh_metadata(&mut self) -> Option<Step> {
-        self.history_wake(Instant::now())
+        let now = Instant::now();
+        if let Some(saved) = &mut self.saved_outcome {
+            saved.retry(self.session_id.as_deref(), now);
+        }
+        self.history_wake(now)
     }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
@@ -2117,6 +2157,7 @@ impl Adapter for Omp {
                 }
                 request["message"]=message.into(); if !images.is_empty(){request["images"]=images.into();}
                 for attachment in &attachments { crate::chat::attachment_assets::retain(attachment)?; }
+                self.fence_previous_outcome()?;
                 if mode == PromptMode::Send {
                     let id = text(&request, "id").to_owned();
                     self.direct_prompt = Some(DirectPrompt {
@@ -2173,6 +2214,7 @@ impl Adapter for Omp {
                 else if action!="submit" {return Err("Unknown OMP interaction response.".into());}
                 else if request.fields.is_empty() {json!({"type":"extension_ui_response","id":request_id,"confirmed":true})}
                 else {json!({"type":"extension_ui_response","id":request_id,"value":answer_value(&answers)})};
+                self.fence_previous_outcome()?;
                 self.requests.remove(&request_id); step.writes.push(response); step.events.push(Event::RequestResolved{id:request_id});
             }
             Command::SetModel{model,reasoning} => {
@@ -2199,6 +2241,7 @@ impl Adapter for Omp {
             Command::DismissPermissionDenial { tool_use_id } => step.events.push(Event::PermissionDenialDismissed { tool_use_id }),
             Command::RefreshPermissions | Command::UpdatePermissionSettings { .. } => return Err("Permission rule settings are available for Claude sessions".into()),
             Command::Slash{command} => {
+                self.fence_previous_outcome()?;
                 let mut request = self.request("prompt");
                 request["message"] = command.into();
                 self.track_interactive_prompt(&request);
@@ -2518,6 +2561,9 @@ impl Adapter for Omp {
                             self.legacy_pause = false;
                             self.ready = false;
                             self.clear_history();
+                            if let Some(saved) = &mut self.saved_outcome {
+                                saved.switch_session();
+                            }
                             self.messages = MessageKeys::default();
                             self.loop_end = None;
                             self.stop_requested = false;
@@ -2805,6 +2851,9 @@ impl Adapter for Omp {
                         let cursor = &data["nextCursor"];
                         if messages.is_none() || !(cursor.is_string() || cursor.is_null()) {
                             self.history_opening = None;
+                            if let Some(saved) = &mut self.saved_outcome {
+                                saved.clear_history();
+                            }
                         }
                         for message in messages.into_iter().flatten() {
                             // A later prompt starts a new exchange, so an
@@ -2815,6 +2864,9 @@ impl Adapter for Omp {
                                 *error = assistant_error_reason(message).map(str::to_owned);
                             }
                             let key = self.messages.saved(message, &mut self.history_messages);
+                            if let Some(saved) = &mut self.saved_outcome {
+                                saved.history_item(message, &key);
+                            }
                             let items = self.message_items(message, &key);
                             if let Some(opening) = &mut self.history_opening {
                                 for item in &items {
@@ -2837,6 +2889,13 @@ impl Adapter for Omp {
                                 step.events.push(Event::OpeningHistoryComplete);
                             }
                             let error = self.history_error.take().flatten();
+                            if let (Some(saved), Some(session)) =
+                                (&mut self.saved_outcome, &self.session_id)
+                                && let Some(finished_at) =
+                                    saved.finish_history(session, !self.activity.is_busy())
+                            {
+                                step.events.push(Event::UnknownTurnRestored { finished_at });
+                            }
                             if !self.activity.is_busy()
                                 && let Some(message) = error
                             {
@@ -2903,6 +2962,11 @@ impl Adapter for Omp {
                 }
                 let message = &frame["message"];
                 let key = self.messages.live(kind, message);
+                if (kind == "message_end" || text(message, "role") == "user")
+                    && let Some(saved) = &mut self.saved_outcome
+                {
+                    saved.live_item(message, &key);
+                }
                 step.events.extend(
                     self.message_items(message, &key)
                         .into_iter()
@@ -3026,6 +3090,9 @@ impl Adapter for Omp {
                     self.history_error = None;
                 }
                 if started {
+                    if let Some(saved) = &mut self.saved_outcome {
+                        saved.start(self.session_id.as_deref());
+                    }
                     self.observe_direct_prompt(DirectEvidence::Started);
                     TurnBoundary::Started.publish(&mut step.events);
                     TurnBoundary::StartConfirmed.publish(&mut step.events);
@@ -3214,6 +3281,11 @@ impl Adapter for Omp {
             )
         {
             RunActivity::Scope.publish(run, &mut step.events);
+        }
+        if step.events.contains(&Event::TurnSettled)
+            && let Some(saved) = &mut self.saved_outcome
+        {
+            saved.settle();
         }
         Ok(step)
     }
@@ -9685,6 +9757,106 @@ mod tests {
         adapter
             .receive(state_reply(&acknowledged.writes[0], &session))
             .unwrap()
+    }
+
+    #[test]
+    fn an_unknown_turn_is_restored_only_for_the_same_saved_omp_exchange() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+        const SESSION: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let root = directory.path().join("outcomes");
+        let mut old = Omp {
+            ready: true,
+            started: true,
+            session_id: Some(SESSION.into()),
+            saved_outcome: Some(saved_outcome::SavedOutcome::new(root.clone(), false)),
+            ..Omp::default()
+        };
+        let prompt = json!({"role":"user","timestamp":5,"content":"Inspect the repository"});
+        let reply = json!({"role":"assistant","timestamp":6,"content":[{"type":"text","text":"Partial work"}]});
+        let mut live = HistoryHarness::default();
+        live.apply_step(
+            old.receive(json!({"type":"message_start","message":prompt}))
+                .unwrap(),
+        );
+        live.apply_step(old.receive(json!({"type":"agent_start"})).unwrap());
+        live.apply_step(
+            old.receive(json!({"type":"message_end","message":reply}))
+                .unwrap(),
+        );
+        live.apply_step(stop_legacy_pause(&mut old));
+        assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
+        old.receive(json!({"type":"message_start","message":{
+            "role":"user","timestamp":7,"content":"A later prompt before its start"
+        }}))
+        .unwrap();
+        old.maintain_turn_outcome(Some(42));
+        drop(old);
+
+        let reopen = |messages: Vec<Value>| {
+            let mut adapter = Omp {
+                expected_session: Some(SESSION.into()),
+                saved_outcome: Some(saved_outcome::SavedOutcome::new(root.clone(), true)),
+                ..Omp::default()
+            };
+            let mut live = HistoryHarness::default();
+            let state = adapter.request("get_state");
+            let attached = adapter.receive(state_reply(&state, SESSION)).unwrap();
+            let page = write(&attached, "get_messages_page");
+            live.apply_step(attached);
+            live.apply_step(adapter.receive(json!({"type":"response","command":"get_messages_page",
+                "id":page["id"],"success":true,"data":{"messages":messages,"nextCursor":null}
+            })).unwrap());
+            (adapter, live)
+        };
+        let mut edited = reply.clone();
+        edited["content"][0]["text"] = "Later work".into();
+        let (mut mismatched, mismatch) = reopen(vec![prompt.clone(), edited]);
+        assert_eq!(mismatch.finished_at, None);
+        assert_ne!(mismatch.detail, chat::TURN_OUTCOME_UNKNOWN);
+        let (mut reopened, restored) = reopen(vec![prompt.clone(), reply.clone()]);
+        assert_eq!(restored.finished_at, Some(42));
+        assert_eq!(restored.detail, chat::TURN_OUTCOME_UNKNOWN);
+        assert!(
+            restored.completions.is_empty(),
+            "restoring history must not notify again"
+        );
+
+        let active_receipt = crate::instance::owned_lock(
+            &root.join(format!("{SESSION}.json")),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        let refusal = reopened
+            .command(Command::Prompt {
+                text: "A later prompt".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            })
+            .unwrap_err();
+        assert!(refusal.contains("Could not save the previous Oh My Pi turn state"));
+        drop(active_receipt);
+
+        // Previously another conversation could hold this shared lock while
+        // the start queued an unlink that died with the actor. Returning via
+        // /tree makes the old projected exchange match again.
+        let _other_conversation = crate::instance::owned_lock(
+            &directory.path().join("receipts.lock"),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        mismatched.receive(json!({"type":"agent_start"})).unwrap();
+        drop(mismatched);
+        let (_, after_mismatch_start) = reopen(vec![prompt.clone(), reply.clone()]);
+        assert_eq!(after_mismatch_start.finished_at, None);
+
+        reopened.receive(json!({"type":"agent_start"})).unwrap();
+        // A stop before this turn contributed an exchange cannot end the
+        // older prompt again, even when the provider reports no outcome.
+        stop_legacy_pause(&mut reopened);
+        reopened.maintain_turn_outcome(Some(43));
+        let (_, after_new_start) = reopen(vec![prompt, reply]);
+        assert_eq!(after_new_start.finished_at, None);
     }
 
     #[test]

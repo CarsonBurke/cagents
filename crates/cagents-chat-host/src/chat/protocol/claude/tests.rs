@@ -17141,6 +17141,64 @@ fn a_stopped_turn_stays_interrupted_once_claude_goes_idle() {
     assert_eq!(last_status(&idle), Some((false, chat::TURN_INTERRUPTED)));
 }
 
+#[test]
+fn an_idle_interrupt_keeps_the_last_finished_turn() {
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    let mut snapshot = chat::Snapshot::default();
+    let mut project = |step: Step| {
+        crate::chat::runtime::project_events_for_test(&mut snapshot, step.events);
+    };
+    project(
+        adapter
+            .command(Command::Prompt {
+                text: "Finish this".into(),
+                attachments: Vec::new(),
+                mode: PromptMode::Send,
+            })
+            .unwrap(),
+    );
+    project(
+        adapter
+            .receive(json!({"type":"result","uuid":"done","subtype":"success","is_error":false}))
+            .unwrap(),
+    );
+    assert_eq!(
+        snapshot.turn_outcome,
+        Some(crate::notifications::Kind::Succeeded)
+    );
+    snapshot.finished_at = Some(42);
+    let generation = snapshot.turn_generation;
+
+    let stop = adapter.command(Command::Interrupt).unwrap();
+    let request = stop.writes[0]["request_id"].as_str().unwrap().to_owned();
+    for step in [
+        stop,
+        adapter
+            .receive(reply(&request, json!({"still_queued":[]})))
+            .unwrap(),
+        adapter
+            .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
+            .unwrap(),
+    ] {
+        assert!(!step.events.iter().any(|event| matches!(
+            event,
+            Event::TurnStarted | Event::TurnSettled | Event::TurnFinished { .. }
+        )));
+        crate::chat::runtime::project_events_for_test(&mut snapshot, step.events);
+        assert_eq!(snapshot.finished_at, Some(42));
+        assert_eq!(snapshot.turn_generation, generation);
+        assert_eq!(
+            snapshot.turn_outcome,
+            Some(crate::notifications::Kind::Succeeded)
+        );
+        assert_ne!(snapshot.detail, chat::TURN_INTERRUPTED);
+        assert_ne!(snapshot.detail, chat::TURN_OUTCOME_UNKNOWN);
+    }
+}
+
 /// The stopped outcome belongs to that turn only: the next one goes idle as
 /// any finished turn does.
 #[test]
