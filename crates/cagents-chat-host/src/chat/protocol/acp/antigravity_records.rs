@@ -46,6 +46,7 @@ impl saved::Fact for PermissionRecord {
     const KIND: &'static str = "antigravity-permission-modes";
     const LABEL: &'static str = "Antigravity permission mode";
     const MAX_BYTES: u64 = 256;
+    const MUTABLE: bool = true;
 
     fn validate_scope(scope: &str) -> Result<(), String> {
         validate_scope(scope)
