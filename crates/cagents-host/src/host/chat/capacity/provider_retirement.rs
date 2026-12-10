@@ -194,6 +194,7 @@ impl Completion {
 
 struct Retirement {
     candidate: Candidate,
+    interactive: bool,
     _fence: Reservation,
 }
 
@@ -206,33 +207,51 @@ impl Retirement {
         observed_idle_at: u64,
     ) -> Option<Self> {
         let id = candidate.id;
-        // Only a managed agent has prompt admission that reopens a stopped
-        // provider. Fence that admission before rechecking idle and custody.
-        let agent = registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .agent_for_session(id)
-            .ok()??;
+        let (agent, pane) = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let agent = registry.agent_for_session(id).ok()?;
+            let pane = if agent.is_none() {
+                Some(registry.chat_pane_descriptor(id).ok()??)
+            } else {
+                None
+            };
+            (agent, pane)
+        };
         if candidate.provider == Provider::Codex {
-            let Some(crate::agent_execution::HostedSession::Chat(source)) = &agent.session else {
-                return None;
+            let source = match agent.as_ref().and_then(|agent| agent.session.as_ref()) {
+                Some(crate::agent_execution::HostedSession::Chat(source)) => source,
+                _ => pane.as_ref()?,
             };
             if super::super::require_reproducible_codex_account(source, &candidate.handle).is_err()
             {
                 return None;
             }
         }
-        let gate = agent_execution::start_gate(host, agent.id);
-        let _starts = gate.try_lock().ok()?;
+        // A managed prompt can start without a window. Fence that path as
+        // well as the composer admission shared by all panes.
+        let agent = agent.map(|agent| agent.id);
+        let gate = agent.map(|agent| agent_execution::start_gate(host, agent));
+        let _starts = gate.as_ref().map(|gate| gate.try_lock()).transpose().ok()?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let waiting = registry.pending_message_lineages().ok()?;
-        if owes_nothing(&registry, id, &waiting) != Ok(Some(agent.id)) {
+        let lineage = registry
+            .session_lineage(id)
+            .ok()?
+            .unwrap_or(crate::agent_execution::Lineage(id));
+        if owes_nothing(&registry, id, &waiting) != Ok(agent)
+            || (pane.is_some()
+                && (registry.chat_pane_descriptor(id).ok()? != pane
+                    || registry.lineage_agent(lineage).ok()?.is_some()))
+        {
             return None;
         }
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&id)?;
         if !serving(&state)
             || !record.handle.same_attachment(&candidate.handle)
+            || pane
+                .as_ref()
+                .is_some_and(|pane| *pane != record.current_session())
             || !idle_candidate(&state, id, record).is_some_and(|current| {
                 current.instance == candidate.instance
                     && current.generation == candidate.generation
@@ -248,13 +267,14 @@ impl Retirement {
             .insert(id, Arc::new(Completion::default()));
         Some(Self {
             candidate,
+            interactive: pane.is_some(),
             _fence: fence,
         })
     }
 
     fn close(&self, host: &SharedHost) -> bool {
         let id = self.candidate.id;
-        let detached = if self.candidate.provider == Provider::Codex {
+        let detached = if self.interactive || self.candidate.provider == Provider::Codex {
             crate::daemon::owned_children::DetachedWork::Spare
         } else {
             agent_execution::detached_work_on_close(host, id)
@@ -306,6 +326,164 @@ mod tests {
         assert_eq!(deadline(finished, Some(600_000)), 600_000);
         assert_eq!(deadline(finished, Some(60_000)), finished);
         assert_eq!(deadline(finished, None), finished + 30 * 60 * 1000);
+    }
+
+    #[test]
+    fn an_ordinary_saved_pane_parks_and_queued_work_can_reopen_it() {
+        use crate::{
+            model::{CardId, CardKind},
+            terminal_ipc::PaneChatStart,
+            workspace_model::{
+                ModelEdit,
+                views::{Change, Pane, Scope},
+            },
+        };
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let client = 17;
+        {
+            let mut state = host.lock().unwrap();
+            state.register_client(client);
+            state.chat_deliveries = Some(Arc::new(chat::runtime::Deliveries::in_memory().unwrap()));
+        }
+        let Destination::New(spec) = request.destination else {
+            unreachable!();
+        };
+        let draft = chat::fresh_session(
+            Provider::Claude,
+            TerminalId::new(),
+            spec.target.directory.clone(),
+            &crate::account::Account::system(Provider::Claude),
+        )
+        .unwrap();
+        let card = CardId::new();
+        let scope = Scope::Worktree {
+            repository: spec.target.repository,
+            path: spec.target.directory,
+        };
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut store = registry.lock().unwrap();
+        store
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: vec![Pane {
+                    id: card,
+                    title: "Ordinary pane".into(),
+                    user_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 0.5,
+                    kind: CardKind::Chat(draft.clone()),
+                    scope: None,
+                }],
+                closed: vec![],
+            })
+            .unwrap();
+        let identity = store.model().unwrap().identity;
+        drop(store);
+        let call = |request| crate::host::chat::process(&host, client, request);
+        let ServerResponse::ChatAttached { session, .. } = call(ClientRequest::ChatStartInPane {
+            pane: PaneChatStart {
+                registry: identity,
+                card,
+                source: draft.clone(),
+                allow_local: false,
+            },
+            session: Session {
+                id: TerminalId::new(),
+                ..draft
+            },
+            execution_environment: Default::default(),
+        })
+        .unwrap() else {
+            panic!("first Send did not start its pane");
+        };
+        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        agent_execution::tests::eventually(
+            || handle.is_ready(),
+            "first provider did not become ready",
+        );
+        let send = |id, text: &str| {
+            call(ClientRequest::ChatDeliver {
+                chat_id: id,
+                command: chat::Command::Prompt {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                },
+                delivery: chat::DeliveryKey::new_v4(),
+            })
+        };
+        send(session.id, "Review the ordinary pane").unwrap();
+        agent_execution::tests::eventually(
+            || handle.finished_at().is_some() && handle.confirmed_session_id().is_some(),
+            "first turn did not finish",
+        );
+        let source = host.lock().unwrap().chats[&session.id].current_session();
+        let view = registry
+            .lock()
+            .unwrap()
+            .view_snapshot(&scope)
+            .unwrap()
+            .0
+            .unwrap();
+        let before = view.panes[0].clone();
+        let mut pane = before.clone();
+        pane.kind = CardKind::Chat(source.clone());
+        crate::host::workspace::edit(
+            &host,
+            client,
+            ModelEdit::ChangeView {
+                scope,
+                expected_revision: view.revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update { before, pane },
+            },
+        )
+        .unwrap();
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .agent_for_session(source.id)
+                .unwrap()
+                .is_none()
+        );
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "the persisted ordinary pane's provider did not park",
+        );
+        let (successor, replacement) = agent_execution::reopen_parked(&host, source.id, &handle)
+            .unwrap()
+            .expect("queued work must be able to reopen the ordinary pane");
+        assert_eq!(replacement.confirmed_session_id(), source.launch.session_id);
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .chat_pane_descriptor(successor)
+                .unwrap()
+                .is_some()
+        );
+        let reopened = host.lock().unwrap().chats[&successor].current_session();
+        call(ClientRequest::ChatAttach { session: reopened }).unwrap();
+        send(successor, "Continue the ordinary pane").unwrap();
+        agent_execution::tests::eventually(
+            || replacement.finished_at().is_some(),
+            "the resumed pane did not finish the follow-up",
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
+            "prompt\nprompt\n",
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
     #[cfg(target_os = "linux")]
