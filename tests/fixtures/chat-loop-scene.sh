@@ -29,6 +29,14 @@
 # hides the looping one: loop-sidebar shows the looping channel's row, and
 # loop-sidebar-tooltip its mark's tooltip.
 #
+# With the argument `worktrees`, the scene instead leaves two such chats
+# outside every channel, where the checkout rows show them: a CronCreate job
+# in a linked worktree, `ci`, and a ScheduleWakeup loop in the project's own
+# checkout. Shots: worktree-loop-sidebar (the checkout's row and the folded
+# Worktrees row), worktree-loop-checkout-tooltip, worktree-loop-expanded (the
+# linked worktree's row), worktree-loop-tooltip, and worktree-loop-project
+# (the folded project's header).
+#
 # A state that does not appear is logged and the scene goes on, so a missing
 # state is visible in the log and the shot.
 set -u
@@ -92,8 +100,65 @@ next_ten() { echo $((($(date +%s) / 600 + 1) * 600 * 1000 + 16600)); }
 
 frames() { cat >"$config/fixture-frames.jsonl"; }
 reply() { printf '%s\n' "$1" >"$config/fixture-reply.md"; }
+# Hovers the end of the row whose accessible name matches $1, where its
+# status sits, and shoots the tooltip as $2.
+hover_end() {
+    local at
+    at=$("$ne" drive observe 2>/dev/null |
+        sed -nE "s/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+) +$1.*$/\1 \2 \3 \4/p" |
+        tail -1 | awk '{printf "%d,%d", $1 + $3 - 16, $2 + $4 / 2}')
+    if [ -z "$at" ]; then
+        log "not found: $1"
+        return 1
+    fi
+    "$ne" drive hover "$at" >/dev/null 2>&1
+    sleep 2
+    "$ne" shot "$2" >/dev/null && log "shot $2" || log "shot failed: $2"
+}
 
 mkdir -p "$config"
+
+if [ "${1:-}" = worktrees ]; then
+    # Made before the project opens, so its first read lists the worktree.
+    [ -e "$fixture/project-ci" ] ||
+        git -C "$fixture/project" worktree add --quiet -b ci "$fixture/project-ci" ||
+        log "worktree add failed"
+    frames <<EOF
+{"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"CronCreate","input":{"cron":"*/10 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
+{"type":"user","uuid":"loop-cron-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cron_@TURN@","content":"Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days."}]},"tool_use_result":{"id":"4cdd16d5","humanSchedule":"Every 10 minutes","recurring":true,"durable":false,"nextFireAt":$(next_ten)}}
+EOF
+    reply "I'll check the CI run every 10 minutes and fix what fails."
+    printf '%s\n' 1 >"$config/fixture-first-turn-seconds"
+    "$ne" cli project open "$fixture/project" >/dev/null 2>&1 || log "project open failed"
+    sleep 2
+    "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+        --worktree "$fixture/project-ci" --prompt 'Check CI every 10 minutes and fix what fails.' \
+        >/dev/null || log "spawn in the worktree failed"
+    # Each turn reads the frames as it starts, so the next chat waits for
+    # its own until this one has answered.
+    sleep 15
+    frames <<EOF
+{"type":"assistant","uuid":"loop-wake-@TURN@","message":{"id":"loop-wake-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_wake_@TURN@","name":"ScheduleWakeup","input":{"delaySeconds":1200,"reason":"waiting for the release build","prompt":"<<autonomous-loop-dynamic>>"}}]}}
+{"type":"user","uuid":"loop-wake-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_wake_@TURN@","content":"Wakeup scheduled."}]},"tool_use_result":{"scheduledFor":$(($(ms) + 1200 * 1000)),"clampedDelaySeconds":1200,"wasClamped":false}}
+EOF
+    reply "I'll look at the release build again in 20 minutes."
+    "$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+        --worktree "$fixture/project" --prompt 'Keep an eye on the release build.' \
+        >/dev/null || log "spawn in the checkout failed"
+    sleep 15
+    rm -f "$config/fixture-frames.jsonl"
+    # Both turns have ended: nothing is working, and before the change
+    # nothing says either chat will run again.
+    wait_for 'Open worktree main' 20
+    shot worktree-loop-sidebar
+    hover_end 'Open worktree main' worktree-loop-checkout-tooltip
+    press 'Expand Worktrees'
+    shot worktree-loop-expanded
+    hover_end 'Open worktree ci' worktree-loop-tooltip
+    press 'Collapse project project'
+    shot worktree-loop-project
+    exit 0
+fi
 frames <<EOF
 {"type":"assistant","uuid":"loop-cron-@TURN@","message":{"id":"loop-cron-@TURN@","role":"assistant","content":[{"type":"tool_use","id":"toolu_cron_@TURN@","name":"CronCreate","input":{"cron":"*/10 * * * *","prompt":"Check the CI run for main and fix what fails.","recurring":true}}]}}
 {"type":"user","uuid":"loop-cron-result-@TURN@","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_cron_@TURN@","content":"Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to disk, dies when Claude exits). Auto-expires after 7 days."}]},"tool_use_result":{"id":"4cdd16d5","humanSchedule":"Every 10 minutes","recurring":true,"durable":false,"nextFireAt":$(next_ten)}}

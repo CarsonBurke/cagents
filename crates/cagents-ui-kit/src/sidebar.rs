@@ -4228,6 +4228,13 @@ pub struct SidebarState {
     /// Counts changes to [`Self::card_schedules`], so a caller can tell
     /// whether any changed without comparing them.
     schedules_revision: u64,
+    /// What each row outside the channels says its idle chats will run by
+    /// themselves, as the application words it from
+    /// [`Self::scheduled_rows`]. A row reads it with one lookup.
+    row_schedules: BTreeMap<ScheduledRow, Arc<str>>,
+    /// Counts changes to [`Self::row_schedules`], which the navigation list
+    /// compares instead of the map.
+    row_schedules_revision: u64,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -4770,6 +4777,10 @@ impl SidebarState {
             unread: self.has_agent_update(project, worktree),
             activity: self.worktree_row_activity(project, worktree),
             has_panes: self.worktree_has_panes(project, worktree),
+            scheduled: self
+                .row_schedules
+                .get(&ScheduledRow::Worktree(project, worktree))
+                .cloned(),
         }
     }
 
@@ -5116,6 +5127,106 @@ impl SidebarState {
             .is_some_and(|entry| entry.activity.state == crate::agent::ActivityState::Idle)
             .then(|| self.card_schedules.get(&card))
             .flatten()
+    }
+
+    /// The schedules of the idle chats each row outside the channels speaks
+    /// for: a chat's worktree or checkout row, the folded Worktrees row over
+    /// a linked worktree's, its pane's own row, and its project's header,
+    /// which also speaks for its channels' chats. A chat is placed where its
+    /// activity shows: its recorded checkout, or else the one its agent
+    /// reported from, or else the one the workspace files its pane under.
+    pub fn scheduled_rows(
+        &self,
+        durable: &crate::model::WorkspaceState,
+        projects: &[SidebarProject],
+    ) -> BTreeMap<ScheduledRow, Vec<&crate::chat::Schedule>> {
+        let mut rows = BTreeMap::<_, Vec<_>>::new();
+        for &card in self.card_schedules.keys() {
+            let Some(schedule) = self.card_schedule(card) else {
+                continue;
+            };
+            // Only a chat's connection reports a schedule, so one left from
+            // a chat since handed to a terminal is stale.
+            if !durable.cards.iter().any(|open| {
+                open.id == card
+                    && open.existence.is_open()
+                    && matches!(open.kind, crate::model::CardKind::Chat(_))
+            }) {
+                continue;
+            }
+            let channels = durable
+                .channels
+                .iter()
+                .filter(|channel| channel.cards.contains(&card))
+                .map(|channel| channel.project_id)
+                .collect::<BTreeSet<_>>();
+            // A channel's chat shows on the channel's row, which words its
+            // own schedule; no worktree row shows it.
+            if !channels.is_empty() {
+                for project in channels {
+                    rows.entry(ScheduledRow::Project(project))
+                        .or_default()
+                        .push(schedule);
+                }
+                continue;
+            }
+            let placed = match durable.card_scopes.get(&card) {
+                Some(scope) => {
+                    let mut owners = projects.iter().flat_map(|project| {
+                        attention_roots(project)
+                            .filter(|(_, root)| *root == scope.as_path())
+                            .map(|(worktree, _)| (project.id, worktree))
+                    });
+                    // A path two rows share places nothing, as in the fold.
+                    owners.next().filter(|_| owners.next().is_none())
+                }
+                None => self
+                    .attention_owner(card)
+                    .or_else(|| self.pane_checkouts.get(&card).copied()),
+            };
+            let Some((project, worktree)) = placed else {
+                continue;
+            };
+            let Some(entity) = projects.iter().find(|entity| entity.id == project) else {
+                continue;
+            };
+            if let Some(row) = entity.worktrees.iter().find(|row| row.id == worktree) {
+                rows.entry(ScheduledRow::Worktree(project, worktree))
+                    .or_default()
+                    .push(schedule);
+                if !entity.is_primary_worktree(&row.path) {
+                    rows.entry(ScheduledRow::Worktrees(project))
+                        .or_default()
+                        .push(schedule);
+                }
+            }
+            rows.entry(ScheduledRow::Project(project))
+                .or_default()
+                .push(schedule);
+            if let Some(row) = self.attention_card_row(card) {
+                rows.entry(ScheduledRow::Card(row))
+                    .or_default()
+                    .push(schedule);
+            }
+        }
+        rows
+    }
+
+    /// Replaces what each row says of its scheduled chats, worded from
+    /// [`Self::scheduled_rows`]. Returns whether any row's changed.
+    pub fn set_row_schedules(&mut self, schedules: BTreeMap<ScheduledRow, Arc<str>>) -> bool {
+        if self.row_schedules == schedules {
+            return false;
+        }
+        self.row_schedules = schedules;
+        self.row_schedules_revision += 1;
+        true
+    }
+
+    /// What `row`'s idle chats will run by themselves, if anything, as its
+    /// tooltip names it after "Scheduled: ".
+    pub fn row_schedule(&self, row: ScheduledRow) -> Option<&str> {
+        self.row_schedules.get(&row).map(AsRef::as_ref)
     }
 
     /// Replaces explicit unacknowledged Failed journal news. This never
@@ -6886,6 +6997,7 @@ struct NavigationSnapshot {
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     worktrees_with_panes: BTreeSet<(ProjectId, WorktreeId)>,
+    row_schedules_revision: u64,
 }
 
 impl NavigationSnapshot {
@@ -6922,6 +7034,7 @@ impl NavigationSnapshot {
             && self.worktree_attention == *state.worktree_attention_map()
             && self.agent_activity == state.agent_activity
             && self.worktrees_with_panes == state.worktrees_with_panes
+            && self.row_schedules_revision == state.row_schedules_revision
     }
 
     fn capture(model: &SidebarModel, state: &SidebarState) -> Self {
@@ -6955,6 +7068,7 @@ impl NavigationSnapshot {
             worktree_attention: state.worktree_attention_map().clone(),
             agent_activity: state.agent_activity.clone(),
             worktrees_with_panes: state.worktrees_with_panes.clone(),
+            row_schedules_revision: state.row_schedules_revision,
         }
     }
 }
@@ -8516,6 +8630,7 @@ fn project_identity_row(
     modal_open: bool,
     compact: bool,
     query: &str,
+    scheduled: Option<&str>,
     activity: Option<crate::agent::ActivityState>,
 ) -> Element<'static, SidebarAction> {
     let chrome = &project.chrome;
@@ -8533,6 +8648,10 @@ fn project_identity_row(
         }
         Some(crate::agent::ActivityState::Working) => name.push_str(", agent working"),
         _ => {}
+    }
+    if let Some(scheduled) = scheduled {
+        name.push_str(", ");
+        name.push_str(&scheduled_line(scheduled));
     }
     let control = grid
         .control(
@@ -9054,7 +9173,11 @@ fn worktree_group_row(
     } else {
         state.grouped_attention(project)
     };
-    let name = format!(
+    // Folded, the row speaks for the linked worktrees' rows, loop marks too.
+    let scheduled = (!expanded)
+        .then(|| state.row_schedule(ScheduledRow::Worktrees(project.id)))
+        .flatten();
+    let mut name = format!(
         "{} Worktrees ({count}){}",
         if expanded { "Collapse" } else { "Expand" },
         if attention.state().is_some() {
@@ -9063,6 +9186,10 @@ fn worktree_group_row(
             String::new()
         }
     );
+    if let Some(scheduled) = scheduled {
+        name.push_str(", ");
+        name.push_str(&scheduled_line(scheduled));
+    }
     let grid = RowGrid::child(compact);
     let glyph: Element<'static, SidebarAction> = if expanded {
         Icon::ChevronDown
@@ -9074,7 +9201,10 @@ fn worktree_group_row(
     .size(CHILD_ROW_ICON_SIZE)
     .into();
     let content = if compact {
-        grid.rail(glyph, rail::Badges::attention(attention))
+        grid.rail(
+            glyph,
+            rail::Badges::attention(attention).scheduled(scheduled.is_some()),
+        )
     } else {
         let label = widget::row::with_children(vec![
             design::body("Worktrees").into(),
@@ -9084,11 +9214,13 @@ fn worktree_group_row(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        let status = attention_indicator(attention).map(|indicator| {
-            widget::container(indicator)
-                .id(entity_id("worktrees.attention", project.id))
-                .into()
-        });
+        let status = attention_indicator(attention)
+            .or_else(|| scheduled.map(|scheduled| scheduled_status(scheduled).element))
+            .map(|indicator| {
+                widget::container(indicator)
+                    .id(entity_id("worktrees.attention", project.id))
+                    .into()
+            });
         grid.content(glyph, Some(label.into()), status)
     };
     let control = grid
@@ -9283,12 +9415,22 @@ fn project_view<'a>(
     } else {
         AttentionSummary::default()
     };
+    // A folded header speaks for every row under it, loop marks too.
+    let scheduled = (!expanded)
+        .then(|| {
+            project
+                .state
+                .row_schedule(ScheduledRow::Project(project_id))
+        })
+        .flatten()
+        .filter(|_| header_attention.state().is_none());
     let project_identity = project_identity_row(
         entity,
         selection == Some(SidebarSelection::Project(project_id)),
         modal_open,
         false,
         &project.state.query,
+        scheduled,
         if project.state.worktree_display(project_id) == crate::settings::SidebarWorktrees::Hidden
             || project.state.filter == SidebarFilter::Attention
             || (expanded && entity.kind == ProjectKind::Folder)
@@ -9356,7 +9498,9 @@ fn project_view<'a>(
             Default::default(),
         ));
     }
-    if let Some(indicator) = attention_indicator(header_attention) {
+    if let Some(indicator) = attention_indicator(header_attention)
+        .or_else(|| scheduled.map(|scheduled| scheduled_status(scheduled).element))
+    {
         identity = identity.push(indicator);
     }
     let header = project_header_row(
@@ -9544,6 +9688,7 @@ fn compact_project_identity(
     modal_open: bool,
     state: &SidebarState,
     badge: Option<AttentionSummary>,
+    scheduled: Option<&str>,
 ) -> Element<'static, SidebarAction> {
     let (initials, color) = project_identity(&project.name);
     let chip = rail::project_chip(project.avatar.as_ref(), initials, color, false);
@@ -9606,14 +9751,23 @@ fn compact_project_identity(
         tip.push('\n');
         tip.push_str(&news);
     }
+    if let Some(scheduled) = scheduled {
+        let line = scheduled_line(scheduled);
+        description.push('\n');
+        description.push_str(&line);
+        tip.push('\n');
+        tip.push_str(&line);
+    }
     let grid = RowGrid::project(true);
     let control = grid
         .control(
             grid.rail(
                 chip,
-                badge.map_or_else(rail::Badges::default, |summary| {
-                    rail::Badges::attention(state.shown_attention(summary))
-                }),
+                badge
+                    .map_or_else(rail::Badges::default, |summary| {
+                        rail::Badges::attention(state.shown_attention(summary))
+                    })
+                    .scheduled(scheduled.is_some()),
             ),
             selected,
         )
@@ -9742,7 +9896,18 @@ fn compact_project<'a>(
         None
     };
     let header = context_controls_with_display(
-        compact_project_identity(entity, selected, modal_open, project.state, badge),
+        compact_project_identity(
+            entity,
+            selected,
+            modal_open,
+            project.state,
+            badge,
+            // A chip with nothing under it speaks for every row it folds.
+            members
+                .is_empty()
+                .then(|| project.state.row_schedule(ScheduledRow::Project(entity.id)))
+                .flatten(),
+        ),
         entity.id,
         None,
         modal_open,
@@ -9875,17 +10040,33 @@ impl Listing {
     }
 }
 
+/// A row outside the channels that says its idle chats will run again by
+/// themselves; see [`SidebarState::scheduled_rows`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScheduledRow {
+    /// A worktree's row, or a checkout's.
+    Worktree(ProjectId, WorktreeId),
+    /// The folded Worktrees row, which speaks for the linked worktrees' rows.
+    Worktrees(ProjectId),
+    /// A folded project's header, which speaks for every row under it.
+    Project(ProjectId),
+    /// A pane's own row.
+    Card(CardId),
+}
+
 /// Everything a worktree row draws about the agents and panes in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct WorktreeRowState {
     attention: AttentionSummary,
     unread: bool,
     activity: Option<crate::agent::ActivityState>,
     has_panes: bool,
+    /// What its idle chats will run by themselves; see [`ScheduledRow`].
+    scheduled: Option<Arc<str>>,
 }
 
 impl WorktreeRowState {
-    fn ink(self) -> RowInk {
+    fn ink(&self) -> RowInk {
         RowInk::of(self.has_panes, self.unread)
     }
 }
@@ -10073,6 +10254,21 @@ fn channel_status(
         })
 }
 
+/// The one live indicator a worktree or checkout row shows in its reserved
+/// slot. Every attention state outranks the loop mark, which asks nothing of
+/// the user; without it a looping chat's row reads as finished between runs.
+fn worktree_status(row_state: &WorktreeRowState) -> Option<RowStatus<SidebarAction>> {
+    attention_status(row_state.attention)
+        .or_else(|| {
+            attention_status(AttentionSummary::card(
+                row_state.activity,
+                row_state.unread,
+                false,
+            ))
+        })
+        .or_else(|| row_state.scheduled.as_deref().map(scheduled_status))
+}
+
 /// What a row's tooltip and accessible name say of its chats the provider
 /// will run again by themselves, as the chat's own footer mark names it.
 fn scheduled_line(scheduled: &str) -> String {
@@ -10246,11 +10442,12 @@ fn deletion_failed_badge(reason: &str) -> Element<'static, SidebarAction> {
 fn rail_deletion_badges(
     deletion: Option<&RowDeletion>,
     attention: AttentionSummary,
+    scheduled: bool,
 ) -> rail::Badges {
     match deletion {
         Some(RowDeletion::Deleting) => rail::Badges::busy(),
         Some(RowDeletion::Failed { .. }) => rail::Badges::warning(),
-        None => rail::Badges::attention(attention),
+        None => rail::Badges::attention(attention).scheduled(scheduled),
     }
 }
 
@@ -10382,7 +10579,10 @@ fn channel_view(
     });
     let mut indicator_width = 0.0;
     let mut content = if compact {
-        grid.rail(glyph, rail_deletion_badges(deletion, attention))
+        grid.rail(
+            glyph,
+            rail_deletion_badges(deletion, attention, channel.scheduled.is_some()),
+        )
     } else {
         let label = search_label(
             &channel.title,
@@ -10545,13 +10745,18 @@ fn card_view(
     let checkout = card.checkout(project);
     let glyph = child_glyph(card.icon(), GlyphTone::Ink(ink), compact);
     let shown = state.shown_attention(card.attention);
+    let scheduled = state.row_schedule(ScheduledRow::Card(card.id));
     let content = if compact {
-        grid.rail(glyph, rail::Badges::attention(shown))
+        grid.rail(
+            glyph,
+            rail::Badges::attention(shown).scheduled(scheduled.is_some()),
+        )
     } else {
         grid.content(
             glyph,
             Some(titled_label(&card.title, checkout, &state.query, ink)),
-            attention_indicator(shown),
+            attention_indicator(shown)
+                .or_else(|| scheduled.map(|scheduled| scheduled_status(scheduled).element)),
         )
     };
     let place = checkout.map_or_else(String::new, |checkout| format!(" in {checkout}"));
@@ -10561,8 +10766,11 @@ fn card_view(
     } else {
         format!(", {news}")
     };
+    let schedule = scheduled.map_or_else(String::new, |scheduled| {
+        format!(", {}", scheduled_line(scheduled))
+    });
     let name = format!(
-        "Open pane {}{place}{news}{}",
+        "Open pane {}{place}{news}{schedule}{}",
         card.title,
         listing.accessible_suffix()
     );
@@ -10574,6 +10782,10 @@ fn card_view(
     if !news.is_empty() {
         tip.push('\n');
         tip.push_str(&news);
+    }
+    if let Some(scheduled) = scheduled {
+        tip.push('\n');
+        tip.push_str(&scheduled_line(scheduled));
     }
     let control = grid
         .control(content, state.follows_card(card))
@@ -10964,9 +11176,11 @@ fn worktree_accessible_name(
         unread,
         activity,
         has_panes,
-    }: WorktreeRowState,
+        scheduled,
+    }: &WorktreeRowState,
 ) -> Cow<'static, str> {
-    let mut name: Cow<'static, str> = Cow::Owned(if has_panes {
+    let (attention, unread, activity) = (*attention, *unread, *activity);
+    let mut name: Cow<'static, str> = Cow::Owned(if *has_panes {
         worktree.chrome.accessible_name.to_string()
     } else {
         worktree.chrome.paneless_accessible_name.to_string()
@@ -10995,6 +11209,10 @@ fn worktree_accessible_name(
             name.to_mut().push_str(agent_wait_name(state));
         }
         _ => {}
+    }
+    if let Some(scheduled) = scheduled {
+        name.to_mut().push_str(", ");
+        name.to_mut().push_str(&scheduled_line(scheduled));
     }
     name
 }
@@ -11049,6 +11267,7 @@ fn worktree_view(
         activity,
         ..
     } = row_state;
+    let scheduled = row_state.scheduled.as_deref();
     let chrome = &worktree.chrome;
     // A merged pull request's worktree has served its purpose, so hovering
     // it offers to delete it.
@@ -11076,7 +11295,10 @@ fn worktree_view(
         } else {
             row_glyph(WorkspaceGlyph::Worktree(worktree), ink, rail::CHILD_GLYPH)
         };
-        grid.rail(glyph, rail_deletion_badges(deletion, attention))
+        grid.rail(
+            glyph,
+            rail_deletion_badges(deletion, attention, scheduled.is_some()),
+        )
     } else {
         let label = search_label(
             &chrome.label,
@@ -11087,9 +11309,7 @@ fn worktree_view(
         );
         let (indicator, width) = match deletion {
             Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
-            _ => RowStatus::split(attention_status(row_state.attention).or_else(|| {
-                attention_status(AttentionSummary::card(activity, agent_update, false))
-            })),
+            _ => RowStatus::split(worktree_status(&row_state)),
         };
         status_width = width;
         let glyph = if deleting {
@@ -11184,7 +11404,7 @@ fn worktree_view(
         .control(content, selected)
         .id(chrome.open_id.clone())
         .name(with_deletion_name(
-            worktree_accessible_name(worktree, row_state),
+            worktree_accessible_name(worktree, &row_state),
             "worktree",
             &chrome.label,
             deletion,
@@ -11194,8 +11414,11 @@ fn worktree_view(
             inert,
         ));
     let action: Element<'static, SidebarAction> = action.into();
-    let action =
-        crate::interaction::tooltip(action, rail_tooltip(&chrome.tooltip, deletion, compact));
+    let tooltip = match scheduled {
+        Some(scheduled) => Cow::Owned(format!("{}\n{}", chrome.tooltip, scheduled_line(scheduled))),
+        None => Cow::Borrowed(chrome.tooltip.as_ref()),
+    };
+    let action = crate::interaction::tooltip(action, rail_tooltip(&tooltip, deletion, compact));
     let action = if quick_delete {
         row_quick_delete(
             action,

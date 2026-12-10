@@ -3609,6 +3609,25 @@ impl Cagents {
             }
         }
         self.work_ui.place_sessions(places);
+        // The rows outside the channels say the same of the chats they show:
+        // a worktree's or checkout's, a pane's, and a folded header's.
+        let mut row_schedules = BTreeMap::new();
+        for (row, schedules) in self
+            .sidebar_state
+            .scheduled_rows(&self.durable, &self.sidebar_model.projects)
+        {
+            if let Some(at) = schedules
+                .iter()
+                .filter_map(|schedule| super::chat_ui::schedule_changes_at(schedule, now))
+                .min()
+            {
+                schedule_changes_at = Some(schedule_changes_at.map_or(at, |known| known.min(at)));
+            }
+            if let Some(headline) = super::chat_ui::schedule_row_headline(schedules, now) {
+                row_schedules.insert(row, Arc::from(headline));
+            }
+        }
+        self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.schedule_changes_at = schedule_changes_at;
         if changed_rows.is_empty() && row_counts.is_empty() {
             return;
