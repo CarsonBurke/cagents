@@ -374,7 +374,7 @@ impl Cagents {
                 let retry = checkout.retry.as_ref()?;
                 Some(sidebar::UnavailableProject {
                     name: checkout.model.as_ref().map_or_else(
-                        || crate::workspace_model::repository_display_name(repository),
+                        || crate::workspace_model::repository_display_name(repository, None),
                         |project| project.name.clone(),
                     ),
                     repository: repository.to_path_buf(),

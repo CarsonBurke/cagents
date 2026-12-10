@@ -459,6 +459,17 @@ pub struct Navigation {
     pub repository: PathBuf,
     pub worktrees: Vec<NavigationWorktree>,
 }
+impl Navigation {
+    /// A primary checkout that differs from the location implied by the key.
+    /// The first row can stand for unresolved metadata, or a bare repository.
+    pub fn separate_primary_checkout(&self) -> Option<&std::path::Path> {
+        self.worktrees.first().and_then(|row| {
+            (!row.bare
+                && !crate::workspace_model::main_checkout_location(&self.repository, &row.path))
+            .then_some(row.path.as_path())
+        })
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NavigationWorktree {
     pub path: PathBuf,
@@ -861,24 +872,11 @@ fn navigation(directory: PathBuf, kind: crate::model::ProjectKind) -> Result<Nav
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
     let mut worktrees = parse_navigation(&output.stdout)?;
-    if let Some(primary) = worktrees.first_mut().filter(|row| !row.bare) {
-        // Git can list the metadata directory (or its parent if named
-        // .git) first. The selected checkout can identify the real root
-        // even without core.worktree, provided its private Git directory is
-        // the common one. A linked checkout cannot supply that answer.
-        let verified_root = |from: &std::path::Path| {
-            let root = git.invocation_worktree(from, &cancellation).ok()?;
-            let root = root.canonicalize().ok()?;
-            let directories = crate::project_location::git_directories(&root)?;
-            (directories.private == repository && directories.common == repository).then_some(root)
-        };
-        if let Some(root) = verified_root(&directory).or_else(|| {
-            (directory != repository)
-                .then(|| verified_root(&repository))
-                .flatten()
-        }) {
-            primary.path = root;
-        }
+    if let Some(primary) = worktrees.first_mut().filter(|row| !row.bare)
+        && let Some(root) =
+            crate::project_location::primary_git_checkout(&directory, &repository, &cancellation)
+    {
+        primary.path = root;
     }
     Ok(Navigation {
         repository,
@@ -2279,17 +2277,21 @@ mod tests {
                 panic!("expected navigation reply");
             };
             assert_eq!(result.repository, metadata);
-            result.worktrees
+            let name = crate::workspace_model::repository_display_name(
+                &result.repository,
+                result.separate_primary_checkout(),
+            );
+            (result.worktrees, name)
         };
-        assert_eq!(read(&nested), expected);
+        assert_eq!(read(&nested), (expected.clone(), "checkout".into()));
         // A metadata key alone has no backlink, and a linked invocation
         // cannot identify the primary. Preserve both Git records in that case.
-        assert_eq!(read(&metadata), raw);
-        assert_eq!(read(&linked), raw);
+        assert_eq!(read(&metadata), (raw.clone(), "metadata".into()));
+        assert_eq!(read(&linked), (raw, "metadata".into()));
 
         git_output(&main, &["config", "core.worktree", "../checkout"]);
-        assert_eq!(read(&metadata), expected);
-        assert_eq!(read(&linked), expected);
+        assert_eq!(read(&metadata), (expected.clone(), "checkout".into()));
+        assert_eq!(read(&linked), (expected, "checkout".into()));
     }
 
     #[test]

@@ -66,7 +66,7 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    fn publish_loaded_workspace_project(&mut self, project: ProjectId) {
+    pub(super) fn publish_loaded_workspace_project(&mut self, project: ProjectId) {
         if !self.workspace_write_held() {
             self.project_ui
                 .held_repository_publications
@@ -277,7 +277,7 @@ impl Cagents {
         }
         let mut task = Task::none();
         match result {
-            Ok(loaded) => 'loaded: {
+            Ok(mut loaded) => 'loaded: {
                 let repository = &loaded.project.repository;
                 if open_cards
                     && self
@@ -293,7 +293,27 @@ impl Cagents {
                     self.repository_generations.remove(&project_id);
                     return ControlFlow::Break(Task::none());
                 }
-                self.forget_shared_checkout(&loaded.project.repository);
+                self.forget_shared_checkout(repository);
+                if !loaded.name_from_checkout {
+                    // A read from a linked worktree can lack a backlink to a
+                    // separate primary. Keep the name already learned for it.
+                    let learned = self
+                        .workspace_model
+                        .project(repository)
+                        .map(|project| &project.name)
+                        .into_iter()
+                        .chain(
+                            self.sidebar_model
+                                .projects
+                                .iter()
+                                .filter(|project| project.repository == *repository)
+                                .map(|project| &project.name),
+                        )
+                        .find(|name| **name != loaded.project.name);
+                    if let Some(name) = learned {
+                        loaded.project.name.clone_from(name);
+                    }
+                }
                 let pr_request = if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,
@@ -362,6 +382,19 @@ impl Cagents {
                         // the row it landed on no longer holds.
                         existing.unreachable = None;
                         existing.reloading = false;
+                        if loaded.name_from_checkout
+                            && existing.repository == loaded.project.repository
+                            && existing.name != loaded.project.name
+                        {
+                            existing.set_name(loaded.project.name.clone());
+                            if let Some(session) = &self.session {
+                                session.save_project(ProjectState {
+                                    id: existing.id,
+                                    kind: existing.kind,
+                                    ..loaded.project.clone()
+                                });
+                            }
+                        }
                         &loaded.worktrees[..]
                     };
                     for (record, status) in listed {
@@ -645,6 +678,73 @@ impl Cagents {
 mod tests {
     use super::*;
     use crate::workspace_model::ModelEdit;
+
+    #[test]
+    fn local_separate_git_directory_uses_the_primary_checkout_name() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let primary = root.join("primary");
+        let metadata = root.join("metadata");
+        let linked = root.join("linked");
+        let git = |directory: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(directory)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(
+            &root,
+            &[
+                "init",
+                "--template=",
+                "--separate-git-dir",
+                "metadata",
+                "primary",
+            ],
+        );
+        git(&primary, &["commit", "--allow-empty", "-m", "initial"]);
+        git(&primary, &["worktree", "add", "--detach", "../linked"]);
+        let nested = primary.join("src");
+        std::fs::create_dir(&nested).unwrap();
+
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let settle = |app: &mut Cagents, path: &Path, id, generation, open_cards| {
+            let loaded =
+                load_repository_checkout(path, Some(id), &CancellationToken::new()).unwrap();
+            assert_eq!(loaded.project.repository, metadata);
+            app.repository_generations.insert(id, generation);
+            drop(app.update(Message::RepositoryLoaded {
+                open_cards,
+                project_id: id,
+                generation,
+                result: Ok(Box::new(loaded)),
+            }));
+        };
+        settle(&mut app, &linked, project, 1, false);
+        assert_eq!(app.sidebar_model.project(project).unwrap().name, "metadata");
+        settle(&mut app, &nested, ProjectId::new(), 2, true);
+        assert_eq!(app.sidebar_model.projects.len(), 1);
+        assert_eq!(app.sidebar_model.project(project).unwrap().name, "primary");
+        settle(&mut app, &linked, project, 3, false);
+        assert_eq!(app.sidebar_model.project(project).unwrap().name, "primary");
+
+        git(&primary, &["config", "core.worktree", "../primary"]);
+        let reopened = load_repository_checkout(&linked, None, &CancellationToken::new()).unwrap();
+        assert_eq!(reopened.project.name, "primary");
+    }
 
     #[test]
     fn a_repository_load_publishes_once_after_workspace_reopening() {

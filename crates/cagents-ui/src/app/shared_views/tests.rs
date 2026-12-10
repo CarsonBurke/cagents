@@ -2818,6 +2818,7 @@ fn repository_loads_project_only_their_affected_views() {
             app.workspace_model.views.push(View::empty(scope));
         }
         loaded.push(LoadedRepository {
+            name_from_checkout: true,
             project: ProjectState {
                 kind: Default::default(),
                 id,

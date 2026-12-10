@@ -1464,24 +1464,15 @@ impl Cagents {
                 return Task::none();
             }
         };
-        let primary = navigation.worktrees.first();
-        project.device_primary = primary.map(|row| row.path.clone());
-        // Git can report the common directory or its parent (for `.git`)
-        // when it cannot locate the main checkout. Keep any name we learned
-        // earlier until the device returns a different checkout location.
-        let name = primary
-            .filter(|row| {
-                project.kind == ProjectKind::Git
-                    && !row.bare
-                    && !crate::workspace_model::main_checkout_location(
-                        &project.repository,
-                        &row.path,
-                    )
+        project.device_primary = navigation.worktrees.first().map(|row| row.path.clone());
+        // An unresolved read must leave a previously learned name in place.
+        let name = navigation
+            .separate_primary_checkout()
+            .filter(|_| project.kind == ProjectKind::Git)
+            .map(|primary| {
+                crate::workspace_model::repository_display_name(&project.repository, Some(primary))
             })
-            .and_then(|row| row.path.file_name())
-            .map(std::ffi::OsStr::to_string_lossy)
-            .filter(|name| name != &project.name)
-            .map(std::borrow::Cow::into_owned);
+            .filter(|name| name != &project.name);
         let records = navigation
             .worktrees
             .into_iter()
@@ -1527,9 +1518,6 @@ impl Cagents {
             .collect();
         project.unreachable = None;
         let asked = std::mem::take(&mut project.reloading);
-        // Publish only a name this read just learned: local windows still
-        // name the project after its metadata folder, and republishing on
-        // every read would keep the two rewriting the shared name.
         if let Some(name) = name {
             project.set_name(name);
             if let Some(session) = &self.session {
@@ -1548,12 +1536,7 @@ impl Cagents {
                     .project(&project.repository)
                     .is_none_or(|held| held.name != project.name)
             {
-                let edit = crate::workspace_model::ModelEdit::OpenProject {
-                    repository: project.repository.clone(),
-                    name: project.name.clone(),
-                    kind: project.kind,
-                };
-                self.publish_model_edit(edit);
+                self.publish_loaded_workspace_project(project_id);
             }
         }
         self.device_ui.disconnected.remove(&project_id);
@@ -3169,7 +3152,10 @@ impl Cagents {
                     Ok(Reply::Project { path, key, kind }) => {
                         // A name learned from the device's checkout listing
                         // outlives the metadata folder's name the key yields.
-                        let fallback = project_name(&key, &path, kind);
+                        let fallback = crate::workspace_model::repository_display_name(
+                            &key,
+                            (kind == ProjectKind::Folder).then_some(key.as_path()),
+                        );
                         let name = self
                             .sidebar_model
                             .projects
@@ -4704,21 +4690,6 @@ const WORKTREE_BRANCH_ID: &str = "device.worktree.branch";
 /// The focus identity of the field naming the directory the dialog lists.
 pub(super) const DIRECTORY_ID: &str = "device.directory";
 const CHOOSER_FOLDER_ID: &str = "device.project-chooser.folder";
-
-/// The name a project opened on a device gets: its checkout's folder, not a
-/// subfolder the user happened to pick inside it.
-fn project_name(key: &Path, path: &Path, kind: ProjectKind) -> String {
-    let named = match kind {
-        ProjectKind::Folder => key,
-        _ => crate::workspace_model::primary_checkout(key),
-    };
-    named
-        .file_name()
-        .or_else(|| path.file_name())
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
-}
 
 impl Cagents {
     /// Open repository in a device window: a folder chooser on the device,
@@ -6483,11 +6454,20 @@ mod tests {
             assert_eq!(app.sidebar_model.project(id).unwrap().name, "git-metadata");
             assert!(requests.try_recv().is_err());
 
+            let held = key.ends_with("/.git");
+            if held {
+                app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
+            }
             drop(app.device_project_loaded(id, 2, Ok(navigation(main))));
             let project = app.sidebar_model.project(id).unwrap();
             assert_eq!(project.name, "primary");
             assert_eq!(project.repository, repository);
             assert!(project.is_primary_worktree(main));
+            if held {
+                assert!(requests.try_recv().is_err());
+                app.set_workspace_reopening(None);
+                drop(app.resume_workspace_project_writes());
+            }
             assert_eq!(
                 requests.try_recv().unwrap(),
                 ModelEdit::OpenProject {
@@ -10590,8 +10570,8 @@ mod tests {
         let request = requests.try_recv_request().unwrap();
         assert!(matches!(
             &request.edit,
-            crate::workspace_model::ModelEdit::OpenProject { repository, .. }
-                if repository == Path::new("/srv/device-only/demo/.git")
+            crate::workspace_model::ModelEdit::OpenProject { repository, name, .. }
+                if repository == Path::new("/srv/device-only/demo/.git") && name == "demo"
         ));
         assert!(request.reopen.is_none());
         assert!(app.device_ui.open && app.device_ui.choosing && app.device_ui.busy);
@@ -10599,14 +10579,6 @@ mod tests {
         assert!(!app.device_ui.open);
         assert!(!app.device_ui.choosing);
         assert!(!app.device_ui.busy);
-        assert_eq!(
-            project_name(
-                &key,
-                Path::new("/srv/device-only/demo/src"),
-                ProjectKind::Git
-            ),
-            "demo"
-        );
         // The chooser is gone, so another dialog can own the window by the
         // time the device lists its checkouts.
         app.resume_ui.open = true;

@@ -1879,6 +1879,7 @@ mod tests {
             project_id: project,
             generation: 1,
             result: Ok(Box::new(LoadedRepository {
+                name_from_checkout: true,
                 project: ProjectState {
                     id: project,
                     generation: 0,

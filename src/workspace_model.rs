@@ -1182,38 +1182,19 @@ fn gitdir_line(file: &Path) -> Option<PathBuf> {
     (!path.is_empty()).then(|| file.parent().unwrap_or(file).join(path))
 }
 
-/// The name a repository key presents when no window has supplied one.
-///
-/// The key and the name deliberately come from different places. The key is the
-/// common Git directory, because that is the one form every window and the CLI
-/// resolve to identically; its own last component is `.git`, which names
-/// nothing. The name is the checkout that directory belongs to, which is what
-/// the sidebar shows and what a user typed to get here - the same derivation
-/// `load_repository` uses for a project it opened itself.
-///
-/// A bare repository has no checkout, and its key ends in the repository's own
-/// name rather than `.git`, so that component is the name. Taking the parent
-/// there would name the directory the repository happens to sit in.
-///
-/// Either way this is only a fallback: `OpenProject` is an upsert that updates
-/// the name, so a window opening the same repository replaces a CLI-supplied
-/// name with the one it derived itself.
-pub fn repository_display_name(repository: &Path) -> String {
-    primary_checkout(repository)
+/// Name a project from a verified checkout when available. The common Git
+/// directory is a stable identity, but may be stored outside the checkout.
+pub fn repository_display_name(repository: &Path, checkout: Option<&Path>) -> String {
+    let location = checkout.unwrap_or_else(|| primary_checkout(repository));
+    location
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| repository.display().to_string())
+        .unwrap_or_else(|| location.display().to_string())
 }
 
-/// The primary checkout of the project keyed by `repository`, the directory a
-/// person opened and recognizes: the directory holding a Git checkout's own
-/// `.git`, and otherwise the key itself, which is a folder project's own
-/// directory. A repository whose Git directory is elsewhere, such as a
-/// submodule's, is named by that directory, since only Git can say where its
-/// checkout is. A bare repository has no checkout, so its key is the folder.
-///
-/// This is how a project is shown wherever a person reads its location; the
-/// key itself is identity, not a label.
+/// The conventional location implied by a project key: the parent of an
+/// in-checkout `.git` directory, or the key itself. This is a lexical fallback
+/// that also works for missing checkouts and paths on another device.
 pub fn primary_checkout(repository: &Path) -> &Path {
     match repository.parent() {
         Some(parent) if repository.file_name().is_some_and(|name| name == ".git") => parent,
