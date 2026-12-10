@@ -599,6 +599,11 @@ pub(super) struct ProbeLock {
 }
 
 impl ProbeLock {
+    #[cfg(feature = "host")]
+    pub(super) fn has_home(&self) -> bool {
+        self.home.is_some()
+    }
+
     /// Record admission before launching, under the lock shared by all readers.
     /// A timed-out reader still spends its attempt, including across windows.
     pub(super) fn admit_routing_read(&self, now: u64) -> io::Result<bool> {
@@ -1236,10 +1241,30 @@ impl Cache {
         &self,
         name: &str,
     ) -> io::Result<Option<crate::instance::OwnedLock>> {
+        self.probe_lock_with(name, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    /// Foreground readers hold a shared intent while waiting for the home.
+    /// A background reader checks for intent without holding this lock.
+    pub(super) fn routing_intent(
+        &self,
+        key: &str,
+        operation: i32,
+    ) -> io::Result<Option<crate::instance::OwnedLock>> {
+        use sha2::{Digest, Sha256};
+
+        self.probe_lock_with(&format!("routing-{:x}", Sha256::digest(key)), operation)
+    }
+
+    fn probe_lock_with(
+        &self,
+        name: &str,
+        operation: i32,
+    ) -> io::Result<Option<crate::instance::OwnedLock>> {
         crate::secure_file::prepare_private_directory(&self.directory)?;
         match crate::instance::owned_lock(
             &self.directory.join(format!("account-probe.{name}.lock")),
-            libc::LOCK_EX | libc::LOCK_NB,
+            operation,
         ) {
             Ok(lock) => Ok(Some(lock)),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),

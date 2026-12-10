@@ -69,7 +69,7 @@ pub(super) async fn probe_antigravity(
     let home = if scoped {
         home
     } else {
-        home.canonicalize().unwrap_or(home)
+        tokio::fs::canonicalize(&home).await.unwrap_or(home)
     };
     let original_sign_in = {
         let home = home.clone();

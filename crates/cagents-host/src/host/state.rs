@@ -3124,6 +3124,20 @@ impl HostState {
         if let Some(held) = super::fixture_startup_recovery::held() {
             return held.state();
         }
+        self.startup_ownership_state()
+    }
+
+    /// A snapshot for background admission. The development fixture reads
+    /// its marker separately, outside the control gate and host lock.
+    pub(super) fn startup_ready_from_state(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.publishing_startup {
+            return false;
+        }
+        self.startup_ownership_state() == StartupState::Ready
+    }
+
+    fn startup_ownership_state(&self) -> StartupState {
         #[cfg(target_os = "macos")]
         if let Some(update) = &self.parked_update {
             return StartupState::Restoring {

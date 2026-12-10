@@ -1924,9 +1924,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     };
 
+    let mut account_refresh = None;
     if !recovery_only {
-        if let Err(error) = account_refresh::start(&host) {
-            tracing::warn!(%error, "automatic account routing usage will not refresh in the background");
+        match account_refresh::start(&host) {
+            Ok(refresh) => account_refresh = refresh,
+            Err(error) => {
+                tracing::warn!(%error, "automatic account routing usage will not refresh in the background");
+            }
         }
         // The first daemon of a boot, if the person opted in, resumes what
         // an earlier boot ran beside the accept loop.
@@ -2052,6 +2056,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .is_shutting_down();
+        if exit_requested {
+            drop(account_refresh.take());
+        }
         #[cfg(target_os = "linux")]
         if start_reopened_services && !workspace_reopening(&host) && !exit_requested {
             start_reopened_services = false;
@@ -2263,6 +2270,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     }
 
+    drop(account_refresh.take());
     #[cfg(target_os = "linux")]
     drop(workspace_retry.take());
     tracing::info!("cagents daemon is shutting down");
