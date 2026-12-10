@@ -231,6 +231,17 @@ fn prune(directory: &Path, kept: usize) {
     }
 }
 
+/// What the card says of a saved copy that couldn't be read: why, where
+/// that is the page's own, and otherwise only that it couldn't be read.
+fn readable(reason: &str) -> String {
+    let reason = reason.trim_end_matches('.');
+    if reason.starts_with("The page's") {
+        reason.to_owned()
+    } else {
+        "The page's saved copy couldn't be read".to_owned()
+    }
+}
+
 /// Why a page wasn't drawn.
 #[derive(Debug)]
 enum Failure {
@@ -307,7 +318,14 @@ impl Service {
         }
         let page = cagents::artifact::store_directory()
             .ok_or_else(|| "This account has no data directory".to_owned())
-            .and_then(|store| cagents::artifact::kept::page(&store, id));
+            .and_then(|store| cagents::artifact::kept::page(&store, id))
+            .map_err(|reason| {
+                tracing::warn!(
+                    reason,
+                    "a page's saved copy couldn't be read for its preview"
+                );
+                readable(&reason)
+            });
         let outcome = match page {
             Ok(kept) => self.draw(&kept.bytes, view),
             Err(reason) => Err(Failure::Page(reason)),
@@ -595,6 +613,18 @@ mod tests {
             ..view(false)
         };
         assert_ne!(light, cache_name(id, wider));
+    }
+
+    #[test]
+    fn a_card_says_why_a_saved_copy_couldn_t_be_read_without_storage_details() {
+        assert_eq!(
+            readable("The page's saved copy changed after it was shown."),
+            "The page's saved copy changed after it was shown"
+        );
+        assert_eq!(
+            readable("Artifact storage: No such file or directory (os error 2)"),
+            "The page's saved copy couldn't be read"
+        );
     }
 
     #[test]

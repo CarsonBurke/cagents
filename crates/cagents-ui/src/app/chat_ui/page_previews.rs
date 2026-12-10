@@ -225,7 +225,10 @@ impl PagePreviews {
     }
 
     /// Gives back the pixels of the least recently seen previews beyond
-    /// [`READY`].
+    /// [`READY`]. A preview given back keeps its room and is decoded again
+    /// the next time its card comes near the viewport, rather than at once:
+    /// were more than [`READY`] cards in view, each would give back the
+    /// next.
     fn trim(&mut self) {
         let mut ready: Vec<(u64, Key)> = self
             .entries
@@ -240,12 +243,21 @@ impl PagePreviews {
         }
         ready.sort_unstable();
         for (_, key) in &ready[..ready.len() - READY] {
-            if let Some(entry) = self.entries.get_mut(key)
-                && let State::Ready { size, .. } = entry.state
-            {
-                entry.state = State::Unseen { size: Some(size) };
-                entry.sight += 1;
+            if let Some(entry) = self.entries.get_mut(key) {
+                release(entry);
             }
+        }
+    }
+
+    /// Gives back every preview's pixels, while the conversation is hidden.
+    /// Its cards ask again once they are seen.
+    fn release_all(&mut self) {
+        let mut released = false;
+        for entry in self.entries.values_mut() {
+            released |= release(entry);
+        }
+        if released {
+            self.version += 1;
         }
     }
 
@@ -258,12 +270,12 @@ impl PagePreviews {
                 .and_then(|entry| entry.state.size())
         };
         let Some(entry) = self.entries.get(&key) else {
-            return (unseen(None, other(), 0), 0);
+            return (unseen(None, other()), 0);
         };
         let shown = match &entry.state {
             State::Ready { handle, .. } => Shown::Ready(handle.clone()),
             State::Unseen { size } | State::Loading { size } | State::Waiting { size } => {
-                unseen(*size, other(), entry.later)
+                unseen(*size, other())
             }
             State::Unavailable => Shown::Nothing,
             State::Failed(reason) => Shown::Failed(reason.clone()),
@@ -272,14 +284,25 @@ impl PagePreviews {
     }
 }
 
+/// Gives back `entry`'s pixels, keeping its room, if it has any.
+fn release(entry: &mut Entry) -> bool {
+    let State::Ready { size, .. } = entry.state else {
+        return false;
+    };
+    entry.state = State::Unseen { size: Some(size) };
+    true
+}
+
 /// What a card draws of a preview it isn't showing: one given back `size`
 /// pixels, else one not drawn yet, perhaps as large as the theme's other
-/// scheme's, `other`, which came back [`Outcome::Later`] `later` times.
-fn unseen(size: Option<(u32, u32)>, other: Option<(u32, u32)>, later: u8) -> Shown {
+/// scheme's, `other`. The room stays while a preview the host couldn't
+/// draw just now waits to be asked for again, so the card moves at most
+/// once more.
+fn unseen(size: Option<(u32, u32)>, other: Option<(u32, u32)>) -> Shown {
     match (size, other) {
         (Some(size), _) => Shown::Pending(size, false),
         (None, Some(other)) => Shown::Pending(other, true),
-        (None, None) if later == 0 && page_snapshot::installed() => Shown::Pending(largest(), true),
+        (None, None) if page_snapshot::installed() => Shown::Pending(largest(), true),
         (None, None) => Shown::Unpromised,
     }
 }
@@ -315,6 +338,13 @@ pub(super) fn complete(
 
 pub(super) fn recheck(runtime: &mut Runtime, id: Uuid, dark: bool) {
     runtime.page_previews.recheck((id, dark));
+}
+
+/// Gives back a conversation's preview pixels while it is hidden.
+pub(super) fn sync(runtime: &mut Runtime) {
+    if !runtime.visible.load(Ordering::Relaxed) {
+        runtime.page_previews.release_all();
+    }
 }
 
 async fn draw(id: Uuid, dark: bool) -> Outcome {
@@ -452,13 +482,21 @@ mod tests {
         }
         let (oldest, sight) = previews.shown(keys[0]);
         assert!(matches!(oldest, Shown::Pending((1440, 600), false)));
-        assert_eq!(sight, 1, "its card asks for it again where it is drawn");
+        // Asking at once would give back the next, and so on, were more
+        // cards than that in view; it is asked for when next seen.
+        assert_eq!(sight, 0, "its card doesn't ask again at once");
         assert!(
             keys[1..]
                 .iter()
                 .all(|key| matches!(previews.shown(*key).0, Shown::Ready(_)))
         );
         assert!(previews.begin(keys[0]), "seen again, it is drawn again");
+        // A hidden conversation keeps none.
+        previews.release_all();
+        assert!(
+            keys.iter()
+                .all(|key| !matches!(previews.shown(*key).0, Shown::Ready(_)))
+        );
     }
 
     #[test]
@@ -470,8 +508,11 @@ mod tests {
             assert!(previews.complete(key, Outcome::Later), "asked for again");
             assert!(!previews.begin(key), "not before it is time");
             assert!(
-                matches!(previews.shown(key).0, Shown::Unpromised),
-                "no room is held for it meanwhile"
+                matches!(
+                    previews.shown(key).0,
+                    Shown::Pending(_, true) | Shown::Unpromised
+                ),
+                "it keeps whatever room it had meanwhile"
             );
             let sight = previews.shown(key).1;
             previews.recheck(key);
