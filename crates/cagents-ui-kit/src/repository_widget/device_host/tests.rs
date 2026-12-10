@@ -497,46 +497,6 @@ async fn returning_to_saved_text_can_fence_an_unconfirmed_write() {
     assert_eq!(device.file("notes.md"), "first\n");
 }
 
-/// A save too large for one request to the device is refused here, with
-/// what to do instead, rather than failing to send on every attempt.
-#[test]
-fn a_save_too_large_to_send_is_refused_before_it_is_sent() {
-    let device = FixtureDevice::with(&[("data.json", "{}\n")]);
-    // Control characters take six bytes in JSON, so this is too large once
-    // sent though its bytes alone would fit.
-    let text = "\u{1}".repeat(super::MAX_SAVE_REQUEST_BYTES / 3);
-    assert!(text.len() < super::MAX_SAVE_REQUEST_BYTES);
-    let refused = save(
-        &device,
-        DeviceSave {
-            worktree: WORKTREE.into(),
-            destination: "data.json".into(),
-            text,
-            disk_hash: blake3::hash(b"{}\n"),
-            disk_revision: Some(device.revision()),
-            unconfirmed: Vec::new(),
-            overwrite: false,
-        },
-    );
-    assert_eq!(refused.earlier, EarlierSaves::Pending);
-    assert!(
-        matches!(&refused.result, Err(FileIoError::Device(message)) if message.contains("too large to save")),
-        "{:?}",
-        refused.result
-    );
-    assert!(
-        !device
-            .state()
-            .asked
-            .iter()
-            .any(|asked| asked == "WriteFile")
-    );
-    assert_eq!(
-        super::json_string_len("a\"\n\u{1}"),
-        serde_json::to_string("a\"\n\u{1}").unwrap().len()
-    );
-}
-
 /// A file larger than one part is read in parts of one version, starting
 /// over when it changes between them.
 #[test]

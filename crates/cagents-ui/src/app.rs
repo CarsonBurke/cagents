@@ -5343,6 +5343,8 @@ pub struct Cagents {
     terminal_review_input: cagents_ui_terminal::ReviewInputBarrier,
     terminal_context: Option<terminal_ui::Context>,
     terminal_paste: Option<(CardId, String)>,
+    terminal_paste_input: Option<cagents_terminal_client::PendingInput>,
+    terminal_transfers: HashMap<uuid::Uuid, terminal_transfer::Transfer>,
     card_chrome: HashMap<CardId, CardChrome>,
     card_indices: card_index::CardIndex,
     navigation_cache: sidebar::NavigationCache,
@@ -10347,6 +10349,9 @@ impl Cagents {
             .is_some_and(|(target, _)| *target == card)
         {
             self.terminal_paste = None;
+            if let Some(input) = self.terminal_paste_input.take() {
+                input.discard();
+            }
         }
         // An end is one fact, recorded by whichever report of it arrives
         // first. A surface attached to a terminal that had already ended
@@ -13113,6 +13118,9 @@ impl Cagents {
             "Retry"
         };
         let waiting_for_chat_start = self.failed_card_retry_waits_for_workspace(id);
+        let fresh_waits_for_registry = matches!(self.cards.get(&id), Some(CardRuntime::Failed(_)))
+            && self.fresh_conversation_waits_for_registry(id)
+            && self.chat_offers_fresh_conversation(id);
         let content: Element<'a, Message> = if let Some(view) = self.saved_terminal_view(id) {
             view
         } else {
@@ -13167,7 +13175,7 @@ impl Cagents {
                         })
                         // A device's program can't read this computer's
                         // clipboard for an image on Ctrl+V; a local one can.
-                        .on_image_paste(crate::device::is_remote(), move |request| {
+                        .on_clipboard_paste(crate::device::is_remote(), move |request| {
                             Message::TerminalTransfer(terminal_transfer::Action::Requested(
                                 id, request,
                             ))
@@ -13517,7 +13525,8 @@ impl Cagents {
                         },
                         self.account_recovery_controls(id)
                             .unwrap_or_else(|| iced::widget::Space::new().into()),
-                        waiting_for_chat_start.then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
+                        (waiting_for_chat_start || fresh_waits_for_registry)
+                            .then(|| chat_ui::WAITING_FOR_WORKSPACE.to_owned())
                             .or_else(|| self.blocked_failure_guidance(id))
                             .filter(|guidance| !guidance.is_empty())
                             .or_else(|| self.chat_capacity_guidance(id).map(str::to_owned))
@@ -13635,10 +13644,11 @@ impl Cagents {
                                     button(&controls, "Start a new conversation")
                                         .id(card_control_id(id, "chat.fresh"))
                                         .name("Start a new conversation")
-                                        // Close owns the card until it settles.
-                                        .on_press_maybe((!closing).then_some(Message::ChatUi(
-                                            chat_ui::Action::StartFresh(id),
-                                        )))
+                                        .on_press_maybe(
+                                            (!closing && !fresh_waits_for_registry).then_some(
+                                                Message::ChatUi(chat_ui::Action::StartFresh(id)),
+                                            ),
+                                        )
                                         .into(),
                                 );
                             }
@@ -18189,6 +18199,8 @@ impl Application for Cagents {
             terminal_review_input: cagents_ui_terminal::ReviewInputBarrier::default(),
             terminal_context: None,
             terminal_paste: None,
+            terminal_paste_input: None,
+            terminal_transfers: HashMap::new(),
             card_chrome: HashMap::new(),
             card_indices: card_index::CardIndex::default(),
             navigation_cache: sidebar::NavigationCache::default(),
@@ -19213,6 +19225,7 @@ impl Application for Cagents {
         } else {
             task
         };
+        self.cancel_stale_terminal_transfers();
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
         key_filter::publish(self.key_interest());
@@ -19285,7 +19298,7 @@ impl Cagents {
                     project_ui::Action::EditorsLoaded(_) | project_ui::Action::AvatarLoaded { .. },
                 ) => return ControlFlow::Break(Task::none()),
                 Message::ProjectUi(action) if project_ui::runs_in_device_window(action) => {}
-                Message::ChatUi(chat_ui::Action::Dropped(..)) | Message::TerminalDropped { .. } => {
+                Message::ChatUi(chat_ui::Action::Dropped(..)) => {
                     self.status = Some(TransientNotice::warning(
                         "File attachments require transfer to the selected device; use files already on that device",
                     ));
@@ -21693,7 +21706,14 @@ impl Cagents {
             }
             Message::ToggleContextInspector if self.modal_is_open() => Task::none(),
             Message::TerminalFind(action) => self.handle_terminal_find(action),
-            Message::TerminalTransfer(action) => self.handle_terminal_transfer(action),
+            Message::TerminalTransfer(action) => {
+                if matches!(action, terminal_transfer::Action::Progress { .. })
+                    && !self.update_tail_may_close_or_commit()
+                {
+                    projection = Projection::Unchanged;
+                }
+                self.handle_terminal_transfer(action)
+            }
             Message::ToggleContextInspector => match self.focused_inspector_pane() {
                 // The shortcut that expanded a rail collapses it again, as
                 // Escape does, rather than closing the inspector for good.

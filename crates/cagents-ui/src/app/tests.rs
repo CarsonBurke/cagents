@@ -12611,6 +12611,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         terminal_find: HashMap::new(),
         terminal_context: None,
         terminal_paste: None,
+        terminal_paste_input: None,
+        terminal_transfers: HashMap::new(),
         cards: card_id
             .map(|card_id| HashMap::from([(card_id, CardRuntime::Loading)]))
             .unwrap_or_default(),

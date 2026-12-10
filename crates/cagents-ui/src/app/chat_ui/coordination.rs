@@ -158,7 +158,7 @@ impl Prepared {
             .chain(&mut prepared.answers)
         {
             content.discard_continuation();
-            preparation::prime_plain(content.items(), cancelled)?;
+            preparation::prime_plain(content.iter(), cancelled)?;
         }
         prepared.documents = prepared
             .contents()

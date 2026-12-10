@@ -1,4 +1,4 @@
-use cagents_terminal_client::TerminalCommandRefusal;
+use cagents_terminal_client::{PendingInput, TerminalCommandRefusal};
 
 use super::*;
 
@@ -27,12 +27,6 @@ pub enum Action {
     Copy(CardId, String),
     CopySelection(CardId, crate::terminal::SearchMatch),
     PasteClipboard(CardId),
-    ClipboardPasteRead {
-        card: CardId,
-        terminal: TerminalId,
-        execution: Option<uuid::Uuid>,
-        text: String,
-    },
     Paste(CardId, String),
     ConfirmPaste(CardId, bool),
     SelectAll(CardId),
@@ -773,37 +767,6 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_reply_can_only_open_confirmation_for_its_original_terminal_and_execution() {
-        let mut app = super::super::tests::context_inspector_test_app(true);
-        let card = app.workspace.focused().unwrap();
-        let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
-            panic!("terminal fixture");
-        };
-        let terminal = session.id;
-        let (handle, _keep_receiver) =
-            cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(terminal);
-        app.cards.insert(card, CardRuntime::Terminal(handle.into()));
-        app.settings.confirm_multiline_paste = true;
-
-        let reply = |terminal, execution| Action::ClipboardPasteRead {
-            card,
-            terminal,
-            execution,
-            text: "first line\nsecond line".into(),
-        };
-        drop(app.handle_terminal_find(reply(TerminalId::new(), None)));
-        assert!(app.terminal_paste.is_none());
-        drop(app.handle_terminal_find(reply(terminal, Some(uuid::Uuid::new_v4()))));
-        assert!(app.terminal_paste.is_none());
-
-        drop(app.handle_terminal_find(reply(terminal, None)));
-        assert_eq!(
-            app.terminal_paste,
-            Some((card, "first line\nsecond line".into()))
-        );
-    }
-
-    #[test]
     fn paste_confirmation_dismisses_after_its_runtime_has_retired() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         let card = CardId::new();
@@ -906,22 +869,93 @@ fn input_id(card: CardId) -> iced::widget::Id {
 }
 
 impl Cagents {
+    pub(super) fn paste_terminal_text(
+        &mut self,
+        card: CardId,
+        text: String,
+        input: Option<&PendingInput>,
+    ) -> Task<Message> {
+        if self.ended_terminal(card).is_some() || self.terminal_close_pending(card) {
+            return Task::none();
+        }
+        let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        if text.is_empty() {
+            if let Some(input) = input {
+                self.report_terminal_input(input.release());
+            }
+            return Task::none();
+        }
+        if self.settings.confirm_multiline_paste
+            && !handle.snapshot().scroll.bracketed_paste
+            && text.contains(['\n', '\r'])
+        {
+            if self.terminal_paste.is_some() {
+                self.status = Some(TransientNotice::warning(
+                    "Finish the open paste confirmation, then paste the text again.",
+                ));
+                return Task::none();
+            }
+            self.terminal_paste = Some((card, text));
+            self.terminal_paste_input = input.cloned();
+            return dialog_ui::Question::PasteMultipleLines.focus(
+                widget::Id::from(PASTE_CANCEL),
+                widget::Id::from(PASTE_CONFIRM),
+            );
+        }
+        let result = match input {
+            Some(input) => input.paste(text, crate::terminal::PasteOrigin::Clipboard),
+            None => handle.paste(text, crate::terminal::PasteOrigin::Clipboard),
+        };
+        match result {
+            Ok(()) => Task::none(),
+            Err(error) => cosmic::task::message(Message::TerminalError {
+                card,
+                message: error.to_string(),
+            }),
+        }
+    }
+
     pub(super) fn handle_terminal_find(&mut self, action: Action) -> Task<Message> {
         if let Action::ConfirmPaste(card, confirmed) = &action {
             let pending = self.terminal_paste.take();
+            let input = self.terminal_paste_input.take();
             let mut error_notice = Task::none();
-            if *confirmed
-                && let Some((target, text)) = pending
-                && target == *card
-                && self.ended_terminal(*card).is_none()
-                && !self.terminal_close_pending(*card)
-                && let Some(CardRuntime::Terminal(handle)) = self.cards.get(card)
-                && let Err(error) = handle.paste(&text, crate::terminal::PasteOrigin::Clipboard)
-            {
-                error_notice = cosmic::task::message(Message::TerminalError {
-                    card: *card,
-                    message: error.to_string(),
+            if let Some((target, text)) = pending {
+                let current = self.cards.get(card).and_then(|runtime| match runtime {
+                    CardRuntime::Terminal(handle)
+                        if target == *card
+                            && self.ended_terminal(*card).is_none()
+                            && !self.terminal_close_pending(*card) =>
+                    {
+                        Some(handle)
+                    }
+                    _ => None,
                 });
+                let result = match (input, current) {
+                    (Some(input), Some(handle)) if input.belongs_to(handle) && *confirmed => {
+                        input.paste(text, crate::terminal::PasteOrigin::Clipboard)
+                    }
+                    (Some(input), Some(handle)) if input.belongs_to(handle) => {
+                        input.discard_following();
+                        input.release()
+                    }
+                    (Some(input), _) => {
+                        input.discard();
+                        Ok(())
+                    }
+                    (None, Some(handle)) if *confirmed => {
+                        handle.paste(text, crate::terminal::PasteOrigin::Clipboard)
+                    }
+                    _ => Ok(()),
+                };
+                if let Err(error) = result {
+                    error_notice = cosmic::task::message(Message::TerminalError {
+                        card: *card,
+                        message: error.to_string(),
+                    });
+                }
             }
             return Task::batch([
                 iced::widget::operation::focus(workspace_widget::card_focus_id(*card))
@@ -947,20 +981,6 @@ impl Cagents {
                 }
                 return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
             }
-            Action::ClipboardPasteRead {
-                card,
-                terminal,
-                execution,
-                text,
-            } => {
-                let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
-                    return Task::none();
-                };
-                if handle.terminal_id() != terminal || handle.execution_instance() != execution {
-                    return Task::none();
-                }
-                Action::Paste(card, text)
-            }
             action => action,
         };
         let card = match &action {
@@ -979,9 +999,7 @@ impl Cagents {
             | Action::SelectAll(card)
             | Action::Clear(card)
             | Action::Refresh(card, _) => *card,
-            Action::CloseContext(_)
-            | Action::DismissContext(..)
-            | Action::ClipboardPasteRead { .. } => unreachable!("handled above"),
+            Action::CloseContext(_) | Action::DismissContext(..) => unreachable!("handled above"),
         };
         let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
             // Recovery may have parked the card while this timer was asleep.
@@ -1009,9 +1027,7 @@ impl Cagents {
                 }
                 return Task::none();
             }
-            Action::CloseContext(_)
-            | Action::DismissContext(..)
-            | Action::ClipboardPasteRead { .. } => {
+            Action::CloseContext(_) | Action::DismissContext(..) => {
                 unreachable!("handled above")
             }
             Action::Context(_, point, selection, link) => {
@@ -1043,49 +1059,11 @@ impl Cagents {
             }
             Action::PasteClipboard(_) => {
                 self.terminal_context = None;
-                let terminal = handle.terminal_id();
-                let execution = handle.execution_instance();
-                return iced::clipboard::read().map(move |text| {
-                    cosmic::Action::App(match text {
-                        Some(text) => Message::TerminalFind(Action::ClipboardPasteRead {
-                            card,
-                            terminal,
-                            execution,
-                            text,
-                        }),
-                        // As the terminal's own paste does, a clipboard with
-                        // no text is looked at for an image.
-                        None => {
-                            Message::TerminalTransfer(super::terminal_transfer::Action::Requested(
-                                card,
-                                cagents_ui_terminal::ImagePaste::WithoutText,
-                            ))
-                        }
-                    })
-                });
+                return self.reserve_terminal_paste(card);
             }
             Action::Paste(_, text) => {
                 self.terminal_context = None;
-                if self.ended_terminal(card).is_some() || self.terminal_close_pending(card) {
-                    return Task::none();
-                }
-                if self.settings.confirm_multiline_paste
-                    && !handle.snapshot().scroll.bracketed_paste
-                    && text.contains(['\n', '\r'])
-                {
-                    self.terminal_paste = Some((card, text));
-                    return dialog_ui::Question::PasteMultipleLines.focus(
-                        widget::Id::from(PASTE_CANCEL),
-                        widget::Id::from(PASTE_CONFIRM),
-                    );
-                }
-                if let Err(error) = handle.paste(&text, crate::terminal::PasteOrigin::Clipboard) {
-                    return cosmic::task::message(Message::TerminalError {
-                        card,
-                        message: error.to_string(),
-                    });
-                }
-                return Task::none();
+                return self.paste_terminal_text(card, text, None);
             }
             Action::ConfirmPaste(..) => {
                 unreachable!("paste confirmation handled before runtime lookup")

@@ -482,10 +482,14 @@ fn a_private_pane_closed_while_recording_its_new_draft_ignores_the_answer() {
 
 /// A stopped conversation in a shared channel pane, as every window shows it.
 fn shared_blocked_app() -> (Cagents, CardId) {
+    shared_blocked_app_with_runtime(true)
+}
+
+fn shared_blocked_app_with_runtime(runtime: bool) -> (Cagents, CardId) {
     use crate::model::{ChannelId, ProjectChannel, ProjectId};
     use crate::workspace_model::views::{Pane, Scope, View};
 
-    let (mut app, card) = blocked_app(true, true, true);
+    let (mut app, card) = blocked_app(true, true, runtime);
     let channel = ChannelId::new();
     Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
         id: channel,
@@ -511,6 +515,102 @@ fn shared_blocked_app() -> (Cagents, CardId) {
     }];
     app.shared_views.initialize(scope, vec![pane]);
     (app, card)
+}
+
+#[test]
+fn failed_pane_explains_why_fresh_waits_for_its_first_registry() {
+    let (mut app, card) = shared_blocked_app_with_runtime(false);
+    let model = std::mem::take(&mut app.workspace_model);
+    app.shared_views = Default::default();
+
+    let (tree, _) = frame(app.card_view(card, true, false), 1200.0, None);
+    assert!(labels(&tree).contains(&WAITING_FOR_WORKSPACE));
+    for (label, disabled) in [("Start a new conversation", true), ("Close Chat", false)] {
+        assert!(a11y_nodes(&tree).any(|node| {
+            node.node().role() == Role::Button
+                && node.node().label() == Some(label)
+                && node.node().is_disabled() == disabled
+                && !node.node().is_hidden()
+        }));
+    }
+
+    app.workspace_model = model;
+    let (tree, messages) = frame(
+        app.card_view(card, true, false),
+        1200.0,
+        Some("Start a new conversation"),
+    );
+    assert!(!labels(&tree).contains(&WAITING_FOR_WORKSPACE));
+    assert!(
+        matches!(messages.as_slice(), [Message::ChatUi(Action::StartFresh(id))] if *id == card)
+    );
+}
+
+#[test]
+fn fresh_start_waits_for_the_first_registry_in_a_scoped_pane() {
+    for channel in [true, false] {
+        let (mut app, card) = shared_blocked_app();
+        let model = std::mem::take(&mut app.workspace_model);
+        app.shared_views = Default::default();
+        if !channel {
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.channels.clear();
+            durable.active_channel = None;
+            let path = app
+                .card_worktree(app.card_state(card).unwrap())
+                .unwrap()
+                .to_owned();
+            app.sidebar_model
+                .projects
+                .push(crate::sidebar::SidebarProject::new(
+                    crate::model::ProjectId::new(),
+                    crate::repository::RepositoryId::new(),
+                    "Worktree".into(),
+                    path,
+                    vec![],
+                    vec![],
+                ));
+        }
+        assert!(app.draft_start_scope(card).is_some());
+        assert!(!app.pane_is_private(card));
+        assert!(!app.pane_is_shared(card));
+        assert!(!app.workspace_holds_chat_start(card));
+        let source = app.chat_return_session(card).unwrap();
+
+        let (_, mut messages) = frame(
+            app.card_view(card, true, false),
+            1200.0,
+            Some("Start a new conversation"),
+        );
+        drop(app.update(messages.pop().unwrap()));
+        assert!(!app.chat_ui.phases.contains_key(&card));
+        assert_eq!(app.chat_return_session(card), Some(source.clone()));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer_note(), Some(WORKSPACE_HOLDS_START));
+        assert_eq!(runtime.composer.text(), "Keep this unsent note.");
+
+        // A second press can proceed after the window has a real registry.
+        // The channel pane is listed there. The worktree pane still has no
+        // view entry, so its draft must be recorded by the daemon first.
+        app.workspace_model = model;
+        if !channel {
+            app.workspace_model.views.clear();
+        }
+        let (publisher, _requests) = crate::app::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        drop(app.handle_chat_ui(Action::StartFresh(card)));
+        let closing = fresh_close_request(&app, card);
+        drop(app.handle_chat_ui(fresh_close_answer(closing.clone(), Ok(()))));
+        assert!(app.chat_ui.attempt(card).is_none());
+        assert_eq!(app.chat_return_session(card), Some(source));
+        if channel {
+            assert!(app.chat_ui.fresh_starts.contains_key(&card));
+        } else {
+            assert_ne!(fresh_close_request(&app, card).0, closing.0);
+            answer_local_fresh_record(&mut app, card);
+            assert!(app.chat_ui.attempt(card).unwrap().session.is_unstarted());
+        }
+    }
 }
 
 fn shared_fresh_app(

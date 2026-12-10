@@ -25,6 +25,8 @@ pub enum Capability {
     PhoneWatching,
     DeviceReadImageAsset,
     ArtifactShow,
+    DeviceRepositorySaveParts,
+    DeviceTerminalFilePart,
 }
 
 impl Capability {
@@ -42,6 +44,8 @@ impl Capability {
         Self::PhoneWatching,
         Self::DeviceReadImageAsset,
         Self::ArtifactShow,
+        Self::DeviceRepositorySaveParts,
+        Self::DeviceTerminalFilePart,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -59,6 +63,8 @@ impl Capability {
             Self::PhoneWatching => "mobile.phone_watching.v1",
             Self::DeviceReadImageAsset => "device.read_image_asset.v1",
             Self::ArtifactShow => "conversation.artifact.show.v1",
+            Self::DeviceRepositorySaveParts => "device.repository.save_parts.v1",
+            Self::DeviceTerminalFilePart => "device.terminal_file.part.v1",
         }
     }
 

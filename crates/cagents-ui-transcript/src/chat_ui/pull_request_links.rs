@@ -1699,6 +1699,35 @@ pub fn named(text: &str) -> Vec<Named> {
     named
 }
 
+/// The names in a growing source whose caller has verified every append.
+#[derive(Default)]
+pub struct NamedLinks {
+    bytes: usize,
+    last_word_has_marker: bool,
+    links: Arc<[Named]>,
+}
+
+impl NamedLinks {
+    /// Reuse the previous names when the append can neither introduce a name
+    /// nor extend one. Appends that can change the message's scope are read
+    /// whole, since a new repository hint can qualify an earlier number.
+    pub fn update(&mut self, text: &str) -> Arc<[Named]> {
+        let suffix = &text[self.bytes..];
+        // A possible reference, URL or repository selector has '#' or '/' in
+        // its token. Keep watching the previous token until whitespace closes
+        // it, since even plain letters can change an unfinished reference.
+        let markers = ['#', '/'];
+        if !suffix.is_empty() && (self.last_word_has_marker || suffix.contains(markers)) {
+            self.links = named(text).into();
+            self.last_word_has_marker = suffix
+                .rsplit_once(char::is_whitespace)
+                .is_none_or(|(_, word)| word.contains(markers));
+        }
+        self.bytes = text.len();
+        self.links.clone()
+    }
+}
+
 /// Where to read again what a growing message names, once `text` has grown
 /// past `scoped` bytes: from the start of the two words before them, which a
 /// name still being written, or `-R` and its value, may span.
@@ -2070,6 +2099,32 @@ mod tests {
             ]
         );
         assert!(named("no links here").is_empty());
+    }
+
+    #[test]
+    fn append_only_names_match_a_whole_scan_at_every_boundary() {
+        let text = concat!(
+            "See #20 and #21 in the notes. Then acme/my\\_repo#20x, ",
+            "other/tools#20.5 and (https://github.com/acme/widgets/pull/21/files).\n",
+            "Try `gh pr view -R other/tools` or `gh api repos/acme/tools/issues/20`.\u{2003}",
+            "#1 and #2: 長い答え, with https://ghe.example.com/acme/tools/pull/30?state=1",
+        );
+        let mut links = NamedLinks::default();
+        for end in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
+            let prefix = &text[..end];
+            assert_eq!(&*links.update(prefix), named(prefix), "{prefix:?}");
+        }
+    }
+
+    #[test]
+    fn plain_appends_reuse_the_named_links() {
+        let mut links = NamedLinks::default();
+        let mut text = String::from("See https://github.com/acme/tools/pull/20 and #21. ");
+        let first = links.update(&text);
+        for suffix in ["続き", " here", "\n\nAnother paragraph."] {
+            text.push_str(suffix);
+            assert!(Arc::ptr_eq(&links.update(&text), &first));
+        }
     }
 
     #[test]
