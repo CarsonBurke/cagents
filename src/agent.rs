@@ -399,6 +399,7 @@ pub fn is_session_variable(name: &str) -> bool {
         "CAGENTS_CONVERSATION_REPORTER"
             | "CAGENTS_CONVERSATION_SOCKET"
             | "CAGENTS_CONVERSATION_TOKEN"
+            | claude::REPORT_PLUGIN_ENV
     ) || ADAPTERS
         .iter()
         .any(|adapter| (adapter.session_environment)(name))
@@ -414,6 +415,18 @@ pub fn is_session_variable(name: &str) -> bool {
 /// Must be called before the process starts a second thread: it changes the
 /// process environment, which another thread may be reading.
 pub unsafe fn detach_session_environment() {
+    if let Some(plugins) = std::env::var_os(claude::PLUGIN_DIRS_ENV)
+        && let Some(marker) = std::env::var_os(claude::REPORT_PLUGIN_ENV)
+    {
+        match claude::without_report_plugin(&plugins, &marker) {
+            // SAFETY: the caller guarantees the process is still single-threaded.
+            Some(std::borrow::Cow::Owned(original)) => unsafe {
+                std::env::set_var(claude::PLUGIN_DIRS_ENV, original)
+            },
+            None => unsafe { std::env::remove_var(claude::PLUGIN_DIRS_ENV) },
+            Some(_) => {}
+        }
+    }
     let inherited = std::env::vars_os()
         .map(|(name, _)| name)
         .filter(|name| name.to_str().is_some_and(is_session_variable))
@@ -972,6 +985,7 @@ mod tests {
         ("CLAUDE_CONFIG_DIR", "/home/a/.claude"),
         ("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", "10"),
         ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        (claude::PLUGIN_DIRS_ENV, "/before:/after"),
         ("CLAUDE_CODE_TMPDIR", "/home/a/tmp"),
         ("ANTHROPIC_MODEL", "claude-sonnet-4-5"),
         ("CODEX_HOME", "/home/a/.codex"),
@@ -1009,6 +1023,14 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .envs(PARENT_SESSION.iter().chain(USER_CONFIGURATION).copied())
+                .env(
+                    claude::REPORT_PLUGIN_ENV,
+                    "/private/terminal-conversation-reports",
+                )
+                .env(
+                    claude::PLUGIN_DIRS_ENV,
+                    "/before:/private/terminal-conversation-reports:/after",
+                )
                 .output()
                 .unwrap();
             assert!(
@@ -1032,6 +1054,7 @@ mod tests {
         for (name, _) in PARENT_SESSION {
             assert_eq!(inherited.get(name), None, "{name} reached the child");
         }
+        assert_eq!(inherited.get(claude::REPORT_PLUGIN_ENV), None);
         for (name, value) in USER_CONFIGURATION {
             assert_eq!(inherited.get(name), Some(value), "{name} was lost");
         }
