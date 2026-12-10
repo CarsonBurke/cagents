@@ -20,7 +20,6 @@ use crate::{
 /// or pinned accounts. Single-account callers still read usage only when
 /// the original default selection would consult it.
 pub(in crate::host) struct AccountSelection {
-    store: Store,
     registry: Registry,
     homes: Option<Homes>,
     cache: Option<Cache>,
@@ -53,7 +52,6 @@ impl AccountSelection {
             return Err("Account registry needs a newer cagents version".into());
         }
         Ok(Self {
-            store,
             registry,
             homes,
             cache,
@@ -129,15 +127,14 @@ impl AccountSelection {
         }
     }
 
-    pub(in crate::host) fn select_for_start(
-        &mut self,
+    /// Plan provider reads under control admission. Run them after releasing it.
+    pub(in crate::host) fn prepare_routing_refresh(
+        &self,
         host: &SharedHost,
         spec: &Spec,
-    ) -> Result<Account, String> {
-        let selected = self.select(spec)?;
-        let Some(cache) = &self.cache else {
-            return Ok(selected);
-        };
+        selected: &Account,
+    ) -> Option<RoutingRefresh> {
+        let cache = self.cache.as_ref()?;
         if spec.account.is_some()
             || !self.registry.automatic(spec.provider)
             || self
@@ -145,11 +142,11 @@ impl AccountSelection {
                 .project_choice(&spec.target.repository, spec.provider)
                 .is_some()
             || !matches!(
-                self.block(spec, &selected),
+                self.block(spec, selected),
                 Some(AdmissionBlock::Exhausted { .. } | AdmissionBlock::LoginNeeded)
             )
         {
-            return Ok(selected);
+            return None;
         }
 
         let readings = self.readings();
@@ -172,9 +169,39 @@ impl AccountSelection {
                         .is_ok()
             })
             .collect();
-        if candidates.is_empty() {
-            return Ok(selected);
+        (!candidates.is_empty()).then(|| RoutingRefresh {
+            candidates,
+            cache: cache.clone(),
+        })
+    }
+
+    pub(in crate::host) fn block(&self, spec: &Spec, account: &Account) -> Option<AdmissionBlock> {
+        let readings = self.readings();
+        if readings.is_empty() {
+            return None;
         }
+        let key = account.cache_key()?;
+        let entry = readings.get(&key)?;
+        routing::admission_block(
+            account,
+            entry,
+            self.now,
+            spec.model.as_deref(),
+            spec.reasoning_effort.as_deref(),
+        )
+    }
+}
+
+/// Only the provider reads. The caller rechecks admission and reloads the
+/// account registry and usage cache before accepting a spawn.
+pub(in crate::host) struct RoutingRefresh {
+    candidates: Vec<Account>,
+    cache: Cache,
+}
+
+impl RoutingRefresh {
+    pub(in crate::host) fn run(self) -> Result<(), String> {
+        let Self { candidates, cache } = self;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -196,29 +223,7 @@ impl AccountSelection {
             };
             let _ = tokio::time::timeout(probe::ROUTING_TIMEOUT, refresh).await;
         });
-        *self = Self::load(
-            self.store.clone(),
-            self.homes.clone(),
-            self.cache.clone(),
-            super::now(),
-        )?;
-        self.select(spec)
-    }
-
-    pub(in crate::host) fn block(&self, spec: &Spec, account: &Account) -> Option<AdmissionBlock> {
-        let readings = self.readings();
-        if readings.is_empty() {
-            return None;
-        }
-        let key = account.cache_key()?;
-        let entry = readings.get(&key)?;
-        routing::admission_block(
-            account,
-            entry,
-            self.now,
-            spec.model.as_deref(),
-            spec.reasoning_effort.as_deref(),
-        )
+        Ok(())
     }
 }
 
@@ -228,28 +233,58 @@ mod tests {
     use crate::{
         account::{UsageSnapshot, UsageStatus, cache::Entry, registry::Registered},
         agent::Provider,
-        agent_execution::Destination,
-        host::{agent_execution::tests::fixture, fixture_test},
+        agent_execution::{Authority, Destination, Operation, Reply},
+        host::{
+            agent_execution::{registry, tests::fixture},
+            client::process_request,
+            fixture_test,
+        },
         process::CommandSpec,
+        terminal_ipc::{
+            ClientRequest, ProtocolError, ProtocolErrorCode, SHUTDOWN_VERSION, ServerResponse,
+            ShutdownOperation, ShutdownOutcome,
+        },
     };
-    use std::{path::PathBuf, time::Duration};
+    use std::{
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        path::PathBuf,
+        thread,
+        time::{Duration, Instant},
+    };
 
     #[test]
-    fn an_exhausted_automatic_default_refreshes_stale_alternates() {
+    fn spawn_refreshes_stale_alternates_without_holding_control_admission() {
+        exercise_spawn_routing(
+            "spawn_refreshes_stale_alternates_without_holding_control_admission",
+            false,
+        );
+    }
+
+    #[test]
+    fn a_shutdown_committed_during_the_usage_probe_refuses_the_spawn() {
+        exercise_spawn_routing(
+            "a_shutdown_committed_during_the_usage_probe_refuses_the_spawn",
+            true,
+        );
+    }
+
+    fn exercise_spawn_routing(test: &str, shutdown: bool) {
         const ROOT: &str = "CAGENTS_EXECUTION_FIXTURE";
         let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
             let directory = fixture_test::root("routing-usage-", &std::env::temp_dir());
             let root = directory.path();
-            let name = fixture_test::libtest_name(concat!(
-                module_path!(),
-                "::an_exhausted_automatic_default_refreshes_stale_alternates"
-            ));
-            let command =
-                fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+            let name = format!("{}::{test}", module_path!());
+            let command = fixture_test::exact(
+                CommandSpec::new(std::env::current_exe().unwrap()),
+                fixture_test::libtest_name(&name),
+            );
             let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
             let command = fixture_test::private_paths(command, root, &root.join("run"))
                 .env(ROOT, root)
                 .env("CODEX_HOME", root.join("default-codex"))
+                .env("PATH", root.join("bin"))
+                .env("SHELL", "/bin/sh")
                 .timeout(Duration::from_secs(35));
             fixture_test::run(&command);
             return;
@@ -257,6 +292,7 @@ mod tests {
 
         let bin = root.join("bin");
         std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(root.join("project")).unwrap();
         let program = bin.join("codex");
         std::fs::write(&program, r#"#!/bin/sh
 while IFS= read -r line; do
@@ -273,6 +309,10 @@ while IFS= read -r line; do
             fi ;;
         *'"method":"account/rateLimits/read"'*)
             printf '%s\n' quota >> "$CODEX_HOME/reads"
+            if [ -p "$CODEX_HOME/release" ]; then
+                : > "$CODEX_HOME/entered"
+                IFS= read -r release < "$CODEX_HOME/release"
+            fi
             if [ -f "$CODEX_HOME/rate-limited" ]; then
                 printf '%s\n' '{"id":3,"error":{"code":429,"message":"Too many requests"}}'
             else
@@ -283,21 +323,20 @@ while IFS= read -r line; do
     esac
 done
 "#).unwrap();
-        use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         probe::set_fixture_search_path(bin.into_os_string());
 
-        let (host, request, _) = fixture();
-        let Destination::New(mut spec) = request.destination else {
+        let (host, mut request, _) = fixture();
+        let Destination::New(spec) = &mut request.destination else {
             unreachable!()
         };
         let provider = Provider::Codex;
         spec.provider = provider;
         let source = Account::system(provider);
         std::fs::create_dir(source.resolved_home().unwrap()).unwrap();
-        let store = Store::at(root.join("accounts"));
-        let cache = Cache::at(root.join("usage"));
-        let homes = Homes::at(root.join("homes"));
+        let store = Store::installation().unwrap();
+        let cache = Cache::installation().unwrap();
+        let homes = Homes::installation().unwrap();
         let now = super::super::now();
         let keep = |account: &Account, status, at| {
             let mut snapshot = UsageSnapshot::state(status, "", at);
@@ -345,23 +384,125 @@ done
         let (alternate, home) = register(uuid::Uuid::new_v4());
         let (signed_out, signed_out_home) = register(uuid::Uuid::new_v4());
         std::fs::write(signed_out_home.join("signed-out"), "").unwrap();
-        let load = || {
-            AccountSelection::load(store.clone(), Some(homes.clone()), Some(cache.clone()), now)
-                .unwrap()
-        };
-        let mut accounts = load();
-        assert_eq!(accounts.select(&spec).unwrap().id(), source.id());
+        let accounts = AccountSelection::installation().unwrap();
+        assert_eq!(accounts.select(spec).unwrap().id(), source.id());
         spec.account = Some(source.id());
-        assert_eq!(
-            accounts.select_for_start(&host, &spec).unwrap().id(),
-            source.id()
+        assert!(
+            accounts
+                .prepare_routing_refresh(&host, spec, &source)
+                .is_none()
         );
         assert!(!home.join("reads").exists());
         spec.account = None;
-        assert_eq!(
-            accounts.select_for_start(&host, &spec).unwrap().id(),
-            alternate.id()
+
+        let fifo = home.join("release");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: the terminated path is in the fixture and lives through the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let mut release = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fifo)
+            .unwrap();
+
+        let spawn = ClientRequest::Agent {
+            authority: Authority::default(),
+            operation: Operation::Submit(request.clone()),
+        };
+        let submit = |client, spawn| {
+            let host = host.clone();
+            thread::spawn(move || process_request(&host, client, spawn))
+        };
+        const USER: u64 = 1;
+        const OPERATOR: u64 = 2;
+        const RETRY: u64 = 3;
+        for client in [USER, OPERATOR, RETRY] {
+            host.lock().unwrap().register_client(client);
+        }
+        let first = submit(USER, spawn.clone());
+        let entered = home.join("entered");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            entered.exists(),
+            "the usage check did not reach the provider"
         );
+        let preflight = process_request(
+            &host,
+            OPERATOR,
+            ClientRequest::ShutdownV1 {
+                version: SHUTDOWN_VERSION,
+                operation: ShutdownOperation::Preflight,
+            },
+        );
+        let stored_acceptance = || {
+            registry(&host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .previous_agent_acceptance(&crate::agent_execution::Origin::User, &request)
+                .unwrap()
+        };
+        assert!(stored_acceptance().is_none());
+
+        let stop = if shutdown
+            && let Ok((ServerResponse::ShutdownPreflight(preflight), _, _)) = &preflight
+        {
+            Some(process_request(
+                &host,
+                OPERATOR,
+                ClientRequest::ShutdownV1 {
+                    version: SHUTDOWN_VERSION,
+                    operation: ShutdownOperation::Confirm {
+                        capability: preflight.capability.clone(),
+                    },
+                },
+            ))
+        } else {
+            None
+        };
+        let retry = (!shutdown).then(|| submit(RETRY, spawn));
+        release.write_all(b"continue\n").unwrap();
+        let first = first.join().unwrap();
+        assert!(
+            matches!(preflight, Ok((ServerResponse::ShutdownPreflight(_), _, _))),
+            "shutdown preflight could not run while checking usage: {preflight:?}"
+        );
+        if shutdown {
+            assert!(matches!(
+                stop,
+                Some(Ok((
+                    ServerResponse::ShutdownOutcome(ShutdownOutcome::Accepted {
+                        live_terminals_before: 0,
+                        termination_requested: true,
+                    }),
+                    _,
+                    true,
+                )))
+            ));
+            assert!(matches!(
+                first,
+                Err(ProtocolError {
+                    code: ProtocolErrorCode::DaemonShutdownCommitted,
+                    ..
+                })
+            ));
+            assert!(stored_acceptance().is_none());
+            return;
+        }
+        let accepted = |outcome: Result<_, ProtocolError>| match outcome {
+            Ok((ServerResponse::Agent(Reply::Accepted(accepted)), _, _)) => accepted,
+            other => panic!("spawn did not return acceptance: {other:?}"),
+        };
+        let first = accepted(first);
+        let retry = accepted(retry.unwrap().join().unwrap());
+        assert_eq!(first.run.id, retry.run.id);
+        assert_eq!(first.agent.id, retry.agent.id);
+        assert_ne!(first.created, retry.created);
+        assert_eq!(first.agent.spec.account, Some(alternate.id()));
+
         assert_eq!(
             std::fs::read_to_string(home.join("reads")).unwrap(),
             "read\nquota\n"
