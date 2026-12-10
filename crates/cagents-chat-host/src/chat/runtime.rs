@@ -1476,6 +1476,9 @@ impl LocalHandle {
                     && native_closed
                     && !preserve_holder
                     && !shared_websocket;
+                let parked = direct_closed
+                    && native_closed
+                    && actor.provider_parked.load(Ordering::Acquire);
                 // A provider cagents closed may have started the courier's
                 // message just before it went: what it wrote last says, and
                 // applying it answers the courier as any frame would. Applied
@@ -1512,7 +1515,9 @@ impl LocalHandle {
                         tracing::warn!(%error, "steps left running could not be marked stopped");
                     }
                     let mut state = actor.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if had_native_holder && native_closed {
+                    // A timed park keeps the issued descriptor that identifies
+                    // the pane's conversation when it attaches to the stopped actor.
+                    if had_native_holder && native_closed && !parked {
                         state.native_continuity = super::NativeContinuity::ReconnectOnly;
                     }
                     stop_snapshot_subagents(&mut state);
@@ -1555,7 +1560,7 @@ impl LocalHandle {
                 }
                 // A provider can exit before the normal retry deadline.
                 actor.finish_receipt_retries();
-                if direct_closed && native_closed && actor.provider_parked.load(Ordering::Acquire) {
+                if parked {
                     actor.state.lock().unwrap_or_else(|p| p.into_inner()).provider_parked = true;
                 }
                 actor.apply(Event::Exited {
@@ -2962,7 +2967,6 @@ impl LocalHandle {
                         .unwrap_or_else(|p| p.into_inner())
                         .take();
                     let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-                    state.native_continuity = super::NativeContinuity::ReconnectOnly;
                     state.provider_parked = true;
                     state.generation += 1;
                     state.generation

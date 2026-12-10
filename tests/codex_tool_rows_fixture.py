@@ -327,6 +327,26 @@ class CodexToolRowsFixture(unittest.TestCase):
             Path(home, "fixture-rate-limits.json").write_text(json.dumps(limits))
             self.assertEqual(scenario.request(request, home), [{"id": 3, "result": limits}])
 
+    def test_scripted_turn_opt_in_reports_prompt_usage_for_its_exact_thread(self):
+        import json
+
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            scenario = PEER["Scenario"]()
+            usage = {"last": {"inputTokens": 5_000, "cachedInputTokens": 4_200},
+                     "total": {"inputTokens": 5_000}}
+            Path(home, "fixture-turn.json").write_text(json.dumps({
+                "name": "Notes", "answer": "Done.", "items": [], "tokenUsage": usage,
+            }))
+            reply, *events = scenario.request({"id": 1, "method": "turn/start", "params": {
+                "threadId": scenario.thread}}, home)
+            [observed] = (event for event in events
+                          if event.get("method") == "thread/tokenUsage/updated")
+            self.assertEqual(observed["params"], {
+                "threadId": scenario.thread, "turnId": reply["result"]["turn"]["id"],
+                "tokenUsage": usage,
+            })
+
     def test_each_account_home_has_its_own_login_and_takes_over_a_switched_thread(self):
         import json
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:

@@ -4760,6 +4760,8 @@ time.sleep(20)
             super::super::cleanup::supports_capability(&holder.identity.record, CODEX_HELPER_SPARE),
             holder_releases_codex_helpers()
         );
+        // The runtime records its WebSocket peer before confirming the thread.
+        holder.observe_server(server.clone());
         holder
             .confirm(
                 uuid::Uuid::new_v4().to_string(),

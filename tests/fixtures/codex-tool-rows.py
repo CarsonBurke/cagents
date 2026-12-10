@@ -53,6 +53,8 @@ each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
 no child or other rows, so a capture can show an ordinary Codex turn.
 An optional "threadId" UUID gives that conversation the same ID across captures.
+Optional "tokenUsage" publishes the turn's prompt and context counts in the
+app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
 the client that file's MCP form, its "message" and "requestedSchema", as
 Codex relays an MCP server's elicitation, and the turn answers with the reply
@@ -971,6 +973,9 @@ class Scenario:
                                        unnamed_child=(Path(codex_home) / "fixture-unnamed-child").is_file(),
                                        user=params.get("input", []) if echoes(codex_home) else None,
                                        script=script)
+            if script and "tokenUsage" in script:
+                after.insert(1, {"method": "thread/tokenUsage/updated", "params": {
+                    "threadId": self.thread, "turnId": turn, "tokenUsage": script["tokenUsage"]}})
             update = Path(codex_home) / "fixture-rate-limits-update.json"
             if update.is_file():
                 after.insert(1, {"method": "account/rateLimits/updated",
