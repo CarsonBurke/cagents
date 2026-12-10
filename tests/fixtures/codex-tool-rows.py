@@ -48,6 +48,11 @@ With CODEX_HOME/fixture-user-items present, each prompt and steer is reported
 as a userMessage item of its turn, as Codex reports them.
 With CODEX_HOME/fixture-rate-limits-update.json present, a normal turn also
 reports its contents as the params of an account/rateLimits/updated event.
+With CODEX_HOME/fixture-enforce-usage present, a turn fails with Codex's
+usageLimitExceeded error when fixture-rate-limits.json denies ordinary usage.
+CODEX_HOME/fixture-rate-limits-delay may hold seconds, up to 30, to slow
+only the account probe's stdio usage reply. An existing fixture-rate-limits-audit
+receives one line per stdio usage request, before any delay.
 With CODEX_HOME/fixture-turn.json present, the thread takes its "name" and
 each prompt instead plays that file's "items", completed app-server items such
 as commandExecution and fileChange, then answers with its "answer" text, with
@@ -942,6 +947,21 @@ class Scenario:
             result = {"turn": {"id": turn, "status": "inProgress", "items": []}}
             self.latest = copy.deepcopy(result["turn"])
             self._advance(self.thread)
+            home = Path(codex_home)
+            if (home / "fixture-enforce-usage").is_file():
+                limits = json.loads((home / "fixture-rate-limits.json").read_text())
+                if limits.get("ordinaryUsageAllowed") is False:
+                    error = {"message": "You've hit your usage limit",
+                             "codexErrorInfo": "usageLimitExceeded"}
+                    return [{"id": identifier, "result": result},
+                            {"method": "turn/started", "params": {
+                                "threadId": self.thread, "turn": result["turn"]}},
+                            {"_sleep": pause},
+                            {"method": "turn/completed", "params": {
+                                "threadId": self.thread, "turn": {
+                                    "id": turn, "status": "failed", "items": [], "error": error}}},
+                            {"method": "thread/status/changed", "params": {
+                                "threadId": self.thread, "status": {"type": "idle"}}}]
             if self.v2:
                 for index, child in enumerate((self.child, self.second)):
                     self._store(child, {"id": f"{turn}-child-{index}", "status": "inProgress", "items": []})
@@ -1155,7 +1175,19 @@ def main():
         # in turn, until the check closes its end.
         scenario = Scenario()
         for line in sys.stdin:
-            for response in scenario.request(json.loads(line), str(home)):
+            request = json.loads(line)
+            if request.get("method") == "account/rateLimits/read":
+                audit = home / "fixture-rate-limits-audit"
+                if audit.is_file():
+                    with open_fixture_write("CODEX_HOME", audit, "a") as record:
+                        record.write("account/rateLimits/read\n")
+                delay_file = home / "fixture-rate-limits-delay"
+                if delay_file.is_file():
+                    delay = float(delay_file.read_text())
+                    if not 0 <= delay <= 30:
+                        raise ValueError("fixture-rate-limits-delay must hold seconds between 0 and 30")
+                    time.sleep(delay)
+            for response in scenario.request(request, str(home)):
                 if "_sleep" not in response:
                     print(json.dumps(response), flush=True)
         return
