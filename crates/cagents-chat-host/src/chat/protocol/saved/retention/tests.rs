@@ -1148,6 +1148,68 @@ fn age_and_quota_skip_hosted_conversations_for_both_providers() {
 }
 
 #[test]
+fn antigravity_collection_keeps_pinned_legacy_scopes_and_reclaims_unrelated_facts() {
+    use crate::chat::protocol::AntigravityTranscriptHome;
+
+    let data = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let home = parent.path().join("antigravity-cli");
+    fs::create_dir(&home).unwrap();
+    let pinned = AntigravityTranscriptHome::fixture(&home);
+    fs::rename(&home, parent.path().join("original")).unwrap();
+    fs::create_dir(&home).unwrap();
+    let replacement = AntigravityTranscriptHome::fixture(&home);
+
+    let now = SystemTime::now();
+    let launch = legacy(
+        data.path(),
+        QUESTIONS,
+        &pinned.scope(AGY).unwrap(),
+        "launch",
+        now,
+    );
+    let current = legacy(
+        data.path(),
+        QUESTIONS,
+        &pinned.scope(CLAUDE).unwrap(),
+        "current",
+        now,
+    );
+    let other = legacy(
+        data.path(),
+        QUESTIONS,
+        &replacement.scope(CLAUDE).unwrap(),
+        "other",
+        now,
+    );
+    for fact in [&launch, &current, &other] {
+        stamp_access(fact, now);
+    }
+
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        let mut roster = HostedTranscriptSessions::default();
+        roster.include_antigravity(None, None, Some(&pinned));
+        Some((roster, ()))
+    })
+    .unwrap();
+    assert!(launch.exists() && current.exists() && other.exists());
+
+    super::prune(data.path(), wall(now), Usage::default(), None, || {
+        let mut roster = HostedTranscriptSessions::default();
+        roster.include_antigravity(Some(AGY), Some(CLAUDE), Some(&pinned));
+        Some((roster, ()))
+    })
+    .unwrap();
+
+    assert!(launch.exists());
+    assert!(current.exists());
+    assert!(
+        !other.exists(),
+        "an unrelated legacy scope should be reclaimable"
+    );
+}
+
+#[test]
 fn antigravity_reopen_cannot_lose_a_source_less_scope_to_a_stale_home_hash() {
     let data = tempfile::tempdir().unwrap();
     let now = SystemTime::now();
