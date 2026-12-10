@@ -889,6 +889,18 @@ fn boot_does_not_resume_an_archived_automation_chat() {
     if in_child("boot_does_not_resume_an_archived_automation_chat") {
         return;
     }
+    assert_boot_leaves_automation_chat_stopped(false);
+}
+
+#[test]
+fn boot_does_not_resume_a_chat_the_scheduler_can_archive() {
+    if in_child("boot_does_not_resume_a_chat_the_scheduler_can_archive") {
+        return;
+    }
+    assert_boot_leaves_automation_chat_stopped(true);
+}
+
+fn assert_boot_leaves_automation_chat_stopped(workspace_visible: bool) {
     opt_in(true);
     let (host, accepted, _) = run_and_stop(BootId::new("a-later-boot"), false);
     let before = session_of(&host, accepted.agent.id);
@@ -898,13 +910,14 @@ fn boot_does_not_resume_an_archived_automation_chat() {
         id: uuid::Uuid::new_v4(),
     })
     .unwrap();
-    // A completed hidden firing retains its exact stopped session and run.
+    // Both a visible untouched run and an archived run retain the exact
+    // stopped session. The scheduler can archive the first during boot.
     rusqlite::Connection::open(path)
         .unwrap()
         .execute(
-            "UPDATE agents SET workspace_visible=0, origin=?2,
+            "UPDATE agents SET workspace_visible=?3, origin=?2,
                  record=json_set(record,'$.origin',json(?2)) WHERE id=?1",
-            rusqlite::params![accepted.agent.id.to_string(), origin],
+            rusqlite::params![accepted.agent.id.to_string(), origin, workspace_visible],
         )
         .unwrap();
 
@@ -916,7 +929,7 @@ fn boot_does_not_resume_an_archived_automation_chat() {
     assert!(!pass.interrupted);
     assert!(host.lock().unwrap().chats.is_empty());
     assert_eq!(session_of(&host, accepted.agent.id), before);
-    assert!(stopped_ids(&host).is_empty());
+    assert_eq!(stopped_ids(&host).is_empty(), !workspace_visible);
 }
 
 #[cfg(target_os = "linux")]

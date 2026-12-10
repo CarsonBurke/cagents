@@ -4560,8 +4560,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(inserted, 1024);
-        assert_eq!(registry.agents(None).unwrap(), [standalone.clone()]);
-        assert_eq!(registry.workspace_agents().unwrap(), [standalone.clone()]);
+        let live = std::slice::from_ref(&standalone);
+        assert_eq!(registry.agents(None).unwrap().as_slice(), live);
+        assert_eq!(registry.workspace_agents().unwrap().as_slice(), live);
         assert_eq!(registry.agent_labels().unwrap()[0].0, standalone.id);
         let archived: AgentId = "00000000-0000-4000-8000-000000000001".parse().unwrap();
         let history = registry.agent(archived).unwrap();

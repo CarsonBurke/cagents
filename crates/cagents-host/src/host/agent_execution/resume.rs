@@ -775,6 +775,16 @@ fn resume_for_boot(
         {
             return Ok(None);
         }
+        // The scheduler can retire an untouched run as soon as we release
+        // the registry. User-owned chats are detached before they can resume
+        // at boot, so the scheduler can no longer archive them.
+        if let Some(agent) = &agent
+            && matches!(agent.origin, Origin::Automation { .. })
+            && agent.spec.surface == crate::agent_execution::Surface::Chat
+            && !store.automation_chat_detached(agent.id)?
+        {
+            return Ok(None);
+        }
         // Preparation can predate discovery. A previously unpresented
         // successor can gain a pane or hosted record with no lineage write.
         let mut newer = succession.iter().take_while(|id| **id != stopped.id);
@@ -1739,8 +1749,8 @@ pub(super) struct Pass {
 }
 
 /// Once the daemon serves, resumes, if the person opted in and this is the
-/// first daemon of this boot to get this far, every stopped conversation an
-/// earlier boot ran, as `cagents resume --all` would. Each one that cannot
+/// first daemon of this boot to get this far, stopped conversations from an
+/// earlier boot. The scheduler retains ownership of its chats. Each failed
 /// resume is announced and stays listed by `cagents resume`.
 pub(in crate::host) fn resume_after_boot(host: std::sync::Weak<crate::host::state::HostLock>) {
     if let AfterBoot::Ran(pass) = resume_once_per_boot(&host) {
