@@ -15,6 +15,7 @@ import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.Role
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /** What the transcript keeps of a request the phone answered (#6850). */
@@ -93,11 +94,32 @@ class SettledRequestTest {
         val settled = settle(replay, "deny")
 
         // Still waiting on the computer: its card shows, not the entry.
-        assertEquals(listOf("a1", "a2", "a3"), transcriptRows(items, listOf(settled), setOf("r1")).map { it.key })
+        assertEquals(listOf("a1", "a2", "a3"), transcriptRows(items, listOf(settled), setOf("r1"), now = 1_005).map { it.key })
 
-        val rows = transcriptRows(items, listOf(settled), emptySet())
-        assertEquals(listOf("a1", "a2", "settled/r1", "a3"), rows.map { it.key })
+        val rows = transcriptRows(items, listOf(settled), emptySet(), now = 1_005)
+        assertEquals(listOf("a1", "a2", "settled/r1/a2/5", "a3"), rows.map { it.key })
         assertEquals(settled, (rows[2] as TranscriptRow.Settled).request)
+    }
+
+    @Test
+    fun aRequestNumberedAgainDoesntHideTheAnswerToTheLastOfThatId() {
+        // A restarted agent's provider can number its requests from the start again.
+        val items = listOf(text("a1"), text("a2"), text("a3"))
+        val earlier = settle(replay, "deny")
+        val later = earlier.copy(after = "a3", at = earlier.at + SettledRequest.SETTLING_MS)
+        assertFalse(earlier.sameAnswerAs(later))
+
+        val now = earlier.at + SettledRequest.SETTLING_MS + 1
+        // The earlier answer stays while a new request of its id waits.
+        assertEquals(
+            listOf("a1", "a2", "settled/r1/a2/5", "a3"),
+            transcriptRows(items, listOf(earlier), setOf("r1"), now).map { it.key },
+        )
+        // Both answers show, each where it was given, with keys of their own.
+        assertEquals(
+            listOf("a1", "a2", "settled/r1/a2/5", "a3", "settled/r1/a3/60005"),
+            transcriptRows(items, listOf(earlier, later), emptySet(), now).map { it.key },
+        )
     }
 
     @Test
@@ -105,6 +127,6 @@ class SettledRequestTest {
         val items = listOf(text("b1"))
         val gone = settle(replay, "deny")
         val first = gone.copy(request = "r0", after = null)
-        assertEquals(listOf("settled/r0", "b1"), transcriptRows(items, listOf(gone, first), emptySet()).map { it.key })
+        assertEquals(listOf("settled/r0/null/5", "b1"), transcriptRows(items, listOf(gone, first), emptySet(), now = 5).map { it.key })
     }
 }

@@ -44,4 +44,12 @@ class SettledRequestsTest {
         assertEquals(listOf("r2", "r3"), kept.values.value.map { it.request })
         assertEquals("again", kept.values.value.first().note)
     }
+
+    @Test
+    fun aRequestNumberedAgainAndAnsweredFurtherOnKeepsTheEarlierAnswer() {
+        val kept = SettledRequests(MapStore(), computer = "a", changes = 0)
+        kept.add(settled("acp-permission:1"), 0)
+        kept.add(settled("acp-permission:1").copy(after = "i9", at = 90_000), 0)
+        assertEquals(listOf("i1", "i9"), kept.values.value.map { it.after })
+    }
 }

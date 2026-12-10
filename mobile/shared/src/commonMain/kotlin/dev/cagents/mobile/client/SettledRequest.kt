@@ -43,7 +43,24 @@ data class SettledRequest(
     /** When it was answered, in Unix milliseconds. */
     val at: Long = 0,
 ) {
+    /**
+     * Whether [other] records the same answer: the same request, answered
+     * after the same item. A provider may number a restarted agent's
+     * requests from the start again, and that later request, answered
+     * further on, is another answer.
+     */
+    fun sameAnswerAs(other: SettledRequest): Boolean =
+        session == other.session && request == other.request && after == other.after
+
     companion object {
+        /**
+         * How long after its answer an entry gives way to a pending request
+         * of the same id: until the computer takes the answered request
+         * away, its card shows instead. A pending request of an older one's
+         * id is another, by a provider that numbers requests again.
+         */
+        const val SETTLING_MS: Long = 60_000
+
         /**
          * What answering [decision] of [session] with [action], [answers]
          * and [note] settled, beneath the transcript's item [after].
@@ -117,19 +134,25 @@ sealed interface TranscriptRow {
     }
 
     data class Settled(val request: SettledRequest) : TranscriptRow {
-        override val key: String get() = "settled/${request.request}"
+        override val key: String get() = "settled/${request.request}/${request.after}/${request.at}"
     }
 }
 
 /**
  * [items] in order, with each of [settled] beneath the item it was answered
- * after. One whose request still [pending] isn't shown yet: until the
- * computer takes the request away, its card shows instead. One whose item
- * the transcript no longer holds, such as before what was loaded, isn't
- * shown either; one answered before any item leads.
+ * after. One just answered, [now], whose request still [pending] isn't
+ * shown yet: until the computer takes the request away, its card shows
+ * instead ([SettledRequest.SETTLING_MS]). One whose item the transcript no
+ * longer holds, such as before what was loaded, isn't shown either; one
+ * answered before any item leads.
  */
-fun transcriptRows(items: List<Item>, settled: List<SettledRequest>, pending: Set<String>): List<TranscriptRow> {
-    val shown = settled.filter { it.request !in pending }
+fun transcriptRows(
+    items: List<Item>,
+    settled: List<SettledRequest>,
+    pending: Set<String>,
+    now: Long,
+): List<TranscriptRow> {
+    val shown = settled.filter { it.request !in pending || now - it.at >= SettledRequest.SETTLING_MS }
     if (shown.isEmpty()) return items.map(TranscriptRow::Of)
     val beneath = shown.filter { it.after != null }.sortedBy { it.at }.groupBy { it.after }
     return buildList(items.size + shown.size) {

@@ -448,7 +448,7 @@ private fun Transcript(
     val settled = remember(allSettled, session) { allSettled.filter { it.session == session } }
     val pending = remember(conversation.state.requests) { conversation.state.requests.mapTo(HashSet()) { it.id } }
     val reversed = remember(conversation.items, settled, pending) {
-        transcriptRows(conversation.items, settled, pending).asReversed()
+        transcriptRows(conversation.items, settled, pending, now = System.currentTimeMillis()).asReversed()
     }
     val atEnd by remember {
         derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset <= END_SLOP_PX }

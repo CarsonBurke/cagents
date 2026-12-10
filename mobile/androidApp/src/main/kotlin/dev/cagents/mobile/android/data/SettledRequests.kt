@@ -24,7 +24,7 @@ class PreferencesTextStore(private val prefs: SharedPreferences) : TextStore {
 /**
  * The requests this phone answered, for each computer, kept across launches
  * so a conversation's transcript still shows them. Only the [limit] most
- * recent are kept.
+ * recent are kept, each answer once ([SettledRequest.sameAnswerAs]).
  *
  * Like [ComputerSet], it holds one computer's list at a time, and a change
  * made from what showed of another computer is dropped.
@@ -58,7 +58,7 @@ class SettledRequests(
     @Synchronized
     fun add(settled: SettledRequest, changes: Int) {
         if (changes != this.changes) return
-        val next = (_values.value.filter { it.request != settled.request || it.session != settled.session } + settled)
+        val next = (_values.value.filterNot { it.sameAnswerAs(settled) } + settled)
             .takeLast(limit)
         _values.value = next
         store.write(key, json.encodeToString(next))
