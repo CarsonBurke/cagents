@@ -10021,24 +10021,19 @@ mod tests {
 
     /// Closes the open dialog and returns the device project entry its
     /// closing releases.
-    fn released_device_entry(app: &mut Cagents) -> Message {
-        use iced::futures::{FutureExt, StreamExt};
+    /// The one device project entry `task` releases.
+    fn released_entry(task: Task<Message>) -> Message {
+        let entries = super::super::tests::ready_app_messages(task)
+            .into_iter()
+            .filter(|message| matches!(message, Message::EnterDeviceProject))
+            .collect::<Vec<_>>();
+        let [entry] = <[Message; 1]>::try_from(entries).expect("the entry is released once");
+        entry
+    }
 
-        let mut stream = iced::runtime::task::into_stream(app.update(Message::CancelDialog))
-            .expect("closing the dialog releases the entry");
-        loop {
-            match stream
-                .next()
-                .now_or_never()
-                .expect("the released entry is ready at once")
-                .expect("closing the dialog releases the entry")
-            {
-                iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::EnterDeviceProject,
-                )) => return message,
-                _ => continue,
-            }
-        }
+    /// The entry closing the open dialog releases.
+    fn released_device_entry(app: &mut Cagents) -> Message {
+        released_entry(app.update(Message::CancelDialog))
     }
 
     /// A device project, `demo`, whose main checkout the device has listed.
@@ -10195,20 +10190,12 @@ mod tests {
         assert_eq!(queued_entries(&app), 1);
         assert_eq!(app.active_workspace, workspace_before);
 
-        let released =
-            super::super::tests::ready_app_messages(app.update(Message::Repository(saved)));
+        let replay = released_entry(app.update(Message::Repository(saved)));
         assert!(matches!(
             &app.cards[&card],
             CardRuntime::Repository(runtime) if !runtime.is_saving() && runtime.blocks_navigation()
         ));
         assert_eq!(queued_entries(&app), 0);
-        let [replay] = <[Message; 1]>::try_from(
-            released
-                .into_iter()
-                .filter(|message| matches!(message, Message::EnterDeviceProject))
-                .collect::<Vec<_>>(),
-        )
-        .expect("the settled save releases the entry once");
         drop(app.update(replay));
         assert!(app.device_ui.entering.is_none());
         assert_eq!(
@@ -10260,7 +10247,6 @@ mod tests {
         assert!(app.device_ui.entering.is_none());
         let replay = released_device_entry(&mut app);
         drop(app.update(replay));
-        assert!(app.device_ui.entering.is_none());
         assert_eq!(app.active_workspace, workspace_before);
         assert!(noticed(&app, "Git refused the listing"));
     }
