@@ -309,6 +309,68 @@ fn fixture() -> (Cagents, ChannelId, ChannelId, Pane) {
 }
 
 #[test]
+fn startup_scope_discovery_reuses_membership_and_rechecks_admission() {
+    let (mut app, first, _, _) = fixture();
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    let before = app.shared_views.scope_discovery_count.get();
+    assert_eq!(app.shared_views_startup_hold(), None);
+    assert_eq!(app.shared_views.scope_discovery_count.get(), before + 1);
+
+    let scope = Scope::Channel(first);
+    app.shared_views.initialized.remove(&scope);
+    assert_eq!(
+        app.shared_views_startup_hold(),
+        Some("the shared workspace has not admitted its view")
+    );
+    app.shared_views.initialized.insert(scope.clone());
+    app.shared_views.seeding.insert(scope.clone());
+    assert_eq!(
+        app.shared_views_startup_hold(),
+        Some("its view is still being restored into the shared workspace")
+    );
+    app.shared_views.seeding.remove(&scope);
+    assert_eq!(app.shared_views_startup_hold(), None);
+    assert_eq!(app.shared_views.scope_discovery_count.get(), before + 1);
+
+    let mut channel = app.durable.channels[0].clone();
+    channel.id = ChannelId::new();
+    Arc::make_mut(&mut app.durable).channels.push(channel);
+    assert_eq!(
+        app.shared_views_startup_hold(),
+        Some("the shared workspace has not admitted its view")
+    );
+    assert_eq!(app.shared_views.scope_discovery_count.get(), before + 2);
+}
+
+#[test]
+fn startup_scope_discovery_observes_new_worktree_view_at_the_same_sequence() {
+    let (mut app, _, _, _) = fixture();
+    let repository = app.workspace_model.projects[0].repository.clone();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        app.durable.channels[0].project_id,
+        RepositoryId::new(),
+        "Fixture".into(),
+        repository.clone(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    assert_eq!(app.shared_views_startup_hold(), None);
+
+    let scope = Scope::Worktree {
+        repository,
+        path: "/repo/.worktrees/saved".into(),
+    };
+    app.workspace_model.views.push(View::empty(scope.clone()));
+    assert_eq!(
+        app.shared_views_startup_hold(),
+        Some("the shared workspace has not admitted its view")
+    );
+    app.shared_views.initialized.insert(scope);
+    assert_eq!(app.shared_views_startup_hold(), None);
+}
+
+#[test]
 fn immutable_authority_lookup_borrows_the_first_project_repository() {
     let (mut app, _, _, _) = fixture();
     let shared = PathBuf::from("/shared-worktree");
@@ -5493,7 +5555,7 @@ fn presentation_listed_passive_terminal_does_not_bypass_an_unlisted_cold_barrier
     app.shared_views.initialized.insert(Scope::Channel(channel));
     app.shared_views.scope_discovery_count.set(0);
     drop(app.release_held_terminals());
-    assert_eq!(app.shared_views.scope_discovery_count.get(), 1);
+    assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
     assert!(app.shared_views.attached.contains(&listed.id));
     assert!(!app.shared_views.attached.contains(&unlisted.id));
     assert!(!app.saved_terminals.entries.contains_key(&listed.id));
@@ -5546,7 +5608,7 @@ fn presentation_release_of_a_held_terminal_still_requires_scope_admission() {
     app.shared_views.initialized.insert(Scope::Channel(channel));
     app.shared_views.scope_discovery_count.set(0);
     drop(app.release_held_terminals());
-    assert_eq!(app.shared_views.scope_discovery_count.get(), 1);
+    assert_eq!(app.shared_views.scope_discovery_count.get(), 0);
     assert!(!app.shared_views.attached.contains(&pane.id));
     assert!(
         app.saved_terminals.entries.contains_key(&pane.id),

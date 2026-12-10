@@ -697,6 +697,7 @@ pub(super) struct State {
     pub(super) terminal_retirements: HashMap<CardId, TerminalRetirement>,
     /// What complete saves keep of scope discovery between passes.
     discovery: discovery::ViewDiscovery,
+    startup_scopes: std::cell::RefCell<Option<discovery::StartupScopes>>,
     /// Where each scope's view is in the model, kept between publications.
     view_index: view_index::ViewIndex,
     projection_view_facts: projection_view_facts::ProjectionViewFacts,
@@ -1036,6 +1037,7 @@ impl State {
             restoration_requests,
             terminal_retirements,
             discovery: _,
+            startup_scopes: _,
             view_index: _,
             projection_view_facts: _,
             settled_publication: _,
@@ -1884,27 +1886,31 @@ impl Cagents {
         if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
             return Some("the shared workspace has not answered this window");
         }
-        let discovery = match topology {
-            Some(topology) => self.discover_view_scopes_with(topology),
-            None => self.discover_view_scopes(),
+        let relevant = |scope: &&Scope| {
+            // A missing project may never load. Its saved channel's own view
+            // waits without holding unrelated startup work.
+            !self
+                .shared_views
+                .refused_saved_checkouts
+                .contains_key(*scope)
+                && self.shared_views.awaiting_saved_checkouts.get(*scope)
+                    != Some(&SavedCheckoutWait::Project)
         };
-        view_scope_hold(
-            &self.shared_views,
-            discovery
-                .scopes
-                .iter()
-                .map(|scope| &**scope)
-                .filter(|scope| {
-                    // A missing project may never load. Its saved channel's
-                    // own view waits without holding unrelated startup work.
-                    !self
-                        .shared_views
-                        .refused_saved_checkouts
-                        .contains_key(*scope)
-                        && self.shared_views.awaiting_saved_checkouts.get(*scope)
-                            != Some(&SavedCheckoutWait::Project)
-                }),
-        )
+        if let Some(topology) = topology {
+            let discovery = self.discover_view_scopes_with(topology);
+            view_scope_hold(
+                &self.shared_views,
+                discovery
+                    .scopes
+                    .iter()
+                    .map(|scope| &**scope)
+                    .filter(relevant),
+            )
+        } else {
+            let mut cache = self.shared_views.startup_scopes.borrow_mut();
+            let scopes = discovery::StartupScopes::get(self, &mut cache);
+            view_scope_hold(&self.shared_views, scopes.iter().filter(relevant))
+        }
     }
 
     /// A queued row may attach only after its own canonical view is admitted.
