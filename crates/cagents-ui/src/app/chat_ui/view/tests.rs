@@ -4400,6 +4400,41 @@ impl ReaderFrame<'_> {
         self.probe(Some(bottom));
     }
 
+    fn redraw(&mut self) -> Vec<Message> {
+        self.update(
+            iced::Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
+            iced::mouse::Cursor::Unavailable,
+        )
+    }
+
+    fn wheel(&mut self, y: f32) -> Reading {
+        let viewport = self.read().viewport;
+        drop(self.update(
+            iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y },
+            }),
+            iced::mouse::Cursor::Available(viewport.center()),
+        ));
+        self.read()
+    }
+
+    fn update(&mut self, event: iced::Event, cursor: iced::mouse::Cursor) -> Vec<Message> {
+        let mut messages = Vec::new();
+        self.element.as_widget_mut().update(
+            self.tree,
+            &event,
+            iced::advanced::Layout::new(&self.node),
+            cursor,
+            self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &iced::Rectangle::with_size(self.node.size()),
+        );
+        messages
+    }
+
     /// Applies `task`'s first effect, which must be a widget operation.
     fn apply(&mut self, task: Task<Message>) {
         use iced::futures::StreamExt;
@@ -4420,6 +4455,48 @@ impl ReaderFrame<'_> {
         });
         executor.shutdown_background();
     }
+}
+
+#[test]
+fn page_preview_interest_follows_the_transcript_when_rows_are_evicted() {
+    use super::page_preview_tests::shown_page;
+
+    let ids: Vec<_> = (1..=64).map(uuid::Uuid::from_u128).collect();
+    let items: Vec<_> = ids.iter().copied().map(shown_page).collect();
+    let mut reader = NativeReader::new(&items);
+    reader.drain();
+    let last = ids[ids.len() - 1];
+    let asks = |messages: Vec<Message>, page| {
+        messages.into_iter().find_map(|message| match message {
+            Message::ChatUi(Action::LoadPagePreview(_, asked, dark)) if asked == page => Some(dark),
+            _ => None,
+        })
+    };
+    let dark = asks(reader.frame().redraw(), last).expect("the tail is visible at first");
+    let queued = reader.runtime().page_previews.interest(last, dark);
+    assert!(queued.in_view());
+
+    assert_eq!(reader.frame().wheel(10_000.0).top, 0.0);
+    let first = ids[0];
+    let top = reader.frame().redraw();
+    assert_eq!(
+        asks(top, first),
+        Some(dark),
+        "the visible head requests its preview"
+    );
+    assert!(
+        !queued.in_view(),
+        "an evicted card is ineligible without a hide event"
+    );
+
+    let bottom = reader.frame().wheel(-10_000.0);
+    assert!((bottom.top - bottom.travel).abs() < 1.0);
+    assert_eq!(
+        asks(reader.frame().redraw(), last),
+        Some(dark),
+        "returning reenters sight"
+    );
+    assert!(queued.in_view());
 }
 
 #[test]

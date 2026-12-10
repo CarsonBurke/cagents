@@ -562,6 +562,8 @@ impl<'a> VirtualRows<'a> {
 thread_local! {
     /// How many text messages this thread has built a view of.
     pub(super) static TEXT_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many page cards this thread has built a view of.
+    pub(super) static PAGE_CARD_VIEWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many virtual row descriptors this thread has submitted to chat pane views.
     static TRANSCRIPT_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -4388,8 +4390,8 @@ impl Runtime {
             cached
                 .coordination
                 .as_ref()
-                .is_some_and(|coordinated| coordinated.shows_page())
-                .then(|| self.page_previews.version()),
+                .and_then(|coordinated| coordinated.shown_page())
+                .map(|page| self.page_previews.revisions(page.id)),
         )
             .hash(&mut revision);
         // A picture is drawn again as its pixels are read, or given up on.
@@ -4722,7 +4724,20 @@ impl Runtime {
                                     let raw = self
                                         .row_expanded(item)
                                         .then(|| self.step_detail(item, cached, markdown_settings));
-                                    self.coordination_card(item, coordinated, raw)
+                                    // Other child rows build their content for each
+                                    // view. Keep this card's head and geometry
+                                    // when only another page's preview arrives.
+                                    let page_head = coordinated.shown_page().map(|shown| {
+                                        retained::kept(revision, move || {
+                                            self.artifact_view(item, shown)
+                                        })
+                                    });
+                                    self.coordination_card_with_page_head(
+                                        item,
+                                        coordinated,
+                                        raw,
+                                        page_head,
+                                    )
                                 } else {
                                     match &item.content {
                                         ItemContent::Text { .. } => self.kept_child_prose(
@@ -5077,7 +5092,7 @@ impl Runtime {
         TRANSCRIPT_ROWS.with(|rows| rows.set(rows.get() + transcript.children.len()));
         let transcript_layer = if show_transcript {
             let transcript = widget::container(
-                widget::container(virtualized::column(transcript.children, Default::default()))
+                widget::container(self.observe_page_cards(transcript.children, Default::default()))
                     .padding(
                         iced::Padding::new(step::GAP_M)
                             .top(step::GAP_M + if transcript_index > 0 { space::S } else { 0.0 })
@@ -7992,7 +8007,7 @@ impl Runtime {
         if let Some((glyph, label)) = self.timeline_activity(false, None) {
             transcript.push(self.closing_row(glyph, label, None, None));
         }
-        Some(virtualized::column(transcript.children, Default::default()))
+        Some(self.observe_page_cards(transcript.children, Default::default()))
     }
 
     /// One exchange alone, every row of it mounted, as the transcript draws
@@ -8421,11 +8436,11 @@ impl Runtime {
             self.figures.version().hash(hasher);
         }
         // So does a page card, as its preview arrives.
-        if cached
+        if let Some(page) = cached
             .and_then(|cached| cached.coordination.as_ref())
-            .is_some_and(|coordinated| coordinated.shows_page())
+            .and_then(|coordinated| coordinated.shown_page())
         {
-            self.page_previews.version().hash(hasher);
+            self.page_previews.revisions(page.id).hash(hasher);
         }
         // An agent's report says how the agent stands now, so it tracks that
         // agent, and which agent its sender names. A heading that names its

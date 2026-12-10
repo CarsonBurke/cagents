@@ -1205,13 +1205,13 @@ impl Cagents {
             Some(CardRuntime::Chat(runtime)) => match runtime.transcript_preview() {
                 // The newest exchange sits on the bottom inset; older ones
                 // run under the top one, so the clip is the inset's.
-                Some(transcript) => widget::container(
-                    widget::container(crate::interaction::inert(transcript))
+                Some(transcript) => widget::container(crate::interaction::clipped_inert(
+                    widget::container(transcript)
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .align_y(Alignment::End)
                         .clip(true),
-                )
+                ))
                 .padding(space::M)
                 .width(Length::Fill)
                 .height(Length::Fill)

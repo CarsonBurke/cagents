@@ -1861,3 +1861,54 @@ fn a_switch_between_a_subagent_and_a_parent_with_a_long_answer() {
     settle_parent.report("settle");
     press_after_return.report("first text press after return");
 }
+
+/// One preview arrives near the end of a conversation with 64 page cards.
+#[test]
+#[ignore = "a measurement, not a check; see the module documentation"]
+fn page_preview_arrival() {
+    use super::super::{PAGE_CARD_VIEWS, page_preview_tests::shown_page};
+    use uuid::Uuid;
+
+    let ids: Vec<_> = (1..=64).map(Uuid::from_u128).collect();
+    let items: Vec<_> = ids.iter().copied().map(shown_page).collect();
+    let dark = cosmic::theme::is_dark();
+    let mut stages = Stages::default();
+    let mut built = Vec::new();
+    for _ in 0..SAMPLES {
+        let mut pane = Pane::new(items.clone());
+        let id = ids[ids.len() - 2];
+        let size = (120, 40);
+        let ready = || page_previews::Outcome::Ready {
+            handle: iced::widget::image::Handle::from_rgba(
+                size.0,
+                size.1,
+                vec![0xff; (size.0 * size.1 * 4) as usize],
+            ),
+            size,
+        };
+        // Give the card the same room before and after its preview arrives.
+        assert!(pane.runtime.page_previews.begin_for_test(id, !dark));
+        drop(page_previews::complete(
+            &mut pane.runtime,
+            id,
+            !dark,
+            ready(),
+        ));
+        assert!(pane.runtime.page_previews.begin_for_test(id, dark));
+        for _ in 0..WARMUP {
+            pane.frame();
+        }
+        let before = PAGE_CARD_VIEWS.with(std::cell::Cell::get);
+        drop(page_previews::complete(
+            &mut pane.runtime,
+            id,
+            dark,
+            ready(),
+        ));
+        stages.record(pane.frame());
+        built.push(PAGE_CARD_VIEWS.with(std::cell::Cell::get) - before);
+    }
+    assert!(built.iter().all(|count| *count > 0), "{built:?}");
+    println!("page cards rebuilt per arrival: {built:?}");
+    stages.report();
+}

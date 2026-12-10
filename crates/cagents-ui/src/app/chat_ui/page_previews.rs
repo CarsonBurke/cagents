@@ -10,13 +10,21 @@
 
 use super::*;
 use crate::page_snapshot::{self, Preview};
+use iced::{
+    Event, Length, Rectangle, Size,
+    advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer, widget::Tree},
+};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 use uuid::Uuid;
 
 /// Decoded previews a conversation keeps. The least recently seen beyond
 /// these give their pixels back and are decoded again if they are reached.
 const READY: usize = 6;
-/// How far outside the viewport a card starts loading its preview, so it is
-/// usually drawn before it is reached.
+/// A card can start loading when only its top is visible. Its marker sits
+/// below the picture and captions and can still be this far below the viewport.
 const ANTICIPATE: f32 = 600.0;
 
 /// The most room a preview takes in the transcript, in logical pixels: the
@@ -57,6 +65,7 @@ pub enum Outcome {
     /// host or of image memory: it is asked for again a while later.
     Later,
     Unavailable,
+    OutOfSight,
     /// The page couldn't be drawn, which its card says.
     Failed(String),
 }
@@ -67,6 +76,7 @@ impl std::fmt::Debug for Outcome {
             Self::Ready { size, .. } => write!(formatter, "Ready({}x{})", size.0, size.1),
             Self::Later => formatter.write_str("Later"),
             Self::Unavailable => formatter.write_str("Unavailable"),
+            Self::OutOfSight => formatter.write_str("OutOfSight"),
             Self::Failed(reason) => write!(formatter, "Failed({reason})"),
         }
     }
@@ -109,6 +119,8 @@ struct Entry {
     /// Changes when the preview must be asked for again wherever it is
     /// drawn, so a card already near the viewport asks once more.
     sight: u64,
+    /// Changes when this preview's presentation or sight number changes.
+    revision: u64,
     /// How often it came back [`Outcome::Later`].
     later: u8,
 }
@@ -118,6 +130,7 @@ impl Default for Entry {
         Self {
             state: State::Unseen { size: None },
             sight: 0,
+            revision: 0,
             later: 0,
         }
     }
@@ -127,8 +140,7 @@ impl Default for Entry {
 #[derive(Default)]
 pub(super) struct PagePreviews {
     entries: HashMap<Key, Entry>,
-    /// Changes whenever any preview draws differently.
-    version: u64,
+    sight: Rc<Sight>,
     clock: u64,
 }
 
@@ -148,11 +160,33 @@ pub(super) enum Shown {
 }
 
 impl PagePreviews {
-    pub(super) fn version(&self) -> u64 {
-        self.version
+    pub(super) fn revisions(&self, id: Uuid) -> [u64; 2] {
+        // Both schemes matter because either can supply the card's initial size.
+        [false, true].map(|dark| {
+            self.entries
+                .get(&(id, dark))
+                .map_or(0, |entry| entry.revision)
+        })
     }
 
-    /// Marks page `id`'s preview as asked for, as its card's sensor would.
+    pub(super) fn interest(&self, id: Uuid, dark: bool) -> page_snapshot::Interest {
+        self.sight.visible.request(id, dark)
+    }
+
+    pub(super) fn clear_sight(&self) {
+        self.sight.visible.clear();
+    }
+
+    fn report_sight(&self, target: Target, shell: &mut Shell<'_, Message>) {
+        self.sight.collecting.set(false);
+        self.sight
+            .visible
+            .publish(&mut self.sight.frame.borrow_mut(), |((id, dark), _)| {
+                shell.publish(action(Action::LoadPagePreview(target, id, dark)));
+            });
+    }
+
+    /// Marks page `id`'s preview as asked for, as a visible card would.
     #[cfg(test)]
     pub(super) fn begin_for_test(&mut self, id: Uuid, dark: bool) -> bool {
         self.begin((id, dark))
@@ -205,10 +239,16 @@ impl PagePreviews {
                 }
             }
             Outcome::Unavailable => State::Unavailable,
+            Outcome::OutOfSight => {
+                entry.sight += 1;
+                State::Unseen { size }
+            }
             Outcome::Failed(reason) => State::Failed(reason),
         };
-        self.version += 1;
-        self.trim();
+        entry.revision += 1;
+        if matches!(entry.state, State::Ready { .. }) {
+            self.trim();
+        }
         again
     }
 
@@ -220,7 +260,7 @@ impl PagePreviews {
         {
             entry.state = State::Unseen { size };
             entry.sight += 1;
-            self.version += 1;
+            entry.revision += 1;
         }
     }
 
@@ -252,23 +292,20 @@ impl PagePreviews {
     /// Gives back every preview's pixels, while the conversation is hidden.
     /// Its cards ask again once they are seen.
     fn release_all(&mut self) {
-        let mut released = false;
         for entry in self.entries.values_mut() {
-            released |= release(entry);
-        }
-        if released {
-            self.version += 1;
+            release(entry);
         }
     }
 
+    /// The theme's other scheme can supply an initial size for this one.
+    fn other_size(&self, key: Key) -> Option<(u32, u32)> {
+        self.entries
+            .get(&(key.0, !key.1))
+            .and_then(|entry| entry.state.size())
+    }
+
     fn shown(&self, key: Key) -> (Shown, u64) {
-        // A preview in the theme's other scheme is as large, as near as can
-        // be told, so a theme change keeps the card's room.
-        let other = || {
-            self.entries
-                .get(&(key.0, !key.1))
-                .and_then(|entry| entry.state.size())
-        };
+        let other = || self.other_size(key);
         let Some(entry) = self.entries.get(&key) else {
             return (unseen(None, other()), 0);
         };
@@ -285,12 +322,11 @@ impl PagePreviews {
 }
 
 /// Gives back `entry`'s pixels, keeping its room, if it has any.
-fn release(entry: &mut Entry) -> bool {
-    let State::Ready { size, .. } = entry.state else {
-        return false;
-    };
-    entry.state = State::Unseen { size: Some(size) };
-    true
+fn release(entry: &mut Entry) {
+    if let State::Ready { size, .. } = entry.state {
+        entry.state = State::Unseen { size: Some(size) };
+        entry.revision += 1;
+    }
 }
 
 /// What a card draws of a preview it isn't showing: one given back `size`
@@ -310,12 +346,16 @@ fn unseen(size: Option<(u32, u32)>, other: Option<(u32, u32)>) -> Shown {
 /// Starts drawing page `id`'s preview in the scheme `dark` says, for the
 /// conversation `runtime` shows, if it needs drawing.
 pub(super) fn load(runtime: &mut Runtime, id: Uuid, dark: bool) -> Task<Message> {
-    if !runtime.visible.load(Ordering::Relaxed) || !runtime.page_previews.begin((id, dark)) {
+    let interest = runtime.page_previews.interest(id, dark);
+    if !runtime.visible.load(Ordering::Relaxed)
+        || !interest.in_view()
+        || !runtime.page_previews.begin((id, dark))
+    {
         return Task::none();
     }
     let target = runtime.target;
     cosmic::task::future(async move {
-        let outcome = draw(id, dark).await;
+        let outcome = draw(id, dark, interest).await;
         action(Action::PagePreviewLoaded(target, id, dark, outcome))
     })
 }
@@ -343,14 +383,16 @@ pub(super) fn recheck(runtime: &mut Runtime, id: Uuid, dark: bool) {
 /// Gives back a conversation's preview pixels while it is hidden.
 pub(super) fn sync(runtime: &mut Runtime) {
     if !runtime.visible.load(Ordering::Relaxed) {
+        runtime.page_previews.clear_sight();
         runtime.page_previews.release_all();
     }
 }
 
-async fn draw(id: Uuid, dark: bool) -> Outcome {
-    let image = match page_snapshot::preview(id, dark).await {
+async fn draw(id: Uuid, dark: bool, interest: page_snapshot::Interest) -> Outcome {
+    let image = match page_snapshot::preview(&interest).await {
         Preview::Image(image) => image,
         Preview::Later => return Outcome::Later,
+        Preview::OutOfSight => return Outcome::OutOfSight,
         Preview::Unavailable => return Outcome::Unavailable,
         Preview::Failed(reason) => return Outcome::Failed(reason),
     };
@@ -359,23 +401,26 @@ async fn draw(id: Uuid, dark: bool) -> Outcome {
     };
     let bound = largest();
     let decoded = images::run_worker(move || {
-        images::decode_handle(
-            &image,
-            images::budget(),
-            Some(bound),
-            cagents_browser::protocol::MAX_SNAPSHOT_IMAGE,
-            images::DecodeAdmission::Wait,
-        )
+        interest.in_view().then(|| {
+            images::decode_handle(
+                &image,
+                images::budget(),
+                Some(bound),
+                cagents_browser::protocol::MAX_SNAPSHOT_IMAGE,
+                images::DecodeAdmission::Wait,
+            )
+        })
     })
     .await;
     match decoded {
-        Ok(images::Loaded::Ready(handle)) => Outcome::Ready {
+        Ok(Some(images::Loaded::Ready(handle))) => Outcome::Ready {
             handle,
             size: drawn,
         },
-        Ok(images::Loaded::Deferred(_)) | Err(_) => Outcome::Later,
+        Ok(None) => Outcome::OutOfSight,
+        Ok(Some(images::Loaded::Deferred(_))) | Err(_) => Outcome::Later,
         // A kept image that doesn't decode is drawn again.
-        Ok(images::Loaded::Unavailable | images::Loaded::Failed(_)) => {
+        Ok(Some(images::Loaded::Unavailable | images::Loaded::Failed(_))) => {
             let _ = tokio::task::spawn_blocking(move || page_snapshot::forget(id, dark)).await;
             Outcome::Later
         }
@@ -383,6 +428,19 @@ async fn draw(id: Uuid, dark: bool) -> Outcome {
 }
 
 impl Runtime {
+    pub(super) fn observe_page_cards<'a>(
+        &'a self,
+        rows: Vec<virtualized::Row<'a, Message>>,
+        window: virtualized::Window,
+    ) -> Element<'a, Message> {
+        virtualized::observed_column(
+            rows,
+            window,
+            || self.page_previews.sight.collecting.set(true),
+            |shell| self.page_previews.report_sight(self.target, shell),
+        )
+    }
+
     /// What page `shown`'s card draws of its preview, with the mark that asks
     /// for it. A device's pages are kept on the device, where this window
     /// draws none.
@@ -397,7 +455,11 @@ impl Runtime {
         let (preview, sight) = self.page_previews.shown((shown.id, dark));
         let mark = match preview {
             Shown::Failed(_) | Shown::Nothing => None,
-            _ => Some(sighted(self.target, shown.id, dark, sight)),
+            _ => Some(Element::new(Mark {
+                viewport: self.page_previews.sight.clone(),
+                key: (shown.id, dark),
+                sight,
+            })),
         };
         (preview, mark)
     }
@@ -413,16 +475,83 @@ pub(super) fn room(size: (u32, u32)) -> Element<'static, Message> {
     images::preview::room_within(size.0, size.1, most())
 }
 
-/// Asks for page `id`'s preview whenever its card comes near the viewport,
-/// and again wherever it is drawn when `sight` changes.
-fn sighted(target: Target, id: Uuid, dark: bool, sight: u64) -> Element<'static, Message> {
-    iced::widget::sensor(iced::widget::Space::new().width(1).height(1))
-        .key((id, dark, sight))
-        .anticipate(ANTICIPATE)
-        .on_show(move |_| action(Action::LoadPagePreview(target, id, dark)))
-        // Leaving the viewport is what lets coming back ask again.
-        .on_hide(action(Action::FigureOutOfSight))
-        .into()
+/// Marks report during a redraw; the transcript publishes the whole frame
+/// after visiting its intersecting rows. An evicted row gets no hide event.
+#[derive(Default)]
+struct Sight {
+    frame: RefCell<Vec<(Key, u64)>>,
+    collecting: Cell<bool>,
+    visible: page_snapshot::Visibility,
+}
+
+impl Drop for PagePreviews {
+    fn drop(&mut self) {
+        self.clear_sight();
+    }
+}
+
+struct Mark {
+    viewport: Rc<Sight>,
+    key: Key,
+    sight: u64,
+}
+
+impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Mark {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(1.0), Length::Fixed(1.0))
+    }
+
+    fn layout(
+        &mut self,
+        _: &mut Tree,
+        _: &cosmic::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::atomic(limits, 1.0, 1.0)
+    }
+
+    fn draw(
+        &self,
+        _: &Tree,
+        _: &mut cosmic::Renderer,
+        _: &cosmic::Theme,
+        _: &renderer::Style,
+        _: Layout<'_>,
+        _: mouse::Cursor,
+        _: &Rectangle,
+    ) {
+    }
+
+    fn update(
+        &mut self,
+        _: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        _: mouse::Cursor,
+        _: &cosmic::Renderer,
+        _: &mut dyn Clipboard,
+        _: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if self.viewport.collecting.get()
+            && matches!(
+                event,
+                Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+        {
+            let bounds = layout.bounds();
+            // The column already excludes wholly hidden rows. The marker
+            // follows the card itself, so an open detail below it can't keep
+            // its preview in the queue after the card has scrolled past.
+            if bounds.y >= viewport.y && viewport.distance(bounds.position()) <= ANTICIPATE {
+                let mut frame = self.viewport.frame.borrow_mut();
+                let request = (self.key, self.sight);
+                if !frame.contains(&request) {
+                    frame.push(request);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -442,9 +571,9 @@ mod tests {
         let key = (Uuid::from_u128(1), false);
         assert!(previews.begin(key));
         assert!(!previews.begin(key), "one request at a time");
-        let version = previews.version();
+        let revision = previews.revisions(key.0);
         previews.complete(key, ready());
-        assert_ne!(previews.version(), version, "the card draws it");
+        assert_ne!(previews.revisions(key.0), revision, "the card draws it");
         assert!(matches!(previews.shown(key).0, Shown::Ready(_)));
         assert!(
             !previews.begin(key),
@@ -524,11 +653,28 @@ mod tests {
     }
 
     #[test]
+    fn a_skipped_request_rearms_its_card_without_spending_a_retry() {
+        let mut previews = PagePreviews::default();
+        let key = (Uuid::from_u128(1), false);
+        for sight in 1..=u64::from(TRIES) {
+            assert!(previews.begin(key));
+            let before = previews.revisions(key.0);
+            assert!(!previews.complete(key, Outcome::OutOfSight));
+            assert_eq!(previews.shown(key).1, sight);
+            assert_ne!(previews.revisions(key.0), before);
+        }
+        assert!(previews.begin(key));
+        assert!(previews.complete(key, Outcome::Later));
+    }
+
+    #[test]
     fn a_theme_change_keeps_the_room_of_the_preview_in_the_other_scheme() {
         let mut previews = PagePreviews::default();
         let light = (Uuid::from_u128(1), false);
+        let before = previews.revisions(light.0);
         previews.begin(light);
         previews.complete(light, ready());
+        assert_ne!(previews.revisions(light.0), before);
         assert!(matches!(
             previews.shown((light.0, true)).0,
             Shown::Pending((1440, 600), true)
