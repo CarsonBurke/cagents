@@ -14489,25 +14489,25 @@ fn a_provider_that_refuses_images_keeps_the_pasted_text_at_the_caret() {
     let note = paste(&mut app, Some("Look at "), true);
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer.text(), "Look at the chart");
-    assert_eq!(
-        note.as_deref(),
-        Some("Pasted text without its images. Send stopped. Send it again when ready.")
+    let stopped = Some(
+        "Pasted the text without its image: this provider does not accept images. Send stopped. \
+         Send it again when ready."
+            .to_owned(),
     );
+    assert_eq!(note, stopped);
     assert!(!runtime.attachment_inserts.admission.has_pending_send());
     assert!(
         runtime.commands.is_idle(),
         "nothing went out without the image"
     );
 
+    // The stopped Send's note stands until the reader sends again.
     let note = paste(&mut app, Some("Now: "), false);
     assert_eq!(
         chat_runtime(&app, card).composer.text(),
         "Now: Look at the chart"
     );
-    assert_eq!(
-        note.as_deref(),
-        Some("Pasted the text without its image. This provider does not accept images.")
-    );
+    assert_eq!(note, stopped);
 
     let note = paste(&mut app, None, false);
     assert_eq!(
@@ -14547,12 +14547,12 @@ fn an_image_loaded_after_the_provider_refuses_images_is_not_attached() {
     }
     // A file still attaches.
     let (mut app, card, target) = image_refusing_app();
-    let runtime = app.chat_runtime_mut(target).unwrap();
+    let insert = app
+        .chat_runtime_mut(target)
+        .unwrap()
+        .begin_attachment_insert();
     let notes = Attachment::file("/fixture/notes.txt");
-    drop(app.handle_chat_ui(Action::AttachmentsPrepared(
-        runtime.begin_attachment_insert(),
-        Ok(vec![notes.clone()]),
-    )));
+    drop(app.handle_chat_ui(Action::AttachmentsPrepared(insert, Ok(vec![notes.clone()]))));
     assert_eq!(chat_runtime(&app, card).attachments, [notes]);
 }
 
@@ -14623,6 +14623,59 @@ fn a_dropped_image_the_provider_refuses_goes_in_as_its_path() {
             Some(
                 "This provider does not accept images. Inserted the dropped images' paths as text."
             )
+        );
+    });
+}
+
+/// A provider that says it refuses images while a dropped image is still
+/// loading leaves it out and says why, rather than blaming the model.
+#[test]
+fn a_dropped_image_still_loading_when_the_provider_refuses_images_is_left_out() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let (mut app, card, target) = image_refusing_app();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .refuses_images = false;
+        drop(
+            app.handle_chat_ui(Action::Dropped(
+                target,
+                file_drop::Payload::new(
+                    "text/uri-list".into(),
+                    Url::from_file_path(&image.path)
+                        .unwrap()
+                        .as_str()
+                        .as_bytes()
+                        .to_vec(),
+                ),
+            )),
+        );
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let ticket = attachment_inserts::Work::from_pending(
+            runtime
+                .attachment_inserts
+                .admission
+                .pending_files()
+                .expect("the dropped image loads"),
+        );
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .refuses_images = true;
+        drop(app.handle_chat_ui(Action::DropPrepared(
+            ticket,
+            Provider::Muse,
+            Arc::new(file_drop::Insertion::default()),
+            false,
+            Ok(vec![image.clone()]),
+        )));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachments.is_empty());
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert_eq!(runtime.error, None);
+        assert_eq!(
+            runtime.composer_note(),
+            Some("This provider does not accept images. Drop the other files again without them.")
         );
     });
 }

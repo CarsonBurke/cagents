@@ -6945,7 +6945,12 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                if self.provider_refuses_images() {
+                                    "Attach files…"
+                                } else {
+                                    "Attach files or images…"
+                                }
+                                .into(),
                                 "Add to this draft".into(),
                                 None,
                             ),

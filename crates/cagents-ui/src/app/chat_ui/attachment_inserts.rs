@@ -24,10 +24,13 @@ const DROP_WORKERS_BUSY: &str =
     "Earlier file checks are still running. Inserted the dropped paths as text.";
 const PASTED_WITHOUT_REFUSED_IMAGE: &str =
     "Pasted the text without its image. This provider does not accept images.";
+const PASTED_WITHOUT_REFUSED_IMAGE_SEND_AGAIN: &str = "Pasted the text without its image: this provider does not accept images. Send stopped. Send it again when ready.";
 const CHOSEN_WITHOUT_IMAGES: &str =
     "Left out the chosen images: this provider does not accept images.";
 const IMAGES_REFUSED_WHILE_LOADING: &str =
     "This provider does not accept images. Attach the other files again without them.";
+const DROPPED_IMAGES_REFUSED_WHILE_LOADING: &str =
+    "This provider does not accept images. Drop the other files again without them.";
 const DROPPED_IMAGES_AS_TEXT: &str =
     "This provider does not accept images. Inserted the dropped images' paths as text.";
 
@@ -72,6 +75,15 @@ enum SkippedImages<'a> {
 }
 
 impl SkippedImages<'_> {
+    /// What the composer says when the skipped images also stopped a Send
+    /// that was waiting for the paste.
+    fn send_again(&self) -> &'static str {
+        match self {
+            Self::Offered(PASTED_WITHOUT_REFUSED_IMAGE) => PASTED_WITHOUT_REFUSED_IMAGE_SEND_AGAIN,
+            Self::Offered(_) | Self::Carried(..) => PASTED_WITHOUT_IMAGES_SEND_AGAIN,
+        }
+    }
+
     fn notice(self, held: &[Attachment]) -> Option<&'static str> {
         match self {
             Self::Offered(notice) => Some(notice),
@@ -1085,6 +1097,13 @@ impl Cagents {
                         <= runtime.attachment_capacity())
             {
                 Ok(attachments)
+            } else if runtime.session.launch.provider == provider
+                && runtime.provider_refuses_images()
+                && attachments.iter().any(view::is_image_attachment)
+            {
+                Err(clipboard_image::StagingError::Refused(
+                    DROPPED_IMAGES_REFUSED_WHILE_LOADING.into(),
+                ))
             } else {
                 Err(clipboard_image::StagingError::Refused(
                     "The model or attachment limit changed while files loaded. Attach them again."
@@ -1170,10 +1189,10 @@ impl Cagents {
             return Task::none();
         }
         let rules = chat::AttachmentRules::for_provider(runtime.session.launch.provider);
-        // Images the chat won't take stay text whatever their size.
+        // Images the provider refuses stay text whatever their size.
         if carried.is_empty()
             || rules.max_image_bytes == u64::MAX
-            || !runtime.accepts_draft_images()
+            || runtime.provider_refuses_images()
         {
             return self.finish_text_paste(
                 job.input,
@@ -1232,12 +1251,12 @@ impl Cagents {
             Vec::new(),
             carried,
         );
+        let send_again = skipped
+            .as_ref()
+            .map_or(PASTED_WITHOUT_IMAGES_SEND_AGAIN, SkippedImages::send_again);
         if let Some(notice) = skipped.and_then(|skipped| skipped.notice(&runtime.attachments)) {
-            if runtime.keep_draft_after_attachment_failure(PASTED_WITHOUT_IMAGES_SEND_AGAIN)
-                || runtime.update_standing_note(
-                    composer_note::Standing::SendAgain,
-                    PASTED_WITHOUT_IMAGES_SEND_AGAIN,
-                )
+            if runtime.keep_draft_after_attachment_failure(send_again)
+                || runtime.update_standing_note(composer_note::Standing::SendAgain, send_again)
             {
                 runtime.drop_attempt_note();
             } else {
