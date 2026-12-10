@@ -1654,23 +1654,23 @@ impl Handle {
     /// its worktree's path, absolute or, as a listing of one project shows
     /// it, relative to the project's primary checkout.
     fn card(board: &Board, name: &str) -> Result<Item, String> {
-        // A path names a worktree however it is spelled: through a symlink,
-        // or as Git recorded it.
-        let path = Path::new(name)
+        let path = Path::new(name);
+        let absolute = path
             .is_absolute()
-            .then(|| std::fs::canonicalize(name).ok())
+            .then(|| path.canonicalize().ok())
             .flatten();
-        let rooted = |item: &Item| {
-            if Path::new(name).is_absolute() {
-                return None;
-            }
-            board
-                .projects
-                .iter()
-                .find(|project| project.repository == item.project)
-                .and_then(|project| project.root.as_ref())
-                .map(|root| root.join(name))
-        };
+        // Resolve a relative name once per project. Keep the recorded spelling
+        // usable even when the checkout is missing and cannot be canonicalized.
+        let project_paths: HashMap<_, _> = board
+            .projects
+            .iter()
+            .filter(|_| path.is_relative())
+            .filter_map(|project| {
+                let rooted = project.root.as_ref()?.join(path);
+                let canonical = rooted.canonicalize().ok();
+                Some((&project.repository, (rooted, canonical)))
+            })
+            .collect();
         let mut matches = board
             .items
             .iter()
@@ -1685,13 +1685,16 @@ impl Handle {
                     crate::work::ItemKey::Worktree(_) => item.branch.as_deref() == Some(name),
                 }) || item.key.storage_key() == name
                     || item.worktree.as_ref().is_some_and(|worktree| {
-                        worktree.path == Path::new(name)
-                            || rooted(item).is_some_and(|rooted| {
+                        let relative = project_paths.get(&item.project);
+                        let canonical = absolute
+                            .as_ref()
+                            .or_else(|| relative.and_then(|(_, canonical)| canonical.as_ref()));
+                        worktree.path == path
+                            || relative.is_some_and(|(rooted, _)| {
                                 rooted.components().eq(worktree.path.components())
                             })
-                            || path.as_ref().is_some_and(|path| {
-                                std::fs::canonicalize(&worktree.path)
-                                    .is_ok_and(|card| card == *path)
+                            || canonical.is_some_and(|path| {
+                                worktree.path.canonicalize().is_ok_and(|card| card == *path)
                             })
                     })
             })
