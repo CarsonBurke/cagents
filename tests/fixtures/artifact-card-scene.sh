@@ -90,7 +90,7 @@ if [ -z "$opened" ]; then
 fi
 # The turn's steps fold into its activity group; the card stands apart.
 shot artifact-card
-open=$(locate '[0-9]x[0-9]+ +Open$')
+open=$(locate 'Open page Bundle size')
 if [ -n "$open" ]; then
     "$ne" drive hover "$open" >/dev/null 2>&1
     sleep 3

@@ -396,6 +396,7 @@ impl Coordinated {
 const PLAN_VERB: &str = "Proposed a plan";
 /// What a page's row says the agent did, before its title.
 const ARTIFACT_VERB: &str = "Shared a page";
+const ARTIFACT_REFUSED_VERB: &str = "Couldn't share";
 
 /// How an answered plan stands, as its row's status, given how its call
 /// `status` was reported with `output`.
@@ -1945,23 +1946,45 @@ impl Runtime {
                 .filter(|line| !line.is_empty()),
             ..RowStatus::error(text)
         };
-        let state = match status {
-            ToolStatus::Running => RowStatus::live("Saving"),
-            ToolStatus::Failed => failed("Failed"),
-            ToolStatus::Denied => RowStatus {
-                detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
-                ..RowStatus::plain("Denied").marked(disclosure::Mark::Denied)
-            },
-            // It ran, but what it printed doesn't say which copy was kept.
-            _ => RowStatus::plain("Not saved"),
+        // A refused page was never shared, so the row doesn't say it was.
+        let (verb, state) = match status {
+            ToolStatus::Running => ("Sharing a page", RowStatus::live("Saving")),
+            ToolStatus::Failed => (ARTIFACT_REFUSED_VERB, failed("Failed")),
+            ToolStatus::Denied => (
+                ARTIFACT_REFUSED_VERB,
+                RowStatus {
+                    detail: Some(last_line(output).to_owned()).filter(|line| !line.is_empty()),
+                    ..RowStatus::plain("Denied").marked(disclosure::Mark::Denied)
+                },
+            ),
+            ToolStatus::Stopped => (ARTIFACT_REFUSED_VERB, RowStatus::plain("Stopped")),
+            // It ran, and likely kept the page, but what it printed doesn't
+            // name the copy, as when its output was cut or piped elsewhere.
+            _ => (
+                ARTIFACT_VERB,
+                RowStatus {
+                    detail: Some("The command's output didn't name the saved copy.".to_owned()),
+                    ..RowStatus::plain("Can't open from here")
+                },
+            ),
+        };
+        // Why a page wasn't shared is the row's one clue, so it leads.
+        let preview = match status {
+            ToolStatus::Failed | ToolStatus::Denied => state
+                .detail
+                .as_deref()
+                .and_then(|detail| detail.lines().map(str::trim).find(|line| !line.is_empty()))
+                .unwrap_or_default()
+                .to_owned(),
+            _ => String::new(),
         };
         Row {
             glyph: Icon::Browser,
-            verb: ARTIFACT_VERB,
+            verb,
             shown: Self::short_description(&title, LABEL_CHARS),
             label: title.clone(),
             tag: String::new(),
-            preview: String::new(),
+            preview,
             agent_type: None,
             full: title,
             state,
@@ -1987,31 +2010,70 @@ impl Runtime {
             crate::artifact::size_label(shown.bytes)
         ))
         .class(cosmic::theme::Text::Custom(design::muted_text));
-        let open = crate::ui_controls::button::secondary("Open")
-            .icon(Icon::Open.handle())
-            .name(format!("Open page {}", shown.title))
-            .on_press(action(Action::OpenArtifact(self.target, shown.clone())));
+        // The card is the control: anywhere on it opens the page, as a row
+        // opens from anywhere on it, so the pointer and the keyboard meet
+        // one way in. "Open" says so where the eye ends.
+        let affordance = widget::row::with_children(vec![
+            muted_glyph(Icon::Open, design::COMPACT_ICON_SIZE),
+            design::heading("Open").into(),
+        ])
+        .spacing(step::GAP_XS)
+        .align_y(Alignment::Center);
         let content = widget::row::with_children(vec![
             muted_glyph(Icon::Browser, design::LEADING_ICON_SIZE),
             widget::column::with_children(vec![title.into(), kind.into()])
                 .spacing(step::GAP_XS)
                 .width(Length::Fill)
                 .into(),
-            crate::interaction::tooltip(open, "Opens the page in a browser".to_owned()),
+            affordance.into(),
         ])
         .spacing(step::GAP_M)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        let card = widget::container(content)
-            .class(design::surface(
-                Some(design::raised),
-                [design::RADIUS_M; 4],
-                true,
-            ))
-            .padding(step::GAP_M)
-            .width(Length::Fill);
+        let body = crate::interaction::a11y_target(
+            widget::button::custom(content)
+                .name(format!("Open page {}", shown.title))
+                .description("Opens the page in a browser")
+                .class(crate::ui_controls::control_style(false, None))
+                .padding(step::GAP_M)
+                .width(Length::Fill)
+                .on_press(action(Action::OpenArtifact(self.target, shown.clone()))),
+        );
+        let body = crate::interaction::tooltip(body, "Opens the page in a browser".to_owned());
         let owner = self.row_target(item);
-        let source = if self.row_expanded(item) {
+        let expanded = self.row_expanded(item);
+        // As a step row's own button does, this reaches the command behind
+        // the card from the keyboard.
+        let details = crate::ui_controls::icon_button(
+            if expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            if expanded {
+                "Hide details"
+            } else {
+                "Show details"
+            },
+        )
+        .on_press(action(Action::Toggle(self.target, owner.clone())));
+        let card = widget::container(
+            widget::row::with_children(vec![body, details.into()])
+                .spacing(step::GAP_XS)
+                .padding(iced::Padding {
+                    right: step::GAP_S,
+                    ..iced::Padding::ZERO
+                })
+                .align_y(Alignment::Center)
+                .width(Length::Fill),
+        )
+        .class(design::surface(
+            Some(design::raised),
+            [design::RADIUS_M; 4],
+            true,
+        ))
+        .width(Length::Fill);
+        let source = if expanded {
             "Hide details"
         } else {
             "Show details"
