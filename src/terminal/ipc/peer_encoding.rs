@@ -4,6 +4,11 @@ use std::cell::Cell;
 
 use super::PROTOCOL_VERSION;
 
+pub use cagents_repository::peer_encoding::{
+    CONVERSATION_ISSUES, PULL_REQUEST_READS, WORKTREE_HEAD_COMPARISON, before_conversation_issues,
+    before_pull_request_reads, before_worktree_head_comparison, encoding_before,
+};
+
 /// The first protocol with `ToolStatus::Waiting`. An older client is told such
 /// an agent is running, which is what it was before: it hasn't finished.
 pub const WAITING_TOOL_STATUS: u16 = 166;
@@ -167,36 +172,6 @@ pub fn before_conversation_taking<T>(_: &T) -> bool {
 /// for permission, as it was before.
 pub const PLAN_WAITS: u16 = 262;
 
-/// The first protocol whose pull requests say when and as whom GitHub was
-/// read. A client before it is sent them without.
-pub const PULL_REQUEST_READS: u16 = 263;
-
-/// Omit the trailing read from older wire layouts.
-pub fn before_pull_request_reads<T>(_: &T) -> bool {
-    encoding_before(PULL_REQUEST_READS)
-}
-
-/// The first protocol whose conversation worktrees and board cards say how
-/// their commit compares with their pull request's head, each side of it
-/// unknown until Git has answered. A client before it is sent them without,
-/// and marks nothing.
-pub const WORKTREE_HEAD_COMPARISON: u16 = 288;
-
-/// Omit the trailing head comparison from older wire layouts.
-pub fn before_worktree_head_comparison<T>(_: &T) -> bool {
-    encoding_before(WORKTREE_HEAD_COMPARISON)
-}
-
-/// The first protocol whose conversation lists carry the issues the
-/// conversation named, which chats link as they link pull requests. A client
-/// before it is sent the list without them, and links no issue.
-pub const CONVERSATION_ISSUES: u16 = 289;
-
-/// Omit the trailing issues from older wire layouts.
-pub fn before_conversation_issues<T>(_: &T) -> bool {
-    encoding_before(CONVERSATION_ISSUES)
-}
-
 /// The first protocol whose chat snapshots say what the provider will run in
 /// the conversation by itself: its scheduled jobs and the wakeup a loop set.
 /// A client before it is sent snapshots without, and shows nothing; an update
@@ -279,8 +254,6 @@ pub fn before_history_extents<T>(_: &T) -> bool {
 }
 
 thread_local! {
-    /// The older protocol this thread is encoding a message for.
-    static ENCODING_FOR: Cell<Option<u16>> = const { Cell::new(None) };
     /// The older protocol this thread is decoding a message from.
     static DECODING_FROM: Cell<Option<u16>> = const { Cell::new(None) };
 }
@@ -295,20 +268,10 @@ thread_local! {
 /// write to a client must serialize inside this scope (as
 /// `ServerEnvelopeRef::serialize` does).
 pub fn encoding_for<R>(protocol: u16, encode: impl FnOnce() -> R) -> R {
-    struct Restore(Option<u16>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ENCODING_FOR.set(self.0);
-        }
-    }
-    let older = (protocol < PROTOCOL_VERSION).then_some(protocol);
-    let _restore = Restore(ENCODING_FOR.replace(older));
-    encode()
-}
-
-/// Whether the value being encoded goes to a client from before `protocol`.
-pub fn encoding_before(protocol: u16) -> bool {
-    ENCODING_FOR.get().is_some_and(|older| older < protocol)
+    cagents_repository::peer_encoding::encoding_for(
+        (protocol < PROTOCOL_VERSION).then_some(protocol),
+        encode,
+    )
 }
 
 /// Runs `decode` with this thread decoding a message from a peer of
