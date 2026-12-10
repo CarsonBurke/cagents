@@ -15257,6 +15257,27 @@
               ]
             ]
           }
+        ],
+        [
+          "chat_schedule",
+          {
+            "Struct": [
+              [
+                "chat_id",
+                "Bytes"
+              ],
+              [
+                "generation",
+                "U64"
+              ],
+              [
+                "schedule",
+                {
+                  "Container": "cagents::chat::schedule::Schedule"
+                }
+              ]
+            ]
+          }
         ]
       ]
     },
