@@ -39,13 +39,16 @@ fn boot_prefix(boot: &BootId) -> String {
     fingerprint(boot.as_str().as_bytes())
 }
 
-fn directory_name(runtime: &Path, boot: &BootId, machine: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut scope = Sha256::new();
-    scope.update(machine.as_bytes());
-    scope.update([0]);
-    scope.update(runtime.as_os_str().as_bytes());
-    format!("{}-{:x}", boot_prefix(boot), scope.finalize())
+fn directory_name(runtime: &Path, boot: &BootId) -> String {
+    format!(
+        "{}-{}",
+        boot_prefix(boot),
+        fingerprint(runtime.as_os_str().as_bytes())
+    )
+}
+
+fn is_hash(part: &str) -> bool {
+    part.len() == 64 && part.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn machine() -> Option<String> {
@@ -70,6 +73,14 @@ fn private_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn existing_runtime(runtime: &Path) -> Result<bool, String> {
+    match private_directory(runtime) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 fn lock(runtime: &Path, operation: i32) -> Result<crate::instance::OwnedLock, String> {
     crate::instance::owned_lock(&runtime.join("final-snapshot.lock"), operation)
         .map_err(|error| error.to_string())
@@ -87,25 +98,30 @@ fn read_location(runtime: &Path, boot: &BootId) -> Result<Option<Location>, Stri
         return Err("Retained snapshot location is oversized".into());
     }
     let location: Location = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if location.directory.file_name()
-        != Some(OsStr::new(&directory_name(
-            runtime,
-            &location.boot,
-            &location.machine,
-        )))
-        || location.directory.parent().and_then(Path::file_name) != Some(OsStr::new(CACHE))
+    let machine = location.directory.parent();
+    if !is_hash(&location.machine)
+        || machine.and_then(Path::file_name) != Some(OsStr::new(&location.machine))
+        || machine.and_then(Path::parent).and_then(Path::file_name) != Some(OsStr::new(CACHE))
+        || location.directory.file_name()
+            != Some(OsStr::new(&directory_name(runtime, &location.boot)))
     {
         return Err("Retained snapshot location does not belong to this runtime and boot".into());
     }
     Ok((location.boot == *boot).then_some(location))
 }
 
-fn validate_location(location: &Location) -> Result<(), String> {
-    let root = location
+fn machine_root(location: &Location) -> &Path {
+    location
         .directory
         .parent()
-        .expect("validated snapshot location");
-    private_directory(root)
+        .expect("validated snapshot location")
+}
+
+fn validate_location(location: &Location) -> Result<(), String> {
+    let machine = machine_root(location);
+    let cache = machine.parent().expect("validated snapshot cache root");
+    private_directory(cache)
+        .and_then(|()| private_directory(machine))
         .and_then(|()| private_directory(&location.directory))
         .map_err(|error| error.to_string())
 }
@@ -119,7 +135,16 @@ fn write_location(runtime: &Path, location: &Location) -> Result<(), String> {
 }
 
 fn open_private(path: &Path) -> Result<Option<File>, String> {
-    match open_existing_private_file_readonly(path) {
+    let mut opened = open_existing_private_file_readonly(path);
+    // A reader can open the old inode just before migration unlinks it.
+    // Its link count then fails validation even though the new copy exists.
+    if opened
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    {
+        opened = open_existing_private_file_readonly(path);
+    }
+    match opened {
         Ok(file) => Ok(Some(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.to_string()),
@@ -183,7 +208,13 @@ pub(super) fn save(path: &Path, bytes: &[u8]) -> Result<(), String> {
 pub(super) fn publish(path: &Path, proof: &HostSessionProof, bytes: &[u8]) -> Result<(), String> {
     let runtime = runtime_path(path);
     let _gate = lock(runtime, libc::LOCK_SH)?;
-    if let Some(location) = read_location(runtime, &proof.boot_id)?
+    let location = read_location(runtime, &proof.boot_id)
+        .inspect_err(
+            |error| tracing::warn!(%error, "Could not locate the retained snapshot disk cache"),
+        )
+        .ok()
+        .flatten();
+    if let Some(location) = location
         && location.writer.as_ref() == Some(proof)
         // A legacy copy is authoritative until a stopped helper's receipt is
         // migrated. Keep publishing there if a handoff left that copy in use.
@@ -223,7 +254,9 @@ pub fn start(proof: &HostSessionProof) -> Result<(), String> {
             let root = crate::transcript_cache::prepare_disk_root(&dirs.cache_dir().join(CACHE))
                 .map_err(|error| error.to_string())?;
             let machine = machine().ok_or("No machine identity for the retained snapshot cache")?;
-            let directory = root.join(directory_name(&runtime, &proof.boot_id, &machine));
+            let directory = root
+                .join(&machine)
+                .join(directory_name(&runtime, &proof.boot_id));
             crate::secure_file::prepare_private_directory(&directory)
                 .map_err(|error| error.to_string())?;
             Location {
@@ -234,6 +267,22 @@ pub fn start(proof: &HostSessionProof) -> Result<(), String> {
             }
         }
     };
+    if !location
+        .directory
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        let root = machine_root(&location)
+            .parent()
+            .expect("validated snapshot cache root");
+        if crate::transcript_cache::prepare_disk_root(root).map_err(|error| error.to_string())?
+            != root
+        {
+            return Err("Retained snapshot cache directory changed after publication".into());
+        }
+        crate::secure_file::prepare_private_directory(&location.directory)
+            .map_err(|error| error.to_string())?;
+    }
     validate_location(&location)?;
     location.writer = Some(proof.clone());
     write_location(&runtime, &location)
@@ -244,6 +293,9 @@ pub fn start(proof: &HostSessionProof) -> Result<(), String> {
 /// existing receipts is interrupted.
 pub fn export(boot: &BootId) -> Result<(), String> {
     let runtime = registry::directory(Kind::Native)?;
+    if !existing_runtime(&runtime)? {
+        return Ok(());
+    }
     let Some(mut location) = read_location(&runtime, boot)? else {
         return Ok(());
     };
@@ -315,28 +367,14 @@ fn sweep_temporary(runtime: &Path, directory: &Path) -> Result<(), String> {
 }
 
 fn sweep_previous_boots(location: &Location, boot: &BootId) -> Result<(), String> {
-    let root = location
-        .directory
-        .parent()
-        .expect("validated snapshot location");
     let current = boot_prefix(boot);
-    let (_, scope) = location
-        .directory
-        .file_name()
-        .and_then(OsStr::to_str)
-        .and_then(|name| name.split_once('-'))
-        .expect("validated snapshot location");
-    for entry in fs::read_dir(root).map_err(|error| error.to_string())? {
+    for entry in fs::read_dir(machine_root(location)).map_err(|error| error.to_string())? {
         let entry = entry.map_err(|error| error.to_string())?;
         let name = entry.file_name();
         let Some((boot, runtime)) = name.to_str().and_then(|name| name.split_once('-')) else {
             continue;
         };
-        if boot != current
-            && runtime == scope
-            && boot.len() == 64
-            && boot.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
+        if boot != current && is_hash(boot) && is_hash(runtime) {
             match private_directory(&entry.path()).and_then(|()| fs::remove_dir_all(entry.path())) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -408,6 +446,9 @@ fn matches_path(receipt: &Receipt, file_path: &Path, boot: &BootId) -> Result<bo
 
 pub fn collect(proof: &HostSessionProof) -> Result<(), String> {
     let runtime = registry::directory(Kind::Native)?;
+    if !existing_runtime(&runtime)? {
+        return Ok(());
+    }
     sweep_temporary(&runtime, &runtime)?;
     let Some(location) = read_location(&runtime, &proof.boot_id)? else {
         return Ok(());

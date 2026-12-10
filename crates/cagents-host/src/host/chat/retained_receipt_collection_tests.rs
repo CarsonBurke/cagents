@@ -482,27 +482,25 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
 
     let interrupted = disk.join(format!(".actor-final-payload-{}", uuid::Uuid::new_v4()));
     fs::write(&interrupted, b"incomplete publication").unwrap();
-    let (_, scope) = disk
-        .file_name()
+    // Old boot payloads can have a different runtime path. A shared cache
+    // may also hold a different machine's disk copies.
+    let obsolete_name = format!("{}-{}", "1".repeat(64), "2".repeat(64));
+    let previous_boot = disk.with_file_name(&obsolete_name);
+    let another_machine = disk
+        .parent()
         .unwrap()
-        .to_str()
-        .unwrap()
-        .split_once('-')
-        .unwrap();
-    let previous_boot = disk.with_file_name(format!("{}-{scope}", "1".repeat(64)));
-    let separate_runtime = disk.with_file_name(format!("{}-{}", "1".repeat(64), "2".repeat(64)));
-    crate::secure_file::prepare_private_directory(&separate_runtime).unwrap();
+        .with_file_name("3".repeat(64))
+        .join(obsolete_name);
+    crate::secure_file::prepare_private_directory(&another_machine).unwrap();
     crate::secure_file::prepare_private_directory(&previous_boot).unwrap();
     fs::write(previous_boot.join(filename), &original_bytes).unwrap();
     chat::runtime::collect_final_snapshot_storage(&replacement).unwrap();
     assert!(!interrupted.exists());
     assert!(!previous_boot.exists());
-    assert!(separate_runtime.is_dir());
+    assert!(another_machine.is_dir());
     assert!(!legacy.final_receipt.exists());
-    assert!(
-        disk.join(legacy.final_receipt.file_name().unwrap())
-            .exists()
-    );
+    let migrated = disk.join(legacy.final_receipt.file_name().unwrap());
+    let migrated_bytes = fs::read(&migrated).unwrap();
     assert_eq!(fs::read(&closed.final_receipt).unwrap(), original_bytes);
 
     let retired = fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
@@ -523,6 +521,8 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
     fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
     drop(replacement_lease);
     chat::runtime::export_final_snapshots_for_downgrade().unwrap();
+    assert!(!migrated.exists());
+    assert_eq!(fs::read(&legacy.final_receipt).unwrap(), migrated_bytes);
     assert!(!closed.final_receipt.exists());
     assert_eq!(
         serde_json::from_reader::<_, serde_json::Value>(
@@ -540,4 +540,27 @@ fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes()
     fs::remove_file(&old_path).unwrap();
     chat::runtime::start_final_snapshot_storage(&replacement).unwrap();
     assert!(fixture::recover_lost_close(instance, &closed, &proof).is_err());
+
+    let location = runtime.join("final-snapshot-storage");
+    let saved_location = fs::read(&location).unwrap();
+    fs::write(&location, b"interrupted location").unwrap();
+    let fallback = fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
+    assert_eq!(fallback.final_receipt.parent(), Some(runtime));
+
+    fs::write(&location, saved_location).unwrap();
+    fs::remove_dir(disk).unwrap();
+    chat::runtime::start_final_snapshot_storage(&replacement).unwrap();
+    let after_cache_loss =
+        fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
+    assert_eq!(after_cache_loss.final_receipt.parent(), Some(disk));
+
+    let substitute = runtime.with_file_name("substitute-holders");
+    crate::secure_file::prepare_private_directory(&substitute).unwrap();
+    let foreign_temp = substitute.join(interrupted.file_name().unwrap());
+    fs::write(&foreign_temp, b"leave this file alone").unwrap();
+    fs::rename(runtime, runtime.with_file_name("original-holders")).unwrap();
+    std::os::unix::fs::symlink(&substitute, runtime).unwrap();
+    assert!(chat::runtime::collect_final_snapshot_storage(&replacement).is_err());
+    assert!(foreign_temp.exists());
+    assert!(!substitute.join("final-snapshot.lock").exists());
 }
