@@ -2757,7 +2757,7 @@ fn start_publishing(
     execution: Option<Arc<chat::protocol::ExecutionContext>>,
     upgrade_restart: Option<UpgradeRestart<'_>>,
     pane: Option<crate::terminal_ipc::PaneChatStart>,
-    reconnect: Option<&codex_reconnect::Managed>,
+    reconnect: Option<&codex_reconnect::Reconnect>,
     direct_resume: Option<(&CloseTarget, &DirectResume, Option<&Origin>)>,
 ) -> Result<StartPublication, ProtocolError> {
     let restart_launch = upgrade_restart.map(|restart| restart.launch);
@@ -2794,7 +2794,9 @@ fn start_publishing(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
-    if (login_resume || parked_resume) && super::agent_execution::mailbox::defers_for_update(host) {
+    if (login_resume || parked_resume || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
+        && super::agent_execution::mailbox::defers_for_update(host)
+    {
         return Err(retryable_unavailable(super::agent_execution::NEW_WORK_HELD));
     }
     let login_registry = direct_resume
@@ -2858,6 +2860,9 @@ fn start_publishing(
         retrying,
         replacing_login,
     )?;
+    if let Some(pane) = reconnect.and_then(|reconnect| reconnect.pane.as_ref()) {
+        require_direct_resume_pane(host, pane)?;
+    }
     if let Some((_, resume, _)) = direct_resume
         && let Some(pane) = &resume.pane
     {
@@ -3761,6 +3766,11 @@ fn start_publishing(
             require_codex_resume_environment(original, &spec, &recovery_environment)?;
         }
         if let Some(reconnect) = reconnect {
+            if let Some(parked) = &reconnect.parked {
+                parked
+                    .validate_launch(&spec, &recovery_environment)
+                    .map_err(retryable_unavailable)?;
+            }
             // The owned-listener admission above proved the old execution
             // ended while this start held its reservation. Never replay its work.
             reconnect.stop_previous()?;
@@ -3953,8 +3963,8 @@ fn start_publishing(
                 .err()
                 .unwrap_or_else(|| retryable_unavailable(message))
         })?;
-        if let Some(reconnect) = reconnect
-            && let Err(failure) = confirm_saved_conversation(
+        if let Some(reconnect) = reconnect {
+            let confirmed = confirm_saved_conversation(
                 &handle,
                 reconnect.thread(),
                 true,
@@ -3963,9 +3973,23 @@ fn start_publishing(
                     crate::daemon::termination_requested()
                         || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
                 },
-            )
-        {
-            return Err(retryable_unavailable(failure));
+            );
+            let confirmed = confirmed.and_then(|()| {
+                reconnect
+                    .parked
+                    .as_ref()
+                    .map_or(Ok(()), |parked| parked.validate_successor(&handle))
+            });
+            if let Err(failure) = confirmed {
+                if reconnect.parked.is_some() {
+                    handle.close().map_err(|cleanup| {
+                        retryable_unavailable(format!(
+                            "{failure}. Provider cleanup failed: {cleanup}"
+                        ))
+                    })?;
+                }
+                return Err(retryable_unavailable(failure));
+            }
         }
         if managed_handoff.is_some()
             && let Err(failure) = confirm_saved_conversation(
@@ -4213,6 +4237,13 @@ fn start_publishing(
             if let Err(failure) = reconnect.bind(store, &mut state, session, execution_instance) {
                 drop(state);
                 drop(publication_store);
+                if reconnect.parked.is_some() {
+                    record.handle.close().map_err(|cleanup| {
+                        retryable_unavailable(format!(
+                            "{failure}. Provider cleanup failed: {cleanup}"
+                        ))
+                    })?;
+                }
                 return Err(retryable_unavailable(failure));
             }
         }
@@ -4349,6 +4380,17 @@ fn start_publishing(
         drop(state);
         drop(retired);
         drop(publication_store);
+        let previous_park = if parked_codex_direct {
+            direct_resume.map(|(original, _, _)| &original.source)
+        } else {
+            reconnect.and_then(codex_reconnect::Reconnect::parked_previous)
+        };
+        if let Some(previous) = previous_park
+            && let Err(error) =
+                crate::chat::native_holder::supersede_parked_codex_source(previous, &allocator)
+        {
+            tracing::warn!(%id, %error, "Could not retire the previous Codex park settings");
+        }
         if let Some((registry, _)) = &managed_handoff {
             super::agent_execution::announce(host, registry);
         }
@@ -6987,6 +7029,40 @@ fn retired_queue_attestation_page(
         .map(Some)
 }
 
+fn prepare_client_resume(
+    host: &SharedHost,
+    client: ClientId,
+    source: Session,
+    pane: Option<&crate::terminal_ipc::PaneResumeOrigin>,
+) -> Result<Session, ProtocolError> {
+    let expects_parked = upgrade_resolution::expects_parked_prepare(
+        &host.lock().unwrap_or_else(|p| p.into_inner()),
+        client,
+        &source,
+    );
+    if client != super::agent_execution::EXECUTION_CLIENT
+        && let Some(session) = codex_reconnect::reopen_parked(host, &source, pane, false)?
+    {
+        // The exact stopped lookup and explicit preparation share a
+        // connection. Give its next Attach the ordinary same-epoch path.
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .chat_resolutions
+            .remove(&client)
+            .is_some_and(|attempt| attempt.is_history())
+        {
+            state.recheck_history_readers();
+        }
+        return Ok(session);
+    }
+    if expects_parked {
+        return Err(retryable_unavailable(
+            "The paused Codex conversation changed before it could reopen. Try connecting again.",
+        ));
+    }
+    prepare_resume(host, source, pane, None, false)
+}
+
 fn process_inner(
     host: &SharedHost,
     client: ClientId,
@@ -7017,7 +7093,7 @@ fn process_inner(
             dry_run,
         }),
         ClientRequest::ChatPrepareResume { source } => {
-            let session = prepare_resume(host, source, None, None, false)?;
+            let session = prepare_client_resume(host, client, source, None)?;
             Ok(ServerResponse::ChatResumePrepared { session })
         }
         ClientRequest::ChatPrepareResumeWithQueue { source } => {
@@ -7031,7 +7107,7 @@ fn process_inner(
             if with_queue {
                 return prepare_resume_with_queue(host, client, source, Some(&origin));
             }
-            let session = prepare_resume(host, source, Some(&origin), None, false)?;
+            let session = prepare_client_resume(host, client, source, Some(&origin))?;
             Ok(ServerResponse::ChatResumePrepared { session })
         }
         ClientRequest::ChatReplaceLocalDraft {

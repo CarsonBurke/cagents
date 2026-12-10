@@ -1113,6 +1113,17 @@ impl LocalHandle {
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
         let provider_parked = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
+        let codex_parked_launch = captured_scope
+            .as_ref()
+            .ok()
+            .filter(|scope| {
+                cfg!(target_os = "linux")
+                    && scope.provider == crate::agent::Provider::Codex
+                    && native_holder.is_some()
+            })
+            .map(|scope| {
+                super::native_holder::CodexParkedLaunch::capture(scope, &recovery_environment)
+            });
         #[cfg(target_os = "macos")]
         let completed_descendants = Arc::new(Mutex::new(None));
         let detached_native = Arc::new(Mutex::new(None));
@@ -1183,6 +1194,8 @@ impl LocalHandle {
                     restart: None,
                     launch_context: spec.execution.clone(),
                     launch_account_scope,
+                    codex_parked_launch,
+                    codex_parked_proof: None,
                     working_directory: spec.working_directory.clone(),
                     child: None,
                     native_holder,
@@ -1458,9 +1471,11 @@ impl LocalHandle {
                         *detached_native.lock().unwrap_or_else(|p| p.into_inner()) =
                             Some(holder.preserve());
                         true
-                    } else if let Err(error) = detached_work
-                        .close_holder(&mut holder, retain_cleanup_receipt.load(Ordering::Acquire))
-                    {
+                    } else if let Err(error) = detached_work.close_holder(
+                        &mut holder,
+                        retain_cleanup_receipt.load(Ordering::Acquire),
+                        actor.codex_parked_proof.as_ref(),
+                    ) {
                         *failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
                         *retained_native.lock().unwrap_or_else(|p| p.into_inner()) = Some(holder);
                         false
@@ -2953,21 +2968,40 @@ impl LocalHandle {
             *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
             return Err(error);
         }
-        {
+        let parked_generation = {
             let mut retained = self
                 .0
                 .retained_native
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(holder) = retained.as_mut() {
+                let parked = holder.codex_park_pending()
+                    && self.0.detached_work.holder() == DetachedWork::Spare;
                 self.0.detached_work.close_holder(
                     holder,
                     self.0.retain_cleanup_receipt.load(Ordering::Acquire),
+                    None,
                 )?;
                 retained.take();
+                let generation = parked.then(|| {
+                    // The actor has already exited. Publish its parked
+                    // presentation once the retained receipt proves teardown.
+                    self.0
+                        .failure
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take();
+                    let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.provider_parked = true;
+                    state.generation += 1;
+                    state.generation
+                });
                 self.0.completed.store(true, Ordering::Release);
+                generation
+            } else {
+                None
             }
-        }
+        };
         if !preserving && self.0.native_installed.load(Ordering::Acquire) {
             let mut detached = self
                 .0
@@ -2980,6 +3014,13 @@ impl LocalHandle {
                     self.0.detached_work.holder(),
                 )?;
                 detached.take();
+            }
+        }
+        if let Some(generation) = parked_generation {
+            drop(worker);
+            (self.0.notify)(Update::Observed { generation });
+            if self.0.visible.load(Ordering::Acquire) {
+                (self.0.notify)(Update::Presentation);
             }
         }
         if self.is_completed() {
@@ -3406,12 +3447,18 @@ impl DetachedDecision {
         &self,
         holder: &mut super::native_holder::Holder,
         retain: bool,
+        parked: Option<&super::native_holder::CodexParkedProof>,
     ) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         if self.0.load(Ordering::Acquire) == Self::UPDATE {
             return holder.close_for_update();
         }
-        holder.close_inner(retain, self.holder())
+        let detached = self.holder();
+        holder.close_with_parked_proof(
+            retain,
+            detached,
+            parked.filter(|_| detached == DetachedWork::Spare),
+        )
     }
 
     fn get(&self) -> Option<DetachedWork> {
@@ -3697,6 +3744,8 @@ struct Actor {
     restart: Option<super::protocol::ProviderRestart>,
     launch_account_scope: Option<crate::account::scope::LaunchAccountScope>,
     launch_context: Option<Arc<super::protocol::ExecutionContext>>,
+    codex_parked_launch: Option<super::native_holder::CodexParkedLaunch>,
+    codex_parked_proof: Option<super::native_holder::CodexParkedProof>,
     working_directory: std::path::PathBuf,
     child: Option<ChildGuard>,
     native_holder: Option<super::native_holder::Holder>,
@@ -5054,7 +5103,8 @@ impl Actor {
                         && self
                             .native_holder
                             .as_ref()
-                            .is_some_and(Holder::can_spare_on_idle)
+                            .is_some_and(Holder::can_park_codex_on_idle)
+                        && self.codex_parked_launch.is_some()
                         && {
                             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                             state.generation == request.generation
@@ -5624,9 +5674,10 @@ impl Actor {
         Ok(idle_close_granted)
     }
 
-    fn grant_idle_close(&self, request: IdleCloseRequest, closing: bool) -> bool {
+    fn grant_idle_close(&mut self, request: IdleCloseRequest, closing: bool) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let retirement = matches!(request.mode, IdleClose::Retirement { .. });
+        let mut codex_parked = None;
         // Only a proved idle actor can return the retryable generation-change
         // receipt. A stale generation must not hide new work or pending I/O.
         // A retirement is opportunistic, so its caller hears a decline as an
@@ -5648,7 +5699,7 @@ impl Actor {
                 || self
                     .native_holder
                     .as_ref()
-                    .is_some_and(|holder| !holder.can_spare_on_idle()))
+                    .is_some_and(|holder| !holder.can_park_codex_on_idle()))
         {
             decline("The provider has no exact idle resume".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
@@ -5674,6 +5725,12 @@ impl Actor {
             && !crate::process::clock::since_boot().is_ok_and(|now| now < expires_at)
         {
             decline("Idle provider retirement expired".into())
+        } else if state.generation == request.generation
+            && retirement
+            && self.native_holder.is_some()
+        {
+            codex_parked = self.codex_park_proof(&state, request.mode);
+            Ok(codex_parked.is_some())
         } else {
             Ok(state.generation == request.generation)
         };
@@ -5698,6 +5755,7 @@ impl Actor {
             self.retain_cleanup_receipt.store(true, Ordering::Release);
         }
         if retirement {
+            self.codex_parked_proof = codex_parked;
             self.provider_parked.store(true, Ordering::Release);
         }
         if self.native_installed.load(Ordering::Acquire) {
@@ -5705,6 +5763,29 @@ impl Actor {
         }
         self.stop.store(true, Ordering::Release);
         true
+    }
+
+    fn codex_park_proof(
+        &self,
+        state: &Snapshot,
+        mode: IdleClose,
+    ) -> Option<super::native_holder::CodexParkedProof> {
+        if mode.detached_work() != Some(DetachedWork::Spare) {
+            return None;
+        }
+        let launch = self.codex_parked_launch.as_ref()?;
+        let policy = self.adapter.codex_idle_policy()?;
+        let thread = self
+            .confirmed_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        Some(launch.park(
+            thread,
+            state.selected_model.clone(),
+            state.reasoning.clone(),
+            policy,
+        ))
     }
     /// Asks the provider for the earlier page the transcript window has room
     /// for, which no reader asked for; see [`Store::fill`].

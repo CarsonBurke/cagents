@@ -1,5 +1,6 @@
 //! Exact cleanup evidence outlives a lost Release acknowledgment. It contains
-//! process/lease identities only, never provider configuration or messages.
+//! process/lease identities and, for a timed idle release, hashed launch
+//! settings and the provider's startup policy.
 
 use std::{
     fs,
@@ -21,6 +22,7 @@ use crate::{
 mod legacy;
 mod store;
 
+use super::CodexParkedProof;
 use legacy::Legacy;
 use store::Store;
 
@@ -76,6 +78,8 @@ struct Receipt {
     paired_closed: bool,
     #[serde(default)]
     paired_holder: Option<Record>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    codex_parked: Option<CodexParkedProof>,
 }
 
 impl Receipt {
@@ -100,6 +104,14 @@ impl Receipt {
                 !recognized
             });
             read.is_ok() && recognized
+        })
+    }
+
+    fn parked_for(&self, source: &crate::chat::Session) -> Option<&CodexParkedProof> {
+        self.codex_parked.as_ref().filter(|parked| {
+            self.paired_closed
+                && self.paired_holder.is_none()
+                && parked.names_thread(source.launch.session_id.as_deref())
         })
     }
 }
@@ -146,6 +158,7 @@ pub(super) fn publish(
     recovery: &super::Recovery,
     kind: ReceiptKind,
     indexed_receipts: bool,
+    codex_parked: Option<&CodexParkedProof>,
 ) -> Result<(), String> {
     let receipt = Receipt {
         record: record.clone(),
@@ -159,6 +172,7 @@ pub(super) fn publish(
         archive_head: recovery.archive_head.clone(),
         paired_closed: recovery.source.terminal.is_none(),
         paired_holder: recovery.paired_holder.clone(),
+        codex_parked: codex_parked.cloned(),
     };
     let directory = registry::directory(Kind::Native)?;
     if indexed_receipts
@@ -187,6 +201,7 @@ pub fn publish_closed_source(
         archive_head: None,
         paired_closed: source.terminal.is_none(),
         paired_holder: None,
+        codex_parked: None,
     };
     Store::writer(&registry::directory(Kind::Native)?)?.insert([(receipt, ReceiptKind::Exact)])
 }
@@ -369,6 +384,15 @@ impl Detached {
     }
 
     pub(super) fn receipt(&self, retain: bool, detached: DetachedWork) -> Result<bool, String> {
+        self.release_receipt(retain, detached, None)
+    }
+
+    pub(super) fn release_receipt(
+        &self,
+        retain: bool,
+        detached: DetachedWork,
+        parked: Option<&CodexParkedProof>,
+    ) -> Result<bool, String> {
         #[cfg(target_os = "macos")]
         if detached == DetachedWork::Stop && !supports_scoped_spare(&self.record) {
             // A legacy Darwin close receipt did not encode its cleanup scope.
@@ -380,7 +404,10 @@ impl Detached {
             &self.record.holder,
             ReceiptKind::Exact,
             retain,
-            |receipt| self.matches_receipt(receipt),
+            |receipt| {
+                self.matches_receipt(receipt)
+                    && parked.is_none_or(|proof| receipt.codex_parked.as_ref() == Some(proof))
+            },
         )?;
         #[cfg(target_os = "linux")]
         let _ = detached;
@@ -550,6 +577,62 @@ pub fn closed_source(
 ) -> Result<Option<(Record, bool)>, String> {
     Ok(find_source(source, proof, false, None)?
         .map(|(receipt, _)| (receipt.record, receipt.paired_closed)))
+}
+
+/// Read a same-boot idle proof for the exact issued, unpaired Codex source.
+/// This follows the original close receipt's authority and discovery checks.
+pub fn parked_codex_source(
+    source: &crate::chat::Session,
+    proof: &HostSessionProof,
+) -> Result<Option<CodexParkedProof>, String> {
+    if !source.owns_codex_listener()
+        || source.terminal.is_some()
+        || !source.has_valid_native_continuity()
+        || source
+            .proof
+            .as_ref()
+            .is_none_or(|issued| !issued.is_complete() || issued.boot_id != proof.boot_id)
+        || source.launch.session_id.is_none()
+    {
+        return Ok(None);
+    }
+    require_lease(proof)?;
+    let directory = registry::directory(Kind::Native)?;
+    let parked = newest_source_receipt(&directory, source, proof)?
+        .and_then(|receipt| receipt.parked_for(source).cloned());
+    if parked.is_some() {
+        require_no_replacement(&directory, source.id)?;
+    }
+    Ok(parked)
+}
+
+/// Once an exact same-boot replacement publishes, its predecessor's idle
+/// proof stops describing the current conversation. The cleanup proof remains.
+pub fn supersede_parked_codex_source(
+    source: &crate::chat::Session,
+    proof: &HostSessionProof,
+) -> Result<(), String> {
+    let issued = source
+        .proof
+        .as_ref()
+        .filter(|issued| issued.is_complete() && issued.boot_id == proof.boot_id)
+        .filter(|_| source.owns_codex_listener() && source.terminal.is_none())
+        .ok_or("A parked Codex source must belong to this boot to be superseded")?;
+    require_lease(proof)?;
+    let directory = registry::directory(Kind::Native)?;
+    let Some(store) = Store::open(&directory, false)? else {
+        return Ok(());
+    };
+    let digest = source_digest(source)?;
+    for (receipt, kind) in store.source(&issued.boot_id, source.id, digest)? {
+        if receipt.proof == *issued
+            && receipt.codex_parked.is_some()
+            && authenticated_source_receipt(source, proof, &receipt)
+        {
+            Store::writer(&directory)?.clear_codex_park(&receipt.record, issued, kind)?;
+        }
+    }
+    Ok(())
 }
 
 /// Settles an explicit Stop only with evidence for detached-work cleanup.
@@ -764,6 +847,75 @@ fn require_lease(proof: &HostSessionProof) -> Result<(), String> {
     Ok(())
 }
 
+fn authenticated_source_receipt(
+    source: &crate::chat::Session,
+    proof: &HostSessionProof,
+    receipt: &Receipt,
+) -> bool {
+    receipt.record.application == crate::instance::APPLICATION_ID
+        || (source
+            .proof
+            .as_ref()
+            .is_some_and(|issued| issued.is_complete() && issued.boot_id == receipt.record.boot)
+            && registry::OriginalRole::authenticated(&receipt.record, &receipt.proof, proof)
+                .is_ok())
+}
+
+fn require_no_replacement(directory: &Path, source: TerminalId) -> Result<(), String> {
+    let control = registry::socket(directory, source);
+    if registry::recovery_candidate(&control, Kind::Native)?.is_some() {
+        return Err(
+            "A replacement native holder exists after this exact close receipt; it was not stopped"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn newest_source_receipt(
+    directory: &Path,
+    source: &crate::chat::Session,
+    proof: &HostSessionProof,
+) -> Result<Option<Receipt>, String> {
+    let mut newest: Option<Receipt> = None;
+    let mut ambiguous = false;
+    visit_source(
+        directory,
+        source,
+        &proof.boot_id,
+        None,
+        ReceiptKind::ORDINARY,
+        |receipt, _| {
+            if authenticated_source_receipt(source, proof, receipt) {
+                match newest.as_ref().map(|previous| {
+                    receipt
+                        .record
+                        .holder
+                        .start
+                        .cmp(&previous.record.holder.start)
+                }) {
+                    None | Some(std::cmp::Ordering::Greater) => {
+                        newest = Some(receipt.clone());
+                        ambiguous = false;
+                    }
+                    Some(std::cmp::Ordering::Equal) => {
+                        ambiguous |= newest.as_ref().is_some_and(|previous| {
+                            previous.record != receipt.record
+                                || previous.proof != receipt.proof
+                                || previous.codex_parked != receipt.codex_parked
+                        });
+                    }
+                    Some(std::cmp::Ordering::Less) => {}
+                }
+            }
+            // An ordinary receipt from a newer exact holder supersedes an older
+            // timed one. Visit every matching issuer before inspecting its proof.
+            false
+        },
+    )?;
+    Ok(newest.filter(|_| !ambiguous))
+}
+
 fn find_source(
     source: &crate::chat::Session,
     proof: &HostSessionProof,
@@ -783,16 +935,7 @@ fn find_source(
         owner,
         ReceiptKind::ORDINARY,
         |receipt, kind| {
-            if receipt.record.application != crate::instance::APPLICATION_ID
-                && !(source.proof.as_ref().is_some_and(|issued| {
-                    issued.is_complete() && issued.boot_id == receipt.record.boot
-                }) && registry::OriginalRole::authenticated(
-                    &receipt.record,
-                    &receipt.proof,
-                    proof,
-                )
-                .is_ok())
-            {
+            if !authenticated_source_receipt(source, proof, receipt) {
                 return false;
             }
             #[cfg(target_os = "macos")]
@@ -812,10 +955,7 @@ fn find_source(
     #[cfg(target_os = "linux")]
     let matched = exact;
     if let Some((receipt, kind)) = &matched {
-        let control = registry::socket(&directory, source.id);
-        if registry::recovery_candidate(&control, Kind::Native)?.is_some() {
-            return Err("A replacement native holder exists after this exact close receipt; it was not stopped".into());
-        }
+        require_no_replacement(&directory, source.id)?;
         #[cfg(target_os = "macos")]
         if require_exact
             && (*kind == ReceiptKind::Spared || !supports_scoped_spare(&receipt.record))
@@ -917,7 +1057,104 @@ mod tests {
             archive_head: None,
             paired_closed: false,
             paired_holder: None,
+            codex_parked: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timed_codex_settings_attach_only_to_the_exact_receipt() {
+        use super::super::CodexParkedLaunch;
+        use crate::{account::scope::LaunchAccountScope, agent::Provider};
+
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let directory = directory.path();
+        let mut source = super::super::tests::recovery().source;
+        source.launch.session_id = Some("confirmed-thread".into());
+        let mut receipt = receipt_for(&source, i32::MAX - 1);
+        receipt.paired_closed = true;
+        let boot = &receipt.proof.boot_id;
+        let mut store = Store::writer(directory).unwrap();
+        store
+            .insert([(receipt.clone(), ReceiptKind::Exact)])
+            .unwrap();
+        let read = |source: &crate::chat::Session, proof: &HostSessionProof| {
+            newest_source_receipt(directory, source, proof)
+                .unwrap()
+                .filter(|receipt| receipt.parked_for(source).is_some())
+        };
+        assert!(read(&source, &receipt.proof).is_none());
+        let account = LaunchAccountScope {
+            provider: Provider::Codex,
+            canonical_home: directory.into(),
+            device: 1,
+            inode: 2,
+            registered_id: None,
+            purge_ids: vec![],
+        };
+        let parked = CodexParkedLaunch::capture(
+            &account,
+            &[("OPENAI_API_KEY".into(), "fixture-secret-value".into())]
+                .into_iter()
+                .collect(),
+        )
+        .park(
+            "confirmed-thread".into(),
+            Some("fixture-model".into()),
+            Some("medium".into()),
+            serde_json::from_value(serde_json::json!({
+                "approval": "on-request",
+                "sandbox": {"type": "workspaceWrite"},
+                "service_tier": "flex"
+            }))
+            .unwrap(),
+        );
+        let mut timed = receipt.clone();
+        timed.codex_parked = Some(parked);
+        assert!(store.publish(&timed, ReceiptKind::Exact).unwrap());
+        let read_receipt = read(&source, &receipt.proof).unwrap();
+        let payload = serde_json::to_string(&read_receipt).unwrap();
+        assert!(!payload.contains("fixture-secret-value"));
+        assert_eq!(
+            read_receipt.parked_for(&source).unwrap().model_settings(),
+            (Some("fixture-model"), Some("medium"))
+        );
+        let mut other_source = source.clone();
+        other_source.launch.session_id = Some("other-thread".into());
+        assert!(read(&other_source, &receipt.proof).is_none());
+        let mut other_boot = receipt.proof.clone();
+        other_boot.boot_id = BootId::new("other-boot");
+        assert!(read(&source, &other_boot).is_none());
+        let mut ordinary = receipt.clone();
+        ordinary.record.holder.pid -= 2;
+        // When the boot clock ties across two distinct holders, the exact
+        // source alone cannot say which released last.
+        store
+            .insert([(ordinary.clone(), ReceiptKind::Exact)])
+            .unwrap();
+        assert!(read(&source, &receipt.proof).is_none());
+        store.remove(&ordinary.record, ReceiptKind::Exact).unwrap();
+        ordinary.record.holder.start += 1;
+        store
+            .insert([(ordinary.clone(), ReceiptKind::Exact)])
+            .unwrap();
+        assert!(read(&source, &receipt.proof).is_none());
+        store.remove(&ordinary.record, ReceiptKind::Exact).unwrap();
+        let mut newer = receipt.proof.clone();
+        newer.host_incarnation = "new-daemon".into();
+        store
+            .clear_codex_park(&receipt.record, &newer, ReceiptKind::Exact)
+            .unwrap();
+        assert!(read(&source, &receipt.proof).is_some());
+        store
+            .clear_codex_park(&receipt.record, &receipt.proof, ReceiptKind::Exact)
+            .unwrap();
+        assert!(read(&source, &receipt.proof).is_none());
+        let exact = store
+            .owner(boot, source.id, &receipt.record.holder, ReceiptKind::Exact)
+            .unwrap()
+            .unwrap();
+        assert!(exact == receipt);
     }
 
     #[test]
@@ -1158,6 +1395,7 @@ mod tests {
             archive_head: None,
             paired_closed: true,
             paired_holder: None,
+            codex_parked: None,
         };
         let boot = receipt.proof.boot_id.clone();
         let mut store = Store::writer(directory.path()).unwrap();
@@ -1382,6 +1620,7 @@ mod tests {
             archive_head: None,
             paired_closed: true,
             paired_holder: None,
+            codex_parked: None,
         };
         let detached = Detached {
             record,

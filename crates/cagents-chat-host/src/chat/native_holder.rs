@@ -2,6 +2,7 @@
 //! protocol actor. The holder never submits a prompt or answers an approval.
 
 mod cleanup;
+mod parked_codex;
 mod transport;
 #[cfg(feature = "test-support")]
 pub use cleanup::fixture_initialize_close_receipts;
@@ -12,8 +13,10 @@ pub use cleanup::publish_closed_source;
 pub use cleanup::{
     Detached, closed_pair_holder, closed_source, closed_source_for_owner, closed_source_for_stop,
     confirm_pair_closed, export_close_receipts_for_downgrade, maintain_close_receipts,
-    retire_abandoned,
+    parked_codex_source, retire_abandoned, supersede_parked_codex_source,
 };
+pub(super) use parked_codex::CodexParkedLaunch;
+pub use parked_codex::CodexParkedProof;
 pub use transport::{Holder, adopt, adopt_for_close, inspect, inspect_sources, spawn};
 
 use crate::{

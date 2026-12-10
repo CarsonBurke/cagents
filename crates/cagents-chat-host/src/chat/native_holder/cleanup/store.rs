@@ -6,7 +6,7 @@ use std::{collections::BTreeSet, io, path::Path, time::Duration};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::{Process, Receipt, ReceiptKind, Record, TerminalId};
-use crate::model::BootId;
+use crate::model::{BootId, HostSessionProof};
 
 pub(super) const FILE_NAME: &str = "close-receipts.sqlite";
 
@@ -291,6 +291,34 @@ impl Store {
         if changed == 0 {
             return Err("The native cleanup receipt is unavailable".into());
         }
+        Ok(())
+    }
+
+    pub(super) fn clear_codex_park(
+        &self,
+        record: &Record,
+        proof: &HostSessionProof,
+        kind: ReceiptKind,
+    ) -> Result<(), String> {
+        self.0
+            .execute(
+                "UPDATE receipts
+                 SET payload = CAST(json_remove(CAST(payload AS TEXT), '$.codex_parked') AS BLOB)
+                 WHERE boot = ?1 AND terminal = ?2 AND pid = ?3 AND start = ?4 AND scope = ?5
+                   AND json_extract(CAST(payload AS TEXT), '$.proof.host_session_id') = ?6
+                   AND json_extract(CAST(payload AS TEXT), '$.proof.host_incarnation') = ?7
+                   AND json_type(CAST(payload AS TEXT), '$.codex_parked') IS NOT NULL",
+                params![
+                    record.boot.as_str(),
+                    record.terminal.to_string(),
+                    record.holder.pid,
+                    record.holder.start.to_be_bytes(),
+                    kind.extension(),
+                    proof.host_session_id.as_str(),
+                    proof.host_incarnation.as_str(),
+                ],
+            )
+            .map_err(message)?;
         Ok(())
     }
 

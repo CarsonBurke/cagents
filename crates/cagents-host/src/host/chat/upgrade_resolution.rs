@@ -104,6 +104,20 @@ pub(super) fn restart_refusal(
     (source == *session).then(|| refusal.error.clone())
 }
 
+pub(super) fn expects_parked_prepare(
+    state: &HostState,
+    client: ClientId,
+    source: &Session,
+) -> bool {
+    matches!(
+        state.chat_resolutions.get(&client),
+        Some(Attempt::RestartRefused(refusal))
+            if refusal.source == *source
+                && refusal.error.code == ProtocolErrorCode::TerminalNotFound
+                && matches!(source.native_continuity, chat::NativeContinuity::Durable { .. })
+    )
+}
+
 pub(in crate::host) struct Grant {
     attempt: uuid::Uuid,
     source: Session,
@@ -226,26 +240,45 @@ fn resolve_with_policy(
         // Client zero is the existing unattached startup-adoption mode.
         // Resolve must not subscribe this connection before its Attach.
         if let Err(native_error) = super::native_recovery::restore_for_start(host, 0, source) {
+            let parked = matches!(
+                source.native_continuity,
+                chat::NativeContinuity::Durable { .. }
+            ) && super::codex_reconnect::can_reopen_saved_chat(host, source);
             if source.is_saved_claude_history() {
                 super::capacity::recover_saved_history(host, source)?;
-            } else if !native_error.retryable {
-                return Err(native_error);
-            } else if missing_provider == MissingProvider::LeaveStopped {
+            } else if parked
+                || (missing_provider == MissingProvider::LeaveStopped && native_error.retryable)
+            {
                 // A holder's record can survive its process. Offer Reopen
                 // only once the saved binding and absence are both proven.
-                return Err(
-                    if native_error.code == ProtocolErrorCode::TerminalUnavailable
-                        && super::codex_reconnect::can_reopen_saved_chat(host, source)
-                    {
-                        ProtocolError::new(
-                            ProtocolErrorCode::TerminalNotFound,
-                            "This conversation stopped when the background service disconnected. Nothing was resent.",
-                            true,
-                        )
-                    } else {
-                        native_error
-                    },
-                );
+                if parked
+                    || (native_error.code == ProtocolErrorCode::TerminalUnavailable
+                        && super::codex_reconnect::can_reopen_saved_chat(host, source))
+                {
+                    let error = ProtocolError::new(
+                        ProtocolErrorCode::TerminalNotFound,
+                        "This conversation stopped when the background service disconnected. Nothing was resent.",
+                        true,
+                    );
+                    if parked {
+                        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                        if matches!(state.chat_resolutions.get(&client), Some(Attempt::Spent(id)) if *id == attempt)
+                        {
+                            state.chat_resolutions.insert(
+                                client,
+                                Attempt::RestartRefused(Box::new(RestartRefusal {
+                                    attempt,
+                                    source: source.clone(),
+                                    error: error.clone(),
+                                })),
+                            );
+                        }
+                    }
+                    return Err(error);
+                }
+                return Err(native_error);
+            } else if !native_error.retryable {
+                return Err(native_error);
             } else {
                 match super::codex_reconnect::restore(host, source) {
                     Ok(true) => {}
