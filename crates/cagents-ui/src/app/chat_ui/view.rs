@@ -4884,95 +4884,108 @@ impl Runtime {
             .center_x(Length::Fill);
             self.observe_selection_document();
             let bookmark = self.selection_bookmark();
-            crate::ui_memory::gate(selection::transcript_virtualized(
-                scroll::transcript_observed_with_aliases(
-                    transcript,
-                    target,
-                    self.selected_subagent.as_deref(),
-                    Vec::new(),
-                    selected.is_some() || (!snapshot.has_later && self.paging().is_none()),
-                    self.scroll_aliases(selected),
-                    self.observed_scroll.clone(),
-                    self.scroll_memory.clone(),
-                    if let Some(edge) = self.scroll_memory.edge(self.selected_subagent.as_deref()) {
-                        self.presentation_evicted
-                            || (edge == scroll::Edge::Latest
-                                && self.selected_subagent.is_none()
-                                && (snapshot.has_later
-                                    || snapshot.history_loading
-                                    || self.paging() == Some(Page::Latest)
-                                    || self.deferred_page == Some(HistoryNavigation::Latest)))
-                            || {
-                                let items = selected.map_or(snapshot.items.as_slice(), |agent| {
-                                    agent.items.as_slice()
-                                });
-                                match edge {
-                                    scroll::Edge::Start => items.first(),
-                                    scroll::Edge::End | scroll::Edge::Latest => items.last(),
+            // Switching to a subagent and back puts the transcript's own
+            // tree back instead of rebuilding every row of it (#7496).
+            crate::ui_memory::gate(crate::context_tree::keep(
+                (target, self.selected_subagent.clone()),
+                selection::transcript_virtualized(
+                    scroll::transcript_observed_with_aliases(
+                        transcript,
+                        target,
+                        self.selected_subagent.as_deref(),
+                        Vec::new(),
+                        selected.is_some() || (!snapshot.has_later && self.paging().is_none()),
+                        self.scroll_aliases(selected),
+                        self.observed_scroll.clone(),
+                        self.scroll_memory.clone(),
+                        if let Some(edge) =
+                            self.scroll_memory.edge(self.selected_subagent.as_deref())
+                        {
+                            self.presentation_evicted
+                                || (edge == scroll::Edge::Latest
+                                    && self.selected_subagent.is_none()
+                                    && (snapshot.has_later
+                                        || snapshot.history_loading
+                                        || self.paging() == Some(Page::Latest)
+                                        || self.deferred_page == Some(HistoryNavigation::Latest)))
+                                || {
+                                    let items = selected
+                                        .map_or(snapshot.items.as_slice(), |agent| {
+                                            agent.items.as_slice()
+                                        });
+                                    match edge {
+                                        scroll::Edge::Start => items.first(),
+                                        scroll::Edge::End | scroll::Edge::Latest => items.last(),
+                                    }
+                                    .is_some_and(|item| {
+                                        self.presentation_cache()
+                                            .get(self.cache_key(item))
+                                            .is_none_or(|cached| cached.placeholder)
+                                    })
                                 }
-                                .is_some_and(|item| {
+                        } else {
+                            self.scroll_memory.restoration_pending(
+                                self.selected_subagent.as_deref(),
+                                self.presentation_evicted,
+                                |id| {
+                                    self.active_item(id).is_some()
+                                        && self
+                                            .presentation_cache()
+                                            .get(id)
+                                            .is_none_or(|cached| cached.placeholder)
+                                },
+                            )
+                        },
+                        if self
+                            .scroll_memory
+                            .preserve_arrived(self.selected_subagent.as_deref())
+                        {
+                            selected
+                                .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
+                                .iter()
+                                .filter(|item| {
                                     self.presentation_cache()
                                         .get(self.cache_key(item))
                                         .is_none_or(|cached| cached.placeholder)
                                 })
+                                .map(|item| item.id.as_str())
+                                .collect()
+                        } else {
+                            Default::default()
+                        },
+                        Some(self.find_navigation.guard()),
+                        if selected.is_none() {
+                            scroll::History {
+                                pages: scroll::Pages {
+                                    earlier: snapshot.has_earlier,
+                                    later: snapshot.has_later,
+                                },
+                                // A presented row may span several of the store's
+                                // parts. Prefetch around the row containing its pivot.
+                                pivot: (!snapshot.items.is_empty()).then(|| scroll::Pivot {
+                                    index: self
+                                        .prose_layout
+                                        .middle
+                                        .unwrap_or(snapshot.items.len() / 2),
+                                    items: snapshot.items.len(),
+                                }),
+                                unloaded,
+                                landing: self.landing_item(),
+                                earlier_failure: self
+                                    .earlier_page_failed
+                                    .then_some(snapshot.history),
+                                window_layout: Some(self.history_layout()),
+                                awaiting_navigation: self.awaits_history_viewport(),
                             }
-                    } else {
-                        self.scroll_memory.restoration_pending(
-                            self.selected_subagent.as_deref(),
-                            self.presentation_evicted,
-                            |id| {
-                                self.active_item(id).is_some()
-                                    && self
-                                        .presentation_cache()
-                                        .get(id)
-                                        .is_none_or(|cached| cached.placeholder)
-                            },
-                        )
-                    },
-                    if self
-                        .scroll_memory
-                        .preserve_arrived(self.selected_subagent.as_deref())
-                    {
-                        selected
-                            .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
-                            .iter()
-                            .filter(|item| {
-                                self.presentation_cache()
-                                    .get(self.cache_key(item))
-                                    .is_none_or(|cached| cached.placeholder)
-                            })
-                            .map(|item| item.id.as_str())
-                            .collect()
-                    } else {
-                        Default::default()
-                    },
-                    Some(self.find_navigation.guard()),
-                    if selected.is_none() {
-                        scroll::History {
-                            pages: scroll::Pages {
-                                earlier: snapshot.has_earlier,
-                                later: snapshot.has_later,
-                            },
-                            // A presented row may span several of the store's
-                            // parts. Prefetch around the row containing its pivot.
-                            pivot: (!snapshot.items.is_empty()).then(|| scroll::Pivot {
-                                index: self.prose_layout.middle.unwrap_or(snapshot.items.len() / 2),
-                                items: snapshot.items.len(),
-                            }),
-                            unloaded,
-                            landing: self.landing_item(),
-                            earlier_failure: self.earlier_page_failed.then_some(snapshot.history),
-                            window_layout: Some(self.history_layout()),
-                            awaiting_navigation: self.awaits_history_viewport(),
-                        }
-                    } else {
-                        scroll::History::default()
-                    },
+                        } else {
+                            scroll::History::default()
+                        },
+                    ),
+                    target,
+                    self.selected_subagent.as_deref(),
+                    || self.selection_document().0,
+                    bookmark,
                 ),
-                target,
-                self.selected_subagent.as_deref(),
-                || self.selection_document().0,
-                bookmark,
             ))
         } else {
             // Overscan cards can remain mounted after model dehydration.

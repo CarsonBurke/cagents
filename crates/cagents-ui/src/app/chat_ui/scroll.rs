@@ -2108,7 +2108,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         let child = &mut tree.children[0];
         let mut top = ReadAnchorTop::default();
         let read_part = layout_part("anchored read");
-        if let Some(previous) = anchor.geometry().filter(|_| !restore) {
+        // The shown tree's offset is the left context's only while both share
+        // one tree. A context shown again gets its own tree back, whose offset
+        // is its own (#7496), and the left context's top was saved by its
+        // last update and layout.
+        if let Some(previous) = anchor.geometry().filter(|_| !restore && !switching) {
             self.content.as_widget_mut().operate(
                 child,
                 Layout::new(&previous.node()),

@@ -1811,3 +1811,113 @@ fn measure_pull_request_labels(transcript: fn(usize) -> Vec<chat::Item>, named: 
     unchanged.report("labels unchanged (update)");
     pane.stream_prose().row("streaming, labelled");
 }
+
+/// About 0.9 MiB of rich Markdown, as the #7496 native workload answers:
+/// sections of a heading, a paragraph, a list, a fenced block and a table.
+fn rich_report(sections: usize) -> String {
+    let mut body = String::new();
+    for n in 1..=sections {
+        body.push_str(&format!(
+            "## Step {n}: scoring the submission\n\n\
+             The scorer reads each **submission** in turn and compares it with `expected/{n}.json`. \
+             When a run exceeds its *time limit*, the harness records a timeout and \
+             [the log](https://example.com/logs/{n}) keeps the partial output.\n\n\
+             - Load the archive and verify its checksum.\n\
+             - Run the model with `--budget {n}` and collect its answers.\n\
+             - Compare against the reference and record the score.\n\n\
+             ```python\ndef score(answers, expected):\n    \
+             return sum(a == e for a, e in zip(answers, expected)) / len(expected)\n```\n\n\
+             | run | score | seconds |\n| --- | ----- | ------- |\n| {n} | 0.{n} | {n}.5 |\n\n"
+        ));
+    }
+    body
+}
+
+/// Selecting a subagent and returning to a parent whose finished answer is
+/// long. Each switch replaces the transcript's rows, so the first frame after
+/// it is the one a person waits on.
+#[test]
+#[ignore = "a measurement, not a check; see the module documentation"]
+fn a_switch_between_a_subagent_and_a_parent_with_a_long_answer() {
+    const CYCLES: usize = 6;
+    let sections: usize = std::env::var("CAGENTS_SWITCH_SECTIONS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(1_499);
+    let report = rich_report(sections);
+    let items = vec![
+        item(
+            "prompt".into(),
+            chat::Role::User,
+            prose(
+                "Why did the submission time out?".into(),
+                false,
+                chat::Phase::Final,
+            ),
+        ),
+        item(
+            "answer".into(),
+            chat::Role::Assistant,
+            prose(report.clone(), false, chat::Phase::Final),
+        ),
+    ];
+    let mut pane = Pane::new(items);
+    pane.metadata.subagents.push(chat::Subagent {
+        model: None,
+        waiting: false,
+        detail: String::new(),
+        id: "scout".into(),
+        kind: "Explore".into(),
+        description: "Scout".into(),
+        status: chat::ToolStatus::Succeeded,
+        background: true,
+        items: vec![
+            item(
+                "scout-prompt".into(),
+                chat::Role::User,
+                prose("Look around.".into(), false, chat::Phase::Final),
+            )
+            .into(),
+            item(
+                "scout-answer".into(),
+                chat::Role::Assistant,
+                prose(answer(1), false, chat::Phase::Final),
+            )
+            .into(),
+        ],
+    });
+    pane.publish();
+    pane.settle_geometry();
+    pane.frame();
+    println!(
+        "a {} byte answer, {CYCLES} switches each way:",
+        report.len()
+    );
+    let mut to_child = Stages::default();
+    let mut to_parent = Stages::default();
+    let mut settle_child = Stage::default();
+    let mut settle_parent = Stage::default();
+    for cycle in 0..CYCLES + 1 {
+        for (selected, stages, settle) in [
+            (Some("scout"), &mut to_child, &mut settle_child),
+            (None, &mut to_parent, &mut settle_parent),
+        ] {
+            pane.select(selected.map(str::to_owned));
+            let frame = pane.frame();
+            let clock = Instant::now();
+            pane.settle_geometry();
+            pane.frame();
+            let settled = clock.elapsed();
+            if cycle > 0 {
+                stages.record(frame);
+                settle.0.push(settled);
+            }
+        }
+    }
+    println!("  select the subagent, first frame:");
+    to_child.report();
+    settle_child.report("settle");
+    println!("  return to the parent, first frame:");
+    to_parent.report();
+    settle_parent.report("settle");
+}
