@@ -9055,7 +9055,7 @@ mod tests {
         let opening = |app: &Cagents| {
             app.device_file_opens
                 .values()
-                .map(|open| open.path.clone())
+                .map(|open| open.source.path().to_owned())
                 .collect::<Vec<_>>()
         };
         // What the window's notices hold, which `update` reports `status` to.
@@ -9094,7 +9094,7 @@ mod tests {
             id,
             Ok(super::file_ui::Fetched {
                 copy: "/cache/first".into(),
-                writable: Err(super::file_ui::ReadOnly::Outdated),
+                save_back: Some(Err(super::file_ui::ReadOnly::Outdated)),
             }),
         )));
         assert_eq!(
@@ -9147,7 +9147,7 @@ mod tests {
             id,
             Ok(super::file_ui::Fetched {
                 copy: copy.clone(),
-                writable: Ok(test.writable.clone()),
+                save_back: Some(Ok(test.writable.clone())),
             }),
         )));
         assert_eq!(
@@ -9223,7 +9223,12 @@ mod tests {
     fn dialog_opens(app: &Cagents) -> Vec<(PathBuf, Option<blake3::Hash>)> {
         app.device_file_opens
             .values()
-            .map(|open| (open.path.clone(), open.dialog.as_ref().unwrap().saved))
+            .map(|open| {
+                (
+                    open.source.path().to_owned(),
+                    open.dialog.as_ref().unwrap().saved,
+                )
+            })
             .collect()
     }
 
@@ -9281,7 +9286,7 @@ mod tests {
                 id,
                 Ok(super::file_ui::Fetched {
                     copy: "/cache/report.pdf".into(),
-                    writable: Err(super::file_ui::ReadOnly::NotText),
+                    save_back: Some(Err(super::file_ui::ReadOnly::NotText)),
                 }),
             )));
             // Files can't save it either, so the notice offers no way back.
@@ -9345,7 +9350,7 @@ mod tests {
             id,
             Ok(super::file_ui::Fetched {
                 copy: test.copy.clone(),
-                writable: Ok(test.writable.clone()),
+                save_back: Some(Ok(test.writable.clone())),
             }),
         )));
         assert_eq!(

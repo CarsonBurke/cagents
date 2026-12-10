@@ -38,13 +38,48 @@ fn file_in_home(relative: &str, home: Option<&Path>, remote: bool) -> Result<Doc
 
 /// A device file being copied here to open in this computer's app.
 pub(super) struct DeviceFileOpen {
-    pub(super) path: PathBuf,
+    pub(super) source: DeviceFileSource,
     name: String,
     device: String,
     /// How far its notice last said the copy had come, in tenths.
     tenths: u64,
     /// Set when the device dialog's Files started the copy.
     pub(super) dialog: Option<DialogOpen>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DeviceFileSource {
+    File(PathBuf),
+    ShownPage(PathBuf),
+}
+
+impl DeviceFileSource {
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::File(path) | Self::ShownPage(path) => path,
+        }
+    }
+
+    fn fetched(
+        &self,
+        copy: PathBuf,
+        device: &str,
+        read: impl FnOnce(&Path, &Path) -> Result<crate::device_service::editor::Loaded, String>,
+    ) -> Fetched {
+        // Only ordinary files can be registered for saves back to the device.
+        let save_back = match self {
+            Self::File(path) => Some(
+                crate::device_service::copy_edits::prepare(&copy, device, path, read).map(
+                    |editable| super::device_copy::Writable {
+                        record: editable.record,
+                        hold: std::sync::Arc::new(editable.hold),
+                    },
+                ),
+            ),
+            Self::ShownPage(_) => None,
+        };
+        Fetched { copy, save_back }
+    }
 }
 
 /// A copy the device dialog's Files started: its notices go to the dialog
@@ -59,12 +94,11 @@ pub(super) struct DialogOpen {
     pub(super) unsaved: bool,
 }
 
-/// A device file copied here: the copy, and whether its saves go back to the
-/// device or why they can't.
+/// A device file copied here, with the save-back result for ordinary files.
 #[derive(Clone, Debug)]
 pub struct Fetched {
     pub(crate) copy: PathBuf,
-    pub(crate) writable: Result<super::device_copy::Writable, ReadOnly>,
+    pub(crate) save_back: Option<Result<super::device_copy::Writable, ReadOnly>>,
 }
 
 pub(crate) use crate::device_service::copy_edits::ReadOnly;
@@ -272,7 +306,8 @@ impl Cagents {
                 ));
                 return Task::none();
             }
-            return self.open_device_file_in_system(shown.path.clone());
+            return self
+                .copy_device_item_to_system(DeviceFileSource::ShownPage(shown.path.clone()), None);
         }
         let Some(path) = crate::artifact::store_directory()
             .map(|directory| directory.join(crate::artifact::page_name(shown.id)))
@@ -368,9 +403,17 @@ impl Cagents {
         path: PathBuf,
         dialog: Option<DialogOpen>,
     ) -> Task<Message> {
+        self.copy_device_item_to_system(DeviceFileSource::File(path), dialog)
+    }
+
+    fn copy_device_item_to_system(
+        &mut self,
+        source: DeviceFileSource,
+        dialog: Option<DialogOpen>,
+    ) -> Task<Message> {
         let saved = dialog.as_ref().map(|dialog| dialog.saved);
         if let Some((id, open)) = self.device_file_opens.iter().find(|(_, open)| {
-            open.path == path && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
+            open.source == source && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
         }) {
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
@@ -380,10 +423,10 @@ impl Cagents {
         }
         let id = uuid::Uuid::new_v4();
         let open = DeviceFileOpen {
-            name: file_name(&path),
+            name: file_name(source.path()),
             device: crate::device::selected()
                 .map_or_else(|| "the device".to_owned(), |device| device.name.clone()),
-            path: path.clone(),
+            source: source.clone(),
             tenths: 0,
             dialog,
         };
@@ -399,29 +442,17 @@ impl Cagents {
                     let fetched = tokio::task::spawn_blocking(move || {
                         let copy = crate::device_service::file_download::fetch(
                             Path::new("/"),
-                            &path,
+                            source.path(),
                             |received, total| {
                                 let _ = sender.try_send((received, total));
                             },
                         )?;
-                        // Saves in the app go back to the device when its
-                        // editor can take them.
-                        let writable = crate::device_service::copy_edits::prepare(
-                            &copy,
-                            &device,
-                            &path,
-                            |root, name| {
-                                crate::device_service::request_editor_read(
-                                    root.to_owned(),
-                                    name.to_owned(),
-                                )
-                            },
-                        )
-                        .map(|editable| super::device_copy::Writable {
-                            record: editable.record,
-                            hold: std::sync::Arc::new(editable.hold),
-                        });
-                        Ok(Fetched { copy, writable })
+                        Ok(source.fetched(copy, &device, |root, name| {
+                            crate::device_service::request_editor_read(
+                                root.to_owned(),
+                                name.to_owned(),
+                            )
+                        }))
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("The file copy stopped: {error}")));
@@ -470,9 +501,12 @@ impl Cagents {
         };
         let in_dialog = open.dialog.is_some();
         match fetched {
-            Ok(Fetched { copy, writable }) => {
+            Ok(Fetched { copy, save_back }) => {
                 // The app opening is the answer; a failure to open says so.
                 self.resolve_notice(NoticeKey::DeviceFileOpen(id));
+                let Some(writable) = save_back else {
+                    return self.hand_to_system(&copy, in_dialog);
+                };
                 if let Some(dialog) = &open.dialog
                     && self.device_ui.open
                 {
@@ -799,6 +833,45 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn shown_page_copies_skip_the_device_editor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let copy = folder.path().join("page.html");
+        let html = b"<p>Shown page</p>";
+        std::fs::write(&copy, html).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let path = PathBuf::from("/device/artifacts/page.html");
+
+        let fetched = DeviceFileSource::ShownPage(path.clone()).fetched(copy, "device", |_, _| {
+            panic!("a shown page must never reach the device editor")
+        });
+        assert!(fetched.save_back.is_none());
+        assert_eq!(std::fs::read(&fetched.copy).unwrap(), html);
+        assert_eq!(
+            std::fs::metadata(&fetched.copy)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o400
+        );
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+
+        let ordinary =
+            DeviceFileSource::File(path).fetched(fetched.copy, "device", |root, name| {
+                assert_eq!(root, Path::new("/device/artifacts"));
+                assert_eq!(name, Path::new("page.html"));
+                Ok(crate::device_service::editor::Loaded {
+                    text: "<p>Shown page</p>".into(),
+                    revision: None,
+                })
+            });
+        assert!(matches!(ordinary.save_back, Some(Err(ReadOnly::Outdated))));
+    }
+
     #[test]
     fn the_system_app_gesture_copies_a_device_file_here_and_opens_a_device_folder_in_device_files()
     {
