@@ -1846,7 +1846,7 @@ fn send_from_window(
                 attachments: Vec::new(),
             },
         },
-        |_| Ok(crate::terminal_ipc::ServerResponse::Accepted),
+        |_, _| Ok(crate::terminal_ipc::ServerResponse::Accepted),
     )
 }
 

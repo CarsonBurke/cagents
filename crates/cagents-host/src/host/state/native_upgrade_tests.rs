@@ -2712,7 +2712,7 @@ fn verify_agent_run_warning(
                 id: "background-child".into(),
             },
         },
-        |_| Ok(crate::terminal_ipc::ServerResponse::Accepted),
+        |_, _| Ok(crate::terminal_ipc::ServerResponse::Accepted),
     )
     .unwrap();
     host.lock()

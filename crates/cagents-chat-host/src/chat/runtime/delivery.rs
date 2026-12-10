@@ -74,6 +74,23 @@ impl Deliveries {
         Ok(Self::new(Ledger { db, _lock: None }))
     }
 
+    /// A missing row can mean retention expired and cannot prove refusal.
+    pub fn acceptance_known(&self, chat: TerminalId, delivery: DeliveryKey) -> bool {
+        self.collect_replies();
+        let (chat, delivery) = Key(chat, delivery).sql();
+        self.ledger
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM chat_deliveries
+              WHERE chat=?1 AND key=?2 AND settled=1 AND error IS NULL)",
+                params![chat, delivery],
+                |row| row.get(0),
+            )
+            .unwrap_or(false)
+    }
+
     fn new(ledger: Ledger) -> Self {
         Self {
             ledger: Mutex::new(ledger),

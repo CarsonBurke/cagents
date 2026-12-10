@@ -2316,6 +2316,15 @@ impl Registry {
         Ok(read_agent_run(&self.db, id)?)
     }
 
+    pub(crate) fn owner_agent_run(&self, id: RunId) -> Result<Run, String> {
+        let record: OwnerRun = read_execution_record(
+            &self.db,
+            "SELECT record FROM agent_runs WHERE id = ?1",
+            id.to_string(),
+        )?;
+        Ok(record.into_run())
+    }
+
     pub(crate) fn agent(&self, id: AgentId) -> Result<Agent, String> {
         Ok(read_agent(&self.db, id)?)
     }
@@ -2468,7 +2477,7 @@ impl Registry {
     /// latest run.
     pub(crate) fn standing_agent_run(&self, agent: AgentId) -> Result<Run, String> {
         let record: String = self.standing_agent_run_value(agent, "r.record", |row| row.get(0))?;
-        decode(&record)
+        Ok(decode::<OwnerRun>(&record)?.into_run())
     }
 
     pub(crate) fn standing_agent_run_state(
@@ -3798,6 +3807,35 @@ fn read_agent_run(db: &Connection, id: RunId) -> Result<Run, ExecutionError> {
         "SELECT record FROM agent_runs WHERE id = ?1",
         id.to_string(),
     )
+}
+
+#[derive(serde::Deserialize)]
+struct OwnerRun {
+    #[serde(flatten)]
+    run: Run,
+    pane_continuation: Option<String>,
+}
+
+impl OwnerRun {
+    fn into_run(self) -> Run {
+        let Self {
+            mut run,
+            pane_continuation,
+        } = self;
+        if let Some(continuation) = pane_continuation {
+            let mut diagnostic = admission::pane_continuation_message(&continuation).to_owned();
+            if let Some(original) = run.result.diagnostic.take() {
+                diagnostic.push(' ');
+                diagnostic.push_str(&original);
+            }
+            crate::agent_execution::truncate(
+                &mut diagnostic,
+                crate::agent_execution::MAX_DIAGNOSTIC_BYTES,
+            );
+            run.result.diagnostic = Some(diagnostic);
+        }
+        run
+    }
 }
 
 fn validate_run_update(run: &Run, update: &Update) -> Result<(), &'static str> {
@@ -9184,6 +9222,75 @@ mod tests {
         assert_eq!(
             registry.agents(None).unwrap().len(),
             concurrency::DEFAULT_TOTAL + 1
+        );
+    }
+
+    #[test]
+    fn a_refused_pane_continuation_clears_only_its_own_attempt() {
+        use crate::chat::runtime::Rejection;
+        let (mut registry, _directory, request) = fixture();
+        let lost = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+        let agent = lost.agent.id;
+        let run = lost.run.id;
+        assert!(registry.begin_pane_continuation(agent, None).is_err());
+        registry
+            .update_agent_run(
+                run,
+                1,
+                Update::Finished {
+                    state: State::Interrupted,
+                    result: Default::default(),
+                },
+                11,
+            )
+            .unwrap();
+        let refused = Err(Rejection::Refused("No work was sent".into()));
+        let first = registry
+            .begin_pane_continuation(agent, None)
+            .unwrap()
+            .unwrap();
+        assert!(
+            registry
+                .validate_agent_follow_up(&Origin::User, agent, Some(run))
+                .is_err()
+        );
+        registry.finish_pane_continuation(first, &refused).unwrap();
+        registry
+            .validate_agent_follow_up(&Origin::User, agent, Some(run))
+            .unwrap();
+
+        let key = crate::chat::DeliveryKey::new_v4();
+        let lineage = TerminalId::new();
+        let first = registry
+            .begin_pane_continuation(agent, Some((lineage, key)))
+            .unwrap()
+            .unwrap();
+        registry
+            .finish_pane_continuation(first, &Err(Rejection::Unacknowledged("No receipt".into())))
+            .unwrap();
+        let other = crate::chat::DeliveryKey::new_v4();
+        let retry = registry
+            .begin_pane_continuation(agent, Some((lineage, other)))
+            .unwrap()
+            .unwrap();
+        registry.finish_pane_continuation(retry, &refused).unwrap();
+        let status = registry.standing_agent_run(agent).unwrap();
+        assert_eq!((status.id, status.state), (run, State::Interrupted));
+        assert!(
+            status
+                .result
+                .diagnostic
+                .unwrap()
+                .contains("Delivery is unconfirmed")
+        );
+        assert!(
+            registry
+                .validate_agent_follow_up(&Origin::User, agent, Some(run))
+                .is_err()
+        );
+        assert_eq!(
+            registry.pending_pane_continuation_delivery(run).unwrap(),
+            Some((lineage, key))
         );
     }
 

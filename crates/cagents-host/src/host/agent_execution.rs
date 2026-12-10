@@ -1819,14 +1819,40 @@ pub(super) fn status(
     id: AgentId,
 ) -> Result<(Agent, Run), String> {
     let origin = origin(host, authority)?;
+    let deliveries = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chat_deliveries
+        .clone();
     let registry = registry(host)?;
-    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let agent = registry.agent(id)?;
     if agent.origin != origin {
         return Err("This caller does not own the agent".into());
     }
     let run = registry.standing_agent_run(id)?;
+    let run = reconcile_pane_continuation(&mut registry, deliveries.as_deref(), run)?;
     Ok((agent, run))
+}
+
+fn reconcile_pane_continuation(
+    registry: &mut Registry,
+    deliveries: Option<&chat::runtime::Deliveries>,
+    run: Run,
+) -> Result<Run, String> {
+    if run.state == State::Interrupted
+        && let Some(deliveries) = deliveries
+        && let Some((lineage, key)) = registry.pending_pane_continuation_delivery(run.id)?
+        && deliveries.acceptance_known(lineage, key)
+    {
+        match registry.finish_pane_continuation((run.id, false), &Ok(())) {
+            Ok(()) => return registry.owner_agent_run(run.id),
+            Err(error) => {
+                tracing::warn!(%error, run = %run.id, "Cannot reconcile accepted pane continuation")
+            }
+        }
+    }
+    Ok(run)
 }
 
 /// A live parent turn can be working ahead of the standing run. Preserve
@@ -2615,7 +2641,10 @@ pub(super) fn close_owned(
             && !agent.closed
         {
             let standing = store.standing_agent_run(id)?;
-            if standing.id != expected || standing.state != State::Interrupted {
+            if standing.id != expected
+                || standing.state != State::Interrupted
+                || store.agent_run_has_pane_continuation(expected)?
+            {
                 return Err("The listed interruption no longer blocks this agent. Check its current status before closing it".into());
             }
         }
@@ -2860,13 +2889,19 @@ pub(super) fn process(
         }
         Operation::Run(id) => {
             let origin = origin(host, &authority)?;
+            let deliveries = host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .chat_deliveries
+                .clone();
             let registry = registry(host)?;
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let run = registry.agent_run(id)?;
+            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            let run = registry.owner_agent_run(id)?;
             let agent = registry.agent(run.agent)?;
             if agent.origin != origin {
                 return Err("This caller does not own the agent".into());
             }
+            let run = reconcile_pane_continuation(&mut registry, deliveries.as_deref(), run)?;
             Ok(Reply::Status { agent, run })
         }
         Operation::List => {

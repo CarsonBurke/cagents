@@ -153,6 +153,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             Command::Compact,
             Some(uuid::Uuid::new_v4()),
             None,
+            None,
         )
     };
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));

@@ -19,10 +19,10 @@ pub(in crate::host) fn interactive(
     host: &SharedHost,
     client: ClientId,
     request: ClientRequest,
-    apply: impl FnOnce(ClientRequest) -> Result<ServerResponse, ProtocolError>,
+    apply: impl FnOnce(ClientRequest, Option<AgentId>) -> Result<ServerResponse, ProtocolError>,
 ) -> Result<ServerResponse, ProtocolError> {
     if client == EXECUTION_CLIENT {
-        return apply(request);
+        return apply(request, None);
     }
     let (id, claims) = match &request {
         ClientRequest::ChatCommand { chat_id, command }
@@ -32,7 +32,7 @@ pub(in crate::host) fn interactive(
         ClientRequest::ChatReturnTerminal { chat_id } => (*chat_id, true),
         ClientRequest::ChatCommitTerminal { terminal_id } => (*terminal_id, false),
         ClientRequest::ChatClose { chat_id } => (*chat_id, false),
-        _ => return apply(request),
+        _ => return apply(request, None),
     };
     let registry = host
         .lock()
@@ -40,7 +40,7 @@ pub(in crate::host) fn interactive(
         .execution_registry
         .clone();
     let Some(registry) = registry else {
-        return apply(request);
+        return apply(request, None);
     };
     let unavailable =
         |message: String| ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true);
@@ -50,7 +50,7 @@ pub(in crate::host) fn interactive(
         .agent_for_session(id)
         .map_err(unavailable)?;
     let Some(agent) = agent else {
-        return apply(request);
+        return apply(request, None);
     };
     // Answering a request that can grant the agent something, such as a tool
     // approval its limited owner was refused, answers for that owner, who
@@ -124,7 +124,7 @@ pub(in crate::host) fn interactive(
             return Ok(ServerResponse::Accepted);
         }
     }
-    apply(request)
+    apply(request, claims.then_some(agent.id))
 }
 
 fn chat_command_takes_control(host: &SharedHost, command: &Command) -> bool {

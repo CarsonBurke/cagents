@@ -6045,7 +6045,7 @@ pub(super) fn process_admitted(
         } if reads_chat_cache(&command) => {
             // Cache reads leave agent ownership unchanged. They also must not
             // hold an agent's dispatch lock while an exclusive request runs.
-            return chat_command(host, client, chat_id, command, None, shared.take());
+            return chat_command(host, client, chat_id, command, None, shared.take(), None);
         }
         request => request,
     };
@@ -6058,8 +6058,16 @@ pub(super) fn process_admitted(
     {
         return process_inner(host, client, request);
     }
-    super::agent_execution::interactive(host, client, request, |request| {
-        process_inner(host, client, request)
+    super::agent_execution::interactive(host, client, request, |request, agent| match request {
+        ClientRequest::ChatCommand { chat_id, command } => {
+            chat_command(host, client, chat_id, command, None, None, agent)
+        }
+        ClientRequest::ChatDeliver {
+            chat_id,
+            command,
+            delivery,
+        } => chat_command(host, client, chat_id, command, Some(delivery), None, agent),
+        request => process_inner(host, client, request),
     })
 }
 
@@ -6082,6 +6090,10 @@ fn defer_interactive_claim(
             record.session.launch.provider,
         )
     };
+    if is_pane_continuation(command) {
+        // Managed continuations need the writer at delivery admission.
+        return true;
+    }
     if !super::agent_execution::claims_deferred_interaction(host, &handle, provider, command) {
         return true;
     }
@@ -6095,6 +6107,14 @@ fn defer_interactive_claim(
     }
     state.workspace_deferred_interaction.insert(chat, instance);
     true
+}
+
+fn is_pane_continuation(command: &chat::Command) -> bool {
+    matches!(
+        command,
+        chat::Command::Prompt { text, mode: chat::PromptMode::Send, attachments }
+            if text == chat::CHECK_AND_CONTINUE && attachments.is_empty()
+    )
 }
 
 fn input_has_deferred_authority(state: &HostState, client: ClientId, chat: TerminalId) -> bool {
@@ -6196,11 +6216,13 @@ fn chat_command(
     command: crate::chat::Command,
     delivery: Option<crate::chat::DeliveryKey>,
     shared: Option<Shared<'_>>,
+    agent: Option<crate::model::AgentId>,
 ) -> Result<ServerResponse, ProtocolError> {
     let reads_cache = reads_chat_cache(&command);
     let gives_work = command.gives_work();
     let delivery = delivery.filter(|_| gives_work);
-    let (handle, deliveries, registry, reopening, awaits_prompt_receipt) = {
+    let continuation_prompt = is_pane_continuation(&command);
+    let (handle, deliveries, registry, reopening, awaits_prompt_receipt, instance) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down {
             return Err(unavailable("Daemon is shutting down"));
@@ -6212,7 +6234,7 @@ fn chat_command(
         let handle = record.handle.clone();
         let deliveries = delivery.and_then(|_| state.chat_deliveries.clone());
         let reopening = input_has_deferred_authority(&state, client, chat_id);
-        let registry = delivery.and_then(|_| state.execution_registry.clone());
+        let registry = state.execution_registry.clone();
         let awaits_prompt_receipt = command.awaits_prompt_receipt(record.session.launch.provider);
         (
             handle,
@@ -6220,6 +6242,7 @@ fn chat_command(
             registry,
             reopening,
             awaits_prompt_receipt,
+            record.execution_instance,
         )
     };
     #[cfg(not(target_os = "linux"))]
@@ -6259,20 +6282,64 @@ fn chat_command(
         return Ok(response);
     }
     let parked_before_input = std::cell::Cell::new(false);
-    let begin = || {
-        super::agent_execution::admit_chat_input(host, chat_id, &handle).inspect_err(|error| {
-            parked_before_input.set(matches!(
-                error,
-                chat::runtime::Rejection::Refused(reason) if reason == chat::failure::PARKED_BEFORE_INPUT
-            ));
-        })
+    let continuation = std::cell::Cell::new(None);
+    let begin = |delivery| {
+        use chat::runtime::Rejection;
+        #[cfg(target_os = "linux")]
+        if continuation_prompt && reopening && agent.is_none() {
+            // Deferred attachments can normally accept input while the
+            // writer reopens. An interrupted managed run needs its receipt
+            // before this input can reach the provider.
+            let bound = match &registry {
+                Some(registry) => registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .agent_for_session(chat_id),
+                None => super::model::Registry::read_reopening_workspace(|registry| {
+                    registry.agent_for_session(chat_id)
+                }),
+            }
+            .map_err(Rejection::Refused)?;
+            if bound.is_some() {
+                return Err(Rejection::Refused(
+                    "The conversation is still reconnecting. Try again when it is ready.".into(),
+                ));
+            }
+        }
+        let work = super::agent_execution::admit_chat_input(host, chat_id, &handle).inspect_err(
+            |error| {
+                parked_before_input.set(matches!(
+                    error,
+                    Rejection::Refused(reason) if reason == chat::failure::PARKED_BEFORE_INPUT
+                ));
+            },
+        )?;
+        if continuation_prompt && let Some(agent) = agent {
+            let recorded = super::agent_execution::flush_observations(host, chat_id, instance)
+                .and_then(|()| {
+                    registry
+                        .as_ref()
+                        .ok_or("The agent registry is unavailable".to_owned())?
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .begin_pane_continuation(agent, delivery)
+                });
+            match recorded {
+                Ok(recorded) => continuation.set(recorded),
+                Err(error) => {
+                    work.finish(false);
+                    return Err(Rejection::Refused(error));
+                }
+            }
+        }
+        Ok(work)
     };
     let outcome = if let Some(key) = delivery {
         use chat::failure::delivery::DELIVERY_NOT_SENT;
         let deliveries = deliveries.ok_or_else(|| unavailable(DELIVERY_NOT_SENT))?;
         // Explicit resume can allocate a new chat ID for the same lineage.
         // Look it up outside the host lock, just like the ledger writes.
-        let lineage = match registry {
+        let lineage = match &registry {
             Some(registry) => registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -6291,10 +6358,10 @@ fn chat_command(
         })?
         .map_or(chat_id, |lineage| lineage.0);
         handle.deliver(&deliveries, lineage, command, key, || {
-            begin().map(|work| move |accepted| work.finish(accepted))
+            begin(Some((lineage, key))).map(|work| move |accepted| work.finish(accepted))
         })
     } else if gives_work {
-        begin().and_then(|work| {
+        begin(None).and_then(|work| {
             let result = handle.try_command(command);
             work.finish(!matches!(
                 &result,
@@ -6305,6 +6372,16 @@ fn chat_command(
     } else {
         handle.try_command(command)
     };
+    if let (Some(continuation), Some(registry)) = (continuation.get(), &registry) {
+        let recorded = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .finish_pane_continuation(continuation, &outcome);
+        if let Err(error) = recorded {
+            tracing::error!(%chat_id, %error, "cannot settle the pane's agent continuation receipt");
+        }
+        super::agent_execution::announce(host, registry);
+    }
     outcome.map_err(|error| {
         if parked_before_input.get()
             && matches!(&error, chat::runtime::Rejection::Refused(reason) if reason == chat::failure::PARKED_BEFORE_INPUT)
@@ -7398,13 +7475,13 @@ fn process_inner(
             Ok(ServerResponse::Detached)
         }
         ClientRequest::ChatCommand { chat_id, command } => {
-            chat_command(host, client, chat_id, command, None, None)
+            chat_command(host, client, chat_id, command, None, None, None)
         }
         ClientRequest::ChatDeliver {
             chat_id,
             command,
             delivery,
-        } => chat_command(host, client, chat_id, command, Some(delivery), None),
+        } => chat_command(host, client, chat_id, command, Some(delivery), None, None),
         ClientRequest::ChatAcknowledge { chat_id, epoch } => {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             // An attached terminal can explicitly acknowledge its conversation.

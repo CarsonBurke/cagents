@@ -19,7 +19,7 @@ use crate::{
         concurrency::{self, Holder, LimitReached, Limits},
     },
     commands::RunError,
-    model::{AgentId, ChannelId, RunId},
+    model::{AgentId, ChannelId, RunId, TerminalId},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -30,6 +30,67 @@ struct Selection<'a> {
 }
 
 impl Registry {
+    /// Fence an owner's retry before delivering a person's follow-up. This
+    /// fact belongs to the interrupted run and leaves its outcome intact.
+    /// The caller holds the agent's dispatch gate through delivery.
+    pub(crate) fn begin_pane_continuation(
+        &mut self,
+        agent: AgentId,
+        delivery: Option<(TerminalId, crate::chat::DeliveryKey)>,
+    ) -> Result<Option<(RunId, bool)>, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(run) = unacknowledged_interruption(&tx, agent)? else {
+            if active_run(&tx, agent)?.is_some() {
+                return Err(
+                    "The managed run has not settled. Check its status before continuing".into(),
+                );
+            }
+            return Ok(None);
+        };
+        let owns_attempt = if pane_continuation(&tx, run)?.is_none() {
+            set_pane_continuation(&tx, run, Some("pending"), delivery)?;
+            true
+        } else if let Some(delivery) = delivery {
+            pending_pane_delivery(&tx, run)? == Some(delivery)
+        } else {
+            false
+        };
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(Some((run, owns_attempt)))
+    }
+
+    pub(crate) fn pending_pane_continuation_delivery(
+        &self,
+        run: RunId,
+    ) -> Result<Option<(TerminalId, crate::chat::DeliveryKey)>, String> {
+        pending_pane_delivery(&self.db, run)
+    }
+
+    pub(crate) fn finish_pane_continuation(
+        &mut self,
+        (run, owns_attempt): (RunId, bool),
+        result: &Result<(), crate::chat::runtime::Rejection>,
+    ) -> Result<(), String> {
+        let continuation = match result {
+            Ok(()) => Some("accepted"),
+            Err(crate::chat::runtime::Rejection::Refused(_)) if owns_attempt => None,
+            Err(_) => return Ok(()),
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        set_pane_continuation(&tx, run, continuation, None)?;
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn agent_run_has_pane_continuation(&self, run: RunId) -> Result<bool, String> {
+        Ok(pane_continuation(&self.db, run)?.is_some())
+    }
+
     /// Durable acceptance precedes any process creation or prompt delivery.
     /// The caller authenticates `origin` and canonicalizes the target first.
     pub(crate) fn submit_agent(
@@ -566,6 +627,86 @@ fn unacknowledged_interruption(db: &Connection, agent: AgentId) -> Result<Option
     .transpose()
 }
 
+fn pane_continuation(db: &Connection, run: RunId) -> Result<Option<String>, String> {
+    db.query_row(
+        "SELECT json_extract(record, '$.pane_continuation') FROM agent_runs WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
+}
+
+fn pending_pane_delivery(
+    db: &Connection,
+    run: RunId,
+) -> Result<Option<(TerminalId, crate::chat::DeliveryKey)>, String> {
+    db.query_row(
+        "SELECT json_extract(record, '$.pane_continuation_lineage'),
+                    json_extract(record, '$.pane_continuation_delivery')
+             FROM agent_runs WHERE id = ?1
+             AND json_extract(record, '$.pane_continuation') = 'pending'
+             AND json_type(record, '$.pane_continuation_lineage') = 'text'",
+        [run.to_string()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    )
+    .optional()
+    .map_err(|error| error.to_string())?
+    .map(|(lineage, delivery)| {
+        Ok((
+            lineage
+                .parse()
+                .map_err(|_| "Invalid pane continuation lineage")?,
+            delivery
+                .parse()
+                .map_err(|_| "Invalid pane continuation delivery key")?,
+        ))
+    })
+    .transpose()
+}
+
+fn set_pane_continuation(
+    tx: &Transaction<'_>,
+    run: RunId,
+    continuation: Option<&str>,
+    delivery: Option<(TerminalId, crate::chat::DeliveryKey)>,
+) -> Result<(), String> {
+    // The terminal run's record permits private metadata without changing the
+    // wire representation of Run. Its original result stays available.
+    let changed = tx
+        .execute(
+            "UPDATE agent_runs SET revision = revision + 1, record = CASE WHEN ?2 IS NULL
+            THEN json_remove(json_set(record, '$.revision', revision + 1),
+                '$.pane_continuation', '$.pane_continuation_delivery', '$.pane_continuation_lineage')
+            ELSE json_set(record, '$.revision', revision + 1, '$.pane_continuation', ?2,
+                '$.pane_continuation_delivery', ?3, '$.pane_continuation_lineage', ?4)
+            END WHERE id = ?1 AND state = 'interrupted'
+            AND json_extract(record, '$.pane_continuation') IS NOT ?2",
+            params![
+                run.to_string(),
+                continuation,
+                delivery.map(|(_, key)| key.to_string()),
+                delivery.map(|(lineage, _)| lineage.to_string()),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    if changed != 0 {
+        tx.execute(
+            "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
+            [],
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(super) fn pane_continuation_message(state: &str) -> &'static str {
+    if state == "accepted" {
+        "A person continued in the conversation. Check their progress before retrying this work."
+    } else {
+        "A person tried to continue in the conversation. Delivery is unconfirmed. Check the conversation before retrying this work."
+    }
+}
+
 fn validate_follow_up(
     db: &Connection,
     origin: &Origin,
@@ -585,6 +726,10 @@ fn validate_follow_up(
         }
         return Ok(agent);
     };
+
+    if let Some(continuation) = pane_continuation(db, run)? {
+        return Err(pane_continuation_message(&continuation).into());
+    }
 
     let pending_launch: bool = db
         .query_row(
