@@ -119,6 +119,150 @@ fn accounts_history_reads_the_daemon_cache_with_accounts_read_admission() {
 }
 
 #[test]
+fn routing_usage_allows_shutdown_preflight_while_the_provider_is_waiting() {
+    use crate::{
+        account::{Account, probe},
+        agent::Provider,
+        host::fixture_test,
+        process::CommandSpec,
+        terminal_ipc::{
+            ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, SHUTDOWN_VERSION,
+            ServerEnvelope, ShutdownOperation,
+            capabilities::Capabilities,
+            named::{Frame, NamedEnvelope, Operation as _, RoutingUsage},
+            read_frame, write_frame,
+        },
+    };
+    use std::{
+        fs,
+        io::Write,
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        thread,
+    };
+
+    const ROOT: &str = "CAGENTS_TEST_ROUTING_USAGE_ROOT";
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        let directory = fixture_test::root("routing-usage-gate-", &std::env::temp_dir());
+        let root = directory.path();
+        let name = fixture_test::libtest_name(concat!(
+            module_path!(),
+            "::routing_usage_allows_shutdown_preflight_while_the_provider_is_waiting"
+        ));
+        let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+        let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
+            .env(ROOT, root)
+            .env("CODEX_HOME", root.join("codex"))
+            .env("CLAUDE_CONFIG_DIR", root.join("claude"))
+            .timeout(Duration::from_secs(20));
+        fixture_test::run(&command);
+        return;
+    };
+
+    let bin = root.join("bin");
+    let home = root.join("codex");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&home).unwrap();
+    fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+    let program = bin.join("codex");
+    fs::write(&program, r#"#!/bin/sh
+test -f "$CAGENTS_TEST_ROUTING_USAGE_ROOT/.cagents-fixture-root" &&
+    test "$CODEX_HOME" = "$CAGENTS_TEST_ROUTING_USAGE_ROOT/codex" || exit 2
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+        *'"method":"account/read"'*) printf '%s\n' '{"id":2,"result":{"account":{"type":"chatgpt","email":"fixture@example.test","planType":"plus"}}}' ;;
+        *'"method":"account/rateLimits/read"'*)
+            : > "$CODEX_HOME/entered"
+            IFS= read -r release < "$CODEX_HOME/release"
+            printf '%s\n' '{"id":3,"result":{"ordinaryUsageAllowed":true}}' ;;
+        *'"method":"model/list"'*) printf '%s\n' '{"id":4,"result":{"data":[]}}' ;;
+        *'"method":"config/read"'*) printf '%s\n' '{"id":5,"result":{}}' ;;
+    esac
+done
+"#).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    probe::set_fixture_search_path(bin.into_os_string());
+
+    let fifo = home.join("release");
+    let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: the terminated path is inside the fixture and lives through the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    let mut release = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .unwrap();
+
+    let host = fixture();
+    const OPERATOR: u64 = 3;
+    host.lock().unwrap().register_client(OPERATOR);
+    let proof = host.lock().unwrap().proof().clone();
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(super::HANDSHAKE_TIMEOUT))
+        .unwrap();
+    let daemon = Arc::clone(&host);
+    let server = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon));
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    };
+    write_frame(&mut stream, &Capabilities::supported().with_frame(connect)).unwrap();
+    read_frame::<ServerEnvelope>(&mut stream).unwrap().unwrap();
+    let account = Account::system(Provider::Codex);
+    let request = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        2,
+        proof,
+        RoutingUsage::CAPABILITY,
+        RoutingUsage {
+            id: account.id(),
+            home: Some(home.clone()),
+        },
+    )
+    .unwrap();
+    write_frame(&mut stream, &request.wire()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let entered = home.join("entered");
+    while !entered.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    let preflight = entered.exists().then(|| {
+        process_request(
+            &host,
+            OPERATOR,
+            ClientRequest::ShutdownV1 {
+                version: SHUTDOWN_VERSION,
+                operation: ShutdownOperation::Preflight,
+            },
+        )
+    });
+    release.write_all(b"continue\n").unwrap();
+    let reply = FrameCodec::new(MAX_FRAME_BYTES)
+        .read_decoding(&mut stream, Frame::<ServerEnvelope>::decode)
+        .unwrap()
+        .unwrap();
+    drop(stream);
+    server.join().unwrap();
+    assert!(matches!(
+        preflight.expect("the provider did not reach its usage read"),
+        Ok((ServerResponse::ShutdownPreflight(_), _, _))
+    ));
+    let Frame::Named(reply) = reply else {
+        panic!("routing usage was refused")
+    };
+    let outcome =
+        serde_json::from_str::<probe::Outcome>(&reply.decode_payload::<String>().unwrap()).unwrap();
+    assert!(matches!(outcome, probe::Outcome::Answered { .. }));
+}
+
+#[test]
 fn accounts_history_refuses_a_request_without_negotiation() {
     use crate::terminal_ipc::{
         ClientEnvelope, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,

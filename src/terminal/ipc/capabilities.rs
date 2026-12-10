@@ -32,10 +32,11 @@ pub enum Capability {
     CandidateRevision,
     CandidateList,
     DeviceAccountsHistory,
-    AutomationVisibility,
-    MobileSessions,
     AutomationRunDetail,
     AutomationOpenPane,
+    AutomationVisibility,
+    MobileSessions,
+    DeviceRoutingUsage,
 }
 
 impl Capability {
@@ -60,10 +61,11 @@ impl Capability {
         Self::CandidateRevision,
         Self::CandidateList,
         Self::DeviceAccountsHistory,
-        Self::AutomationVisibility,
-        Self::MobileSessions,
         Self::AutomationRunDetail,
         Self::AutomationOpenPane,
+        Self::AutomationVisibility,
+        Self::MobileSessions,
+        Self::DeviceRoutingUsage,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -88,10 +90,11 @@ impl Capability {
             Self::CandidateRevision => "candidate.revision.v1",
             Self::CandidateList => "candidate.list.v1",
             Self::DeviceAccountsHistory => "device.accounts.history.v1",
-            Self::AutomationVisibility => "automation.visibility.v1",
-            Self::MobileSessions => "mobile.sessions.v1",
             Self::AutomationRunDetail => "automation.run_detail.v1",
             Self::AutomationOpenPane => "automation.open_pane.v1",
+            Self::AutomationVisibility => "automation.visibility.v1",
+            Self::MobileSessions => "mobile.sessions.v1",
+            Self::DeviceRoutingUsage => "device.accounts.routing_usage.v1",
         }
     }
 

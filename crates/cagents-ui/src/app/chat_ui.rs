@@ -639,6 +639,8 @@ pub enum Action {
     /// arrived there: bytes received, of how many.
     AttachmentProgress(draft_input::InputId, u64, u64),
     Submit(Target, PromptMode),
+    RoutingUsageReady(Target, Arc<()>),
+    RoutingUsageTimedOut(Target, Arc<()>),
     /// A press of one of the composer's send controls. It submits like
     /// [`Action::Submit`], then returns the keyboard to the draft: the control
     /// shows only while there is a draft, so the one just pressed is gone
@@ -1343,6 +1345,8 @@ impl Action {
             Self::DropPrepared(..) => "DropPrepared",
             Self::AttachmentProgress(..) => "AttachmentProgress",
             Self::Submit(..) => "Submit",
+            Self::RoutingUsageReady(..) => "RoutingUsageReady",
+            Self::RoutingUsageTimedOut(..) => "RoutingUsageTimedOut",
             Self::SubmitControl(..) => "SubmitControl",
             Self::SubmitDraftWithPermission(..) => "SubmitDraftWithPermission",
             Self::HistoryOlder(..) => "HistoryOlder",
@@ -1529,6 +1533,8 @@ impl Action {
                 | Self::ReopeningReady(..)
                 | Self::ReadyAfterExitedQueue(..)
                 | Self::DraftStartCheckpointed(..)
+                | Self::RoutingUsageReady(..)
+                | Self::RoutingUsageTimedOut(..)
                 | Self::HistoryResumeCheckpointed(..)
                 | Self::DeviceDraftStartPermissionChecked(..)
                 | Self::DraftPermissionResolved(..)
@@ -1738,12 +1744,47 @@ struct AccountRecovery {
     submit: Option<AutomaticSend>,
 }
 
+/// Give higher-priority backups a brief chance once any backup is confirmed.
+const ROUTING_PRIORITY_GRACE: Duration = Duration::from_millis(350);
+
+/// A Send waiting for current quota. It still belongs to the same draft and
+/// conversation when the readings arrive, or the person must send again.
+struct RoutingSend {
+    receipt: Arc<()>,
+    remaining: BTreeSet<AccountId>,
+    deadline: Instant,
+    priority_deadline: Option<Instant>,
+    source: Account,
+    revision: u64,
+    turn_generation: u64,
+    launch: chat::Launch,
+    settings: SendSettings,
+}
+
+struct SendSettings {
+    permission_mode: Option<String>,
+    model: Option<String>,
+    reasoning: Option<String>,
+}
+
+impl SendSettings {
+    fn shown(runtime: &Runtime) -> Self {
+        let model = runtime.chosen_model();
+        Self {
+            permission_mode: runtime.chosen_permission_mode().map(str::to_owned),
+            model: model.id.map(str::to_owned),
+            reasoning: model.reasoning.map(str::to_owned),
+        }
+    }
+}
+
 /// The send that asked for an automatic account switch. It goes once the
 /// conversation is on the other account, unless the person cancels it first.
 struct AutomaticSend {
     /// The composer revision that was sent; an edit since then sends nothing.
     revision: u64,
     mode: PromptMode,
+    settings: SendSettings,
     cancel: SwitchCancel,
     /// How far the switch had gone when the person cancelled the send.
     cancelled: Option<Cancelled>,
@@ -1849,8 +1890,9 @@ struct DraftStartCheckpoint {
     resolved_text: String,
     attachments: Vec<Attachment>,
     model: Option<(String, Option<String>)>,
-    /// The authority shown to the reader when submitting a Device draft.
-    device_permission: Option<String>,
+    /// The permission mode to verify before giving the draft to the provider.
+    expected_permission: Option<String>,
+    automatic_account: bool,
 }
 
 #[derive(Clone)]
@@ -2049,6 +2091,7 @@ pub(super) struct State {
     reopening_checkpoints: HashMap<CardId, pending_admission::ReopeningCheckpoint>,
     reopening_deadline: Option<Instant>,
     draft_checkpoints: HashMap<CardId, DraftStartCheckpoint>,
+    routing_sends: HashMap<Target, RoutingSend>,
     /// Cards whose first message waits for its scope's admission. Each one's
     /// `Queued::admission` holds the start; this only finds them.
     admission_holds: HashSet<CardId>,
@@ -2195,6 +2238,7 @@ impl Default for State {
             reopening_checkpoints: HashMap::new(),
             reopening_deadline: None,
             draft_checkpoints: HashMap::new(),
+            routing_sends: HashMap::new(),
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
             explicit_starts: HashMap::new(),
@@ -3969,6 +4013,9 @@ pub enum QueueCopy {
 /// and OMP once its history has loaded. The message waits here until the
 /// conversation takes it, and returns to the composer if it never does.
 struct Queued {
+    /// A Cancel from the automatic routing status may arrive as the first
+    /// message moves from the saved composer to this queue.
+    automatic_account: bool,
     /// Immutable local input; never a fabricated provider-history Item.
     prompt: prompt::LocalPrompt,
     /// Resolve draft skill choices before the provider replaces the draft
@@ -3977,7 +4024,7 @@ struct Queued {
     /// The model the draft chose, to be selected before the message is sent.
     /// `None` once it has been, or when the provider's default was chosen.
     model: Option<(String, Option<String>)>,
-    device_permission: Option<String>,
+    expected_permission: Option<String>,
     device_draft_recipe: Option<LaunchRecipe>,
     /// The draft as its start was asked for, which the card goes back to if
     /// the conversation never takes the message.
@@ -7323,6 +7370,27 @@ impl Runtime {
             self.prepare_transcript_cache(&snapshot);
         }
     }
+    fn automatic_account_enabled(&self) -> bool {
+        self.session
+            .launch
+            .recipe
+            .environment
+            .get(account::routing::AUTOMATIC_MARKER)
+            .is_some_and(|enabled| enabled == "1")
+    }
+
+    fn reported_account_limit(&self) -> bool {
+        let now = self.source_now_ms().unwrap_or_default();
+        self.usage_limit.as_ref().is_some_and(|limit| {
+            crate::chat::failure::account_wide_limit(&limit.summary)
+                && !limit.has_reset(now)
+                && (limit.resets_at.is_some()
+                    || self.snapshot.finished_at.is_some_and(|at| {
+                        now.saturating_sub(at) <= account::schedule::DISPLAY_STALE_AFTER
+                    }))
+        })
+    }
+
     fn source_now_ms(&self) -> Option<u64> {
         self.source_clock
             .map(chat::client::SourceClock::now)
@@ -11135,6 +11203,32 @@ impl Cagents {
             .chat_runtime_mut(target)
             .ok_or_else(|| (SendRefusal::StaleComposer, STALE_COMPOSER.into()))?;
         runtime.close_account_picker();
+        let session = Self::prepare_chat_draft_account(runtime, account, automatic)?;
+        let changed_home = chat_account_home(&session) != chat_account_home(&runtime.session);
+        if session == runtime.session {
+            return Ok(Task::none());
+        }
+        if account.provider == Provider::Antigravity || runtime.inherits_device_draft_permission() {
+            runtime.cancel_deferred_send();
+        }
+        runtime.session = session.clone();
+        runtime.release_start_block();
+        runtime.drop_attempt_note();
+        Arc::make_mut(&mut runtime.snapshot).skills.clear();
+        runtime.completion.restart(true);
+        if changed_home && recovering {
+            runtime.error = None;
+            self.clear_chat_account_recovery(target.card);
+        }
+        self.replace_chat_conversation(target.card, session);
+        Ok(self.load_draft_details(target))
+    }
+
+    fn prepare_chat_draft_account(
+        runtime: &Runtime,
+        account: &Account,
+        automatic: bool,
+    ) -> Result<chat::Session, (SendRefusal, String)> {
         if let Some((reason, note)) = runtime.draft_start_refusal() {
             return Err((reason, note.into()));
         }
@@ -11236,23 +11330,7 @@ impl Cagents {
                 .environment
                 .insert(REMEMBERED_DRAFT_PERMISSION.into(), mode);
         }
-        if session == runtime.session {
-            return Ok(Task::none());
-        }
-        if account.provider == Provider::Antigravity || runtime.inherits_device_draft_permission() {
-            runtime.cancel_deferred_send();
-        }
-        runtime.session = session.clone();
-        runtime.release_start_block();
-        runtime.drop_attempt_note();
-        Arc::make_mut(&mut runtime.snapshot).skills.clear();
-        runtime.completion.restart(true);
-        if changed_home && recovering {
-            runtime.error = None;
-            self.clear_chat_account_recovery(target.card);
-        }
-        self.replace_chat_conversation(target.card, session);
-        Ok(self.load_draft_details(target))
+        Ok(session)
     }
 
     fn clear_chat_account_recovery(&mut self, card: CardId) {
@@ -11470,11 +11548,11 @@ impl Cagents {
 
     // For an existing Antigravity chat this finds the account a new chat
     // could use. Antigravity cannot move the existing conversation there.
-    fn automatic_chat_account(
+    fn automatic_chat_source(
         &self,
         target: Target,
         mode: PromptMode,
-    ) -> Option<(Account, Option<u64>, u64)> {
+    ) -> Option<(Account, &Runtime)> {
         if mode != PromptMode::Send || self.chat_start_pending(target.card) {
             return None;
         }
@@ -11483,16 +11561,10 @@ impl Cagents {
         };
         if runtime.target != target
             || runtime.is_draft() && !runtime.choosing()
+            || runtime.choosing_attachments()
             || runtime.attachment_inserts.count() > 0
             || runtime.composer.text().trim().is_empty() && runtime.attachments.is_empty()
-            || runtime
-                .session
-                .launch
-                .recipe
-                .environment
-                .get(account::routing::AUTOMATIC_MARKER)
-                .map(String::as_str)
-                != Some("1")
+            || !runtime.automatic_account_enabled()
             || slash_invocation(&runtime.composer.text(), &runtime.snapshot).is_some()
             || resume_invocation(&runtime.composer.text()).is_some()
         {
@@ -11517,12 +11589,269 @@ impl Cagents {
             &runtime.session.launch.recipe,
         )?;
         let current = self.known_account(&id)?;
-        let alternate = self.automatic_account(&current)?;
+        (runtime.reported_account_limit() || self.routing_account_blocked(&current))
+            .then_some((current, runtime))
+    }
+
+    fn refresh_alternates_for_limit(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime(target) else {
+            return Task::none();
+        };
+        if !runtime.automatic_account_enabled() || !runtime.reported_account_limit() {
+            return Task::none();
+        }
+        let launch = &runtime.session.launch;
+        let Some(current) = self
+            .chat_account(launch.provider, &launch.recipe)
+            .and_then(|id| self.known_account(&id))
+        else {
+            return Task::none();
+        };
+        if self.available_routing_account(&current).is_some() {
+            return Task::none();
+        }
+        self.refresh_routing_accounts(&current).1
+    }
+
+    fn automatic_chat_account(
+        &self,
+        target: Target,
+        mode: PromptMode,
+    ) -> Option<(Account, Option<u64>, u64)> {
+        let (current, runtime) = self.automatic_chat_source(target, mode)?;
+        let alternate = self.available_routing_account(&current)?;
         Some((
             alternate,
             (!runtime.is_draft()).then_some(runtime.snapshot.generation),
             runtime.revision,
         ))
+    }
+
+    fn wait_for_routing_usage(
+        &mut self,
+        target: Target,
+        mode: PromptMode,
+    ) -> Option<Task<Message>> {
+        if self.chat_ui.routing_sends.contains_key(&target) {
+            return Some(Task::none());
+        }
+        let (current, runtime) = self.automatic_chat_source(target, mode)?;
+        if self.available_routing_account(&current).is_some() {
+            return None;
+        }
+        let mut waiting = RoutingSend {
+            receipt: Arc::new(()),
+            remaining: BTreeSet::new(),
+            deadline: Instant::now() + account::probe::ROUTING_TIMEOUT,
+            priority_deadline: None,
+            source: current.clone(),
+            revision: runtime.revision,
+            turn_generation: runtime.snapshot.turn_generation,
+            launch: runtime.session.launch.clone(),
+            settings: SendSettings::shown(runtime),
+        };
+        let (remaining, refresh) = self.refresh_routing_accounts(&current);
+        if remaining.is_empty() {
+            return None;
+        }
+        waiting.remaining = remaining;
+        let receipt = waiting.receipt.clone();
+        let deadline = waiting.deadline;
+        self.chat_ui.routing_sends.insert(target, waiting);
+        Some(Task::batch([
+            refresh,
+            cosmic::task::future(async move {
+                tokio::time::sleep_until(deadline.into()).await;
+                Message::ChatUi(Action::RoutingUsageTimedOut(target, receipt))
+            }),
+        ]))
+    }
+
+    pub(super) fn routing_probe_finished(&mut self, account: &AccountId) -> Task<Message> {
+        Task::batch(
+            self.chat_ui
+                .routing_sends
+                .iter_mut()
+                .filter_map(|(target, send)| {
+                    send.remaining.remove(account).then(|| {
+                        cosmic::task::message(Message::ChatUi(Action::RoutingUsageReady(
+                            *target,
+                            send.receipt.clone(),
+                        )))
+                    })
+                }),
+        )
+    }
+
+    fn finish_routing_usage(
+        &mut self,
+        target: Target,
+        receipt: Arc<()>,
+        timed_out: bool,
+    ) -> Task<Message> {
+        let Some(send) = self.chat_ui.routing_sends.get(&target) else {
+            return Task::none();
+        };
+        if !Arc::ptr_eq(&receipt, &send.receipt) {
+            return Task::none();
+        }
+        let now = Instant::now();
+        let expired = timed_out || now >= send.deadline;
+        let alternate = self.routing_alternate_in_order(&send.source, &send.remaining);
+        let source_refilled = self.routing_account_available(&send.source)
+            && self
+                .chat_runtime(target)
+                .is_some_and(|runtime| !runtime.reported_account_limit());
+        if !expired && !send.remaining.is_empty() && !source_refilled {
+            let Some((_, earlier_pending)) = &alternate else {
+                return Task::none();
+            };
+            if *earlier_pending {
+                // The grace is shared across replies. A second healthy
+                // reply cannot give an earlier, stalled probe more time.
+                if let Some(deadline) = send.priority_deadline {
+                    if now < deadline {
+                        return Task::none();
+                    }
+                } else {
+                    let deadline = (now + ROUTING_PRIORITY_GRACE).min(send.deadline);
+                    self.chat_ui
+                        .routing_sends
+                        .get_mut(&target)
+                        .expect("matching send")
+                        .priority_deadline = Some(deadline);
+                    return cosmic::task::future(async move {
+                        tokio::time::sleep_until(deadline.into()).await;
+                        Message::ChatUi(Action::RoutingUsageReady(target, receipt))
+                    });
+                }
+            }
+        }
+        // A backup confirmed before the overall deadline keeps its chance
+        // to send if the priority grace reached that same deadline.
+        let timed_out = expired && (send.priority_deadline.is_none() || alternate.is_none());
+        let send = self
+            .chat_ui
+            .routing_sends
+            .remove(&target)
+            .expect("matching send");
+        // Only this generation of the visible chat surface can send. A
+        // device switch opens another window process with its own target.
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
+            return Task::none();
+        };
+        if runtime.target != target
+            || runtime.revision != send.revision
+            || runtime.snapshot.turn_generation != send.turn_generation
+        {
+            return Task::none();
+        }
+        if runtime.chosen_permission_mode() != send.settings.permission_mode.as_deref() {
+            return self.decline_send(
+                target,
+                SendRefusal::PermissionModeChanged,
+                "The permission mode changed while checking usage. Review it and send again.",
+            );
+        }
+        let model = runtime.chosen_model();
+        if runtime.session.launch != send.launch
+            || model.id != send.settings.model.as_deref()
+            || model.reasoning != send.settings.reasoning.as_deref()
+        {
+            return self.decline_send(
+                target,
+                SendRefusal::StaleComposer,
+                "The launch settings changed while checking usage. Review them and send again.",
+            );
+        }
+        if timed_out {
+            return self.decline_send(
+                target,
+                SendRefusal::AccountUnavailable,
+                "The usage check timed out. Your message is kept.",
+            );
+        }
+        if self.update_prepared {
+            return self.decline_send(
+                target,
+                SendRefusal::UpdatePrepared,
+                "An update is being prepared. Your message is kept; send it again afterwards.",
+            );
+        }
+        if self.modal_is_open() {
+            return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
+        }
+        let mode = PromptMode::Send;
+        if self.chat_submit_blocked(&Action::Submit(target, mode)) || self.refuse_send(target) {
+            return Task::none();
+        }
+        if self.shared_views.reopening.is_some() || self.chat_has_reopening_attachment(target.card)
+        {
+            return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
+        }
+        let Some((_, runtime)) = self
+            .automatic_chat_source(target, mode)
+            .filter(|(current, _)| *current == send.source)
+        else {
+            return self.decline_send(
+                target,
+                SendRefusal::AccountUnavailable,
+                if source_refilled {
+                    "The original account has usage available again. Your message is kept. Press Send to use that account."
+                } else {
+                    "The conversation can no longer switch accounts. Your message is kept. Review the account and press Send again."
+                },
+            );
+        };
+        let Some((account, _)) = alternate else {
+            return self.decline_send(
+                target,
+                SendRefusal::AccountUnavailable,
+                "No other account has confirmed usage available. Your message is kept.",
+            );
+        };
+        let generation = (!runtime.is_draft()).then_some(runtime.snapshot.generation);
+        self.send_on_automatic_account(target, account, generation, runtime.revision, mode)
+    }
+
+    fn send_on_automatic_account(
+        &mut self,
+        target: Target,
+        account: Account,
+        generation: Option<u64>,
+        revision: u64,
+        mode: PromptMode,
+    ) -> Task<Message> {
+        if generation.is_none() {
+            let held_for_update = self.chat_held_for_update(target);
+            if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                runtime.update_holds = held_for_update;
+            }
+            return self.start_chat_draft_for_account(target, Some(account));
+        }
+        if account.provider == Provider::Antigravity {
+            return self.decline_send(
+                target,
+                SendRefusal::AccountUnavailable,
+                ANTIGRAVITY_NEW_CHAT_NOTE,
+            );
+        }
+        // The daemon closes the source before switching. A finished turn can
+        // still own a subagent that would make that close unsafe.
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
+        if let Some(refusal) = account_switch_hold(&runtime.snapshot) {
+            return self.decline_send(target, SendRefusal::AccountUnavailable, refusal);
+        }
+        let send = AutomaticSend {
+            revision,
+            mode,
+            settings: SendSettings::shown(runtime),
+            cancel: SwitchCancel::default(),
+            cancelled: None,
+        };
+        self.change_chat_account(target.card, account.id(), generation, Some(send))
     }
 
     fn new_chat_on_available_account(&mut self, target: Target) -> Task<Message> {
@@ -11621,7 +11950,7 @@ impl Cagents {
         card: CardId,
         id: AccountId,
         generation: Option<u64>,
-        submit: Option<(u64, PromptMode)>,
+        submit: Option<AutomaticSend>,
     ) -> Task<Message> {
         if self.chat_retry_blocked(card)
             || (generation.is_none() && !self.chat_ui.removed_accounts.contains(&card))
@@ -11678,7 +12007,7 @@ impl Cagents {
             runtime.error = None;
         }
         let target = self.chat_ui.next_target(card);
-        let cancel = SwitchCancel::default();
+        let automatic = generation.zip(submit.as_ref().map(|send| send.cancel.clone()));
         self.chat_ui.phases.insert(
             card,
             Phase::Starting(Box::new(Attempt {
@@ -11693,12 +12022,7 @@ impl Cagents {
                 recovery: Some(AccountRecovery {
                     source: source.clone(),
                     committed: false,
-                    submit: submit.map(|(revision, mode)| AutomaticSend {
-                        revision,
-                        mode,
-                        cancel: cancel.clone(),
-                        cancelled: None,
-                    }),
+                    submit,
                 }),
             })),
         );
@@ -11710,8 +12034,8 @@ impl Cagents {
                         let wake = move |wake| {
                             let _ = sender.try_send((target, wake));
                         };
-                        match generation {
-                            Some(generation) => ClientHandle::switch_account(
+                        match automatic {
+                            Some((generation, cancel)) => ClientHandle::switch_account(
                                 source,
                                 replacement,
                                 generation,
@@ -11732,6 +12056,40 @@ impl Cagents {
                 Ready(Arc::new(Mutex::new(Some(result)))),
             ))
         })
+    }
+
+    fn automatic_send_after_switch(
+        &mut self,
+        target: Target,
+        send: AutomaticSend,
+    ) -> Option<PromptMode> {
+        let runtime = self.chat_card_runtime_mut(target)?;
+        if runtime.revision != send.revision {
+            return None;
+        }
+        let snapshot = runtime.handle()?.snapshot();
+        // The backup can report different effective settings even when
+        // account recovery preserved the launch recipe.
+        let changed = |shown: Option<String>, current: Option<&str>| {
+            shown.is_some_and(|shown| Some(shown.as_str()) != current)
+        };
+        if changed(
+            send.settings.permission_mode,
+            snapshot.permission_mode.as_deref(),
+        ) {
+            runtime.note_attempt(
+                "Review the permission mode on the new account, then press Send again.",
+            );
+        } else if changed(send.settings.model, snapshot.selected_model.as_deref())
+            || changed(send.settings.reasoning, snapshot.reasoning.as_deref())
+        {
+            runtime.note_attempt(
+                "Review the model and reasoning effort on the new account, then press Send again.",
+            );
+        } else {
+            return Some(send.mode);
+        }
+        None
     }
 
     /// Leaves a conversation whose automatic account switch was never
@@ -11792,9 +12150,35 @@ impl Cagents {
     /// daemon was asked for ends with its answer, which either withdraws it
     /// or, if it had already gone ahead, keeps the conversation where it
     /// moved without sending.
-    fn cancel_automatic_send(&mut self, card: CardId) {
+    fn cancel_automatic_send(&mut self, card: CardId) -> Task<Message> {
+        self.forget_routing_send(card);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.draft_permission.checking_start = None;
+        }
+        if self
+            .chat_ui
+            .draft_checkpoints
+            .get(&card)
+            .is_some_and(|pending| pending.automatic_account)
+            && matches!(
+                self.chat_ui.phases.get(&card),
+                Some(Phase::SavingDraft { .. })
+            )
+        {
+            self.chat_ui.phases.remove(&card);
+            self.release_draft_start_capture(card);
+            return Task::none();
+        }
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && runtime
+                .queued
+                .as_ref()
+                .is_some_and(|queued| queued.automatic_account)
+        {
+            return self.cancel_queued(runtime.target);
+        }
         let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get_mut(&card) else {
-            return;
+            return Task::none();
         };
         let target = attempt.target;
         let Some(send) = attempt
@@ -11803,13 +12187,13 @@ impl Cagents {
             .and_then(|recovery| recovery.submit.as_mut())
             .filter(|send| send.cancelled.is_none())
         else {
-            return;
+            return Task::none();
         };
         let cancelled = send.cancel.cancel();
         send.cancelled = Some(cancelled);
         tracing::info!(%card, ?cancelled, "the person cancelled a send waiting for an account switch");
         if cancelled != Cancelled::BeforeAsking {
-            return;
+            return Task::none();
         }
         // Nothing was asked, so nothing will answer that matters: the
         // switch's thread finds the cancel before writing its request.
@@ -11817,6 +12201,13 @@ impl Cagents {
         self.chat_ui
             .finish(target, |phase| matches!(phase, Phase::Starting(_)));
         self.keep_unswitched_conversation(card, None);
+        Task::none()
+    }
+
+    fn forget_routing_send(&mut self, card: CardId) {
+        self.chat_ui
+            .routing_sends
+            .retain(|target, _| target.card != card);
     }
 
     /// Why Enter or Send can't send what this composer holds now, or `None`
@@ -14389,6 +14780,7 @@ impl Cagents {
     }
 
     pub(super) fn shared_chat_detach(&mut self, card: CardId) {
+        self.forget_routing_send(card);
         // Dropping a phase also fences a late attachment result. Unlike
         // abandoned creator starts, it grants no authority to close an actor.
         self.chat_ui.phases.remove(&card);
@@ -14400,6 +14792,7 @@ impl Cagents {
     }
 
     pub(super) fn chat_forget(&mut self, card: CardId) {
+        self.forget_routing_send(card);
         self.chat_ui.fresh_starts.remove(&card);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         self.chat_ui.first_send_rollbacks.remove(&card);
@@ -15698,6 +16091,7 @@ impl Cagents {
         // heard about, when the answer to an earlier return was lost; only
         // the daemon can say.
         let shared = retains_source_pty(&session);
+        self.forget_routing_send(card);
         self.chat_ui.deferred_pane_resumes.remove(&card);
         let target = self.chat_ui.next_target(card);
         self.chat_ui.phases.insert(
@@ -16630,12 +17024,25 @@ impl Cagents {
         let writer_identity = Arc::downgrade(&writer.operation_store());
         // Every Send saves a fresh identity. An earlier attempt that did not
         // start was already returned to A behind its own write.
-        let mut candidate = source.clone();
+        let automatic_account = account.is_some();
+        let verify_on_device = backend.is_some()
+            && source
+                .launch
+                .recipe
+                .environment
+                .contains_key(REMEMBERED_DRAFT_PERMISSION);
+        let mut candidate = match account.as_ref().filter(|_| !verify_on_device) {
+            Some(account) => match Self::prepare_chat_draft_account(runtime, account, true) {
+                Ok(session) => session,
+                Err((reason, note)) => return self.decline_send(target, reason, note),
+            },
+            None => source.clone(),
+        };
         candidate.id = TerminalId::new();
         let provider = candidate.launch.provider;
         let recipe = &mut candidate.launch.recipe;
         let mut verify_route = None;
-        let mut device_permission = None;
+        let mut expected_permission = None;
         if let Some(remembered) = recipe.environment.remove(REMEMBERED_DRAFT_PERMISSION) {
             if backend.is_some() {
                 let preview = &runtime.draft_permission;
@@ -16694,7 +17101,7 @@ impl Cagents {
                     // default. Pass the device's displayed choice explicitly.
                     set_draft_permission_mode(recipe, provider, mode);
                 }
-                device_permission.clone_from(&preview.mode);
+                expected_permission.clone_from(&preview.mode);
             } else if let PermissionPreview::Known(Some(mode)) =
                 recipe_permission_mode(recipe, provider)
                 && chat::draft_permission::forbids_mode(recipe, provider, &mode)
@@ -16715,6 +17122,17 @@ impl Cagents {
                     );
                 }
             }
+        }
+        if automatic_account
+            && matches!(provider, Provider::Claude | Provider::Codex)
+            && matches!(
+                recipe_permission_mode(recipe, provider),
+                PermissionPreview::ReadConfig
+            )
+        {
+            // The other account can have a different default. Check the
+            // mode it started with before handing it the draft.
+            expected_permission = runtime.chosen_permission_mode().map(str::to_owned);
         }
         if candidate.launch.provider == Provider::Antigravity {
             // Persist and send the same mode the composer shows. A later
@@ -16750,11 +17168,10 @@ impl Cagents {
         // launch, which identity checks compare, keeps no draft choice.
         candidate.launch.draft_model = None;
         let text = runtime.composer.text();
-        let resolved_text = completion::invocations(
-            completion::from_leading_skill(&text, &runtime.snapshot.skills),
-            &runtime.snapshot.skills,
-        )
-        .into_owned();
+        let skills = Self::draft_start_skills(runtime, automatic_account, backend.is_some());
+        let resolved_text =
+            completion::invocations(completion::from_leading_skill(&text, skills), skills)
+                .into_owned();
         let attachments = runtime.attachments.clone();
         let model = runtime
             .snapshot
@@ -16776,7 +17193,8 @@ impl Cagents {
             resolved_text,
             attachments,
             model,
-            device_permission,
+            expected_permission,
+            automatic_account,
         };
         if let Some((shown, account)) = verify_route {
             return self.check_device_draft_start(pending, shown, account);
@@ -16934,10 +17352,13 @@ impl Cagents {
                 "The draft changed during the device's permission check. Review it and send again.",
             );
         }
-        let same_account = self
-            .automatic_chat_account(target, PromptMode::Send)
-            .is_some_and(|(selected, generation, _)| generation.is_none() && selected == account);
-        if !same_account {
+        // A fresher reading on another account cannot replace the one whose
+        // permission mode was checked. Only this candidate must remain valid.
+        let can_route = self
+            .automatic_chat_source(target, PromptMode::Send)
+            .is_some_and(|(source, runtime)| source.id() != account.id() && runtime.is_draft())
+            && self.routing_account_available(&account);
+        if !can_route {
             return self.decline_send(target, SendRefusal::AccountUnavailable, "The available account changed during the device's permission check. Send again to retry.");
         }
         let resolution = match resolution {
@@ -17181,6 +17602,27 @@ impl Cagents {
             })
     }
 
+    fn draft_start_skills(
+        runtime: &Runtime,
+        switching_account: bool,
+        on_device: bool,
+    ) -> &[chat::Skill] {
+        if switching_account
+            && !(on_device
+                && runtime
+                    .session
+                    .launch
+                    .recipe
+                    .environment
+                    .contains_key(REMEMBERED_DRAFT_PERMISSION))
+        {
+            // The local draft's skills were read from the previous account.
+            &[]
+        } else {
+            &runtime.snapshot.skills
+        }
+    }
+
     fn draft_start_message_matches(&self, pending: &DraftStartCheckpoint) -> bool {
         let target = pending.target;
         self.cards.get(&target.card).is_some_and(|card| match card {
@@ -17189,12 +17631,14 @@ impl Cagents {
                     && runtime.choosing()
                     && runtime.session == pending.source =>
             {
+                let skills = Self::draft_start_skills(
+                    runtime,
+                    pending.automatic_account,
+                    pending.backend.is_some(),
+                );
                 let resolved = completion::invocations(
-                    completion::from_leading_skill(
-                        &runtime.composer.text(),
-                        &runtime.snapshot.skills,
-                    ),
-                    &runtime.snapshot.skills,
+                    completion::from_leading_skill(&runtime.composer.text(), skills),
+                    skills,
                 )
                 .into_owned();
                 runtime.revision == pending.revision
@@ -17267,7 +17711,11 @@ impl Cagents {
             }
             return self.restore_failed_draft_start_focus(target, &source);
         }
-        if self.shared_views.reopening.is_some() || !message_matches || self.modal_is_open() {
+        if self.shared_views.reopening.is_some()
+            || !message_matches
+            || self.modal_is_open()
+            || (pending.automatic_account && self.update_prepared)
+        {
             self.release_draft_start_capture(target.card);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.error = Some("The draft or its workspace changed while saving. Nothing was started; review it and send again.".into());
@@ -17300,10 +17748,11 @@ impl Cagents {
             runtime.snapshot.reasoning.clone(),
         );
         runtime.queued = Some(Queued {
+            automatic_account: pending.automatic_account,
             prompt: prompt::LocalPrompt::new(pending.text, attachments),
             resolved_text: pending.resolved_text,
             model: pending.model,
-            device_permission: pending.device_permission,
+            expected_permission: pending.expected_permission,
             device_draft_recipe: (pending.backend.is_some()
                 && pending
                     .source
@@ -17740,7 +18189,7 @@ impl Cagents {
         if !snapshot.ready {
             return Task::none();
         }
-        if let Some(shown) = queued.device_permission.as_deref() {
+        if let Some(shown) = queued.expected_permission.as_deref() {
             let effective = snapshot.permission_mode.as_deref();
             if !draft_permission_preserves_authority(provider, Some(shown), effective) {
                 let reason = if effective.is_some() {
@@ -18151,6 +18600,9 @@ impl Cagents {
         {
             return Task::none();
         }
+        let kept_backup = queued.automatic_account
+            && queued.device_draft_recipe.is_none()
+            && queued.shared_source.is_none();
         if runtime.is_draft() {
             let shared_source = queued.shared_source.clone();
             let device_candidate = queued
@@ -18188,12 +18640,40 @@ impl Cagents {
                             Some(CardKind::Chat(saved)) if saved == &candidate)
                     }) {
                         self.replace_chat_conversation(target.card, draft);
+                        return self.adopt_stored_draft_session(target.card);
                     }
-                    self.adopt_stored_draft_session(target.card)
+                    let stays_on_backup = kept_backup
+                        && matches!(self.card_state(target.card).map(|state| &state.kind),
+                            Some(CardKind::Chat(saved)) if saved == &draft);
+                    let task = self.adopt_stored_draft_session(target.card);
+                    if stays_on_backup {
+                        self.note_cancelled_account_send(target);
+                    }
+                    task
                 }
             };
         }
-        self.revert_chat_draft(target, None)
+        let task = self.revert_chat_draft(target, None);
+        if kept_backup {
+            self.note_cancelled_account_send(target);
+        }
+        task
+    }
+
+    fn note_cancelled_account_send(&mut self, target: Target) {
+        let Some(runtime) = self.chat_runtime(target) else {
+            return;
+        };
+        let launch = &runtime.session.launch;
+        let account = self
+            .chat_account_name(launch.provider, &launch.recipe)
+            .unwrap_or("another account")
+            .to_owned();
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.note_attempt(format!(
+                "Your message wasn’t sent. This conversation already moved to {account}."
+            ));
+        }
     }
 
     fn resume_history_navigation(&mut self, target: Target) -> Task<Message> {
@@ -19030,9 +19510,10 @@ impl Cagents {
                 Some(job.target())
             }
             Action::HistoryOlder(target) | Action::HistoryNewer(target) => Some(*target),
-            Action::Submit(target, _) | Action::SubmitDraftWithPermission(target, ..) => {
-                Some(*target)
-            }
+            Action::Submit(target, _)
+            | Action::RoutingUsageReady(target, _)
+            | Action::RoutingUsageTimedOut(target, _)
+            | Action::SubmitDraftWithPermission(target, ..) => Some(*target),
             _ => action.mutation_target(),
         };
         let recovery_target = match &action {
@@ -19695,6 +20176,7 @@ impl Cagents {
                         };
                         let target = runtime.target;
                         let _ = terminal;
+                        self.forget_routing_send(card);
                         self.chat_ui.deferred_pane_resumes.remove(&card);
                         self.chat_ui.phases.insert(
                             target.card,
@@ -20525,18 +21007,7 @@ impl Cagents {
                             // cancel reached it. The conversation stays on
                             // the account that now holds it; only the send
                             // is taken back.
-                            let account = self
-                                .chat_account_name(
-                                    attempt.session.launch.provider,
-                                    &attempt.session.launch.recipe,
-                                )
-                                .unwrap_or("another account")
-                                .to_owned();
-                            if let Some(runtime) = self.chat_runtime_mut(target) {
-                                runtime.note_attempt(format!(
-                                    "Your message wasn’t sent, but this conversation had already moved to {account}."
-                                ));
-                            }
+                            self.note_cancelled_account_send(target);
                         }
                         let idle_resume_mode = match self.cards.get_mut(&target.card) {
                             Some(CardRuntime::Chat(runtime)) if confirmed_idle_resume => runtime
@@ -20550,17 +21021,10 @@ impl Cagents {
                                 .map(|(_, _, mode)| mode),
                             _ => None,
                         };
-                        let submitted = automatic_submit
+                        let automatic_mode = automatic_submit
                             .filter(|send| !disconnected && send.cancelled.is_none())
-                            .and_then(|send| match self.cards.get(&target.card) {
-                                Some(CardRuntime::Chat(runtime))
-                                    if runtime.target == target
-                                        && runtime.revision == send.revision =>
-                                {
-                                    Some(send.mode)
-                                }
-                                _ => None,
-                            })
+                            .and_then(|send| self.automatic_send_after_switch(target, send));
+                        let submitted = automatic_mode
                             .or(idle_resume_mode)
                             .map(|mode| self.handle_chat_ui(Action::Submit(target, mode)))
                             .unwrap_or_else(Task::none);
@@ -21415,7 +21879,9 @@ impl Cagents {
                         };
                         let activity =
                             Activity::new(runtime.session.launch.provider, handle.take_activity());
-                        runtime.usage_limit = handle.limit();
+                        let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
+                        let reported_limit =
+                            previous != runtime.usage_limit && runtime.usage_limit.is_some();
                         runtime.agent_addresses = handle.agent_addresses();
                         let limited = runtime.usage_limit.is_some();
                         let session = runtime.session.clone();
@@ -21451,6 +21917,11 @@ impl Cagents {
                             self.observe_update_resume_advance(target.card),
                             settled,
                             refresh_limits,
+                            if reported_limit {
+                                self.refresh_alternates_for_limit(target)
+                            } else {
+                                Task::none()
+                            },
                             self.list_chat_models(target.card),
                             self.resume_current_find(target, true),
                             // A command waiting for the turn a message
@@ -21472,10 +21943,15 @@ impl Cagents {
                     // A hidden conversation learns of its limit this way too,
                     // without reading its transcript.
                     Wake::Limit => {
-                        runtime.usage_limit = handle.limit();
+                        let previous = std::mem::replace(&mut runtime.usage_limit, handle.limit());
                         let limited = runtime.usage_limit.is_some();
+                        let reported_limit = limited && previous != runtime.usage_limit;
                         self.sidebar_state.set_card_limited(target.card, limited);
-                        return Task::none();
+                        return if reported_limit {
+                            self.refresh_alternates_for_limit(target)
+                        } else {
+                            Task::none()
+                        };
                     }
                     // A hidden conversation's row learns this way that it
                     // will run again by itself, without its transcript.
@@ -21834,6 +22310,12 @@ impl Cagents {
                     Action::Submit(target, mode)
                 });
             }
+            Action::RoutingUsageReady(target, receipt) => {
+                return self.finish_routing_usage(target, receipt, false);
+            }
+            Action::RoutingUsageTimedOut(target, receipt) => {
+                return self.finish_routing_usage(target, receipt, true);
+            }
             Action::Submit(target, mode) => {
                 // Sending while dictating waits for the last words.
                 if let Some(task) = self.dictation_send(target, mode) {
@@ -21920,48 +22402,22 @@ impl Cagents {
                     return self.resume_replaced_draft(target, stored);
                 }
                 if workspace_admitted
+                    && let Some(refresh) = self.wait_for_routing_usage(target, mode)
+                {
+                    return refresh;
+                }
+                if workspace_admitted
                     && let Some((account, generation, revision)) =
                         self.automatic_chat_account(target, mode)
                 {
-                    if generation.is_none() {
-                        if self
-                            .chat_card_runtime_mut(target)
-                            .is_some_and(|runtime| runtime.inherits_device_draft_permission())
-                        {
-                            return self.start_chat_draft_for_account(target, Some(account));
-                        }
-                        let changed = match self.select_chat_draft_account(target, &account, true) {
-                            Ok(task) => task,
-                            Err((reason, note)) => return self.decline_send(target, reason, note),
-                        };
-                        let held_for_update = self.chat_held_for_update(target);
-                        if let Some(runtime) = self.chat_runtime_mut(target) {
-                            runtime.update_holds = held_for_update;
-                        }
-                        return Task::batch([changed, self.start_chat_draft(target)]);
-                    }
-                    if account.provider == Provider::Antigravity {
-                        return self.decline_send(
-                            target,
-                            SendRefusal::AccountUnavailable,
-                            ANTIGRAVITY_NEW_CHAT_NOTE,
-                        );
-                    }
-                    // The daemon closes the conversation before moving it, and
-                    // a conversation whose turn has ended can still hold a
-                    // subagent, perhaps indefinitely. Say which, and keep the
-                    // message, rather than send it on the account that needs
-                    // replacing or attempt a switch the daemon refuses.
-                    if let Some(runtime) = self.chat_runtime_mut(target)
-                        && let Some(refusal) = account_switch_hold(&runtime.snapshot)
-                    {
-                        return self.decline_send(target, SendRefusal::AccountUnavailable, refusal);
-                    }
-                    return self.change_chat_account(
-                        target.card,
-                        account.id(),
-                        generation,
-                        Some((revision, mode)),
+                    return self
+                        .send_on_automatic_account(target, account, generation, revision, mode);
+                }
+                if workspace_admitted && self.automatic_chat_source(target, mode).is_some() {
+                    return self.decline_send(
+                        target,
+                        SendRefusal::AccountUnavailable,
+                        "No other account has confirmed usage available. Your message is kept.",
                     );
                 }
                 let held_for_update = self.chat_held_for_update(target);
@@ -22640,12 +23096,15 @@ impl Cagents {
                 return self.chat_send(target, Command::SendQueuedNow, false);
             }
             Action::CancelAutomaticSend(card) => {
-                self.cancel_automatic_send(card);
+                let cancelled = self.cancel_automatic_send(card);
                 // The message is the person's to edit again, where they were.
                 if self.workspace.focused() == Some(card) {
-                    return iced::widget::operation::focus(card_control_id(card, "chat-composer"))
-                        .map(cosmic::Action::App);
+                    let focus =
+                        iced::widget::operation::focus(card_control_id(card, "chat-composer"))
+                            .map(cosmic::Action::App);
+                    return Task::batch([cancelled, focus]);
                 }
+                return cancelled;
             }
             Action::DisarmInterrupt(target, at) => {
                 if let Some(runtime) = self.chat_runtime_mut(target)
