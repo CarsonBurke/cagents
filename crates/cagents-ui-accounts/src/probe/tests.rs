@@ -2,7 +2,7 @@ use cagents::account::{
     AccountHome, LiveReport, UsageStatus,
     claude::LiveUpdate,
     codex::LoginUpdate,
-    observations::{Catalog, CatalogObservation},
+    observations::{Catalog, CatalogObservation, Entry},
 };
 
 use super::*;
@@ -29,6 +29,270 @@ fn answer(request: Request, snapshot: UsageSnapshot, identity: Option<Identity>)
 
 fn ok(at: Millis) -> UsageSnapshot {
     UsageSnapshot::state(UsageStatus::Ok, "", at)
+}
+
+#[test]
+fn cached_usage_cannot_rewind_a_codex_window_advanced_without_the_account_clock() {
+    use cagents::account::{UsageWindow, WindowKind, codex::LimitsUpdate};
+
+    let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+    let window = |used| UsageWindow {
+        key: "codex:primary".into(),
+        label: "Session".into(),
+        kind: WindowKind::Session,
+        used,
+        resets_at: None,
+        span_secs: None,
+        binding: false,
+    };
+    let reading = |at, used| {
+        let mut snapshot = ok(at);
+        snapshot.ordinary_usage_allowed = Some(true);
+        snapshot.windows.push(window(used));
+        Entry {
+            identity: Some(Identity {
+                email: Some("codex@example.invalid".into()),
+                ..Identity::default()
+            }),
+            snapshot,
+            inventory_observed_at: Some(at),
+        }
+    };
+    let initial = NOW - 3_000;
+    owner.restore(true, Some(reading(initial, 0.2)), NOW);
+    let update = LimitsUpdate {
+        windows: vec![window(0.8)],
+        credits: None,
+        plan: None,
+        limited: false,
+    };
+    assert!(
+        owner
+            .report([(LiveReport::CodexLimits(update), NOW)], Some(true), NOW)
+            .save_usage
+    );
+    let live = owner.snapshot().unwrap().clone();
+    assert_eq!(live.observed_at, initial);
+    assert_eq!(live.windows[0].used, 0.8);
+
+    owner.restore(true, Some(reading(NOW - 1_000, 0.2)), NOW);
+    assert_eq!(owner.snapshot(), Some(&live));
+
+    // Another window can have opened on the same sparse observation.
+    let mut reopened = ProbeOwner::new(Account::system(Provider::Codex));
+    reopened.restore(
+        true,
+        Some(Entry {
+            snapshot: live,
+            ..reading(initial, 0.2)
+        }),
+        NOW,
+    );
+    reopened.restore(true, Some(reading(NOW - 1_000, 0.2)), NOW);
+    assert_eq!(reopened.snapshot().unwrap().windows[0].used, 0.8);
+
+    let mut next = reading(NOW + 1, 0.9);
+    next.identity.as_mut().unwrap().email = Some("new-login@example.invalid".into());
+    for target in [&mut owner, &mut reopened] {
+        target.restore(true, Some(next.clone()), NOW + 1);
+        assert_eq!(target.snapshot().unwrap().windows[0].used, 0.9);
+        assert!(target.has_fresh_cached_usage(NOW + 1));
+    }
+
+    let mut older_login = ProbeOwner::new(Account::system(Provider::Codex));
+    older_login.restore(true, Some(reading(initial, 0.2)), NOW);
+    assert!(
+        older_login
+            .report(
+                [(
+                    LiveReport::CodexLimits(LimitsUpdate {
+                        windows: vec![window(0.1)],
+                        credits: None,
+                        plan: None,
+                        limited: false,
+                    }),
+                    NOW + 2
+                )],
+                Some(true),
+                NOW + 2,
+            )
+            .save_usage
+    );
+    reopened.restore(
+        true,
+        Some(Entry {
+            snapshot: older_login.snapshot().unwrap().clone(),
+            ..reading(initial, 0.2)
+        }),
+        NOW + 2,
+    );
+    assert_eq!(reopened.identity(), next.identity.as_ref());
+    assert_eq!(reopened.snapshot().unwrap().windows[0].used, 0.9);
+}
+
+#[test]
+fn cached_usage_cannot_cross_a_newer_codex_login_change() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+    let reading = |at, email: &str| Entry {
+        identity: Some(Identity {
+            email: Some(email.into()),
+            ..Identity::default()
+        }),
+        snapshot: UsageSnapshot {
+            ordinary_usage_allowed: Some(true),
+            ..ok(at)
+        },
+        inventory_observed_at: Some(at),
+    };
+    let original = reading(NOW - 2_000, "old@example.invalid");
+    owner.restore(true, Some(original.clone()), NOW);
+    assert!(
+        owner
+            .report(
+                [(
+                    LiveReport::CodexLogin(LoginUpdate {
+                        chatgpt: false,
+                        plan: None,
+                    }),
+                    NOW,
+                )],
+                Some(true),
+                NOW,
+            )
+            .refresh
+    );
+
+    for at in [NOW - 1_000, NOW] {
+        owner.restore(true, Some(reading(at, "old@example.invalid")), NOW);
+        assert_eq!(
+            owner.snapshot().unwrap().observed_at,
+            original.snapshot.observed_at
+        );
+        assert!(owner.usage_invalidated(NOW));
+        assert!(!owner.has_fresh_cached_usage(NOW));
+    }
+
+    let signed_in = reading(NOW + 1, "new@example.invalid");
+    owner.restore(true, Some(signed_in.clone()), NOW + 1);
+    assert_eq!(owner.identity(), signed_in.identity.as_ref());
+    assert!(!owner.usage_invalidated(NOW + 1));
+    assert!(owner.has_fresh_cached_usage(NOW + 1));
+}
+
+#[test]
+fn quota_free_cached_usage_restores_muse_sign_in() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Muse));
+    owner.restore(
+        true,
+        Some(Entry {
+            identity: None,
+            snapshot: ok(NOW),
+            inventory_observed_at: Some(NOW),
+        }),
+        NOW,
+    );
+    assert_eq!(owner.snapshot().unwrap().status, UsageStatus::Ok);
+    assert!(!owner.has_fresh_cached_usage(NOW));
+}
+
+#[test]
+fn unidentified_cached_usage_does_not_satisfy_refocus() {
+    for identity in [
+        None,
+        Some(Identity {
+            plan: Some("plus".into()),
+            ..Identity::default()
+        }),
+    ] {
+        let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+        owner.restore(
+            true,
+            Some(Entry {
+                identity,
+                snapshot: UsageSnapshot::state(UsageStatus::Limited, "", NOW),
+                inventory_observed_at: Some(NOW),
+            }),
+            NOW,
+        );
+        assert!(owner.snapshot().is_none());
+        assert!(!owner.has_fresh_cached_usage(NOW));
+    }
+
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let probe = request(&mut owner, Trigger::Manual, NOW);
+    let identity = Identity {
+        email: Some("claude@example.invalid".into()),
+        ..Identity::default()
+    };
+    applied(
+        &mut owner,
+        answer(probe, ok(NOW), Some(identity.clone())),
+        NOW,
+    );
+    let next = NOW + schedule::REFRESH_INTERVAL;
+    let probe = request(&mut owner, Trigger::Focus, next);
+    let mut cached = UsageSnapshot::state(UsageStatus::Limited, "", next);
+    cached.source = cagents::account::UsageSource::Cache;
+    applied(&mut owner, answer(probe, cached, None), next);
+    assert_eq!(owner.identity(), Some(&identity));
+    assert_eq!(owner.snapshot().unwrap().observed_at, NOW);
+    assert!(owner.usage_invalidated(next));
+    assert!(!owner.has_fresh_cached_usage(next));
+}
+
+#[test]
+fn newer_unidentified_cached_quota_invalidates_verified_usage() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let mut owner = ProbeOwner::new(Account::system(provider));
+        let verified_at = NOW - 6 * 60_000;
+        owner.restore(
+            true,
+            Some(Entry {
+                identity: Some(Identity {
+                    email: Some("known@example.invalid".into()),
+                    ..Identity::default()
+                }),
+                snapshot: ok(verified_at),
+                inventory_observed_at: Some(verified_at),
+            }),
+            NOW,
+        );
+        let unidentified = |at| Entry {
+            identity: None,
+            snapshot: UsageSnapshot::state(UsageStatus::Limited, "", at),
+            inventory_observed_at: Some(at),
+        };
+        owner.restore(true, Some(unidentified(verified_at)), NOW);
+        assert!(owner.has_fresh_cached_usage(NOW));
+
+        owner.restore(true, Some(unidentified(NOW - 1)), NOW);
+        let current = owner.snapshot().unwrap();
+        assert_eq!(current.observed_at, verified_at);
+        assert_eq!(current.status, UsageStatus::Ok);
+        assert!(!owner.has_fresh_cached_usage(NOW));
+        assert!(request(&mut owner, Trigger::Focus, NOW).force());
+    }
+}
+
+#[test]
+fn unidentified_cached_quota_cannot_supply_the_first_reading_for_a_known_login() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let identity = Identity {
+        email: Some("known@example.invalid".into()),
+        ..Identity::default()
+    };
+    owner.registered_login(Some(identity.clone()), None, NOW);
+    owner.restore(
+        true,
+        Some(Entry {
+            identity: None,
+            snapshot: UsageSnapshot::state(UsageStatus::Limited, "", NOW - 1),
+            inventory_observed_at: Some(NOW - 1),
+        }),
+        NOW,
+    );
+    assert!(owner.snapshot().is_none());
+    assert_eq!(owner.identity(), Some(&identity));
 }
 
 fn applied(owner: &mut ProbeOwner, reply: Reply, now: Millis) -> Effects {

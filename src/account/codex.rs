@@ -275,6 +275,21 @@ impl PartialObservations {
     pub(super) fn is_empty(&self) -> bool {
         self.baseline.is_none() && self.windows.is_empty() && self.credits.is_none()
     }
+
+    /// Whether a separately observed limit or credit balance would be lost
+    /// by replacing this reading with a full observation taken at `at`.
+    pub fn has_usage_at_or_after(&self, at: u64, now: u64) -> bool {
+        let latest = now.saturating_add(super::schedule::CLOCK_SLACK);
+        self.windows
+            .values()
+            .copied()
+            .chain(self.credits)
+            .any(|seen| seen >= at && seen <= latest)
+    }
+
+    pub fn matches_inventory(&self, observed_at: u64) -> bool {
+        self.baseline.is_none_or(|at| at == observed_at)
+    }
 }
 
 /// Whether the named Codex plan supersedes the other observation. Plans

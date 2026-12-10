@@ -140,6 +140,8 @@ pub(super) struct State {
     installed_provisional: bool,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
+    /// Ordinary probes wait for the refocused window to read shared usage.
+    focus_discovery_pending: bool,
     /// Explicit refresh intent survives coalesced discovery; the owner still
     /// has to match when the current metadata read completes.
     discovery_manual: BTreeMap<AccountId, u64>,
@@ -380,6 +382,7 @@ impl State {
             installed: BTreeMap::new(),
             installed_provisional: false,
             discovery_generation: 0,
+            focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
             registry,
             registry_ready: false,
@@ -914,7 +917,8 @@ impl State {
 
     fn routing_blocked(&self, current: &Account, now: Millis) -> bool {
         self.account(&current.id())
-            .and_then(|source| source.usage().snapshot.as_ref())
+            .filter(|source| !source.probe.usage_superseded(now))
+            .and_then(|source| source.probe.snapshot())
             .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
     }
 
@@ -930,6 +934,7 @@ impl State {
 
     fn usage_available_for_routing(&self, candidate: &AccountState, now: Millis) -> bool {
         candidate.usage().present
+            && !candidate.probe.usage_invalidated(now)
             && candidate.usage().failure.is_none()
             && self.login_conflict(candidate).is_none()
             && candidate
@@ -1007,16 +1012,19 @@ impl State {
     /// Takes what a load found for each account: whether it has a CLI to ask,
     /// and what the cache had for it.
     fn restore(&mut self, restored: Vec<Restored>) {
+        let now = now_ms();
         for restored in restored {
             let Some(state) = self.account_mut(&restored.id) else {
                 continue;
             };
-            if state
-                .probe
-                .restore(restored.present, restored.entry, now_ms())
-                && !restored.present
-                && self.popover.as_ref() == Some(&restored.id)
+            let initialized = state.probe.restore(restored.present, restored.entry, now);
+            if restored.present
+                && matches!(state.queued, Some(Trigger::Focus | Trigger::Tick))
+                && state.probe.has_fresh_cached_usage(now)
             {
+                state.queued = None;
+            }
+            if initialized && !restored.present && self.popover.as_ref() == Some(&restored.id) {
                 self.popover = None;
             }
         }
@@ -3754,6 +3762,7 @@ impl Cagents {
         if !regained {
             return Task::none();
         }
+        self.account_ui.focus_discovery_pending = true;
         let discovery = if crate::device::is_remote() {
             Task::none() // reload_registry already refreshes remote CLI presence.
         } else {
@@ -3903,6 +3912,10 @@ impl Cagents {
     }
 
     fn probe_accounts(&mut self, trigger: Trigger) -> Task<Message> {
+        self.probe_due_accounts(trigger, false)
+    }
+
+    fn probe_due_accounts(&mut self, trigger: Trigger, refocused: bool) -> Task<Message> {
         let now = now_ms();
         self.account_ui.now_ms = now;
         let newly_bound = self.refresh_chat_limit_accounts();
@@ -3923,7 +3936,13 @@ impl Cagents {
                 // Keep waiting explicit checks independent of automatic refreshes.
                 let trigger = match account.queued_forced_check() {
                     Some(trigger) => trigger,
-                    _ if visible => trigger,
+                    _ if visible
+                        && !(refocused
+                            && account.sign_in_terminal.is_none()
+                            && account.probe.has_fresh_cached_usage(now)) =>
+                    {
+                        trigger
+                    }
                     _ => return None,
                 };
                 self.account_ui
@@ -3961,11 +3980,11 @@ impl Cagents {
                     && !candidate.schedule().awaiting_login(now)
             })
             .filter(|candidate| {
-                candidate
-                    .usage()
-                    .snapshot
-                    .as_ref()
-                    .is_none_or(|snapshot| !account::routing::fresh(snapshot, now))
+                candidate.probe.usage_invalidated(now)
+                    || candidate
+                        .probe
+                        .snapshot()
+                        .is_none_or(|snapshot| !account::routing::fresh(snapshot, now))
             })
             .map(|candidate| candidate.id.clone())
             .collect();
@@ -4105,6 +4124,13 @@ impl Cagents {
             Trigger::Manual | Trigger::Fallback => trigger,
             _ => state.queued_forced_check().unwrap_or(trigger),
         };
+        if self.account_ui.focus_discovery_pending
+            && matches!(trigger, Trigger::Tick | Trigger::Focus)
+            && state.sign_in_terminal.is_none()
+            && !state.schedule().awaiting_login(now)
+        {
+            return None;
+        }
         // A rejection or its delayed retry can reach this entry point
         // without passing through the periodic visibility check.
         if provider == Provider::Antigravity
@@ -4529,9 +4555,15 @@ impl Cagents {
 
     /// A current discovery releases queued Check now requests for the same homes.
     fn probe_after_discovery(&mut self) -> Task<Message> {
+        let refocused = std::mem::take(&mut self.account_ui.focus_discovery_pending);
         let manual = std::mem::take(&mut self.account_ui.discovery_manual);
         if manual.is_empty() {
-            return self.probe_accounts(Trigger::Focus);
+            let probe = self.probe_due_accounts(Trigger::Focus, refocused);
+            return if refocused {
+                Task::batch([probe, self.refresh_forecasts()])
+            } else {
+                probe
+            };
         }
         let now = now_ms();
         self.account_ui.now_ms = now;
@@ -4613,6 +4645,7 @@ impl Cagents {
                     Err(error) => {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
+                        self.account_ui.focus_discovery_pending = false;
                         self.status = Some(
                             TransientNotice::error(format!(
                                 "The device accounts could not be read: {error}"
@@ -8006,9 +8039,11 @@ impl Cagents {
                         .in_sentence()
                 },
             );
+            // How old the reading is says what the reader needs; a reading
+            // shared by the daemon or another window is as good as this
+            // window's own, so where it came from goes unsaid.
             let source = match snapshot.source {
-                UsageSource::Probe => "",
-                UsageSource::Cache => " · saved",
+                UsageSource::Probe | UsageSource::Cache => "",
                 UsageSource::Live => " · from a running conversation",
                 UsageSource::Recorded => " · as Omp recorded it",
             };
@@ -13304,7 +13339,10 @@ mod app_tests {
                 id: id.clone(),
                 present: true,
                 entry: Some(Entry {
-                    identity: None,
+                    identity: Some(Identity {
+                        email: Some("account@example.invalid".into()),
+                        ..Identity::default()
+                    }),
                     snapshot: UsageSnapshot::state(UsageStatus::Ok, "", now - 1_000),
                     inventory_observed_at,
                 }),
@@ -13335,6 +13373,155 @@ mod app_tests {
     }
 
     #[test]
+    fn a_refocused_window_adopts_shared_usage_without_starting_another_probe() {
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.set_registry(Registry::default());
+        app.refresh_ui.focused = false;
+        let now = now_ms();
+        let id = Account::system(Provider::Codex).id();
+        let older = now - 2 * schedule::DISPLAY_STALE_AFTER;
+        let cached_at = now - schedule::STALE_AFTER - 1_000;
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state.usage_for_test().present = true;
+        state.usage_for_test().snapshot =
+            Some(UsageSnapshot::state(UsageStatus::Limited, "", older));
+        state.probe.set_inventory_time_for_test(older);
+        state.schedule_for_test().observe(older);
+        assert!(state.schedule().should_probe(Trigger::Tick, now, true));
+        assert!(app.accounts_surface_visible());
+
+        app.refresh_ui.focused = true;
+        drop(app.accounts_focus_changed(true, true));
+        drop(app.update_account_ui(Action::Tick));
+        assert!(app.account_ui.pending_probe_for_test(&id).is_none());
+
+        drop(app.update_account_ui(Action::Located {
+            generation: app.account_ui.discovery_generation,
+            owners: app.account_ui.discovery_owners(),
+            restored: vec![Restored {
+                id: id.clone(),
+                present: true,
+                entry: Some(Entry {
+                    identity: Some(Identity {
+                        email: Some("account@example.invalid".into()),
+                        ..Identity::default()
+                    }),
+                    snapshot: UsageSnapshot::state(UsageStatus::Ok, "", cached_at),
+                    inventory_observed_at: Some(cached_at),
+                }),
+            }],
+            installed: BTreeMap::from([(Provider::Codex, true)]),
+        }));
+        let state = app.account_ui.account(&id).unwrap();
+        let reading = state.probe.snapshot().unwrap();
+        assert_eq!(reading.observed_at, cached_at);
+        assert_eq!(reading.status, UsageStatus::Ok);
+        assert_eq!(reading.source, UsageSource::Cache);
+        assert_eq!(state.probe.inventory_observed_at(), Some(cached_at));
+        assert!(app.account_ui.pending_probe_for_test(&id).is_none());
+        assert!(!app.account_ui.focus_discovery_pending);
+    }
+
+    #[test]
+    fn refocus_adopts_a_newer_login_or_sign_out_while_a_forced_probe_is_pending() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            for signed_out in [false, true] {
+                let mut app = context_inspector_test_app(false);
+                app.account_ui.set_registry(Registry::default());
+                let account = Account::system(provider);
+                let id = account.id();
+                let now = now_ms();
+                let identity = |name| Identity {
+                    email: Some(format!("{name}@example.invalid")),
+                    ..Identity::default()
+                };
+                let quota = |observed_at, status, used| {
+                    let mut snapshot = UsageSnapshot::state(status, "", observed_at);
+                    snapshot.windows.push(UsageWindow {
+                        key: "session".into(),
+                        label: "Session".into(),
+                        kind: account::WindowKind::Session,
+                        used,
+                        resets_at: None,
+                        span_secs: None,
+                        binding: false,
+                    });
+                    snapshot
+                };
+                let refocus = |app: &mut Cagents, identity, snapshot: UsageSnapshot| {
+                    app.refresh_ui.focused = true;
+                    drop(app.accounts_focus_changed(true, true));
+                    drop(app.update_account_ui(Action::Located {
+                        generation: app.account_ui.discovery_generation,
+                        owners: app.account_ui.discovery_owners(),
+                        restored: vec![Restored {
+                            id: id.clone(),
+                            present: true,
+                            entry: Some(Entry {
+                                identity,
+                                inventory_observed_at: Some(snapshot.observed_at),
+                                snapshot,
+                            }),
+                        }],
+                        installed: BTreeMap::from([(provider, true)]),
+                    }));
+                    app.refresh_ui.focused = false;
+                };
+
+                let login_a = identity("a");
+                let original = quota(now - 6 * 60_000, UsageStatus::Ok, 0.5);
+                refocus(&mut app, Some(login_a.clone()), original.clone());
+                assert!(app.routing_account_available(&account));
+                assert!(app.account_ui.pending_probe_for_test(&id).is_none());
+
+                refocus(&mut app, None, quota(now - 10, UsageStatus::Ok, 0.2));
+                let state = app.account_ui.account(&id).unwrap();
+                assert_eq!(
+                    state.probe.snapshot().unwrap().observed_at,
+                    original.observed_at
+                );
+                assert_eq!(state.probe.identity(), Some(&login_a));
+                assert!(state.probe.inventory_invalidated_for_test());
+                assert!(!app.routing_account_available(&account));
+                let forced = state.probe.pending_for_test().unwrap().clone();
+                assert!(forced.force());
+
+                let (expected_login, expected) = if signed_out {
+                    (None, UsageSnapshot::state(UsageStatus::NeedsLogin, "", now))
+                } else {
+                    (Some(identity("b")), quota(now, UsageStatus::Limited, 1.0))
+                };
+                // The provider can report sign-out while still naming the old login.
+                let reported_login = expected_login.clone().or_else(|| Some(login_a.clone()));
+                refocus(&mut app, reported_login, expected.clone());
+                let assert_adopted = |app: &Cagents| {
+                    let state = app.account_ui.account(&id).unwrap();
+                    let snapshot = state.probe.snapshot().unwrap();
+                    assert_eq!(state.probe.identity(), expected_login.as_ref());
+                    assert_eq!(snapshot.status, expected.status);
+                    assert_eq!(snapshot.observed_at, expected.observed_at);
+                    assert_eq!(snapshot.windows, expected.windows);
+                    assert_eq!(state.probe.inventory_observed_at(), Some(now));
+                    assert!(!state.probe.inventory_invalidated_for_test());
+                    assert_eq!(state.probe.has_fresh_cached_usage(now), !signed_out);
+                    assert!(!app.routing_account_available(&account));
+                };
+                assert_adopted(&app);
+
+                drop(app.account_probed(forced.answered(
+                    Outcome::Answered {
+                        identity: Some(login_a),
+                        snapshot: Box::new(quota(now + 1, UsageStatus::Ok, 0.5)),
+                        catalog: None,
+                    },
+                    false,
+                )));
+                assert_adopted(&app);
+            }
+        }
+    }
+
+    #[test]
     fn a_fresh_restored_inventory_waits_for_its_schedule() {
         for provider in [Provider::Claude, Provider::Codex] {
             let mut app = context_inspector_test_app(false);
@@ -13346,7 +13533,10 @@ mod app_tests {
                 id: id.clone(),
                 present: true,
                 entry: Some(Entry {
-                    identity: None,
+                    identity: Some(Identity {
+                        email: Some("account@example.invalid".into()),
+                        ..Identity::default()
+                    }),
                     snapshot: UsageSnapshot::state(UsageStatus::Ok, "", now - 1_000),
                     inventory_observed_at: Some(now - 2_000),
                 }),
@@ -14981,7 +15171,10 @@ mod app_tests {
         let codex = Account::system(Provider::Codex).id();
         let now = now_ms();
         let cached = |used| Entry {
-            identity: None,
+            identity: Some(Identity {
+                email: Some("account@example.invalid".into()),
+                ..Identity::default()
+            }),
             inventory_observed_at: Some(now),
             snapshot: UsageSnapshot {
                 resets: Vec::new(),
@@ -18699,6 +18892,39 @@ mod app_tests {
         );
         assert!(state.probe.pending_for_test().is_none() && state.queued.is_none());
     }
+    #[test]
+    fn a_live_denial_can_trigger_failover_while_the_new_plan_is_being_verified() {
+        let mut app = context_inspector_test_app(false);
+        let account = Account::system(Provider::Codex);
+        let id = account.id();
+        let recipe = recipe_on(&app, &id);
+        let now = now_ms();
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state.usage_for_test().snapshot = Some(UsageSnapshot {
+            plan: Some("plus".into()),
+            ..UsageSnapshot::state(UsageStatus::Ok, "", now - 1)
+        });
+        let limits = account::codex::parse_update(&serde_json::json!({"rateLimits": {
+            "primary": {"usedPercent": 100, "windowDurationMins": 300},
+            "planType": "pro",
+            "rateLimitReachedType": "primary"
+        }}))
+        .unwrap();
+        drop(app.account_reported(
+            Provider::Codex,
+            &recipe,
+            vec![(LiveReport::CodexLimits(limits), now)],
+        ));
+        assert!(
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .probe
+                .usage_invalidated(now)
+        );
+        assert!(app.account_ui.routing_blocked(&account, now));
+    }
+
     #[test]
     fn live_codex_plan_changes_can_keep_verified_in_flight_inventory() {
         let email = "fixture@example.test";

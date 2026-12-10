@@ -1,0 +1,314 @@
+//! Keep automatic routing's shared cache warm while the daemon hosts agents.
+
+use std::{
+    collections::BTreeSet,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use crate::account::{
+    Account,
+    cache::Cache,
+    home::Homes,
+    probe,
+    registry::{Registry, Store},
+};
+
+use super::{agent_execution, client, service, state::SharedHost};
+
+const RECHECK: Duration = Duration::from_secs(30);
+const INTERVAL: Duration = Duration::from_secs(30 * 60);
+const JITTER: Duration = Duration::from_secs(2 * 60);
+
+pub(super) struct Refresh(probe::BackgroundProbes);
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+pub(super) fn start(host: &SharedHost) -> io::Result<Option<Refresh>> {
+    let (Some(store), Some(cache)) = (Store::installation(), Cache::installation()) else {
+        return Ok(None);
+    };
+    let refresh = Refresh(probe::BackgroundProbes::default());
+    let probes = refresh.0.clone();
+    let homes = Homes::installation();
+    let host = Arc::downgrade(host);
+    let mut next = Instant::now();
+    let mut runtime = None;
+    service::periodic("cagents-routing-usage", RECHECK, move || {
+        let Some(host) = host.upgrade() else {
+            return service::Next::Stop;
+        };
+        if probes.is_closed() || crate::daemon::termination_requested() {
+            return service::Next::Stop;
+        }
+        if let Err(error) = refresh_due(
+            &host,
+            homes.as_ref(),
+            &mut next,
+            Instant::now(),
+            interval,
+            || store.try_load(),
+            |account| {
+                let runtime = match &mut runtime {
+                    Some(runtime) => runtime,
+                    None => runtime.insert(
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .thread_keep_alive(probe::ROUTING_TIMEOUT * 2)
+                            .build()?,
+                    ),
+                };
+                runtime.block_on(probes.run(account, cache.clone()));
+                Ok(())
+            },
+        ) {
+            tracing::warn!(%error, "could not run the automatic account usage refresh");
+        }
+        service::Next::Continue
+    })?;
+    Ok(Some(refresh))
+}
+
+fn interval() -> Duration {
+    let spread = 2 * JITTER.as_secs() + 1;
+    let offset = getrandom::u64().map_or(JITTER.as_secs(), |random| random % spread);
+    INTERVAL - JITTER + Duration::from_secs(offset)
+}
+
+fn admits_refresh(host: &SharedHost) -> bool {
+    let gate = client::control_gate(host);
+    let Some(_shared) = gate.try_shared() else {
+        return false;
+    };
+    let Some(state) = host.try_lock() else {
+        return false;
+    };
+    // This optional work can wait for any account operation. A path-specific
+    // check would have to resolve homes and their ancestors across filesystems.
+    !crate::daemon::termination_requested()
+        && !state.shutting_down
+        && state.startup_ready_from_state()
+        && state
+            .account_lifecycle
+            .try_lock()
+            .is_ok_and(|active| active.is_empty())
+}
+
+fn hosting_agents(host: &SharedHost) -> bool {
+    agent_execution::live_sessions(host)
+        .into_iter()
+        .any(|session| session.provider.is_some())
+}
+
+fn candidates(registry: &Registry, homes: Option<&Homes>) -> Vec<Account> {
+    let mut seen = BTreeSet::new();
+    registry
+        .accounts(homes)
+        .into_iter()
+        .filter(|account| {
+            Account::PROVIDERS.contains(&account.provider)
+                && registry.automatic(account.provider)
+                && account.cache_key().is_some_and(|key| seen.insert(key))
+        })
+        .collect()
+}
+
+fn refresh_due(
+    host: &SharedHost,
+    homes: Option<&Homes>,
+    next: &mut Instant,
+    now: Instant,
+    interval: impl FnOnce() -> Duration,
+    load: impl Fn() -> io::Result<Registry>,
+    mut probe: impl FnMut(Account) -> io::Result<()>,
+) -> io::Result<()> {
+    if now < *next || !admits_refresh(host) || !hosting_agents(host) {
+        return Ok(());
+    }
+    #[cfg(debug_assertions)]
+    if super::fixture_startup_recovery::held().is_some() {
+        return Ok(());
+    }
+    // Registry, linked homes and the update fence may all need filesystem
+    // access. Keep them outside the shutdown barrier.
+    let Ok(registry) = load() else {
+        return Ok(());
+    };
+    if registry.is_newer() {
+        return Ok(());
+    }
+    let accounts = candidates(&registry, homes);
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    let deadline = now + interval();
+    for account in accounts {
+        if !admits_refresh(host)
+            || !load().is_ok_and(|current| {
+                !current.is_newer() && current.revision() == registry.revision()
+            })
+            || crate::instance::update_holds_new_work()
+            || !hosting_agents(host)
+            || !admits_refresh(host)
+        {
+            break;
+        }
+        // The provider takes its own account-home admission at spawn.
+        *next = deadline;
+        probe(account)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        agent::Provider,
+        chat::{Launch, Session, runtime::Handle},
+        host::{chat::Record, fixture_test},
+        model::{LaunchRecipe, TerminalId},
+        process::CommandSpec,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    fn automatic_accounts_refresh_on_the_daemon_schedule_only_while_hosting_agents() {
+        const ROOT: &str = "CAGENTS_TEST_ACCOUNT_REFRESH_ROOT";
+        let Some(dir) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            let dir = fixture_test::root("routing-refresh-", &std::env::temp_dir());
+            let command = fixture_test::retain_env(
+                CommandSpec::new(std::env::current_exe().unwrap()),
+                fixture_test::DELEGATED_ENV,
+            );
+            let command =
+                fixture_test::private_paths(command, dir.path(), &dir.path().join("runtime"))
+                    .env(ROOT, dir.path());
+            fixture_test::run(&fixture_test::exact(
+                command,
+                fixture_test::libtest_name(concat!(
+                    module_path!(),
+                    "::automatic_accounts_refresh_on_the_daemon_schedule_only_while_hosting_agents"
+                )),
+            ));
+            return;
+        };
+        let store = Store::at(dir.join("registry"));
+        let host = service::test_host();
+        let start = Instant::now();
+        let mut next = start;
+        let tick = |at, next: &mut Instant| {
+            let mut probed = Vec::new();
+            refresh_due(
+                &host,
+                None,
+                next,
+                at,
+                || INTERVAL,
+                || {
+                    assert!(client::control_gate(&host).try_exclusive().is_some());
+                    store.try_load()
+                },
+                |account| {
+                    // A provider call can block, but shutdown and other exclusive
+                    // operations still have access to daemon admission.
+                    assert!(client::control_gate(&host).try_exclusive().is_some());
+                    probed.push(account.id());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            probed
+        };
+        let codex = Account::system(Provider::Codex);
+        store
+            .update(|registry| {
+                for provider in Account::PROVIDERS {
+                    registry.set_default(&Account::system(provider));
+                }
+                registry.set_automatic(Provider::Codex);
+            })
+            .unwrap();
+
+        assert!(tick(start, &mut next).is_empty(), "no hosted agents");
+
+        let id = TerminalId::new();
+        host.lock().unwrap().chats.insert(
+            id,
+            Record {
+                execution_instance: uuid::Uuid::new_v4(),
+                console_recipe: None,
+                paired_terminal: None,
+                session: Session {
+                    id,
+                    proof: None,
+                    terminal: None,
+                    native_continuity: Default::default(),
+                    owned_codex_listener: None,
+                    launch: Launch {
+                        provider: Provider::Codex,
+                        recipe: LaunchRecipe {
+                            program: "codex".into(),
+                            arguments: Vec::new(),
+                            working_directory: dir,
+                            environment: Default::default(),
+                            unset_environment: Default::default(),
+                        },
+                        session_id: None,
+                        draft_model: None,
+                    },
+                },
+                handle: Handle::fixture_waiting_remote(),
+                source_process: None,
+                subscribers: Default::default(),
+                observations: Default::default(),
+                completion_observed: false,
+                returning_terminal: false,
+            },
+        );
+        store
+            .update(|registry| registry.set_default(&codex))
+            .unwrap();
+        assert!(tick(start, &mut next).is_empty(), "no Automatic providers");
+
+        store
+            .update(|registry| registry.set_automatic(Provider::Codex))
+            .unwrap();
+        assert_eq!(tick(start, &mut next), vec![codex.id()]);
+        assert!(tick(start + INTERVAL - Duration::from_secs(1), &mut next).is_empty());
+        assert_eq!(tick(start + INTERVAL, &mut next), vec![codex.id()]);
+
+        let loads = std::cell::Cell::new(0);
+        refresh_due(
+            &host,
+            None,
+            &mut next,
+            start + 2 * INTERVAL,
+            || INTERVAL,
+            || {
+                let gate = client::control_gate(&host);
+                let _exclusive = gate
+                    .try_exclusive()
+                    .expect("registry I/O is outside admission");
+                loads.set(loads.get() + 1);
+                if loads.get() == 2 {
+                    host.lock().unwrap().shutting_down = true;
+                }
+                store.try_load()
+            },
+            |_| panic!("refresh started after shutdown"),
+        )
+        .unwrap();
+        assert_eq!(loads.get(), 2);
+        assert_eq!(next, start + 2 * INTERVAL);
+        host.lock().unwrap().shutting_down = false;
+
+        host.lock().unwrap().chats.remove(&id);
+        assert!(tick(start + 2 * INTERVAL, &mut next).is_empty());
+    }
+}

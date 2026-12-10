@@ -24,6 +24,12 @@ pub struct Usage {
 #[derive(Debug, Default)]
 pub(super) struct Observations {
     pub(super) reading: Usage,
+    // A sparse report can change figures without advancing the account clock.
+    live_usage_received_at: Option<Millis>,
+    // The identity carried by the cache, even if the row retained a login.
+    cached_login_verified: bool,
+    // A newer cache entry can discredit the current reading without replacing it.
+    unidentified_cache_at: Option<Millis>,
     codex_auth_mode: Option<(Millis, bool)>,
     codex_login_plan_observed_at: Option<Millis>,
     codex_login_changed_at: Option<Millis>,
@@ -186,22 +192,142 @@ impl ProbeOwner {
         true
     }
 
-    /// Returns whether this load supplied the initial presence.
+    /// Restores shared observations, returning whether this load supplied
+    /// the initial presence.
     pub fn restore(&mut self, present: bool, entry: Option<Entry>, now: Millis) -> bool {
         self.usage.reading.absent_since = (!present).then_some(now);
-        if self.snapshot().is_some() {
+        let initial = self.snapshot().is_none();
+        if initial {
+            self.usage.reading.present = present;
+        }
+        if let Some(entry) = entry.filter(|_| present) {
+            self.adopt_cached_usage(entry, now);
+        }
+        initial
+    }
+
+    fn adopt_cached_usage(&mut self, entry: Entry, now: Millis) -> bool {
+        let Entry {
+            identity,
+            mut snapshot,
+            inventory_observed_at,
+        } = entry;
+        let at = snapshot.observed_at;
+        let current = self.snapshot();
+        let blocks = |seen| seen == at || observed_after(seen, at, now);
+        if at > now.saturating_add(schedule::CLOCK_SLACK)
+            || self.usage.codex_login_changed_at.is_some_and(blocks)
+            || self.usage.live_usage_received_at.is_some_and(blocks)
+            || current.is_some_and(|current| {
+                blocks(current.observed_at)
+                    || current
+                        .codex_partial_observations
+                        .has_usage_at_or_after(at, now)
+            })
+        {
             return false;
         }
-        self.usage.reading.present = present;
-        if let Some(entry) = entry.filter(|_| present) {
-            let mut snapshot = entry.snapshot;
-            snapshot.source = UsageSource::Cache;
-            self.schedule.observe(snapshot.observed_at);
-            self.full_observed_at = Some(entry.inventory_observed_at.unwrap_or(0));
-            self.usage.reading.identity = entry.identity;
-            self.usage.reading.snapshot = Some(snapshot);
+
+        let signed_out = snapshot.status == UsageStatus::NeedsLogin;
+        let mut identity = identity.filter(|_| !signed_out);
+        let verified = may_act_for(identity.as_ref(), identity.as_ref());
+        let has_quota = matches!(snapshot.status, UsageStatus::Warning | UsageStatus::Limited)
+            || !snapshot.windows.is_empty()
+            || snapshot.credits.is_some()
+            || !snapshot.resets.is_empty()
+            || snapshot.ordinary_usage_allowed.is_some();
+        if !verified && has_quota {
+            if self
+                .usage
+                .unidentified_cache_at
+                .is_none_or(|seen| !blocks(seen))
+            {
+                self.usage.unidentified_cache_at = Some(at);
+                self.invalidate_inventory();
+            }
+            return false;
         }
+
+        let same_login = same_usage_login(identity.as_ref(), self.identity());
+        if let Some(current) = current
+            && has_quota
+            && same_login
+        {
+            snapshot.retain_newer_scoped_reset_usage(current, now, |_| true);
+            codex::retain_newer_plan(&mut snapshot, current, now);
+        }
+        if same_login && self.profile_pending {
+            remove_profile(&mut snapshot);
+            if let Some(identity) = &mut identity {
+                identity.plan = None;
+            }
+        }
+        if (!same_login || signed_out)
+            && let Some(pending) = &mut self.pending
+        {
+            pending.login_replaced = true;
+        }
+        if self.account().provider == Provider::Codex {
+            self.usage
+                .record_codex_probe_login(&snapshot, identity.as_ref(), now);
+        }
+        if self
+            .usage
+            .unidentified_cache_at
+            .is_some_and(|seen| !observed_after(seen, at, now))
+        {
+            self.usage.unidentified_cache_at = None;
+        }
+        if signed_out
+            || inventory_observed_at == Some(at)
+                && snapshot.codex_partial_observations.matches_inventory(at)
+        {
+            self.observe_inventory(at);
+        } else if !self.inventory_invalidated {
+            self.full_observed_at = Some(inventory_observed_at.unwrap_or(0));
+        }
+        snapshot.source = UsageSource::Cache;
+        self.usage.cached_login_verified = verified;
+        self.schedule.observe(at);
+        self.usage.reading.identity = identity;
+        self.usage.reading.snapshot = Some(snapshot);
+        self.usage.live_usage_received_at = None;
+        self.usage.reading.failure = None;
         true
+    }
+
+    pub fn usage_invalidated(&self, now: Millis) -> bool {
+        self.inventory_invalidated || self.usage_superseded(now)
+    }
+
+    /// Whether a newer observation invalidates even a current quota denial.
+    pub fn usage_superseded(&self, now: Millis) -> bool {
+        self.snapshot().is_some_and(|snapshot| {
+            self.usage
+                .codex_login_changed_after(snapshot.observed_at, now)
+                || self
+                    .usage
+                    .unidentified_cache_at
+                    .is_some_and(|seen| observed_after(seen, snapshot.observed_at, now))
+        })
+    }
+
+    /// A complete shared reading can satisfy refocus. The ordinary focused
+    /// tick still uses the provider's display refresh interval.
+    pub fn has_fresh_cached_usage(&self, now: Millis) -> bool {
+        !self.usage_invalidated(now)
+            && !self.profile_pending
+            && !self.schedule.awaiting_login(now)
+            && self.usage.cached_login_verified
+            && self.snapshot().is_some_and(|snapshot| {
+                snapshot.source == UsageSource::Cache
+                    && self.full_observed_at == Some(snapshot.observed_at)
+                    && snapshot
+                        .codex_partial_observations
+                        .matches_inventory(snapshot.observed_at)
+                    && cagents::account::routing::fresh(snapshot, now)
+                    && !super::reset_since(snapshot, now)
+            })
     }
 
     /// The brokered provider reads all its accounts in one operation.
@@ -229,11 +355,13 @@ impl ProbeOwner {
         now: Millis,
     ) {
         self.usage.reading.present = true;
+        self.usage.cached_login_verified = false;
         self.usage.reading.absent_since = None;
         if let Some(snapshot) = snapshot {
             self.schedule.start(super::Trigger::Manual, now);
             self.schedule.succeed(snapshot.observed_at);
             self.usage.reading.snapshot = Some(snapshot);
+            self.usage.live_usage_received_at = None;
         }
         self.usage.reading.identity = identity;
     }
@@ -351,7 +479,32 @@ impl ProbeOwner {
         now: Millis,
     ) -> Settlement {
         let provider = self.account().provider;
-        let mut outcome = reading.outcome;
+        let mut outcome = match reading.outcome {
+            Outcome::Answered {
+                identity, snapshot, ..
+            } if snapshot.source == UsageSource::Cache => {
+                let at = snapshot.observed_at;
+                let unavailable = snapshot.status == UsageStatus::Unavailable;
+                if !self.adopt_cached_usage(
+                    Entry {
+                        identity,
+                        snapshot: *snapshot,
+                        inventory_observed_at: Some(at),
+                    },
+                    now,
+                ) {
+                    return Settlement::Abandoned;
+                }
+                self.observe_probe_presence(unavailable, reading.started_at);
+                if self.account().registry_key().is_some() {
+                    effects
+                        .learned_identity
+                        .clone_from(&self.usage.reading.identity);
+                }
+                return Settlement::Observed(at);
+            }
+            outcome => outcome,
+        };
         let mut replaces_unidentified_usage = false;
         let mut verified_codex_login = false;
         if provider == Provider::Codex
@@ -514,6 +667,22 @@ impl ProbeOwner {
             effects.clear_login_terminal = true;
         }
         let unavailable = snapshot.status == UsageStatus::Unavailable;
+        self.observe_probe_presence(unavailable, started_at);
+        self.usage.cached_login_verified = may_act_for(identity.as_ref(), identity.as_ref());
+        if identity.is_some() || unavailable {
+            self.usage.reading.identity = identity;
+        }
+        if self.account().registry_key().is_some() {
+            effects
+                .learned_identity
+                .clone_from(&self.usage.reading.identity);
+        }
+        self.usage.reading.snapshot = Some(snapshot);
+        self.usage.live_usage_received_at = None;
+        self.usage.reading.failure = None;
+    }
+
+    fn observe_probe_presence(&mut self, unavailable: bool, started_at: Millis) {
         if !unavailable
             && self
                 .usage
@@ -525,16 +694,6 @@ impl ProbeOwner {
         }
         self.usage.reading.present = self.usage.reading.absent_since.is_none()
             && (!unavailable || !self.account().is_system());
-        if identity.is_some() || unavailable {
-            self.usage.reading.identity = identity;
-        }
-        if self.account().registry_key().is_some() {
-            effects
-                .learned_identity
-                .clone_from(&self.usage.reading.identity);
-        }
-        self.usage.reading.snapshot = Some(snapshot);
-        self.usage.reading.failure = None;
     }
 
     pub fn report(
@@ -573,6 +732,7 @@ impl ProbeOwner {
             };
             if report.apply_with_inventory(snapshot, at, now, self.full_observed_at) {
                 self.schedule.observe(snapshot.observed_at);
+                self.usage.live_usage_received_at = Some(now);
                 observed = true;
             }
             plan_observed |= plan_changed.is_some();

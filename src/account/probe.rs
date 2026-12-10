@@ -133,6 +133,10 @@ const SHELL_SCRUBBED_ENVIRONMENT: &[&str] = &[
 ];
 
 pub use super::observations::{Outcome, cli_name};
+#[cfg(feature = "host")]
+mod background;
+#[cfg(feature = "host")]
+pub use background::{BackgroundProbes, run_probe_launcher};
 
 /// Probes `account`, sharing the answer with other windows through `cache`.
 ///
@@ -165,6 +169,18 @@ pub async fn run_for_routing(account: Account, cache: Cache) -> Outcome {
     let deadline = Instant::now() + ROUTING_TIMEOUT;
     let second_home = second_home(&account, &|name| std::env::var(name).ok());
     let read = async {
+        let _intent = tokio::task::spawn_blocking({
+            let cache = cache.clone();
+            let account = account.clone();
+            move || {
+                cache
+                    .routing_intent(&account.cache_key()?, libc::LOCK_SH)
+                    .ok()?
+            }
+        })
+        .await
+        .ok()
+        .flatten();
         loop {
             let answer = run_reading(
                 account.clone(),
@@ -208,6 +224,9 @@ enum Reuse {
     Login,
     /// A complete reading taken recently enough for a routing decision.
     Routing,
+    /// Opportunistic routing evidence, with its own cadence and no cooldown.
+    #[cfg(feature = "host")]
+    Background,
 }
 
 fn probe_timeout(provider: Provider, reuse: Reuse) -> Duration {
@@ -264,6 +283,10 @@ async fn run_reading(
     second_home: Option<PathBuf>,
     force_deadline: Option<Instant>,
 ) -> Outcome {
+    #[cfg(feature = "host")]
+    let background = reuse == Reuse::Background;
+    #[cfg(not(feature = "host"))]
+    let background = false;
     let search_path = search_path().await;
     let now = now_ms();
     let setup = {
@@ -275,7 +298,7 @@ async fn run_reading(
         })
         .await
     };
-    let (program, key, lock, fingerprint) = match setup {
+    let (program, key, mut lock, fingerprint) = match setup {
         Ok(Prepared::Done(outcome)) => return outcome,
         Ok(Prepared::Probe {
             program,
@@ -294,9 +317,9 @@ async fn run_reading(
             &account,
             &program,
             search_path.as_deref(),
-            cache.as_ref(),
+            cache.as_ref().zip(key.as_deref()),
             result_deadline,
-            reuse == Reuse::Routing,
+            reuse == Reuse::Routing || background,
         ),
     )
     .await;
@@ -332,6 +355,20 @@ async fn run_reading(
                 .await
                 .ok()
                 .flatten();
+    }
+    #[cfg(feature = "host")]
+    if background
+        && let Outcome::Answered {
+            identity, snapshot, ..
+        } = &outcome
+        && !background::publishable(
+            account.provider,
+            identity.as_ref(),
+            snapshot,
+            antigravity.as_ref(),
+        )
+    {
+        return Outcome::Failed("The background probe did not obtain usage".into());
     }
     // Failed inventory is unknown, not zero. Retain disabled prior rows.
     if let Outcome::Answered {
@@ -374,6 +411,11 @@ async fn run_reading(
             inventory_observed_at: Some(snapshot.observed_at),
         };
         let catalog = catalog.clone();
+        if background {
+            // Provider work has stopped. Cache publication orders writes by
+            // observation time and must not delay an urgent reader on disk I/O.
+            drop(lock.take());
+        }
         // Publish off the runtime thread, then release admission before the
         // caller receives Answered. Returning earlier lets an immediate
         // post-consume refresh collide with this probe's unfinished write.
@@ -488,6 +530,10 @@ fn prepare(
             fingerprint: None,
         };
     };
+    #[cfg(feature = "host")]
+    if reuse == Reuse::Background {
+        return background::prepare(account, cache, program, key, now);
+    }
     let lock = match cache.try_account_probe_lock(account, key.as_deref()) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => return Prepared::Done(Outcome::Busy),
@@ -508,6 +554,12 @@ fn prepare(
             Reuse::Routing => {
                 entry.inventory_observed_at == Some(entry.snapshot.observed_at)
                     && super::routing::fresh(&entry.snapshot, now)
+                    // An unidentified allowance cannot authorize a shared
+                    // routing decision. Read the account directly instead.
+                    && (!matches!(
+                        entry.snapshot.status,
+                        UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
+                    ) || super::resets::may_act_for(entry.identity.as_ref(), entry.identity.as_ref()))
             }
             _ => {
                 (reuse == Reuse::Login
@@ -653,7 +705,7 @@ async fn probe_cli(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-    cache: Option<&Cache>,
+    cache: Option<(&Cache, &str)>,
     deadline: Instant,
     refresh_login: bool,
 ) -> Result<Probed, String> {
@@ -1241,7 +1293,7 @@ async fn run_provider_command_with_output(
 
     let admission = signing_out.map_or(AccountAdmission::Launch, AccountAdmission::SignOut);
     let kind = signing_out.map(|_| super::login_activity::ProcessKind::SignOut);
-    let mut group = Group::spawn_inner(command, false, admission, kind).await?;
+    let mut group = Group::spawn_inner(command, false, false, admission, kind).await?;
     let read = tokio::time::timeout(timeout, async {
         let mut stdout = group
             .child
@@ -1296,6 +1348,8 @@ struct Group {
     id: Option<i32>,
     temp_dir: Option<crate::daemon::codex_temp::PrivateDir>,
     activity: Option<super::login_activity::Activity>,
+    #[cfg(feature = "host")]
+    background: Option<background::Processes>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1313,19 +1367,27 @@ impl Group {
     /// another thread is forking - is busy rather than missing, so it is
     /// tried again a few times before the start counts as failed.
     async fn spawn(command: Command) -> Result<Self, String> {
-        Self::spawn_inner(command, false, AccountAdmission::Launch, None).await
+        Self::spawn_inner(command, false, false, AccountAdmission::Launch, None).await
     }
 
     async fn spawn_inner(
         mut command: Command,
         codex_temp: bool,
+        piped_stdin: bool,
         admission: AccountAdmission,
         kind: Option<super::login_activity::ProcessKind>,
     ) -> Result<Self, String> {
         use crate::daemon::codex_temp::{PrivateDir, TEMP_ENV_KEYS};
 
+        #[cfg(feature = "host")]
+        let background = background::current();
+        if piped_stdin {
+            command.stdin(Stdio::piped());
+        }
         let mut delay = Duration::from_millis(10);
         loop {
+            #[cfg(feature = "host")]
+            let background = background.clone();
             let (returned, spawned) = tokio::task::spawn_blocking(move || {
                 // The blocking attempt can outlive its caller. Create the
                 // directory here so the spawned group's owner always has it.
@@ -1374,6 +1436,12 @@ impl Group {
                 let launch = kind.and_then(|kind| {
                     super::login_activity::Launch::for_inheriting_command(command.as_std(), kind)
                 });
+                #[cfg(feature = "host")]
+                let spawned = match &background {
+                    Some(background) => background.spawn(&command, piped_stdin),
+                    None => command.spawn(),
+                };
+                #[cfg(not(feature = "host"))]
                 let spawned = command.spawn();
                 drop(account_lease);
                 let spawned = spawned.map(|child| {
@@ -1381,13 +1449,18 @@ impl Group {
                         directory.launched();
                     }
                     let id = child.id().and_then(|id| i32::try_from(id).ok());
-                    let activity = launch.and_then(|launch| launch.started(child.id()?));
                     Self {
                         child,
                         id,
                         temp_dir,
-                        activity,
+                        activity: None,
+                        #[cfg(feature = "host")]
+                        background,
                     }
+                });
+                let spawned = spawned.map(|mut group| {
+                    group.activity = launch.and_then(|launch| launch.started(group.child.id()?));
+                    group
                 });
                 Ok::<_, String>((command, Some(spawned)))
             })
@@ -1469,15 +1542,23 @@ impl Group {
 
     fn kill(&mut self) {
         if let Some(id) = self.id.take() {
+            #[cfg(feature = "host")]
+            if let Some(background) = &self.background {
+                background.kill(id);
+                return;
+            }
             // SAFETY: `killpg` only sends a signal. The id is a group this
             // probe created, and its leader is not reaped until after this
             // call - `finish` waits without reaping, and a dropped child is
             // reaped later by tokio - so the id cannot belong to anyone else.
-            unsafe {
-                libc::killpg(id, libc::SIGKILL);
-            }
+            kill_group(id);
         }
     }
+}
+
+fn kill_group(id: i32) {
+    // SAFETY: the caller owns the unreaped leader reserving this group ID.
+    unsafe { libc::killpg(id, libc::SIGKILL) };
 }
 
 impl Drop for Group {
@@ -1514,12 +1595,12 @@ impl Session {
         Self::spawn_inner(command, true).await
     }
 
-    async fn spawn_inner(mut command: Command, codex_temp: bool) -> Result<Self, String> {
-        command.stdin(Stdio::piped());
+    async fn spawn_inner(command: Command, codex_temp: bool) -> Result<Self, String> {
         Self::from_group(
             Group::spawn_inner(
                 command,
                 codex_temp,
+                true,
                 AccountAdmission::Launch,
                 Some(super::login_activity::ProcessKind::UsageProbe),
             )
@@ -1528,9 +1609,8 @@ impl Session {
     }
 
     /// Used only under the enclosing Antigravity probe deadline.
-    async fn spawn_waiting_for_account(mut command: Command) -> Result<Self, String> {
-        command.stdin(Stdio::piped());
-        let group = Group::spawn_inner(command, false, AccountAdmission::Probe, None).await?;
+    async fn spawn_waiting_for_account(command: Command) -> Result<Self, String> {
+        let group = Group::spawn_inner(command, false, true, AccountAdmission::Probe, None).await?;
         Self::from_group(group)
     }
 
@@ -1603,6 +1683,7 @@ fn spawn_failure(error: &io::Error) -> String {
 async fn run_json(command: Command) -> Result<Observed<Value>, String> {
     let mut group = Group::spawn_inner(
         command,
+        false,
         false,
         AccountAdmission::Launch,
         Some(super::login_activity::ProcessKind::LoginStatus),
@@ -1698,13 +1779,14 @@ async fn probe_claude_with_path(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-    cache: Option<&Cache>,
+    cache: Option<(&Cache, &str)>,
 ) -> Result<Probed, String> {
     let read = || read_claude_cli(account, program, search_path);
     let mut probed = read().await?;
     // Identity transitions must invalidate even when this login's adapter
     // cannot load. Otherwise A -> unavailable B -> A could reuse old A data.
-    let previous = if let (Some(cache), Some(key)) = (cache.cloned(), account.cache_key()) {
+    let previous = if let Some((cache, key)) = cache {
+        let (cache, key) = (cache.clone(), key.to_owned());
         let identity = probed.identity.clone();
         let signed_out = probed.snapshot.status == UsageStatus::NeedsLogin;
         tokio::task::spawn_blocking(move || {
@@ -1727,8 +1809,8 @@ async fn probe_claude_with_path(
                             .plan(
                                 identity,
                                 &probed.plan_metadata,
-                                cache,
-                                account.cache_key().as_deref(),
+                                cache.map(|(cache, _)| cache),
+                                cache.map(|(_, key)| key),
                             )
                             .await
                             .ok(),
@@ -1748,7 +1830,7 @@ async fn probe_claude_with_path(
                     // counts with old usage even if the follow-up fails.
                     let mut refreshed = read().await?;
                     if refreshed.snapshot.status == UsageStatus::NeedsLogin {
-                        invalidate_claude_plan(account, cache).await?;
+                        invalidate_claude_plan(cache).await?;
                         return Ok(refreshed);
                     }
                     if !super::resets::may_act_for(
@@ -1779,7 +1861,7 @@ async fn probe_claude_with_path(
             }
             Err(_) => {
                 if reset_transport::login_was_removed(account).await {
-                    invalidate_claude_plan(account, cache).await?;
+                    invalidate_claude_plan(cache).await?;
                 }
                 probed.snapshot.detail = Some("Reset availability could not be refreshed".into())
             }
@@ -1864,8 +1946,9 @@ pub async fn refresh_claude_catalog(
     result.map_err(|_| "Claude Code did not list models in time".to_owned())?
 }
 
-async fn invalidate_claude_plan(account: &Account, cache: Option<&Cache>) -> Result<(), String> {
-    if let (Some(cache), Some(key)) = (cache.cloned(), account.cache_key()) {
+async fn invalidate_claude_plan(cache: Option<(&Cache, &str)>) -> Result<(), String> {
+    if let Some((cache, key)) = cache {
+        let (cache, key) = (cache.clone(), key.to_owned());
         tokio::task::spawn_blocking(move || cache.invalidate_plan(&key))
             .await
             .map_err(|_| "Claude's profile cache could not be updated")?
@@ -4209,6 +4292,10 @@ PATH=/fixture/bin eval "$3"
             prepare(&agy, Some(&cache), Reuse::Reading, now, path),
             Prepared::Done(Outcome::Answered { snapshot, .. })
                 if snapshot.source == UsageSource::Cache
+        ));
+        assert!(matches!(
+            prepare(&agy, Some(&cache), Reuse::Routing, now, path),
+            Prepared::Probe { .. }
         ));
     }
 
