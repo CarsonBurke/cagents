@@ -18,7 +18,7 @@ use crate::sidebar::{AttentionState, SidebarAction, attention_mark};
 use crate::ui_controls::{
     ChecksSummary, Icon, ReferenceKind, ReferenceState, check_state_look, review_label, review_look,
 };
-use crate::work::{CheckOutcome, CheckState, Relation};
+use crate::work::{CheckOutcome, CheckState, IssueState, Relation};
 use cosmic::theme;
 use pull_request_links::{Card, Checks, Place};
 
@@ -109,27 +109,43 @@ fn summary(card: &Card, now_ms: u64) -> Element<'static, Message> {
         .into()
 }
 
-/// The state's glyph and name on a tint of its tone; a link whose state the
-/// window does not hold says only whether it is a pull request or an issue.
+/// The state's glyph on a tint of its tone. The glyph says the state, as it
+/// does on every list, so the chip adds a word only where two states share
+/// one glyph; a link whose state the window does not hold shows only whether
+/// it is a pull request or an issue, which its glyph says too.
 fn state_chip(kind: ReferenceKind, state: Option<ReferenceState>) -> Element<'static, Message> {
     let tone = state.map_or(
         design::muted_icon_color as fn(&cosmic::Theme) -> iced::Color,
         ReferenceState::tone,
     );
-    let label = state.map_or(kind.label(), ReferenceState::label);
-    let chip = widget::row::with_children(vec![
-        crate::ui_controls::reference_state_glyph(kind, state, design::COMPACT_ICON_SIZE),
+    let mut children = vec![crate::ui_controls::reference_state_glyph(
+        kind,
+        state,
+        design::COMPACT_ICON_SIZE,
+    )];
+    if let Some(state @ ReferenceState::Issue(IssueState::NotPlanned | IssueState::Duplicate)) =
+        state
+    {
         // Inked by the chip, in its state's tone.
-        design::caption(label)
-            .font(design::heading_font())
-            .class(theme::Text::Default)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-    ])
-    .spacing(space::XS)
-    .align_y(Alignment::Center);
+        children.push(
+            design::caption(state.label())
+                .font(design::heading_font())
+                .class(theme::Text::Default)
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        );
+    }
+    // A lone glyph sits in a square; a word widens the chip around it.
+    let inline = if children.len() > 1 {
+        space::S
+    } else {
+        space::XXS
+    };
+    let chip = widget::row::with_children(children)
+        .spacing(space::XS)
+        .align_y(Alignment::Center);
     widget::container(chip)
-        .padding([space::XXS, space::S])
+        .padding([space::XXS, inline])
         .class(theme::Container::custom(move |theme| {
             let ink = tone(theme);
             widget::container::Style {

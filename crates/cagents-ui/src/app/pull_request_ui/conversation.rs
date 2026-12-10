@@ -937,17 +937,6 @@ fn pull_request_detail(
     detail
 }
 
-/// A merged or closed pull request's state, which its row names after its
-/// number.
-fn finished_state(
-    row: &ConversationPullRequest,
-) -> Option<crate::sidebar::WorktreePullRequestState> {
-    row.pull_request
-        .as_ref()
-        .filter(|pull_request| pull_request.state != crate::work::PullRequestState::Open)
-        .map(crate::sidebar::WorktreePullRequestState::from_work)
-}
-
 /// How the worktree listed with an open pull request differs from it.
 fn head_marks(
     row: &ConversationPullRequest,
@@ -1016,8 +1005,8 @@ struct RowParts<'a> {
     /// its glyph and faint text draw.
     spoken: String,
     /// The faint text after the name: a pull request's number, after its
-    /// repository when that is not the conversation's, and its state once
-    /// it is merged or closed; or a lone worktree's uncommitted count. The
+    /// repository when that is not the conversation's; or a lone
+    /// worktree's uncommitted count. The
     /// name gives way to it when the row is narrow.
     faint: Option<String>,
     /// What the row's name says of the pull request beyond its marks: its
@@ -1094,18 +1083,10 @@ fn row_parts<'a>(
             let state = holds.shown(last_state);
             let number = number_label(list, row);
             // Not yet known, a pull request is named by its number, which
-            // the faint text would only repeat. A finished one says so in
-            // words after its number, not only by its glyph.
+            // the faint text would only repeat. Its state is its glyph's to
+            // show; words after the number would only say it again.
             let (name, faint) = match &row.pull_request {
-                Some(pull_request) => (
-                    pull_request.title.clone(),
-                    Some(
-                        match finished_state(row).filter(|state| holds.shows(*state)) {
-                            Some(finished) => format!("{number} {}", finished.label()),
-                            None => number.clone(),
-                        },
-                    ),
-                ),
+                Some(pull_request) => (pull_request.title.clone(), Some(number.clone())),
                 None => (number.clone(), None),
             };
             let spoken = match state {
@@ -2848,8 +2829,8 @@ mod tests {
             row_parts(list, 0, work, &|_| true).described(work, true, true),
             "Change 3, merged, #3, shown below"
         );
-        // A finished one says so in words after its number too, which its
-        // name already read out; why it is listed is not said.
+        // Its glyph shows it finished, so the number stands alone; the
+        // state is read out but not written beside the glyph.
         merged.relation = Relation::Pushed;
         let work = Work::PullRequest {
             row: &merged,
@@ -2857,7 +2838,7 @@ mod tests {
         };
         assert_eq!(
             row_parts(list, 0, work, &|_| true).faint.as_deref(),
-            Some("#3 Merged")
+            Some("#3")
         );
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Closed;
         let work = Work::PullRequest {
@@ -2865,7 +2846,7 @@ mod tests {
             worktree: None,
         };
         let parts = row_parts(list, 0, work, &|_| true);
-        assert_eq!(parts.faint.as_deref(), Some("#3 Closed"));
+        assert_eq!(parts.faint.as_deref(), Some("#3"));
         assert_eq!(
             parts.described(work, false, false),
             "Show Change 3, closed, #3"
