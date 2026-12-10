@@ -1779,7 +1779,7 @@ mod tests {
                 .size()
                 .height
         };
-        let mut set = |app: &mut Cagents, rejoin| {
+        let set = |app: &mut Cagents, rejoin| {
             app.chat_runtime_mut(target)
                 .expect("chat runtime")
                 .set_rejoin(rejoin);
