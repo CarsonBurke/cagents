@@ -960,6 +960,9 @@ pub enum Action {
     /// ordinary action if that same token has already been spelled out.
     Complete(Target, completion::Choice, Option<Box<Action>>),
     AcceptSuggestion(Target, chat::PromptSuggestion),
+    /// Asks a conversation whose last turn ended without an outcome to
+    /// check its work and carry on, as a message from the reader.
+    CheckAndContinue(Target),
     /// Moves the completion highlight down, or up when `false`.
     CompletionMove(Target, bool),
     /// Sends the completion list away until the reader types again.
@@ -1485,6 +1488,7 @@ impl Action {
             Self::PermissionReviewerSession(..) => "PermissionReviewerSession",
             Self::Complete(..) => "Complete",
             Self::AcceptSuggestion(..) => "AcceptSuggestion",
+            Self::CheckAndContinue(..) => "CheckAndContinue",
             Self::CompletionMove(..) => "CompletionMove",
             Self::CompletionDismiss(..) => "CompletionDismiss",
             Self::CompletionScrolled(..) => "CompletionScrolled",
@@ -1666,6 +1670,7 @@ impl Action {
             | Self::SignIn(target, _)
             | Self::ResumeAfterSignIn(target)
             | Self::AcceptSuggestion(target, _)
+            | Self::CheckAndContinue(target)
             | Self::RetryRefusedView(target)
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)
@@ -3846,7 +3851,7 @@ struct FinishedStamp {
     full: String,
     /// Settled when the turn finishes, so a later notice or an unrelated
     /// local error does not rewrite how it ended.
-    outcome: &'static str,
+    outcome: view::TurnOutcome,
 }
 
 impl FinishedStamp {
@@ -3859,11 +3864,6 @@ impl FinishedStamp {
         let time = crate::ui_controls::timestamp_ms(at)?;
         let recent = calendar.recent(time);
         Some((recent.in_sentence(), calendar.full(time), recent.changes))
-    }
-
-    /// The caption closing a settled transcript, as "Finished 5 min ago".
-    fn caption(&self, outcome: &str) -> String {
-        format!("{outcome} {}", self.when)
     }
 }
 
@@ -8389,7 +8389,7 @@ impl Runtime {
             return;
         }
         if self.finished_stamp.as_ref().map(|stamp| stamp.at) != snapshot.finished_at {
-            let outcome = view::turn_outcome(&snapshot);
+            let outcome = view::TurnOutcome::of(&snapshot);
             let calendar = crate::ui_controls::Calendar::now();
             self.finished_stamp = snapshot.finished_at.and_then(|at| {
                 let (when, full, changes) = FinishedStamp::read(at, &calendar)?;
@@ -8401,6 +8401,19 @@ impl Runtime {
                     outcome,
                 })
             });
+        } else if let Some(stamp) = &mut self.finished_stamp
+            && stamp.outcome == view::TurnOutcome::Finished
+        {
+            // The provider can say how a turn ended after it came to rest.
+            // Only that account of this same turn moves an ordinary finish;
+            // a later notice does not.
+            let outcome = view::TurnOutcome::of(&snapshot);
+            if matches!(
+                outcome,
+                view::TurnOutcome::Stopped | view::TurnOutcome::Unknown
+            ) {
+                stamp.outcome = outcome;
+            }
         }
         self.follow_resolved_subagent(&snapshot);
         self.subagent_scroll
@@ -24289,6 +24302,26 @@ impl Cagents {
                     runtime.accept_suggestion(&suggestion);
                 }
                 return Task::none();
+            }
+            Action::CheckAndContinue(target) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                // Offered only into an empty composer, for a turn still
+                // without an outcome: a draft written since is the reader's,
+                // and a turn begun since has made the question moot.
+                if !runtime.composer_is_untouched()
+                    || runtime.finished_outcome() != view::TurnOutcome::Unknown
+                {
+                    return Task::none();
+                }
+                runtime.replace_edited_draft(text_editor::Content::with_text(
+                    chat::CHECK_AND_CONTINUE,
+                ));
+                // Sent as the reader's own message would be, so it is routed,
+                // queued or refused the same way, and a refusal leaves it in
+                // the composer to send.
+                return self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
             }
             Action::Complete(target, choice, otherwise) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

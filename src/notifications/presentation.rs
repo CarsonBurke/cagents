@@ -21,7 +21,9 @@ pub fn message(event: &super::Event, previews: bool) -> Message {
         Kind::Failed => "Run failed",
         // A turn the person stopped, in the words the transcript uses.
         Kind::Cancelled => "Run stopped",
-        Kind::Interrupted => "Outcome unconfirmed",
+        // Its work may have finished, partly or not at all, in the words
+        // the transcript uses.
+        Kind::Interrupted => "Outcome unknown",
         Kind::Waiting => match content.and_then(|content| content.request) {
             Some(RequestType::Approval) => "Approval needed",
             Some(RequestType::Question) => "Question for you",

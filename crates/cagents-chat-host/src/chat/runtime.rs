@@ -6750,10 +6750,17 @@ impl Actor {
             Event::TurnStarted | Event::TurnSettled | Event::TurnFinished { .. }
         ) {
             if !matches!(event, Event::TurnStarted) {
-                self.state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .parent_turn_active = false;
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.parent_turn_active = false;
+                if let Event::TurnFinished { outcome, .. } = &event
+                    && record_turn_outcome(&mut state, *outcome)
+                {
+                    // An outcome after the conversation came to rest changes
+                    // what it says without any other event to publish it.
+                    state.generation = state.generation.saturating_add(1);
+                    self.resident_dirty = true;
+                    self.dirty = true;
+                }
             }
             if let Some(evidence) = self.attention.apply(&event) {
                 (self.notify)(Update::AttentionContext { evidence, content });
@@ -7186,6 +7193,44 @@ pub(crate) fn project_events_for_test(state: &mut Snapshot, events: Vec<Event>) 
     }
 }
 
+/// Keeps how the parent's last turn ended, where a started turn is still
+/// waiting to say so, and says it at once where the conversation is already
+/// at rest. A message withdrawn before its turn started, or a second account
+/// of a turn already settled, changes nothing. Whether `detail` changed.
+fn record_turn_outcome(state: &mut Snapshot, outcome: crate::notifications::Kind) -> bool {
+    if !std::mem::take(&mut state.turn_awaits_outcome) {
+        return false;
+    }
+    state.turn_outcome = Some(outcome);
+    say_turn_outcome(state)
+}
+
+/// Sets `detail` from what the provider last said and how the last turn
+/// ended. At rest, a turn stopped or left without an outcome says so in the
+/// words every client reads, whatever the provider calls its idle state: OMP
+/// says "Ready" after any turn, and Claude "Claude is idle" after one that
+/// went quiet without a result. Otherwise the provider's own words stand.
+/// Whether `detail` changed.
+fn say_turn_outcome(state: &mut Snapshot) -> bool {
+    use crate::notifications::Kind;
+    let said = match state.turn_outcome {
+        _ if state.busy => None,
+        Some(Kind::Interrupted) => Some(super::TURN_OUTCOME_UNKNOWN),
+        Some(Kind::Cancelled) => Some(super::TURN_INTERRUPTED),
+        _ => None,
+    };
+    let detail = match (said, &state.provider_detail) {
+        (Some(said), _) => said,
+        (None, Some(provider)) => provider.as_str(),
+        (None, None) => return false,
+    };
+    if state.detail == detail {
+        return false;
+    }
+    state.detail = detail.to_owned();
+    true
+}
+
 #[cfg(test)]
 fn apply_event(state: &mut Snapshot, indices: &mut BTreeMap<String, usize>, event: Event) {
     apply_projected_event(state, indices, event, false);
@@ -7241,11 +7286,14 @@ fn apply_projected_event(
             state.turn_generation = state.turn_generation.wrapping_add(1);
             state.parent_turn_active = true;
             state.finished_at = None;
+            state.turn_outcome = None;
+            state.turn_awaits_outcome = true;
+            say_turn_outcome(state);
         }
-        Event::TurnStartConfirmed
-        | Event::TurnSettled
-        | Event::TurnFinished { .. }
-        | Event::Execution { .. } => {}
+        Event::TurnFinished { outcome, .. } => {
+            record_turn_outcome(state, outcome);
+        }
+        Event::TurnStartConfirmed | Event::TurnSettled | Event::Execution { .. } => {}
         Event::ItemsRemoved { ids } => {
             let removed: std::collections::BTreeSet<_> = ids.into_iter().collect();
             state.items.retain(|item| !removed.contains(&item.id));
@@ -7278,6 +7326,9 @@ fn apply_projected_event(
         Event::Reset { reason } => {
             state.parent_turn_active = false;
             state.finished_at = None;
+            state.turn_outcome = None;
+            state.turn_awaits_outcome = false;
+            state.provider_detail = Some(reason.clone());
             state.prompt_suggestion = None;
             state.branch_points.clear();
             state.forked = None;
@@ -7681,7 +7732,8 @@ fn apply_projected_event(
                 state.prompt_suggestion = None;
             }
             state.busy = busy;
-            state.detail = detail;
+            state.provider_detail = Some(detail);
+            say_turn_outcome(state);
         }
         Event::ContextBudgetInvalidated => {
             state.usage.context_limit = 0;

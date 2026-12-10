@@ -985,7 +985,10 @@ fn state_phrase(state: State) -> &'static str {
         State::Succeeded => "Finished",
         State::Failed => "Failed",
         State::Cancelled => "Cancelled",
-        State::Interrupted => "Interrupted",
+        // Its work may have finished, partly or not at all: unlike a stop,
+        // nobody cut it short, and unlike a failure, nothing is known to
+        // have gone wrong.
+        State::Interrupted => "Outcome unknown",
     }
 }
 
@@ -1503,7 +1506,7 @@ fn run_status(run: &Run) -> RowStatus {
     };
     let mut status = match state {
         State::Failed => RowStatus::error(state_phrase(state)).quiet(),
-        State::Interrupted => RowStatus::error(state_phrase(state)),
+        State::Interrupted => RowStatus::warning(state_phrase(state)),
         State::Cancelled => RowStatus::warning(state_phrase(state)),
         State::Running => RowStatus::live(state_phrase(state)).quiet(),
         State::Accepted | State::Waiting => RowStatus::live(state_phrase(state)),

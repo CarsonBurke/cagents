@@ -157,6 +157,7 @@ icons! {
     TextFile => "text-file",
     Tree => "tree",
     Unavailable => "unavailable",
+    Unconfirmed => "unconfirmed",
     Undo => "undo",
     Update => "update",
     UsageLimit => "usage-limit",

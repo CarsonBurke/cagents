@@ -1504,16 +1504,73 @@ fn bounded<'a>(
     }
 }
 
-/// How a turn the person stopped ended, in the words its stopped step and
-/// the timeline's marker use.
-pub(super) const TURN_STOPPED: &str = "Stopped";
+/// The action that asks an agent whose last turn's outcome is unknown to
+/// check its work and carry on.
+pub(super) const CHECK_AND_CONTINUE_LABEL: &str = "Check and continue";
 
-/// How a turn that finished with `snapshot` ended, as its provider said.
-pub(super) fn turn_outcome(snapshot: &chat::Snapshot) -> &'static str {
-    match snapshot.detail.as_str() {
-        chat::TURN_INTERRUPTED => TURN_STOPPED,
-        "Turn failed" => "Failed",
-        _ => "Finished",
+/// How the conversation's last turn ended, as its stamp and status say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum TurnOutcome {
+    Finished,
+    /// An ordinary finish beside an error that still stands.
+    FinishedWithError,
+    /// The person stopped it, in the words its stopped step and the
+    /// timeline's marker use.
+    Stopped,
+    Failed,
+    /// It ended without its provider saying how: its work may have
+    /// finished, partly or not at all.
+    Unknown,
+}
+
+impl TurnOutcome {
+    /// How a turn that finished with `snapshot` ended, as its provider said.
+    pub(super) fn of(snapshot: &chat::Snapshot) -> Self {
+        match snapshot.detail.as_str() {
+            chat::TURN_INTERRUPTED => Self::Stopped,
+            chat::TURN_OUTCOME_UNKNOWN => Self::Unknown,
+            "Turn failed" => Self::Failed,
+            _ => Self::Finished,
+        }
+    }
+
+    /// The outcome said beside an error that still stands: an ordinary
+    /// finish is said to have one, and any other outcome already says more.
+    pub(super) fn with_error(self, errs: bool) -> Self {
+        if self == Self::Finished && errs {
+            Self::FinishedWithError
+        } else {
+            self
+        }
+    }
+
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Finished => "Finished",
+            Self::FinishedWithError => "Finished with error",
+            Self::Stopped => "Stopped",
+            Self::Failed => "Failed",
+            Self::Unknown => "Outcome unknown",
+        }
+    }
+
+    pub(super) fn icon(self) -> Icon {
+        match self {
+            Self::Finished => Icon::Check,
+            Self::Stopped => Icon::Ended,
+            Self::Unknown => Icon::Unconfirmed,
+            Self::FinishedWithError | Self::Failed => Icon::Error,
+        }
+    }
+
+    /// The caption closing a settled transcript, given when the turn ended
+    /// as it reads in a sentence: "Finished 5 min ago". A turn whose outcome
+    /// is unknown only ended, so it says that, then what is not known.
+    pub(super) fn caption(self, when: &str) -> String {
+        match self {
+            Self::Unknown => format!("Ended {when} · outcome unknown"),
+            outcome => format!("{} {when}", outcome.label()),
+        }
     }
 }
 
@@ -3731,7 +3788,7 @@ impl Runtime {
             return None;
         }
         let stamp = self.finished_stamp.as_ref()?;
-        let mut caption = stamp.caption(self.finished_label());
+        let mut caption = self.finished_outcome().caption(&stamp.when);
         // A chat the provider will run again by itself is not done.
         if let Some(again) = schedule::again(&snapshot.schedule, chat::now_ms().unwrap_or_default())
         {
@@ -3774,9 +3831,60 @@ impl Runtime {
         .then_some(last.id.as_str())
     }
 
-    /// The closing caption, when it stands in `item`'s footer.
+    /// What closes a settled transcript whose last turn ended without its
+    /// provider saying how: when it ended, that its work may or may not be
+    /// done, and a way to have the agent look before it goes on. Sending its
+    /// own words from the composer is the reader's other way on, so the
+    /// action is offered only while there is no draft it would set aside.
+    fn unknown_outcome_notice(&self) -> Option<Element<'_, Message>> {
+        if self.finished_outcome() != TurnOutcome::Unknown {
+            return None;
+        }
+        let (caption, full) = self.closing_caption()?;
+        let when = &self.finished_stamp.as_ref()?.when;
+        let severity = crate::app::NoticeSeverity::Warning;
+        let mut text = format!(
+            "This turn ended {when} without reporting whether its work finished. Check what it did before relying on it."
+        );
+        // A chat the provider will run again by itself is not done, and may
+        // find out for itself.
+        if let Some(again) =
+            schedule::again(&self.snapshot.schedule, chat::now_ms().unwrap_or_default())
+        {
+            text = format!("{text} This chat {again}.");
+        }
+        let body = widget::tooltip(
+            crate::app::notice_body(text),
+            design::caption(full),
+            widget::tooltip::Position::Top,
+        );
+        let check = self.composer_is_untouched().then(|| {
+            crate::app::notice_surface_action(
+                severity,
+                CHECK_AND_CONTINUE_LABEL,
+                "Ask the agent to check its work, then carry on",
+                card_control_id(self.target.card, "check-and-continue"),
+                action(Action::CheckAndContinue(self.target)),
+            )
+        });
+        Some(crate::ui_controls::labelled(
+            widget::container(crate::app::notice_surface(
+                severity,
+                body.into(),
+                check,
+                false,
+            ))
+            .max_width(super::layout::READING_COLUMN),
+            caption,
+        ))
+    }
+
+    /// The closing caption, when it stands in `item`'s footer. A turn whose
+    /// outcome is unknown is closed by its own notice instead, which asks
+    /// the reader to look before going on.
     fn closing_footer(&self, item: &chat::Item) -> Option<(String, String)> {
-        (self.closing_answer() == Some(item.id.as_str()))
+        (self.closing_answer() == Some(item.id.as_str())
+            && self.finished_outcome() != TurnOutcome::Unknown)
             .then(|| self.closing_caption())
             .flatten()
     }
@@ -3785,23 +3893,17 @@ impl Runtime {
     /// transcript. The turn's own outcome is kept from when it finished, so a
     /// later notice does not rewrite it; an error standing now is still said,
     /// since a reader may have nowhere else to learn of it.
-    pub(super) fn finished_label(&self) -> &'static str {
-        let ended = self
-            .finished_stamp
+    pub(super) fn finished_outcome(&self) -> TurnOutcome {
+        self.finished_stamp
             .as_ref()
             .filter(|stamp| Some(stamp.at) == self.snapshot.finished_at)
-            .map_or_else(|| turn_outcome(&self.snapshot), |stamp| stamp.outcome);
-        // The closing of a card moved elsewhere is not the agent's error;
-        // the closed card says what happened.
-        if ended == "Finished"
-            && self
-                .reported_errors()
-                .any(|error| !self.expected_remote_close_error(error))
-        {
-            "Finished with error"
-        } else {
-            ended
-        }
+            .map_or_else(|| TurnOutcome::of(&self.snapshot), |stamp| stamp.outcome)
+            // The closing of a card moved elsewhere is not the agent's error;
+            // the closed card says what happened.
+            .with_error(
+                self.reported_errors()
+                    .any(|error| !self.expected_remote_close_error(error)),
+            )
     }
 
     /// The errors this conversation reports as its state: its own and its
@@ -4655,7 +4757,9 @@ impl Runtime {
             }
             // An answer that closes the transcript carries this in its own
             // footer, so the time is said once.
-            if let Some((caption, full)) = self.closing_caption()
+            if let Some(notice) = self.unknown_outcome_notice() {
+                transcript.push(notice);
+            } else if let Some((caption, full)) = self.closing_caption()
                 && self.closing_answer().is_none()
             {
                 transcript.push(
@@ -6320,6 +6424,14 @@ impl Runtime {
             );
         }
         control.into()
+    }
+
+    /// Whether the composer is empty and nothing is on its way into it, so
+    /// a message written for the reader would displace nothing of theirs.
+    pub(super) fn composer_is_untouched(&self) -> bool {
+        !self.composer_has_draft()
+            && self.attachment_inserts.count() == 0
+            && !self.choosing_attachments()
     }
 
     /// Whether the composer holds something to send: words or attachments.

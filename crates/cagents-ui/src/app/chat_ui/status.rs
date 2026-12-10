@@ -35,7 +35,7 @@ struct State {
     limited: bool,
     busy: bool,
     activity: &'static str,
-    finished: Option<&'static str>,
+    finished: Option<view::TurnOutcome>,
     draft: bool,
     ready: bool,
     children: Children,
@@ -242,7 +242,7 @@ impl Runtime {
                 self.finished_stamp
                     .as_ref()
                     .filter(|stamp| stamp.at == at)
-                    .map_or_else(|| view::turn_outcome(snapshot), |stamp| stamp.outcome)
+                    .map_or_else(|| view::TurnOutcome::of(snapshot), |stamp| stamp.outcome)
             }),
             draft: self.is_draft(),
             ready: snapshot.ready,
@@ -311,19 +311,8 @@ impl State {
         // How the conversation's own last turn ended, once it is at rest.
         let settled = match self.finished {
             Some(outcome) => {
-                let label = if outcome == "Finished" && errs {
-                    "Finished with error"
-                } else {
-                    outcome
-                };
-                Some((
-                    Some(match label {
-                        view::TURN_STOPPED => Icon::Ended,
-                        "Finished" => Icon::Check,
-                        _ => Icon::Error,
-                    }),
-                    label,
-                ))
+                let outcome = outcome.with_error(errs);
+                Some((Some(outcome.icon()), outcome.label()))
             }
             None if errs => Some((Some(Icon::Error), "Error")),
             None => None,
