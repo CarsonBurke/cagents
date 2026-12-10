@@ -1,7 +1,4 @@
-//! `cagents artifact show FILE.html`: a page an agent shows in its own
-//! conversation. The CLI reads the file, as the agent's own permissions
-//! allow, and hands its bytes to the daemon, which keeps the copy the card
-//! opens; the daemon never opens a path an agent names.
+//! Show a page in the calling conversation or remove a kept page by ID.
 use super::*;
 use cagents::artifact::{self, MAX_PAGE_BYTES};
 use cagents::terminal_ipc::named::ArtifactShow;
@@ -10,7 +7,25 @@ use std::os::unix::fs::OpenOptionsExt;
 pub(super) fn execute(command: ArtifactCommand) -> Result<CommandOutput, AppError> {
     match command {
         ArtifactCommand::Show { file, title } => show(&file, title.as_deref()),
+        ArtifactCommand::Remove { id } => remove(id),
     }
+}
+
+fn remove(id: uuid::Uuid) -> Result<CommandOutput, AppError> {
+    let storage_error = |message: String| AppError::new("artifact_storage", message);
+    let directory = artifact::store_directory()
+        .ok_or_else(|| storage_error("This account has no artifact storage directory.".into()))?;
+    let removed = artifact::store::remove(&directory, id).map_err(storage_error)?;
+    let human = if removed {
+        format!("Removed saved page {id}.")
+    } else {
+        format!("There is no saved page {id}.")
+    };
+    Ok(CommandOutput {
+        command: "artifact.remove",
+        human,
+        data: json!({ "id": id, "removed": removed }),
+    })
 }
 
 fn show(file: &Path, title: Option<&str>) -> Result<CommandOutput, AppError> {

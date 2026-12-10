@@ -463,7 +463,12 @@ conversation. The CLI reads the file, at most 1 MiB, with the caller's own
 access, and the daemon keeps an unchanged copy in a private directory,
 `artifacts` under the instance's data directory, as `ID.html` beside a record,
 `ID.json`, which names the session it was shown in. The store holds at most
-2,048 pages and 256 MiB; past that a page is refused and nothing is removed.
+2,048 pages and 256 MiB. The daemon refuses new pages at those limits and
+clears temporary files left by interrupted writes the next time it opens the
+store. From your own shell on the computer holding the page, run
+`cagents artifact remove ID` with the full ID of a page you have verified no
+conversation needs. The command removes the saved copy and its record even
+when the daemon is stopped. Conversation history may still contain the card.
 
 A native chat draws the command as a card with the page's title and an Open
 button, wherever its provider ran it, including in a transcript read back

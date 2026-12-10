@@ -810,6 +810,11 @@ pub enum ArtifactCommand {
         #[arg(long)]
         title: Option<String>,
     },
+    /// Remove a kept page that no conversation needs anymore.
+    Remove {
+        /// The full ID printed by artifact show.
+        id: uuid::Uuid,
+    },
 }
 
 /// A `--project` value: a path, made absolute, or the name of an open

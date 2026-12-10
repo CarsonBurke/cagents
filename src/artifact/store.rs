@@ -2,15 +2,14 @@
 //!
 //! A page is written to a fresh temporary file, synced, and published under
 //! its own name, then its record; a copy without a record is one a later step
-//! may finish or remove, and is still counted. Nothing is replaced and nothing
-//! is evicted: past the store's limits a page is refused, so the copies a
-//! conversation already shows stay as they were.
+//! may remove, and is still counted. Published pages are removed only by an
+//! explicit operator request.
 
 use super::{Kind, MAX_PAGE_BYTES, Record, Shown, clean_title, page_name};
 use crate::fs_safety::{self, Root};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     io::Write,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -95,8 +94,33 @@ pub fn save(directory: &Path, page: Page<'_>) -> Result<Shown, String> {
 /// The record kept for `id`, for a later reader such as a snapshot.
 pub fn record(directory: &Path, id: Uuid) -> Result<Record, String> {
     let store = open_existing(directory)?;
+    let _lock = lock(&store)?;
+    entries(&store)?;
+    read_record(&store, id)
+}
+
+/// Removes the operator-selected page and record. A retry removes whichever
+/// entry remains if the first attempt only removed one.
+pub fn remove(directory: &Path, id: Uuid) -> Result<bool, String> {
+    match std::fs::symlink_metadata(directory) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(storage_error(error)),
+    }
+    let store = open_existing(directory)?;
+    let _lock = lock(&store)?;
+    // A targeted removal can free space even if the directory is too large
+    // to scan.
+    let page_removed = unlink_if_present(&store, OsStr::new(&page_name(id)))?;
+    fs_safety::sync_directory(&store).map_err(storage_error)?;
+    let record_removed = unlink_if_present(&store, OsStr::new(&record_name(id)))?;
+    fs_safety::sync_directory(&store).map_err(storage_error)?;
+    Ok(page_removed || record_removed)
+}
+
+fn read_record(store: &Root, id: Uuid) -> Result<Record, String> {
     let mut file =
-        fs_safety::open_beneath(&store, Path::new(&record_name(id))).map_err(storage_error)?;
+        fs_safety::open_beneath(store, Path::new(&record_name(id))).map_err(storage_error)?;
     validate_private(&file)?;
     let bytes = fs_safety::read_bounded(&mut file, 64 * 1024).map_err(storage_error)?;
     serde_json::from_slice(&bytes).map_err(|_| "The page's record is damaged.".into())
@@ -115,7 +139,8 @@ fn open_existing(directory: &Path) -> Result<Root, String> {
     crate::secure_file::reject_symlink_components(directory).map_err(storage_error)?;
     crate::secure_file::validate_owned_directory(directory).map_err(storage_error)?;
     let root = Root::open_local(directory).map_err(storage_error)?;
-    if root.metadata().map_err(storage_error)?.mode() & 0o077 != 0 {
+    let metadata = root.metadata().map_err(storage_error)?;
+    if metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
         return Err("Artifact storage must be private to this account.".into());
     }
     Ok(root)
@@ -128,13 +153,45 @@ fn lock(store: &Root) -> Result<crate::instance::OwnedLock, String> {
     crate::instance::owned_file_lock(file, libc::LOCK_EX).map_err(storage_error)
 }
 
-/// How many pages the store holds, and their bytes.
-fn usage(store: &Root) -> Result<(usize, u64), String> {
+/// The caller holds the store lock, so no writer still owns a temporary
+/// file. Use the exact name format of `fs_safety::create_temporary_in`.
+fn entries(store: &Root) -> Result<Vec<OsString>, String> {
     let names = fs_safety::directory_entries_beneath(store, Path::new(""), MAX_ENTRIES)
         .map_err(storage_error)?;
+    let mut swept = false;
+    for name in names
+        .iter()
+        .filter(|name| fs_safety::is_temporary_name(name))
+    {
+        let metadata = match fs_safety::metadata_beneath(store, Path::new(name)) {
+            Ok(metadata) => metadata,
+            Err(error) if error.is_not_found() => continue,
+            Err(error) => return Err(storage_error(error)),
+        };
+        if !is_private_file(&metadata) {
+            continue;
+        }
+        swept |= unlink_if_present(store, name)?;
+    }
+    if swept {
+        fs_safety::sync_directory(store).map_err(storage_error)?;
+    }
+    Ok(names)
+}
+
+fn unlink_if_present(store: &Root, name: &OsStr) -> Result<bool, String> {
+    match fs_safety::unlink_within(store, name) {
+        Ok(()) => Ok(true),
+        Err(error) if error.is_not_found() => Ok(false),
+        Err(error) => Err(storage_error(error)),
+    }
+}
+
+/// How many pages the store holds, and their bytes.
+fn usage(store: &Root) -> Result<(usize, u64), String> {
     let mut pages = 0;
     let mut bytes = 0u64;
-    for name in names {
+    for name in entries(store)? {
         let Some(id) = Path::new(&name)
             .file_stem()
             .and_then(OsStr::to_str)
@@ -170,16 +227,22 @@ fn write_new(store: &Root, name: &str, bytes: &[u8]) -> Result<(), String> {
 
 fn validate_private(file: &std::fs::File) -> Result<(), String> {
     let metadata = file.metadata().map_err(storage_error)?;
-    // SAFETY: geteuid has no preconditions.
-    let owner = unsafe { libc::geteuid() };
-    if !metadata.is_file()
-        || metadata.uid() != owner
-        || metadata.mode() & 0o077 != 0
-        || metadata.nlink() != 1
-    {
+    if !is_private_file(&metadata) {
         return Err("Artifact storage requires singly linked private regular files.".into());
     }
     Ok(())
+}
+
+fn is_private_file(metadata: &std::fs::Metadata) -> bool {
+    metadata.is_file()
+        && metadata.uid() == effective_uid()
+        && metadata.mode() & 0o077 == 0
+        && metadata.nlink() == 1
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
 }
 
 fn storage_error(error: impl std::fmt::Display) -> String {
@@ -223,6 +286,49 @@ mod tests {
         let again = save(&directory, page(b"<p>two</p>")).unwrap();
         assert_ne!(again.id, shown.id);
         assert_eq!(std::fs::read(&shown.path).unwrap(), body);
+    }
+
+    #[test]
+    fn removing_a_page_leaves_other_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("artifacts");
+        assert!(!remove(&directory, Uuid::new_v4()).unwrap());
+        assert!(!directory.exists());
+        let first = save(&directory, page(b"<p>one</p>")).unwrap();
+        let second = save(&directory, page(b"<p>two</p>")).unwrap();
+        // Finish removing an ID whose HTML is already gone.
+        std::fs::remove_file(&first.path).unwrap();
+        assert!(remove(&directory, first.id).unwrap());
+        assert!(!directory.join(record_name(first.id)).exists());
+        assert!(!remove(&directory, first.id).unwrap());
+        assert_eq!(std::fs::read(&second.path).unwrap(), b"<p>two</p>");
+
+        assert!(remove(&directory, second.id).unwrap());
+        assert!(!second.path.exists());
+        assert!(!directory.join(record_name(second.id)).exists());
+    }
+
+    #[test]
+    fn saving_a_page_sweeps_only_private_store_temporary_files() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("artifacts");
+        let kept = save(&directory, page(b"kept")).unwrap();
+        let store = open_existing(&directory).unwrap();
+        let (temporary, name) = fs_safety::create_temporary_in(&store, 0o600).unwrap();
+        drop(temporary);
+        let unrelated = directory.join(".cagents-tmp-not-a-store-file");
+        std::fs::write(&unrelated, b"leave me").unwrap();
+        let outside = root.path().join("outside");
+        std::fs::write(&outside, b"outside").unwrap();
+        let link = directory.join(".cagents-tmp-00000000000000000000000000000000");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        save(&directory, page(b"another page")).unwrap();
+        assert!(!directory.join(name).exists());
+        assert_eq!(std::fs::read(&kept.path).unwrap(), b"kept");
+        assert!(unrelated.exists());
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read(outside).unwrap(), b"outside");
     }
 
     #[test]

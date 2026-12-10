@@ -474,6 +474,9 @@ where
         TopCommand::Provider {
             command: ProviderCommand::Storage { clean: true, .. },
         } => Some("Provider storage cleanup requires your own terminal".into()),
+        TopCommand::Artifact {
+            command: ArtifactCommand::Remove { .. },
+        } => Some("Removing saved pages requires your own terminal".into()),
         TopCommand::Mobile { .. } => {
             Some("Mobile notification settings require your own terminal".into())
         }
@@ -491,6 +494,9 @@ where
         TopCommand::Mobile { .. }
             | TopCommand::Provider {
                 command: ProviderCommand::Storage { clean: true, .. },
+            }
+            | TopCommand::Artifact {
+                command: ArtifactCommand::Remove { .. },
             }
             | TopCommand::Device {
                 command: cagents::control::grammar::devices::DeviceCommand::RetireWindow { .. },
@@ -541,6 +547,9 @@ where
                 | TopCommand::Provider {
                     command: ProviderCommand::Storage { .. },
                 }
+                | TopCommand::Artifact {
+                    command: ArtifactCommand::Remove { .. },
+                }
                 | TopCommand::CoordinateInstall { .. }
                 | TopCommand::SelectInstall { .. }
                 | TopCommand::SettleEditorInstall { .. }
@@ -555,6 +564,23 @@ where
             ),
         );
         return ExitCode::FAILURE;
+    }
+
+    // Page removal shares the artifact store's lock and needs no daemon.
+    if let TopCommand::Artifact {
+        command: command @ ArtifactCommand::Remove { .. },
+    } = cli.command
+    {
+        return match artifact::execute(command) {
+            Ok(output) => {
+                emit_success(cli.global.json, output);
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                emit_error(cli.global.json, &error);
+                ExitCode::FAILURE
+            }
+        };
     }
 
     // Maintenance shares the updater's on-disk lock and stays available
@@ -4190,7 +4216,7 @@ mod tests {
                     .lines()
                     .filter_map(|line| serde_json::from_str::<Value>(line).ok())
                     .collect::<Vec<_>>();
-                assert_eq!(errors.len(), if case == "user" { 6 } else { 28 });
+                assert_eq!(errors.len(), if case == "user" { 7 } else { 30 });
                 assert!(errors.iter().all(|error| {
                     error["ok"] == false
                         && error["error"]["kind"]
@@ -4290,7 +4316,7 @@ mod tests {
         }
 
         if case != "user" {
-            let commands: [&[&str]; 14] = [
+            let commands: [&[&str]; 15] = [
                 &["daemon", "start"],
                 &["daemon", "downgrade-store", "22"],
                 &["daemon", "stop", "--require-empty"],
@@ -4311,6 +4337,7 @@ mod tests {
                 &["account", "default", "claude", "automatic"],
                 &["account", "link", "codex", "/missing-home"],
                 &["account", "remove", "claude/system", "--yes"],
+                &["artifact", "remove", "80000000-0000-4000-8000-000000000001"],
             ];
             for device in ["local", "fixture-device-must-not-be-selected"] {
                 for command in commands {
@@ -4575,6 +4602,7 @@ mod tests {
                 "/missing-installer",
             ],
             vec!["restart-windows", "--instance", "missing-instance"],
+            vec!["artifact", "remove", "80000000-0000-4000-8000-000000000001"],
         ] {
             let mut argv = vec![
                 "cagents",
@@ -4588,6 +4616,28 @@ mod tests {
                 ExitCode::FAILURE
             );
         }
+
+        let directory = cagents::artifact::store_directory().unwrap();
+        let page = cagents::artifact::store::save(
+            &directory,
+            cagents::artifact::store::Page {
+                title: "Retired page",
+                source: "report.html",
+                session: uuid::Uuid::new_v4(),
+                bytes: b"<p>Retired</p>",
+            },
+        )
+        .unwrap();
+        let id = page.id.to_string();
+        assert_eq!(
+            run_from_with_staged_lookup(
+                ["cagents", "--json", "--no-start", "artifact", "remove", &id],
+                |_, _| panic!("store maintenance routed")
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(!page.path.exists());
+        assert!(cagents::artifact::store::record(&directory, page.id).is_err());
     }
 
     #[test]
