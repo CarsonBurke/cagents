@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Weak,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use ghostty_vt::{
@@ -12,14 +12,14 @@ use ghostty_vt::{
 /// A client's requested top row. The worker keeps the corresponding Ghostty
 /// pin on its own thread and records its last resolved position here.
 ///
-/// A target that reaches the bottom of the scrollback is not a position
-/// above it: like Ghostty's viewport entering the active area, it resumes
-/// following output. The host makes that decision for targets it can
-/// resolve itself, and the worker for those relative to a pinned row.
+/// When the requested row reaches the bottom, the view resumes following
+/// output. The worker does this for pinned rows as the grid changes and
+/// for targets the host cannot resolve itself.
 #[derive(Debug)]
 pub struct ViewportAnchor {
     row: Arc<AnchorRow>,
     target: AnchorTarget,
+    following: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -33,15 +33,10 @@ struct AnchorRow(AtomicU64);
 
 impl AnchorRow {
     const UNRESOLVED: u64 = u64::MAX;
-    const FOLLOWING: u64 = u64::MAX - 1;
 
     fn offset(&self) -> Option<u64> {
         let offset = self.0.load(Ordering::Relaxed);
-        (offset < Self::FOLLOWING).then_some(offset)
-    }
-
-    fn follows(&self) -> bool {
-        self.0.load(Ordering::Relaxed) == Self::FOLLOWING
+        (offset != Self::UNRESOLVED).then_some(offset)
     }
 
     fn store(&self, offset: u64) {
@@ -60,13 +55,14 @@ impl ViewportAnchor {
         Self {
             row: Arc::new(AnchorRow(AtomicU64::new(AnchorRow::UNRESOLVED))),
             target,
+            following: AtomicBool::new(false),
         }
     }
 
     /// Whether the worker found this view's target at the bottom, so that
     /// it follows output like a view that was never scrolled.
     pub fn follows(&self) -> bool {
-        self.row.follows()
+        self.following.load(Ordering::Relaxed)
     }
 
     /// Moves the view by `lines`; none means it reached the bottom.
@@ -158,10 +154,11 @@ impl ViewportAnchors {
         }
         let maximum = (terminal.total_rows()? as u64).saturating_sub(u64::from(rows.clamp(1, 500)));
         self.forget_dead();
-        let offset = if let Some(pin) = self.pin(&anchor.row) {
+        let pin = self.pin(&anchor.row);
+        let offset = if let Some(pin) = pin {
             pin_offset(pin)?
         } else {
-            let offset = match &anchor.target {
+            match &anchor.target {
                 AnchorTarget::Absolute(offset) => *offset,
                 AnchorTarget::Relative { basis, lines } => self
                     .pin(basis)
@@ -171,13 +168,15 @@ impl ViewportAnchors {
                     .unwrap_or_default()
                     .min(maximum)
                     .saturating_add_signed(*lines),
-            };
-            if offset >= maximum {
-                // Scrolling reached the bottom, which follows from now on
-                // instead of holding these rows as output arrives below.
-                anchor.row.store(AnchorRow::FOLLOWING);
-                return Ok(None);
             }
+        };
+        if offset >= maximum {
+            // Keep the row and its pin for scrolls already based on it.
+            anchor.row.store(maximum);
+            anchor.following.store(true, Ordering::Relaxed);
+            return Ok(None);
+        }
+        if pin.is_none() {
             let pin = terminal.track_grid_ref(Point::Screen(PointCoordinate {
                 x: 0,
                 y: offset
@@ -188,10 +187,9 @@ impl ViewportAnchors {
                 return Ok(Some(offset));
             };
             self.0.push((Arc::downgrade(&anchor.row), pin));
-            offset
-        };
+        }
         anchor.row.store(offset);
-        Ok(Some(offset.min(maximum)))
+        Ok(Some(offset))
     }
 
     /// Translates the remaining live pins into offsets for the completed
