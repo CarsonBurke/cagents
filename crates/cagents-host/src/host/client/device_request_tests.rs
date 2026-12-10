@@ -35,6 +35,146 @@ fn fixture() -> SharedHost {
 }
 
 #[test]
+fn accounts_history_reads_the_daemon_cache_with_accounts_read_admission() {
+    use crate::{
+        account::{
+            UsageSnapshot, UsageSource, UsageStatus, UsageWindow, WindowKind,
+            cache::{Cache, Entry},
+        },
+        control::{ControlClient, ControlError},
+        host::fixture_test,
+        process::CommandSpec,
+    };
+    use std::{os::unix::net::UnixStream, thread};
+
+    const ROOT: &str = "CAGENTS_TEST_DEVICE_ACCOUNTS_HISTORY";
+    if std::env::var_os(ROOT).is_none() {
+        let directory = fixture_test::root("accounts-history-", &std::env::temp_dir());
+        let root = directory.path();
+        let name = fixture_test::libtest_name(concat!(
+            module_path!(),
+            "::accounts_history_reads_the_daemon_cache_with_accounts_read_admission"
+        ));
+        let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+        let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
+            .env(ROOT, root)
+            .timeout(Duration::from_secs(15));
+        fixture_test::run(&command);
+        return;
+    }
+
+    let host = fixture();
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let empty = client.device_accounts_history().unwrap().unwrap();
+    assert!(empty.accounts.is_empty());
+
+    let cache = Cache::installation().unwrap();
+    let now = crate::chat::now_ms().unwrap();
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.source = UsageSource::Probe;
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.25,
+        resets_at: None,
+        span_secs: Some(604_800),
+        binding: false,
+    });
+    let key = "codex:/device/account";
+    cache
+        .store(
+            key,
+            Entry {
+                identity: None,
+                snapshot,
+                inventory_observed_at: None,
+            },
+        )
+        .unwrap();
+    let history = client.device_accounts_history().unwrap().unwrap();
+    let point = &history.accounts[key].windows["weekly"].points[0];
+    assert_eq!(
+        (point.from, point.until, point.used),
+        (now / 1_000, now / 1_000, 2_500)
+    );
+
+    host.lock()
+        .unwrap()
+        .agent_clients
+        .insert(USER, Lineage(TerminalId::new()));
+    assert!(matches!(
+        client.device_accounts_history(),
+        Err(ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+    drop(client);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn accounts_history_refuses_a_request_without_negotiation() {
+    use crate::terminal_ipc::{
+        ClientEnvelope, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        named::{AccountsHistory, NamedEnvelope, Operation as _},
+        read_frame, write_frame,
+    };
+    use std::{os::unix::net::UnixStream, thread};
+
+    let host = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(super::HANDSHAKE_TIMEOUT))
+        .unwrap();
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, host));
+    write_frame(
+        &mut stream,
+        &ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    let connected: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(
+        connected.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+    let request = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        2,
+        proof,
+        AccountsHistory::CAPABILITY,
+        AccountsHistory,
+    )
+    .unwrap();
+    write_frame(&mut stream, &request.wire()).unwrap();
+    let refusal: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(refusal.request_id, Some(2));
+    assert!(matches!(
+        refusal.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+            && error.message.contains("did not negotiate")
+    ));
+    drop(stream);
+    daemon.join().unwrap();
+}
+
+#[test]
 fn terminal_transcript_path_comes_from_the_negotiated_daemon() {
     use crate::terminal_ipc::{
         ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, ServerEnvelope, ServerMessage,

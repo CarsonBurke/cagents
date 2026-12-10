@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn a_legacy_hello_never_receives_an_editor_write() {
+    fn a_legacy_hello_never_receives_an_editor_write_or_accounts_history() {
         use crate::device_service::editor::Request;
 
         let (stream, mut daemon) = UnixStream::pair().unwrap();
@@ -339,6 +339,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert_eq!(client.device_accounts_history().unwrap(), None);
         drop(client);
         peer.join().unwrap();
     }
