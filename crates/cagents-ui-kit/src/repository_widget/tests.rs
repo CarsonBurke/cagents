@@ -10033,6 +10033,30 @@ fn a_listed_search_counts_the_matches_it_does_not_return() {
     assert_eq!((found.hidden, found.stopped), (extra, None));
 }
 
+/// A search of this computer stops after so many files and folders, however
+/// few folders that took, and says so.
+#[test]
+fn a_search_reports_the_entries_it_stopped_after() {
+    let entries = (0..=MAX_FILE_SEARCH_VISITS)
+        .map(|index| RepositoryFile {
+            path: PathBuf::from(format!("entry-{index}")),
+            ..RepositoryFile::default()
+        })
+        .collect::<Vec<_>>();
+    let found = search_listed_files("missing", &CancellationToken::new(), usize::MAX, |_| {
+        Ok(Some(entries.clone()))
+    })
+    .unwrap();
+    assert_eq!(
+        found,
+        FileMatches {
+            files: Vec::new(),
+            hidden: 0,
+            stopped: Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS)),
+        }
+    );
+}
+
 #[test]
 fn an_unchanged_worktree_is_reported_without_rebuilding_the_file_list() {
     let root = tempdir().unwrap();

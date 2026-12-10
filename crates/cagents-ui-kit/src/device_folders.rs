@@ -77,10 +77,11 @@ pub trait DeviceSession {
     }
 
     /// Files under `root` whose names contain `query`; see
-    /// [`FileMatches`](crate::repository_widget::FileMatches). Links are listed rather than followed, as
-    /// on this computer, so a link back up the tree is not walked again. A
-    /// folder beneath the top that the device cannot read is skipped;
-    /// failing to read the top, or losing the device, fails the search.
+    /// [`FileMatches`](crate::repository_widget::FileMatches). Links are
+    /// listed rather than followed, as on this computer, so a link back up
+    /// the tree is not walked again. A folder beneath the top that the
+    /// device cannot read is skipped; failing to read the top, or losing the
+    /// device, fails the search.
     fn search(
         &mut self,
         root: &Path,

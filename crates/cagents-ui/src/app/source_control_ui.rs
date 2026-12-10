@@ -728,6 +728,31 @@ mod tests {
             searched.file_search,
             crate::sidebar::FileSearch::Ready { ref query, .. } if query == "todo"
         ));
+        // How far a search reached is part of what it found: the same
+        // matches from a search that stopped early are a different panel,
+        // which says so.
+        let stopped = repository_widget::FileMatches {
+            hidden: 2,
+            stopped: Some(repository_widget::SearchStop::Folders(500)),
+            ..files()
+        };
+        let searched_listing = searched.folder_listing().unwrap();
+        let partial = folder_read(
+            searched.key.clone(),
+            Some(searched_listing),
+            "todo".into(),
+            Ok(stopped),
+        )
+        .unwrap()
+        .expect("a search that stopped early builds its own panel");
+        assert!(matches!(
+            partial.file_search,
+            crate::sidebar::FileSearch::Ready {
+                hidden: 2,
+                stopped: Some(repository_widget::SearchStop::Folders(500)),
+                ..
+            }
+        ));
     }
 
     /// An open folder removed while it was open closes rather than failing
