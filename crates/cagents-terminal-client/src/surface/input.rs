@@ -108,10 +108,26 @@ impl Queue {
         let Some(position) = self.reservation(id) else {
             return false;
         };
-        if position + 1 == self.entries.len() {
-            return false;
-        }
-        self.entries.truncate(position + 1);
+        self.discard_dependents(position + 1)
+    }
+
+    fn discard_dependents(&mut self, keep: usize) -> bool {
+        let before = self.entries.len();
+        let mut position = 0;
+        self.entries.retain(|entry| {
+            let preceding = position < keep;
+            position += 1;
+            // A release can belong to a press sent before the failed paste.
+            // The worker pairs it with that press or ignores it.
+            preceding
+                || matches!(
+                    entry.input(),
+                    Some(Input::Key(KeyInput {
+                        action: KeyAction::Release,
+                        ..
+                    }))
+                )
+        });
         self.bytes = self
             .entries
             .iter()
@@ -119,7 +135,7 @@ impl Queue {
             .map(Input::size)
             .sum();
         self.refresh_held_presses();
-        true
+        self.entries.len() != before
     }
 
     fn refresh_held_presses(&mut self) {
@@ -133,7 +149,7 @@ impl Queue {
 
     fn update_held_presses(held: &mut Vec<KeyIdentity>, action: KeyAction, identity: KeyIdentity) {
         match (action, held.iter().position(|press| *press == identity)) {
-            (KeyAction::Press, None) => held.push(identity),
+            (KeyAction::Press | KeyAction::Repeat, None) => held.push(identity),
             (KeyAction::Release, Some(index)) => {
                 held.swap_remove(index);
             }
@@ -150,7 +166,8 @@ impl Queue {
     fn push(&mut self, input: Input) -> Result<(), TerminalSendError> {
         let additional = match &input {
             Input::Key(key) => match (key.action, self.held_presses.contains(&key.into())) {
-                (KeyAction::Press, false) => 2,
+                // The worker can treat a repeat without a press as a new press.
+                (KeyAction::Press | KeyAction::Repeat, false) => 2,
                 (KeyAction::Release, true) => 0,
                 _ => 1,
             },
@@ -230,11 +247,11 @@ impl Queue {
                     }
                 }
                 Err(error) if is_paste => {
-                    self.clear();
-                    return Err(error);
+                    self.discard_dependents(0);
+                    result = Err(error);
                 }
                 Err(error) => {
-                    result = Err(error);
+                    result = result.and(Err(error));
                 }
             }
         }
@@ -406,35 +423,37 @@ mod tests {
 
     #[test]
     fn a_queued_press_keeps_a_slot_for_its_release() {
-        use cagents::terminal::KeyAction::{Press, Release};
+        use KeyAction::{Press, Release, Repeat};
 
-        let mut queue = Queue::default();
-        queue
-            .entries
-            .push_back(Entry::Pending { id: 0, ready: None });
-        for _ in 0..125 {
-            queue.push(Input::Bytes(vec![0])).unwrap();
+        for action in [Press, Repeat] {
+            let mut queue = Queue::default();
+            queue
+                .entries
+                .push_back(Entry::Pending { id: 0, ready: None });
+            for _ in 0..125 {
+                queue.push(Input::Bytes(vec![0])).unwrap();
+            }
+            queue.push(Input::Key(arrow(action))).unwrap();
+            assert_eq!(
+                queue.push(Input::Bytes(vec![1])),
+                Err(TerminalSendError::Full)
+            );
+            queue.push(Input::Key(arrow(Release))).unwrap();
+
+            queue
+                .ready(0, Some(Input::Paste("path".into(), PasteOrigin::Drop)))
+                .unwrap();
+            let mut keys = Vec::new();
+            queue
+                .drain(|input| {
+                    if let Input::Key(key) = input {
+                        keys.push(key.action);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(keys, [action, Release]);
         }
-        queue.push(Input::Key(arrow(Press))).unwrap();
-        assert_eq!(
-            queue.push(Input::Bytes(vec![1])),
-            Err(TerminalSendError::Full)
-        );
-        queue.push(Input::Key(arrow(Release))).unwrap();
-
-        queue
-            .ready(0, Some(Input::Paste("path".into(), PasteOrigin::Drop)))
-            .unwrap();
-        let mut keys = Vec::new();
-        queue
-            .drain(|input| {
-                if let Input::Key(key) = input {
-                    keys.push(key.action);
-                }
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(keys, [Press, Release]);
     }
 
     #[test]
@@ -462,6 +481,68 @@ mod tests {
         assert_eq!(attempts, 1);
         assert!(queue.entries.is_empty());
         assert_eq!(queue.bytes, 0);
+    }
+
+    #[test]
+    fn a_refused_paste_still_sends_key_cleanup_when_the_client_has_room() {
+        let mut queue = Queue::default();
+        queue
+            .entries
+            .push_back(Entry::Pending { id: 0, ready: None });
+        queue.push(Input::Key(arrow(KeyAction::Repeat))).unwrap();
+        queue.push(Input::Key(arrow(KeyAction::Release))).unwrap();
+        queue
+            .ready(0, Some(Input::Paste("path".into(), PasteOrigin::Drop)))
+            .unwrap();
+
+        let mut keys = Vec::new();
+        let result = queue.drain(|input| match input {
+            Input::Paste(..) => Err(TerminalSendError::Full),
+            Input::Key(key) => {
+                keys.push(key.action);
+                Ok(())
+            }
+            _ => panic!("unexpected input"),
+        });
+
+        assert_eq!(result, Err(TerminalSendError::Full));
+        assert_eq!(keys, [KeyAction::Release]);
+    }
+
+    #[test]
+    fn an_oversize_paste_preserves_the_release_for_an_earlier_press() {
+        let mut queue = Queue::default();
+        queue
+            .entries
+            .push_back(Entry::Pending { id: 0, ready: None });
+        queue.push(Input::Key(arrow(KeyAction::Press))).unwrap();
+        queue
+            .entries
+            .push_back(Entry::Pending { id: 1, ready: None });
+        queue.push(Input::Key(arrow(KeyAction::Repeat))).unwrap();
+        queue.push(Input::Key(arrow(KeyAction::Release))).unwrap();
+
+        let size = MAX_INPUT_BYTES + 1;
+        assert_eq!(
+            queue.ready(
+                1,
+                Some(Input::Paste("x".repeat(size), PasteOrigin::Clipboard))
+            ),
+            Err(TerminalSendError::PasteTooLarge(size)),
+        );
+        queue.ready(0, None).unwrap();
+        let mut keys = Vec::new();
+        queue
+            .drain(|input| {
+                let Input::Key(key) = input else {
+                    panic!("expected a key");
+                };
+                keys.push(key.action);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(keys, [KeyAction::Press, KeyAction::Release]);
     }
 
     #[test]
