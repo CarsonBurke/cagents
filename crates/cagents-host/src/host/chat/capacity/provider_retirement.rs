@@ -369,10 +369,14 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             .unwrap()
             .agent(accepted.agent.id)
             .unwrap();
-        let Some(HostedSession::Chat(source)) = agent.session else {
+        let Some(HostedSession::Chat(bound)) = agent.session else {
             panic!("Codex did not start a native chat");
         };
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let (source, handle) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&bound.id];
+            (record.current_session(), record.handle.clone())
+        };
         assert_eq!(handle.confirmed_session_id().as_deref(), Some(thread));
         super::super::require_reproducible_codex_account(&source, &handle).unwrap();
 
@@ -385,13 +389,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             },
             "Codex did not park after confirming its goal was absent",
         );
-        let client = agent_execution::EXECUTION_CLIENT;
-        let ServerResponse::ChatResumePrepared { session } =
-            crate::host::chat::process(&host, client, ClientRequest::ChatPrepareResume { source })
-                .unwrap()
-        else {
-            panic!("Codex did not prepare its stopped conversation");
-        };
+        let client = 17;
         let execution_environment =
             crate::terminal_ipc::ChatExecutionEnvironment(BTreeMap::from([
                 ("CODEX_HOME".into(), alternate.to_str().unwrap().into()),
@@ -400,16 +398,15 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let ServerResponse::ChatAttached { session, .. } = crate::host::chat::process(
             &host,
             client,
-            ClientRequest::ChatStart {
-                session,
-                source: None,
-                terminate_source: false,
+            ClientRequest::ChatResumeDirect {
+                source: source.clone(),
                 execution_environment,
             },
         )
         .unwrap() else {
             panic!("Codex did not reopen its parked conversation");
         };
+        assert_eq!(session.id, source.id);
         let successor = host.lock().unwrap().chats[&session.id].handle.clone();
         agent_execution::tests::eventually(
             || successor.confirmed_session_id().as_deref() == Some(thread),

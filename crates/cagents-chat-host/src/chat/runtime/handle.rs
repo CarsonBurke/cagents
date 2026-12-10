@@ -1155,6 +1155,19 @@ impl Handle {
         Some((state.selected_model.clone(), state.reasoning.clone()))
     }
 
+    pub fn codex_idle_policy(&self) -> Option<super::super::protocol::codex::IdleResumePolicy> {
+        let Owner::Local(local) = &self.0 else {
+            return None;
+        };
+        local
+            .0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .codex_idle
+            .clone()
+    }
+
     pub fn antigravity_startup_policy(
         &self,
     ) -> Option<super::super::protocol::acp::antigravity::StartupPermissionPolicy> {

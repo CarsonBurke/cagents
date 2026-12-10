@@ -2754,6 +2754,7 @@ fn start_publishing(
     let login_resume = direct_resume.is_some_and(|(_, resume, _)| resume.login_refusal);
     let parked_resume =
         direct_resume.is_some_and(|(_, resume, _)| resume.parked_settings.is_some());
+    let parked_codex_direct = parked_resume && session.launch.provider == Provider::Codex;
     let replacing_login =
         direct_resume.and_then(|(owner, resume, _)| resume.login_refusal.then_some(owner));
     if let Some((original, _, _)) = direct_resume {
@@ -3147,7 +3148,7 @@ fn start_publishing(
     let mut resume_launch = None;
     let mut resume_environment = None;
     if let Some((original, resume, _)) = direct_resume
-        && (resume.permission_mode.is_some() || resume.login_refusal)
+        && (resume.permission_mode.is_some() || resume.login_refusal || parked_resume)
     {
         let mut launch = recorded_process_launch.clone();
         if let Some(mode) = &resume.permission_mode
@@ -3157,7 +3158,9 @@ fn start_publishing(
                 "The stopped conversation's permission mode cannot be restored.",
             ));
         }
-        if let Some(settings) = &resume.parked_settings {
+        if let Some(settings) = &resume.parked_settings
+            && session.launch.provider == Provider::Antigravity
+        {
             if let Some(model) = &settings.model {
                 launch.recipe.arguments.push(format!("--model={model}"));
             }
@@ -3303,7 +3306,7 @@ fn start_publishing(
         }
         _ => None,
     };
-    if reconnect.is_some() && owned_socket.is_none() {
+    if (reconnect.is_some() || parked_codex_direct) && owned_socket.is_none() {
         return Err(retryable_unavailable(
             "The agent's Codex listener is still serving or cannot be restarted",
         ));
@@ -3996,6 +3999,9 @@ fn start_publishing(
                     })
                     .and_then(|()| confirm_reopened_conversation(host, &handle, &session))
                     .and_then(|()| {
+                        if parked_codex_direct {
+                            require_codex_idle_policy(&original.handle, &handle)?;
+                        }
                         if (resume.login_refusal || resume.parked_settings.is_some())
                             && let Some(mode) = &resume.permission_mode
                             && handle.permission_mode().as_ref() != Some(mode)
@@ -4006,6 +4012,9 @@ fn start_publishing(
                         }
                         Ok(())
                     })
+            } else if let Some(original) = &parked_codex {
+                confirm_reopened_conversation(host, &handle, &session)
+                    .and_then(|()| require_codex_idle_policy(original, &handle))
             } else if lost_daemon_reopen {
                 // Publish neither the replacement nor its prior descriptor
                 // until the provider has answered for the exact conversation.
@@ -5393,7 +5402,10 @@ pub(in crate::host) fn resume_direct(
         let resume = state
             .direct_chat_resumes
             .get(&source.id)
-            .filter(|resume| resume.source == source && resume.execution == execution)
+            .filter(|resume| {
+                direct_resume_source_matches(&resume.source, &source)
+                    && resume.execution == execution
+            })
             .cloned()
             .or_else(|| stopped_login::candidate(&state, &source))
             .or_else(|| parked_direct_resume(&state, &source))
@@ -5518,11 +5530,36 @@ fn confirm_reopened_conversation(
     }
 }
 
+fn require_codex_idle_policy(original: &Handle, successor: &Handle) -> Result<(), ProtocolError> {
+    if original
+        .codex_idle_policy()
+        .is_some_and(|policy| successor.codex_idle_policy().as_ref() == Some(&policy))
+    {
+        Ok(())
+    } else {
+        Err(retryable_unavailable(
+            "The reopened Codex conversation did not confirm its original permissions and service tier. The draft is kept.",
+        ))
+    }
+}
+
+fn direct_resume_source_matches(expected: &Session, source: &Session) -> bool {
+    if expected.launch.provider != Provider::Codex || !source.has_valid_native_continuity() {
+        return expected == source;
+    }
+    // The completed holder no longer claims live continuity. A pane can
+    // still name the durable attachment it received while the holder ran.
+    let mut source = source.clone();
+    source
+        .native_continuity
+        .clone_from(&expected.native_continuity);
+    expected == &source
+}
+
 fn parked_direct_resume(state: &HostState, source: &Session) -> Option<DirectResume> {
     let record = state.chats.get(&source.id)?;
-    if source.launch.provider != Provider::Antigravity
-        || source.proof.as_ref() != Some(state.proof())
-        || record.current_session() != *source
+    if source.proof.as_ref() != Some(state.proof())
+        || !direct_resume_source_matches(&record.current_session(), source)
         || source.launch.session_id.is_none()
         || source.terminal.is_some()
         || record.paired_terminal.is_some()
@@ -5533,12 +5570,28 @@ fn parked_direct_resume(state: &HostState, source: &Session) -> Option<DirectRes
     {
         return None;
     }
-    let policy = record.handle.stopped_antigravity_policy()?;
+    let permission_mode = match source.launch.provider {
+        Provider::Antigravity => Some(
+            record
+                .handle
+                .stopped_antigravity_policy()?
+                .mode()
+                .to_owned(),
+        ),
+        Provider::Codex
+            if cfg!(target_os = "linux")
+                && source.owns_codex_listener()
+                && record.handle.codex_idle_policy().is_some() =>
+        {
+            None
+        }
+        _ => return None,
+    };
     let (model, reasoning) = record.handle.local_model_settings()?;
     Some(DirectResume {
         source: source.clone(),
         execution: ResumeExecution::Stopped(record.execution_instance),
-        permission_mode: Some(policy.mode().to_owned()),
+        permission_mode,
         login_refusal: false,
         parked_settings: Some(ParkedSettings { model, reasoning }),
     })
@@ -6984,13 +7037,28 @@ fn process_inner(
         ClientRequest::ChatResumeDirect {
             source,
             execution_environment,
-        } => resume_direct(
-            host,
-            client,
-            source,
-            execution_environment,
-            (client != super::agent_execution::EXECUTION_CLIENT).then_some(&Origin::User),
-        ),
+        } => {
+            // A window and the next managed prompt can target the same
+            // parked Codex actor. The managed path already takes this gate.
+            let start = if source.launch.provider == Provider::Codex
+                && client != super::agent_execution::EXECUTION_CLIENT
+            {
+                codex_reconnect::binding(host, source.id)?
+                    .map(|(_, agent)| super::agent_execution::start_gate(host, agent.id))
+            } else {
+                None
+            };
+            let _start = start
+                .as_ref()
+                .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
+            resume_direct(
+                host,
+                client,
+                source,
+                execution_environment,
+                (client != super::agent_execution::EXECUTION_CLIENT).then_some(&Origin::User),
+            )
+        }
         ClientRequest::ChatPreview { session, source } => preview(host, session, source),
         ClientRequest::ChatCandidates { session, source } => candidates(host, session, source),
         ClientRequest::ChatStartSelected {
