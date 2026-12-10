@@ -610,9 +610,9 @@ impl WindowProtections {
         let protection = protect(directory)?;
         if let Some(protection) = protection {
             self.resolved
-                .insert(directory.to_owned(), protection.directory.clone());
+                .insert(directory.to_owned(), protection.directory().to_owned());
             self.directories
-                .insert(protection.directory.clone(), protection);
+                .insert(protection.directory().to_owned(), protection);
         }
         Ok(())
     }
@@ -1725,7 +1725,7 @@ mod tests {
         let runtime = fixture_directory();
         let directory = fixture_directory();
         let guard = acquire(runtime.path(), directory.path(), false).unwrap();
-        let path = guard.directory.clone();
+        let path = guard.directory().to_owned();
         let marker = runtime.path().join("ready");
         let mut window = WindowProtections {
             directories: [(path.clone(), guard)].into(),
