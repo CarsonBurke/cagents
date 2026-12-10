@@ -1521,6 +1521,7 @@ dependencies = [
 name = "cagents-iced-contracts"
 version = "0.1.0"
 dependencies = [
+ "accesskit_atspi_common",
  "calloop",
  "calloop-wayland-source",
  "futures",

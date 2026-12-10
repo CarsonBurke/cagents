@@ -20,6 +20,7 @@ iced_futures = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+accesskit_atspi_common = { git = "https://github.com/wash2/accesskit", tag = "cosmic-0.14" }
 calloop = "0.14.3"
 calloop-wayland-source = "0.4.1"
 rustix = { version = "1", features = ["event", "net"] }

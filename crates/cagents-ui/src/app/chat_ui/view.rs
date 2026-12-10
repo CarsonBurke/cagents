@@ -1,5 +1,6 @@
 use super::coordination::Coordinated;
 use super::*;
+use iced_accessibility::accesskit::Live;
 
 mod schedule;
 pub(super) use schedule::{ScheduleStop, stop_prompt};
@@ -8557,6 +8558,7 @@ impl Runtime {
             [
                 crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
                 design::caption(note)
+                    .live(if dismiss { Live::Polite } else { Live::Off })
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .wrapping(iced::widget::text::Wrapping::Word)
                     .width(Length::Fill)
@@ -9109,11 +9111,13 @@ impl Runtime {
                     design::accent_color,
                 ),
                 design::caption(waiting)
+                    .live(Live::Polite)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ],
             LocalStatus::Sent => vec![
                 design::caption("Sent")
+                    .live(Live::Polite)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ],
@@ -9123,6 +9127,7 @@ impl Runtime {
                     widget::row::with_children(vec![
                         crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
                         design::caption(UNCONFIRMED_LABEL)
+                            .live(Live::Polite)
                             .class(cosmic::theme::Text::Custom(design::warning_text))
                             .into(),
                     ])
@@ -9972,6 +9977,12 @@ pub(super) fn request_view<'a>(
     } else {
         question_and_context(&request.description)
     };
+    // Announce pending requests where they arrive, even if the controls are
+    // temporarily disabled. Opening the permissions view shows them again.
+    let live = match surface {
+        RequestSurface::Transcript => Live::Polite,
+        RequestSurface::Permissions => Live::Off,
+    };
     let mut rows: Vec<Element<'a, Message>> = vec![
         widget::row::with_children(vec![
             // The same mark the status line and the sidebar show while the
@@ -9983,6 +9994,7 @@ pub(super) fn request_view<'a>(
                 design::ROW_ICON_SIZE,
             ),
             design::heading(request.title.as_str())
+                .live(live)
                 .width(Length::Fill)
                 .into(),
         ])
