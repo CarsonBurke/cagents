@@ -28,7 +28,7 @@ use cosmic::iced::advanced::{
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, clipboard::dnd::DndAction, mouse};
 use cosmic::{Element, Renderer, Theme, widget};
 
-const URI_LIST: &str = "text/uri-list";
+pub const URI_LIST: &str = "text/uri-list";
 
 /// The drag formats a pane that inserts text accepts, most preferred first.
 ///

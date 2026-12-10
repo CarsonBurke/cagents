@@ -816,6 +816,40 @@ mod tests {
     }
 
     #[test]
+    fn device_terminal_file_frames_match_the_recording() {
+        use crate::device_service::file_upload::{StagedFile, TerminalFilePart};
+
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let response = StagedFile {
+            received: 1,
+            path: Some("/uploads/note.txt".into()),
+        };
+        assert_eq!(
+            recorded_exchange(
+                include_str!(
+                    "../../../tests/fixtures/wire-formats/capabilities/device.terminal_file.part.v1.json"
+                ),
+                &proof,
+                TerminalFilePart {
+                    upload: uuid::Uuid::nil(),
+                    name: "note.txt".into(),
+                    total: 1,
+                    sha256: "559aead08264d5795d3909718cdd05abd49572e84fe55590eef31a88a08fdffd"
+                        .into(),
+                    offset: 0,
+                    bytes: b"A".to_vec(),
+                },
+                response.clone(),
+            ),
+            response
+        );
+    }
+
+    #[test]
     fn device_editor_frames_match_the_recording() {
         use crate::device_service::editor::{Reply, Request, Saved};
 

@@ -296,6 +296,36 @@ fn dispatch(
             })?;
             reply::<Request>(frame, proof, saved, Vec::new())
         }
+        Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
+            use device_service::file_upload::TerminalFilePart;
+            let part = payload::<TerminalFilePart>(frame)?;
+            // Uploads use the same User and lifecycle admission as the
+            // original file-staging request. Admission only needs its kind.
+            let baseline = ClientRequest::DeviceOperation {
+                operation: device_service::Operation::StageFilePart(
+                    device_service::file_upload::FilePart {
+                        upload: part.upload,
+                        name: String::new(),
+                        provider: crate::agent::Provider::Codex,
+                        total: 0,
+                        sha256: String::new(),
+                        offset: 0,
+                        bytes: Vec::new(),
+                    },
+                ),
+            };
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
+            super::super::account_lifecycle::admit(host, &baseline)?;
+            super::super::worktree_removal::admit(host, &baseline)?;
+            let staged = device_service::file_upload::receive_terminal(client_id, part).map_err(
+                |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false),
+            )?;
+            reply::<TerminalFilePart>(frame, proof, staged, Vec::new())
+        }
         Some(device_service::stored_image::Request::CAPABILITY) => {
             use device_service::stored_image::Request;
             let request = frame.decode_payload::<Request>().map_err(|_| {
