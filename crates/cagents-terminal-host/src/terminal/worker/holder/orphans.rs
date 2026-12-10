@@ -25,7 +25,6 @@ const ANY_EXIT_SIGNAL: libc::c_int = 0;
 
 pub(super) struct Orphans {
     events: ChildEvents,
-    adopted: bool,
 }
 
 impl Orphans {
@@ -36,28 +35,26 @@ impl Orphans {
     pub(super) fn watch() -> io::Result<Self> {
         Ok(Self {
             events: ChildEvents::new()?,
-            adopted: false,
         })
     }
 
-    /// Becomes the subreaper of whatever this holder starts next. Call it
-    /// before starting the root, so the kernel marks the root and all its
-    /// descendants as having one.
-    pub(super) fn adopt(&mut self) {
-        match crate::process::become_subreaper() {
-            Ok(()) => self.adopted = true,
-            #[cfg(target_os = "linux")]
-            Err(error) => {
-                tracing::warn!(%error, "terminal holder cannot adopt its terminal's orphans");
-            }
-            #[cfg(target_os = "macos")]
-            Err(_) => {}
-        }
+    /// After reaping the root, only ECHILD proves its whole family is gone.
+    /// Every surviving branch still has a live child of this subreaper at
+    /// its head, regardless of session changes or intervening forks.
+    #[cfg(target_os = "linux")]
+    pub(super) fn reap_to_empty() -> bool {
+        reap_children(libc::WNOHANG)
     }
 
-    /// Whether this holder is its root's subreaper.
-    pub(super) fn adopted(&self) -> bool {
-        self.adopted
+    /// A failed anonymous launch has no recovery endpoint. Keep waiting for
+    /// its family after closing the master, including the root if still alive.
+    #[cfg(target_os = "linux")]
+    pub(super) fn wait_until_empty() {
+        // waitpid can only report exit, EINTR or ECHILD here. On any other
+        // error, keep this owner alive and retry without spinning.
+        while !reap_children(0) {
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// Readable once a child may have exited.
@@ -101,6 +98,24 @@ impl Orphans {
             } == -1
                 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
             {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_children(options: libc::c_int) -> bool {
+    loop {
+        // SAFETY: this dedicated holder is the sole waiter. The root status
+        // was already collected, or its failed launch can no longer use it.
+        match unsafe { libc::waitpid(-1, std::ptr::null_mut(), options | ANY_EXIT_SIGNAL) } {
+            0 => return false,
+            -1 => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return error.raw_os_error() == Some(libc::ECHILD);
+                }
+            }
+            _ => {}
         }
     }
 }

@@ -1,6 +1,6 @@
+use super::CommandBuilder;
 use crate::model::agent_recovery::reports::{MAX_REPORT_BYTES, Report, SOCKET_ENV, TOKEN_ENV};
 use crossbeam_channel::Sender;
-use portable_pty::CommandBuilder;
 use serde::{Deserialize, Serialize};
 use std::{
     fmt, fs, io,

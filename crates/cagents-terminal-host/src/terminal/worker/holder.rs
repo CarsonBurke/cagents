@@ -23,14 +23,16 @@
 //! ignored by a holder that predates it, and descriptors travel as
 //! `SCM_RIGHTS` on a message's first byte.
 
+mod launch;
 mod orphans;
+pub(super) use launch::CommandBuilder;
 mod watch;
 use orphans::Orphans;
 use watch::Watch;
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
@@ -48,7 +50,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossbeam_channel::{Receiver, Sender};
-use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
+use portable_pty::{ExitStatus, PtySize};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{
@@ -115,9 +117,16 @@ enum Request {
         #[serde(default)]
         launch_directory: Option<crate::agent_execution::DirectoryIdentity>,
     },
+    Publish {
+        residence: Option<PublishedResidence>,
+    },
     /// The daemon no longer needs the terminal. The holder exits, closing its
     /// master; any process still on the terminal is hung up.
     Release,
+    /// A fresh launch failed before its worker could take custody.
+    /// Release only if the holder has independently confirmed an empty family.
+    #[cfg(target_os = "linux")]
+    ReleaseFailedStart,
     /// Sent only after checked family termination or a drained completed PTY.
     ReleaseProved,
     /// Final bounded emulator image, retained only after the root exits.
@@ -161,6 +170,9 @@ enum Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Report {
+    Prepared {
+        pid: libc::pid_t,
+    },
     ScreenCached,
     AdoptionCommitted,
     /// Protocol 5 carries PTY master, root pin, and original launch directory.
@@ -482,11 +494,32 @@ pub(super) fn spawn_reserved(
         .map_err(|error| error.to_string())?;
     holder.registered = recovery.is_some();
 
+    #[cfg(test)]
+    let command_for_test_stalls = command
+        .get_env("CAGENTS_TEST_STALL_TERMINAL_PREPARATION")
+        .is_some();
     let command = postcard::to_stdvec(&command)
         .map(|command| STANDARD.encode(command))
         .map_err(|error| format!("encode terminal command: {error}"))?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    let started = crate::descriptor_frame::send_json_with_fds_until(
+    #[cfg(test)]
+    let timeout = if command_for_test_stalls {
+        Duration::from_secs(5)
+    } else {
+        START_TIMEOUT
+    };
+    #[cfg(not(test))]
+    let timeout = START_TIMEOUT;
+    let deadline = Instant::now() + timeout;
+    let receive_start = |control: &UnixStream| {
+        crate::descriptor_frame::receive_json_with_fds_until::<Report>(
+            control,
+            deadline,
+            MAX_FRAME as usize,
+            MAX_DESCRIPTORS,
+            crate::descriptor_frame::FrameByteOrder::LittleEndian,
+        )
+    };
+    let prepared = crate::descriptor_frame::send_json_with_fds_until(
         &holder.control,
         &Request::Spawn {
             command,
@@ -501,17 +534,78 @@ pub(super) fn spawn_reserved(
         3,
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     )
-    .and_then(|()| {
-        crate::descriptor_frame::receive_json_with_fds_until::<Report>(
-            &holder.control,
-            deadline,
-            MAX_FRAME as usize,
-            MAX_DESCRIPTORS,
-            crate::descriptor_frame::FrameByteOrder::LittleEndian,
-        )
-    })
-    .map_err(|error| format!("start terminal holder: {error}"))?;
-    let (report, mut descriptors) = started;
+    .and_then(|()| receive_start(&holder.control));
+    let pid = match prepared {
+        Ok((Report::Prepared { pid }, descriptors)) if descriptors.is_empty() => pid,
+        Ok((Report::Failed(message), _)) => return Err(message),
+        outcome => {
+            return Err(outcome.err().map_or_else(
+                || "terminal holder answered out of turn".into(),
+                |error| format!("start terminal holder: {error}"),
+            ));
+        }
+    };
+    let mut residence = match registered_id
+        .map(|id| {
+            #[cfg(test)]
+            let directory = match fixture_runtime {
+                Some(runtime) => runtime
+                    .join(crate::instance::runtime_subdirectory())
+                    .join("holders"),
+                None => registry::directory()?,
+            };
+            #[cfg(not(test))]
+            let directory = registry::directory()?;
+            Residence::create(directory, id, owner.clone(), pid)
+        })
+        .transpose()
+    {
+        Ok(residence) => residence,
+        Err(error) => {
+            return Err(format!("register terminal holder: {error}"));
+        }
+    };
+
+    // The daemon owns the exclusive registration up to this grant.
+    let published = Request::Publish {
+        residence: residence.as_ref().map(Residence::publication),
+    };
+    let listener = residence
+        .as_ref()
+        .map(|residence| residence.listener.as_fd());
+    if let Err(error) = crate::descriptor_frame::send_json_with_fds_until(
+        &holder.control,
+        &published,
+        listener.as_slice(),
+        deadline,
+        MAX_FRAME as usize,
+        1,
+        crate::descriptor_frame::FrameByteOrder::LittleEndian,
+    ) {
+        return Err(format!("publish terminal holder: {error}"));
+    }
+    // The descriptor frame carries no authority to run. A successful
+    // one-byte write commits the handoff even if the deadline elapses just
+    // after the kernel delivers the byte.
+    let grant = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(io::ErrorKind::TimedOut.into())
+        .and_then(|remaining| {
+            crate::descriptor::set_write_timeout_or_hangup(&holder.control, Some(remaining))
+        })
+        .and_then(|()| (&holder.control).write_all(b"G"));
+    if let Err(error) = grant {
+        return Err(format!("grant terminal holder startup: {error}"));
+    }
+    holder.awaiting_grant = false;
+    if let Some(mut residence) = residence.take() {
+        residence.retire_on_drop = false;
+        holder.record = Some(residence.record.clone());
+        holder.fresh_start_pending = true;
+    }
+    let (report, mut descriptors) = receive_start(&holder.control)
+        .map_err(|error| format!("start terminal holder: {error}"))?;
     let (pid, launch_directory, root_started, adopts_orphans, report_token) = match report {
         Report::Started {
             protocol,
@@ -532,27 +626,21 @@ pub(super) fn spawn_reserved(
                 "terminal holder speaks protocol {protocol}, expected {PROTOCOL}"
             ));
         }
-        Report::Failed(message) => return Err(message),
+        Report::Failed(message) => {
+            // The holder refused startup without a registered terminal.
+            holder.finish_fresh_start();
+            return Err(message);
+        }
         _ => return Err("terminal holder answered out of turn".into()),
     };
     crate::daemon::process_scope::warn_if_shared(owner.pid as u32, pid as u32);
     holder.protocol = PROTOCOL;
-    if let Some(id) = registered_id {
-        #[cfg(test)]
-        let directory = match fixture_runtime {
-            Some(runtime) => runtime
-                .join(crate::instance::runtime_subdirectory())
-                .join("holders"),
-            None => registry::directory()?,
-        };
-        #[cfg(not(test))]
-        let directory = registry::directory()?;
-        let record = registry::evidence(&registry::socket(&directory, id))?
-            .ok_or("New terminal holder has no discovery evidence")?;
-        if record.holder != owner || record.root.pid != pid {
-            return Err("New terminal holder evidence does not match its exact child".into());
-        }
-        holder.record = Some(record);
+    if holder
+        .record
+        .as_ref()
+        .is_some_and(|record| record.root.pid != pid)
+    {
+        return Err("New terminal holder evidence does not match its prepared root".into());
     }
     if expected_directory.is_some() && launch_directory != expected_directory {
         return Err("Terminal holder acknowledged a different launch directory".into());
@@ -1113,6 +1201,8 @@ pub(super) struct Holder {
     acknowledged: Option<Receiver<Result<Acknowledgement, String>>>,
     detached: bool,
     recoverable_shutdown: bool,
+    awaiting_grant: bool,
+    fresh_start_pending: bool,
     adoption_pending: bool,
     registered: bool,
     screen_lost: bool,
@@ -1150,6 +1240,132 @@ impl Holder {
     }
     pub(super) fn prove_cleanup(&mut self) {
         self.cleanup_proved = true;
+    }
+
+    fn cancel_preparation(&mut self) {
+        // With no grant, closing control cancels the parked root. Let a
+        // responsive holder clean up its private files before sending SIGKILL.
+        self.leave_for_successor();
+        let Some(mut process) = self.process.take() else {
+            return;
+        };
+        let wait = |child: &mut Child| {
+            if let Some(pin) = &self.pin {
+                let _ = pin.process().wait_for_exit(RELEASE_GRACE);
+            }
+            matches!(child.try_wait(), Ok(Some(_)))
+        };
+        if wait(&mut process.child) {
+            return;
+        }
+        let _ = process.child.kill();
+        if wait(&mut process.child) {
+            return;
+        }
+        let pid = process.child.id();
+        tracing::warn!(
+            pid,
+            "cancelled unpublished terminal holder is still unreaped after the release grace period"
+        );
+        let Some(pin) = self.take_child_pin() else {
+            reap_cancelled_holder(process.child, process.reservation);
+            return;
+        };
+        if let Err((error, child, _, reservation)) = process
+            .reservation
+            .retain_cancelled_before_grant(process.child, pin)
+        {
+            tracing::warn!(pid, %error, "could not transfer the cancelled holder's pending wait");
+            reap_cancelled_holder(child, reservation);
+        }
+    }
+
+    pub(super) fn finish_fresh_start(&mut self) {
+        self.fresh_start_pending = false;
+    }
+
+    pub(super) fn abort_fresh_start(
+        &mut self,
+        child: &HeldChild,
+        identity: Option<&super::RootIdentity>,
+        budget: super::ShutdownBudget,
+    ) {
+        let deadline = Instant::now() + budget.deadline;
+        let stop_family = || -> Result<(), String> {
+            let mut family = super::FrozenFamily::capture(
+                identity.ok_or("Terminal root identity unavailable")?,
+                deadline,
+            )?;
+            family.kill(deadline)?;
+            if !family.wait_until(deadline)? {
+                return Err("Terminal process cleanup remains unconfirmed".into());
+            }
+            Ok(())
+        };
+        let stopped = stop_family();
+        #[cfg(target_os = "linux")]
+        let cleanup = {
+            // Capture is best effort. It can race the exact root's reap, and
+            // an empty session cannot prove its detached jobs are gone.
+            if let Err(error) = stopped
+                && !matches!(child.pin.reaped(), Ok(true))
+            {
+                tracing::debug!(%error, "could not stop the failed terminal startup family");
+            }
+            self.release_failed_start()
+        };
+        #[cfg(target_os = "macos")]
+        let cleanup = {
+            // Darwin has no subreaper. Use the pinned family while the root
+            // lives and the session census after reap. A process that leaves
+            // the session and is reparented before observation can escape it.
+            stopped
+                .or_else(|error| match child.pin.reaped() {
+                    Ok(true) => Ok(()),
+                    _ => Err(error),
+                })
+                .and_then(|()| super::confirm_exited_family(child, deadline))
+        };
+        match cleanup {
+            Ok(()) => self.finish_fresh_start(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    registered = self.registered,
+                    "terminal startup cleanup remains unconfirmed"
+                );
+                if self.registered {
+                    self.leave_after_unconfirmed_shutdown();
+                } else {
+                    #[cfg(target_os = "linux")]
+                    self.leave_for_successor();
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn release_failed_start(&self) -> Result<(), String> {
+        // The holder is the sole waiter for the root and its adopted jobs.
+        let deadline = Instant::now() + RELEASE_GRACE;
+        crate::descriptor_frame::send_json_with_fds_until(
+            &self.control,
+            &Request::ReleaseFailedStart,
+            &[],
+            deadline,
+            MAX_FRAME as usize,
+            0,
+            crate::descriptor_frame::FrameByteOrder::LittleEndian,
+        )
+        .map_err(|error| format!("request failed-start release: {error}"))?;
+        if self
+            .pin
+            .as_ref()
+            .is_some_and(|pin| pin.process().wait_for_exit_until(deadline).unwrap_or(false))
+        {
+            return Ok(());
+        }
+        Err("Terminal holder did not confirm failed-start release".into())
     }
 
     /// Only a checked close of the exact original family authorizes discarding
@@ -1236,6 +1452,7 @@ impl Holder {
     fn new(control: UnixStream, process: Option<OriginalChild>) -> Self {
         Self {
             control,
+            awaiting_grant: process.is_some(),
             process,
             pin: None,
             protocol: 0,
@@ -1244,6 +1461,7 @@ impl Holder {
             acknowledged: None,
             detached: false,
             recoverable_shutdown: false,
+            fresh_start_pending: false,
             adoption_pending: false,
             registered: false,
             screen_lost: false,
@@ -1309,7 +1527,13 @@ impl Holder {
 
 impl Drop for Holder {
     fn drop(&mut self) {
-        if self.adoption_pending {
+        if self.awaiting_grant {
+            self.cancel_preparation();
+            return;
+        }
+        if self.fresh_start_pending && !self.detached {
+            self.leave_after_unconfirmed_shutdown();
+        } else if self.adoption_pending {
             // A failed emulator/reader setup must leave the original process
             // adoptable. It never acquired authority to close that session.
             self.detached = true;
@@ -1522,13 +1746,20 @@ extern "C" fn serve_if_requested() {
         return;
     };
     let mut arguments = command_line.iter().map(Vec::as_slice).skip(1);
-    if arguments.next() != Some(ARGUMENT.as_bytes()) {
+    let role = arguments.next();
+    if role != Some(ARGUMENT.as_bytes()) && role != Some(launch::ARGUMENT.as_bytes()) {
         return;
     }
     let control = arguments
         .next()
         .and_then(|fd| std::str::from_utf8(fd).ok()?.parse::<RawFd>().ok())
         .filter(|&fd| fd > libc::STDERR_FILENO);
+    if role == Some(launch::ARGUMENT.as_bytes()) {
+        match control {
+            Some(fd) => launch::exec_if_requested(fd),
+            None => std::process::exit(2),
+        }
+    }
     std::process::exit(match control {
         // SAFETY: the daemon passed exactly this descriptor, and nothing else
         // in this process has claimed it this early.
@@ -1537,19 +1768,31 @@ extern "C" fn serve_if_requested() {
     });
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+struct PublishedResidence {
+    directory: std::ffi::OsString,
+    record: Record,
+    socket_device: u64,
+    socket_inode: u64,
+}
+
 struct Residence {
     directory: PathBuf,
     listener: UnixListener,
     record: Record,
     socket_device: u64,
     socket_inode: u64,
+    retire_on_drop: bool,
 }
 
 impl Residence {
-    fn create(recovery: &Recovery, pid: i32) -> Result<Self, String> {
+    fn create(
+        directory: PathBuf,
+        terminal: crate::model::TerminalId,
+        holder: registry::Process,
+        pid: libc::pid_t,
+    ) -> Result<Self, String> {
         let boot = crate::daemon::read_boot_id().map_err(|error| error.to_string())?;
-        recovery.validate(&boot, recovery.source.id)?;
-        let directory = registry::directory()?;
         crate::secure_file::prepare_private_directory(&directory)
             .map_err(|error| error.to_string())?;
         let record = Record {
@@ -1560,26 +1803,72 @@ impl Residence {
             kind: crate::daemon::holder_registry::Kind::Terminal,
             application: crate::instance::APPLICATION_ID.into(),
             boot,
-            terminal: recovery.source.id,
-            holder: registry::Process::read(std::process::id() as i32)
-                .map_err(|error| error.to_string())?,
+            terminal,
+            holder,
             root: registry::Process::read(pid).map_err(|error| error.to_string())?,
         };
         let socket = registry::socket(&directory, record.terminal);
-        let listener =
-            crate::daemon::holder_registry::bind(&socket).map_err(|error| error.to_string())?;
-        let metadata = std::fs::symlink_metadata(&socket).map_err(|error| error.to_string())?;
+        // Recovery can retire this ID if the daemon exits between the
+        // registration steps. A bare socket has no such ownership evidence.
         if let Err(error) = record.create(&directory) {
-            let _ = std::fs::remove_file(socket);
-            return Err(error.to_string());
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error.to_string());
+            }
+            // A daemon can exit after writing the record and before the
+            // holder receives it. Retry may retire that exact dead owner.
+            let Some(previous) = registry::evidence(&socket)?.filter(|previous| {
+                [&previous.holder, &previous.root]
+                    .into_iter()
+                    .all(|process| match registry::Process::read(process.pid) {
+                        Ok(current) => current != *process,
+                        Err(error) => error.kind() == io::ErrorKind::NotFound,
+                    })
+            }) else {
+                return Err("A terminal holder already owns this endpoint".into());
+            };
+            previous.remove(&directory);
+            record
+                .create(&directory)
+                .map_err(|error| error.to_string())?;
         }
+        let prepared = crate::daemon::holder_registry::with_socket_address(&socket, |path| {
+            use socket2::{Domain, SockAddr, Socket, Type};
+            let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+            socket.bind(&SockAddr::unix(path)?)?;
+            Ok(OwnedFd::from(socket))
+        });
+        let listener = match prepared {
+            Ok(socket) => UnixListener::from(socket),
+            Err(error) => {
+                let _ = record.remove_record(&directory);
+                return Err(error.to_string());
+            }
+        };
+        let metadata = match std::fs::symlink_metadata(&socket) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = std::fs::remove_file(&socket);
+                let _ = record.remove_record(&directory);
+                return Err(error.to_string());
+            }
+        };
         Ok(Self {
             directory,
             listener,
             record,
             socket_device: metadata.dev(),
             socket_inode: metadata.ino(),
+            retire_on_drop: true,
         })
+    }
+
+    fn publication(&self) -> PublishedResidence {
+        PublishedResidence {
+            directory: self.directory.clone().into_os_string(),
+            record: self.record.clone(),
+            socket_device: self.socket_device,
+            socket_inode: self.socket_inode,
+        }
     }
 
     fn retire(&self) -> io::Result<()> {
@@ -1603,7 +1892,9 @@ impl Residence {
 
 impl Drop for Residence {
     fn drop(&mut self) {
-        let _ = self.retire();
+        if self.retire_on_drop {
+            let _ = self.retire();
+        }
     }
 }
 
@@ -1653,7 +1944,7 @@ impl PtyRoot {
     }
 
     fn adopts_orphans(&self) -> bool {
-        self.orphans.as_ref().is_some_and(Orphans::adopted)
+        self.orphans.is_some()
     }
 }
 
@@ -1673,20 +1964,17 @@ fn serve(control: UnixStream) -> i32 {
     crate::process::set_name(PROCESS_NAME);
     // Before any thread starts, so every thread leaves child exits to it.
     // Darwin has no subreaper, so a holder there adopts nothing to reap.
-    #[cfg(target_os = "linux")]
-    let mut orphans = match Orphans::watch() {
-        Ok(orphans) => Some(orphans),
-        Err(error) => {
-            tracing::warn!(%error, "terminal holder cannot watch for exited children");
-            None
-        }
-    };
-    #[cfg(target_os = "macos")]
-    let mut orphans: Option<Orphans> = None;
     let fail = |message: String| {
         let _ = send(&control, &Report::Failed(message), &[]);
         1
     };
+    #[cfg(target_os = "linux")]
+    let orphans = match Orphans::watch() {
+        Ok(orphans) => Some(orphans),
+        Err(error) => return fail(format!("watch for terminal holder child exits: {error}")),
+    };
+    #[cfg(target_os = "macos")]
+    let orphans: Option<Orphans> = None;
     let (command, size, mut recovery, isolate_codex_tmp, approved_directory, mut descriptors) =
         match receive::<Request>(&control) {
             Ok(Some((
@@ -1763,13 +2051,10 @@ fn serve(control: UnixStream) -> i32 {
         return fail(format!("Cannot isolate hosted terminal: {error}"));
     }
     // Before the root starts, so all its descendants have this subreaper.
-    if let Some(orphans) = &mut orphans {
-        orphans.adopt();
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::process::become_subreaper() {
+        return fail(format!("adopt terminal holder descendants: {error}"));
     }
-    let pair = match native_pty_system().openpty(size) {
-        Ok(pair) => pair,
-        Err(error) => return fail(format!("open PTY: {error:#}")),
-    };
     if let Err(error) = enter_launch_directory(&mut command, &launch_directory) {
         return fail(error);
     }
@@ -1810,51 +2095,106 @@ fn serve(control: UnixStream) -> i32 {
     } else {
         None
     };
-    let child = match pair.slave.spawn_command(command) {
-        Ok(child) => child,
-        Err(error) => return fail(format!("spawn {program}: {error:#}")),
+    #[cfg(test)]
+    let stall = command
+        .get_env("CAGENTS_TEST_STALL_TERMINAL_PREPARATION")
+        .map(PathBuf::from);
+    let (parked, mut child, master_owner) = match launch::ParkedRoot::prepare(command, size) {
+        Ok(root) => root,
+        Err(error) => return fail(format!("spawn {program}: {error}")),
+    };
+    let pid = child.id() as libc::pid_t;
+    #[cfg(test)]
+    if let Some(path) = stall {
+        let temporary = path.with_extension("tmp");
+        std::fs::write(&temporary, format!("{} {pid}", std::process::id())).unwrap();
+        std::fs::rename(temporary, path).unwrap();
+        // SAFETY: stop only this dedicated test holder.
+        unsafe { libc::raise(libc::SIGSTOP) };
+    }
+
+    // Dropping the gate before start leaves the stage with no recipe to exec.
+    let cancel = |parked, mut child: Child| {
+        drop(parked);
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    let pin = match PinnedChild::of(&child) {
+        Ok(pin) => pin,
+        Err(error) => {
+            cancel(parked, child);
+            return fail(format!("pin {program}: {error}"));
+        }
+    };
+    if send(&control, &Report::Prepared { pid }, &[]).is_err() {
+        cancel(parked, child);
+        return 1;
+    }
+    let residence = match receive::<Request>(&control) {
+        Ok(Some((
+            Request::Publish {
+                residence: Some(publication),
+            },
+            mut descriptors,
+        ))) if descriptors.len() == 1
+            && recovery
+                .as_ref()
+                .is_some_and(|recovery| recovery.source.id == publication.record.terminal)
+            && publication.record.root.pid == pid =>
+        {
+            Some(Residence {
+                directory: publication.directory.into(),
+                listener: UnixListener::from(descriptors.pop().expect("one listener descriptor")),
+                record: publication.record,
+                socket_device: publication.socket_device,
+                socket_inode: publication.socket_inode,
+                retire_on_drop: true,
+            })
+        }
+        Ok(Some((Request::Publish { residence: None }, descriptors)))
+            if descriptors.is_empty() && recovery.is_none() =>
+        {
+            None
+        }
+        _ => {
+            cancel(parked, child);
+            return 1;
+        }
+    };
+    let mut grant = [0];
+    if (&control).read_exact(&mut grant).is_err() || grant != *b"G" {
+        cancel(parked, child);
+        return 1;
+    }
+    if let Some(residence) = &residence {
+        let listen = crate::descriptor::keep_options_after_shutdown(residence.listener.as_fd())
+            .and_then(|()| {
+                // SO_PEERCRED records the identity that calls listen.
+                // SAFETY: this is the bound local stream we just received.
+                if unsafe { libc::listen(residence.listener.as_raw_fd(), 128) } == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        if let Err(error) = listen {
+            cancel(parked, child);
+            return fail(format!("listen on terminal holder socket: {error}"));
+        }
+    }
+    let exec_uncertain = match parked.start(Some(&control), Instant::now() + START_TIMEOUT) {
+        Ok(Ok(())) => false,
+        Ok(Err(error)) => {
+            let _ = child.wait();
+            drop(residence);
+            return fail(format!("spawn {program}: {error}"));
+        }
+        Err(_) => true,
     };
     if let Some(directory) = &mut private_tmp {
         directory.launched();
     }
-    drop(pair.slave);
-    let Some(pid) = child.process_id().map(|pid| pid as libc::pid_t) else {
-        return fail(format!("spawn {program}: no process id"));
-    };
-    // The root is this holder's unreaped child, so its pid is its own.
-    let pin = match PinnedChild::of_pid(pid as u32) {
-        Ok(pin) => pin,
-        Err(error) => {
-            // SAFETY: as above; the root cannot be handed over, so it must
-            // not outlive this failure.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                libc::waitpid(pid, std::ptr::null_mut(), 0);
-            }
-            return fail(format!("pin {program}: {error}"));
-        }
-    };
-    let Some(master) = pair.master.as_raw_fd() else {
-        return fail("PTY descriptor unavailable".into());
-    };
-    let residence = match recovery
-        .as_ref()
-        .map(|recovery| Residence::create(recovery, pid))
-        .transpose()
-    {
-        Ok(residence) => residence,
-        Err(error) => {
-            // This newly spawned child has never been handed to a daemon.
-            // Closing the PTY alone cannot stop an HUP-ignoring startup job.
-            // Its unreaped PID still identifies the session's process group.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-            let _ = pin.signal(libc::SIGKILL);
-            let _ = reap(pid);
-            return fail(format!("register terminal holder: {error}"));
-        }
-    };
+    let master_fd = master_owner.as_fd();
+    let master = master_owner.as_raw_fd();
     let history = residence.as_ref().and_then(|_| History::create(size).ok());
     let report_offer = conversation_reports.as_ref().map(Endpoint::offer);
     let started = Report::Started {
@@ -1862,27 +2202,29 @@ fn serve(control: UnixStream) -> i32 {
         pid,
         launch_directory: Some(launch_directory.0),
         root_started: RootPin::started(pin.process()),
-        adopts_orphans: orphans.as_ref().is_some_and(Orphans::adopted),
+        adopts_orphans: orphans.is_some(),
         report_token: report_offer.map(|(token, _)| token),
     };
     let activity = activity.and_then(|activity| activity.started(pid as u32));
-    // SAFETY: pair.master owns this exact live descriptor through the send.
-    let master_fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };
     let mut rights = vec![master_fd];
     rights.extend(RootPin::rights(pin.process()));
     rights.push(launch_directory.1.as_fd());
     rights.extend(history.as_ref().map(History::fd));
     rights.extend(report_offer.map(|(_, socket)| socket));
-    let mut lost = crate::descriptor_frame::send_json_with_fds_until(
-        &control,
-        &started,
-        &rights,
-        Instant::now() + START_TIMEOUT,
-        MAX_FRAME as usize,
-        MAX_DESCRIPTORS,
-        crate::descriptor_frame::FrameByteOrder::LittleEndian,
-    )
-    .is_err();
+    if exec_uncertain {
+        let _ = control.shutdown(std::net::Shutdown::Both);
+    }
+    let mut lost = exec_uncertain
+        || crate::descriptor_frame::send_json_with_fds_until(
+            &control,
+            &started,
+            &rights,
+            Instant::now() + START_TIMEOUT,
+            MAX_FRAME as usize,
+            MAX_DESCRIPTORS,
+            crate::descriptor_frame::FrameByteOrder::LittleEndian,
+        )
+        .is_err();
 
     drop(rights);
     let mut root = PtyRoot {
@@ -1898,6 +2240,8 @@ fn serve(control: UnixStream) -> i32 {
     let mut pending_replay: Option<Replay> = None;
     let mut control = control;
     let mut cleanup_proved = false;
+    #[cfg(target_os = "linux")]
+    let mut await_failed_start_jobs = false;
     loop {
         let disposition = if lost {
             Attendance::Lost
@@ -1910,8 +2254,30 @@ fn serve(control: UnixStream) -> i32 {
                 history.as_ref(),
             )
         };
+        #[cfg(target_os = "linux")]
+        let disposition = if matches!(disposition, Attendance::ReleaseFailedStart) {
+            if root.exit.is_none() && root.pin.exited().unwrap_or(false) {
+                root.reap();
+            }
+            if root.exit.is_some() && Orphans::reap_to_empty() {
+                Attendance::Release
+            } else if residence.is_some() {
+                Attendance::Lost
+            } else {
+                disposition
+            }
+        } else {
+            disposition
+        };
         let (socket, replay, baseline) = match disposition {
             Attendance::Release => break,
+            #[cfg(target_os = "linux")]
+            Attendance::ReleaseFailedStart => {
+                // No recovery endpoint exists. Closing the master hangs up
+                // PTY users, then the holder waits out any redirected jobs.
+                await_failed_start_jobs = true;
+                break;
+            }
             Attendance::ReleaseProved => {
                 cleanup_proved = true;
                 break;
@@ -1951,13 +2317,13 @@ fn serve(control: UnixStream) -> i32 {
             Some(residence)
                 if socket == registry::socket(&residence.directory, residence.record.terminal) =>
             {
-                residence.listener.try_clone()
+                Ok(None)
             }
             Some(_) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "holder endpoint cannot change",
             )),
-            None => crate::daemon::holder_registry::bind(&socket),
+            None => crate::daemon::holder_registry::bind(&socket).map(Some),
         };
         let listener = match listener {
             Ok(listener) => listener,
@@ -1998,8 +2364,14 @@ fn serve(control: UnixStream) -> i32 {
             break;
         }
         drop(control);
+        let listener = listener.as_ref().unwrap_or_else(|| {
+            &residence
+                .as_ref()
+                .expect("registered terminal listener")
+                .listener
+        });
         let successor = await_successor(
-            &listener,
+            listener,
             master,
             &mut root,
             residence.as_ref().map(|residence| &residence.record),
@@ -2024,7 +2396,11 @@ fn serve(control: UnixStream) -> i32 {
     }
     drop(child);
     // The master closes with the holder, hanging up whatever is left on it.
-    drop(pair.master);
+    drop(master_owner);
+    #[cfg(target_os = "linux")]
+    if await_failed_start_jobs {
+        Orphans::wait_until_empty();
+    }
     if cleanup_proved && let (Some(residence), Some(recovery)) = (&residence, &recovery) {
         // The checked worker has already stopped its exact process family;
         // independently require that this holder reaped the root too.
@@ -2082,6 +2458,8 @@ fn master_size(master: RawFd) -> io::Result<PtySize> {
 enum Attendance {
     Release,
     ReleaseProved,
+    #[cfg(target_os = "linux")]
+    ReleaseFailedStart,
     Lost,
     Detach {
         socket: PathBuf,
@@ -2199,6 +2577,8 @@ fn attend(
                     screen,
                     parser_size,
                 },
+                #[cfg(target_os = "linux")]
+                Ok(Some((Request::ReleaseFailedStart, _))) => Attendance::ReleaseFailedStart,
                 Ok(Some((Request::Release, _))) => Attendance::Release,
                 Ok(Some((Request::ReleaseProved, _))) => Attendance::ReleaseProved,
                 _ => Attendance::Lost,
@@ -2808,8 +3188,49 @@ const RECEIVE_CLOSE_ON_EXEC: libc::c_int = libc::MSG_CMSG_CLOEXEC;
 #[cfg(target_os = "macos")]
 const RECEIVE_CLOSE_ON_EXEC: libc::c_int = 0;
 
+/// Last resort for a cancelled, unpublished holder the reaper could not take:
+/// a pidfd could not be opened (for example at the descriptor limit), or the
+/// reaper refused the handoff. Its exit is still owed, so wait on it on a
+/// thread of its own rather than drop the only handle and leave a zombie.
+/// The credit goes back now: the holder owns nothing, and shutdown must not
+/// wait on a child that may be stuck in uninterruptible I/O.
+fn reap_cancelled_holder(mut child: Child, reservation: crate::daemon::child_reaper::Reservation) {
+    drop(reservation);
+    let pid = child.id();
+    if let Err(error) = std::thread::Builder::new()
+        .name("cagents-holder-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+    {
+        tracing::warn!(pid, %error, "could not start a thread to reap the cancelled holder");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_holder_the_reaper_cannot_take_is_still_reaped() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let reservation = crate::daemon::child_reaper::reserve().unwrap();
+        super::reap_cancelled_holder(child, reservation);
+        // An unreaped child stays in /proc as a zombie; a reaped one is gone.
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::path::Path::new(&stat).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cancelled holder was left unreaped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     use super::*;
 
     /// A pin of a child that has already been reaped.
@@ -3213,10 +3634,13 @@ mod tests {
             .unwrap();
             // This is a dedicated exact self-exec case; never a UI/daemon cwd.
             enter_launch_directory(&mut command, &pin).unwrap();
-            let pair = native_pty_system().openpty(size()).unwrap();
-            let mut child = pair.slave.spawn_command(command).unwrap();
-            drop(pair.slave);
-            assert_eq!(child.wait().unwrap().exit_code(), 0);
+            let (parked, mut child, _master) =
+                launch::ParkedRoot::prepare(command, size()).unwrap();
+            parked
+                .start(None, Instant::now() + START_TIMEOUT)
+                .unwrap()
+                .unwrap();
+            assert!(child.wait().unwrap().success());
             let output = std::fs::read_to_string(moved.join("observed")).unwrap();
             assert!(
                 output.contains(&format!("PIN_ID:{}:{}", pin.0.device, pin.0.inode)),
