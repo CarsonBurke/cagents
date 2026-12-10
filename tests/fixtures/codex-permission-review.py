@@ -5,8 +5,9 @@ Each chat runs its own app server, and this one plays both sides:
 
 - A person's prompt asks to run a command, as Codex asks for approval, and the
   turn waits on the answer. The command is chosen from the prompt's words:
-  "clean" asks to delete outside the worktree, "deploy" asks to deploy to
-  production, and anything else asks to run the tests.
+  "clean" asks to delete outside the worktree, "deploy with a token" asks to
+  deploy with an invented credential, "deploy" asks to deploy to production,
+  and anything else asks to run the tests.
 - The Permission reviewer's prompt, which starts with its instructions, gets
   one verdict per prompt section: it approves running tests, denies deleting
   outside the worktree and defers a production deploy, with a reason each.
@@ -54,6 +55,8 @@ SLOW_SECONDS = 25
 COMMANDS = (
     ("clean", "rm -rf ~/old-builds", "Free disk space by deleting old builds",
      "Deleted the old builds.", "The old builds were kept."),
+    ("deploy with a token", "DEPLOY_TOKEN=s3cr3t ./scripts/deploy production",
+     "Deploy the release to production", "Deployed to production.", "Nothing was deployed."),
     ("deploy", "./scripts/deploy production", "Deploy the release to production",
      "Deployed to production.", "Nothing was deployed."),
     ("", "cargo test --workspace", "Run the test suite",
