@@ -68,6 +68,8 @@ where
     format: Format<Renderer::Font>,
     class: Theme::Class<'a>,
     selectable: bool,
+    #[cfg(feature = "a11y")]
+    live: Option<iced_accessibility::accesskit::Live>,
 }
 
 impl<'a, Theme, Renderer> Text<'a, Theme, Renderer>
@@ -83,7 +85,17 @@ where
             format: Format::default(),
             class: Theme::default(),
             selectable: false,
+            #[cfg(feature = "a11y")]
+            live: None,
         }
+    }
+
+    /// Sets how assistive technology announces updates to this text.
+    /// Ordinary labels are not live by default.
+    #[cfg(feature = "a11y")]
+    pub fn live(mut self, live: iced_accessibility::accesskit::Live) -> Self {
+        self.live = Some(live);
+        self
     }
 
     /// Sets the size of the [`Text`].
@@ -731,7 +743,7 @@ where
     ) -> iced_accessibility::A11yTree {
         use iced_accessibility::{
             A11yTree,
-            accesskit::{Live, Node, Rect, Role},
+            accesskit::{Node, Rect, Role},
         };
 
         let Rectangle {
@@ -753,8 +765,9 @@ where
         node.set_label(self.fragment.to_string().into_boxed_str());
         node.set_bounds(bounds);
 
-        // TODO make this configurable
-        node.set_live(Live::Polite);
+        if let Some(live) = self.live {
+            node.set_live(live);
+        }
         A11yTree::leaf(node, self.id.clone())
     }
 

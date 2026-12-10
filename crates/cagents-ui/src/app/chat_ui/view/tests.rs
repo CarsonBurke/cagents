@@ -1144,6 +1144,41 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
 }
 
 #[test]
+fn pending_request_title_is_live_in_the_conversation_only() {
+    use iced::Size;
+    use iced::advanced::{Layout, mouse};
+
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "approval".into(),
+        title: "Run the command?".into(),
+        description: "The agent needs permission to continue.".into(),
+        fields: vec![],
+        actions: vec![],
+    };
+    let answers = Answers::new();
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    for (surface, live) in [
+        (RequestSurface::Transcript, Live::Polite),
+        (RequestSurface::Permissions, Live::Off),
+    ] {
+        let mut view = request_view(target, &request, &answers, None, false, surface, None);
+        let (tree, layout) = laid_out(&mut view, &renderer, Size::new(520.0, 1000.0));
+        let nodes =
+            view.as_widget()
+                .a11y_nodes(Layout::new(&layout), &tree, mouse::Cursor::Unavailable);
+        let title = a11y_nodes(&nodes)
+            .find(|node| node.node().label() == Some(request.title.as_str()))
+            .expect("the request title is exposed");
+        assert_eq!(title.node().live(), Some(live));
+    }
+}
+
+#[test]
 fn recorded_timestamp_changes_refresh_retained_footer_without_heartbeat_churn() {
     use iced::advanced::{layout, widget::Tree};
     // Days back, on a minute, so a changed minute changes the label itself.

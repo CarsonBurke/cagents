@@ -567,6 +567,7 @@ impl Cagents {
                 design::ROW_ICON_SIZE,
             ),
             design::heading(format!("Approve scheduled work: {}", definition.name))
+                .live(iced_accessibility::accesskit::Live::Polite)
                 .width(Length::Fill)
                 .into(),
         ])
