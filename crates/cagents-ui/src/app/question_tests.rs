@@ -453,6 +453,34 @@ fn delete_sidebar_selection() -> Opened {
     )
 }
 
+fn dismiss_candidates() -> Opened {
+    let mut app = tests::context_inspector_test_app(true);
+    let candidate = |title: &str| crate::candidates::Candidate {
+        id: uuid::Uuid::new_v4(),
+        title: title.into(),
+        description: String::new(),
+        project: "/src/acme/.git".into(),
+        worktree: "/src/acme/.worktrees/topic".into(),
+        branch: "refs/heads/topic".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 1,
+        updated_ms: 1,
+        state: crate::candidates::State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let opening = app.ask_candidates_dismissal(vec![candidate("One"), candidate("Two")]);
+    opened(
+        app,
+        opening,
+        id("dialog.dismiss-candidates.close"),
+        candidates_selection_ui::focus_id(),
+    )
+}
+
 fn delete_channel() -> Opened {
     let (mut app, channel, _, _) = channel_ui::tests::channel_with_a_conversation();
     let opening = app.update(Message::ChannelUi(channel_ui::Action::Delete(channel)));
@@ -535,6 +563,7 @@ fn open(question: Question) -> Opened {
         Question::DiscardChanges => discard_changes(),
         Question::ConfirmGitCommand => confirm_git_command(),
         Question::DeleteSidebarSelection => delete_sidebar_selection(),
+        Question::DismissCandidates => dismiss_candidates(),
         Question::RemoveProject => project_command(true),
         Question::DeleteWorktree => project_command(false),
         Question::DeleteChannel => delete_channel(),

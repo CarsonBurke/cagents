@@ -13160,6 +13160,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         worktree_protections: Default::default(),
         channel_ui: channel_ui::State::default(),
         sidebar_selection_ui: sidebar_selection_ui::State::default(),
+        candidates_selection_ui: super::candidates_selection_ui::State::default(),
         chat_ui: chat_ui::State::default(),
         resume_ui: resume_ui::State::default(),
         update_ui: update_ui::State::default(),
@@ -16521,6 +16522,42 @@ fn deleting_a_worktree_mounts_its_confirmation_and_confirming_starts_the_deletio
         .find(|worktree| worktree.id == worktree_id)
         .unwrap();
     assert_eq!(row.deletion, Some(sidebar::RowDeletion::Deleting));
+}
+
+/// Dismissing candidates and deleting their worktrees from the candidates
+/// list can delete the worktree the window is in. The window then moves to
+/// the project, and the list the person was triaging from comes with it
+/// rather than closing with the worktree's tabs.
+#[test]
+fn deleting_the_worktree_the_window_is_in_from_the_candidates_list_keeps_the_list() {
+    let (mut app, _directory, _, _) = deletable_worktree_app();
+    let _ = app.select_worktree("/repo/feature".into(), false);
+    assert_eq!(
+        app.active_workspace.as_deref(),
+        Some(Path::new("/repo/feature"))
+    );
+    let _ = app.open_candidates(None);
+
+    let _ = app.delete_dismissed_worktrees(vec!["/repo/feature".into()]);
+
+    assert!(
+        app.project_ui
+            .deleting_directory(Path::new("/repo/feature")),
+        "the worktree goes through the checked deletion"
+    );
+    assert_eq!(
+        app.active_workspace.as_deref(),
+        Some(Path::new("/repo")),
+        "the window leaves the worktree being deleted"
+    );
+    let focused = app
+        .workspace
+        .focused()
+        .and_then(|card| app.cards.get(&card));
+    assert!(
+        matches!(focused, Some(CardRuntime::Work)) && app.work_ui.shows_candidates(),
+        "the candidates list is shown where the window lands"
+    );
 }
 
 /// Both rails speak for one worktree. The context rail's Changes and Pull

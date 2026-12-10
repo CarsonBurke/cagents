@@ -659,3 +659,216 @@ fn escape_closes_a_page_menu_before_leaving_the_page() {
     state.update(state.key(&escape).unwrap());
     assert!(matches!(state.key(&escape), Some(Action::Back)));
 }
+
+fn press(state: &State, key: &str, modifiers: cosmic::iced::keyboard::Modifiers) -> Option<Action> {
+    use cosmic::iced::keyboard::{Event, Key, Location, key};
+    let key = match key {
+        "Escape" => Key::Named(key::Named::Escape),
+        key => Key::Character(key.into()),
+    };
+    state.key(&Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+        location: Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    })
+}
+
+fn id(n: u128) -> CandidateId {
+    uuid::Uuid::from_u128(n)
+}
+
+/// Six open candidates, newest first: 1 is the newest.
+fn inbox() -> State {
+    listed(
+        (1..=6)
+            .map(|n| candidate(n, &format!("Candidate {n}"), 1_000 - n as u64))
+            .collect(),
+    )
+}
+
+#[test]
+fn the_keyboard_selects_rows_ranges_and_everything_shown_and_escape_clears() {
+    use cosmic::iced::keyboard::Modifiers;
+    let mut state = inbox();
+    // x on no row starts at the first.
+    let x = press(&state, "x", Modifiers::empty()).expect("x selects");
+    state.update(x);
+    assert_eq!(state.selected(), [id(1)]);
+    // Shift+j selects as it walks.
+    for _ in 0..2 {
+        let extend = press(&state, "J", Modifiers::SHIFT).expect("Shift+j extends");
+        state.update(extend);
+    }
+    assert_eq!(state.selected(), [id(1), id(2), id(3)]);
+    assert_eq!(state.cursor(), Some(id(3)));
+    // x again takes the row under the keyboard out.
+    let x = press(&state, "x", Modifiers::empty()).unwrap();
+    state.update(x);
+    assert_eq!(state.selected(), [id(1), id(2)]);
+    // Ctrl+A selects every row shown; Escape clears.
+    let all = press(&state, "a", Modifiers::CTRL).expect("Ctrl+A selects all");
+    state.update(all);
+    assert_eq!(state.selected().len(), 6);
+    let clear = press(&state, "Escape", Modifiers::empty()).expect("Escape clears");
+    state.update(clear);
+    assert!(state.selected().is_empty());
+    assert!(
+        press(&state, "Escape", Modifiers::empty()).is_none(),
+        "Escape with nothing selected is left to the window"
+    );
+}
+
+#[test]
+fn a_click_opens_and_ctrl_or_shift_clicks_select() {
+    use cosmic::iced::keyboard::Modifiers;
+    let mut state = inbox();
+    state.set_modifiers(Modifiers::CTRL);
+    state.update(Action::Click(id(2)));
+    assert!(state.page().is_none(), "a Ctrl-click never opens");
+    state.set_modifiers(Modifiers::SHIFT);
+    state.update(Action::Click(id(4)));
+    assert_eq!(state.selected(), [id(2), id(3), id(4)]);
+    state.set_modifiers(Modifiers::CTRL);
+    state.update(Action::Click(id(3)));
+    assert_eq!(state.selected(), [id(2), id(4)]);
+    state.set_modifiers(Modifiers::empty());
+    state.update(Action::Click(id(5)));
+    assert_eq!(state.page().map(Page::id), Some(id(5)));
+    assert_eq!(
+        state.selected(),
+        [id(2), id(4)],
+        "opening a page keeps the selection to come back to"
+    );
+}
+
+#[test]
+fn the_selection_survives_a_new_read_and_drops_only_what_leaves_the_list() {
+    let mut state = inbox();
+    state.update(Action::Check(id(1)));
+    state.update(Action::Check(id(4)));
+    // The next poll: 4 was dismissed elsewhere, and a new candidate came.
+    let ticket = match state.update(Action::Refresh).as_slice() {
+        [Effect::List(ticket), ..] => *ticket,
+        effects => panic!("{effects:?}"),
+    };
+    let mut candidates: Vec<_> = (1..=6)
+        .map(|n| candidate(n, &format!("Candidate {n}"), 1_000 - n as u64))
+        .collect();
+    candidates[3].state = CandidateState::Discarded;
+    candidates.push(candidate(7, "Arrived", 2_000));
+    state.update(Action::Listed(
+        ticket,
+        Ok(Listed {
+            candidates,
+            sessions: Vec::new(),
+            truncated: false,
+        }),
+    ));
+    assert_eq!(state.selected(), [id(1)]);
+    // A filter that hides a selected row takes it out, so no action can
+    // reach a candidate the person can't see.
+    state.update(Action::Filter(SearchEvent::Open));
+    state.update(Action::Filter(SearchEvent::Input("Arrived".into())));
+    assert!(state.selected().is_empty());
+}
+
+#[test]
+fn stewarding_queues_only_open_candidates_and_keeps_refusals_selected() {
+    let mut state = inbox();
+    state.update(Action::SelectAll);
+    let effects = state.update(Action::Steward(StewardMode::Merge));
+    let [Effect::Queue { ids, mode }] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*mode, StewardMode::Merge);
+    assert_eq!(ids.len(), 6);
+    assert!(
+        state.update(Action::Steward(StewardMode::Soft)).is_empty(),
+        "one bulk action at a time"
+    );
+    let results = ids
+        .iter()
+        .map(|candidate_id| {
+            if *candidate_id == id(3) {
+                (*candidate_id, Err("The daemon refused".to_owned()))
+            } else {
+                let mut queued = candidate(candidate_id.as_u128(), "Queued", 1);
+                queued.state = CandidateState::Queued {
+                    mode: StewardMode::Merge,
+                    attempt: uuid::Uuid::new_v4(),
+                };
+                (*candidate_id, Ok(Box::new(queued)))
+            }
+        })
+        .collect();
+    let effects = state.update(Action::Changed(Bulk::Steward(StewardMode::Merge), results));
+    let [
+        Effect::Notice {
+            text,
+            warning: true,
+        },
+    ] = &effects[..]
+    else {
+        panic!("{effects:?}");
+    };
+    assert!(
+        text.starts_with("Queued 5 of 6 candidates for stewarding to merge"),
+        "{text}"
+    );
+    assert_eq!(state.selected(), [id(3)], "the refused one stays selected");
+    // Already queued candidates are not queued again.
+    state.update(Action::SelectAll);
+    let effects = state.update(Action::Steward(StewardMode::Soft));
+    let [Effect::Queue { ids, .. }] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(ids, &[id(3)]);
+}
+
+#[test]
+fn dismissing_asks_once_then_deletes_the_worktrees_of_those_dismissed() {
+    let mut state = inbox();
+    state.update(Action::Check(id(2)));
+    state.update(Action::Check(id(5)));
+    let effects = state.update(Action::DismissSelected);
+    let [Effect::ConfirmDismiss(targets)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(
+        targets.iter().map(|c| c.id).collect::<Vec<_>>(),
+        [id(2), id(5)]
+    );
+    let effects = state.update(Action::DismissConfirmed {
+        ids: vec![id(2), id(5)],
+        delete_worktrees: true,
+    });
+    assert!(matches!(
+        &effects[..],
+        [Effect::Discard {
+            delete_worktrees: true,
+            ..
+        }]
+    ));
+    let dismissed = |n: u128| {
+        let mut candidate = candidate(n, "Dismissed", 1);
+        candidate.state = CandidateState::Discarded;
+        Box::new(candidate)
+    };
+    let effects = state.update(Action::Changed(
+        Bulk::Dismiss {
+            delete_worktrees: true,
+        },
+        vec![(id(2), Ok(dismissed(2))), (id(5), Ok(dismissed(5)))],
+    ));
+    assert!(state.selected().is_empty());
+    assert_eq!(state.shown().count(), 4, "dismissed candidates leave Open");
+    assert!(matches!(
+        &effects[..],
+        [Effect::Notice { warning: false, .. }, Effect::DeleteWorktrees(paths)]
+            if paths.len() == 2
+    ));
+}
