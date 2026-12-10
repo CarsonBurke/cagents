@@ -3,9 +3,9 @@
 //! for itself. A conversation with any of them pending is not finished, even
 //! when no turn runs: the provider starts the next turn when one comes due.
 //!
-//! Claude Code keeps these in its own process, so they last only as long as
-//! that process does; the daemon tracks them from the calls that set them and
-//! the turns they start, and drops them when the provider exits.
+//! The daemon tracks live tool results and scheduled turns. When the provider
+//! exits, the live schedule clears. A new Claude provider can recover durable
+//! jobs from the saved schedule of the conversation it resumes.
 
 use serde::{Deserialize, Serialize};
 

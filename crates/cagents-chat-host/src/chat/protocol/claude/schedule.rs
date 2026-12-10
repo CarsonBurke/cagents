@@ -20,12 +20,16 @@
 //! wakeup. The transcript saves its prompt as a meta user record with
 //! `turnOrigin: "scheduled"` and the same UUID as the lifecycle's command.
 //!
-//! The jobs live in the provider process (unless saved as durable), so the
-//! schedule is only ever learned live, never from history.
+//! The jobs live in the provider process unless saved as durable. On resume,
+//! the project file can establish which durable jobs belong to this session.
 
 use crate::chat::{self, DeliveryKind, Item, ItemContent, Role, Schedule, ScheduledJob, Wakeup};
+use cagents::fs_safety::{Root, open_beneath, read_bounded};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+};
 
 pub(super) const CREATE: &str = "CronCreate";
 pub(super) const DELETE: &str = "CronDelete";
@@ -75,6 +79,20 @@ impl Tracker {
             return now;
         }
         chat::now_ms().unwrap_or_default()
+    }
+
+    /// Loads the legacy project store used by Claude Code 2.1.325. CronList
+    /// can list tasks that were made by another session in the same directory,
+    /// so only a record naming this exact session establishes ownership.
+    pub(super) fn restore_durable(&mut self, cwd: &Path, session: &str) {
+        let now = self.now();
+        for job in durable_jobs(cwd, session, now).unwrap_or_default() {
+            if self.schedule.jobs.iter().any(|known| known.id == job.id) {
+                continue;
+            }
+            self.schedule.jobs.push(job);
+            self.changed = true;
+        }
     }
 
     /// Remembers a schedule call until its result arrives.
@@ -218,7 +236,9 @@ impl Tracker {
                     description: text(&job["humanSchedule"]),
                     prompt: text(&job["prompt"]),
                     recurring,
-                    durable: job["durable"].as_bool().unwrap_or(false),
+                    durable: job["durable"]
+                        .as_bool()
+                        .unwrap_or_else(|| known.is_some_and(|known| known.durable)),
                     expires_at: known.and_then(|known| known.expires_at).or_else(|| {
                         (recurring || next_at.is_none())
                             .then(|| now.saturating_add(RECURRING_LIFETIME_MS))
@@ -345,6 +365,66 @@ impl Tracker {
             self.changed = true;
         }
     }
+}
+
+fn durable_jobs(cwd: &Path, session: &str, now: u64) -> Option<Vec<ScheduledJob>> {
+    // Claude limits the number of jobs. Cap the bytes as the project owns
+    // this path and a replacement may be larger or a special file.
+    const MAX_BYTES: u64 = 1024 * 1024;
+    if !cwd.is_absolute() || uuid::Uuid::parse_str(session).is_err() {
+        return None;
+    }
+    let root = Root::open(cwd).ok()?;
+    let mut file = open_beneath(&root, Path::new(".claude/scheduled_tasks.json")).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = read_bounded(&mut file, MAX_BYTES).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    let store: Value = serde_json::from_slice(&bytes).ok()?;
+    let jobs = store["tasks"]
+        .as_array()?
+        .iter()
+        .filter_map(|task| {
+            if task["createdBySessionId"].as_str()? != session
+                || Path::new(task["createdInProject"].as_str()?) != cwd
+            {
+                return None;
+            }
+            let id = task["id"].as_str()?;
+            if id.len() != 8 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            let created = task["createdAt"]
+                .as_u64()
+                .filter(|created| *created <= now)?;
+            let cron = task["cron"].as_str()?;
+            let recurring = task["recurring"].as_bool().unwrap_or(false);
+            let first = next_after(cron, created)?;
+            let (next_at, expires_at) = if recurring {
+                // The file carries no jitter or nextFireAt. CronList can
+                // supply the exact next run once the provider reports it.
+                (None, created.saturating_add(RECURRING_LIFETIME_MS))
+            } else {
+                // A one-shot is only due once. An elapsed cron time from
+                // before this process started is not pending on resume.
+                (Some(first), first)
+            };
+            (expires_at > now).then(|| ScheduledJob {
+                id: id.into(),
+                cron: cron.into(),
+                description: String::new(),
+                prompt: text(&task["prompt"]),
+                recurring,
+                durable: true,
+                next_at,
+                expires_at: recurring.then_some(expires_at),
+            })
+        })
+        .collect();
+    Some(jobs)
 }
 
 /// The notice that stands in the transcript for a prompt Claude Code ran on

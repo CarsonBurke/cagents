@@ -316,6 +316,103 @@ fn a_transcript_marks_a_scheduled_prompt_as_its_notice() {
     assert_eq!(recorded_notice(&json!({"isMeta": true}), None), None);
 }
 
+#[test]
+fn a_resume_publishes_only_its_own_unexpired_durable_jobs_before_the_next_prompt() {
+    use crate::chat::protocol::Adapter;
+
+    const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    let directory = cwd.join(".claude");
+    std::fs::create_dir(&directory).unwrap();
+    let own = json!({
+        "id": "bdbf8078",
+        "cron": "*/10 * * * *",
+        "prompt": "Check the build",
+        "createdAt": NOW - MINUTE,
+        "recurring": true,
+        "createdBySessionId": SESSION,
+        "createdInProject": cwd,
+    });
+    let task = |id: &str, fields: Value| {
+        let mut task = own.clone();
+        task["id"] = json!(id);
+        task.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        task
+    };
+    let store = json!({"tasks": [
+        own.clone(),
+        task("aaaaaaaa", json!({"createdBySessionId": "00000000-0000-4000-8000-000000000002"})),
+        task("bbbbbbbb", json!({"createdInProject": "/another/worktree"})),
+        task("cccccccc", json!({"createdAt": NOW - RECURRING_LIFETIME_MS})),
+        task("dddddddd", json!({"recurring": false, "cron": "* * * * *", "createdAt": NOW - 2 * MINUTE})),
+    ]});
+    let path = directory.join("scheduled_tasks.json");
+    std::fs::write(&path, store.to_string()).unwrap();
+
+    let mut adapter = super::super::Claude {
+        session_id: Some(SESSION.into()),
+        cwd: cwd.to_owned(),
+        restore_durable_schedule: true,
+        schedule: Tracker {
+            clock: Some(NOW),
+            ..Tracker::default()
+        },
+        ..Default::default()
+    };
+    let initial = adapter.initialize().unwrap();
+    let events = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":initial.writes[0]["request_id"],"response":{}
+        }}))
+        .unwrap()
+        .events;
+    let job = events
+        .iter()
+        .find_map(|event| match event {
+            chat::Event::Schedule(Schedule { jobs, wakeup: None }) => match jobs.as_slice() {
+                [job] => Some(job),
+                _ => panic!("only the resumed session's live job belongs in this schedule"),
+            },
+            _ => None,
+        })
+        .expect("the initialize reply should publish the restored schedule");
+    assert_eq!(job.id, "bdbf8078");
+    assert_eq!(job.prompt, "Check the build");
+    assert!(job.durable);
+    assert_eq!(job.next_at, None);
+    assert_eq!(job.expires_at, Some(NOW - MINUTE + RECURRING_LIFETIME_MS));
+
+    adapter.schedule.call("list", LIST, &json!({}));
+    adapter.schedule.result(
+        "list",
+        false,
+        &json!({"jobs":[{"id":"bdbf8078","cron":"*/10 * * * *","prompt":"Check the build",
+                        "recurring":true,"nextFireAt": NOW + MINUTE}]}),
+        "",
+        NOW,
+    );
+    let listed = adapter.schedule.take_change().unwrap();
+    assert!(listed.jobs[0].durable);
+    assert_eq!(listed.jobs[0].expires_at, job.expires_at);
+    assert_eq!(listed.jobs[0].next_at, Some(NOW + MINUTE));
+}
+
+#[test]
+fn the_durable_store_does_not_follow_a_link() {
+    let project = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(external.path(), project.path().join(".claude")).unwrap();
+    std::fs::write(
+        external.path().join("scheduled_tasks.json"),
+        r#"{"tasks":[]}"#,
+    )
+    .unwrap();
+    assert!(durable_jobs(project.path(), "00000000-0000-4000-8000-000000000001", NOW).is_none());
+}
+
 /// Feeds a recorded stream to the adapter at the times its frames were
 /// written, and returns the schedules it reported and the notices of the
 /// runs it saw start.
