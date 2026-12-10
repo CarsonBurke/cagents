@@ -884,10 +884,10 @@ impl Cagents {
                 })
             }
             // The publish form opens in the changes list; a chat's summary
-            // shows the list so the form it asked for is in view.
-            SidebarAction::OpenPublish { .. } => {
+            // shows the list, and the form takes focus, so it is in view.
+            SidebarAction::OpenPublish { key, .. } => {
                 self.context_sections.changes_shown = true;
-                Task::none()
+                widget::text_input::focus(sidebar::publish_branch_focus_id(&key))
             }
             SidebarAction::LoadMoreHistory { key, page } => {
                 if !self.source_control_is_bound(&key) {

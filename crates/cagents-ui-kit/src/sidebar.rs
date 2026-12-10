@@ -7997,6 +7997,12 @@ pub fn files_filter_focus_id(key: &ActiveWorktreeKey) -> Id {
     entity_id("panel.files.query", key.worktree_id)
 }
 
+/// The publish form's remote branch field, which takes focus as the form
+/// opens.
+pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
+    entity_id("panel.publish.branch", key.worktree_id)
+}
+
 /// The pane's first row, which on macOS shares the window's top-left corner
 /// with the traffic lights: the expanded row starts after them, and the
 /// rail, too narrow for them, starts below them.
@@ -12845,7 +12851,7 @@ enum PanelContent<'a> {
     /// or the shell renders the view; see `worktree_sidebar_with_body`.
     None,
     Files(FilesParts<'a>),
-    /// A Git view's rows, then the publish form when it is open.
+    /// A Git view's rows, beneath the publish form when it is open.
     Git(Element<'a, SidebarAction>),
 }
 
@@ -12900,17 +12906,18 @@ fn panel_parts<'a>(
             // The publish form is several rows tall and grows a wrapping
             // refusal, so it scrolls with the rows: pinned beside the commit
             // box it could push its own Cancel and Publish past the bottom of
-            // a short panel. The header opens it from any view, so every
-            // view shows it.
+            // a short panel. It leads them, so opening it beside a long list
+            // shows it where the list begins. The header opens it from any
+            // view, so every view shows it.
             PanelContent::Git(
                 match state
                     .publish_draft()
                     .filter(|draft| draft.key == source.key)
                 {
                     Some(publish) => widget::column::with_children(vec![
-                        body,
-                        crate::design::horizontal_rule(),
                         publish_picker(source, publish, modal_open),
+                        crate::design::horizontal_rule(),
+                        body,
                     ])
                     .spacing(space::XS)
                     .into(),

@@ -79,8 +79,9 @@ pub struct Sections {
     #[serde(rename = "workspace_summary")]
     workspace: Option<bool>,
     /// The section's choice saved before the summary, which still decides
-    /// for the Files view: its tree is as tall as it was.
-    #[serde(rename = "workspace", skip_serializing)]
+    /// for the Files view, whose tree is as tall as it was. It is kept until
+    /// the section is opened or closed again.
+    #[serde(rename = "workspace", skip_serializing_if = "Option::is_none")]
     legacy_workspace: Option<bool>,
     problems: bool,
     locations: bool,
@@ -113,15 +114,19 @@ impl Sections {
         match section {
             Section::Work => self.work,
             Section::Mentioned => self.mentioned,
-            // A choice saved before the summary still holds for the Files
-            // tree; the chat's Git view opens on its summary.
-            Section::Workspace => self.workspace.unwrap_or(
-                self.workspace_view == WorkspaceView::SourceControl
-                    || self.legacy_workspace.unwrap_or(true),
-            ),
+            Section::Workspace => self.workspace_open_in(self.workspace_view),
             Section::Problems => self.problems,
             Section::Locations => self.locations,
         }
+    }
+
+    /// Whether the workspace section is open while it shows `view`. A choice
+    /// saved before the summary still holds for the Files tree; the Git view
+    /// opens on its summary.
+    pub fn workspace_open_in(self, view: WorkspaceView) -> bool {
+        self.workspace.unwrap_or(
+            view == WorkspaceView::SourceControl || self.legacy_workspace.unwrap_or(true),
+        )
     }
 
     pub fn set_open(&mut self, section: Section, open: bool) {
@@ -130,6 +135,7 @@ impl Sections {
             Section::Mentioned => &mut self.mentioned,
             Section::Workspace => {
                 self.workspace = Some(open);
+                self.legacy_workspace = None;
                 return;
             }
             Section::Problems => &mut self.problems,
@@ -201,7 +207,9 @@ impl Cagents {
     }
 
     fn workspace_open(&self, card: CardId) -> bool {
-        self.context_sections.is_open(Section::Workspace) || self.workspace_alone(card)
+        self.context_sections
+            .workspace_open_in(self.workspace_view())
+            || self.workspace_alone(card)
     }
 
     /// The workspace section's view while the inspector that draws source
@@ -745,12 +753,7 @@ impl Cagents {
     /// made when its edits are known in full.
     fn changes_digest(&self, card: CardId) -> Option<sidebar::ChangesDigest> {
         let edited = match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => runtime.edited_paths().map(|paths| {
-                paths
-                    .into_iter()
-                    .filter_map(lexical_normal)
-                    .collect::<HashSet<PathBuf>>()
-            }),
+            Some(CardRuntime::Chat(runtime)) => runtime.edited_set(),
             _ => None,
         };
         let check = |path: &Path| edited.as_ref().is_some_and(|edited| edited.contains(path));
@@ -1051,22 +1054,6 @@ impl Cagents {
     }
 }
 
-/// `path` with `.` folded away, as a conversation may report an edit
-/// relative to where it ran, or `None` when it climbs with `..`: through a
-/// link that names a different directory than folding it would, so such an
-/// edit is left unattributed rather than credited to the wrong file.
-fn lexical_normal(path: &Path) -> Option<PathBuf> {
-    let mut normal = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => return None,
-            other => normal.push(other),
-        }
-    }
-    Some(normal)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1113,10 +1100,16 @@ mod tests {
             !files.is_open(Section::Workspace),
             "the Files tree stays closed"
         );
-        let written = serde_json::to_string(&saved).expect("sections write");
         assert!(
-            !written.contains(r#""workspace":"#),
-            "the old key is read, never written: {written}"
+            !saved.workspace_open_in(WorkspaceView::Files),
+            "a folder, which shows only its files, stays closed too"
+        );
+        let restored: Sections =
+            serde_json::from_str(&serde_json::to_string(&files).expect("sections write"))
+                .expect("sections read");
+        assert!(
+            !restored.is_open(Section::Workspace),
+            "the old choice outlasts the next save"
         );
         let mut closed = Sections::default();
         closed.set_open(Section::Workspace, false);
