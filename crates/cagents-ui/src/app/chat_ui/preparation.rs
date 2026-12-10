@@ -896,6 +896,13 @@ impl State {
             .as_ref()
             .map(|canonical| canonical.parsed.source.retained_tail_capacity())
     }
+    /// The owner of `id`'s preparation, its parser included, so a test can
+    /// tell when it has been destroyed rather than only removed from here.
+    #[cfg(test)]
+    pub(super) fn owner_for_test(&self, id: &str) -> Option<std::sync::Weak<dyn std::any::Any>> {
+        let owner: Arc<dyn std::any::Any> = self.entries.get(id)?.shared.clone();
+        Some(Arc::downgrade(&owner))
+    }
     #[cfg(test)]
     pub(super) fn growing_canonical_for_test(&self, item: &Arc<chat::Item>) -> Option<usize> {
         let entry = self.entries.get(&item.id)?;
