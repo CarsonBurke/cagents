@@ -65,6 +65,7 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
             },
             showUnknown = { graph.agentNotifications.showUnknown(computer) },
             inForeground = { graph.inForeground },
+            live = { graph.controller.state.value.live },
             now = System::currentTimeMillis,
         ).run()
         Log.i(TAG, "Checked after a wake in ${SystemClock.elapsedRealtime() - started} ms: $outcome")

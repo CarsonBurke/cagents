@@ -205,9 +205,12 @@ later), then:
    posts one notification for each session that needs the person and each
    failed run, taking down those no longer pending. Wakes that arrive during
    a check get another, up to three; any after that run again later. While
-   the app is open it doesn't check, since the app shows the computer live.
+   the app is open and connected it doesn't check, since it shows the
+   computer live; open but still connecting, it checks as it would in the
+   background.
 5. If the check fails after a wake that said someone is needed, one
-   notification says an agent needs you, without naming which.
+   notification says an agent needs you, without naming which. It goes
+   once the app has the computer's list again.
 
 Turning it off, or blocking the app's notifications or the "Agents need you"
 channel, unsubscribes and tells the computer with `notifications.unregister`

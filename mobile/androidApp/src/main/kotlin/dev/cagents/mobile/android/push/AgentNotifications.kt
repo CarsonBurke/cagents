@@ -105,6 +105,9 @@ class AgentNotifications(
             plan.cancel.toSet()
         }
         reconcile(computer, posted.mapTo(HashSet()) { it.session } - cancelled, lockScreen())
+        // The app has the computer's own list, so "an agent needs you, open
+        // cagents to see which" has been answered: it shows which.
+        manager.cancel(computer, UNKNOWN)
     }
 
     /**

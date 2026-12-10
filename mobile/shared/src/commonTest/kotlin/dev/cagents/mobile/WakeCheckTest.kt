@@ -63,7 +63,7 @@ class WakeCheckTest {
     private val glanced = Glance(welcome, emptyList(), emptyList())
 
     /** A [WakeCheck] on a fake clock that [sleep] moves. */
-    private class Rig(val ledger: Ledger, var foreground: Boolean = false) {
+    private class Rig(val ledger: Ledger, var foreground: Boolean = false, var live: Boolean = true) {
         var clock = 100_000L
         val slept = mutableListOf<Duration>()
         var looks = 0
@@ -84,6 +84,7 @@ class WakeCheckTest {
             show = { shown++ },
             showUnknown = { unknown++ },
             inForeground = { foreground },
+            live = { live },
             now = { clock },
             sleep = { slept += it; clock += it.inWholeMilliseconds },
         )
@@ -134,6 +135,17 @@ class WakeCheckTest {
         val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), foreground = true)
         assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
         assertEquals(0, rig.looks)
+        assertFalse(rig.ledger.value.pending)
+    }
+
+    @Test
+    fun theOpenAppThatCantReachTheComputerStillChecks() = runTest {
+        // Retrying from a network that can't reach the computer, the app
+        // shows nothing current: a wake marked checked here would be lost.
+        val rig = Rig(Ledger(WakeLedger().woken(WakeKind.Needed)), foreground = true, live = false)
+        assertEquals(WakeCheck.Outcome.Done, rig.check(glanced).run())
+        assertEquals(1, rig.looks)
+        assertEquals(1, rig.shown)
         assertFalse(rig.ledger.value.pending)
     }
 
