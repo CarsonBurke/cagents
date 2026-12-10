@@ -7513,6 +7513,7 @@ impl Runtime {
         self.find_navigation.cancel_all();
         self.child_picker = None;
         if selected != self.selected_subagent {
+            self.page_previews.clear_sight();
             self.scroll_memory.cancel_history_wheel();
             self.dismiss_image_viewer();
             self.deferred_hold = false;

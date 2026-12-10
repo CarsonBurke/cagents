@@ -5,7 +5,7 @@ use super::*;
 
 /// The step an agent's `cagents artifact show` leaves, as a transcript
 /// reads it back.
-fn shown_page(id: uuid::Uuid) -> chat::Item {
+pub(super) fn shown_page(id: uuid::Uuid) -> chat::Item {
     let shown = crate::artifact::Shown {
         id,
         title: "Bundle size after the split".into(),
@@ -13,7 +13,7 @@ fn shown_page(id: uuid::Uuid) -> chat::Item {
         bytes: 1307,
     };
     chat::Item {
-        id: "show-report".into(),
+        id: format!("show-report-{id}"),
         role: chat::Role::Assistant,
         content: ItemContent::Command {
             label: String::new(),
@@ -72,4 +72,59 @@ fn a_page_card_asks_for_its_preview_and_says_why_none_could_be_drawn() {
             .any(|message| matches!(message, Message::ChatUi(Action::LoadPagePreview(..)))),
         "a page that failed isn't asked for again"
     );
+}
+
+#[test]
+fn one_preview_arrival_rebuilds_only_its_card_in_parent_and_child_transcripts() {
+    let ids = [11, 12, 13].map(uuid::Uuid::from_u128);
+    let pages = ids.map(shown_page);
+    for child in [false, true] {
+        let (mut runtime, handle) = prepared_runtime_for_test(if child { &[] } else { &pages });
+        if child {
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.subagents.push(chat::Subagent {
+                id: "scout".into(),
+                kind: "Explore".into(),
+                description: "Scout".into(),
+                status: chat::ToolStatus::Succeeded,
+                model: None,
+                waiting: false,
+                detail: String::new(),
+                background: false,
+                items: pages.iter().cloned().map(Arc::new).collect(),
+            });
+            handle.replace_snapshot_for_test(snapshot);
+            runtime.refresh();
+            runtime.select_subagent(Some("scout".into()));
+            preparation::drain_fixture(&mut runtime);
+        }
+        let dark = cosmic::theme::is_dark();
+        let mut tree = None;
+        let before = texts(&runtime, &mut tree);
+        assert_eq!(
+            before
+                .iter()
+                .filter(|text| *text == "Bundle size after the split")
+                .count(),
+            pages.len(),
+            "{before:?}"
+        );
+        assert!(runtime.page_previews.begin_for_test(ids[1], dark));
+        drop(page_previews::complete(
+            &mut runtime,
+            ids[1],
+            dark,
+            page_previews::Outcome::Ready {
+                handle: iced::widget::image::Handle::from_rgba(20, 10, vec![0xff; 800]),
+                size: (20, 10),
+            },
+        ));
+        let built = PAGE_CARD_VIEWS.with(std::cell::Cell::get);
+        texts(&runtime, &mut tree);
+        assert_eq!(
+            PAGE_CARD_VIEWS.with(std::cell::Cell::get) - built,
+            1,
+            "child={child}"
+        );
+    }
 }

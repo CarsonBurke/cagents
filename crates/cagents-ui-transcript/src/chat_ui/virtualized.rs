@@ -261,12 +261,44 @@ pub fn column<'a, Message: 'a>(
     rows: Vec<Row<'a, Message>>,
     window: Window,
 ) -> Element<'a, Message> {
+    vertical(rows, window, None)
+}
+
+/// Brackets redraw events sent to the intersecting rows, including when
+/// none of them intersects the viewport.
+pub fn observed_column<'a, Message: 'a>(
+    rows: Vec<Row<'a, Message>>,
+    window: Window,
+    before_redraw: impl Fn() + 'a,
+    after_redraw: impl Fn(&mut Shell<'_, Message>) + 'a,
+) -> Element<'a, Message> {
+    vertical(
+        rows,
+        window,
+        Some(Redraw {
+            before: Box::new(before_redraw),
+            after: Box::new(after_redraw),
+        }),
+    )
+}
+
+struct Redraw<'a, Message> {
+    before: Box<dyn Fn() + 'a>,
+    after: Box<dyn Fn(&mut Shell<'_, Message>) + 'a>,
+}
+
+fn vertical<'a, Message: 'a>(
+    rows: Vec<Row<'a, Message>>,
+    window: Window,
+    redraw: Option<Redraw<'a, Message>>,
+) -> Element<'a, Message> {
     Element::new(Column {
         rows: Rows::Explicit(rows),
         window,
         revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
         axis: Axis::Vertical,
         cross_estimate: 0.0,
+        redraw,
     })
 }
 
@@ -283,6 +315,7 @@ pub fn row<'a, Message: 'a>(
         revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
         axis: Axis::Horizontal,
         cross_estimate: height,
+        redraw: None,
     })
 }
 
@@ -343,6 +376,7 @@ pub fn lines<'a, Message: 'a>(
         revision: NEXT_COLUMN.fetch_add(1, Ordering::Relaxed),
         axis: Axis::Vertical,
         cross_estimate: 0.0,
+        redraw: None,
     })
 }
 
@@ -468,6 +502,7 @@ impl<Message> std::ops::IndexMut<usize> for Rows<'_, Message> {
 struct Column<'a, Message> {
     axis: Axis,
     cross_estimate: f32,
+    redraw: Option<Redraw<'a, Message>>,
     revision: u64,
     rows: Rows<'a, Message>,
     window: Window,
@@ -1108,6 +1143,15 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let redraw = self.redraw.as_ref().filter(|_| {
+            matches!(
+                event,
+                Event::Window(iced::window::Event::RedrawRequested(_))
+            )
+        });
+        if let Some(redraw) = redraw {
+            (redraw.before)();
+        }
         let state = tree.state.downcast_mut::<State>();
         for (((index, _), child), child_layout) in state
             .mounted
@@ -1132,6 +1176,9 @@ impl<'a, Message: 'a> Widget<Message, cosmic::Theme, cosmic::Renderer> for Colum
                         viewport,
                     );
             }
+        }
+        if let Some(redraw) = redraw {
+            (redraw.after)(shell);
         }
     }
     fn draw(

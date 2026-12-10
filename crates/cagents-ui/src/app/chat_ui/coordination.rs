@@ -261,10 +261,12 @@ impl Coordinated {
         self.reading.is_card()
     }
 
-    /// Whether the step is a page an agent showed, whose card draws its
-    /// preview.
-    pub(super) fn shows_page(&self) -> bool {
-        matches!(self.reading.kind, Kind::Artifact(_)) && self.reading.outcome.artifact.is_some()
+    /// The saved page whose preview this card draws.
+    pub(super) fn shown_page(&self) -> Option<&crate::artifact::Shown> {
+        match (&self.reading.kind, &self.reading.outcome.artifact) {
+            (Kind::Artifact(_), Some(shown)) => Some(shown),
+            _ => None,
+        }
     }
 
     /// Whether the step is a message to another agent, which folds with the
@@ -1796,12 +1798,24 @@ impl Runtime {
         coordinated: &Coordinated,
         raw: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
+        self.coordination_card_with_page_head(item, coordinated, raw, None)
+    }
+
+    pub(super) fn coordination_card_with_page_head<'a>(
+        &self,
+        item: &chat::Item,
+        coordinated: &Coordinated,
+        raw: Option<Element<'a, Message>>,
+        page_head: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
         let (status, output) = reported(item, coordinated);
         let head = match (
             &coordinated.reading.kind,
             &coordinated.reading.outcome.artifact,
         ) {
-            (Kind::Artifact(_), Some(shown)) => self.artifact_view(item, shown),
+            (Kind::Artifact(_), Some(shown)) => {
+                page_head.unwrap_or_else(|| self.artifact_view(item, shown))
+            }
             (kind, _) => {
                 let row = match kind {
                     Kind::Message(message) => {
@@ -2013,11 +2027,13 @@ impl Runtime {
     /// A page the agent showed, kept by the daemon: its title, what it is,
     /// and the one control the card is for, which opens it. The card's menu
     /// shows the command behind it, as a row's does.
-    fn artifact_view(
+    pub(super) fn artifact_view(
         &self,
         item: &chat::Item,
         shown: &crate::artifact::Shown,
     ) -> Element<'static, Message> {
+        #[cfg(test)]
+        super::view::PAGE_CARD_VIEWS.with(|built| built.set(built.get() + 1));
         let title = design::transcript_name(shown.title.clone())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
         let (preview, mark) = self.page_preview(shown);

@@ -12,9 +12,8 @@
 //! this executable; where it isn't, a card shows a preview drawn before, if
 //! there is one, and otherwise none.
 //!
-//! Pages are drawn newest request first, since that is the card the person
-//! just reached, and a request whose preview was drawn while it waited is
-//! answered from the cache.
+//! Of the cards still in sight, the newest request is drawn first. A
+//! request whose preview was drawn while it waited is answered from the cache.
 
 use std::{
     collections::HashMap,
@@ -25,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
         mpsc,
     },
@@ -89,15 +88,79 @@ pub enum Preview {
     Failed(String),
     /// The snapshot host couldn't draw it just now; asking later may.
     Later,
+    /// The card scrolled away before this request could start.
+    OutOfSight,
+}
+
+type Seen = ((Uuid, bool), u64);
+
+/// A coherent snapshot of one transcript's visible preview requests. The
+/// sight number also tells the UI when a card was rearmed for another read.
+#[derive(Default)]
+pub(crate) struct Visibility(Arc<Mutex<Vec<Seen>>>);
+
+impl Visibility {
+    pub(crate) fn publish(&self, seen: &mut Vec<Seen>, mut entered: impl FnMut(Seen)) {
+        let mut visible = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &request in seen.iter() {
+            if !visible.contains(&request) {
+                entered(request);
+            }
+        }
+        std::mem::swap(&mut *visible, seen);
+        seen.clear();
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn request(&self, id: Uuid, dark: bool) -> Interest {
+        Interest {
+            visible: Arc::downgrade(&self.0),
+            key: (id, dark),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Interest {
+    visible: Weak<Mutex<Vec<Seen>>>,
+    key: (Uuid, bool),
+}
+
+impl Interest {
+    pub(crate) fn in_view(&self) -> bool {
+        self.visible.upgrade().is_some_and(|visible| {
+            visible
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|&(key, _)| key == self.key)
+        })
+    }
 }
 
 /// Page `id`'s preview in the color scheme `dark` says: the image drawn
 /// before, or one drawn now.
-pub async fn preview(id: Uuid, dark: bool) -> Preview {
+pub(crate) async fn preview(interest: &Interest) -> Preview {
+    let (id, dark) = interest.key;
     let view = view(dark);
-    let known = tokio::task::spawn_blocking(move || known(id, view))
-        .await
-        .unwrap_or(Some(Preview::Later));
+    let cached_interest = interest.clone();
+    let known = tokio::task::spawn_blocking(move || {
+        if !cached_interest.in_view() {
+            return Some(Preview::OutOfSight);
+        }
+        known(id, view)
+    })
+    .await
+    .unwrap_or(Some(Preview::Later));
     if let Some(known) = known {
         return known;
     }
@@ -105,7 +168,10 @@ pub async fn preview(id: Uuid, dark: bool) -> Preview {
     if jobs()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .send(Job { id, view, reply })
+        .send(Job {
+            interest: interest.clone(),
+            reply,
+        })
         .is_err()
     {
         return Preview::Later;
@@ -253,9 +319,23 @@ enum Failure {
 }
 
 struct Job {
-    id: Uuid,
-    view: SnapshotView,
+    interest: Interest,
     reply: tokio::sync::oneshot::Sender<Preview>,
+}
+
+/// Skip requests the transcript has since scrolled away from. Only inspect
+/// visibility when picking the next draw; an already-started draw can finish.
+fn next_visible(waiting: &mut Vec<Job>) -> Option<Job> {
+    while let Some(job) = waiting.pop() {
+        if job.reply.is_closed() {
+            continue;
+        }
+        if job.interest.in_view() {
+            return Some(job);
+        }
+        let _ = job.reply.send(Preview::OutOfSight);
+    }
+    None
 }
 
 fn jobs() -> &'static Mutex<mpsc::Sender<Job>> {
@@ -282,7 +362,7 @@ struct Service {
 }
 
 impl Service {
-    /// Draws the newest job waiting, again and again, starting the host for
+    /// Draws the newest job still in sight, starting the host for
     /// the first and stopping it once none has come for [`IDLE`].
     fn serve(mut self, jobs: &mpsc::Receiver<Job>) {
         let mut waiting: Vec<Job> = Vec::new();
@@ -300,10 +380,11 @@ impl Service {
                 }
             }
             waiting.extend(jobs.try_iter());
-            // A card no longer waiting for its preview needs nothing drawn.
-            waiting.retain(|job| !job.reply.is_closed());
-            let Some(job) = waiting.pop() else { continue };
-            let preview = self.answer(job.id, job.view);
+            let Some(job) = next_visible(&mut waiting) else {
+                continue;
+            };
+            let (id, dark) = job.interest.key;
+            let preview = self.answer(id, view(dark));
             let _ = job.reply.send(preview);
         }
         if let Some(host) = self.host.take() {
@@ -597,6 +678,43 @@ impl Drop for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visible_request_skips_newer_requests_that_scrolled_away() {
+        let visibility = Visibility::default();
+        let page = |n| Uuid::from_u128(n);
+        let job = |id| {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            (
+                Job {
+                    interest: visibility.request(id, false),
+                    reply,
+                },
+                answer,
+            )
+        };
+        visibility.publish(
+            &mut vec![((page(1), false), 0), ((page(2), false), 0)],
+            |_| {},
+        );
+        let (older, _older_reply) = job(page(1));
+        let (mut waiting, mut hidden_reply) = {
+            let (newer, reply) = job(page(2));
+            (vec![older, newer], reply)
+        };
+        visibility.publish(
+            &mut vec![((page(1), false), 0), ((page(3), false), 0)],
+            |_| {},
+        );
+        let (closed, receiver) = job(page(3));
+        drop(receiver);
+        waiting.push(closed);
+
+        let chosen = next_visible(&mut waiting).expect("the card still in sight");
+        assert_eq!(chosen.interest.key.0, page(1));
+        assert_eq!(hidden_reply.try_recv(), Ok(Preview::OutOfSight));
+        assert!(waiting.is_empty());
+    }
 
     #[test]
     fn previews_are_kept_apart_by_page_layout_and_scheme() {

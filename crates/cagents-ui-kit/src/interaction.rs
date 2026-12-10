@@ -695,6 +695,17 @@ pub fn fade_overflow<'a, Message: 'a>(
 pub fn inert<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     Element::new(Inert {
         content: content.into(),
+        clip_redraw: false,
+    })
+}
+
+/// An inert viewport whose bounds also clip visibility observed on redraw.
+pub fn clipped_inert<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Inert {
+        content: content.into(),
+        clip_redraw: true,
     })
 }
 
@@ -2891,6 +2902,7 @@ impl<Message> Widget<Message, Theme, Renderer> for OverflowFade<'_, Message> {
 
 struct Inert<'a, Message> {
     content: Element<'a, Message>,
+    clip_redraw: bool,
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Inert<'_, Message> {
@@ -2928,6 +2940,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Inert<'_, Message> {
         viewport: &Rectangle,
     ) {
         if let Event::Window(window::Event::RedrawRequested(_)) = event {
+            let viewport = if self.clip_redraw {
+                layout.bounds().intersection(viewport).unwrap_or_default()
+            } else {
+                *viewport
+            };
             self.content.as_widget_mut().update(
                 &mut tree.children[0],
                 event,
@@ -2936,7 +2953,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Inert<'_, Message> {
                 renderer,
                 clipboard,
                 shell,
-                viewport,
+                &viewport,
             );
         }
     }
