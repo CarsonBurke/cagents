@@ -2,7 +2,7 @@ use cagents::account::{
     AccountHome, LiveReport, UsageStatus,
     claude::LiveUpdate,
     codex::LoginUpdate,
-    observations::{Catalog, CatalogObservation},
+    observations::{Catalog, CatalogObservation, Entry},
 };
 
 use super::*;
@@ -29,6 +29,116 @@ fn answer(request: Request, snapshot: UsageSnapshot, identity: Option<Identity>)
 
 fn ok(at: Millis) -> UsageSnapshot {
     UsageSnapshot::state(UsageStatus::Ok, "", at)
+}
+
+#[test]
+fn cached_usage_cannot_rewind_a_codex_window_advanced_without_the_account_clock() {
+    use cagents::account::{UsageWindow, WindowKind, codex::LimitsUpdate};
+
+    let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+    let window = |used| UsageWindow {
+        key: "codex:primary".into(),
+        label: "Session".into(),
+        kind: WindowKind::Session,
+        used,
+        resets_at: None,
+        span_secs: None,
+        binding: false,
+    };
+    let reading = |at, used| {
+        let mut snapshot = ok(at);
+        snapshot.ordinary_usage_allowed = Some(true);
+        snapshot.windows.push(window(used));
+        Entry {
+            identity: Some(Identity {
+                email: Some("codex@example.invalid".into()),
+                ..Identity::default()
+            }),
+            snapshot,
+            inventory_observed_at: Some(at),
+        }
+    };
+    let initial = NOW - 3_000;
+    owner.restore(true, Some(reading(initial, 0.2)), NOW);
+    let update = LimitsUpdate {
+        windows: vec![window(0.8)],
+        credits: None,
+        plan: None,
+        limited: false,
+    };
+    assert!(
+        owner
+            .report([(LiveReport::CodexLimits(update), NOW)], Some(true), NOW)
+            .save_usage
+    );
+    let live = owner.snapshot().unwrap().clone();
+    assert_eq!(live.observed_at, initial);
+    assert_eq!(live.windows[0].used, 0.8);
+
+    owner.restore(true, Some(reading(NOW - 1_000, 0.2)), NOW);
+    assert_eq!(owner.snapshot(), Some(&live));
+
+    // Another window can have opened on the same sparse observation.
+    let mut reopened = ProbeOwner::new(Account::system(Provider::Codex));
+    reopened.restore(
+        true,
+        Some(Entry {
+            snapshot: live,
+            ..reading(initial, 0.2)
+        }),
+        NOW,
+    );
+    reopened.restore(true, Some(reading(NOW - 1_000, 0.2)), NOW);
+    assert_eq!(reopened.snapshot().unwrap().windows[0].used, 0.8);
+
+    for owner in [&mut owner, &mut reopened] {
+        owner.restore(true, Some(reading(NOW + 1, 0.9)), NOW + 1);
+        assert_eq!(owner.snapshot().unwrap().windows[0].used, 0.9);
+        assert!(owner.has_fresh_cached_usage(NOW + 1));
+    }
+}
+
+#[test]
+fn unidentified_cached_usage_does_not_satisfy_refocus() {
+    for identity in [
+        None,
+        Some(Identity {
+            plan: Some("plus".into()),
+            ..Identity::default()
+        }),
+    ] {
+        let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+        owner.restore(
+            true,
+            Some(Entry {
+                identity,
+                snapshot: ok(NOW),
+                inventory_observed_at: Some(NOW),
+            }),
+            NOW,
+        );
+        assert!(owner.snapshot().is_some());
+        assert!(!owner.has_fresh_cached_usage(NOW));
+    }
+
+    let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+    let probe = request(&mut owner, Trigger::Manual, NOW);
+    let identity = Identity {
+        email: Some("claude@example.invalid".into()),
+        ..Identity::default()
+    };
+    applied(
+        &mut owner,
+        answer(probe, ok(NOW), Some(identity.clone())),
+        NOW,
+    );
+    let next = NOW + schedule::REFRESH_INTERVAL;
+    let probe = request(&mut owner, Trigger::Focus, next);
+    let mut cached = ok(next);
+    cached.source = cagents::account::UsageSource::Cache;
+    applied(&mut owner, answer(probe, cached, None), next);
+    assert_eq!(owner.identity(), Some(&identity));
+    assert!(!owner.has_fresh_cached_usage(next));
 }
 
 fn applied(owner: &mut ProbeOwner, reply: Reply, now: Millis) -> Effects {

@@ -13400,7 +13400,10 @@ mod app_tests {
                 id: id.clone(),
                 present: true,
                 entry: Some(Entry {
-                    identity: None,
+                    identity: Some(Identity {
+                        email: Some("account@example.invalid".into()),
+                        ..Identity::default()
+                    }),
                     snapshot: UsageSnapshot::state(UsageStatus::Ok, "", cached_at),
                     inventory_observed_at: Some(cached_at),
                 }),
@@ -13415,6 +13418,54 @@ mod app_tests {
         assert_eq!(state.probe.inventory_observed_at(), Some(cached_at));
         assert!(app.account_ui.pending_probe_for_test(&id).is_none());
         assert!(!app.account_ui.focus_discovery_pending);
+    }
+
+    #[test]
+    fn refocus_rechecks_unidentified_shared_usage_over_a_known_login() {
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.set_registry(Registry::default());
+        app.refresh_ui.focused = false;
+        let id = Account::system(Provider::Claude).id();
+        let now = now_ms();
+        let older = now - 2 * schedule::DISPLAY_STALE_AFTER;
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state.usage_for_test().present = true;
+        state.usage_for_test().identity = Some(Identity {
+            email: Some("known@example.invalid".into()),
+            ..Identity::default()
+        });
+        state.usage_for_test().snapshot =
+            Some(UsageSnapshot::state(UsageStatus::Limited, "", older));
+        state.probe.set_inventory_time_for_test(older);
+        state.schedule_for_test().observe(older);
+
+        app.refresh_ui.focused = true;
+        drop(app.accounts_focus_changed(true, true));
+        drop(app.update_account_ui(Action::Located {
+            generation: app.account_ui.discovery_generation,
+            owners: app.account_ui.discovery_owners(),
+            restored: vec![Restored {
+                id: id.clone(),
+                present: true,
+                entry: Some(Entry {
+                    identity: Some(Identity {
+                        plan: Some("plus".into()),
+                        ..Identity::default()
+                    }),
+                    snapshot: UsageSnapshot::state(UsageStatus::Ok, "", now),
+                    inventory_observed_at: Some(now),
+                }),
+            }],
+            installed: BTreeMap::from([(Provider::Claude, true)]),
+        }));
+
+        let state = app.account_ui.account(&id).unwrap();
+        assert_eq!(state.probe.snapshot().unwrap().observed_at, older);
+        assert_eq!(
+            state.probe.identity().unwrap().email.as_deref(),
+            Some("known@example.invalid")
+        );
+        assert!(app.account_ui.pending_probe_is_forced_for_test(&id));
     }
 
     #[test]
