@@ -24,9 +24,11 @@ DEFAULT_FRONTEND_THREADS = 8
 UNDEFINED = re.compile(rb"\bundefined (?:hidden symbol|symbol|reference to)\b", re.I)
 COLOR = re.compile(rb"\x1b\[[0-9;]*m")
 HUMAN_DIAGNOSTIC = re.compile(rb"^(?:error|warning|note|help)(?:\[[^]]+\])?:")
-# Rustc exits with this status only when it panics, never for an error in the
-# code it compiles.
+# Rustc exits with 101 only when it panics, never for an error in the code it
+# compiles. A deadlock its query system cannot break aborts the process from a
+# helper thread instead, and a race can also end in a memory fault.
 COMPILER_PANIC = 101
+COMPILER_CRASHES = (-signal.SIGABRT, -signal.SIGSEGV, -signal.SIGBUS)
 PANIC_MARKERS = (b"internal compiler error", b"thread 'rustc' panicked", b"query stack during panic")
 CRASH_JOURNAL = "frontend-crashes.jsonl"
 CRASH_JOURNAL_BYTES = 1024 * 1024
@@ -96,9 +98,13 @@ def parallel_frontend(arguments):
 
 
 def serial_frontend(arguments):
-    """The command and environment `parallel_frontend` started from."""
-    del os.environ["RUSTC_BOOTSTRAP"]
-    return [word for word in arguments if not word.startswith(("-Zthreads=", "-Zallow-features="))]
+    """The same compile on one thread.
+
+    Rustc doesn't track the thread count, so this reuses the crashed run's
+    incremental state and produces the crate hash dependents may already
+    have read. Dropping `-Zallow-features=` instead would change both.
+    """
+    return [word if not word.startswith("-Zthreads=") else "-Zthreads=1" for word in arguments]
 
 
 def panicked(record):
@@ -464,7 +470,7 @@ def main(arguments):
     if shadow:
         elapsed_ms = (time.monotonic_ns() - monotonic) // 1_000_000
 
-    if parallel and status == COMPILER_PANIC:
+    if parallel and (status == COMPILER_PANIC or status in COMPILER_CRASHES):
         threads = flag(arguments, "-Zthreads")
         arguments = serial_frontend(arguments)
         print(f"cargo-gate: the parallel frontend crashed the compiler on {flag(arguments, '--crate-name')}; "
@@ -472,17 +478,20 @@ def main(arguments):
         crash, held = held, []
         shadow = False
         undefined = human_link = False
+        # Count what Cargo has seen across both runs, for a link retry after this.
+        seen = forwarded.copy()
         with compiler(arguments) as rustc:
             for record in diagnostics(rustc.stderr):
                 plain = COLOR.sub(b"", record)
                 human_link = human_link or plain.startswith(b"error: linking with ")
                 undefined = undefined or diagnostic(record) or (human_link and bool(UNDEFINED.search(plain)))
-                if forwarded[record]:
-                    forwarded[record] -= 1
+                if seen[record]:
+                    seen[record] -= 1
                 elif human_link or undefined:
                     held.append(record)
                 else:
                     forward(record)
+                    forwarded[record] += 1
             status = rustc.wait()
         record_crash(flag(arguments, "--crate-name"), threads, crash, status)
 
