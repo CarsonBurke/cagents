@@ -570,6 +570,11 @@ mod tests {
         let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        std::fs::write(
+            path.parent().unwrap().join("context-usage"),
+            r#"{"totalTokens":424242,"maxTokens":1000000}"#,
+        )
+        .unwrap();
         let handle = host.lock().unwrap().chats[&source.id].handle.clone();
         let provider = handle.provider_process().unwrap();
         let client = 17;
@@ -595,9 +600,20 @@ mod tests {
         let admitted = agent_execution::admit_chat_input(&host, source.id, &handle).unwrap();
         sweep.collect(&host, u64::MAX);
         assert!(provider.is_current());
+        // Opening the pane asks Claude for context usage. Its reply can
+        // advance the actor generation while an idle close is being reserved.
+        agent_execution::tests::eventually(
+            || {
+                handle.usage().context_tokens == 424242
+                    && handle.check_update_readiness().unwrap()
+                        == chat::runtime::UpdateReadiness::Idle
+            },
+            "the visible pane's initial context request did not settle",
+        );
         admitted.finish(false);
 
         sweep.collect(&host, u64::MAX);
+        assert!(handle.provider_parked());
         assert!(provider.reaped());
         let snapshot = handle.snapshot(None).unwrap();
         assert!(snapshot.exited && snapshot.provider_parked);
