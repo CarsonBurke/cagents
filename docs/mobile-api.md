@@ -493,10 +493,10 @@ with more than its text (to run outside the sandbox, in the background,
 for longer than usual or in another directory, say), offers nothing: open
 the conversation to answer it.
 
-The bridge offers the feature only when the computer's cagents daemon
-takes such answers and names the requests it takes them for (its
-`chat.answer_pending.v1` and `chat.pending_requests.v1` operations), so a
-daemon not yet restarted after an update leaves it out.
+The bridge offers the feature when the computer's cagents daemon takes
+answers through `chat.answer_pending.v1` and provides their tokens through
+`mobile.sessions.v1` or `chat.pending_requests.v1`. The combined session read
+returns the request summaries and their tokens with the session list.
 
 `request.answer` sends an answer, a `quick` one or one the person composed,
 with the `token` instead of the request's `id`, and needs no watch. It is

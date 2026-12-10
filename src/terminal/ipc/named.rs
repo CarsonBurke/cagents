@@ -386,6 +386,50 @@ impl Operation for ChatPendingRequests {
     type Reply = ChatPendingRequestsReply;
 }
 
+/// A phone's session listing with answer tokens from the same read.
+#[derive(Serialize, Deserialize)]
+pub struct MobileSessions;
+
+impl Operation for MobileSessions {
+    const CAPABILITY: Capability = Capability::MobileSessions;
+    // When the combined listing exceeds the frame limit, use the separate
+    // baseline listing and ChatPendingRequests reads.
+    type Reply = Option<Vec<MobileSession>>;
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct MobileSession {
+    // Member's wire layout is part of the recorded mobile.sessions.v1
+    // contract. A layout change must preserve this revision's decoding.
+    member: crate::agent_execution::directory::Member,
+    request: Option<PendingRequestLine>,
+}
+
+impl From<crate::agent_execution::directory::Member> for MobileSession {
+    fn from(mut member: crate::agent_execution::directory::Member) -> Self {
+        let request = member
+            .request
+            .take()
+            .map(|request| PendingRequestLine::new(member.session.id, request));
+        Self { member, request }
+    }
+}
+
+impl From<MobileSession> for crate::agent_execution::directory::Member {
+    fn from(
+        MobileSession {
+            mut member,
+            request,
+        }: MobileSession,
+    ) -> Self {
+        member.request = request
+            .map(PendingRequestLine::into_summary)
+            .filter(|(chat, _)| *chat == member.session.id)
+            .map(|(_, summary)| summary);
+        member
+    }
+}
+
 /// One session's [`crate::chat::RequestSummary`], whole.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingRequestLine {
@@ -1582,6 +1626,90 @@ mod tests {
         let (chat, summary) = reply.requests[0].clone().into_summary();
         assert_eq!(chat.as_uuid(), reply.requests[0].chat_id);
         assert_eq!(PendingRequestLine::new(chat, summary), reply.requests[0]);
+    }
+
+    #[test]
+    fn mobile_sessions_frames_match_the_recording() {
+        use crate::{
+            agent::{ActivityState, Provider},
+            agent_execution::{Lineage, directory},
+            chat::{QuickAnswer, RequestKind, RequestSummary},
+        };
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/mobile.sessions.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let id = TerminalId::from_uuid(uuid::Uuid::from_u128(0x000102030405060708090a0b0c0d0e0f));
+        let member = directory::Member {
+            session: directory::Entry {
+                id,
+                surface: directory::Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: None,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: ActivityState::Approval,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: None,
+                relation: directory::Relation::Peer,
+                lineage: Lineage(id),
+            },
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: None,
+            cache: None,
+            context: None,
+            request: Some(RequestSummary {
+                kind: RequestKind::Approval,
+                summary: "Run ls".into(),
+                id: "call-1".into(),
+                token: "tok".into(),
+                quick: vec![QuickAnswer {
+                    label: "Allow".into(),
+                    action: "allow".into(),
+                    answers: Vec::new(),
+                    declines: false,
+                }],
+            }),
+        };
+        let feature = MobileSessions::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let sent = NamedEnvelope::new(298, 42, proof.clone(), feature, MobileSessions).unwrap();
+        let reply = Some(vec![MobileSession::from(member.clone())]);
+        let answered = NamedEnvelope::new(298, 42, proof, feature, reply).unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let hex: String = bytes
+                .into_iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        let sessions = answered
+            .decode_payload::<<MobileSessions as Operation>::Reply>()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sessions
+                .into_iter()
+                .map(directory::Member::from)
+                .collect::<Vec<_>>(),
+            [member]
+        );
     }
 
     #[test]

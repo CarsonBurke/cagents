@@ -1319,6 +1319,26 @@ impl ControlClient {
         }
     }
 
+    /// Lists sessions and their complete request summaries together, when
+    /// the daemon supports both this read and answers by token.
+    pub fn mobile_sessions_with_requests(
+        &mut self,
+    ) -> Result<Option<Vec<crate::agent_execution::directory::Member>>, ControlError> {
+        use terminal::ipc::capabilities::Capability;
+        if !self.supports(Capability::ChatAnswerPending)
+            || !self.supports(Capability::MobileSessions)
+        {
+            return Ok(None);
+        }
+        self.stream
+            .set_read_timeout(Some(io_timeout()))
+            .map_err(ControlError::Configure)?;
+        Ok(self
+            .request_named(terminal::ipc::named::MobileSessions)?
+            .flatten()
+            .map(|sessions| sessions.into_iter().map(Into::into).collect()))
+    }
+
     pub fn watch_notifications(
         &mut self,
         presence: crate::notifications::Presence,
@@ -1471,11 +1491,12 @@ impl ControlClient {
     }
 
     /// Whether this daemon takes [`Self::answer_pending`] and tells which
-    /// requests it takes them for, with [`Self::pending_requests`].
+    /// requests it takes them for, with either session read.
     pub fn answers_pending(&self) -> bool {
         use terminal::ipc::capabilities::Capability;
         self.supports(Capability::ChatAnswerPending)
-            && self.supports(Capability::ChatPendingRequests)
+            && (self.supports(Capability::MobileSessions)
+                || self.supports(Capability::ChatPendingRequests))
     }
 
     /// Each waiting session's first pending request, whole, as
