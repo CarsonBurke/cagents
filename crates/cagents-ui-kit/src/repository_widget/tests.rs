@@ -9917,9 +9917,16 @@ fn directory_search_is_on_demand_and_capped_to_visible_rows() {
         vec!["nested/deeper/note.txt", "nested/note.md"],
         "search must find nested files without listing the whole tree first"
     );
-    assert_eq!((found.hidden, found.stopped), (0, None));
+    assert_eq!(
+        (found.hidden, found.coverage),
+        (0, SearchCoverage::default())
+    );
     let none = search_directory_files(root.path(), "missing", &CancellationToken::new()).unwrap();
     assert_eq!(none, FileMatches::default());
+    assert!(
+        search_directory_files(&root.path().join("gone"), "note", &CancellationToken::new())
+            .is_err()
+    );
 }
 
 #[test]
@@ -9952,7 +9959,23 @@ fn a_listed_search_skips_an_unreadable_folder_but_fails_when_the_listing_does() 
         .map(|file| file.path.to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, vec!["notes/deep-note.md", "top-note.md"]);
-    assert_eq!((found.hidden, found.stopped), (0, None));
+    assert_eq!(found.hidden, 0);
+    assert_eq!(
+        found.coverage,
+        SearchCoverage {
+            stopped: None,
+            skipped_folders: true,
+        }
+    );
+    let capped = search_listed_files("missing", &token, 2, tree(None)).unwrap();
+    assert!(capped.files.is_empty());
+    assert_eq!(
+        capped.coverage,
+        SearchCoverage {
+            stopped: Some(SearchStop::Folders(2)),
+            skipped_folders: true,
+        }
+    );
     assert_eq!(
         search_listed_files("note", &token, 10, tree(Some("notes"))),
         Err("Lost the connection.".to_owned()),
@@ -9995,19 +10018,23 @@ fn a_listed_search_reports_where_it_stopped_without_inventing_matches() {
         FileMatches {
             files: Vec::new(),
             hidden: 0,
-            stopped: Some(SearchStop::Folders(3)),
+            coverage: SearchCoverage {
+                stopped: Some(SearchStop::Folders(3)),
+                skipped_folders: false,
+            },
         },
         "an unsearched folder is not a hidden match"
     );
     let partial = search_listed_files("file", &token, 3, chain(10)).unwrap();
     assert_eq!(partial.files.len(), 3);
     assert_eq!(
-        (partial.hidden, partial.stopped),
+        (partial.hidden, partial.coverage.stopped),
         (0, Some(SearchStop::Folders(3)))
     );
     assert_eq!(
         search_listed_files("file", &token, 3, chain(3))
             .unwrap()
+            .coverage
             .stopped,
         None,
         "a walk that listed every folder searched them all"
@@ -10030,21 +10057,34 @@ fn a_listed_search_counts_the_matches_it_does_not_return() {
     })
     .unwrap();
     assert_eq!(found.files.len(), crate::sidebar::MAX_VISIBLE_FILE_ROWS);
-    assert_eq!((found.hidden, found.stopped), (extra, None));
+    assert_eq!(
+        (found.hidden, found.coverage),
+        (extra, SearchCoverage::default())
+    );
 }
 
 /// A search of this computer stops after so many files and folders, however
 /// few folders that took, and says so.
 #[test]
 fn a_search_reports_the_entries_it_stopped_after() {
-    let entries = (0..=MAX_FILE_SEARCH_VISITS)
-        .map(|index| RepositoryFile {
-            path: PathBuf::from(format!("entry-{index}")),
-            ..RepositoryFile::default()
-        })
-        .collect::<Vec<_>>();
-    let found = search_listed_files("missing", &CancellationToken::new(), usize::MAX, |_| {
-        Ok(Some(entries.clone()))
+    let found = search_listed_files("missing", &CancellationToken::new(), usize::MAX, |folder| {
+        let entries = if folder.as_os_str().is_empty() {
+            (0..5)
+                .map(|index| RepositoryFile {
+                    path: PathBuf::from(format!("folder-{index}")),
+                    directory: true,
+                    ..RepositoryFile::default()
+                })
+                .collect()
+        } else {
+            (0..(MAX_FILE_SEARCH_VISITS / 5))
+                .map(|index| RepositoryFile {
+                    path: folder.join(format!("entry-{index}")),
+                    ..RepositoryFile::default()
+                })
+                .collect()
+        };
+        Ok(Some(entries))
     })
     .unwrap();
     assert_eq!(
@@ -10052,7 +10092,10 @@ fn a_search_reports_the_entries_it_stopped_after() {
         FileMatches {
             files: Vec::new(),
             hidden: 0,
-            stopped: Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS)),
+            coverage: SearchCoverage {
+                stopped: Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS)),
+                skipped_folders: false,
+            },
         }
     );
 }

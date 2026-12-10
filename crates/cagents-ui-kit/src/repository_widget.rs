@@ -10717,17 +10717,22 @@ pub fn search_directory_files_for_quick_open_cancellable(
     search_directory_files(root, query, token).map(|found| found.files)
 }
 
-/// What a folder search found: the first matches, how many more it counted,
-/// and, when it gave up before walking the whole tree, where it stopped.
+/// What a folder search found and how much of the tree it searched.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileMatches {
     pub files: Vec<RepositoryFile>,
     /// Matches found beyond `files`, among the folders the search reached.
     /// A count of what was found, never an estimate of what was not.
     pub hidden: usize,
-    /// The bound the walk reached before it ran out of folders, if any:
-    /// beyond it, files that match were never looked at.
+    pub coverage: SearchCoverage,
+}
+
+/// Limits on what a folder search was able to inspect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SearchCoverage {
     pub stopped: Option<SearchStop>,
+    /// At least one folder could not be listed, even if the walk continued.
+    pub skipped_folders: bool,
 }
 
 impl FileMatches {
@@ -10745,7 +10750,7 @@ impl FileMatches {
 pub enum SearchStop {
     /// It listed this many folders, each a request to a device.
     Folders(usize),
-    /// It looked at this many files and folders on this computer.
+    /// It looked at this many files and folders.
     Entries(usize),
 }
 
@@ -10878,7 +10883,12 @@ pub fn search_directory_files(
     token: &CancellationToken,
 ) -> Result<FileMatches, String> {
     search_listing(query, token, usize::MAX, |directory| {
-        Ok(load_directory_listing(root, directory).ok())
+        let entries = load_directory_listing(root, directory);
+        if directory.as_os_str().is_empty() {
+            entries.map(Some)
+        } else {
+            Ok(entries.ok())
+        }
     })
 }
 
@@ -10901,17 +10911,18 @@ fn search_listing(
             break;
         }
         if folders == max_folders {
-            found.stopped = Some(SearchStop::Folders(max_folders));
+            found.coverage.stopped = Some(SearchStop::Folders(max_folders));
             break;
         }
         folders += 1;
         let Some(entries) = list(&directory)? else {
+            found.coverage.skipped_folders = true;
             continue;
         };
         for entry in entries {
             visited += 1;
             if visited > MAX_FILE_SEARCH_VISITS {
-                found.stopped = Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS));
+                found.coverage.stopped = Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS));
                 break 'walk;
             }
             if entry.directory {

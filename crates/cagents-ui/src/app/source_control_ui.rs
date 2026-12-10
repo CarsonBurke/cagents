@@ -485,13 +485,13 @@ pub(super) fn folder_read(
     let repository_widget::FileMatches {
         files,
         hidden,
-        stopped,
+        coverage,
     } = read?;
     let listing = FolderListing {
         query,
         files,
         hidden,
-        stopped,
+        coverage,
     };
     if previous == Some(&listing) {
         return Ok(None);
@@ -732,8 +732,10 @@ mod tests {
         // matches from a search that stopped early are a different panel,
         // which says so.
         let stopped = repository_widget::FileMatches {
-            hidden: 2,
-            stopped: Some(repository_widget::SearchStop::Folders(500)),
+            coverage: repository_widget::SearchCoverage {
+                stopped: Some(repository_widget::SearchStop::Folders(500)),
+                skipped_folders: false,
+            },
             ..files()
         };
         let searched_listing = searched.folder_listing().unwrap();
@@ -748,8 +750,11 @@ mod tests {
         assert!(matches!(
             partial.file_search,
             crate::sidebar::FileSearch::Ready {
-                hidden: 2,
-                stopped: Some(repository_widget::SearchStop::Folders(500)),
+                hidden: 0,
+                coverage: repository_widget::SearchCoverage {
+                    stopped: Some(repository_widget::SearchStop::Folders(500)),
+                    skipped_folders: false,
+                },
                 ..
             }
         ));

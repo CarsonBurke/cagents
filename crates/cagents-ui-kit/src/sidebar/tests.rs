@@ -15306,8 +15306,8 @@ fn an_unborn_branch_reads_as_a_new_repository() {
 /// list are still counted, with a narrower filter as their remedy.
 #[test]
 fn a_stopped_folder_search_says_how_far_it_searched() {
-    use crate::repository_widget::{RepositoryFile, SearchStop};
-    let texts = |files: &[&str], hidden: usize, stopped: Option<SearchStop>| {
+    use crate::repository_widget::{RepositoryFile, SearchCoverage, SearchStop};
+    let texts = |files: &[&str], hidden: usize, stopped: Option<SearchStop>, skipped_folders| {
         let source = SourceControlModel::directory_listing(
             main_key(),
             Arc::new(FolderListing {
@@ -15320,7 +15320,10 @@ fn a_stopped_folder_search_says_how_far_it_searched() {
                     })
                     .collect(),
                 hidden,
-                stopped,
+                coverage: SearchCoverage {
+                    stopped,
+                    skipped_folders,
+                },
             }),
         );
         let model = panel_model().with_source_control(Some(source));
@@ -15333,29 +15336,64 @@ fn a_stopped_folder_search_says_how_far_it_searched() {
         )
         .into_iter()
         .map(|(text, _)| text)
-        .filter(|text| text.contains("match") || text.contains("search"))
+        .filter(|text| {
+            text.contains("match") || text.contains("search") || text.contains("not shown")
+        })
         .collect::<Vec<_>>()
     };
     assert_eq!(
-        texts(&[], 0, Some(SearchStop::Folders(500))),
+        texts(&[], 0, Some(SearchStop::Folders(500)), false),
         ["No files match this filter in the first 500 folders."]
     );
     assert_eq!(
-        texts(&["docs/note.md"], 0, Some(SearchStop::Folders(500))),
-        ["Only the first 500 folders were searched; files beyond them may also match."]
+        texts(&["docs/note.md"], 0, Some(SearchStop::Folders(500)), false),
+        ["Only the first 500 folders were searched. Files beyond them may also match."]
     );
     assert_eq!(
-        texts(&["docs/note.md"], 3, Some(SearchStop::Entries(50_000))),
+        texts(
+            &["docs/note.md"],
+            3,
+            Some(SearchStop::Entries(50_000)),
+            false
+        ),
         [
-            "3 more files not shown — narrow the filter. Only the first 50,000 files and \
-             folders were searched; files beyond them may also match."
+            "Only the first 50,000 files and folders were searched. Files beyond them may also match.",
+            "3 more files not shown — narrow the filter.",
         ]
     );
     assert_eq!(
-        texts(&["docs/note.md"], 1, None),
+        texts(&["docs/note.md"], 1, None, false),
         ["1 more file not shown — narrow the filter."]
     );
-    assert_eq!(texts(&[], 0, None), ["No files match this filter."]);
+    assert_eq!(texts(&[], 0, None, false), ["No files match this filter."]);
+    assert_eq!(
+        texts(&[], 0, None, true),
+        ["No files match this filter in the folders searched. Some folders could not be searched."]
+    );
+    assert_eq!(
+        texts(&["docs/note.md"], 0, Some(SearchStop::Folders(500)), true),
+        ["Some folders could not be searched. The search was limited to the first 500 folders."]
+    );
+}
+
+#[test]
+fn a_folder_search_does_not_report_no_matches_while_waiting_for_its_results() {
+    let mut source = SourceControlModel::directory(main_key(), &[]);
+    source.set_reloading(true);
+    let model = panel_model().with_source_control(Some(source));
+    let mut state = panel_state(&model);
+    state.files_filter_open = true;
+    state.files_query = "note".into();
+    let texts = laid_out_texts(
+        worktree_sidebar(&model, &state, 380.0, false, WorktreePanel::Files, false),
+        Size::new(380.0, 4000.0),
+    );
+    assert!(texts.iter().any(|(text, _)| text == "Searching files…"));
+    assert!(
+        texts
+            .iter()
+            .all(|(text, _)| !text.starts_with("No files match"))
+    );
 }
 
 /// A folder project's listing has no checkout behind it, so it has no

@@ -262,6 +262,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![std::path::PathBuf::from("notes/plan.md")]
         );
-        assert_eq!((found.hidden, found.stopped), (0, None));
+        assert_eq!((found.hidden, found.coverage), (0, Default::default()));
     }
 }
