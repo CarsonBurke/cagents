@@ -388,6 +388,18 @@ fn replay_preserves_a_codex_panes_confirmed_thread() {
     );
     subscriber.follow(&mut registry, &learn);
 
+    let revision = registry.view_revision(&scope).unwrap();
+    let stale = edit(
+        &mut registry,
+        channel,
+        Change::Update {
+            before: confirmed.clone(),
+            pane: renamed.clone(),
+        },
+    );
+    assert!(subscriber.follow(&mut registry, &stale).1.is_empty());
+    assert!(registry.view_revision(&scope).unwrap() > revision);
+
     renamed.user_title = Some("Review tomorrow".into());
     let stale = edit(
         &mut registry,
