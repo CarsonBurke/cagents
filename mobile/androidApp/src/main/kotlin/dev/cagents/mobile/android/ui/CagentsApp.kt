@@ -196,10 +196,12 @@ fun CagentsApp(lock: AppLock, vm: MainViewModel = viewModel()) {
     // stacks behind the lock; the entries above keep each screen's state
     // while the lock hides it.
     LockGate(lock) {
-        HostKeyDialogs(vm, onPairAgain = {
-            navigator.select(Destination.Settings)
-            if (navigator.top !is PairingRoute) navigator.push(PairingRoute())
-        })
+        if (navigator.showsHostKeyDialogs) {
+            HostKeyDialogs(vm, onPairAgain = {
+                navigator.select(Destination.Settings)
+                if (navigator.top !is PairingRoute) navigator.push(PairingRoute())
+            })
+        }
         NavigationSuiteScaffold(
             layoutType = layout,
             navigationSuiteItems = {

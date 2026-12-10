@@ -11,6 +11,8 @@ import dev.cagents.mobile.android.ui.PairingRoute
 import dev.cagents.mobile.android.ui.SettingsRoute
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class NavigatorTest {
     private fun navigator(start: Destination = Destination.Agents) = Navigator(
@@ -60,5 +62,17 @@ class NavigatorTest {
         nav.removeAll { it is PairingRoute }
         nav.push(PairingRoute(2))
         assertEquals(listOf<NavKey>(SettingsRoute, PairingRoute(2)), nav.stacks.getValue(Destination.Settings).toList())
+    }
+
+    @Test
+    fun hostKeyWarningsWaitWhilePairing() {
+        val nav = navigator()
+        assertTrue(nav.showsHostKeyDialogs)
+        nav.select(Destination.Settings)
+        nav.push(PairingRoute(offer = 3))
+        assertFalse(nav.showsHostKeyDialogs)
+        // Cancelled: the warning about the computer still set up shows again.
+        nav.back()
+        assertTrue(nav.showsHostKeyDialogs)
     }
 }

@@ -114,6 +114,15 @@ class Navigator(
         }
     }
 
+    /**
+     * Whether a dialog about the current computer's host key may show. Not
+     * while pairing: the code carries the key the phone will trust, and the
+     * pairing screen already says when it replaces another, so warning that
+     * the old computer changed its identity would only alarm the person
+     * doing what fixes it.
+     */
+    val showsHostKeyDialogs: Boolean get() = top !is PairingRoute
+
     /** Removes what [predicate] matches from every stack, keeping each destination's top. */
     fun removeAll(predicate: (NavKey) -> Boolean) {
         stacks.values.forEach { stack -> stack.removeAll { it != stack.first() && predicate(it) } }
