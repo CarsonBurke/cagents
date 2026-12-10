@@ -2127,8 +2127,11 @@ fn a_reopened_stop_notice_exposes_its_wording_and_button_separately() {
         notice
             .as_widget()
             .a11y_nodes(Layout::new(&layout), &tree, mouse::Cursor::Unavailable);
-    assert!(a11y_nodes(&nodes).any(|node| node.node().label() == Some(wording.as_str())));
-    assert!(button_bounds(&nodes, "Ask the agent to check its work, then carry on").is_some());
+    assert!(a11y_nodes(&nodes).any(|node| {
+        node.node().role() == iced_accessibility::accesskit::Role::Paragraph
+            && node.node().label() == Some(wording.as_str())
+    }));
+    assert!(button_bounds(&nodes, CHECK_AND_CONTINUE_LABEL).is_some());
 }
 
 #[test]
