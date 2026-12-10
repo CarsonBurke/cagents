@@ -29,7 +29,6 @@ use crate::{
     github::{
         FileViewedState, GitHubRepoKey, GitHubReviewApi, PullRequest, PullRequestFiles,
         PullRequestKey, PullRequestPage, ReviewContext, ReviewMutationOutcome,
-        remote_for_repository,
     },
     question::Question,
     repository::{
@@ -3672,15 +3671,15 @@ fn load_review(
         });
     }
     let mut initial = Some(initial);
-    let remotes = git
-        .remotes(&target.worktree, cancellation)
-        .map_err(|error| error.to_string())?;
-    let remote = remote_for_repository(&remotes, &target.repository).ok_or_else(|| {
-        format!(
-            "No Git remote in this worktree points at {}/{}.",
-            target.repository.owner, target.repository.name
-        )
-    })?;
+    let remote = git
+        .matching_remote(&target.worktree, &target.repository, cancellation)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            format!(
+                "No Git remote in this worktree points at {}/{}.",
+                target.repository.owner, target.repository.name
+            )
+        })?;
     let mut attempts = 0;
     let (pull_request, context, page, range, discussion_stamp) = loop {
         let snapshot = match initial.take() {
@@ -4189,7 +4188,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn discovered_repository_casing_loads_a_listed_review_from_its_remote() {
+    fn a_listed_review_loads_from_an_ssh_alias_and_checks_its_authority() {
         use crate::github::{GitHubService, ListPullRequestsRequest, PullRequestStateFilter};
         use crate::repository::{CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput};
         use std::{collections::VecDeque, sync::Mutex};
@@ -4236,21 +4235,23 @@ pub(crate) mod tests {
         let refresh = serde_json::json!({"data": {
             "viewer": {"login": "reviewer"}, "repository": {"pullRequest": refresh_pr}
         }});
-        let remote_config = format!("remote.origin.url\ngit@{host}:carsonburke/cagents.git\0");
+        let remote_config =
+            "remote.origin.url\ngit@github-work:carsonburke/cagents.git\0".to_owned();
+        let repo_view = serde_json::json!({
+            "nameWithOwner": "CarsonBurke/Cagents",
+            "url": format!("https://{host}/CarsonBurke/Cagents")
+        })
+        .to_string();
+        let ssh_config = format!("hostname {host}\n");
         let executor = Arc::new(Sequence(Mutex::new(VecDeque::from([
             ("git", "config", remote_config.clone()),
-            (
-                "gh",
-                "repo",
-                serde_json::json!({
-                    "nameWithOwner": "CarsonBurke/Cagents",
-                    "url": format!("https://{host}/CarsonBurke/Cagents")
-                })
-                .to_string(),
-            ),
+            ("gh", "repo", repo_view.clone()),
             ("gh", "list", serde_json::json!([pr.clone()]).to_string()),
             ("gh", "graphql", format!("HTTP/2.0 200 OK\r\n\r\n{refresh}")),
-            ("git", "config", remote_config),
+            ("git", "config", remote_config.clone()),
+            ("ssh", "github-work", ssh_config.clone()),
+            ("ssh", "git", ssh_config.clone()),
+            ("gh", "repo", repo_view),
             ("gh", "view", pr.to_string()),
             (
                 "git",
@@ -4280,6 +4281,10 @@ pub(crate) mod tests {
             ("git", "merge-base", format!("{}\n", "c".repeat(40))),
             ("git", "--name-status", "M\0file.rs\0".into()),
             ("git", "--numstat", "1\t0\tfile.rs\0".into()),
+            ("git", "config", remote_config),
+            ("ssh", "github-work", ssh_config.clone()),
+            ("ssh", "git", ssh_config),
+            ("gh", "graphql", format!("HTTP/2.0 200 OK\r\n\r\n{refresh}")),
         ]))));
         let git = RepositoryService::new("git", executor.clone());
         let api = GitHubService::new("gh", executor.clone());
@@ -4308,7 +4313,18 @@ pub(crate) mod tests {
             pull_request: Arc::new(listed.into_iter().next().unwrap()),
         };
         let loaded = load_review(&api, &git, &target, None, &cancellation)
-            .expect("a listed review must load when only its remote's casing differs");
+            .expect("a listed review must load from its SSH alias");
+        discussion::verify_authority(
+            &api,
+            &git,
+            &discussion::Authority {
+                target,
+                context: loaded.context.clone(),
+                merge_base: Some(loaded.range.merge_base.clone()),
+            },
+            &cancellation,
+        )
+        .expect("the same alias must verify before a change");
         assert_eq!(loaded.context.viewer, "reviewer");
         assert_eq!(loaded.range.head.as_str(), "a".repeat(40));
         assert_eq!(loaded.entries.len(), 1);

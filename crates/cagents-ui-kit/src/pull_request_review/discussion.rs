@@ -276,10 +276,11 @@ fn verify_identity(
         ));
     }
     let target = &authority.target;
-    let remotes = git
-        .remotes(&target.worktree, cancellation)
-        .map_err(|error| Outcome::Refused(error.to_string()))?;
-    if remote_for_repository(&remotes, &target.repository).is_none() {
+    if git
+        .matching_remote(&target.worktree, &target.repository, cancellation)
+        .map_err(|error| Outcome::Refused(error.to_string()))?
+        .is_none()
+    {
         return Err(Outcome::Refused(
             "This worktree no longer points at the reviewed GitHub repository.".into(),
         ));
