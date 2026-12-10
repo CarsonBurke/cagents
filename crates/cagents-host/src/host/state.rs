@@ -4294,6 +4294,7 @@ pub(super) fn restore_upgrade_with_digest(
         checkpoint,
         processes,
         holder_directory().ok().as_deref(),
+        expected_digest.is_none(),
     )?;
     if expected_digest.is_none() {
         restored.finish(host)?;
@@ -4732,6 +4733,62 @@ impl ChatRestore {
     }
 }
 
+/// Leave a proved-stopped, standalone agent without a saved pane for its next
+/// prompt. Run this only after Ready and the former writer have been checked.
+fn defer_idle_upgrade_restart(
+    host: &SharedHost,
+    saved: &crate::upgrade::handoff::Chat,
+    candidate_authors: &BTreeSet<String>,
+) -> Result<bool, String> {
+    use crate::agent_execution::{HostedSession, Lineage};
+    use crate::upgrade::handoff::{ChatSource, issued_chat_source_matches};
+
+    let id = saved.source.id;
+    if saved.source.terminal.is_some() {
+        return Ok(false);
+    }
+    let Ok(registry) = super::agent_execution::registry(host) else {
+        return Ok(false);
+    };
+    let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(agent) = store.agent_for_session(id)?.filter(|agent| !agent.closed) else {
+        return Ok(false);
+    };
+    let Some(HostedSession::Chat(bound)) = agent.session.as_ref() else {
+        return Ok(false);
+    };
+    let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
+    if agent.console.is_some()
+        || candidate_authors.contains(&lineage.to_string())
+        || bound.launch.session_id.is_none()
+        || bound.launch.session_id != saved.launch.session_id
+        || store.chat_pane_descriptor(id)?.is_some()
+    {
+        return Ok(false);
+    }
+    let issued = ChatSource {
+        source: saved.source.clone(),
+        launch: saved.launch.clone(),
+    };
+    if !issued_chat_source_matches(&issued, bound)
+        || super::chat::capacity::owes_nothing(
+            &store,
+            id,
+            &store.pending_message_lineages_including_exact()?,
+        ) != Ok(Some(agent.id))
+        || super::chat::has_native_owner(bound).map_err(|error| error.message)?
+    {
+        return Ok(false);
+    }
+    // The durable stop lets the next daemon authenticate the same source too.
+    // Keep the agent and its conversation address so a prompt can reopen it.
+    store.stop_agent_process(
+        &HostedSession::Chat(bound.clone()),
+        super::agent_execution::now(),
+    )?;
+    Ok(true)
+}
+
 /// Restarts one conversation the previous daemon stopped for the update.
 ///
 /// Its provider was stopped before the checkpoint became Ready, so a restart
@@ -4745,7 +4802,18 @@ fn restart_or_stop(
     chat: &crate::upgrade::handoff::Chat,
     unattached: &mut Vec<crate::upgrade::handoff::UnattachedChat>,
     queue_budget: &crate::chat::runtime::UpgradeRestoreQueueBudget,
+    candidate_authors: Option<&BTreeSet<String>>,
 ) -> Result<(), String> {
+    match candidate_authors.map(|authors| defer_idle_upgrade_restart(host, chat, authors)) {
+        Some(Ok(true)) => {
+            tracing::info!(session = %chat.source.id, "left a stopped provider for its next prompt");
+            return Ok(());
+        }
+        None | Some(Ok(false)) => {}
+        Some(Err(error)) => {
+            tracing::warn!(session = %chat.source.id, %error, "could not defer an idle provider restart");
+        }
+    }
     // A debug fixture's stand-in for a restart that fails: nothing starts,
     // and the conversation is stopped and recorded as a failed one is.
     #[cfg(debug_assertions)]
@@ -4782,7 +4850,8 @@ fn restore_upgrade_from(
     holders: Option<&std::path::Path>,
 ) -> Result<Vec<TerminalId>, String> {
     let checkpoint = store.load_for_restore_with_digest(None)?;
-    let mut restored = restore_upgrade_checkpoint(host, store, checkpoint, proc_root, holders)?;
+    let mut restored =
+        restore_upgrade_checkpoint(host, store, checkpoint, proc_root, holders, true)?;
     restored.finish(host)?;
     Ok(restored.unattached)
 }
@@ -5173,6 +5242,7 @@ fn restore_upgrade_checkpoint(
     checkpoint: Option<(crate::upgrade::handoff::Checkpoint, String)>,
     proc_root: &std::path::Path,
     holders: Option<&std::path::Path>,
+    allow_idle_deferral: bool,
 ) -> Result<RestoredUpgrade, String> {
     use crate::upgrade::{
         ensure_no_surviving_process,
@@ -5279,12 +5349,33 @@ fn restore_upgrade_checkpoint(
     // lock queue time so one external lock holder cannot delay every restart
     // by another minute while this daemon cannot yet accept clients.
     let queue_budget = crate::chat::runtime::UpgradeRestoreQueueBudget::default();
+    // Verified updates need the existing successor roster. Ordinary startup
+    // can defer an unopened chat once it knows no candidate needs its author.
+    let candidate_authors = if allow_idle_deferral
+        && checkpoint
+            .chats
+            .iter()
+            .any(|chat| ChatRestore::of(chat) != ChatRestore::Retained)
+    {
+        super::candidates::Handle::open()
+            .and_then(|handle| handle.author_lineages())
+            .inspect_err(|error| tracing::warn!(%error, "cannot verify candidate authors before deferring provider restarts"))
+            .ok()
+    } else {
+        None
+    };
     let restored = (|| {
         // A managed CLI connects to its thread's server. Recreate that exact
         // actor first; starting the TUI first races a socket that does not exist.
         for chat in &checkpoint.chats {
             if ChatRestore::of(chat) == ChatRestore::CodexListener {
-                restart_or_stop(host, chat, &mut unattached, &queue_budget)?;
+                restart_or_stop(
+                    host,
+                    chat,
+                    &mut unattached,
+                    &queue_budget,
+                    candidate_authors.as_ref(),
+                )?;
             }
         }
         // Carried terminals are adopted before anything is relaunched: their
@@ -5465,7 +5556,13 @@ fn restore_upgrade_checkpoint(
             if crate::daemon::termination_requested() {
                 return Err(RESTORE_TERMINATED.to_owned());
             }
-            restart_or_stop(host, chat, &mut unattached, &queue_budget)?;
+            restart_or_stop(
+                host,
+                chat,
+                &mut unattached,
+                &queue_budget,
+                candidate_authors.as_ref(),
+            )?;
         }
         let recovered = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());

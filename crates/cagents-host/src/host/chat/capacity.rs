@@ -112,7 +112,6 @@ fn refusal(used: usize, starting: usize, limit: usize) -> String {
 struct Spare {
     id: TerminalId,
     handle: Handle,
-    generation: u64,
     /// A window keeps it in a background tab.
     open: bool,
     finished_at: u64,
@@ -122,7 +121,20 @@ struct Spare {
 
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     let handle = &record.handle;
-    let generation = handle.resident_generation();
+    if !can_stop(state, id, record) || record.subscribers.values().any(|&visible| visible) {
+        return None;
+    }
+    Some(Spare {
+        id,
+        handle: handle.clone(),
+        open: !record.subscribers.is_empty(),
+        finished_at: handle.finished_at()?,
+        agent: None,
+    })
+}
+
+fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
+    let handle = &record.handle;
     let settled = matches!(
         handle.native_continuity(),
         chat::NativeContinuity::RetainedClaudeActor { .. }
@@ -138,7 +150,6 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
         && handle
             .schedule_pending_until()
             .is_none_or(|until| until <= crate::chat::now_ms().unwrap_or_default());
-    let unseen = !record.subscribers.values().any(|&visible| visible);
     let untouched = !record.returning_terminal
         && record.paired_terminal.is_none()
         && record.session.terminal.is_none()
@@ -147,23 +158,13 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
         && !state.native_closing.contains_key(&id)
         && !state.chat_handoffs.contains_key(&id)
         && !state.chat_close_reservations.contains_key(&id);
-    if !(settled && unseen && untouched) {
-        return None;
-    }
-    Some(Spare {
-        id,
-        handle: handle.clone(),
-        generation,
-        open: !record.subscribers.is_empty(),
-        finished_at: handle.finished_at()?,
-        agent: None,
-    })
+    settled && untouched
 }
 
 /// `id`'s agent, if any, when stopping it holds up nothing the daemon owes
 /// it; `Err` when it is an automation's, its agent has a run or launch
 /// unfinished, a message waits for it, or the registry can't say.
-fn owes_nothing(
+pub(in crate::host) fn owes_nothing(
     registry: &super::super::model::Registry,
     id: TerminalId,
     waiting: &std::collections::BTreeSet<crate::agent_execution::Lineage>,
