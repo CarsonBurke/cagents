@@ -79,7 +79,11 @@ impl Store {
             fs_safety::validate_recovery_parent(&directory, checkout, &[])?;
             let lock = fs_safety::open_or_create_within(&directory, OsStr::new("lock"), 0o600)
                 .map_err(io::Error::other)?;
-            lock.try_lock().map_err(io::Error::other)?;
+            // Listing opens every store up the ancestor chain, and an
+            // ancestor's store (in a shared folder such as /tmp) can be held
+            // by another checkout's discard for a moment. Wait for it rather
+            // than failing; stores are always taken nearest first.
+            lock.lock()?;
             if create {
                 fs_safety::sync_directory(&parent)?;
             }
@@ -472,6 +476,32 @@ fn retained_paths(batch: &Root, checkout: &Root) -> io::Result<Option<Vec<(OsStr
 mod tests {
     use super::*;
     use std::{fs, time::SystemTime};
+
+    /// Checkouts that share a folder share its store. Listing from one
+    /// waits while another's discard holds it, rather than failing.
+    #[test]
+    fn listing_waits_for_a_store_another_checkout_holds() {
+        let fixture = tempfile::tempdir().unwrap();
+        let open = |name: &str| {
+            let path = fixture.path().join(name);
+            fs::create_dir(&path).unwrap();
+            Root::open(&path).unwrap()
+        };
+        let (first, second) = (open("first"), open("second"));
+        let held = Store::open(&first).unwrap();
+        let (released, waiting) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                released.send(()).unwrap();
+                drop(held);
+            });
+            let stores = Store::existing(&second).unwrap();
+            assert_eq!(stores.len(), 1);
+            // The listing returned only once the holder let go.
+            waiting.try_recv().unwrap();
+        });
+    }
 
     #[test]
     fn recovery_refuses_an_oversized_file_and_expires_old_batches() {
