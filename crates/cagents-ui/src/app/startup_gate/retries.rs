@@ -39,13 +39,22 @@ struct Record {
     since: Instant,
     /// The latest occurrence.
     at: Instant,
-    /// The latest occurrence is one waiting can't change.
-    conclusive: bool,
+    /// The exact saved descriptor a ready daemon could not attach.
+    unhosted: Option<Box<TerminalSession>>,
 }
 
 impl Record {
-    fn exhausted(&self, terminal: TerminalId) -> bool {
-        self.terminal == terminal && (self.conclusive || self.since.elapsed() >= RETRY_WINDOW)
+    fn applies_to(&self, session: &TerminalSession) -> bool {
+        self.terminal == session.id
+            && self
+                .unhosted
+                .as_deref()
+                .is_none_or(|source| source == session)
+    }
+
+    fn exhausted(&self, session: &TerminalSession) -> bool {
+        self.applies_to(session)
+            && (self.unhosted.is_some() || self.since.elapsed() >= RETRY_WINDOW)
     }
 }
 
@@ -55,18 +64,20 @@ fn note(
     card: CardId,
     terminal: TerminalId,
     reason: String,
-    conclusive: bool,
+    unhosted: Option<Box<TerminalSession>>,
 ) -> bool {
     let now = Instant::now();
     match records.entry(card) {
         std::collections::hash_map::Entry::Occupied(mut record) => {
             let record = record.get_mut();
-            if record.terminal != terminal {
+            if record.terminal != terminal
+                || (record.unhosted.is_some() && record.unhosted != unhosted)
+            {
                 record.terminal = terminal;
                 record.since = now;
             }
             record.at = now;
-            record.conclusive = conclusive;
+            record.unhosted = unhosted;
             let changed = record.reason != reason;
             record.reason = reason;
             changed
@@ -77,7 +88,7 @@ fn note(
                 reason,
                 since: now,
                 at: now,
-                conclusive,
+                unhosted,
             });
             true
         }
@@ -85,27 +96,28 @@ fn note(
 }
 
 impl Retries {
-    fn exhausted(&self, card: CardId, terminal: TerminalId) -> Option<&str> {
+    fn exhausted(&self, card: CardId, session: &TerminalSession) -> Option<&str> {
         [&self.observed, &self.attempts]
             .into_iter()
             .filter_map(|records| records.get(&card))
-            .find(|record| record.exhausted(terminal))
+            .find(|record| record.exhausted(session))
             .map(|record| record.reason.as_str())
     }
 
     /// The latest reason `card` is not settled, if one is known.
-    fn latest(&self, card: CardId) -> Option<&str> {
-        self.observed
-            .get(&card)
-            .or_else(|| self.attempts.get(&card))
+    fn latest(&self, card: CardId, session: &TerminalSession) -> Option<&str> {
+        [&self.observed, &self.attempts]
+            .into_iter()
+            .filter_map(|records| records.get(&card))
+            .find(|record| record.applies_to(session))
             .map(|record| record.reason.as_str())
     }
 
     /// Paced per pane, so a terminal that keeps being replaced cannot speed it up.
-    fn may_retry(&self, card: CardId, terminal: TerminalId) -> bool {
+    fn may_retry(&self, card: CardId, session: &TerminalSession) -> bool {
         self.attempts
             .get(&card)
-            .is_none_or(|record| !record.exhausted(terminal) && record.at.elapsed() >= RETRY_DELAY)
+            .is_none_or(|record| !record.exhausted(session) && record.at.elapsed() >= RETRY_DELAY)
     }
 
     /// Starts every pane's window again. A daemon still restoring is expected
@@ -113,9 +125,9 @@ impl Retries {
     /// host a terminal an earlier daemon was found not to.
     pub(in crate::app) fn restart_windows(&mut self) {
         let now = Instant::now();
+        self.attempts.retain(|_, record| record.unhosted.is_none());
         for record in self.records_mut() {
             record.since = now;
-            record.conclusive = false;
         }
     }
 
@@ -143,9 +155,9 @@ impl Retries {
 
 impl Cagents {
     /// The saved terminal `card` names.
-    fn saved_terminal_of(&self, card: CardId) -> Option<TerminalId> {
+    fn saved_terminal_of(&self, card: CardId) -> Option<&TerminalSession> {
         match &self.card_state(card)?.kind {
-            CardKind::Terminal(session) => Some(session.id),
+            CardKind::Terminal(session) => Some(session),
             _ => None,
         }
     }
@@ -155,7 +167,7 @@ impl Cagents {
         if self.startup_gate.opened.is_none() || self.startup_gate.reported {
             return None;
         }
-        self.saved_terminal_of(card)
+        self.saved_terminal_of(card).map(|session| session.id)
     }
 
     /// An attach-only attempt for `terminal` ended without a surface. Only a
@@ -169,7 +181,7 @@ impl Cagents {
         terminal: TerminalId,
         reason: String,
     ) {
-        self.note_startup_attach(card, terminal, reason, false);
+        self.note_startup_attach(card, terminal, reason, None);
     }
 
     /// An attach-only attempt for `terminal` found that a daemon which had
@@ -178,10 +190,10 @@ impl Cagents {
     pub(in crate::app) fn startup_attach_unhosted(
         &mut self,
         card: CardId,
-        terminal: TerminalId,
+        source: Box<TerminalSession>,
         reason: &str,
     ) {
-        self.note_startup_attach(card, terminal, reason.to_owned(), true);
+        self.note_startup_attach(card, source.id, reason.to_owned(), Some(source));
     }
 
     fn note_startup_attach(
@@ -189,14 +201,18 @@ impl Cagents {
         card: CardId,
         terminal: TerminalId,
         reason: String,
-        conclusive: bool,
+        unhosted: Option<Box<TerminalSession>>,
     ) {
-        if self.startup_gate.opened.is_some() && self.saved_terminal_of(card) == Some(terminal) {
-            tracing::warn!(?card, %terminal, %reason, conclusive, "startup terminal stays detached");
+        if self.startup_gate.opened.is_some()
+            && self
+                .saved_terminal_of(card)
+                .is_some_and(|session| session.id == terminal)
+        {
+            tracing::warn!(?card, %terminal, %reason, conclusive = unhosted.is_some(), "startup terminal stays detached");
             self.startup_note_registry_wait(card);
             let retries = &mut self.startup_gate.retries;
             retries.absent.remove(&card);
-            note(&mut retries.attempts, card, terminal, reason, conclusive);
+            note(&mut retries.attempts, card, terminal, reason, unhosted);
         } else {
             tracing::debug!(?card, %terminal, %reason, "restored terminal stays detached");
         }
@@ -222,7 +238,7 @@ impl Cagents {
                 card,
                 terminal,
                 reason.to_owned(),
-                false,
+                None,
             )
         {
             tracing::debug!(?card, %terminal, %reason, detail, "startup terminal is not settled");
@@ -297,7 +313,7 @@ impl Cagents {
     pub(in crate::app) fn startup_terminal_gave_up(&self, card: CardId) -> bool {
         self.startup_gate.reported
             && !self.terminal_start_in_flight(card)
-            && self.startup_gate.retries.latest(card).is_some()
+            && self.startup_terminal_latest(card).is_some()
     }
 
     /// A restored terminal whose cached descriptor is still waiting for the
@@ -361,17 +377,18 @@ impl Cagents {
 
     /// The latest reason `card` is not settled, if one is known.
     pub(in crate::app) fn startup_terminal_latest(&self, card: CardId) -> Option<&str> {
-        self.startup_gate.retries.latest(card)
+        let session = self.saved_terminal_of(card)?;
+        self.startup_gate.retries.latest(card, session)
     }
 
     /// Why `card` is reported, once it has stayed unsettled too long.
     pub(super) fn startup_attach_exhausted(&self, card: CardId) -> Option<&str> {
-        let terminal = self.saved_terminal_of(card)?;
-        self.startup_gate.retries.exhausted(card, terminal)
+        let session = self.saved_terminal_of(card)?;
+        self.startup_gate.retries.exhausted(card, session)
     }
 
     pub(super) fn startup_attach_may_retry(&self, card: CardId) -> bool {
         self.saved_terminal_of(card)
-            .is_some_and(|terminal| self.startup_gate.retries.may_retry(card, terminal))
+            .is_some_and(|session| self.startup_gate.retries.may_retry(card, session))
     }
 }

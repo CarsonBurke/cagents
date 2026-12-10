@@ -339,7 +339,10 @@ pub enum RestoredAgentAttachment {
     Attached(Box<StartedTerminal>),
     Absent(Box<TerminalSession>),
     /// A daemon that has finished restoring doesn't host this terminal.
-    Unhosted(&'static str),
+    Unhosted {
+        source: Box<TerminalSession>,
+        reason: &'static str,
+    },
 }
 
 impl RestoredAgentAttachment {
@@ -351,7 +354,9 @@ impl RestoredAgentAttachment {
         match result {
             Ok(outcome) => Ok(outcome),
             Err(RestoredAttachError::Retryable(reason)) => Err(reason),
-            Err(RestoredAttachError::Unhosted(reason)) => Ok(Self::Unhosted(reason)),
+            Err(RestoredAttachError::Unhosted { source, reason }) => {
+                Ok(Self::Unhosted { source, reason })
+            }
         }
     }
 }
@@ -360,15 +365,21 @@ impl RestoredAgentAttachment {
 enum RestoredAttachError {
     Retryable(String),
     /// The daemon was ready and a fresh inventory ruled out an attachment.
-    Unhosted(&'static str),
+    Unhosted {
+        source: Box<TerminalSession>,
+        reason: &'static str,
+    },
 }
 
 impl RestoredAttachError {
-    fn missing(reason: &'static str) -> Self {
+    fn missing(source: &TerminalSession, reason: &'static str) -> Self {
         match reason {
             terminal_failure::TERMINAL_NOT_HOSTED
             | terminal_failure::TERMINAL_RETIRED
-            | terminal_failure::TERMINAL_DAEMON_RESTARTED => Self::Unhosted(reason),
+            | terminal_failure::TERMINAL_DAEMON_RESTARTED => Self::Unhosted {
+                source: Box::new(source.clone()),
+                reason,
+            },
             // The registry can still retarget a pane whose work is elsewhere.
             _ => Self::Retryable(reason.into()),
         }
@@ -377,7 +388,7 @@ impl RestoredAttachError {
     fn into_reason(self) -> String {
         match self {
             Self::Retryable(reason) => reason,
-            Self::Unhosted(reason) => reason.into(),
+            Self::Unhosted { reason, .. } => reason.into(),
         }
     }
 }
@@ -19857,11 +19868,14 @@ impl Cagents {
                         self.startup_terminal_confirmed_absent(card, *source);
                         self.finish_terminal_start(card)
                     }
-                    Ok(RestoredAgentAttachment::Unhosted(reason)) => {
-                        if self.card_state(card).is_some_and(|state| matches!(&state.kind, CardKind::Terminal(session) if session.id == terminal)) {
+                    Ok(RestoredAgentAttachment::Unhosted { source, reason }) => {
+                        if self.card_state(card).is_some_and(|state| {
+                            state.existence.is_open()
+                                && matches!(&state.kind, CardKind::Terminal(session) if session == source.as_ref())
+                        }) {
                             self.startup_gate.initial_panes.settled(card, terminal);
+                            self.startup_attach_unhosted(card, source, reason);
                         }
-                        self.startup_attach_unhosted(card, terminal, reason);
                         self.finish_terminal_start(card)
                     }
                     Err(reason) => {
@@ -23018,9 +23032,10 @@ fn initial_terminal_or_missing(
     proof: &HostSessionProof,
 ) -> Result<TerminalSession, RestoredAttachError> {
     initial_terminal_attachment(source, terminals, proof)?.ok_or_else(|| {
-        RestoredAttachError::missing(terminal_failure::missing_terminal_message(
-            source, proof, terminals,
-        ))
+        RestoredAttachError::missing(
+            source,
+            terminal_failure::missing_terminal_message(source, proof, terminals),
+        )
     })
 }
 
@@ -23113,7 +23128,7 @@ fn hosted_shared_terminal(
     )?;
     let proof = client.proof().clone();
     let hosted = daemon_recovery::hosted_or_missing(session, &proof, terminals)
-        .map_err(RestoredAttachError::missing)?;
+        .map_err(|reason| RestoredAttachError::missing(session, reason))?;
     Ok(shared_terminal_attachment(hosted.session, proof, socket))
 }
 

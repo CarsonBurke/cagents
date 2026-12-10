@@ -799,7 +799,7 @@ fn a_shared_terminal_a_restored_daemon_does_not_host_is_reported_at_once() {
         saved.clone(),
         daemon_in(StartupState::Ready, vec![rehosted(&live_terminal())]),
     );
-    let Err(RestoredAttachError::Unhosted(reason)) = outcome else {
+    let Err(RestoredAttachError::Unhosted { source, reason }) = outcome else {
         panic!("a restored daemon's inventory settles the attach");
     };
     assert_eq!(
@@ -812,7 +812,7 @@ fn a_shared_terminal_a_restored_daemon_does_not_host_is_reported_at_once() {
         "the pane says what Retry will find, as opening it does"
     );
     assert!(attempt(&mut window, || Ok(
-        RestoredAgentAttachment::Unhosted(reason)
+        RestoredAgentAttachment::Unhosted { source, reason }
     )));
     let report = window.app.startup_pane_check().unwrap_err();
     assert!(report.contains(reason), "{report}");
@@ -881,9 +881,10 @@ fn an_existing_only_restore_reports_an_offscreen_terminal_missing_from_a_ready_d
 fn a_daemon_restoring_again_reopens_an_unhosted_terminal_window() {
     let mut window = reopened_window(false);
     admit(&mut window);
+    let source = Box::new(session(&window.cached));
     let reason = crate::app::terminal_failure::TERMINAL_NOT_HOSTED;
     assert!(attempt(&mut window, || Ok(
-        RestoredAgentAttachment::Unhosted(reason)
+        RestoredAgentAttachment::Unhosted { source, reason }
     )));
     assert!(window.app.startup_pane_check().is_err());
     window.app.startup_gate.retries.restart_windows();
@@ -893,6 +894,40 @@ fn a_daemon_restoring_again_reopens_an_unhosted_terminal_window() {
     assert_eq!(window.app.startup_pane_check(), Ok(false));
     window.app.startup_gate.retries.expire_window();
     assert!(window.app.startup_pane_check().is_err());
+}
+
+#[test]
+fn an_unhosted_result_does_not_settle_an_updated_terminal_descriptor() {
+    for update_before_attempt in [true, false] {
+        let mut window = reopened_window(false);
+        admit(&mut window);
+        let card = window.cached.id;
+        let source = session(window.app.card_state(card).unwrap());
+        let updated = rehosted(&source);
+        assert_ne!(source, updated);
+        let update_descriptor = |window: &mut Window| {
+            window.app.card_state_mut(card).unwrap().kind = CardKind::Terminal(updated.clone());
+        };
+        drop(window.app.update(Message::VerifyStartupPanes));
+        assert!(window.app.terminal_start_in_flight(card));
+        if update_before_attempt {
+            update_descriptor(&mut window);
+        }
+        drop(window.app.update(Message::RestoredAgentAttached {
+            card,
+            terminal: source.id,
+            result: Ok(RestoredAgentAttachment::Unhosted {
+                source: Box::new(source),
+                reason: crate::app::terminal_failure::TERMINAL_NOT_HOSTED,
+            }),
+        }));
+        if !update_before_attempt {
+            assert!(window.app.startup_pane_check().is_err());
+            update_descriptor(&mut window);
+        }
+        assert_eq!(window.app.startup_pane_check(), Ok(false));
+        assert_eq!(window.app.startup_terminal_latest(card), None);
+    }
 }
 
 /// A live terminal carrying on this one's work is one the registry may yet
@@ -999,7 +1034,7 @@ fn a_shared_pane_attaches_its_exact_hosted_terminal_under_the_current_proof() {
     assert!(
         matches!(
             crate::app::hosted_shared_terminal(fixture_daemon(client), &saved),
-            Err(RestoredAttachError::Unhosted(_))
+            Err(RestoredAttachError::Unhosted { .. })
         ),
         "a different terminal is never attached in its place"
     );
