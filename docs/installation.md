@@ -25,8 +25,8 @@ refuse there even when you type them yourself.
 ## Requirements
 
 The main release target is **Linux x86_64 with glibc**, built on Ubuntu
-22.04, running in a **Wayland** session. Release 0.2.4 introduced a preview
-for **Apple Silicon Macs** running macOS 11 or newer. See
+22.04, running in a **Wayland** session. The **Apple Silicon Mac** preview
+requires macOS 13 or newer. See
 [Install on Apple Silicon macOS](#install-on-apple-silicon-macos). X11, musl,
 ARM Linux, Intel Macs, Windows, and other package formats are not supported yet. A normal graphical login
 provides an absolute `XDG_RUNTIME_DIR`, which cagents uses for the private
@@ -273,7 +273,7 @@ and command line as on Linux, with these gaps:
 - 0.2.4 cannot update itself while agents and terminals keep running. To
   update, you finish or close every session first (see below).
 
-It needs an Apple Silicon Mac with macOS 11 or newer and Git 2.36 or newer.
+It needs an Apple Silicon Mac with macOS 13 or newer and Git 2.36 or newer.
 Check with `git --version`; if Git is missing or older, install a current one,
 for example with the Xcode Command Line Tools (`xcode-select --install`) or
 Homebrew.
@@ -284,8 +284,7 @@ page, choose a release with a `Cagents-arm64.dmg` asset. Download and open it.
 1. Drag Cagents to Applications. In Finder, open the copy in Applications.
 2. If macOS blocks the ad hoc signed app, dismiss the alert. Open **System
    Settings → Privacy & Security**, scroll down to **Security**, and click
-   **Open Anyway** for Cagents. On macOS 11 and 12, go to **System Preferences
-   → Security & Privacy → General**.
+   **Open Anyway** for Cagents.
 3. When the warning reappears, click **Open**. The first launch installs the
    command-line tool and the daemon login item, then starts the daemon.
 

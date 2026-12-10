@@ -908,7 +908,7 @@ EOF
         cat <<EOF
 ## macOS
 
-Apple Silicon Macs with macOS 11 or newer. The ad hoc signed build links the
+Apple Silicon Macs with macOS 13 or newer. The ad hoc signed build links the
 \`cagents\` command into ~/.local/bin and starts the daemon at login.
 
 EOF
@@ -917,9 +917,8 @@ EOF
 Open [${MACOS_IMAGES[0]}](https://github.com/$REPOSITORY/releases/download/$TAG/${MACOS_IMAGES[0]})
 and drag Cagents to Applications. Open it from Applications. If macOS blocks
 the first launch, open System Settings → Privacy & Security, select Open
-Anyway for Cagents and confirm. On macOS 11 and 12, look in System
-Preferences → Security & Privacy → General. Cagents installs on first
-launch and offers later versions through its updater.
+Anyway for Cagents and confirm. Cagents installs on first launch and offers
+later versions through its updater.
 
 EOF
         fi

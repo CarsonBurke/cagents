@@ -148,11 +148,14 @@ binaries.
 version pinned in `mise.toml`. Run it from the checkout so rustup selects
 `rust-toolchain.toml`. For a direct package build, use `mise exec --` if
 Zig is installed through mise. It builds the four executables with
-the release profile for macOS 11 or newer: the CLI, the daemon, the UI with
+the release profile for macOS 13 or newer: the CLI, the daemon, the UI with
 the production identity `dev.cagents.Cagents` and without the integrated
 browser, and the dictation helper, linked against the pinned sherpa-onnx static
 libraries. The UI and the helper carry an embedded `Info.plist` section, so the
-microphone permission prompt names cagents and its purpose.
+microphone permission prompt names cagents and its purpose. When building from
+source, the packager checks the minimum macOS versions recorded in the Ghostty
+archive used to link the daemon against the floor declared by the installer and
+app.
 
 Pass `--dmg` to build the drag-to-Applications installer alongside the
 archive. The release build enables that flag for sources that support it.
@@ -165,8 +168,7 @@ and the stable name is available when
    `~/Applications`.
 2. Open the copy in Applications. If Gatekeeper blocks it, open **System
    Settings → Privacy & Security**, then select **Open Anyway** for Cagents
-   and confirm. On macOS 11 and 12, open **System Preferences → Security &
-   Privacy → General**.
+   and confirm.
 3. Open Cagents normally from then on. The first launch installs the CLI and
    the LaunchAgent. The UI starts the daemon and uses the managed
    installation for future updates.

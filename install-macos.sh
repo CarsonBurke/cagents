@@ -14,6 +14,7 @@ set -eu
 PROGRAM=cagents-install
 DEFAULT_REPOSITORY='<OWNER>/<REPO>'
 TARGET=aarch64-apple-darwin
+MINIMUM_MACOS_MAJOR=13
 LABEL=dev.cagents.Cagents.Daemon
 MARKER_TEXT='cagents install root'
 PROGRAMS='cagents cagentsd cagents-ui cagents-dictate'
@@ -25,7 +26,7 @@ usage() {
     cat <<'EOF'
 Usage: install-macos.sh [OPTIONS]
 
-Install the cagents Apple Silicon macOS release for the current user.
+Install the cagents release for the current user on Apple Silicon macOS 13 or newer.
 
   ~/Library/Application Support/cagents-install   versions, and Cagents.app
   ~/Applications/Cagents.app                      a link to Cagents.app
@@ -98,6 +99,15 @@ fi
 [ "$(id -u)" -ne 0 ] || fail 'refusing to run as root; install cagents from your user account'
 [ "$(uname -s)" = Darwin ] || fail 'this installer is for macOS; on Linux use install.sh'
 [ "$(uname -m)" = arm64 ] || fail 'only Apple Silicon Macs are supported'
+if [ "$UNINSTALL" -eq 0 ]; then
+    macos_version=$(sw_vers -productVersion) || fail 'could not determine the macOS version'
+    macos_major=${macos_version%%.*}
+    case $macos_major in
+        ''|*[!0-9]*) fail 'could not determine the macOS version' ;;
+    esac
+    [ "$macos_major" -ge "$MINIMUM_MACOS_MAJOR" ] \
+        || fail "cagents requires macOS $MINIMUM_MACOS_MAJOR.0 or newer (this Mac has $macos_version)"
+fi
 : "${HOME:?HOME is not set}"
 case $HOME in
     /*) ;;

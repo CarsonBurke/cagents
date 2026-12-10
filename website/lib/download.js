@@ -107,7 +107,7 @@ const PLATFORMS = {
   mac: {
     id: "macos",
     name: "macOS",
-    summary: "For Apple Silicon Macs with macOS 11 or newer. It has no built-in browser; links open in your default browser.",
+    summary: "For Apple Silicon Macs with macOS 13 or newer. It has no built-in browser; links open in your default browser.",
     steps: [
       "Download the disk image, open it and drag Cagents to Applications.",
       "Open Cagents from Applications. If macOS blocks it, open System Settings, go to Privacy & Security and choose Open Anyway.",
