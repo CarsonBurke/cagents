@@ -1267,12 +1267,16 @@ impl Holder {
             pid,
             "cancelled unpublished terminal holder is still unreaped after the release grace period"
         );
-        if let Some(pin) = self.take_child_pin()
-            && let Err((error, _, _, _)) = process
-                .reservation
-                .retain_cancelled_before_grant(process.child, pin)
+        let Some(pin) = self.take_child_pin() else {
+            reap_cancelled_holder(process.child, process.reservation);
+            return;
+        };
+        if let Err((error, child, _, reservation)) = process
+            .reservation
+            .retain_cancelled_before_grant(process.child, pin)
         {
             tracing::warn!(pid, %error, "could not transfer the cancelled holder's pending wait");
+            reap_cancelled_holder(child, reservation);
         }
     }
 
@@ -3184,8 +3188,49 @@ const RECEIVE_CLOSE_ON_EXEC: libc::c_int = libc::MSG_CMSG_CLOEXEC;
 #[cfg(target_os = "macos")]
 const RECEIVE_CLOSE_ON_EXEC: libc::c_int = 0;
 
+/// Last resort for a cancelled, unpublished holder the reaper could not take:
+/// a pidfd could not be opened (for example at the descriptor limit), or the
+/// reaper refused the handoff. Its exit is still owed, so wait on it on a
+/// thread of its own rather than drop the only handle and leave a zombie.
+/// The credit goes back now: the holder owns nothing, and shutdown must not
+/// wait on a child that may be stuck in uninterruptible I/O.
+fn reap_cancelled_holder(mut child: Child, reservation: crate::daemon::child_reaper::Reservation) {
+    drop(reservation);
+    let pid = child.id();
+    if let Err(error) = std::thread::Builder::new()
+        .name("cagents-holder-reap".into())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+    {
+        tracing::warn!(pid, %error, "could not start a thread to reap the cancelled holder");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_cancelled_holder_the_reaper_cannot_take_is_still_reaped() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let reservation = crate::daemon::child_reaper::reserve().unwrap();
+        super::reap_cancelled_holder(child, reservation);
+        // An unreaped child stays in /proc as a zombie; a reaped one is gone.
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::path::Path::new(&stat).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the cancelled holder was left unreaped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     use super::*;
 
     /// A pin of a child that has already been reaped.
