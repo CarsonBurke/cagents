@@ -3832,12 +3832,6 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
             assert_eq!(relaunched.id, issued.id);
             relaunched
         };
-        let launches = || {
-            std::fs::read_to_string(root.join("codex-launches"))
-                .unwrap()
-                .lines()
-                .count()
-        };
         match relaunch {
             CodexUpgradeRelaunch::Shown => {
                 assert_eq!(relaunched().proof.as_ref(), Some(&proof));
@@ -3853,7 +3847,12 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
                         .unwrap(),
                     "{incarnation}: the stop is recorded for the next prompt"
                 );
-                assert_eq!(launches(), launch - 1, "{incarnation}: nothing relaunched");
+                let launches = std::fs::read_to_string(root.join("codex-launches")).unwrap();
+                assert_eq!(
+                    launches.lines().count(),
+                    launch - 1,
+                    "{incarnation}: nothing relaunched"
+                );
             }
         }
         let followup = submit(
@@ -3870,7 +3869,10 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
         let after = settled(&host, followup.run.id);
         assert_eq!(after.state, State::Succeeded, "{incarnation}: {after:?}");
         assert_eq!(after.result.text, format!("CODEX_SERVER_{launch}_ANSWER"));
-        assert_eq!(relaunched().proof.as_ref(), Some(&proof));
+        if relaunch == CodexUpgradeRelaunch::Deferred {
+            // The prompt's relaunch moves the agent to the successor's server.
+            assert_eq!(relaunched().proof.as_ref(), Some(&proof));
+        }
     }
     close(&host, &Authority::default(), accepted.agent.id).unwrap();
     assert_eq!(
