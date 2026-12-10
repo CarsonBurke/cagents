@@ -1,12 +1,15 @@
 package dev.cagents.mobile.android
 
+import dev.cagents.mobile.android.ui.Capabilities
+import dev.cagents.mobile.android.ui.ConversationView
+import dev.cagents.mobile.android.ui.SessionName
+import dev.cagents.mobile.android.ui.sessionName
 import dev.cagents.mobile.android.ui.sessionTitle
-import dev.cagents.mobile.android.ui.titleNamesProvider
+import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.protocol.Session
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import kotlin.test.assertNull
 
 class SessionTitleTest {
     private val terminal = Session(
@@ -18,16 +21,23 @@ class SessionTitleTest {
 
     @Test
     fun aNamedSessionGoesByItsName() {
-        val named = terminal.copy(title = "Offline-mode cleanup")
-        assertEquals("Offline-mode cleanup", sessionTitle(named))
-        assertFalse(titleNamesProvider(named))
+        val named = sessionName(terminal.copy(title = "Offline-mode cleanup"))
+        assertEquals(SessionName("Offline-mode cleanup"), named)
+        // Nothing beside it is left out.
+        assertEquals("Claude Code", named.besideIt("Claude Code"))
+        assertEquals("journal", named.placeBesideIt("journal"))
     }
 
     @Test
     fun anUnnamedSessionGoesByItsProviderAndFolder() {
-        assertEquals("Claude Code in tools", sessionTitle(terminal))
+        val name = sessionName(terminal)
+        assertEquals(SessionName("Claude Code in tools", provider = "Claude Code", folder = "tools"), name)
         assertEquals("Claude Code in tools", sessionTitle(terminal.copy(title = "  ", directory = "/home/me/projects/journal/tools/")))
-        assertTrue(titleNamesProvider(terminal))
+        assertEquals("Claude Code in tools", sessionTitle(terminal.copy(directory = "C:\\Users\\me\\journal\\tools\\")))
+        // What the name says isn't said again beside it.
+        assertNull(name.besideIt("Claude Code"))
+        assertEquals("journal", name.placeBesideIt("journal"))
+        assertNull(sessionName(terminal.copy(directory = null)).placeBesideIt("journal"))
     }
 
     @Test
@@ -40,9 +50,23 @@ class SessionTitleTest {
     fun whatIsMissingIsLeftOut() {
         assertEquals("Claude Code in journal", sessionTitle(terminal.copy(directory = null)))
         assertEquals("Claude Code in journal", sessionTitle(terminal.copy(directory = "/")))
-        assertEquals("Claude Code", sessionTitle(terminal.copy(directory = null, project = null)))
-        assertEquals("Untitled session in tools", sessionTitle(terminal.copy(providerLabel = null)))
-        assertFalse(titleNamesProvider(terminal.copy(providerLabel = null)))
-        assertEquals("Untitled session", sessionTitle(Session(id = "s2")))
+        assertEquals(SessionName("Claude Code", provider = "Claude Code"), sessionName(terminal.copy(directory = null, project = null)))
+        assertEquals(SessionName("Untitled session in tools", folder = "tools"), sessionName(terminal.copy(providerLabel = " ")))
+        assertEquals(SessionName("Untitled session"), sessionName(Session(id = "s2")))
+        assertNull(SessionName("Untitled session").besideIt(" "))
+    }
+
+    @Test
+    fun theHeaderSaysTheProviderUnlessItsTitleDoes() {
+        fun view(listed: Session?) = ConversationView(
+            null, listed?.let(::sessionName), listed?.providerLabel, listed?.directory,
+            ConnectionState.Connected, Capabilities(), live = true, lastHeard = null,
+        )
+        // Beneath the listed name, which says it.
+        assertNull(view(terminal).providerBeside(ownTitle = null))
+        // Beneath the conversation's own title, which doesn't.
+        assertEquals("Claude Code", view(terminal).providerBeside(ownTitle = "Tidy the changelog"))
+        assertEquals("Claude Code", view(terminal.copy(title = "Offline-mode cleanup")).providerBeside(ownTitle = null))
+        assertNull(view(null).providerBeside(ownTitle = null))
     }
 }

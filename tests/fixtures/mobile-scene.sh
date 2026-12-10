@@ -99,10 +99,10 @@ chat() {
     sleep 4
 }
 
-# untitled JSON DIRECTORY: whether a session listing has a live session in
-# DIRECTORY that nothing names yet.
+# untitled JSON PROJECT: whether a session listing has a live terminal agent
+# in PROJECT that nothing names yet.
 untitled() {
-    jq -e --arg directory "$2" 'any(.data.sessions[]; (.title // "") == "" and .directory == $directory and .state != "exited")' <<<"$1" >/dev/null
+    jq -e --arg project "$2" 'any(.data.sessions[]; .surface == "terminal" and .project == $project and (.title // "") == "" and .state != "exited")' <<<"$1" >/dev/null
 }
 
 # terminal PROJECT PROMPT TITLE LISTING: Claude Code's interactive CLI in a terminal of
@@ -113,7 +113,7 @@ untitled() {
 # (\`ls --all\`) shows as TITLE is kept rather than started again; with an
 # empty TITLE, an unnamed one in the project is.
 terminal() {
-    if { [ -n "$3" ] && titled "$4" "$3"; } || { [ -z "$3" ] && untitled "$4" "$projects/$1"; }; then
+    if { [ -n "$3" ] && titled "$4" "$3"; } || { [ -z "$3" ] && untitled "$4" "$1"; }; then
         printf 'mobile-scene: kept "%s" from an earlier run\n' "${3:-$2}" >&2
         return 0
     fi

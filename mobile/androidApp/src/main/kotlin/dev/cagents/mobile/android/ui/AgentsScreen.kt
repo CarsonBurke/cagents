@@ -388,17 +388,18 @@ internal fun SessionRow(
     val openable = session.watchable
     val waiting = session.activity == Activity.Waiting && !session.exited
     val age = relativeAge(session.activeAt, now)
+    val name = sessionName(session)
     val details = listOfNotNull(
         stateText(session),
         if (nested) "Agent" else null,
-        session.providerLabel.takeUnless { titleNamesProvider(session) },
+        name.besideIt(session.providerLabel),
         if (terminal) "Terminal" else null,
         age,
     )
     val spoken = listOfNotNull(
         stateText(session),
         if (nested) "agent started by the session above" else null,
-        session.providerLabel.takeUnless { titleNamesProvider(session) },
+        name.besideIt(session.providerLabel),
         if (terminal) "in a terminal, open it on the computer" else null,
         spokenAge(session.activeAt, now)?.let { "active $it" },
         session.failure?.takeIf { it.isNotBlank() }?.let { "problem: $it" },
@@ -416,7 +417,7 @@ internal fun SessionRow(
             // One description for the row, title first: a merged child's own
             // description would be read in place of the title.
             .clearAndSetSemantics {
-                contentDescription = listOfNotNull(sessionTitle(session), worktree?.let { "worktree $it" }, spoken).joinToString(", ")
+                contentDescription = listOfNotNull(name.text, worktree?.let { "worktree $it" }, spoken).joinToString(", ")
                 this.selected = selected
             }
             .padding(start = if (nested) 56.dp else 32.dp),
@@ -434,7 +435,7 @@ internal fun SessionRow(
         headlineContent = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    sessionTitle(session),
+                    name.text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     style = if (nested) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge,

@@ -145,9 +145,8 @@ fun ConversationScreen(
     }
 
     val state = conversation?.state ?: ConversationState()
-    val title = state.title ?: view.listedTitle ?: "Conversation"
-    // Said once: a title that names the provider needs no second mention.
-    val providerLabel = view.providerLabel.takeUnless { state.title == null && view.listedTitleNamesProvider }
+    val title = state.title ?: view.listedName?.text ?: "Conversation"
+    val providerLabel = view.providerBeside(state.title)
     // Whether the transcript keeps to the newest item as items arrive. Only
     // the person scrolling changes it, and sending a message turns it back on.
     var follow by rememberSaveable(session) { mutableStateOf(true) }
@@ -258,9 +257,7 @@ fun ConversationScreen(
  */
 internal data class ConversationView(
     val conversation: Conversation?,
-    val listedTitle: String?,
-    /** Whether [listedTitle] says the provider, as for a session not yet named. */
-    val listedTitleNamesProvider: Boolean,
+    val listedName: SessionName?,
     val providerLabel: String?,
     /** Where the session works, which a command runs in unless its request names another. */
     val directory: String?,
@@ -271,12 +268,19 @@ internal data class ConversationView(
 ) {
     val computer: String get() = capabilities.computer
 
+    /**
+     * The provider for the header's status line, beneath a title that is the
+     * conversation's own ([ownTitle]) or else the listed name, which may say
+     * it already.
+     */
+    fun providerBeside(ownTitle: String?): String? =
+        if (ownTitle == null && listedName != null) listedName.besideIt(providerLabel) else providerLabel
+
     companion object {
         fun of(remote: RemoteState, settings: ConnectionSettings, session: String): ConversationView {
             val listed = remote.sessions?.firstOrNull { it.id == session }
             return ConversationView(
-                remote.conversations[session], listed?.let(::sessionTitle),
-                listed?.let(::titleNamesProvider) == true, listed?.providerLabel, listed?.directory,
+                remote.conversations[session], listed?.let(::sessionName), listed?.providerLabel, listed?.directory,
                 remote.connection, Capabilities.of(remote, settings), remote.live, remote.lastHeard,
             )
         }

@@ -206,14 +206,16 @@ private fun AttentionCard(
         else -> MaterialTheme.colorScheme.error
     }
     val target = session?.takeIf { it.watchable }?.id
+    val name = session?.let(::sessionName)
+    val project = session?.project?.takeIf { it.isNotBlank() }
     val place = listOfNotNull(
-        session?.project?.takeIf { it.isNotBlank() },
+        if (name != null) name.placeBesideIt(project) else project,
         session?.channel?.let(channels::get)?.ifBlank { "New channel" },
     ).joinToString(" / ")
-    val title = session?.let(::sessionTitle) ?: "On the computer"
+    val title = name?.text ?: "On the computer"
     val context = listOfNotNull(
         place.ifBlank { null },
-        session?.providerLabel?.takeUnless { titleNamesProvider(session) },
+        name?.besideIt(session.providerLabel),
         relativeAge(session?.activeAt, now),
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
