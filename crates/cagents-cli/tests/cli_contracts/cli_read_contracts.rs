@@ -526,7 +526,7 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
         .command(&["reply", "ab12", "reply from tool shell", "--no-start"])
         .env_remove("XDG_RUNTIME_DIR");
     reply.environment.remove(OsStr::new("XDG_RUNTIME_DIR"));
-    let report_env = cagents::model::agent_recovery::reports::SOCKET_ENV;
+    let report_env = "CAGENTS_CONVERSATION_SOCKET";
     let report_name = "report-0123456789abcdef0123456789abcdef";
     let report = directory.join(report_name);
     let output = fixture.run(reply.clone().env(report_env, &report));

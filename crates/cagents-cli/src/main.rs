@@ -39,9 +39,7 @@ fn restore_terminal_runtime() {
     if env::var_os("XDG_RUNTIME_DIR").is_some_and(|path| Path::new(&path).is_absolute()) {
         return;
     }
-    let Some(report) =
-        env::var_os(cagents::model::agent_recovery::reports::SOCKET_ENV).map(PathBuf::from)
-    else {
+    let Some(report) = env::var_os("CAGENTS_CONVERSATION_SOCKET").map(PathBuf::from) else {
         return;
     };
     if !report.is_absolute()
