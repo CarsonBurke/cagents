@@ -600,6 +600,10 @@ const IDLE_CHECK: Duration = Duration::from_secs(5);
 /// this to resolve. The dedicated sockets use their ordinary deadlines.
 const SHARED_OBSERVATION_BUDGET: Duration = Duration::from_secs(1);
 
+/// Names the thread that observes terminal inventory on its own connection
+/// after the shared transport splits.
+const INVENTORY_OBSERVER_THREAD: &str = "cagents-terminal-inventory";
+
 /// Watches the daemon's model and terminal inventory on the same connection.
 pub(super) fn observe_workspace_model(
     model: async_channel::Sender<ModelUpdate>,
@@ -659,7 +663,7 @@ fn run_window_observers(
     // to start. Use independent transports for the rest of this window.
     std::thread::scope(|scope| {
         if let Err(error) = std::thread::Builder::new()
-            .name("cagents-terminal-inventory".into())
+            .name(INVENTORY_OBSERVER_THREAD.into())
             .spawn_scoped(scope, || {
                 run_observer(None, Some(inventory), connect, retry_delay, None, None);
             })
