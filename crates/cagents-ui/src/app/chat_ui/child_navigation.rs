@@ -515,9 +515,12 @@ fn row_time(child: &chat::Subagent, report: Option<&chat::Item>, now: u64) -> Op
     match Section::of(child) {
         Section::Earlier => None,
         Section::Working => first_activity(child).map(|start| span(now.saturating_sub(start))),
-        _ => last_activity(child, report).map(|last| {
-            cagents::account::format_ago(
-                i64::try_from(now.saturating_sub(last) / 1_000).unwrap_or(i64::MAX),
+        _ => last_activity(child, report).and_then(|last| {
+            let last = crate::ui_controls::timestamp_ms(last)?;
+            Some(
+                crate::ui_controls::Calendar::at_unix_ms(now)
+                    .recent(last)
+                    .text,
             )
         }),
     }
@@ -2430,7 +2433,10 @@ mod tests {
             ["asking", "fresh-run", "long-run", "new-done", "old-done"]
         );
         assert_eq!(row_time(&children[2], None, now).as_deref(), Some("1h 30m"));
-        assert_eq!(row_time(&children[1], None, now).as_deref(), Some("5m ago"));
+        assert_eq!(
+            row_time(&children[1], None, now).as_deref(),
+            Some("5 min ago")
+        );
         assert_eq!(
             row_time(&children[4], None, now),
             None,
@@ -2525,7 +2531,7 @@ mod tests {
         );
         assert_eq!(
             row_time(&children[0], Some(&early), now).as_deref(),
-            Some("2m ago")
+            Some("2 min ago")
         );
         assert_eq!(
             report_text(&early).map(str::trim_start),

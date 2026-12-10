@@ -67,13 +67,10 @@ fn summary(card: &Card, now_ms: u64) -> Element<'static, Message> {
     ];
     if let Some(updated) = card.updated_at {
         heading.push(
-            design::caption(format!(
-                "updated {}",
-                crate::work_ui::age(now_ms, updated, true)
-            ))
-            .class(theme::Text::Custom(design::faint_text))
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
+            design::caption(format!("updated {}", crate::work_ui::ago(now_ms, updated)))
+                .class(theme::Text::Custom(design::faint_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
         );
     }
     let mut column = vec![
@@ -471,13 +468,10 @@ fn actions(card: &Card, now_ms: u64) -> Element<'static, Message> {
     );
     if let Some(read_at) = card.read_at {
         row.push(
-            design::caption(format!(
-                "read {}",
-                crate::work_ui::age(now_ms, read_at, true)
-            ))
-            .class(theme::Text::Custom(design::faint_text))
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
+            design::caption(format!("read {}", crate::work_ui::ago(now_ms, read_at)))
+                .class(theme::Text::Custom(design::faint_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
         );
     }
     widget::row::with_children(row)

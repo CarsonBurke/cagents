@@ -25,6 +25,15 @@ impl Calendar {
         Self { now, zone }
     }
 
+    /// The computer's zone, with now as a view last read the clock in Unix
+    /// milliseconds, so every row it draws reads against the same instant.
+    pub fn at_unix_ms(now_unix_ms: u64) -> Self {
+        Self::new(
+            timestamp_ms(now_unix_ms).unwrap_or_else(Timestamp::now),
+            TimeZone::system(),
+        )
+    }
+
     /// The moment this calendar reads as now.
     pub fn at(&self) -> Timestamp {
         self.now
@@ -94,7 +103,7 @@ impl Calendar {
     }
 
     fn day(&self, date: Date) -> String {
-        day(date, self.now.to_zoned(self.zone.clone()).date())
+        day(date, self.today())
     }
 
     /// When `at` happened, as a reader glancing back at it wants it: how long
@@ -103,59 +112,105 @@ impl Calendar {
     /// 23:42`, `Monday at 14:05`, `Dec 7 at 23:42`, `Dec 7, 2025`. A moment
     /// still to come is named as [`Calendar::moment`] names it.
     pub fn recent(&self, at: Timestamp) -> Recent {
+        let (ago, changes) = self.ago(at);
+        let text = match ago {
+            Ago::Ahead => self.moment(at),
+            Ago::Now => "Just now".to_owned(),
+            Ago::Minutes(minutes) => format!("{minutes} min ago"),
+            Ago::Hours(1) => "1 hour ago".to_owned(),
+            Ago::Hours(hours) => format!("{hours} hours ago"),
+            Ago::Day {
+                at,
+                days,
+                this_year,
+            } => {
+                let clock = at.strftime("%H:%M");
+                match days {
+                    0 => format!("Today at {clock}"),
+                    1 => format!("Yesterday at {clock}"),
+                    2..=6 => format!("{} at {clock}", at.strftime("%A")),
+                    _ if this_year => format!("{} at {clock}", at.strftime("%b %-d")),
+                    _ => at.strftime("%b %-d, %Y").to_string(),
+                }
+            }
+        };
+        Recent { text, changes }
+    }
+
+    /// [`Calendar::recent`] in a word or two, for a column of times beside
+    /// other rows': `now`, `5m`, `3h`, `02:30` earlier today, `Yesterday`,
+    /// `Mon`, `Dec 2`, `Dec 2025`. A tooltip with [`Calendar::full`] gives
+    /// the rest.
+    pub fn compact(&self, at: Timestamp) -> Recent {
+        let (ago, changes) = self.ago(at);
+        let text = match ago {
+            Ago::Ahead => {
+                let here = at.to_zoned(self.zone.clone());
+                if here.date() == self.today() {
+                    here.strftime("%H:%M").to_string()
+                } else {
+                    self.day(here.date())
+                }
+            }
+            Ago::Now => "now".to_owned(),
+            Ago::Minutes(minutes) => format!("{minutes}m"),
+            Ago::Hours(hours) => format!("{hours}h"),
+            Ago::Day {
+                at,
+                days,
+                this_year,
+            } => match days {
+                0 => at.strftime("%H:%M").to_string(),
+                1 => "Yesterday".to_owned(),
+                2..=6 => at.strftime("%a").to_string(),
+                _ if this_year => at.strftime("%b %-d").to_string(),
+                _ => at.strftime("%b %Y").to_string(),
+            },
+        };
+        Recent { text, changes }
+    }
+
+    fn today(&self) -> Date {
+        self.now.to_zoned(self.zone.clone()).date()
+    }
+
+    /// How long before now `at` was, in the steps [`Calendar::recent`] and
+    /// [`Calendar::compact`] both read it by, and when it next moves to
+    /// another step.
+    fn ago(&self, at: Timestamp) -> (Ago, Option<Timestamp>) {
         let mut seconds = self.now.as_second() - at.as_second();
         // Another device's clock may run a little ahead of this one's.
         if (-CLOCK_SKEW..0).contains(&seconds) {
             seconds = 0;
         }
-        if seconds < 0 {
-            return Recent {
-                text: self.moment(at),
-                changes: Some(at),
-            };
-        }
         let after = |seconds: i64| {
             at.checked_add(jiff::SignedDuration::from_secs(seconds))
                 .ok()
         };
-        let (text, changes) = match seconds {
-            0..60 => ("Just now".to_owned(), after(60)),
+        match seconds {
+            i64::MIN..0 => (Ago::Ahead, Some(at)),
+            0..60 => (Ago::Now, after(60)),
             60..3_600 => {
                 let minutes = seconds / 60;
-                (format!("{minutes} min ago"), after((minutes + 1) * 60))
+                (Ago::Minutes(minutes), after((minutes + 1) * 60))
             }
             3_600..RECENT_HOURS => {
                 let hours = seconds / 3_600;
-                let text = if hours == 1 {
-                    "1 hour ago".to_owned()
-                } else {
-                    format!("{hours} hours ago")
-                };
-                (text, after((hours + 1) * 3_600))
+                (Ago::Hours(hours), after((hours + 1) * 3_600))
             }
             _ => {
                 let here = at.to_zoned(self.zone.clone());
-                let today = self.now.to_zoned(self.zone.clone()).date();
+                let now = self.now.to_zoned(self.zone.clone());
                 let days = here
                     .date()
-                    .until(today)
+                    .until(now.date())
                     .map_or(i32::MAX, |span| span.get_days());
-                let clock = here.strftime("%H:%M");
-                let text = match days {
-                    0 => format!("Today at {clock}"),
-                    1 => format!("Yesterday at {clock}"),
-                    2..=6 => format!("{} at {clock}", here.strftime("%A")),
-                    _ if here.year() == today.year() => {
-                        format!("{} at {clock}", here.strftime("%b %-d"))
-                    }
-                    _ => here.strftime("%b %-d, %Y").to_string(),
-                };
+                let this_year = here.year() == now.year();
                 // Day names move on at the reader's midnight, and a date
                 // gains its year when the year turns.
-                let now = self.now.to_zoned(self.zone.clone());
                 let changes = if days <= 6 {
                     now.tomorrow().ok().and_then(|day| day.start_of_day().ok())
-                } else if here.year() == today.year() {
+                } else if this_year {
                     now.first_of_year()
                         .ok()
                         .and_then(|first| first.checked_add(jiff::Span::new().years(1)).ok())
@@ -164,10 +219,16 @@ impl Calendar {
                     None
                 }
                 .map(|midnight| midnight.timestamp());
-                (text, changes)
+                (
+                    Ago::Day {
+                        at: here,
+                        days,
+                        this_year,
+                    },
+                    changes,
+                )
             }
-        };
-        Recent { text, changes }
+        }
     }
 
     /// `at` in full, for a tooltip under a [`Calendar::recent`] label:
@@ -186,6 +247,21 @@ const CLOCK_SKEW: i64 = 5 * 60;
 /// Up to this many seconds ago, a moment reads as hours ago rather than by
 /// its day; past half a day the time of day says more.
 const RECENT_HOURS: i64 = 12 * 3_600;
+
+/// How long ago a moment was, before it is worded.
+enum Ago {
+    /// Later than now, past what clock skew explains.
+    Ahead,
+    Now,
+    Minutes(i64),
+    Hours(i64),
+    /// Past [`RECENT_HOURS`], named by its day, `days` before today's.
+    Day {
+        at: jiff::Zoned,
+        days: i32,
+        this_year: bool,
+    },
+}
 
 /// A [`Calendar::recent`] label and when it next reads differently.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -414,6 +490,34 @@ mod tests {
             changes("2026-12-09T01:30:00Z"),
             Some(at("2026-12-09T23:00:00Z"))
         );
+    }
+
+    #[test]
+    fn a_compact_label_reads_the_same_steps_in_a_word_or_two() {
+        // Wednesday 9 December 2026, 15:00 in Berlin.
+        let berlin = calendar("2026-12-09T14:00:00Z", "Europe/Berlin");
+        let read = |text| berlin.compact(at(text)).text;
+        assert_eq!(read("2026-12-09T13:59:30Z"), "now");
+        assert_eq!(read("2026-12-09T13:55:00Z"), "5m");
+        assert_eq!(read("2026-12-09T10:59:00Z"), "3h");
+        assert_eq!(read("2026-12-09T01:30:00Z"), "02:30");
+        assert_eq!(read("2026-12-08T22:42:00Z"), "Yesterday");
+        assert_eq!(read("2026-12-07T13:05:00Z"), "Mon");
+        assert_eq!(read("2026-12-02T13:05:00Z"), "Dec 2");
+        assert_eq!(read("2025-12-07T13:05:00Z"), "Dec 2025");
+        assert_eq!(read("2026-12-09T15:30:00Z"), "16:30");
+        assert_eq!(read("2026-12-10T07:30:00Z"), "Tomorrow");
+        // It changes when the full reading does.
+        for text in [
+            "2026-12-09T13:55:00Z",
+            "2026-12-08T22:42:00Z",
+            "2025-12-07T13:05:00Z",
+        ] {
+            assert_eq!(
+                berlin.compact(at(text)).changes,
+                berlin.recent(at(text)).changes
+            );
+        }
     }
 
     #[test]

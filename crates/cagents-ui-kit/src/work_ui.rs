@@ -23,11 +23,14 @@ use crate::{
     design::{self, space},
     model::{HostSessionProof, TerminalId},
     ui_controls::{
-        Close, Icon, icon_button, owned, placeholder, popover, popover_item,
+        Calendar, Close, Icon, icon_button, owned, placeholder, popover, popover_item,
         search_toggle::{Event as SearchEvent, Ids as SearchIds, SearchToggle},
     },
     work::{ActivitySource, Board, Column, Forge, Item, ItemKey, PullRequestState},
 };
+
+/// The width of the column of card ages, which fits the longest, `Yesterday`.
+const AGE_WIDTH: f32 = 56.0;
 
 /// A semantic color, read from the drawing theme.
 type Toned = fn(&Theme) -> iced::Color;
@@ -1544,22 +1547,30 @@ impl State {
     /// How long ago the card's last activity was, in a column of its own so
     /// the rows' ages line up, with what it was and when on hover.
     fn age<'a>(&'a self, item: &'a Item) -> Element<'a, Action> {
+        let calendar = Calendar::at_unix_ms(self.now_unix_ms);
+        let at = Some(activity_at(item))
+            .filter(|at| *at != 0)
+            .and_then(crate::ui_controls::timestamp_ms);
         let age = widget::container(
-            design::caption(age(self.now_unix_ms, activity_at(item), false))
-                .class(cosmic::theme::Text::Custom(design::muted_text)),
+            design::caption(at.map_or_else(|| "—".to_owned(), |at| calendar.compact(at).text))
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::None),
         )
-        .width(44)
+        .width(AGE_WIDTH)
         .align_x(iced::alignment::Horizontal::Right);
         match &item.last_activity {
-            Some(activity) => crate::interaction::tooltip(
-                age,
-                format!(
-                    "{} {}, {}",
-                    activity_label(activity.source),
-                    crate::work_ui::age(self.now_unix_ms, activity.at_unix_ms, true),
-                    local_time(activity.at_unix_ms)
+            Some(activity) => match crate::ui_controls::timestamp_ms(activity.at_unix_ms) {
+                Some(at) => crate::interaction::tooltip(
+                    age,
+                    crate::interaction::RichTip::new(format!(
+                        "{} {}",
+                        activity_label(activity.source),
+                        calendar.recent(at).in_sentence()
+                    ))
+                    .note(calendar.full(at)),
                 ),
-            ),
+                None => age.into(),
+            },
             None => age.into(),
         }
     }
@@ -2641,45 +2652,14 @@ fn commits(count: u32) -> String {
     }
 }
 
-/// How long ago `at` was, compactly: `now`, `5m`, `3h`, `2d`, `3w`, `4mo`,
-/// `2y`, followed by ` ago` when `suffix` is set.
-pub fn age(now_unix_ms: u64, at_unix_ms: u64, suffix: bool) -> String {
-    if at_unix_ms == 0 {
-        return "—".to_owned();
+/// When `at_unix_ms` was, as it reads inside a sentence against a clock
+/// read at `now_unix_ms`: `just now`, `5 min ago`, `yesterday at 23:42`,
+/// `on Dec 2 at 14:05`; a dash for a time never recorded.
+pub fn ago(now_unix_ms: u64, at_unix_ms: u64) -> String {
+    match crate::ui_controls::timestamp_ms(at_unix_ms).filter(|_| at_unix_ms != 0) {
+        Some(at) => Calendar::at_unix_ms(now_unix_ms).recent(at).in_sentence(),
+        None => "—".to_owned(),
     }
-    let seconds = now_unix_ms.saturating_sub(at_unix_ms) / 1000;
-    let compact = match seconds {
-        0..60 => {
-            return if suffix {
-                "just now".to_owned()
-            } else {
-                "now".to_owned()
-            };
-        }
-        60..3_600 => format!("{}m", seconds / 60),
-        3_600..86_400 => format!("{}h", seconds / 3_600),
-        86_400..1_209_600 => format!("{}d", seconds / 86_400),
-        1_209_600..5_184_000 => format!("{}w", seconds / 604_800),
-        5_184_000..31_536_000 => format!("{}mo", seconds / 2_592_000),
-        _ => format!("{}y", seconds / 31_536_000),
-    };
-    if suffix {
-        format!("{compact} ago")
-    } else {
-        compact
-    }
-}
-
-fn local_time(at_unix_ms: u64) -> String {
-    i64::try_from(at_unix_ms)
-        .ok()
-        .and_then(|at| jiff::Timestamp::from_millisecond(at).ok())
-        .map(|at| {
-            at.to_zoned(jiff::tz::TimeZone::system())
-                .strftime("%a %b %-d, %H:%M")
-                .to_string()
-        })
-        .unwrap_or_default()
 }
 
 fn now_unix_ms() -> u64 {
@@ -4509,15 +4489,11 @@ mod tests {
     }
 
     #[test]
-    fn ages_are_compact() {
+    fn an_age_reads_inside_a_sentence() {
         let minute = 60_000;
-        assert_eq!(age(10 * minute, 10 * minute - 1_000, false), "now");
-        assert_eq!(age(10 * minute, 5 * minute, true), "5m ago");
-        assert_eq!(age(3 * 60 * minute, 0, false), "—");
-        assert_eq!(
-            age(30 * 24 * 60 * minute, 27 * 24 * 60 * minute, false),
-            "3d"
-        );
+        assert_eq!(ago(10 * minute, 10 * minute - 1_000), "just now");
+        assert_eq!(ago(10 * minute, 5 * minute), "5 min ago");
+        assert_eq!(ago(3 * 60 * minute, 0), "—");
     }
 
     /// Escape returns the keyboard to what opened a popover: the scope or

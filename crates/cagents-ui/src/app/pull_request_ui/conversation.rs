@@ -902,8 +902,8 @@ fn pull_request_detail(
         && list.generated_at_unix_ms.saturating_sub(at) > STALE_AFTER_MS
     {
         detail.push(format!(
-            "State as of {}",
-            crate::work_ui::age(list.generated_at_unix_ms, at, true)
+            "State read {}",
+            crate::work_ui::ago(list.generated_at_unix_ms, at)
         ));
     }
     detail

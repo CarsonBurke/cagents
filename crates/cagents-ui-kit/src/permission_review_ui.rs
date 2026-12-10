@@ -489,25 +489,30 @@ fn decision_row<'a>(
         caption.push_str(" — ");
         caption.push_str(&decision.reason);
     }
-    let ago = crate::account::format_ago(
-        (now_ms.saturating_sub(decision.at_ms) / 1000)
-            .try_into()
-            .unwrap_or(i64::MAX),
-    );
-    let row = crate::ui_controls::list_row(
+    let calendar = crate::ui_controls::Calendar::at_unix_ms(now_ms);
+    let at = crate::ui_controls::timestamp_ms(decision.at_ms);
+    let mut row = crate::ui_controls::list_row(
         None,
         format!("{} · {}", decision.outcome.label(), decision.asked()),
     )
-    .caption(caption)
-    .trailing(
-        crate::design::caption(ago).class(cosmic::theme::Text::Custom(crate::design::muted_text)),
-    )
-    .on_press(Action::OpenSession(decision.session));
-    // The caption is cut to one line; the whole reason is a hover away.
-    if decision.reason.is_empty() || decision.outcome == Outcome::Superseded {
-        row.into()
-    } else {
-        crate::interaction::tooltip(row, decision.reason.clone())
+    .caption(caption);
+    if let Some(at) = at {
+        row = row.trailing(
+            crate::design::caption(calendar.recent(at).text)
+                .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+        );
+    }
+    let row = row.on_press(Action::OpenSession(decision.session));
+    // The caption is cut to one line; the whole reason is a hover away,
+    // with the full time of the decision.
+    let reason = (!decision.reason.is_empty() && decision.outcome != Outcome::Superseded)
+        .then(|| decision.reason.clone());
+    match (reason, at.map(|at| calendar.full(at))) {
+        (Some(reason), Some(full)) => {
+            crate::interaction::tooltip(row, crate::interaction::RichTip::new(reason).note(full))
+        }
+        (Some(tip), None) | (None, Some(tip)) => crate::interaction::tooltip(row, tip),
+        (None, None) => row.into(),
     }
 }
 

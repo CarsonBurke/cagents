@@ -2817,12 +2817,12 @@ impl State {
                                 "Scheduled".to_owned()
                             }
                             crate::automations::Trigger::Manual { .. } => {
-                                format!("{} · Manual", moment(calendar, firing.created_ms))
+                                format!("{} · Manual", ago(calendar, firing.created_ms))
                             }
                             // The run is known by the time it was due, which a
                             // late start would otherwise shift.
                             crate::automations::Trigger::Scheduled { occurrence } => {
-                                format!("{} · Scheduled", moment(calendar, occurrence.due_ms))
+                                format!("{} · Scheduled", ago(calendar, occurrence.due_ms))
                             }
                         };
                         content = content.push(crate::ui_controls::owned(
@@ -3594,6 +3594,12 @@ fn input<'a>(label: &'static str, value: &'a str, field: Field) -> Element<'a, A
 fn moment(calendar: &Calendar, milliseconds: u64) -> String {
     crate::ui_controls::timestamp_ms(milliseconds)
         .map_or_else(|| "Unavailable time".into(), |at| calendar.moment(at))
+}
+
+/// When a past `milliseconds` was, as `5 min ago` or `Yesterday at 08:30`.
+fn ago(calendar: &Calendar, milliseconds: u64) -> String {
+    crate::ui_controls::timestamp_ms(milliseconds)
+        .map_or_else(|| "Unavailable time".into(), |at| calendar.recent(at).text)
 }
 
 /// When a schedule next runs, in the reader's time and, when the schedule's
@@ -8771,7 +8777,7 @@ mod tests {
             format!(
                 "{} · {} · Manual · {}",
                 firing.name,
-                moment(&Calendar::now(), firing.created_ms),
+                ago(&Calendar::now(), firing.created_ms),
                 firing_state_label(firing, &Calendar::now()),
             )
         }

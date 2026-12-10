@@ -295,18 +295,9 @@ pub fn comment_card<'a, Message: 'a>(
         .next()
         .map(|ch| ch.to_uppercase().to_string())
         .unwrap_or_else(|| "?".into());
-    let age = created_at.parse::<jiff::Timestamp>().ok().map(|date| {
-        jiff::Timestamp::now()
-            .as_second()
-            .saturating_sub(date.as_second())
-            .max(0)
-    });
-    let time = match age {
-        Some(seconds) if seconds < 60 => "Just now".to_owned(),
-        Some(seconds) if seconds < 3600 => format!("{}m ago", seconds / 60),
-        Some(seconds) if seconds < 86400 => format!("{}h ago", seconds / 3600),
-        Some(seconds) => format!("{}d ago", seconds / 86400),
-        None => created_at.to_owned(),
+    let time: Element<'a, Message> = match created_at.parse::<jiff::Timestamp>() {
+        Ok(at) => time_caption(&crate::ui_controls::Calendar::now(), at),
+        Err(_) => caption(created_at.to_owned()).into(),
     };
     widget::container(
         widget::column::with_children(vec![
@@ -321,7 +312,7 @@ pub fn comment_card<'a, Message: 'a>(
                     ))
                     .into(),
                 heading(author.to_owned()).width(Length::Fill).into(),
-                caption(time).into(),
+                time,
                 actions,
             ])
             .spacing(space::S)
@@ -340,6 +331,20 @@ pub fn comment_card<'a, Message: 'a>(
         true,
     ))
     .into()
+}
+
+/// When something happened, as [`Calendar::recent`] reads it now, with the
+/// full time on hover: `5 min ago`, `Yesterday at 23:42`.
+///
+/// [`Calendar::recent`]: crate::ui_controls::Calendar::recent
+pub fn time_caption<'a, Message: 'a>(
+    calendar: &crate::ui_controls::Calendar,
+    at: jiff::Timestamp,
+) -> Element<'a, Message> {
+    crate::interaction::tooltip(
+        caption(calendar.recent(at).text).wrapping(iced::widget::text::Wrapping::None),
+        calendar.full(at),
+    )
 }
 
 /// The home folder `~` names in this window: the device's, as it reported

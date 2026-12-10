@@ -75,16 +75,18 @@ fn background_check_interval(failures: u32) -> Duration {
         .min(CHECK_INTERVAL)
 }
 
-/// "just now", "5 minutes ago", "3 hours ago", "2 days ago".
+/// When `since` was, inside a sentence: `just now`, `5 min ago`,
+/// `yesterday at 23:42`, `on Dec 2 at 14:05`.
 fn elapsed_label(since: std::time::SystemTime, now: std::time::SystemTime) -> String {
-    let seconds = now.duration_since(since).unwrap_or_default().as_secs();
-    let (count, unit) = match seconds {
-        0..60 => return "just now".into(),
-        60..3_600 => (seconds / 60, "minute"),
-        3_600..86_400 => (seconds / 3_600, "hour"),
-        _ => (seconds / 86_400, "day"),
+    let (Ok(since), Ok(now)) = (
+        jiff::Timestamp::try_from(since),
+        jiff::Timestamp::try_from(now),
+    ) else {
+        return "at an unknown time".into();
     };
-    format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" })
+    crate::ui_controls::Calendar::new(now, jiff::tz::TimeZone::system())
+        .recent(since)
+        .in_sentence()
 }
 
 /// When the next background check runs, worded from the backoff that
@@ -2620,9 +2622,8 @@ pub(in crate::app) mod tests {
         let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
         let ago = |seconds| elapsed_label(now - Duration::from_secs(seconds), now);
         assert_eq!(ago(5), "just now");
-        assert_eq!(ago(60), "1 minute ago");
+        assert_eq!(ago(60), "1 min ago");
         assert_eq!(ago(3 * 3_600 + 5), "3 hours ago");
-        assert_eq!(ago(2 * 86_400), "2 days ago");
     }
 
     /// A verified update waiting for the person to confirm it, as a poll

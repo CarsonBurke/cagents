@@ -1485,18 +1485,25 @@ fn row<'a>(
                     }),
                 Column::Lasts => lasts_cell(weekly_forecast(state, account), now),
                 Column::Status => status_badge(account),
-                Column::Updated => account.usage().snapshot.as_ref().map_or_else(dash, |snapshot| {
-                    let text = design::caption(account::format_ago(
-                        unix_seconds(now) - unix_seconds(snapshot.observed_at),
-                    ))
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None);
-                    if stale {
-                        text.class(cosmic::theme::Text::Custom(design::warning_text))
-                            .into()
-                    } else {
-                        text.into()
-                    }
-                }),
+                Column::Updated => account
+                    .usage()
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| crate::ui_controls::timestamp_ms(snapshot.observed_at))
+                    .map_or_else(dash, |observed| {
+                        let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+                        let text = design::caption(calendar.compact(observed).text)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::None);
+                        let text = if stale {
+                            text.class(cosmic::theme::Text::Custom(design::warning_text))
+                        } else {
+                            text
+                        };
+                        crate::interaction::tooltip(
+                            text,
+                            format!("Updated {}", calendar.full(observed)),
+                        )
+                    }),
             };
             (slot, (slot.width(layout), cell))
         })

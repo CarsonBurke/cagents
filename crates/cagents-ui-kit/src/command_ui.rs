@@ -1289,7 +1289,7 @@ impl State {
                 row.description.clone()
             };
             if let Some(at) = row.last_run_at {
-                detail = format!("{detail} · ran {}", crate::work_ui::age(now, at, true));
+                detail = format!("{detail} · ran {}", crate::work_ui::ago(now, at));
             }
             column = column.push(row_button(
                 row.name.clone(),
@@ -1525,7 +1525,7 @@ impl State {
                 runs.iter()
                     .map(|run| {
                         let when = crate::ui_controls::timestamp_ms(run.accepted_ms)
-                            .map_or_else(|| "Unknown time".into(), |at| calendar.moment(at));
+                            .map_or_else(|| "Unknown time".into(), |at| calendar.recent(at).text);
                         let mut line = format!("{when} · {}", run_state(run.state));
                         if let Some(subject) = &run.subject {
                             line = format!("{line} · {}", subject_label(subject));

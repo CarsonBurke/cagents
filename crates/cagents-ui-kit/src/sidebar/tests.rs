@@ -16342,3 +16342,21 @@ fn changed_files_list_flat_until_the_tree_is_chosen() {
     restored.restore_view(serde_json::from_value(legacy).unwrap());
     assert_eq!(restored.change_list_mode(), FileListMode::Flat);
 }
+
+#[test]
+fn a_commit_time_reads_on_its_authors_clock() {
+    let identity = |timestamp, offset_minutes| CommitIdentity {
+        name: String::new(),
+        email: String::new(),
+        timestamp,
+        offset_minutes,
+    };
+    assert_eq!(
+        format_commit_time(&identity(1_796_683_320, 60)),
+        "Monday, December 7, 2026 at 23:42 (UTC+01:00)"
+    );
+    assert_eq!(
+        format_commit_time(&identity(1_796_683_320, -7 * 60)),
+        "Monday, December 7, 2026 at 15:42 (UTC-07:00)"
+    );
+}

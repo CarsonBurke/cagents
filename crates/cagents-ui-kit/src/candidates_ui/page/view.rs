@@ -195,7 +195,7 @@ impl Page {
         candidate: &'a Candidate,
         context: Context<'a>,
     ) -> Vec<Element<'a, Action>> {
-        let age = crate::work_ui::age(context.now_ms, candidate.created_ms, true);
+        let age = crate::work_ui::ago(context.now_ms, candidate.created_ms);
         let Some(author) = &candidate.author else {
             return vec![muted(format!("Filed by you {age}")).into()];
         };
@@ -523,7 +523,8 @@ impl Page {
         event: &'a Event,
         context: Context<'a>,
     ) -> Option<Element<'a, Action>> {
-        let age = crate::work_ui::age(context.now_ms, event.at_ms, true);
+        let calendar = crate::ui_controls::Calendar::at_unix_ms(context.now_ms);
+        let at = crate::ui_controls::timestamp_ms(event.at_ms);
         let note = |icon: Icon, parts: Vec<Element<'a, Action>>| -> Element<'a, Action> {
             let mut row = vec![
                 widget::container(widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE + 2))
@@ -541,7 +542,7 @@ impl Page {
                 .width(Length::Fill)
                 .into(),
             );
-            row.push(muted(age.clone()).into());
+            row.extend(at.map(|at| crate::ui_controls::time_caption(&calendar, at)));
             widget::row::with_children(row)
                 .spacing(space::XS)
                 .align_y(Alignment::Center)
@@ -1072,7 +1073,12 @@ impl Page {
                         muted(format!(
                             "{} · {}",
                             commit.author,
-                            crate::work_ui::age(context.now_ms, commit.at_ms, true)
+                            crate::ui_controls::timestamp_ms(commit.at_ms).map_or_else(
+                                String::new,
+                                |at| crate::ui_controls::Calendar::at_unix_ms(context.now_ms)
+                                    .recent(at)
+                                    .text
+                            )
                         ))
                         .into(),
                     ])

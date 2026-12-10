@@ -2984,8 +2984,8 @@ fn recorded_message_stamp(
     Some(((at, recent.text, calendar.full(time)), recent.changes))
 }
 
-/// How often visible conversations check whether a relative time is due to
-/// read differently; a minute label lags by at most this.
+/// How often shown relative times are checked, or redrawn, to read as time
+/// has passed; a minute label lags by at most this.
 const RELABEL_INTERVAL: Duration = Duration::from_secs(20);
 
 /// The sooner of two times a label changes.
@@ -13568,8 +13568,12 @@ impl Cagents {
             subscriptions.push(preparation::availability());
         }
         // Shown times read relative to now ("5 min ago"), so they are read
-        // again as they come due. The check between is a comparison.
-        if visible().any(|runtime| runtime.stamps_change_at.is_some()) {
+        // again as they come due. A chat keeps its labels and relabels them
+        // only when one is due; the other views (Work, Resume, pull request
+        // comments, accounts, the sidebar's history) read the clock as they
+        // are drawn, so while the window is focused the same tick redraws
+        // them. Either way it changes nothing a workspace projection reads.
+        if self.refresh_ui.focused || visible().any(|runtime| runtime.stamps_change_at.is_some()) {
             subscriptions.push(
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
             );

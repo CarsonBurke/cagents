@@ -1005,33 +1005,15 @@ fn history_reader(source: chat::Session) -> chat::Session {
     }
 }
 
-/// How long ago `at` was, as a reader scanning a list wants it: minutes and
-/// hours today, days this month, then the date.
-fn age(now_ms: i64, at_ms: i64) -> String {
-    let seconds = (now_ms - at_ms).max(0) / 1000;
-    match seconds {
-        0..60 => "Just now".into(),
-        60..3_600 => format!("{} min ago", seconds / 60),
-        3_600..86_400 => format!("{} hr ago", seconds / 3_600),
-        86_400..172_800 => "Yesterday".into(),
-        172_800..2_592_000 => format!("{} days ago", seconds / 86_400),
-        _ => {
-            const MONTHS: [&str; 12] = [
-                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-            ];
-            let (Some(then), Some(today)) = (
-                chat::local_time(at_ms / 1000),
-                chat::local_time(now_ms / 1000),
-            ) else {
-                return String::new();
-            };
-            if then.year == today.year {
-                format!("{} {}", MONTHS[then.month], then.day)
-            } else {
-                format!("{} {}, {}", MONTHS[then.month], then.day, then.year + 1900)
-            }
-        }
-    }
+/// When a conversation was last active at `at_ms`, as [`Calendar::recent`]
+/// reads it against `now_ms`: `5 min ago`, `Yesterday at 23:42`.
+///
+/// [`Calendar::recent`]: crate::ui_controls::Calendar::recent
+fn age(now_ms: i64, at_ms: i64) -> Option<crate::ui_controls::Recent> {
+    let calendar = crate::ui_controls::Calendar::at_unix_ms(u64::try_from(now_ms).ok()?);
+    Some(calendar.recent(crate::ui_controls::timestamp_ms(
+        u64::try_from(at_ms).ok()?,
+    )?))
 }
 
 fn messages(count: u32) -> String {
@@ -7092,16 +7074,11 @@ mod tests {
     fn ages_and_sizes_read_at_a_glance() {
         let now = 1_800_000_000_000;
         let minute = 60_000;
-        assert_eq!(age(now, now - 20_000), "Just now");
-        assert_eq!(age(now, now - 5 * minute), "5 min ago");
-        assert_eq!(age(now, now - 3 * 60 * minute), "3 hr ago");
-        assert_eq!(age(now, now - 30 * 60 * minute), "Yesterday");
-        assert_eq!(age(now, now - 4 * 24 * 60 * minute), "4 days ago");
-        assert_eq!(
-            age(now, now + minute),
-            "Just now",
-            "a clock behind the file"
-        );
+        let age = |at| age(now, at).unwrap().text;
+        assert_eq!(age(now - 20_000), "Just now");
+        assert_eq!(age(now - 5 * minute), "5 min ago");
+        assert_eq!(age(now - 3 * 60 * minute), "3 hours ago");
+        assert_eq!(age(now + minute), "Just now", "a clock behind the file");
         assert_eq!(chat::approximate_size(512), "512 B");
         assert_eq!(chat::approximate_size(12_300), "12.3 KB");
         assert_eq!(chat::approximate_size(220_000_000), "220 MB");

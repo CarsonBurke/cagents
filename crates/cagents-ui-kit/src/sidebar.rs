@@ -2463,11 +2463,11 @@ pub struct CommitRow {
 impl CommitRow {
     fn new(commit: &CommitSummary) -> Self {
         let merge = commit.parents.len() > 1;
+        let written = format_commit_time(&commit.author);
         let mut metadata = format!(
-            "{} · {} · {}",
+            "{} · {} · {written}",
             commit.oid.short(),
             commit.author.name,
-            format_commit_time(&commit.author)
         );
         if merge {
             metadata.push_str(" · merge");
@@ -2480,7 +2480,10 @@ impl CommitRow {
             )
             .into_boxed_str(),
             subject: commit.subject.clone().into_boxed_str(),
-            metadata: metadata.into_boxed_str(),
+            byline: format!("{} · {}", commit.oid.short(), commit.author.name).into_boxed_str(),
+            merge,
+            authored: jiff::Timestamp::from_second(commit.author.timestamp).ok(),
+            written: written.into_boxed_str(),
         };
         Self {
             oid: commit.oid.clone(),
@@ -2490,10 +2493,36 @@ impl CommitRow {
     }
 }
 
+impl CommitRowChrome {
+    /// The line under a commit's subject, read against `calendar`: its
+    /// short hash, its author and when it was written, as `a1b2c3d · Ada ·
+    /// 3 hours ago`, with the time in the author's own zone on hover.
+    fn byline<'a, Message: 'a>(
+        &self,
+        calendar: &crate::ui_controls::Calendar,
+    ) -> Element<'a, Message> {
+        let when = self
+            .authored
+            .map_or_else(|| self.written.to_string(), |at| calendar.recent(at).text);
+        let merge = if self.merge { " · merge" } else { "" };
+        crate::interaction::tooltip(
+            crate::ui_controls::FadeText::caption(format!("{} · {when}{merge}", self.byline))
+                .width(Length::Fill),
+            format!("Written {}", self.written),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CommitRowChrome {
     subject: Box<str>,
-    metadata: Box<str>,
+    /// The short hash and author, which [`CommitRowChrome::byline`] follows
+    /// with how long ago the commit was written, read as it is shown.
+    byline: Box<str>,
+    merge: bool,
+    authored: Option<jiff::Timestamp>,
+    /// When the commit was written, on its author's clock.
+    written: Box<str>,
     accessible_name: Box<str>,
 }
 
@@ -3575,46 +3604,20 @@ fn path_key(path: &RepoPath) -> String {
     format!("{}#{}", path.display(), path.as_bytes().len())
 }
 
-/// Formats a commit time in the offset the commit itself recorded, so a commit
-/// reads in the timezone it was made in rather than the reader's.
+/// A commit's time in full, on the clock the commit itself recorded, so a
+/// commit reads in the timezone it was made in rather than the reader's:
+/// `Monday, December 7, 2026 at 23:42 (UTC+01:00)`.
 fn format_commit_time(identity: &CommitIdentity) -> String {
-    let local = identity
-        .timestamp
-        .saturating_add(i64::from(identity.offset_minutes) * 60);
-    let (year, month, day) = civil_from_days(local.div_euclid(86_400));
-    let seconds = local.rem_euclid(86_400);
-    let (hour, minute) = (seconds / 3_600, (seconds % 3_600) / 60);
-    let offset = identity.offset_minutes.abs();
-    let sign = if identity.offset_minutes < 0 {
-        '-'
-    } else {
-        '+'
-    };
-    format!(
-        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} {sign}{:02}{:02}",
-        offset / 60,
-        offset % 60
+    let offset = jiff::tz::Offset::from_seconds(identity.offset_minutes.saturating_mul(60))
+        .unwrap_or(jiff::tz::Offset::UTC);
+    jiff::Timestamp::from_second(identity.timestamp).map_or_else(
+        |_| format!("{} seconds after 1970", identity.timestamp),
+        |at| {
+            at.to_zoned(jiff::tz::TimeZone::fixed(offset))
+                .strftime("%A, %B %-d, %Y at %H:%M (UTC%:z)")
+                .to_string()
+        },
     )
-}
-
-/// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to a proleptic
-/// Gregorian date, exact over the whole range a commit can record.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(146_097);
-    let day_of_era = shifted.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_position = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_position + 2) / 5 + 1;
-    let month = if month_position < 10 {
-        month_position + 3
-    } else {
-        month_position - 9
-    };
-    (if month <= 2 { year + 1 } else { year }, month, day)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -14390,7 +14393,7 @@ fn commit_changes_section<'a>(
                 )),
         )
         .push(design::heading(&*commit.chrome.subject).width(Length::Fill))
-        .push(design::caption(&*commit.chrome.metadata).width(Length::Fill))
+        .push(commit.chrome.byline(&crate::ui_controls::Calendar::now()))
         .push(design::caption(if commit.parent.is_some() {
             "Changes against first parent"
         } else {
@@ -14495,6 +14498,7 @@ fn history_section<'a>(
             }),
     ));
     let mut rows = widget::column::with_capacity(source.history.len());
+    let calendar = crate::ui_controls::Calendar::now();
     for row in &source.history {
         let chrome = &row.chrome;
         rows = rows.push(crate::interaction::keyboard_list_row(
@@ -14507,9 +14511,7 @@ fn history_section<'a>(
                         crate::ui_controls::fade_text(&*chrome.subject)
                             .width(Length::Fill)
                             .into(),
-                        crate::ui_controls::FadeText::caption(&*chrome.metadata)
-                            .width(Length::Fill)
-                            .into(),
+                        chrome.byline(&calendar),
                     ])
                     .width(Length::Fill)
                     .into(),

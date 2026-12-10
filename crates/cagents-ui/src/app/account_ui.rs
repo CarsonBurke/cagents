@@ -2720,13 +2720,17 @@ fn account_gauge(
         let observed_at = lead.map_or(snapshot.observed_at, |window| {
             snapshot.window_observed_at(window)
         });
-        notes.push((
-            format!(
-                "As of {}",
-                account::format_local_moment(unix_seconds(observed_at), now_seconds)
-            ),
-            TipTone::Secondary,
-        ));
+        if let Some(observed_at) = crate::ui_controls::timestamp_ms(observed_at) {
+            notes.push((
+                format!(
+                    "Updated {}",
+                    crate::ui_controls::Calendar::at_unix_ms(now)
+                        .recent(observed_at)
+                        .in_sentence()
+                ),
+                TipTone::Secondary,
+            ));
+        }
     }
     if let Some(failure) = &account.usage().failure {
         notes.push((format!("Last check failed: {failure}"), TipTone::Error));
@@ -7881,7 +7885,14 @@ impl Cagents {
         }
         let mut footer: Vec<Element<'a, Message>> = Vec::new();
         if let Some(snapshot) = &account.usage().snapshot {
-            let ago = account::format_ago(unix_seconds(now) - unix_seconds(snapshot.observed_at));
+            let ago = crate::ui_controls::timestamp_ms(snapshot.observed_at).map_or_else(
+                || "at an unknown time".to_owned(),
+                |at| {
+                    crate::ui_controls::Calendar::at_unix_ms(now)
+                        .recent(at)
+                        .in_sentence()
+                },
+            );
             let source = match snapshot.source {
                 UsageSource::Probe => "",
                 UsageSource::Cache => " · saved",
@@ -9636,7 +9647,7 @@ mod tests {
             account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
         assert_eq!(gauge.tone, ChipTone::Stale);
         assert_eq!(gauge.label, "Session usage: 70% left, not current");
-        assert!(gauge.text().contains("\nAs of "), "{}", gauge.text());
+        assert!(gauge.text().contains("\nUpdated "), "{}", gauge.text());
     }
 
     #[test]
