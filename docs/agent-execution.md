@@ -478,6 +478,17 @@ panes, and in the system browser otherwise, since the page is the agent's
 and doesn't run in the application's process. A terminal agent's command
 keeps the same copy; its terminal shows the confirmation and the copy's path.
 
+Above its title, the card shows the top of the page: a snapshot, laid out
+720 pixels wide and cut at 405 high, in the theme's color scheme, drawn once
+the card comes near the view and kept in the instance's cache. The page runs
+only in the CEF host's sandboxed snapshot role (see
+[CEF browser panes](browser-cef.md#page-snapshots)), never in the
+application, and only once its kept copy still matches the record. Where that
+host isn't installed beside the application, the card shows a snapshot drawn
+before, if there is one, and otherwise none; a page that couldn't be drawn
+says why beneath its title and still opens. A linked computer's window shows
+no snapshot.
+
 With `--json`, `artifact.show` returns the copy as `data.artifact`, with its
 `id`, `title`, `path` and `bytes`.
 
