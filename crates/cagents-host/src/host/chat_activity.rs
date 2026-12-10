@@ -1,10 +1,14 @@
 //! Reads of what a conversation started and what will bring it back, for its
 //! activity in the inspector. The person's window may read any conversation's;
 //! an agent session reads only its own lineage's, as `cagents agent list`
-//! lists only the agents that lineage started.
+//! lists only the agents that lineage started, and only the automations of its
+//! own project, as its other automation reads are.
 use crate::{
-    agent_execution::{Authority, Lineage, Origin, children::Child},
-    automations::RelatedAutomation,
+    agent_execution::{
+        Authority, Lineage, Origin,
+        children::{Child, Children},
+    },
+    automations::RelatedAutomations,
     model::TerminalId,
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -19,13 +23,23 @@ fn failed(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
 }
 
+/// A caller allowed to read the activity of a conversation.
+struct Reader {
+    registry: agent_execution::SharedRegistry,
+    lineage: Lineage,
+    /// The caller's own live session here; `None` for the person, or an
+    /// agent session on a linked computer.
+    source: Option<TerminalId>,
+    person: bool,
+}
+
 /// The lineage of `chat` once `authority`'s caller may read its activity.
-fn readable_lineage(
+fn reader(
     host: &SharedHost,
     authority: &Authority,
     chat: TerminalId,
-) -> Result<(agent_execution::SharedRegistry, Lineage), ProtocolError> {
-    let (origin, _) =
+) -> Result<Reader, ProtocolError> {
+    let (origin, source) =
         agent_execution::checked_caller(host, authority).map_err(|error| match error {
             AuthorityError::Denied(message) => denied(message),
             AuthorityError::Failed(message) => failed(message),
@@ -37,7 +51,12 @@ fn readable_lineage(
         .chat_lineage(chat)
         .map_err(failed)?;
     readable(&origin, lineage)?;
-    Ok((registry, lineage))
+    Ok(Reader {
+        registry,
+        lineage,
+        source,
+        person: matches!(origin, Origin::User),
+    })
 }
 
 /// Whether a caller of `origin` may read the activity of `lineage`'s
@@ -58,35 +77,55 @@ pub(super) fn children(
     authority: &Authority,
     chat: TerminalId,
     limit: u16,
-) -> Result<Vec<Child>, ProtocolError> {
-    let (registry, lineage) = readable_lineage(host, authority, chat)?;
+) -> Result<Children, ProtocolError> {
+    let Reader {
+        registry, lineage, ..
+    } = reader(host, authority, chat)?;
     let limit = limit.clamp(1, crate::agent_execution::children::MAX_LISTED);
-    let records = registry
+    let (records, truncated) = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .chat_children(lineage, usize::from(limit))
         .map_err(failed)?;
     // The live state comes from each provider, outside the registry lock.
-    Ok(records
+    let children = records
         .into_iter()
         .map(|record| {
             let state = agent_execution::agent_state(host, &record.agent, record.run.state);
             Child::new(record.agent, record.task.as_deref(), record.run, state)
         })
-        .collect())
+        .collect();
+    Ok(Children {
+        children,
+        truncated,
+    })
 }
 
-/// The automations related to the conversation of `chat`.
+/// The automations related to the conversation of `chat`. An agent session
+/// reads them as it reads its project's automations: from a live session
+/// here, and only those of its own project.
 pub(super) fn automations(
     host: &SharedHost,
     authority: &Authority,
     chat: TerminalId,
-) -> Result<Vec<RelatedAutomation>, ProtocolError> {
-    let (registry, lineage) = readable_lineage(host, authority, chat)?;
-    registry
+) -> Result<RelatedAutomations, ProtocolError> {
+    let reader = reader(host, authority, chat)?;
+    let project = if reader.person {
+        None
+    } else {
+        let source = reader
+            .source
+            .ok_or_else(|| denied("A live hosted conversation is required"))?;
+        let (_, repository) =
+            super::automations::service::hosted_project(host, &reader.registry, source)
+                .map_err(super::automations::service::Error::into_protocol)?;
+        Some(repository)
+    };
+    reader
+        .registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .chat_automations(lineage, chat)
+        .chat_automations(reader.lineage, chat, project.as_deref())
         .map_err(failed)
 }
 

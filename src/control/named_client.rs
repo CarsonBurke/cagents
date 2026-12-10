@@ -41,9 +41,13 @@ impl ControlClient {
         authority: crate::agent_execution::Authority,
         chat: crate::model::TerminalId,
         limit: u16,
-    ) -> Result<Option<Vec<crate::agent_execution::children::Child>>, ControlError> {
+    ) -> Result<Option<crate::agent_execution::children::Children>, ControlError> {
+        use crate::terminal_ipc::named::ChatChildren;
+        if !self.supports(ChatChildren::CAPABILITY) {
+            return Ok(None);
+        }
         let authority = self.device_authority(authority)?;
-        self.request_named(crate::terminal_ipc::named::ChatChildren {
+        self.request_named(ChatChildren {
             authority,
             chat,
             limit,
@@ -57,9 +61,13 @@ impl ControlClient {
         &mut self,
         authority: crate::agent_execution::Authority,
         chat: crate::model::TerminalId,
-    ) -> Result<Option<Vec<crate::automations::RelatedAutomation>>, ControlError> {
+    ) -> Result<Option<crate::automations::RelatedAutomations>, ControlError> {
+        use crate::terminal_ipc::named::ChatAutomations;
+        if !self.supports(ChatAutomations::CAPABILITY) {
+            return Ok(None);
+        }
         let authority = self.device_authority(authority)?;
-        self.request_named(crate::terminal_ipc::named::ChatAutomations { authority, chat })
+        self.request_named(ChatAutomations { authority, chat })
     }
 
     /// `authority` as the selected device knows it: a hosted session's

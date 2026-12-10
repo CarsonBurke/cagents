@@ -1,6 +1,5 @@
 //! A conversation's activity reads, over the wire: the person's window reads
-//! them, an agent connection only its own lineage's, and a daemon without them
-//! answers a window as having none to show.
+//! them, an agent session only its own lineage's.
 use super::{ProtocolErrorCode, SharedHost};
 use crate::{
     agent::Provider,
@@ -82,6 +81,19 @@ fn connect(host: &SharedHost, client: u64) -> (ControlClient, thread::JoinHandle
     (client, daemon)
 }
 
+fn refused<T: std::fmt::Debug>(result: Result<T, ControlError>) {
+    assert!(
+        matches!(
+            result,
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::PermissionDenied,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
 #[test]
 fn the_persons_window_reads_a_conversations_children_and_automations() {
     let directory = crate::fixture_tempdir().unwrap();
@@ -92,6 +104,8 @@ fn the_persons_window_reads_a_conversations_children_and_automations() {
         .chat_children(Authority::default(), chat, 50)
         .unwrap()
         .unwrap();
+    assert!(!children.truncated);
+    let children = children.children;
     assert_eq!(children.len(), 1);
     assert_eq!(children[0].agent, child);
     assert_eq!(children[0].name.as_deref(), Some("reviewer"));
@@ -102,6 +116,7 @@ fn the_persons_window_reads_a_conversations_children_and_automations() {
             .chat_children(Authority::default(), TerminalId::new(), 50)
             .unwrap()
             .unwrap()
+            .children
             .is_empty()
     );
     assert!(
@@ -109,6 +124,7 @@ fn the_persons_window_reads_a_conversations_children_and_automations() {
             .chat_automations(Authority::default(), chat)
             .unwrap()
             .unwrap()
+            .automations
             .is_empty()
     );
     drop(client);
@@ -117,25 +133,89 @@ fn the_persons_window_reads_a_conversations_children_and_automations() {
     // An agent session's connection reads only with its own authority,
     // which the service then holds to its own lineage.
     let (mut client, daemon) = connect(&host, AGENT);
-    for refused in [
-        client
-            .chat_children(Authority::default(), chat, 50)
-            .map(drop),
-        client
-            .chat_automations(Authority::default(), chat)
-            .map(drop),
-    ] {
-        assert!(
-            matches!(
-                refused,
-                Err(ControlError::Remote {
-                    code: ProtocolErrorCode::PermissionDenied,
-                    ..
-                })
-            ),
-            "{refused:?}"
-        );
-    }
+    refused(client.chat_children(Authority::default(), chat, 50));
+    refused(client.chat_automations(Authority::default(), chat));
     drop(client);
     daemon.join().unwrap();
+}
+
+/// A live agent conversation's own token, sent by a connection that never
+/// authenticated, reads that conversation's activity and no other's.
+#[test]
+fn an_agent_token_reads_its_own_conversation_and_no_other() {
+    use crate::host::agent_execution::{self as execution, tests};
+    let name =
+        "host::client::chat_activity_tests::an_agent_token_reads_its_own_conversation_and_no_other";
+    if tests::isolated(name).is_some() {
+        return;
+    }
+    let (host, request, _) = tests::fixture();
+    let parent = execution::submit(&host, &Authority::default(), request.clone()).unwrap();
+    tests::settled(&host, parent.run.id);
+    let registry = execution::registry(&host).unwrap();
+    let (session, authority) = {
+        let registry = registry.lock().unwrap();
+        let session = registry
+            .agent(parent.agent.id)
+            .unwrap()
+            .session
+            .unwrap()
+            .id();
+        (session, registry.retained_agent_authority(session).unwrap())
+    };
+    // The conversation starts a helper with its own token.
+    let mut helper = request;
+    helper.idempotency_key = "helper".into();
+    let helper = execution::submit(&host, &authority, helper).unwrap();
+    tests::settled(&host, helper.run.id);
+
+    let (mut client, daemon) = connect(&host, 7);
+    let children = client
+        .chat_children(authority.clone(), session, 50)
+        .unwrap()
+        .unwrap()
+        .children;
+    let ids: Vec<_> = children.iter().map(|child| child.agent).collect();
+    assert_eq!(ids, [helper.agent.id]);
+    assert_eq!(
+        children[0].session,
+        registry
+            .lock()
+            .unwrap()
+            .agent(helper.agent.id)
+            .unwrap()
+            .session
+            .map(|session| session.id())
+    );
+    assert!(
+        client
+            .chat_automations(authority.clone(), session)
+            .unwrap()
+            .unwrap()
+            .automations
+            .is_empty()
+    );
+    // The helper's conversation is another lineage, as is the person's.
+    let theirs = children[0].session.unwrap();
+    refused(client.chat_children(authority.clone(), theirs, 50));
+    refused(client.chat_automations(authority.clone(), theirs));
+    refused(client.chat_children(authority.clone(), TerminalId::new(), 50));
+    drop(client);
+    daemon.join().unwrap();
+
+    // Each agent is closed by whoever started it.
+    for (owner, agent) in [
+        (authority, helper.agent.id),
+        (Authority::default(), parent.agent.id),
+    ] {
+        assert!(matches!(
+            execution::process(
+                &host,
+                owner,
+                crate::agent_execution::Operation::Close(agent)
+            )
+            .unwrap(),
+            crate::agent_execution::Reply::Closed(_)
+        ));
+    }
 }

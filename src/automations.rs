@@ -515,7 +515,11 @@ pub struct Automation {
 
 /// How an automation relates to the conversation a
 /// [`crate::terminal_ipc::named::ChatAutomations`] read names. The strongest
-/// relation is reported when several hold.
+/// relation is reported when several hold, and rows are ordered by it.
+///
+/// The reply is positional postcard: a new variant here, or in
+/// [`FiringState`], reaches an older reader as an undecodable reply, so it
+/// needs an `automation.chat_related.v2` capability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Relation {
     /// The conversation proposed it and the person approved.
@@ -563,6 +567,17 @@ impl RelatedAutomation {
 /// The most automations a [`crate::terminal_ipc::named::ChatAutomations`]
 /// read returns.
 pub const MAX_RELATED: usize = MAX_HISTORY_PAGE;
+
+/// The automations related to a conversation, at most [`MAX_RELATED`]:
+/// those it requested first, then those that run in it, then those of its
+/// channel, each soonest to run first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedAutomations {
+    pub automations: Vec<RelatedAutomation>,
+    /// More are related than [`MAX_RELATED`]; the last in this order are
+    /// left out.
+    pub truncated: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

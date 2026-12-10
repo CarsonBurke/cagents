@@ -165,7 +165,8 @@ fn a_relaunched_chat_lists_every_agent_its_lineage_started_and_no_other() {
     for session in [first, second] {
         let lineage = registry.chat_lineage(session).unwrap();
         assert_eq!(lineage, Lineage(first));
-        let children = registry.chat_children(lineage, 128).unwrap();
+        let (children, truncated) = registry.chat_children(lineage, 128).unwrap();
+        assert!(!truncated);
         let ids: Vec<_> = children.iter().map(|child| child.agent.id).collect();
         assert_eq!(ids, [later.agent.id, earlier.agent.id], "newest first");
         assert!(children[1].agent.closed);
@@ -178,8 +179,12 @@ fn a_relaunched_chat_lists_every_agent_its_lineage_started_and_no_other() {
         assert_eq!(children[0].task.as_deref(), Some("Write the changelog"));
         assert_eq!(children[0].run.id, later.run.id);
     }
-    assert_eq!(registry.chat_children(Lineage(first), 1).unwrap().len(), 1);
-    let rivals = registry
+    let (newest, truncated) = registry.chat_children(Lineage(first), 1).unwrap();
+    assert_eq!(newest.len(), 1);
+    assert_eq!(newest[0].agent.id, later.agent.id);
+    assert!(truncated, "an older agent was left out");
+    assert!(!registry.chat_children(Lineage(first), 2).unwrap().1);
+    let (rivals, _) = registry
         .chat_children(registry.chat_lineage(rival).unwrap(), 128)
         .unwrap();
     assert_eq!(rivals.len(), 1);
@@ -191,6 +196,7 @@ fn a_relaunched_chat_lists_every_agent_its_lineage_started_and_no_other() {
         registry
             .chat_children(Lineage(stranger), 128)
             .unwrap()
+            .0
             .is_empty()
     );
 }
@@ -315,6 +321,29 @@ fn a_chat_lists_the_automations_it_requested_runs_or_shares_a_channel_with() {
         .bind_agent(hosted.agent.id, None, terminal(second, Some(first)))
         .unwrap();
 
+    // Reuses an agent the person started in the chat's earlier session.
+    let reusing = fixture
+        .registry
+        .create_automation(definition(&fixture, "Reusing", None), 14, identity())
+        .unwrap();
+    fixture.request.idempotency_key = "earlier".into();
+    let earlier = fixture
+        .registry
+        .submit_agent(&Origin::User, &fixture.request, 14)
+        .unwrap();
+    fixture
+        .registry
+        .bind_agent(earlier.agent.id, None, terminal(first, None))
+        .unwrap();
+    fixture
+        .registry
+        .db
+        .execute(
+            "UPDATE automations SET record = json_set(record, '$.reuse_agent', ?2) WHERE id = ?1",
+            params![reusing.id.to_string(), earlier.agent.id.to_string()],
+        )
+        .unwrap();
+
     // Neither requested here, run here nor in its channel.
     let unrelated = fixture
         .registry
@@ -325,28 +354,63 @@ fn a_chat_lists_the_automations_it_requested_runs_or_shares_a_channel_with() {
 
     for chat in [first, second] {
         let lineage = fixture.registry.chat_lineage(chat).unwrap();
-        let related = fixture.registry.chat_automations(lineage, chat).unwrap();
+        let related = fixture
+            .registry
+            .chat_automations(lineage, chat, None)
+            .unwrap();
+        assert!(!related.truncated);
+        let related = related.automations;
         let rows: Vec<_> = related.iter().map(|row| (row.id, row.relation)).collect();
-        // The approved one runs next; the others have no deadline yet.
-        let mut expected = vec![
-            (in_channel.id, Relation::Channel),
+        // Ordered by relation, then by when each runs next.
+        let mut runs_here = vec![
             (reused.id, Relation::RunsHere),
+            (reusing.id, Relation::RunsHere),
         ];
-        expected.sort_by_key(|(id, _)| *id);
-        expected.insert(0, (requested, Relation::Requested));
+        runs_here.sort_by_key(|(id, _)| *id);
+        let mut expected = vec![(requested, Relation::Requested)];
+        expected.extend(runs_here);
+        expected.push((in_channel.id, Relation::Channel));
         assert_eq!(rows, expected, "{chat}");
         assert!(related[0].enabled);
         assert_eq!(related[0].next.as_ref().unwrap().due_ms, 2_000);
         assert_eq!(related[0].name, "Asked for");
     }
 
+    // An agent session reads only its own project's.
+    let lineage = Lineage(first);
+    let scoped = |registry: &Registry, project: &std::path::Path| {
+        registry
+            .chat_automations(lineage, second, Some(project))
+            .unwrap()
+            .automations
+            .iter()
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    let project = fixture._directory.path().to_owned();
+    assert_eq!(scoped(&fixture.registry, &project).len(), 4);
+    fixture
+        .registry
+        .db
+        .execute(
+            "UPDATE automations SET repository = '/elsewhere' WHERE id = ?1",
+            [in_channel.id.to_string()],
+        )
+        .unwrap();
+    assert!(!scoped(&fixture.registry, &project).contains(&in_channel.id));
+    assert_eq!(
+        scoped(&fixture.registry, std::path::Path::new("/elsewhere")),
+        [in_channel.id]
+    );
+
     // Another lineage relates to none of them.
     let other = TerminalId::new();
     assert!(
         fixture
             .registry
-            .chat_automations(Lineage(other), other)
+            .chat_automations(Lineage(other), other, None)
             .unwrap()
+            .automations
             .is_empty()
     );
 }

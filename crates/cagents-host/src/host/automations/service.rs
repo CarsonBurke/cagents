@@ -256,6 +256,36 @@ fn process_user(
     Ok(response)
 }
 
+/// The project a live hosted conversation `source` works in, with the
+/// workspace model it was placed by. Hosted reads and proposals stay in it.
+pub(in crate::host) fn hosted_project(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    source: crate::model::TerminalId,
+) -> Result<(crate::workspace_model::WorkspaceModel, std::path::PathBuf), Error> {
+    let directory = {
+        let host = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(chat) = host.chats.get(&source) {
+            chat.session.launch.recipe.working_directory.clone()
+        } else {
+            host.terminals
+                .get(&source)
+                .ok_or_else(|| {
+                    Error::PermissionDenied("The requesting session is no longer live".into())
+                })?
+                .session
+                .launch
+                .working_directory
+                .clone()
+        }
+    };
+    let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
+    let repository = crate::project_location::place(&directory, &model)
+        .project
+        .ok_or("The requesting conversation has no open project")?;
+    Ok((model, repository))
+}
+
 /// Inspection and proposal ownership follow authenticated session lineage.
 /// A plain token, stale session or delegated child never gains scheduler
 /// mutation authority through this path.
@@ -306,26 +336,7 @@ fn process_hosted(
         }
         _ => {}
     }
-    let directory = {
-        let host = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(chat) = host.chats.get(&source) {
-            chat.session.launch.recipe.working_directory.clone()
-        } else {
-            host.terminals
-                .get(&source)
-                .ok_or_else(|| {
-                    Error::PermissionDenied("The requesting session is no longer live".into())
-                })?
-                .session
-                .launch
-                .working_directory
-                .clone()
-        }
-    };
-    let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
-    let repository = crate::project_location::place(&directory, &model)
-        .project
-        .ok_or("The requesting conversation has no open project")?;
+    let (model, repository) = hosted_project(host, &registry, source)?;
     let require_scope = |target: &std::path::Path| {
         if target == repository {
             Ok(())

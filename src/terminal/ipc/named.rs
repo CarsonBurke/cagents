@@ -169,6 +169,7 @@ mod automation_reply_json {
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
+/// A daemon without this capability is sent nothing; a window shows none.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatChildren {
     pub authority: crate::agent_execution::Authority,
@@ -180,13 +181,14 @@ pub struct ChatChildren {
 
 impl Operation for ChatChildren {
     const CAPABILITY: Capability = Capability::ChatChildren;
-    type Reply = Vec<crate::agent_execution::children::Child>;
+    type Reply = crate::agent_execution::children::Children;
 }
 
 /// Lists the automations related to a conversation: those it requested and
 /// the person approved, those whose runs take place in it, and those whose
-/// runs start in its channel, the soonest to run first. Authorized as
-/// [`ChatChildren`] is.
+/// runs start in its channel; see [`crate::automations::RelatedAutomations`].
+/// Authorized as [`ChatChildren`] is, and an agent session reads only from
+/// its live session here and only automations of its own project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatAutomations {
     pub authority: crate::agent_execution::Authority,
@@ -196,7 +198,7 @@ pub struct ChatAutomations {
 
 impl Operation for ChatAutomations {
     const CAPABILITY: Capability = Capability::ChatAutomations;
-    type Reply = Vec<crate::automations::RelatedAutomation>;
+    type Reply = crate::automations::RelatedAutomations;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1110,17 +1112,15 @@ mod tests {
         use crate::{
             agent_execution::{
                 Authority, Placement, State, Surface,
-                children::{Child, ChildRun},
+                children::{Child, ChildRun, Children},
             },
-            automations::{FiringState, Occurrence, RelatedAutomation, Relation},
+            automations::{
+                FiringState, Occurrence, RelatedAutomation, RelatedAutomations, Relation,
+            },
             model::{AgentId, ChannelId, RunId},
         };
 
-        fn check<R: Operation>(fixture: &str, request: R, reply: R::Reply)
-        where
-            R: std::fmt::Debug + PartialEq,
-            R::Reply: std::fmt::Debug + PartialEq,
-        {
+        fn check<R: Operation>(fixture: &str, request: R, reply: R::Reply) {
             let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
             let proof = HostSessionProof {
                 host_session_id: "session".into(),
@@ -1153,31 +1153,34 @@ mod tests {
                 chat,
                 limit: 50,
             },
-            vec![Child {
-                agent: AgentId::from_uuid(id(2)),
-                name: Some("reviewer".into()),
-                task: Some("Review the race fix".into()),
-                provider: crate::agent::Provider::Claude,
-                model: Some("haiku".into()),
-                reasoning_effort: Some("low".into()),
-                surface: Surface::Chat,
-                placement: Placement::Channel(ChannelId::from_uuid(id(3))),
-                session: Some(TerminalId::from_uuid(id(4))),
-                created_ms: 5,
-                closed: false,
-                run: ChildRun {
-                    id: RunId::from_uuid(id(6)),
-                    state: State::Waiting,
-                    accepted_ms: 7,
-                    started_ms: Some(8),
-                    finished_ms: None,
-                    report: "Found it".into(),
-                    report_truncated: true,
-                    diagnostic: None,
-                    input_tokens: 9,
-                    output_tokens: 10,
-                },
-            }],
+            Children {
+                children: vec![Child {
+                    agent: AgentId::from_uuid(id(2)),
+                    name: Some("reviewer".into()),
+                    task: Some("Review the race fix".into()),
+                    provider: crate::agent::Provider::Claude,
+                    model: Some("haiku".into()),
+                    reasoning_effort: Some("low".into()),
+                    surface: Surface::Chat,
+                    placement: Placement::Channel(ChannelId::from_uuid(id(3))),
+                    session: Some(TerminalId::from_uuid(id(4))),
+                    created_ms: 5,
+                    closed: false,
+                    run: ChildRun {
+                        id: RunId::from_uuid(id(6)),
+                        state: State::Waiting,
+                        accepted_ms: 7,
+                        started_ms: Some(8),
+                        finished_ms: None,
+                        report: "Found it".into(),
+                        report_truncated: true,
+                        diagnostic: None,
+                        input_tokens: 9,
+                        output_tokens: 10,
+                    },
+                }],
+                truncated: true,
+            },
         );
         check(
             include_str!(
@@ -1187,20 +1190,23 @@ mod tests {
                 authority: Authority::session("00000000-0000-0000-0000-000000000000".into()),
                 chat,
             },
-            vec![RelatedAutomation {
-                id: id(11),
-                revision: 2,
-                name: "Nightly review".into(),
-                enabled: true,
-                next: Some(Occurrence {
-                    due_ms: 12,
-                    local: "2026-12-11T09:00".into(),
-                }),
-                active_firing: None,
-                last_state: Some(FiringState::Succeeded),
-                blocked: None,
-                relation: Relation::Requested,
-            }],
+            RelatedAutomations {
+                automations: vec![RelatedAutomation {
+                    id: id(11),
+                    revision: 2,
+                    name: "Nightly review".into(),
+                    enabled: true,
+                    next: Some(Occurrence {
+                        due_ms: 12,
+                        local: "2026-12-11T09:00".into(),
+                    }),
+                    active_firing: None,
+                    last_state: Some(FiringState::Succeeded),
+                    blocked: None,
+                    relation: Relation::Requested,
+                }],
+                truncated: false,
+            },
         );
     }
 

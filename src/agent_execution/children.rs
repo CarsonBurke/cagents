@@ -19,7 +19,20 @@ pub const MAX_LISTED: u16 = 128;
 /// report stays readable through `cagents agent status`.
 pub const REPORT_PREVIEW_BYTES: usize = 4 * 1024;
 
+/// The agents one read returns, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Children {
+    pub children: Vec<Child>,
+    /// The conversation started more agents than the read's limit; the
+    /// oldest are left out.
+    pub truncated: bool,
+}
+
 /// One agent a conversation started.
+///
+/// Its reply is positional postcard: a variant added to [`Provider`],
+/// [`Surface`], [`Placement`] or [`State`] reaches an older reader as an
+/// undecodable reply, so it needs an `agent.chat_children.v2` capability.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Child {
     /// Its pane in [`Child::placement`] is `CardId::from_uuid(agent)`.

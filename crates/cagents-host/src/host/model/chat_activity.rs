@@ -6,7 +6,7 @@ use rusqlite::params;
 use super::{Registry, execution::decode};
 use crate::{
     agent_execution::{Agent, Lineage, Origin, Run, Submit},
-    automations::{MAX_RELATED, RelatedAutomation, Relation, Summary},
+    automations::{MAX_RELATED, RelatedAutomation, RelatedAutomations, Relation, Summary},
     model::{ChannelId, TerminalId},
 };
 
@@ -32,12 +32,13 @@ impl Registry {
         Ok(self.session_lineage(chat)?.unwrap_or(Lineage(chat)))
     }
 
-    /// The agents `lineage` started, open or closed, newest first.
+    /// The newest `limit` agents `lineage` started, open or closed, and
+    /// whether it started more.
     pub(crate) fn chat_children(
         &self,
         lineage: Lineage,
         limit: usize,
-    ) -> Result<Vec<ChildRecord>, String> {
+    ) -> Result<(Vec<ChildRecord>, bool), String> {
         let origin = super::execution::encode(&Origin::Child { parent: lineage })?;
         let mut statement = self
             .db
@@ -47,13 +48,16 @@ impl Registry {
                  FROM agents a WHERE a.origin = ?1 ORDER BY a.rowid DESC LIMIT ?2",
             )
             .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map(params![origin, limit], |row| {
+        let mut rows = statement
+            .query_map(params![origin, limit.saturating_add(1)], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
-        rows.into_iter()
+        let truncated = rows.len() > limit;
+        rows.truncate(limit);
+        let children = rows
+            .into_iter()
             .map(|(agent, request)| {
                 let agent: Agent = decode(&agent)?;
                 let task = request
@@ -64,17 +68,20 @@ impl Registry {
                 let run = self.standing_agent_run(agent.id)?;
                 Ok(ChildRecord { agent, task, run })
             })
-            .collect()
+            .collect::<Result<_, String>>()?;
+        Ok((children, truncated))
     }
 
     /// The automations related to the conversation `chat` of `lineage`: those
     /// it requested, those whose runs take place in it, and those whose runs
-    /// start in its channel; the soonest to run first.
+    /// start in its channel, in that order and each the soonest to run first.
+    /// With `project`, only that project's.
     pub(crate) fn chat_automations(
         &self,
         lineage: Lineage,
         chat: TerminalId,
-    ) -> Result<Vec<RelatedAutomation>, String> {
+        project: Option<&std::path::Path>,
+    ) -> Result<RelatedAutomations, String> {
         let mut members = self.lineage_succession(lineage)?;
         if !members.contains(&chat) {
             members.insert(0, chat);
@@ -117,19 +124,21 @@ impl Registry {
                         coalesce(json_extract(record, '$.reuse_agent') IN (SELECT value FROM json_each(?2)), 0)
                             OR id IN (SELECT value FROM json_each(?3)) AS runs_here,
                         coalesce(?4 IS NOT NULL AND json_extract(record, '$.channel') = ?4, 0) AS in_channel
-                    FROM automations WHERE deleted_ms IS NULL)
+                    FROM automations WHERE deleted_ms IS NULL AND (?6 IS NULL OR repository = ?6))
                  WHERE requested OR runs_here OR in_channel
-                 ORDER BY next_due_ms IS NULL, next_due_ms, id LIMIT ?5",
+                 ORDER BY requested DESC, runs_here DESC, next_due_ms IS NULL, next_due_ms, id
+                 LIMIT ?5",
             )
             .map_err(|error| error.to_string())?;
-        let rows = statement
+        let mut rows = statement
             .query_map(
                 params![
                     json_text(&lineage)?,
                     serde_json::to_string(&agents).map_err(|error| error.to_string())?,
                     serde_json::to_string(&started_by).map_err(|error| error.to_string())?,
                     channel.map(|channel| json_text(&channel)).transpose()?,
-                    MAX_RELATED,
+                    MAX_RELATED + 1,
+                    project.map(super::repository_key).transpose()?,
                 ],
                 |row| {
                     Ok((
@@ -141,7 +150,10 @@ impl Registry {
             )
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
-        rows.into_iter()
+        let truncated = rows.len() > MAX_RELATED;
+        rows.truncate(MAX_RELATED);
+        let automations = rows
+            .into_iter()
             .map(|(summary, requested, runs_here)| {
                 let summary: Summary = serde_json::from_str(&summary)
                     .map_err(|error| format!("Stored automation record is invalid: {error}"))?;
@@ -154,7 +166,11 @@ impl Registry {
                 };
                 Ok(RelatedAutomation::new(summary, relation))
             })
-            .collect()
+            .collect::<Result<_, String>>()?;
+        Ok(RelatedAutomations {
+            automations,
+            truncated,
+        })
     }
 }
 
