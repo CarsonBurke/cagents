@@ -5944,6 +5944,10 @@
         [
           "side_questions",
           "Bool"
+        ],
+        [
+          "refuses_images",
+          "Bool"
         ]
       ]
     },

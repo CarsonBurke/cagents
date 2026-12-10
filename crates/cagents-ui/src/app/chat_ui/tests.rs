@@ -12081,6 +12081,7 @@ fn a_drop_that_leaves_items_out_says_so_at_the_composer() {
                 refused: 1,
                 ..Default::default()
             }),
+            false,
             Ok(vec![image.clone()]),
         )));
         assert_eq!(chat_runtime(&app, card).attachments, [image.clone()]);
@@ -13211,7 +13212,7 @@ fn a_paste_refusal_leaves_draft_and_ready_chat_states_unchanged() {
         let ticket = runtime.begin_text_paste();
         drop(app.handle_chat_ui(Action::PasteRefused(
             ticket,
-            "The current model cannot accept images.",
+            attachment_inserts::ImageRefusal::Model,
             None,
         )));
         let runtime = chat_runtime(&app, card);
@@ -13611,6 +13612,7 @@ fn a_mixed_drop_replaces_selection_once_and_keeps_its_images_after_its_own_prose
                 refused: 0,
                 ..Default::default()
             }),
+            false,
             Ok(vec![image.clone()]),
         )));
         let runtime = chat_runtime(&app, card);
@@ -14410,7 +14412,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
     let id = runtime.begin_text_paste();
     let _ = app.update(Message::ChatUi(Action::PasteRefused(
         id,
-        "The current model cannot accept images.",
+        attachment_inserts::ImageRefusal::Model,
         None,
     )));
     let runtime = chat_runtime(&app, card);
@@ -14419,6 +14421,293 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
         runtime.composer_note(),
         Some("The current model cannot accept images.")
     );
+}
+
+/// A Muse chat whose agent takes files but refuses images, as an ACP agent
+/// that doesn't advertise inline images reports.
+fn image_refusing_app() -> (Cagents, CardId, Target) {
+    let (mut app, card, target) = live_app_for(Provider::Muse, Some(KNOWN_THREAD));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let capabilities = &mut Arc::make_mut(&mut runtime.snapshot).capabilities;
+    capabilities.attachments = true;
+    capabilities.refuses_images = true;
+    (app, card, target)
+}
+
+const PROVIDER_REFUSES: &str = "This provider does not accept images.";
+
+/// A clipboard image the provider refuses is never saved. The clipboard's
+/// text goes in where the caret was when the paste began, and a Send that
+/// waited on the paste stops rather than going out without the image.
+#[test]
+fn a_provider_that_refuses_images_keeps_the_pasted_text_at_the_caret() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = image_refusing_app();
+    write(&mut app, card, "the chart");
+    let paste = |app: &mut Cagents, text: Option<&str>, sending: bool| {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.composer.perform(text_editor::Action::Move(
+            text_editor::Motion::DocumentStart,
+        ));
+        let id = runtime.begin_clipboard_input().unwrap();
+        if sending {
+            assert!(
+                runtime
+                    .attachment_inserts
+                    .admission
+                    .defer_send(PromptMode::Send, 0)
+            );
+        }
+        let image = clipboard_image::Image::try_from((
+            b"\x89PNG\r\n\x1a\n".to_vec(),
+            "image/png".to_owned(),
+        ))
+        .unwrap();
+        drop(app.update(Message::ChatUi(Action::PastedImage(id, Ok(Some(image))))));
+        let runtime = chat_runtime(app, card);
+        assert_eq!(runtime.attachment_inserts.image_saves(), 0);
+        let text_job = attachment_inserts::Work::from_pending(
+            runtime
+                .attachment_inserts
+                .admission
+                .pending_text()
+                .expect("only the clipboard's text is read"),
+        );
+        drop(app.update(Message::ChatUi(Action::PasteRefused(
+            text_job,
+            attachment_inserts::ImageRefusal::Provider,
+            text.map(str::to_owned),
+        ))));
+        // While the caret moves on, the paste's text stays where it began.
+        let runtime = chat_runtime(app, card);
+        assert!(runtime.attachments.is_empty());
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert_eq!(runtime.error, None);
+        runtime.composer_note().map(str::to_owned)
+    };
+
+    let note = paste(&mut app, Some("Look at "), true);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Look at the chart");
+    assert_eq!(
+        note.as_deref(),
+        Some("Pasted text without its images. Send stopped. Send it again when ready.")
+    );
+    assert!(!runtime.attachment_inserts.admission.has_pending_send());
+    assert!(
+        runtime.commands.is_idle(),
+        "nothing went out without the image"
+    );
+
+    let note = paste(&mut app, Some("Now: "), false);
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "Now: Look at the chart"
+    );
+    assert_eq!(
+        note.as_deref(),
+        Some("Pasted the text without its image. This provider does not accept images.")
+    );
+
+    let note = paste(&mut app, None, false);
+    assert_eq!(
+        chat_runtime(&app, card).composer.text(),
+        "Now: Look at the chart"
+    );
+    assert_eq!(note.as_deref(), Some(PROVIDER_REFUSES));
+}
+
+/// The provider's refusal can arrive while an image is still loading.
+#[test]
+fn an_image_loaded_after_the_provider_refuses_images_is_not_attached() {
+    let _admission = attachment_draft::test_admission();
+    for image_saved in [true, false] {
+        let (mut app, card, target) = image_refusing_app();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let image = Attachment::file("/fixture/image.png");
+        let action = if image_saved {
+            Action::ImageSaved(runtime.begin_image_paste(), Ok(image))
+        } else {
+            let notes = Attachment::file("/fixture/notes.txt");
+            Action::AttachmentsPrepared(runtime.begin_attachment_insert(), Ok(vec![notes, image]))
+        };
+        drop(app.handle_chat_ui(action));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(if image_saved {
+                PROVIDER_REFUSES
+            } else {
+                "This provider does not accept images. Attach the other files again without them."
+            })
+        );
+        assert!(runtime.error.is_none());
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(runtime.attachments.is_empty());
+    }
+    // A file still attaches.
+    let (mut app, card, target) = image_refusing_app();
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    let notes = Attachment::file("/fixture/notes.txt");
+    drop(app.handle_chat_ui(Action::AttachmentsPrepared(
+        runtime.begin_attachment_insert(),
+        Ok(vec![notes.clone()]),
+    )));
+    assert_eq!(chat_runtime(&app, card).attachments, [notes]);
+}
+
+/// Attach files keeps the files a provider that refuses images takes, and
+/// says the images were left out.
+#[test]
+fn attach_files_leaves_out_images_the_provider_refuses() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let directory = tempfile::tempdir().unwrap();
+        let shot = directory.path().join("shot.png");
+        std::fs::copy(&image.path, &shot).unwrap();
+        let notes = directory.path().join("notes.txt");
+        std::fs::write(&notes, "Meeting notes").unwrap();
+        for (chosen, staged, note) in [
+            (
+                vec![shot.clone(), notes.clone()],
+                1,
+                "Left out the chosen images: this provider does not accept images.",
+            ),
+            (vec![shot.clone()], 0, PROVIDER_REFUSES),
+        ] {
+            let (mut app, card, target) = image_refusing_app();
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_choice()
+                .unwrap();
+            drop(app.handle_chat_ui(Action::Attached(ticket, Ok(Some(chosen)))));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.attachment_inserts.count(), staged);
+            assert_eq!(runtime.composer_note(), Some(note));
+            assert!(runtime.error.is_none());
+            assert!(!runtime.choosing_attachments());
+        }
+    });
+}
+
+/// A dropped image a provider refuses goes in as its path, which the agent
+/// can still read with its own tools.
+#[test]
+fn a_dropped_image_the_provider_refuses_goes_in_as_its_path() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let (mut app, card, target) = image_refusing_app();
+        drop(
+            app.handle_chat_ui(Action::Dropped(
+                target,
+                file_drop::Payload::new(
+                    "text/uri-list".into(),
+                    Url::from_file_path(&image.path)
+                        .unwrap()
+                        .as_str()
+                        .as_bytes()
+                        .to_vec(),
+                ),
+            )),
+        );
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text().trim_end(),
+            image.path.to_str().unwrap()
+        );
+        assert!(runtime.attachments.is_empty());
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(
+                "This provider does not accept images. Inserted the dropped images' paths as text."
+            )
+        );
+    });
+}
+
+/// A draft that already holds images, such as one written before the
+/// provider said it refuses them, is kept; Enter and Send say to remove
+/// the images, and send once they are gone.
+#[test]
+fn send_keeps_a_draft_whose_images_the_provider_refuses() {
+    let _admission = attachment_draft::test_admission();
+    let (mut app, card, target) = image_refusing_app();
+    write(&mut app, card, "describe these");
+    let notes = Attachment::file("/fixture/notes.txt");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.attachments.push(notes.clone());
+    assert_eq!(app.composer_send_refusal(target), None, "files go");
+    let image = Attachment::file("/fixture/image.png");
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .attachments
+        .push(image.clone());
+    let refusal =
+        "This provider does not accept images. Remove them to send; your message is kept.";
+    assert_eq!(app.composer_send_refusal(target).as_deref(), Some(refusal));
+
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.composer.text(), "describe these");
+    assert_eq!(runtime.attachments, [notes.clone(), image]);
+    assert_eq!(runtime.composer_note(), Some(refusal));
+
+    app.chat_runtime_mut(target).unwrap().attachments.pop();
+    assert_eq!(app.composer_send_refusal(target), None);
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(
+        chat_runtime(&app, card).commands.in_flight().is_some(),
+        "the draft goes once its images are removed"
+    );
+}
+
+/// An image copied from another draft stays as its reference's text in a
+/// chat whose provider refuses images, whatever its size.
+#[test]
+fn copied_images_stay_text_where_the_provider_refuses_images() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        let (mut app, card, target) = image_refusing_app();
+        app.chat_ui.copied_images = draft_images::Copied::of(token.clone(), &[image.clone()]);
+        drop(app.update(Message::ChatUi(Action::Composer(
+            target,
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(token.clone()))),
+        ))));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text(), token);
+        assert!(runtime.attachments.is_empty());
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert_eq!(
+            runtime.composer_note(),
+            Some(
+                format!(
+                    "{} was not attached: this provider does not accept images.",
+                    image.label()
+                )
+                .as_str()
+            )
+        );
+    });
+}
+
+/// An older daemon never reports the refusal, so the composer takes images
+/// as it did and the adapter refuses them at Send.
+#[test]
+fn without_the_refusal_a_provider_takes_images_as_before() {
+    let (mut app, card, target) = image_refusing_app();
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .refuses_images = false;
+    runtime
+        .attachments
+        .push(Attachment::file("/fixture/image.png"));
+    assert!(chat_runtime(&app, card).accepts_draft_images());
+    assert_eq!(app.composer_send_refusal(target), None);
 }
 
 /// Rebuilding the strip hides every surface before it lays the new one
@@ -14524,7 +14813,7 @@ fn refuse_image_paste(app: &mut Cagents, target: Target) {
     let ticket = app.chat_runtime_mut(target).unwrap().begin_text_paste();
     drop(app.handle_chat_ui(Action::PasteRefused(
         ticket,
-        "The current model cannot accept images.",
+        attachment_inserts::ImageRefusal::Model,
         None,
     )));
     assert!(

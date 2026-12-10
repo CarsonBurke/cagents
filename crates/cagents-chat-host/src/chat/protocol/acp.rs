@@ -880,7 +880,10 @@ impl Acp {
             // Sending what is queued now steers it into the running turn.
             send_queued_now: steers,
             interrupt_stops_background: self.profile.cancel_stops_background,
+            // Files go as resource links, which every agent takes; images
+            // only inline, when the agent advertises them.
             attachments: true,
+            refuses_images: !self.images,
             compact: self.compacts(),
             model_selection: self.config.model_selection(),
             reasoning_selection: self.config.reasoning_selection(),

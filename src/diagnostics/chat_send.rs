@@ -39,6 +39,7 @@ pub enum ChatSendRefusal {
     ProviderConversationChanged,
     SubmissionRejected,
     QueuedAttachmentLimit,
+    ImagesRefused,
 }
 
 impl ChatSendRefusal {
@@ -78,6 +79,7 @@ impl ChatSendRefusal {
             Self::ProviderConversationChanged => "provider switched conversations",
             Self::SubmissionRejected => "draft could not be prepared for submission",
             Self::QueuedAttachmentLimit => "combined queued message exceeds the attachment limit",
+            Self::ImagesRefused => "provider refuses the draft's images",
         }
     }
 }

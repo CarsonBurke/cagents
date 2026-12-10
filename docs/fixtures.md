@@ -2052,6 +2052,7 @@ These files under `FAKE_ACP_STATE` switch states that last across processes:
 | --- | --- |
 | `signed-out` | every new or loaded session and every prompt answers that sign-in is required |
 | `no-allowance` | every prompt is refused as a login with no usage allowance, and Muse's `usage --json` reports none |
+| `no-images` | `initialize` advertises no inline images, as some ACP agents don't; files still go as links |
 | `hang-probe` | a session opened by the account probe (`--app-data-dir`) never answers, as one that times out |
 | `keyring-locked` | Antigravity's sign-in is in a desktop keyring left locked by a boot with no graphical login: every new or loaded session and every prompt answers that sign-in is required, unless `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is set and the reported version is 1.5.18 or later |
 | `keyring-only` | Antigravity's sign-in is in the desktop keyring alone, as it was before cagents kept it in a file: an `agy` that keeps it in a file (the variable set, 1.5.18 or later) answers that sign-in is required until `agy acp --login` with the variable set removes the marker |
@@ -2096,7 +2097,11 @@ app's sign-in, `agy acp --login`, removes it:
 evidence env touch '{fixture}/acp/agy/signed-out'
 evidence env touch '{fixture}/acp/agy/quota-unavailable'
 evidence env touch '{fixture}/acp/muse/no-allowance'
+evidence env touch '{fixture}/acp/muse/no-images'
 ```
+
+Create `no-images` before opening the chat: the composer then refuses images
+and still attaches other files.
 
 Cagents keeps Antigravity's sign-in in a file, so `acp/agy/keyring-locked`
 changes nothing on its own. It shows a locked keyring only to an older
