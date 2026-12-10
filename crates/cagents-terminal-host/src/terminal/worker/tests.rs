@@ -2886,9 +2886,18 @@ fn read_worker_viewport(
     rows: u16,
     share_rows: bool,
 ) -> Arc<RenderSnapshot> {
+    read_worker_viewport_at(worker, ViewportPosition::Absolute(offset), rows, share_rows)
+}
+
+fn read_worker_viewport_at(
+    worker: &mut Worker,
+    position: ViewportPosition,
+    rows: u16,
+    share_rows: bool,
+) -> Arc<RenderSnapshot> {
     let (reply, result) = crossbeam_channel::bounded(1);
     assert!(!worker.handle_command(Command::ReadViewport {
-        position: ViewportPosition::Absolute(offset),
+        position,
         rows: Some(rows),
         share_rows,
         reply
@@ -2897,6 +2906,81 @@ fn read_worker_viewport(
         .recv_timeout(Duration::from_secs(3))
         .unwrap()
         .unwrap()
+}
+
+fn read_anchored_viewport(
+    worker: &mut Worker,
+    anchor: &Arc<ViewportAnchor>,
+    rows: u16,
+) -> Arc<RenderSnapshot> {
+    read_worker_viewport_at(
+        worker,
+        ViewportPosition::Anchored(anchor.clone()),
+        rows,
+        false,
+    )
+}
+
+fn pin_viewport_near_bottom(
+    worker: &mut Worker,
+    rows: u16,
+) -> (Arc<ViewportAnchor>, crate::terminal::ScrollSnapshot) {
+    worker.process_output(
+        (0..65)
+            .map(|row| format!("output row {row}\r\n"))
+            .collect::<String>()
+            .into_bytes(),
+    );
+    let bottom = read_worker_viewport(worker, None, rows, false);
+    let maximum = bottom.scroll.max_offset();
+    let offset = maximum.checked_sub(2).unwrap();
+    let anchor = Arc::new(ViewportAnchor::at(offset, maximum).unwrap());
+    let scrolled = read_anchored_viewport(worker, &anchor, rows);
+    assert_eq!(scrolled.scroll.offset, offset);
+    (anchor, scrolled.scroll)
+}
+
+#[test]
+fn pinned_viewport_follows_output_after_resize_to_bottom() {
+    let (mut worker, _) = capture_worker();
+    let mut size = worker.current_size;
+    let (anchor, pinned) = pin_viewport_near_bottom(&mut worker, size.rows);
+    let pending = Arc::new(anchor.scroll_by(-1, pinned.max_offset()).unwrap());
+    size.rows += 4;
+    present(&worker);
+    worker.resize(size);
+    let resized = read_anchored_viewport(&mut worker, &anchor, size.rows);
+    assert_eq!(resized.scroll.offset, resized.scroll.max_offset());
+
+    worker.process_output(b"new row\r\n".repeat(8));
+    let followed = read_anchored_viewport(&mut worker, &anchor, size.rows);
+    assert!(followed.scroll.max_offset() > resized.scroll.max_offset());
+    assert_eq!(followed.scroll.offset, followed.scroll.max_offset());
+    assert!(anchor.follows());
+
+    // A scroll request already based on the pin still uses that row after
+    // the original view starts following.
+    let moved = read_anchored_viewport(&mut worker, &pending, size.rows);
+    assert_eq!(moved.scroll.offset, pinned.offset - 1);
+    worker.run();
+}
+
+#[test]
+fn pinned_viewport_follows_output_after_scrollback_clear() {
+    let (mut worker, _) = capture_worker();
+    let rows = worker.current_size.rows;
+    let (anchor, _) = pin_viewport_near_bottom(&mut worker, rows);
+    worker.process_output(b"\x1b[3J".to_vec());
+    let cleared = read_anchored_viewport(&mut worker, &anchor, rows);
+    assert_eq!(cleared.scroll.max_offset(), 0);
+    assert_eq!(cleared.scroll.offset, 0);
+
+    worker.process_output(b"new row\r\n".repeat(8));
+    let followed = read_anchored_viewport(&mut worker, &anchor, rows);
+    assert!(followed.scroll.max_offset() > 0);
+    assert_eq!(followed.scroll.offset, followed.scroll.max_offset());
+    assert!(anchor.follows());
+    worker.run();
 }
 
 #[test]
