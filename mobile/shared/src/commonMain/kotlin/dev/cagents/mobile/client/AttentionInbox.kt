@@ -36,9 +36,11 @@ data class AttentionEntry(
     /** The notices it stands for, which clearing it acknowledges. */
     val notices: List<String> = emptyList(),
     /**
-     * The problem its session still reports, as [AttentionInbox.problemKey]
-     * names it, which clearing it dismisses on this phone: the computer
-     * keeps no notice of it to acknowledge.
+     * What clearing it dismisses on this phone of the problem its session
+     * reports, which the computer keeps no notice of to acknowledge: that
+     * problem, as [AttentionInbox.problemKey] names it, or for a run's
+     * outcome whatever problem its session reports until it works again,
+     * as [AttentionInbox.quietKey] names it.
      */
     val problem: String? = null,
 ) {
@@ -93,8 +95,28 @@ data class AttentionInbox(
             "${session.id}/${failure.length}/${failure.hashCode().toUInt().toString(16)}"
         }
 
+        /**
+         * Names [session]'s problems until it next works, whatever they say,
+         * so clearing a failed run also hides the failure its session
+         * reports, though that arrives after the run's notice, or the
+         * computer rewrites it.
+         */
+        fun quietKey(session: String): String = "quiet/$session"
+
         /** The problems [sessions] report, as [problemKey] names them, dismissed or not. */
         fun problems(sessions: List<Session>): Set<String> = sessions.mapNotNullTo(HashSet(), ::problemKey)
+
+        /**
+         * What of [dismissed] still applies to [sessions]: each problem a
+         * session still reports, and each session quieted until it works
+         * again that is still listed and hasn't. The rest are forgotten, so
+         * the same problem coming back later shows again.
+         */
+        fun stillDismissed(dismissed: Set<String>, sessions: List<Session>): Set<String> {
+            val reported = problems(sessions)
+            val quiet = sessions.filter { it.activity != Activity.Working }.mapTo(HashSet()) { quietKey(it.id) }
+            return dismissed.filterTo(HashSet()) { it in reported || it in quiet }
+        }
 
         /**
          * What [sessions] and [notices] ask of the person, leaving out the
@@ -147,8 +169,9 @@ data class AttentionInbox(
                         detail = notice.preview?.takeIf { it.isNotBlank() } ?: session?.failure?.takeIf { it.isNotBlank() },
                         notices = listOf(notice.id),
                         // Its session's failure would show as a problem once
-                        // the notice is gone; clearing the card clears both.
-                        problem = session?.let(::problemKey),
+                        // the notice is gone, though it arrives later or is
+                        // reworded; clearing the card clears both.
+                        problem = notice.session?.let(::quietKey),
                     )
                 }
             val reported = outcomes.mapNotNullTo(HashSet()) { it.session?.id }
@@ -157,6 +180,7 @@ data class AttentionInbox(
                 .filter { !it.failure.isNullOrBlank() && !it.exited && it.activity != Activity.Working }
                 .filter { it.id !in asking && it.id !in reported }
                 .mapNotNull { session ->
+                    if (quietKey(session.id) in dismissed) return@mapNotNull null
                     val problem = problemKey(session)?.takeIf { it !in dismissed } ?: return@mapNotNull null
                     AttentionEntry(key = "problem/${session.id}", ask = Ask.Problem, session = session, detail = session.failure, problem = problem)
                 }

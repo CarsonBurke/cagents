@@ -275,6 +275,7 @@ private fun AttentionCard(
     val modifier = Modifier
         .fillMaxWidth()
         .padding(horizontal = 12.dp, vertical = 4.dp)
+        .then(target?.let { returnFocusTo(it) } ?: Modifier)
         .semantics { this.selected = selected }
     // A card with nothing to open on the phone isn't a button.
     when {

@@ -3,6 +3,7 @@ package dev.cagents.mobile.android
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -13,11 +14,13 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import dev.cagents.mobile.android.ui.CagentsApp
 import dev.cagents.mobile.android.ui.CagentsTheme
+import dev.cagents.mobile.android.ui.EscapeKey
 import dev.cagents.mobile.android.ui.MainViewModel
 import dev.cagents.mobile.pairing.PairingCode
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
+    private val escape = EscapeKey()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -35,9 +38,24 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             CagentsTheme {
-                CagentsApp(lock, vm)
+                CagentsApp(lock, vm, escape)
             }
         }
+    }
+
+    // Esc that no field, sheet or dialog took acts as Back, which a keyboard
+    // without a navigation bar has no other way to give.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+            event.startTracking()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_ESCAPE && event.isTracking && !event.isCanceled) return escape.press()
+        return super.onKeyUp(keyCode, event)
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -413,6 +413,7 @@ internal fun SessionRow(
 
     ListItem(
         modifier = Modifier
+            .then(returnFocusTo(session.id))
             .then(if (openable) Modifier.clickable(onClickLabel = "Open conversation") { onOpen(session.id) } else Modifier)
             // One description for the row, title first: a merged child's own
             // description would be read in place of the title.
