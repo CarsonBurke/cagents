@@ -1010,13 +1010,15 @@ impl LocalHandle {
                     ) && (matches!(
                         source.launch.provider,
                         crate::agent::Provider::Muse | crate::agent::Provider::Antigravity
-                    ) || source
-                        .launch
-                        .recipe
-                        .environment
-                        .get(crate::account::routing::AUTOMATIC_MARKER)
-                        .map(String::as_str)
-                        == Some("1")) =>
+                    ) || (source.owns_codex_listener()
+                        && matches!(spec.transport, TransportSpec::OwnedUnixWebSocket { .. }))
+                        || source
+                            .launch
+                            .recipe
+                            .environment
+                            .get(crate::account::routing::AUTOMATIC_MARKER)
+                            .map(String::as_str)
+                            == Some("1")) =>
                 {
                     Some(source.launch.provider)
                 }
