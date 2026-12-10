@@ -4663,6 +4663,16 @@ fn mounted_automation_chat() -> (
     agent.origin = crate::agent_execution::Origin::Automation {
         id: uuid::Uuid::new_v4(),
     };
+    let CardKind::Chat(session) = &mut pane.kind else {
+        unreachable!("the fixture represents a chat");
+    };
+    session.proof = Some(crate::model::HostSessionProof {
+        host_session_id: "fixture-host".into(),
+        boot_id: "fixture-boot".into(),
+        host_incarnation: "fixture-incarnation".into(),
+    });
+    session.launch.session_id = Some("automation-thread".into());
+    agent.session = Some(crate::agent_execution::HostedSession::Chat(session.clone()));
     app.chrome_ui
         .agent_labels
         .insert(agent.id, pane.title.clone());
@@ -4692,16 +4702,8 @@ fn mounted_automation_chat() -> (
     let Some(CardRuntime::Chat(runtime)) = app.cards.get(&pane.id) else {
         panic!("expected the automation chat to attach");
     };
-    // The fixture handle reports its own host proof on attachment. The
-    // daemon snapshot must describe that same proved conversation.
-    model.agents[0].session = Some(crate::agent_execution::HostedSession::Chat(
-        runtime.session.clone(),
-    ));
-    pane.kind = CardKind::Chat(runtime.session.clone());
-    model.sequence += 1;
-    model.views[0].revision = 2;
-    model.views[0].panes = vec![pane.clone()];
-    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    assert_eq!(pane.kind, CardKind::Chat(runtime.session.clone()));
+    assert!(!app.chat_start_pending(pane.id));
     (app, model, pane, destination)
 }
 
