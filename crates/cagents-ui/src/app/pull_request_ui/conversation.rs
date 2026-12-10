@@ -1006,8 +1006,8 @@ struct RowParts<'a> {
     spoken: String,
     /// The faint text after the name: a pull request's number, after its
     /// repository when that is not the conversation's; or a lone
-    /// worktree's uncommitted count. The
-    /// name gives way to it when the row is narrow.
+    /// worktree's uncommitted count. The name gives way to it when the row
+    /// is narrow.
     faint: Option<String>,
     /// What the row's name says of the pull request beyond its marks: its
     /// size, and how old its state is.
@@ -1126,7 +1126,19 @@ fn row_parts<'a>(
                 ),
             };
             RowParts {
-                glyph: crate::ui_controls::pull_request_state_glyph(state, design::ROW_ICON_SIZE),
+                // The row's spoken name already says the state, so the
+                // glyph says it in words on hover only.
+                glyph: crate::interaction::tooltip(
+                    crate::ui_controls::pull_request_state_glyph(state, design::ROW_ICON_SIZE),
+                    match state {
+                        Some(_) => crate::ui_controls::reference_state_words(
+                            crate::ui_controls::ReferenceKind::PullRequest,
+                            state.map(Into::into),
+                        ),
+                        None if last_state.is_some() => holds.lapsed_words(last_state),
+                        None => "Pull request status not read yet".to_owned(),
+                    },
+                ),
                 name,
                 spoken,
                 faint,
