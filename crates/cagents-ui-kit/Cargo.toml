@@ -43,6 +43,7 @@ directories = "6.0"
 # already in the resolved graph through hashbrown.
 foldhash = "0.2"
 glob = "0.3.4"
+ignore = "0.4.25"
 # Pure-Rust PDF rendering. The editor previews a PDF the same way it previews
 # an SVG, by rasterizing to RGBA off the UI thread, so a document in a
 # worktree opens in place instead of handing the reader to an external viewer.
