@@ -216,6 +216,7 @@ impl ProbeOwner {
         let current = self.snapshot();
         let blocks = |seen| seen == at || observed_after(seen, at, now);
         if at > now.saturating_add(schedule::CLOCK_SLACK)
+            || self.usage.codex_login_changed_after(at, now)
             || self.usage.live_usage_received_at.is_some_and(blocks)
             || current.is_some_and(|current| {
                 blocks(current.observed_at)
@@ -296,11 +297,19 @@ impl ProbeOwner {
     }
 
     pub fn usage_invalidated(&self, now: Millis) -> bool {
-        self.inventory_invalidated
-            || self.usage.unidentified_cache_at.is_some_and(|seen| {
-                self.snapshot()
-                    .is_none_or(|snapshot| observed_after(seen, snapshot.observed_at, now))
-            })
+        self.inventory_invalidated || self.usage_superseded(now)
+    }
+
+    /// Whether a newer observation invalidates even a current quota denial.
+    pub fn usage_superseded(&self, now: Millis) -> bool {
+        self.snapshot().is_some_and(|snapshot| {
+            self.usage
+                .codex_login_changed_after(snapshot.observed_at, now)
+                || self
+                    .usage
+                    .unidentified_cache_at
+                    .is_some_and(|seen| observed_after(seen, snapshot.observed_at, now))
+        })
     }
 
     /// A complete shared reading can satisfy refocus. The ordinary focused

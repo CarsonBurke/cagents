@@ -554,6 +554,12 @@ fn prepare(
             Reuse::Routing => {
                 entry.inventory_observed_at == Some(entry.snapshot.observed_at)
                     && super::routing::fresh(&entry.snapshot, now)
+                    // An unidentified allowance cannot authorize a shared
+                    // routing decision. Read the account directly instead.
+                    && (!matches!(
+                        entry.snapshot.status,
+                        UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
+                    ) || super::resets::may_act_for(entry.identity.as_ref(), entry.identity.as_ref()))
             }
             _ => {
                 (reuse == Reuse::Login
@@ -4282,6 +4288,10 @@ PATH=/fixture/bin eval "$3"
             prepare(&agy, Some(&cache), Reuse::Reading, now, path),
             Prepared::Done(Outcome::Answered { snapshot, .. })
                 if snapshot.source == UsageSource::Cache
+        ));
+        assert!(matches!(
+            prepare(&agy, Some(&cache), Reuse::Routing, now, path),
+            Prepared::Probe { .. }
         ));
     }
 

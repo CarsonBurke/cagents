@@ -917,7 +917,7 @@ impl State {
 
     fn routing_blocked(&self, current: &Account, now: Millis) -> bool {
         self.account(&current.id())
-            .filter(|source| !source.probe.usage_invalidated(now))
+            .filter(|source| !source.probe.usage_superseded(now))
             .and_then(|source| source.probe.snapshot())
             .is_some_and(|snapshot| account::routing::needs_alternate_for(current, snapshot, now))
     }
@@ -18892,6 +18892,39 @@ mod app_tests {
         );
         assert!(state.probe.pending_for_test().is_none() && state.queued.is_none());
     }
+    #[test]
+    fn a_live_denial_can_trigger_failover_while_the_new_plan_is_being_verified() {
+        let mut app = context_inspector_test_app(false);
+        let account = Account::system(Provider::Codex);
+        let id = account.id();
+        let recipe = recipe_on(&app, &id);
+        let now = now_ms();
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state.usage_for_test().snapshot = Some(UsageSnapshot {
+            plan: Some("plus".into()),
+            ..UsageSnapshot::state(UsageStatus::Ok, "", now - 1)
+        });
+        let limits = account::codex::parse_update(&serde_json::json!({"rateLimits": {
+            "primary": {"usedPercent": 100, "windowDurationMins": 300},
+            "planType": "pro",
+            "rateLimitReachedType": "primary"
+        }}))
+        .unwrap();
+        drop(app.account_reported(
+            Provider::Codex,
+            &recipe,
+            vec![(LiveReport::CodexLimits(limits), now)],
+        ));
+        assert!(
+            app.account_ui
+                .account(&id)
+                .unwrap()
+                .probe
+                .usage_invalidated(now)
+        );
+        assert!(app.account_ui.routing_blocked(&account, now));
+    }
+
     #[test]
     fn live_codex_plan_changes_can_keep_verified_in_flight_inventory() {
         let email = "fixture@example.test";

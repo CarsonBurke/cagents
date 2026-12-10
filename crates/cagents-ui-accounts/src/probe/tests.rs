@@ -131,6 +131,53 @@ fn cached_usage_cannot_rewind_a_codex_window_advanced_without_the_account_clock(
 }
 
 #[test]
+fn cached_usage_cannot_cross_a_newer_codex_login_change() {
+    let mut owner = ProbeOwner::new(Account::system(Provider::Codex));
+    let reading = |at, email: &str| Entry {
+        identity: Some(Identity {
+            email: Some(email.into()),
+            ..Identity::default()
+        }),
+        snapshot: UsageSnapshot {
+            ordinary_usage_allowed: Some(true),
+            ..ok(at)
+        },
+        inventory_observed_at: Some(at),
+    };
+    let original = reading(NOW - 2_000, "old@example.invalid");
+    owner.restore(true, Some(original.clone()), NOW);
+    assert!(
+        owner
+            .report(
+                [(
+                    LiveReport::CodexLogin(LoginUpdate {
+                        chatgpt: false,
+                        plan: None,
+                    }),
+                    NOW,
+                )],
+                Some(true),
+                NOW,
+            )
+            .refresh
+    );
+
+    owner.restore(true, Some(reading(NOW - 1_000, "old@example.invalid")), NOW);
+    assert_eq!(
+        owner.snapshot().unwrap().observed_at,
+        original.snapshot.observed_at
+    );
+    assert!(owner.usage_invalidated(NOW));
+    assert!(!owner.has_fresh_cached_usage(NOW));
+
+    let signed_in = reading(NOW + 1, "new@example.invalid");
+    owner.restore(true, Some(signed_in.clone()), NOW + 1);
+    assert_eq!(owner.identity(), signed_in.identity.as_ref());
+    assert!(!owner.usage_invalidated(NOW + 1));
+    assert!(owner.has_fresh_cached_usage(NOW + 1));
+}
+
+#[test]
 fn quota_free_cached_usage_restores_muse_sign_in() {
     let mut owner = ProbeOwner::new(Account::system(Provider::Muse));
     owner.restore(
