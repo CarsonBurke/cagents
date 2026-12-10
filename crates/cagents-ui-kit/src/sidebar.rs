@@ -43,8 +43,13 @@ use crate::{
 use row_interaction::RowInteraction;
 
 mod attention;
+mod digest;
 pub use attention::{
     Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
+};
+pub use digest::{
+    ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_summary,
+    next_step_control,
 };
 
 mod attention_inputs;
@@ -2939,6 +2944,8 @@ pub struct SourceControlModel {
     /// states it; `None` for a clean worktree. A path both staged and
     /// unstaged is one changed file, not two.
     change_count_label: Option<Box<str>>,
+    /// The changes' size, for the inspector's summary.
+    totals: digest::Totals,
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,
     pub commit_changes: Option<CommitChanges>,
@@ -3195,6 +3202,7 @@ impl SourceControlModel {
             ignored_directory_errors: BTreeMap::new(),
             groups: Vec::new(),
             change_count_label: None,
+            totals: digest::Totals::default(),
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,
@@ -3270,6 +3278,7 @@ impl SourceControlModel {
             .collect::<BTreeSet<_>>()
             .len();
         let change_count_label = (changed_paths > 0).then(|| tab_count_label(changed_paths));
+        let totals = digest::Totals::of(&groups);
         let files = match tree {
             FileTree::Built => snapshot_file_rows(snapshot),
             FileTree::Deferred => Vec::new(),
@@ -3305,6 +3314,7 @@ impl SourceControlModel {
             ignored_directory_errors: snapshot.files.ignored_directory_errors.clone(),
             groups,
             change_count_label,
+            totals,
             branch_changes: BranchChanges::Unavailable("No branch comparison available."),
             history: Vec::new(),
             commit_changes: None,

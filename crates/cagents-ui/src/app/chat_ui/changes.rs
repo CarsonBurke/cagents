@@ -358,6 +358,28 @@ fn patch_label(patch: &chat::FileChangePatch, index: usize) -> String {
 }
 
 impl Runtime {
+    /// The absolute paths this conversation edited successfully, as its
+    /// provider reported them, or `None` while the list it has is not the
+    /// whole of them: a path missing from a partial list is not one the
+    /// conversation left alone.
+    pub(in crate::app) fn edited_paths(&self) -> Option<impl Iterator<Item = &str>> {
+        let summary = self
+            .changes
+            .list
+            .as_ref()
+            .unwrap_or(self.snapshot.file_changes.as_ref());
+        let whole = !summary.has_more
+            && summary.files.len() >= summary.total_files
+            && !summary.coverage.has_unloaded_history;
+        whole.then(|| {
+            summary
+                .files
+                .iter()
+                .filter(|file| file.succeeded > 0)
+                .filter_map(|file| file.resolved_path.as_deref())
+        })
+    }
+
     fn change_source(&self, key: &FileChangeKey) -> String {
         match &key.source {
             FileChangeSource::Conversation => "Main chat".into(),
