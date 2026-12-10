@@ -2784,7 +2784,9 @@ fn start_publishing(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
-    if (login_resume || parked_resume) && super::agent_execution::mailbox::defers_for_update(host) {
+    if (login_resume || parked_resume || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
+        && super::agent_execution::mailbox::defers_for_update(host)
+    {
         return Err(retryable_unavailable(super::agent_execution::NEW_WORK_HELD));
     }
     let login_registry = direct_resume
@@ -4225,6 +4227,13 @@ fn start_publishing(
             if let Err(failure) = reconnect.bind(store, &mut state, session, execution_instance) {
                 drop(state);
                 drop(publication_store);
+                if reconnect.parked.is_some() {
+                    record.handle.close().map_err(|cleanup| {
+                        retryable_unavailable(format!(
+                            "{failure}. Provider cleanup failed: {cleanup}"
+                        ))
+                    })?;
+                }
                 return Err(retryable_unavailable(failure));
             }
         }

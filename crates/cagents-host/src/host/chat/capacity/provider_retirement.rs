@@ -500,6 +500,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_parked_codex_reopens_after_explicit_prepare_on_the_replacement_daemon() {
         parked_codex_account(
@@ -508,6 +509,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     fn parked_codex_account(test_name: &str, replace_daemon: bool) {
         use crate::agent_execution::HostedSession;
         use std::os::unix::fs::PermissionsExt;

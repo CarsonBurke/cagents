@@ -393,6 +393,9 @@ impl Reconnect {
         if !chat::is_upgrade_recovery(&self.previous, session) {
             return Err("The restarted Codex conversation could not take over the agent".into());
         }
+        if let Some(pane) = &self.pane {
+            registry.require_open_pane_resume_origin(pane)?;
+        }
         if self.managed {
             if !registry.adopt_successor(&self.previous, session)? {
                 return Err(
@@ -400,11 +403,6 @@ impl Reconnect {
                 );
             }
         } else {
-            let pane = self
-                .pane
-                .as_ref()
-                .expect("ordinary reconnect must name its pane");
-            registry.require_open_pane_resume_origin(pane)?;
             let lineage = registry
                 .session_lineage(self.previous.id)?
                 .unwrap_or(crate::agent_execution::Lineage(self.previous.id));
