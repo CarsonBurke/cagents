@@ -16613,6 +16613,14 @@ fn dismissing_candidates_deletes_only_the_worktrees_confirmed() {
             .deleting_directory(Path::new("/repo/feature"))
     );
     assert!(app.candidates_selection_ui.confirmed.is_empty());
+
+    // Another batch's completion leaves this one's confirmation alone.
+    let pending = crate::candidates::CandidateId::new_v4();
+    app.candidates_selection_ui
+        .confirmed
+        .insert(pending, (project, worktree, "/repo/feature".into()));
+    let _ = app.delete_dismissed_worktrees(vec![named], "Dismissed 1 candidate".into(), false);
+    assert!(app.candidates_selection_ui.confirmed.contains_key(&pending));
 }
 
 /// Both rails speak for one worktree. The context rail's Changes and Pull

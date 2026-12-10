@@ -276,16 +276,16 @@ impl Cagents {
                     return iced::widget::operation::focus(focus).map(cosmic::Action::App);
                 }
                 // What the dialog showed is what goes: a worktree that turns
-                // up for a candidate later is not deleted with it.
-                self.candidates_selection_ui.confirmed = if dialog.delete_worktrees {
-                    dialog
-                        .members
-                        .iter()
-                        .filter_map(|member| Some((member.id, member.worktree.clone()?)))
-                        .collect()
-                } else {
-                    HashMap::new()
-                };
+                // up for a candidate later is not deleted with it. Each
+                // confirmation speaks only for its own candidates, so a batch
+                // still running keeps what its dialog confirmed.
+                let confirmed = &mut self.candidates_selection_ui.confirmed;
+                for member in &dialog.members {
+                    match member.worktree.clone().filter(|_| dialog.delete_worktrees) {
+                        Some(worktree) => confirmed.insert(member.id, worktree),
+                        None => confirmed.remove(&member.id),
+                    };
+                }
                 let ids = dialog.members.iter().map(|member| member.id).collect();
                 self.update_candidates_ui(crate::candidates_ui::Action::DismissConfirmed {
                     ids,
@@ -305,7 +305,7 @@ impl Cagents {
         text: String,
         warning: bool,
     ) -> Task<Message> {
-        let mut confirmed = std::mem::take(&mut self.candidates_selection_ui.confirmed);
+        let confirmed = &mut self.candidates_selection_ui.confirmed;
         let mut seen = HashSet::new();
         let targets: Vec<Listed> = dismissed
             .iter()
