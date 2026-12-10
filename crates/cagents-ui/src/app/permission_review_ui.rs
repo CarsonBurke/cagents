@@ -98,6 +98,43 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn exit_leaves_time_for_queued_permission_switches() {
+        let (mut app, _) = super::super::tests::alt_tab_test_app();
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        let first = app
+            .permission_reviewer
+            .update(Action::Session {
+                session: crate::model::TerminalId::new(),
+                enabled: false,
+            })
+            .unwrap();
+        assert!(
+            app.permission_reviewer
+                .update(Action::Session {
+                    session: crate::model::TerminalId::new(),
+                    enabled: false,
+                })
+                .is_none()
+        );
+
+        drop(app.close_application(None));
+        assert_eq!(app.core.main_window_id(), None);
+        drop(app.update(Message::WindowClosed(window)));
+        drop(app.update(Message::LanguageServersReaped));
+        assert!(!app.exit.unwrap().is_complete());
+
+        // A settled request releases the next one, even after the window closes.
+        for sequence in [first.sequence, first.sequence + 1] {
+            drop(app.update(Message::PermissionReviewer(Action::Received {
+                sequence,
+                result: Arc::new(Err("offline".into())),
+            })));
+            assert_eq!(app.exit.unwrap().is_complete(), sequence != first.sequence);
+        }
+    }
+
     /// An internal channel, such as the reviewer's, gets no sidebar row, and
     /// a workspace left in one moves to a channel the person works in.
     #[test]

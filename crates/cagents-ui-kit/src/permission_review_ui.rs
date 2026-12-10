@@ -2,7 +2,7 @@
 //! its decisions, as the Automations pane shows them, and whether it answers
 //! a session's prompts, as that session's prompt shows it.
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use cosmic::{
     Element,
@@ -78,7 +78,7 @@ impl SessionReview {
     }
 }
 
-/// What a request in flight asks for.
+/// A request that returns the current status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Change {
     /// Only reads the status.
@@ -90,6 +90,14 @@ enum Change {
 }
 
 impl Change {
+    fn request(self) -> Request {
+        match self {
+            Self::Read => Request::Status,
+            Self::Everywhere(enabled) => Request::SetEnabled { enabled },
+            Self::Session(session, enabled) => Request::SetSession { session, enabled },
+        }
+    }
+
     /// Shows the change ahead of the daemon's reply.
     fn apply(self, status: &mut Status) {
         match self {
@@ -110,15 +118,14 @@ struct History {
 
 #[derive(Debug, Default)]
 pub struct State {
-    /// What the card shows: the latest confirmed status, with the changes
-    /// still in flight applied to it.
+    /// What the card shows: the confirmed status with pending changes applied.
     status: Option<Status>,
-    /// The newest status the daemon sent, which a failed change returns to.
-    confirmed: Option<(u64, Status)>,
+    /// The last status from the daemon, which a failed change returns to.
+    confirmed: Option<Status>,
     sequence: u64,
-    /// The requests still unanswered, by sequence. Each reply is read,
-    /// whatever order they come back in, so no failure goes unsaid.
-    in_flight: std::collections::BTreeMap<u64, Change>,
+    /// Only the front request is sent. Each request uses its own connection,
+    /// so concurrent requests could reach the daemon in a different order.
+    pending: VecDeque<(u64, Change)>,
     /// Why the card's own switch, a read of the status or of the decisions
     /// failed, shown on the card.
     error: Option<String>,
@@ -130,24 +137,21 @@ pub struct State {
 
 impl State {
     pub fn update(&mut self, action: Action) -> Option<Effect> {
-        let (request, change) = match action {
+        let change = match action {
             Action::Refresh => {
-                // A change in flight answers with the status too.
-                if !self.in_flight.is_empty() {
+                // A pending change answers with the status too.
+                if !self.pending.is_empty() {
                     return None;
                 }
-                (Request::Status, Change::Read)
+                Change::Read
             }
             Action::Toggle(enabled) => {
                 self.error = None;
-                (Request::SetEnabled { enabled }, Change::Everywhere(enabled))
+                Change::Everywhere(enabled)
             }
             Action::Session { session, enabled } => {
                 self.session_errors.remove(&session);
-                (
-                    Request::SetSession { session, enabled },
-                    Change::Session(session, enabled),
-                )
+                Change::Session(session, enabled)
             }
             Action::ShowAll(false) => {
                 self.history = None;
@@ -165,8 +169,24 @@ impl State {
             change.apply(status);
         }
         let sequence = self.next_sequence();
-        self.in_flight.insert(sequence, change);
-        Some(Effect { sequence, request })
+        let idle = self.pending.is_empty();
+        self.pending.push_back((sequence, change));
+        if idle { self.pending_effect() } else { None }
+    }
+
+    /// Whether there are switch changes still to send or confirm.
+    pub fn changes_pending(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|&(_, change)| change != Change::Read)
+    }
+
+    fn pending_effect(&self) -> Option<Effect> {
+        let &(sequence, change) = self.pending.front()?;
+        Some(Effect {
+            sequence,
+            request: change.request(),
+        })
     }
 
     fn next_sequence(&mut self) -> u64 {
@@ -203,16 +223,12 @@ impl State {
             }
             return None;
         }
-        let change = self.in_flight.remove(&sequence)?;
-        // Any status newer than the last one confirmed is what the daemon
-        // now holds, even when a later change makes it stale for the card.
-        if let Ok(Response::Status(status)) = result
-            && self
-                .confirmed
-                .as_ref()
-                .is_none_or(|(confirmed, _)| *confirmed < sequence)
-        {
-            self.confirmed = Some((sequence, status.clone()));
+        if self.pending.front()?.0 != sequence {
+            return None;
+        }
+        let (_, change) = self.pending.pop_front()?;
+        if let Ok(Response::Status(status)) = result {
+            self.confirmed = Some(status.clone());
         }
         match (result, change) {
             (Err(message), Change::Session(session, _)) => {
@@ -226,16 +242,15 @@ impl State {
             }
             (Ok(_), Change::Read | Change::Everywhere(_)) => self.error = None,
         }
-        // The card shows what the daemon holds, with the changes it hasn't
-        // answered yet: a failed change returns to the last status it
-        // confirmed.
-        self.status = self.confirmed.as_ref().map(|(_, status)| {
-            let mut status = status.clone();
-            for change in self.in_flight.values() {
+        self.status = self.confirmed.clone().map(|mut status| {
+            for &(_, change) in &self.pending {
                 change.apply(&mut status);
             }
             status
         });
+        if let Some(next) = self.pending_effect() {
+            return Some(next);
+        }
         // All decisions stay current while shown: read them again once a
         // newer one is among the latest.
         let latest = self
@@ -538,11 +553,11 @@ mod tests {
         state.reviews(session).map(|review| review.prompt("P1"))
     }
 
-    fn receive(state: &mut State, effect: &Effect, status: Status) {
+    fn receive(state: &mut State, effect: &Effect, status: Status) -> Option<Effect> {
         state.update(Action::Received {
             sequence: effect.sequence,
             result: Arc::new(Ok(Response::Status(status))),
-        });
+        })
     }
 
     #[test]
@@ -565,7 +580,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_reply_does_not_undo_a_later_change() {
+    fn rapid_reversals_keep_the_latest_choice_visible_and_send_both_changes_in_order() {
         let session = TerminalId::new();
         let mut state = State::default();
         let first = state.update(Action::Refresh).unwrap();
@@ -577,13 +592,69 @@ mod tests {
             })
             .unwrap();
         assert_eq!(answers(&state, session), Some(PromptReview::Off));
-        // The reply to the earlier read arrives late.
-        receive(&mut state, &first, status(true, Vec::new()));
-        assert_eq!(answers(&state, session), Some(PromptReview::Off));
-        // A refresh waits for the change's own reply.
+        assert!(
+            state
+                .update(Action::Session {
+                    session,
+                    enabled: true,
+                })
+                .is_none()
+        );
+        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        // A duplicate of the earlier read's reply leaves the queue alone.
+        assert!(receive(&mut state, &first, status(true, Vec::new())).is_none());
+        let on = receive(&mut state, &off, status(true, vec![session])).unwrap();
+        assert_eq!(
+            on.request,
+            Request::SetSession {
+                session,
+                enabled: true,
+            }
+        );
+        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        assert!(receive(&mut state, &on, status(true, Vec::new())).is_none());
+        assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+    }
+
+    #[test]
+    fn rapid_session_switches_stay_confirmed_with_a_reordering_transport() {
+        let (first, second) = (TerminalId::new(), TerminalId::new());
+        let mut state = State::default();
+        let read = state.update(Action::Refresh).unwrap();
+        let mut disabled = vec![first, second];
+        receive(&mut state, &read, status(true, disabled.clone()));
+
+        let mut requests = Vec::new();
+        for session in [first, second] {
+            requests.extend(state.update(Action::Session {
+                session,
+                enabled: true,
+            }));
+            assert_eq!(answers(&state, session), Some(PromptReview::Answers));
+        }
         assert!(state.update(Action::Refresh).is_none());
-        receive(&mut state, &off, status(true, vec![session]));
-        assert_eq!(answers(&state, session), Some(PromptReview::Off));
+
+        // Complete the newest dispatched request first whenever requests
+        // overlap, as separate daemon connections can. Each reply contains
+        // only the changes the daemon has applied so far.
+        for _ in 0..2 {
+            let effect = requests.pop().expect("a switch to re-enable");
+            let Request::SetSession {
+                session,
+                enabled: true,
+            } = effect.request
+            else {
+                panic!("expected to re-enable a session");
+            };
+            disabled.retain(|&id| id != session);
+            requests.extend(receive(&mut state, &effect, status(true, disabled.clone())));
+        }
+
+        assert_eq!(answers(&state, first), Some(PromptReview::Answers));
+        assert_eq!(answers(&state, second), Some(PromptReview::Answers));
+        assert!(disabled.is_empty());
+        assert!(requests.is_empty());
+        assert!(state.update(Action::Refresh).is_some());
     }
 
     #[test]
@@ -690,25 +761,24 @@ mod tests {
                 enabled: false,
             })
             .unwrap();
-        let other = state
-            .update(Action::Session {
-                session: second,
-                enabled: false,
-            })
-            .unwrap();
+        assert!(
+            state
+                .update(Action::Session {
+                    session: second,
+                    enabled: false,
+                })
+                .is_none()
+        );
         // The first change lands, though the card awaits the second.
-        receive(&mut state, &off, status(true, vec![first]));
+        let other = receive(&mut state, &off, status(true, vec![first])).unwrap();
         assert_eq!(answers(&state, second), Some(PromptReview::Off));
         fail(&mut state, &other, "refused");
         assert_eq!(answers(&state, first), Some(PromptReview::Off));
         assert_eq!(answers(&state, second), Some(PromptReview::Answers));
     }
 
-    /// Each reply is read whatever order replies come in: a change that
-    /// fails after a later one succeeded still returns and says why, and a
-    /// failure elsewhere doesn't take its message away.
     #[test]
-    fn a_session_failure_answered_out_of_order_still_restores_and_stays_by_its_prompt() {
+    fn a_session_failure_preserves_a_pending_switch_and_stays_by_its_prompt() {
         let (first, second) = (TerminalId::new(), TerminalId::new());
         let mut state = State::default();
         let read = state.update(Action::Refresh).unwrap();
@@ -719,19 +789,22 @@ mod tests {
                 enabled: false,
             })
             .unwrap();
-        let off_second = state
-            .update(Action::Session {
-                session: second,
-                enabled: false,
-            })
-            .unwrap();
-        receive(&mut state, &off_second, status(true, vec![second]));
+        assert!(
+            state
+                .update(Action::Session {
+                    session: second,
+                    enabled: false,
+                })
+                .is_none()
+        );
+        let off_second = fail(&mut state, &off_first, "refused").unwrap();
+        assert_eq!(answers(&state, first), Some(PromptReview::Answers));
         assert_eq!(
-            answers(&state, first),
+            answers(&state, second),
             Some(PromptReview::Off),
             "still in flight"
         );
-        fail(&mut state, &off_first, "refused");
+        receive(&mut state, &off_second, status(true, vec![second]));
         assert_eq!(answers(&state, first), Some(PromptReview::Answers));
         assert_eq!(answers(&state, second), Some(PromptReview::Off));
         assert_eq!(
