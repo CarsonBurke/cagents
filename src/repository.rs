@@ -693,6 +693,13 @@ pub struct ChangedPath {
     /// this is what tells its staged and unstaged comparisons are out of date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_oid: Option<String>,
+    /// Whether a side this entry compares is a symbolic link or a
+    /// submodule's commit rather than a file's contents, as Git's modes say
+    /// for a tracked change and the file's own type says for an untracked
+    /// one; `None` when that isn't known. An edit written through a link
+    /// changed its target, not the link this entry's diff shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<bool>,
 }
 
 /// One path in a committed comparison (branch or commit diff), which has no
@@ -2273,6 +2280,8 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
                     added_lines: None,
                     removed_lines: None,
                     index_oid: None,
+                    // Each stage's mode and the worktree's: `m1 m2 m3 mW`.
+                    link: Some(record[3..7].iter().any(|mode| is_link_mode(mode))),
                 });
             }
             b'?' => {
@@ -2288,6 +2297,9 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
                     added_lines: None,
                     removed_lines: None,
                     index_oid: None,
+                    // Git reports no mode for an untracked path; measuring
+                    // it reads the file's own type.
+                    link: None,
                 });
             }
             // Only reported with `--ignored`, which this service never passes;
@@ -2345,7 +2357,14 @@ struct ChangedRecord<'a> {
     submodule: bool,
     /// `hI`, absent for a deletion staged from the index.
     index_oid: Option<String>,
+    /// `mH mI mW`: the file modes in `HEAD`, the index and the worktree.
+    modes: [&'a [u8]; 3],
     path: &'a [u8],
+}
+
+/// Whether a Git file mode names a symbolic link or a submodule's commit.
+fn is_link_mode(mode: &[u8]) -> bool {
+    matches!(mode, b"120000" | b"160000")
 }
 
 fn parse_changed_record<'a>(
@@ -2371,6 +2390,7 @@ fn parse_changed_record<'a>(
         xy,
         submodule: fields[2].first() == Some(&b'S'),
         index_oid,
+        modes: [fields[3], fields[4], fields[5]],
         path: fields[count - 1],
     })
 }
@@ -2399,9 +2419,12 @@ fn push_changed_entries(
     if record.submodule {
         increment(&mut dirty.submodule)?;
     }
-    for (code, area) in [
-        (record.xy[0], ChangeArea::Staged),
-        (record.xy[1], ChangeArea::Unstaged),
+    let [head, index_mode, worktree] = record.modes;
+    // The staged half compares HEAD with the index; the unstaged half, the
+    // index with the worktree.
+    for (code, area, sides) in [
+        (record.xy[0], ChangeArea::Staged, [head, index_mode]),
+        (record.xy[1], ChangeArea::Unstaged, [index_mode, worktree]),
     ] {
         if code == b'.' {
             continue;
@@ -2423,6 +2446,7 @@ fn push_changed_entries(
             added_lines: None,
             removed_lines: None,
             index_oid: record.index_oid.clone(),
+            link: Some(sides.iter().any(|mode| is_link_mode(mode))),
         });
     }
     Ok(())
@@ -3421,8 +3445,16 @@ fn measure_untracked(
     let mut remaining = MAX_UNTRACKED_STATUS_BYTES;
     let mut bytes = Vec::new();
     for entry in untracked {
-        if cancellation.is_cancelled() || remaining == 0 {
+        if cancellation.is_cancelled() {
             break;
+        }
+        // Whether the path is a link, even where the byte budget leaves its
+        // lines uncounted.
+        entry.link = fs_safety::metadata_beneath(&root, entry.path.as_path())
+            .ok()
+            .map(|metadata| metadata.file_type().is_symlink());
+        if remaining == 0 {
+            continue;
         }
         if let Some(lines) =
             untracked_line_count(&root, &entry.path, cancellation, &mut remaining, &mut bytes)
@@ -8349,6 +8381,38 @@ mod tests {
             parse_worktree_list(b"worktree /repo\0branch\0\0"),
             Err(GitParseError::Malformed { .. })
         ));
+    }
+
+    /// Each half of a change says whether either side it compares is a link
+    /// or a submodule's commit, from the modes Git reports for that half.
+    #[test]
+    fn each_change_says_whether_its_diff_compares_a_link() {
+        let input = b"# branch.oid 0123456789012345678901234567890123456789\0# branch.head main\0\
+1 MM N... 100644 120000 120000 a b staged-link\0\
+1 TM N... 120000 100644 100644 a b was-link\0\
+1 .M N... 100644 100644 100644 a b plain\0\
+1 .M S.M. 160000 160000 160000 a b module\0\
+u UU N... 100644 120000 100644 100644 a b c conflicted\0\
+? untracked\0";
+        let status = parse_status(input).unwrap();
+        let links: Vec<_> = status
+            .entries
+            .iter()
+            .map(|entry| (entry.path.to_string(), entry.area, entry.link))
+            .collect();
+        assert_eq!(
+            links,
+            [
+                ("staged-link".into(), ChangeArea::Staged, Some(true)),
+                ("staged-link".into(), ChangeArea::Unstaged, Some(true)),
+                ("was-link".into(), ChangeArea::Staged, Some(true)),
+                ("was-link".into(), ChangeArea::Unstaged, Some(false)),
+                ("plain".into(), ChangeArea::Unstaged, Some(false)),
+                ("module".into(), ChangeArea::Unstaged, Some(true)),
+                ("conflicted".into(), ChangeArea::Conflict, Some(true)),
+                ("untracked".into(), ChangeArea::Untracked, None),
+            ]
+        );
     }
 
     #[test]

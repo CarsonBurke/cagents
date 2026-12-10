@@ -47,7 +47,15 @@ impl ChangedIndex {
         self.0.get_or_init(|| {
             let mut index = HashMap::<PathBuf, Changed>::new();
             for (group_index, group) in groups.iter().enumerate() {
-                for (row_index, row) in group.rows.iter().enumerate() {
+                // A change whose diff shows a link, or a link's own type
+                // unknown, isn't what an edit written through the link
+                // changed, so it isn't credited to one.
+                let credited = group
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.entry.link == Some(false));
+                for (row_index, row) in credited {
                     let (added, removed) = (
                         row.entry.added_lines.unwrap_or(0),
                         row.entry.removed_lines.unwrap_or(0),
@@ -668,6 +676,56 @@ mod tests {
             digest.branch_state().as_deref(),
             Some("2 commits not pushed to origin/main"),
             "where the branch stands is said whatever is uncommitted"
+        );
+    }
+
+    /// An edit written through a link changed its target, so a change
+    /// whose diff shows a link, or whose type is unknown, is not credited
+    /// to it, whatever the path is on disk now.
+    #[test]
+    fn an_edit_is_not_credited_to_a_link_s_own_change() {
+        let mut snapshot = snapshot();
+        snapshot.status.entries = vec![
+            ChangedPath {
+                link: Some(true),
+                ..changed(
+                    repo_path("alias"),
+                    ChangeArea::Staged,
+                    ChangeKind::Added,
+                    Some((1, 0)),
+                )
+            },
+            ChangedPath {
+                link: None,
+                ..changed(
+                    repo_path("unknown"),
+                    ChangeArea::Untracked,
+                    ChangeKind::Untracked,
+                    None,
+                )
+            },
+            changed(
+                repo_path("src/actual"),
+                ChangeArea::Unstaged,
+                ChangeKind::Modified,
+                Some((4, 1)),
+            ),
+        ];
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        let edited = ["alias", "unknown", "src/actual"].map(PathBuf::from).into();
+        let digest = digest_of(&source, Some(&edited)).expect("digest");
+        assert_eq!(
+            digest.chat,
+            Some(ChatShare {
+                files: 1,
+                added: 4,
+                removed: 1
+            })
+        );
+        assert_eq!(
+            digest.first,
+            Some((ChangeArea::Unstaged, repo_path("src/actual"))),
+            "Review opens the change the edit made, not the link's"
         );
     }
 

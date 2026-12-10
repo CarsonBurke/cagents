@@ -1774,6 +1774,7 @@ fn worktree(id: u128, branch: &str, dirty: bool) -> SidebarWorktree {
                     added_lines: None,
                     removed_lines: None,
                     index_oid: None,
+                    link: Some(false),
                 }]
             } else {
                 Vec::new()

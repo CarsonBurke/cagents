@@ -5873,6 +5873,7 @@ mod tests {
                     added_lines: None,
                     removed_lines: None,
                     index_oid: None,
+                    link: Some(false),
                 }],
                 ..StatusSnapshot::default()
             },

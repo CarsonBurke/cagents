@@ -382,11 +382,9 @@ impl Runtime {
     /// partial list is not one the conversation left alone. Edits replayed
     /// from a conversation this one was forked from are not its own.
     ///
-    /// Only a path that is a regular file on this computer now is credited:
-    /// an edit made through a link changed the file it names, so a link's
-    /// own change, a path through `..`, and a path since deleted, whose
-    /// last kind is unknown here, are left out. A remote device's files
-    /// aren't this computer's to check, so a device window credits none.
+    /// A path through `..` is left out, since a link along it may name a
+    /// different directory than folding it would. Whether a path is a link
+    /// is for the worktree's changes to say, by what each diff compares.
     /// The set is read again only when the summary it comes from, or the
     /// root, changes.
     pub(in crate::app) fn edited_under(&self, root: &Path) -> Option<Rc<HashSet<PathBuf>>> {
@@ -411,10 +409,7 @@ impl Runtime {
         {
             return edited.clone();
         }
-        let edited = (!crate::device::is_remote())
-            .then(|| edited_in(summary, root))
-            .flatten()
-            .map(Rc::new);
+        let edited = edited_in(summary, root).map(Rc::new);
         *cached = Some((from, edited.clone()));
         edited
     }
@@ -1134,9 +1129,6 @@ fn edited_in(summary: &chat::FileChangesSummary, root: &Path) -> Option<HashSet<
         }
         if let Some(path) = lexical_normal(path)
             && let Ok(within) = path.strip_prefix(root)
-            && path
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.file_type().is_file())
         {
             edited.insert(within.to_owned());
         }
@@ -1164,16 +1156,12 @@ fn lexical_normal(path: &Path) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
-    /// Only the conversation's own completed edits are credited, and only
-    /// to regular files: none through `..`, a symbolic link, whose own
-    /// change is another diff, or a path since removed.
+    /// Only the conversation's own completed edits are credited, by the
+    /// path it named and none through `..`. Nothing here reads the disk:
+    /// whether a path is a link is for the worktree's changes to say.
     #[test]
     fn the_edited_set_credits_only_files_edited_here_by_their_own_path() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        std::fs::create_dir(root.join("src")).unwrap();
-        std::fs::write(root.join("src/actual"), "text").unwrap();
-        std::os::unix::fs::symlink("src/actual", root.join("alias")).unwrap();
+        let root = Path::new("/work/tree");
         let file =
             |path: &str, succeeded, imported, ownership_unverified| chat::FileChangeSummary {
                 ownership_unverified,
@@ -1204,7 +1192,9 @@ mod tests {
         };
         assert_eq!(
             edited_in(&summary, root),
-            Some(HashSet::from([PathBuf::from("src/actual")])),
+            Some(HashSet::from(
+                ["src/actual", "alias", "removed"].map(PathBuf::from)
+            )),
             "paths are given within the worktree, as its rows are"
         );
         assert_eq!(
