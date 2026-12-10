@@ -139,9 +139,10 @@ class IncrementalLinkRecovery(unittest.TestCase):
             if crashes and threads in os.environ.get("FIXTURE_CRASH_ON", ""):
                 if stale and not os.environ.get("FIXTURE_NO_SESSION"):
                     # Rustc locks a session before it loads the cache.
-                    Path(os.environ["FIXTURE_CACHE"], f"s-{os.getpid()}.lock").touch()
-                    Path(os.environ["FIXTURE_CACHE"], f"s-{os.getpid()}-working").mkdir()
-                print(f"thread 'rustc' ({os.getpid()}) panicked at", os.environ["FIXTURE_PANIC"], file=sys.stderr)
+                    session = Path(os.environ["FIXTURE_CACHE"], f"s-{{os.getpid()}}")
+                    session.with_name(session.name + "-working").mkdir()
+                    session.with_name(session.name + ".lock").touch()
+                print(f"thread 'rustc' ({{os.getpid()}}) panicked at", os.environ["FIXTURE_PANIC"], file=sys.stderr)
                 print("error: the compiler unexpectedly panicked. this is a bug.", file=sys.stderr, flush=True)
                 sys.exit(101)
             if stale or os.environ.get("FIXTURE_PERSISTENT"):
