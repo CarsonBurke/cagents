@@ -15,8 +15,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_STUB = ('#!/bin/sh\nprintf "%s\\n" "$VERSION" >> "$FIXTURE_BUILDS"\n'
-                'printf "%s\\n" "$CAGENTS_FRONTEND_THREADS" > "$FIXTURE_BUILDS.threads"\nexit 42\n')
+PACKAGE_STUB = '#!/bin/sh\nprintf "%s\\n" "$VERSION" >> "$FIXTURE_BUILDS"\nexit 42\n'
 # mise, when present, would trust and run the fixture's tools; keep it inert.
 MISE_STUB = '#!/bin/sh\nwhile [ "$1" != -- ]; do [ "$#" -gt 0 ] || exit 0; shift; done\nshift\nexec "$@"\n'
 
@@ -107,9 +106,6 @@ class InstallLocalHead(unittest.TestCase):
         result = self.run_script()
         self.assert_built(result)
         self.assertIn(f"Building main at {self.short()}.\n", result.stdout)
-        # The executables you run every day never start from incremental
-        # state the parallel frontend wrote.
-        self.assertEqual(Path(f"{self.builds}.threads").read_text(), "1\n")
 
     def test_bundled_editor_can_raise_the_destination_glibc_requirement(self):
         package = self.checkout / "scripts/package-linux.sh"

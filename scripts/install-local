@@ -203,10 +203,7 @@ build_commit() {
             mise trust --quiet mise.toml
             tools=(mise exec --)
         fi
-        # The `local` profile's incremental state belongs to installs alone.
-        # Keep the parallel frontend, which can leave that state wrong in a
-        # way rustc doesn't detect, out of the build you run every day.
-        VERSION=$version CAGENTS_CARGO_PROFILE=local CAGENTS_DIST_DIR=$output CAGENTS_FRONTEND_THREADS=1 \
+        VERSION=$version CAGENTS_CARGO_PROFILE=local CAGENTS_DIST_DIR=$output \
             "${tools[@]}" scripts/package-linux.sh --variant full --archive-only
     )
 }
