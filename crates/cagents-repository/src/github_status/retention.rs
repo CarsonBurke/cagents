@@ -165,7 +165,8 @@ mod tests {
         super::super::store(&fresh, &json!({"due": 0})).unwrap();
         let link = record_path("f", "cooldown");
         symlink(record_path("b", "cooldown"), &link).unwrap();
-        let busy = crate::user_runtime::owned_lock(&record_path("c", "lock"), libc::LOCK_EX).unwrap();
+        let busy =
+            crate::user_runtime::owned_lock(&record_path("c", "lock"), libc::LOCK_EX).unwrap();
         let unlocked = record_path("1", "lock");
         let lock = crate::user_runtime::owned_lock(&unlocked, libc::LOCK_EX).unwrap();
         let inode = lock.metadata().unwrap().ino();

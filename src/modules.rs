@@ -154,8 +154,8 @@ pub mod upgrade;
 use cagents_os::user_runtime;
 pub mod work;
 pub mod worktree_cleanup;
-pub use cagents_repository::worktree_content;
 use cagents_os::worktree_protection;
+pub use cagents_repository::worktree_content;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod worktree_setup;
 pub use terminal::ipc as terminal_ipc;
