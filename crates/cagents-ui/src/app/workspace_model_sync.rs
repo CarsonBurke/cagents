@@ -1641,9 +1641,8 @@ fn publish_with_mirror(
                             result: Err(error.to_string()),
                         });
                     }
-                    // The daemon answered definitively on this connection.
-                    // Keep draining independent edits; only an unknown outcome
-                    // needs reconnection and its backoff.
+                    // A final refusal settles this edit. Keep draining the queue
+                    // on the same connection.
                     continue;
                 }
                 if publication
@@ -1758,29 +1757,32 @@ fn send_with_mirror(
                 let _ = updates.send_blocking(ModelUpdate::TitleDeferred(request));
                 return Ok(());
             }
-            Err(
-                error @ ControlError::Remote {
-                    code: crate::terminal::ipc::ProtocolErrorCode::ViewConflict,
-                    ..
-                },
-            ) => {
-                conflicts += 1;
-                let ModelEdit::ChangeView {
-                    scope,
-                    operation,
-                    change,
-                    expected_revision,
-                } = &mut request
+            Err(mut error) => {
+                let (
+                    ControlError::Remote {
+                        code: crate::terminal::ipc::ProtocolErrorCode::ViewConflict,
+                        retryable,
+                        ..
+                    },
+                    ModelEdit::ChangeView {
+                        scope,
+                        operation,
+                        change,
+                        expected_revision,
+                    },
+                ) = (&mut error, &mut request)
                 else {
                     return Err(error);
                 };
+                conflicts += 1;
                 let exhausted = conflicts > VIEW_CONFLICT_RETRIES;
-                if exhausted
-                    && !matches!(change, Change::RemoveSource { .. } | Change::Remove { .. })
-                {
+                let removal = matches!(change, Change::Remove { .. } | Change::RemoveSource { .. });
+                if exhausted && !removal {
+                    // The daemon refused the last write. Settle it through the
+                    // publisher's refusal path so later edits can proceed.
+                    *retryable = false;
                     return Err(error);
                 }
-                let removal = matches!(change, Change::Remove { .. } | Change::RemoveSource { .. });
                 if !exhausted {
                     std::thread::sleep(Duration::from_millis(20 * conflicts));
                 }
@@ -1840,7 +1842,6 @@ fn send_with_mirror(
                 mirror.install_at(scope.clone(), view.clone(), read_sequence);
                 *expected_revision = view.as_ref().map_or(0, |view| view.revision);
             }
-            Err(error) => return Err(error),
         }
     };
     let applied = mirror.apply(&request, &receipt.effects);
