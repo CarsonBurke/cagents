@@ -227,9 +227,20 @@ fn same_day(a: u64, b: u64) -> bool {
 
 /// The first minute of the reader's next local day after `now`.
 fn next_midnight(now: u64) -> Option<u64> {
+    const HOUR: u64 = 60 * 60_000;
     let time = chat::local_time(i64::try_from(now / 1000).ok()?)?;
     let minutes_left = u64::try_from(24 * 60 - (time.hour * 60 + time.minute)).ok()?;
-    Some(now - now % 60_000 + minutes_left * 60_000)
+    let mut at = now - now % 60_000 + minutes_left * 60_000;
+    // The wall clock counts a day that gains or loses an hour as 24 hours;
+    // settle on the minute the date actually changes.
+    for _ in 0..2 {
+        if same_day(at, now) {
+            at += HOUR;
+        } else if at - HOUR > now && !same_day(at - HOUR, now) {
+            at -= HOUR;
+        }
+    }
+    Some(at)
 }
 
 /// What a Stop asks the agent: there is no way to cancel a provider's job
