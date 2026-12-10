@@ -3259,7 +3259,8 @@ exec(compile(code, "native-evidence copy helper", "exec"))
         search = json.loads(self.fixture_shell(
             "gh api graphql --hostname github.com -f 'query=query($searchText:String!,$cursor:String)"
             "{search(type:ISSUE,query:$searchText,first:50,after:$cursor){nodes{... on PullRequest{id}} "
-            "pageInfo{hasNextPage endCursor}}}' -f 'searchText=repo:octo-org/app is:pr fix'").stdout)
+            "pageInfo{hasNextPage endCursor}}}' "
+            "-f 'searchText=repo:octo-org/app is:pr is:open sort:created-desc \"fix\" in:title'").stdout)
         self.assertEqual(search["data"]["search"]["nodes"], [])
         releases = self.fixture_shell(
             "gh api --hostname github.com --method GET repos/o/r/releases?per_page=100&page=1")
@@ -3392,6 +3393,24 @@ exec(compile(code, "native-evidence copy helper", "exec"))
                          (7, {"login": "octo-org"}, False))
         self.assertEqual(listed["commits"]["nodes"][0]["commit"]["statusCheckRollup"], {"state": "SUCCESS"})
         self.assertEqual(browser["pageInfo"], {"hasNextPage": False, "endCursor": None})
+        search_query = ("query($searchText:String!,$cursor:String){search(type:ISSUE,query:$searchText,"
+                        "first:50,after:$cursor){nodes{... on PullRequest{number}} pageInfo{hasNextPage endCursor}}}")
+        search_scope = "repo:Octo-Org/app is:pr is:open sort:created-desc"
+
+        def search(terms: str, cursor: str = "") -> dict:
+            return json.loads(self.fixture_shell(
+                f"gh api graphql -f 'query={search_query}' -f 'searchText={search_scope} {terms}' {cursor}"
+            ).stdout)["data"]["search"]
+
+        self.assertEqual(search('"open" in:title'), {"nodes": [listed], "pageInfo": browser["pageInfo"]})
+        self.assertEqual(search("author:FIXTURE")["nodes"], [listed])
+        self.assertEqual(search('"Merged" in:title')["nodes"], [])
+        exact_query = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)"
+                       "{pullRequest(number:$number){id number title state isDraft headRefName}}}")
+        exact = json.loads(self.fixture_shell(
+            f"gh api graphql -f 'query={exact_query}' -f owner=Octo-Org -f name=app -F number=7"
+        ).stdout)["data"]["repository"]["pullRequest"]
+        self.assertEqual(exact, listed)
         poll = json.loads(self.fixture_shell(
             f"gh api graphql --hostname github.com -f 'query=query CagentsReviewRequests{page_query[5:]}' "
             "-f owner=Octo-Org -f name=app").stdout)["data"]["repository"]["pullRequests"]["nodes"]
@@ -3442,6 +3461,21 @@ exec(compile(code, "native-evidence copy helper", "exec"))
             "-f owner=octo-org -f name=app -f cursor=50").stdout)["data"]["repository"]["pullRequests"]
         self.assertEqual(([node["number"] for node in second_page["nodes"]], second_page["pageInfo"]),
                          ([51], {"hasNextPage": False, "endCursor": None}))
+        self.assertEqual(search('"Seed" in:title', "-f cursor=50"), second_page)
+        outage = fixture / "home" / ".config" / "fixture-forge-browser-first-page-error"
+        outage.write_text("gh: GitHub is unavailable\n")
+        for args in (f"-f 'query={page_query}' -f owner=Octo-Org -f name=app",
+                     f"-f 'query={search_query}' -f 'searchText={search_scope} \"Seed\" in:title'",
+                     f"-f 'query={exact_query}' -f owner=Octo-Org -f name=app -F number=7"):
+            failed = self.fixture_shell(f"gh api graphql {args}", check=False)
+            self.assertEqual((failed.returncode, failed.stderr), (1, "gh: GitHub is unavailable\n"))
+        self.assertEqual(search('"Seed" in:title', "-f cursor=50"), second_page)
+        during_outage = json.loads(self.fixture_shell(
+            f"gh api graphql -f 'query={page_query}' -f owner=Octo-Org -f name=app -f cursor=50"
+        ).stdout)["data"]["repository"]["pullRequests"]
+        self.assertEqual(during_outage, second_page)
+        outage.unlink()
+        self.assertEqual(search('"Seed" in:title'), first_page)
         # A malformed seed fails in gh, naming the file, rather than as bad JSON in the app.
         (fixture / "home" / ".config" / "fixture-forge-prs.json").write_text('{"number": 7}')
         malformed = self.fixture_shell(f"gh pr list {selector} --json number", check=False)

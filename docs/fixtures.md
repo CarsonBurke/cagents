@@ -576,7 +576,7 @@ no pull requests and no review requests except those seeded below:
 | `gh pr view N` | a seeded pull request, or gh's error for an unknown number |
 | `gh pr checks N` | gh's `no checks reported` for a seeded pull request; a seed's checks reach the app through `statusCheckRollup` in `gh pr view` and the queries below instead |
 | `gh pr create -R OWNER/NAME --base B --head H --title T --body-file -` | adds an open pull request of `H` by `fixture`, numbered after the repository's highest seed, to the seeds and prints its URL; gh's `already exists` error when `H` has an open one into `B` |
-| `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, seeded open pull requests and review-request history, empty search pages, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
+| `gh api graphql` | seeded pull requests, then seeded issues, by number for `CagentsNumbered`, with GitHub's `NOT_FOUND` for a number neither has, seeded open pull requests, browser search results and review-request history, and review and checkout data for pull requests with `fixtureReviewFiles`, whose files `markFileAsViewed` and `unmarkFileAsViewed` mark in the seed |
 | `gh api repos/OWNER/NAME/issues?creator=LOGIN&...` | the creator's most recently updated seeded pull request, with an `Etag` that changes when that row does, and gh's `HTTP 304` failure when `If-None-Match` still matches it |
 | `gh api repos/OWNER/NAME/releases` | `[]`; any other REST endpoint is `404 Not Found` |
 
@@ -607,6 +607,11 @@ and those headers on stderr. REST, a quota of its own, still answers, as does
 To fail only the Work board's authored listing, write what gh should say to
 `home/.config/fixture-forge-listing-error`. Every other read still answers;
 remove the file for the listing to recover.
+
+To fail the PR browser's open list and repository search without blocking
+pagination, write the error to `home/.config/fixture-forge-browser-first-page-error`.
+Reads with a cursor, review details and the review-request scan still answer.
+Remove the file to allow the browser to refresh its original rows.
 
 To leave the daemon behind its windows, write what gh should say to
 `home/.config/fixture-forge-daemon-error`. Every read the daemon makes then
@@ -688,7 +693,8 @@ checks. Entries that match no worktree still answer `gh pr list`, but nothing
 in the sidebar shows them.
 
 The pull request browser lists the open seeds in file order, fifty a page, so
-53 open seeds give it a second page. An entry may also set
+53 open seeds give it a second page. Repository search matches a title phrase,
+`@author`, or `#number` within the repository. An entry may also set
 `fixtureReviewRequests`, the number of times the reader was asked to review it
 (0 if absent). One or more makes it a review request for the reader, labeled
 **Needs your review**; two or more make it **Review re-requested**. A request
