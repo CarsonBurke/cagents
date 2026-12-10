@@ -1,81 +1,142 @@
-use crate::model::agent_recovery::reports::{
-    MAX_REPORT_BYTES, REPORTER_ENV, Report, SOCKET_ENV, TOKEN_ENV,
-};
+use crate::model::agent_recovery::reports::{MAX_REPORT_BYTES, Report, SOCKET_ENV, TOKEN_ENV};
 use crossbeam_channel::Sender;
 use portable_pty::CommandBuilder;
+use serde::{Deserialize, Serialize};
 use std::{
-    fs, io,
-    os::unix::{fs::PermissionsExt, net::UnixDatagram},
+    fmt, fs, io,
+    os::{
+        fd::{AsFd, BorrowedFd, OwnedFd},
+        unix::{fs::MetadataExt, net::UnixDatagram},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::{io::unix::AsyncFd, task::JoinHandle};
+use tokio::{io::unix::AsyncFd, runtime::Runtime, task::JoinHandle};
 use uuid::Uuid;
 
 const MAX_PROCESSES: usize = 16;
 const RECEIVE_BATCH: usize = 32;
 
-pub(super) struct Reports {
+/// The holder keeps the address and the bound socket until the terminal ends.
+pub(super) struct Endpoint {
     path: PathBuf,
-    inbox: Arc<Inbox>,
-    receive: JoinHandle<()>,
+    device: u64,
+    inode: u64,
+    socket: UnixDatagram,
+    token: Token,
 }
 
-struct Inbox {
-    socket: AsyncFd<UnixDatagram>,
-    token: Uuid,
-    reports: Mutex<Vec<Report>>,
-    pending: AtomicBool,
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(transparent)]
+pub(super) struct Token(Uuid);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<conversation report token>")
+    }
 }
 
-impl Reports {
-    pub(super) fn bind(command: &mut CommandBuilder, wake: Sender<()>) -> io::Result<Self> {
+impl Endpoint {
+    pub(super) fn bind(command: &mut CommandBuilder) -> io::Result<Self> {
         let directory = crate::daemon::RuntimePaths::discover()
             .map_err(io::Error::other)?
             .directory;
-        Self::bind_in(&directory, command, wake)
+        Self::bind_in(&directory, command)
     }
 
-    fn bind_in(
-        directory: &Path,
-        command: &mut CommandBuilder,
-        wake: Sender<()>,
-    ) -> io::Result<Self> {
-        let executable = crate::process::current_executable()?;
+    pub(super) fn bind_in(directory: &Path, command: &mut CommandBuilder) -> io::Result<Self> {
         crate::secure_file::reject_symlink_components(directory)?;
         crate::secure_file::validate_owned_directory(directory)?;
-        if fs::metadata(directory)?.permissions().mode() & 0o077 != 0 {
+        if fs::metadata(directory)?.mode() & 0o077 != 0 {
             return Err(io::Error::other(
                 "terminal report socket directory is not private",
             ));
         }
-        let runtime = super::super::reactor::runtime().map_err(io::Error::other)?;
         let name = Uuid::new_v4();
         let path = directory.join(format!("report-{}", name.simple()));
         let socket =
             crate::descriptor::with_socket_address(&path, |path| UnixDatagram::bind(path))?;
-        let result = (|| {
-            let _entered = runtime.enter();
-            socket.set_nonblocking(true)?;
-            Ok::<_, io::Error>(Arc::new(Inbox {
-                socket: AsyncFd::new(socket)?,
-                token: Uuid::new_v4(),
-                reports: Mutex::new(Vec::new()),
-                pending: AtomicBool::new(false),
-            }))
-        })();
-        let inbox = match result {
-            Ok(inbox) => inbox,
-            Err(error) => {
-                let _ = fs::remove_file(&path);
-                return Err(error);
-            }
+        let metadata = fs::symlink_metadata(&path)?;
+        let endpoint = Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            socket,
+            token: Token(Uuid::new_v4()),
         };
-        let receive = runtime.spawn({
-            let inbox = Arc::clone(&inbox);
+        endpoint.socket.set_nonblocking(true)?;
+        command.env(SOCKET_ENV, &endpoint.path);
+        command.env(TOKEN_ENV, endpoint.token.0.to_string());
+        Ok(endpoint)
+    }
+
+    pub(super) fn offer(&self) -> (Token, BorrowedFd<'_>) {
+        (self.token, self.socket.as_fd())
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
+        {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(super) struct Reports {
+    inbox: Arc<Inbox>,
+    wake: Sender<()>,
+    runtime: &'static Runtime,
+    receive: Option<JoinHandle<()>>,
+}
+
+struct Inbox {
+    socket: AsyncFd<UnixDatagram>,
+    token: Token,
+    state: Mutex<Received>,
+    pending: AtomicBool,
+}
+
+#[derive(Default)]
+struct Received {
+    active: bool,
+    reports: Vec<Report>,
+}
+
+impl Reports {
+    pub(super) fn new(token: Token, socket: OwnedFd, wake: Sender<()>) -> io::Result<Self> {
+        let runtime = super::super::reactor::runtime().map_err(io::Error::other)?;
+        let _entered = runtime.enter();
+        Ok(Self {
+            inbox: Arc::new(Inbox {
+                socket: AsyncFd::new(UnixDatagram::from(socket))?,
+                token,
+                state: Mutex::default(),
+                pending: AtomicBool::new(false),
+            }),
+            wake,
+            runtime,
+            receive: None,
+        })
+    }
+
+    pub(super) fn resume(&mut self) {
+        if self.receive.is_some() {
+            return;
+        }
+        self.inbox
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active = true;
+        self.receive = Some(self.runtime.spawn({
+            let inbox = Arc::clone(&self.inbox);
+            let wake = self.wake.clone();
             async move {
                 while let Ok(mut ready) = inbox.socket.readable().await {
                     if matches!(ready.try_io(|_| inbox.receive(&wake)), Ok(Err(_))) {
@@ -84,15 +145,20 @@ impl Reports {
                     tokio::task::yield_now().await;
                 }
             }
-        });
-        command.env(REPORTER_ENV, executable);
-        command.env(SOCKET_ENV, &path);
-        command.env(TOKEN_ENV, inbox.token.to_string());
-        Ok(Self {
-            path,
-            inbox,
-            receive,
-        })
+        }));
+    }
+
+    pub(super) fn suspend(&mut self) {
+        if let Some(receive) = self.receive.take() {
+            // The same lock covers every recv. A cancelled task can already
+            // be inside try_io when abort is called.
+            self.inbox
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active = false;
+            receive.abort();
+        }
     }
 
     pub(super) fn pending(&self) -> bool {
@@ -100,31 +166,35 @@ impl Reports {
     }
 
     pub(super) fn latest(&self) -> Vec<Report> {
-        let mut reports = self.inbox.reports.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.inbox.state.lock().unwrap_or_else(|p| p.into_inner());
         // Drain in forced observations too. A synchronous hook can have sent
         // its report before the reactor gets to the socket wake.
-        let _ = self.inbox.drain(&mut reports);
+        if state.active {
+            let _ = self.inbox.drain(&mut state.reports);
+        }
         self.inbox.pending.store(false, Ordering::Release);
-        reports.clone()
+        state.reports.clone()
     }
 }
 
 impl Drop for Reports {
     fn drop(&mut self) {
-        self.receive.abort();
-        let _ = fs::remove_file(&self.path);
+        self.suspend();
     }
 }
 
 impl Inbox {
     fn receive(&self, wake: &Sender<()>) -> io::Result<()> {
-        let mut reports = self.reports.lock().unwrap_or_else(|p| p.into_inner());
-        let result = self.drain(&mut reports);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.active {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let result = self.drain(&mut state.reports);
         if result
             .as_ref()
             .is_err_and(|error| error.kind() != io::ErrorKind::WouldBlock)
         {
-            reports.clear();
+            state.reports.clear();
             self.pending.store(true, Ordering::Release);
         }
         if self.pending.load(Ordering::Acquire) {
@@ -143,7 +213,7 @@ impl Inbox {
             if size > MAX_REPORT_BYTES {
                 continue;
             }
-            let Some(report) = Report::decode(&bytes[..size], self.token) else {
+            let Some(report) = Report::decode(&bytes[..size], self.token.0) else {
                 continue;
             };
             if let Some(index) = reports
@@ -176,8 +246,12 @@ mod tests {
         crate::secure_file::prepare_private_directory(temp.path()).unwrap();
         let (wake, woken) = crossbeam_channel::bounded(1);
         let mut command = CommandBuilder::new("/bin/sh");
-        let reports = Reports::bind_in(temp.path(), &mut command, wake).unwrap();
-        let path = reports.path.clone();
+        let endpoint = Endpoint::bind_in(temp.path(), &mut command).unwrap();
+        let (token, descriptor) = endpoint.offer();
+        let mut reports =
+            Reports::new(token, descriptor.try_clone_to_owned().unwrap(), wake).unwrap();
+        reports.resume();
+        let path = endpoint.path.clone();
         let token = command.get_env(TOKEN_ENV).unwrap().to_str().unwrap();
         let socket = UnixDatagram::unbound().unwrap();
         let send = |token: &str, pid: i32| {
@@ -207,6 +281,8 @@ mod tests {
         assert_eq!(latest.len(), 1);
         assert_eq!(latest[0].process().pid, 124);
         drop(reports);
+        assert!(path.exists());
+        drop(endpoint);
         assert!(!path.exists());
     }
 }
