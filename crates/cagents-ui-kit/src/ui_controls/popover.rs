@@ -224,15 +224,43 @@ pub fn menu_anchor<'a, Message: Clone + 'a>(
 /// [`menu_anchor`]. The surface takes the size the rows lay out at, whatever
 /// the theme's density and fonts make them; the surface is opened at
 /// [`menu_frame_size`]'s estimate of it.
+///
+/// A reader hears it as a menu of its rows. Its window keeps the keyboard
+/// and steers it, so when any row is [`Steer`]ed the menu holds the reader's
+/// focus and names the highlighted row: see
+/// [`held_menu`](super::listbox::held_menu).
 pub fn menu_frame<'a, Message: 'static>(
     items: Vec<MenuItem<'a, Message>>,
     scale: f32,
 ) -> Element<'a, Message> {
     static AUTOSIZE: std::sync::LazyLock<widget::Id> =
         std::sync::LazyLock::new(|| widget::Id::new("cagents-menu-surface"));
+    static MENU: std::sync::LazyLock<widget::Id> =
+        std::sync::LazyLock::new(|| super::listbox::option_id("cagents-menu-surface.menu"));
     let width = menu_frame_width(&items, scale) - 2.0 * design::BORDER_WIDTH;
+    let steered = items.iter().any(|item| item.steer.is_some());
+    let active = items
+        .iter()
+        .find_map(|item| item.steer.as_ref().filter(|(_, lit)| *lit))
+        .map(|(id, _)| id.clone());
+    let items = items
+        .into_iter()
+        .map(|item| match item.divider {
+            true => item,
+            false => MenuItem {
+                element: super::listbox::menu_item(item.element),
+                ..item
+            },
+        })
+        .collect();
+    let column = menu_column(items, width);
+    let column = if steered {
+        super::listbox::held_menu(column, MENU.clone(), "Context menu", active)
+    } else {
+        super::listbox::menu(column, MENU.clone(), "Context menu")
+    };
     cosmic::widget::autosize::autosize(
-        widget::container(menu_column(items, width))
+        widget::container(column)
             .padding(design::BORDER_WIDTH)
             .class(cosmic::theme::Container::custom(menu_surface)),
         AUTOSIZE.clone(),
@@ -1428,6 +1456,8 @@ pub struct MenuItem<'a, Message> {
     element: Element<'a, Message>,
     width: f32,
     divider: bool,
+    /// A [`Steer`]ed row's ID, and whether it is the highlighted one.
+    steer: Option<(widget::Id, bool)>,
 }
 
 impl<'a, Message: 'a> MenuItem<'a, Message> {
@@ -1456,6 +1486,10 @@ pub fn menu_item<'a, Message: Clone + 'a>(
 /// whose keys it steers, such as one beside a [`menu_anchor`], the pointer
 /// and the keyboard share one highlight.
 pub struct Steer<Message> {
+    /// The row's button, the same node in every snapshot, from
+    /// [`option_id`](super::listbox::option_id): the menu names the
+    /// highlighted row to a reader by it. Unique within the menu.
+    pub id: widget::Id,
     /// Whether the row is the one highlighted.
     pub highlighted: bool,
     /// Sent when the pointer comes over the row.
@@ -1492,17 +1526,22 @@ pub fn menu_choice<'a, Message: Clone + 'a>(
     ])
     .name(label)
     .on_press_maybe(on_press);
+    let mut steered = None;
     let element: Element<'a, Message> = match steer {
-        Some(steer) => widget::mouse_area(row.class(steered_row(steer.highlighted)))
-            .on_enter(steer.on_enter)
-            .on_exit(steer.on_exit)
-            .into(),
+        Some(steer) => {
+            steered = Some((steer.id.clone(), steer.highlighted));
+            widget::mouse_area(row.id(steer.id).class(steered_row(steer.highlighted)))
+                .on_enter(steer.on_enter)
+                .on_exit(steer.on_exit)
+                .into()
+        }
         None => row.into(),
     };
     MenuItem {
         element,
         width,
         divider: false,
+        steer: steered,
     }
 }
 
@@ -1533,6 +1572,7 @@ pub fn menu_divider<'a, Message: 'a>() -> MenuItem<'a, Message> {
         element: widget::divider::horizontal::light().into(),
         width: 0.0,
         divider: true,
+        steer: None,
     }
 }
 

@@ -161,6 +161,82 @@ fn the_keyboard_walks_the_rows_opens_one_and_comes_back_to_it() {
     assert_eq!(state.cursor(), Some(uuid::Uuid::from_u128(2)));
 }
 
+/// The rows a screen reader finds in the list as `state` draws it.
+fn accessible_rows(state: &State) -> Vec<iced_accessibility::A11yNode> {
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut element = state.view(false, &shortcuts);
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(
+            cosmic::iced::Size::ZERO,
+            cosmic::iced::Size::new(900.0, 700.0),
+        ),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .cloned()
+        .collect()
+}
+
+/// The keyboard moves focus through the rows, so each row is an option of
+/// a list box that says whether it is the one the keyboard is on and where
+/// it is among them all, and is the same node each time the list is drawn:
+/// a node made anew for each frame would be focus moving to a new control.
+#[test]
+fn the_rows_are_options_the_keyboard_selects_and_keep_their_node() {
+    use iced_accessibility::{
+        A11yId,
+        accesskit::{NodeId, Role},
+    };
+    let mut state = listed(vec![
+        candidate(1, "First", 300),
+        candidate(2, "Second", 200),
+        candidate(3, "Third", 100),
+    ]);
+    state.update(Action::Step(1));
+    let effects = state.update(Action::Step(1));
+    let second = uuid::Uuid::from_u128(2);
+    assert_eq!(state.cursor(), Some(second));
+    let focused = match effects.as_slice() {
+        [Effect::Reveal(id)] => NodeId::from(A11yId::from(id.clone())),
+        effects => panic!("{effects:?}"),
+    };
+    let rows = accessible_rows(&state);
+    let list = rows
+        .iter()
+        .find(|node| node.node().role() == Role::ListBox)
+        .expect("the rows sit in a list box");
+    assert_eq!(list.node().label(), Some("Candidates"));
+    let options = rows
+        .iter()
+        .filter(|node| node.node().role() == Role::ListBoxOption)
+        .collect::<Vec<_>>();
+    assert_eq!(options.len(), 3);
+    for (index, option) in options.iter().enumerate() {
+        let node = option.node();
+        assert_eq!(node.is_selected(), Some(index == 1));
+        assert_eq!(node.position_in_set(), Some(index));
+        assert_eq!(node.size_of_set(), Some(3));
+    }
+    // The control the keyboard focused is the selected option's node, and
+    // it stays that node when the list is drawn again.
+    assert_eq!(NodeId::from(options[1].id().clone()), focused);
+    let again = accessible_rows(&state);
+    assert!(again.iter().any(|node| {
+        NodeId::from(node.id().clone()) == focused && node.node().is_selected() == Some(true)
+    }));
+}
+
 /// A page on `candidate`, read once.
 fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
     let id = candidate.id;

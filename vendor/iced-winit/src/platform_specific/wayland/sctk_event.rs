@@ -765,6 +765,7 @@ impl SctkEvent {
                         .start_send(Control::InitAdapter(
                             surface_id,
                             sctk_winit.clone(),
+                            None,
                         ))
                         .expect("Send control message");
                     if compositor.is_none() {
@@ -997,6 +998,13 @@ impl SctkEvent {
                             .start_send(Control::InitAdapter(
                                 surface_id,
                                 sctk_winit.clone(),
+                                // The popup's reader focus stands in for
+                                // its window's: see `crate::a11y::HostFocus`.
+                                toplevel(
+                                    surface_ids,
+                                    window_manager,
+                                    &toplevel_id,
+                                ),
                             ))
                             .expect("Send control message");
 
@@ -1249,6 +1257,7 @@ impl SctkEvent {
                         .start_send(Control::InitAdapter(
                             surface_id,
                             sctk_winit.clone(),
+                            None,
                         ))
                         .expect("Send control message");
                     proxy.wake_up();
@@ -1567,6 +1576,7 @@ impl SctkEvent {
                         .start_send(Control::InitAdapter(
                             surface_id,
                             sctk_winit.clone(),
+                            None,
                         ))
                         .expect("Send control message");
 
@@ -1819,9 +1829,26 @@ fn take_keyboard<P, C>(
     C: Compositor<Renderer = P::Renderer>,
     P::Theme: theme::Base,
 {
+    if let Some(toplevel) = toplevel(surface_ids, window_manager, toplevel_id)
+    {
+        keyboard_grabs.insert(toplevel, popup);
+    }
+}
+
+/// The window whose surface `toplevel_id` is.
+fn toplevel<P, C>(
+    surface_ids: &HashMap<ObjectId, SurfaceIdWrapper>,
+    window_manager: &mut crate::WindowManager<P, C>,
+    toplevel_id: &WlSurface,
+) -> Option<window::Id>
+where
+    P: Program,
+    C: Compositor<Renderer = P::Renderer>,
+    P::Theme: theme::Base,
+{
     // A layer surface or session lock surface is an SCTK surface; a window
     // belongs to winit, whose window id is its `wl_surface` pointer.
-    let toplevel = surface_ids
+    surface_ids
         .get(&toplevel_id.id())
         .map(SurfaceIdWrapper::inner)
         .or_else(|| {
@@ -1830,10 +1857,7 @@ fn take_keyboard<P, C>(
                     toplevel_id.id().as_ptr() as usize,
                 ))
                 .map(|(id, _)| id)
-        });
-    if let Some(toplevel) = toplevel {
-        keyboard_grabs.insert(toplevel, popup);
-    }
+        })
 }
 
 #[cfg(test)]

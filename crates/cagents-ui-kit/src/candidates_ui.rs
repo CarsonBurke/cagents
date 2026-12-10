@@ -999,9 +999,11 @@ pub fn pull_request_filter_picker<'a, Message: Clone + 'static>(
     )
 }
 
-/// The control a candidate's row is, for the keyboard to move to.
+/// The control a candidate's row is, for the keyboard to move to: the same
+/// node in every snapshot, so a screen reader hears focus move only when the
+/// keyboard moves it. Candidates' IDs are unique, and so are their rows'.
 pub fn row_id(id: CandidateId) -> widget::Id {
-    widget::Id::new(format!("candidates.row.{id}"))
+    crate::ui_controls::listbox::option_id(format!("candidates.row.{id}"))
 }
 
 fn now_ms() -> u64 {
@@ -1389,15 +1391,19 @@ impl<'a> View<'a> {
             .map(|index| key(state.candidates[*index].id))
             .collect();
         let view = *self;
-        let mut list = widget::column::with_children(vec![
+        // The rows are the options of a list box, which the keyboard moves
+        // focus through; only those near view are built, so each says where
+        // it is among them all.
+        let mut list = widget::column::with_children(vec![crate::ui_controls::listbox::listbox(
             crate::ui_controls::culled_column(keys, move |index| {
-                view.row(&state.candidates[rows[index]])
+                view.row(&state.candidates[rows[index]], index, rows.len())
             })
             .spacing(space::XS)
             .estimate(ROW_ESTIMATE)
-            .keep_built(state.cursor.map(key))
-            .into(),
-        ]);
+            .keep_built(state.cursor.map(key)),
+            crate::ui_controls::listbox::option_id("candidates.list"),
+            "Candidates",
+        )]);
         if state.truncated {
             list = list.push(
                 design::caption(format!(
@@ -1474,7 +1480,7 @@ impl<'a> View<'a> {
 
     /// A row: its state, title and marks for what needs the user, then the
     /// project, branches, author and age, and how much it changes.
-    fn row(&self, candidate: &'a Candidate) -> Element<'a, Action> {
+    fn row(&self, candidate: &'a Candidate, index: usize, count: usize) -> Element<'a, Action> {
         let state = self.state;
         let mut title = vec![
             state_glyph(&candidate.state, design::ROW_ICON_SIZE),
@@ -1545,7 +1551,8 @@ impl<'a> View<'a> {
             .padding([space::XS + space::XXS, space::S])
             .width(Length::Fill)
             .on_press_maybe(self.gated(Action::Open(candidate.id)));
-        owned(candidate.id, button)
+        // Selected when it is the row the keyboard is on.
+        crate::ui_controls::listbox::option_of(owned(candidate.id, button), selected, index, count)
     }
 
     /// What may need the user about a candidate: an agent waiting or

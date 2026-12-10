@@ -221,6 +221,11 @@ impl Open {
                     entry.hint(),
                     enabled.then_some(message(Action::Choose(index))),
                     enabled.then(|| crate::ui_controls::Steer {
+                        // A row is known by its place, which no other row
+                        // of the menu shares.
+                        id: crate::ui_controls::listbox::option_id(format!(
+                            "browser-menu.row.{index}"
+                        )),
                         highlighted: self.highlight == Some(index),
                         on_enter: message(Action::Highlight(index)),
                         on_exit: message(Action::Unhighlight(index)),
@@ -1093,6 +1098,72 @@ pub(super) mod tests {
         drop(app.browser_menu_key(&named(Named::Escape)));
         assert_eq!(open_id(&app), None);
         assert_eq!(answers(&app, card), [(3, ContextMenuCommand::Dismiss)]);
+    }
+
+    /// The window keeps the keyboard and steers the menu, so the menu holds
+    /// a screen reader's focus as a modal and names the row the keys
+    /// highlighted; its rows are menu items, each the same node when the
+    /// menu is drawn again.
+    #[test]
+    fn the_menu_names_the_highlighted_row_to_assistive_technologies() {
+        use iced_accessibility::accesskit::{NodeId, Role};
+        use keyboard::key::Named;
+        let (mut app, card) = app_with_page();
+        drop(app.open_browser_menu(card, menu()));
+        let popup = menu_surface(&app);
+        let read = |app: &Cagents| {
+            super::super::tests::accessible_nodes(
+                &mut app.browser_menu_view(popup),
+                &crate::ui_controls::accessibility_probe::headless_renderer(),
+                iced::Size::new(600.0, 600.0),
+            )
+        };
+        let menu_node = |nodes: &[iced_accessibility::A11yNode]| {
+            let menus = nodes
+                .iter()
+                .filter(|node| node.node().role() == Role::Menu)
+                .map(|node| node.node().clone())
+                .collect::<Vec<_>>();
+            assert_eq!(menus.len(), 1);
+            menus.into_iter().next().unwrap()
+        };
+        let labelled = |nodes: &[iced_accessibility::A11yNode], label: &str| {
+            nodes
+                .iter()
+                .find(|node| {
+                    node.node().role() == Role::MenuItem && node.node().label() == Some(label)
+                })
+                .map(|node| NodeId::from(node.id().clone()))
+                .expect("the row is a menu item")
+        };
+        // Nothing is highlighted until a key or the pointer moves there.
+        let nodes = read(&app);
+        let shown = menu_node(&nodes);
+        assert!(shown.is_modal());
+        assert_eq!(shown.active_descendant(), None);
+        assert!(
+            nodes
+                .iter()
+                .filter(|node| node.node().role() == Role::Button)
+                .count()
+                == 0,
+            "every row is a menu item"
+        );
+
+        // The page has no history, so Down skips the dimmed Back and
+        // Forward and comes to Reload.
+        drop(app.browser_menu_key(&named(Named::ArrowDown)));
+        let nodes = read(&app);
+        let reload = labelled(&nodes, "Reload");
+        assert_eq!(menu_node(&nodes).active_descendant(), Some(reload));
+        // Drawn again, the row is the same node.
+        assert_eq!(labelled(&read(&app), "Reload"), reload);
+        drop(app.browser_menu_key(&named(Named::End)));
+        let nodes = read(&app);
+        assert_eq!(
+            menu_node(&nodes).active_descendant(),
+            Some(labelled(&nodes, "Open page in system browser"))
+        );
     }
 
     #[test]
