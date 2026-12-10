@@ -237,17 +237,12 @@ pub fn named_process(name: Option<&str>, pid: u32) -> String {
     }
 }
 
-/// These processes don't exit with a terminal session or a moment's wait, so the
-/// refusal names them and says what changes the answer, instead of "try again".
-/// Each is named once; later sentences say "it" or "them".
-pub fn unreadable_retry_refusal(processes: &[UnreadableProcess]) -> String {
-    let words = Pronouns::of(processes);
+/// Retry cannot determine whether the unreadable processes belong to the
+/// terminal. Keep their identities in diagnostics and give the user a way
+/// to review closing the pane without authorizing a second launch.
+pub fn unreadable_retry_refusal() -> String {
     format!(
-        "Cagents can't check whether {} came from this terminal, {NOTHING_STARTED}. Retry works once {} {}. To stop waiting, use Close: it can close the pane and leave {} running.",
-        unreadable_list(processes),
-        words.subject,
-        words.exits,
-        words.object,
+        "Cagents couldn't confirm that this terminal's earlier processes have exited, {NOTHING_STARTED}. Use Close to review whether you can remove the pane and leave any remaining processes running."
     )
 }
 

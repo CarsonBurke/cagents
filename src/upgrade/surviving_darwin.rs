@@ -122,7 +122,7 @@ fn scan_pids(
     if !unreadable.is_empty()
         && let Some(birth) = lineage()
     {
-        unreadable.retain(|process| !process.outside_lineage(&birth, None));
+        unreadable.retain(|process| !process.outside_lineage(&birth, None, None));
     }
     if unreadable.is_empty() {
         Ok(None)

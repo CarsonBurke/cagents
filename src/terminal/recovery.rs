@@ -418,7 +418,7 @@ pub fn inspect(
         .map_err(|error| {
             tracing::warn!(%error, terminal = %session.id, "could not finish the process check for Retry");
             match error {
-                ScanError::Unreadable(processes) => unreadable_retry_refusal(&processes),
+                ScanError::Unreadable(_) => unreadable_retry_refusal(),
                 ScanError::Incomplete(_) => unfinished_check_refusal(),
             }
         })?

@@ -206,14 +206,26 @@ impl UnreadableProcess {
 
     /// Whether the lineage's records rule this process out of it. See
     /// [`crate::lineage_birth`] for why each fact does.
-    fn outside_lineage(&self, birth: &LineageBirth, namespace: Option<&str>) -> bool {
+    fn outside_lineage(
+        &self,
+        birth: &LineageBirth,
+        namespace: Option<&str>,
+        audit_session: Option<u32>,
+    ) -> bool {
         match birth {
             LineageBirth::Unborn => true,
             LineageBirth::Born {
                 since,
                 contained_in,
+                audit_sessions,
             } => {
                 self.start.is_some_and(|start| start < *since)
+                    || audit_sessions.as_ref().zip(audit_session).is_some_and(
+                        |(sessions, session)| {
+                            sessions.last().is_some_and(|&last| last != u32::MAX)
+                                && !sessions.contains(&session)
+                        },
+                    )
                     || (contained_in.is_some()
                         && contained_in.as_deref() == namespace
                         && self.cgroup.as_deref().is_some_and(|cgroup| {
@@ -742,7 +754,12 @@ impl ProcessTable {
 enum Inspected {
     Unrelated,
     Survivor(SurvivingProcess),
-    Unreadable(UnreadableProcess),
+    Unreadable {
+        process: UnreadableProcess,
+        /// Local to this scan. A leave-running decision needs process identity
+        /// only, so the device protocol does not carry the audit session.
+        audit_session: Option<u32>,
+    },
 }
 
 #[cfg(any(feature = "host", feature = "ui"))]
@@ -772,9 +789,12 @@ fn scan_for_survivor(
         match settle(|| scan.inspect(pid)) {
             Ok(Inspected::Unrelated) => {}
             Ok(Inspected::Survivor(survivor)) => return Ok(Some(survivor)),
-            Ok(Inspected::Unreadable(process)) => {
+            Ok(Inspected::Unreadable {
+                process,
+                audit_session,
+            }) => {
                 if !leave.iter().any(|left| left.same_process(&process)) {
-                    unreadable.push(process);
+                    unreadable.push((process, audit_session));
                 }
             }
             Err(error) => {
@@ -790,12 +810,16 @@ fn scan_for_survivor(
     if !unreadable.is_empty()
         && let Some(birth) = lineage()
     {
-        unreadable.retain(|process| !process.outside_lineage(&birth, namespace.as_deref()));
+        unreadable.retain(|(process, audit_session)| {
+            !process.outside_lineage(&birth, namespace.as_deref(), *audit_session)
+        });
     }
     if unreadable.is_empty() {
         Ok(None)
     } else {
-        Err(ScanError::Unreadable(unreadable))
+        Err(ScanError::Unreadable(
+            unreadable.into_iter().map(|(process, _)| process).collect(),
+        ))
     }
 }
 
@@ -1040,22 +1064,29 @@ impl<'a> Scan<'a> {
 
     fn inspect_unreadable(&self, pid: u32, path: &Path) -> Result<Inspected, String> {
         let start = self.table.starts.get(&pid).copied();
-        let observation =
-            if start.is_some() && (self.in_user_manager(pid) || self.in_unmarked_session(pid)) {
-                Inspected::Unrelated
-            } else {
-                Inspected::Unreadable(UnreadableProcess {
+        let mut observation = if start.is_some()
+            && (self.in_user_manager(pid) || self.in_unmarked_session(pid))
+        {
+            Inspected::Unrelated
+        } else {
+            let name = process_name(path);
+            let audit_session = start
+                .and_then(|start| self.ssh_login_audit_session(pid, path, name.as_deref(), start));
+            Inspected::Unreadable {
+                process: UnreadableProcess {
                     pid,
                     start,
                     boot: self.boot.clone(),
-                    name: process_name(path),
+                    name,
                     cgroup: start.and_then(|_| {
                         let listing = fs::read_to_string(path.join("cgroup")).ok()?;
                         crate::lineage_birth::unified_cgroup(&listing).map(str::to_owned)
                     }),
-                })
-            };
-        // Check after reading the session and cgroup. If the PID was recycled
+                },
+                audit_session,
+            }
+        };
+        // Check after reading the sessions and cgroup. If the PID was recycled
         // since the table snapshot, neither old consent nor those exclusions
         // can establish that this process is unrelated.
         let stat = match fs::read_to_string(path.join("stat")) {
@@ -1074,7 +1105,69 @@ impl<'a> Scan<'a> {
         if observed_start != start {
             return Err(format!("process identity changed during recovery ({pid})"));
         }
+        if let Inspected::Unreadable { audit_session, .. } = &mut observation
+            && audit_session.is_some()
+        {
+            for (field, snapshot) in [
+                (stat_field::PARENT, self.table.parents.get(&pid)),
+                (stat_field::SESSION, self.table.sessions.get(&pid)),
+            ] {
+                if fields
+                    .get(field)
+                    .and_then(|value| value.parse::<u32>().ok())
+                    != snapshot.copied()
+                {
+                    *audit_session = None;
+                }
+            }
+        }
         Ok(observation)
+    }
+
+    /// OpenSSH's post-authentication worker is a direct child in the root
+    /// monitor's POSIX and audit sessions. Login commands start their own
+    /// POSIX session, so a name alone cannot exempt work run through SSH.
+    fn ssh_login_audit_session(
+        &self,
+        pid: u32,
+        path: &Path,
+        name: Option<&str>,
+        start: u64,
+    ) -> Option<u32> {
+        use crate::lineage_birth::audit_session;
+
+        let ssh = |name: Option<&str>| matches!(name, Some("sshd" | "sshd-session"));
+        if !ssh(name) || crate::daemon::current_uid() == 0 {
+            return None;
+        }
+        let parent = *self.table.parents.get(&pid)?;
+        if parent <= 1 || parent == pid || self.table.sessions.get(&pid) != Some(&parent) {
+            return None;
+        }
+        let monitor = self.proc_root.join(parent.to_string());
+        let monitor_start = || {
+            let stat = fs::read_to_string(monitor.join("stat")).ok()?;
+            let fields = stat_fields(&stat)?;
+            let live = !matches!(*fields.get(stat_field::STATE)?, "Z" | "X");
+            let session = fields.get(stat_field::SESSION)?.parse::<u32>().ok()?;
+            (live && parent == session).then_some(())?;
+            fields.get(stat_field::START)?.parse::<u64>().ok()
+        };
+        let before = monitor_start()?;
+        if before > start || !ssh(process_name(&monitor).as_deref()) {
+            return None;
+        }
+        // The process directory's owner can be root for an undumpable
+        // process. The kernel's real, effective, saved and filesystem UIDs
+        // must all identify a root monitor.
+        let status = fs::read_to_string(monitor.join("status")).ok()?;
+        let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
+        if !uids.split_whitespace().eq(["0"; 4]) {
+            return None;
+        }
+        let session = audit_session(path)?;
+        (audit_session(&monitor) == Some(session) && monitor_start() == Some(before))
+            .then_some(session)
     }
 
     /// Whether `pid` sits in another process's POSIX session whose leader is
@@ -4321,10 +4414,10 @@ mod tests {
     /// A synthetic `/proc/<pid>/stat`. PIDs above `i32::MAX` keep the real
     /// user-manager session check, which asks the kernel, from matching one.
     #[cfg(any(feature = "host", feature = "ui"))]
-    fn process_stat(pid: u32, state: &str, session: u32, start: u64) -> String {
+    fn process_stat(pid: u32, state: &str, parent: u32, session: u32, start: u64) -> String {
         let mut fields = vec!["0".to_owned(); 20];
         fields[stat_field::STATE] = state.into();
-        fields[stat_field::PARENT] = "1".into();
+        fields[stat_field::PARENT] = parent.to_string();
         fields[stat_field::SESSION] = session.to_string();
         fields[stat_field::START] = start.to_string();
         format!("{pid} (process) {}", fields.join(" "))
@@ -4341,7 +4434,11 @@ mod tests {
             fs::remove_dir_all(&process).unwrap();
         }
         fs::create_dir_all(&process).unwrap();
-        fs::write(process.join("stat"), process_stat(pid, "S", session, start)).unwrap();
+        fs::write(
+            process.join("stat"),
+            process_stat(pid, "S", 1, session, start),
+        )
+        .unwrap();
         fs::write(process.join("comm"), format!("{name}\n")).unwrap();
         fs::write(process.join("cmdline"), format!("{name}\0")).unwrap();
         fs::write(process.join("environ"), b"PATH=/bin\0").unwrap();
@@ -4357,7 +4454,11 @@ mod tests {
     fn readable_process(root: &Path, pid: u32, state: &str, environment: &str, start: u64) {
         let process = root.join(pid.to_string());
         fs::create_dir_all(&process).unwrap();
-        fs::write(process.join("stat"), process_stat(pid, state, pid, start)).unwrap();
+        fs::write(
+            process.join("stat"),
+            process_stat(pid, state, 1, pid, start),
+        )
+        .unwrap();
         fs::write(process.join("comm"), "fish\n").unwrap();
         fs::write(process.join("cmdline"), b"fish\0").unwrap();
         fs::write(process.join("environ"), environment).unwrap();
@@ -4866,7 +4967,7 @@ mod tests {
         // An unfinished read is not narrowed to the unreadable processes it saw.
         let blank = directory.path().join((u32::MAX - 4).to_string());
         fs::create_dir(&blank).unwrap();
-        fs::write(blank.join("stat"), process_stat(u32::MAX - 4, "R", 1, 1)).unwrap();
+        fs::write(blank.join("stat"), process_stat(u32::MAX - 4, "R", 1, 1, 1)).unwrap();
         fs::write(blank.join("cmdline"), b"").unwrap();
         assert!(matches!(
             surviving_process(&source, u32::MAX, directory.path(), &[]),
@@ -4951,7 +5052,7 @@ mod tests {
         );
         assert!(matches!(
             scan.inspect(pid),
-            Ok(Inspected::Unreadable(process)) if process.start == Some(100)
+            Ok(Inspected::Unreadable { process, .. }) if process.start == Some(100)
         ));
 
         protected_process(root, pid, "ssh-agent", pid, 200);
@@ -5019,6 +5120,7 @@ mod tests {
             Some(LineageBirth::Born {
                 since,
                 contained_in: contained_in.map(str::to_owned),
+                audit_sessions: None,
             })
         };
         assert!(!ruled_out(None, Some("ns")), "no records to go by");
@@ -5062,6 +5164,96 @@ mod tests {
             "no cgroup to read"
         );
         assert!(ruled_out(born(101, Some("ns")), Some("ns")));
+    }
+
+    /// #7017: an unrelated SSH login can start after the terminal on a
+    /// system with no user manager. Its worker keeps the root monitor's
+    /// POSIX and audit sessions even when its environment is unreadable.
+    #[cfg(any(feature = "host", feature = "ui"))]
+    #[test]
+    fn an_unreadable_ssh_login_is_ruled_out_without_a_user_manager() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let source = checkpoint(root).terminals.remove(0).source;
+        let monitor = u32::MAX - 2;
+        let worker = u32::MAX - 1;
+        let monitor_path = root.join(monitor.to_string());
+        let worker_path = root.join(worker.to_string());
+        fs::create_dir(&monitor_path).unwrap();
+        fs::write(
+            monitor_path.join("stat"),
+            process_stat(monitor, "S", 1, monitor, 80),
+        )
+        .unwrap();
+        fs::write(monitor_path.join("comm"), "sshd-session\n").unwrap();
+        protected_process(root, worker, "sshd-session", monitor, 100);
+        let set_worker = |parent, session| {
+            fs::write(
+                worker_path.join("stat"),
+                process_stat(worker, "S", parent, session, 100),
+            )
+            .unwrap();
+        };
+        set_worker(monitor, monitor);
+        let root_status = "Uid:\t0\t0\t0\t0\n";
+        fs::write(monitor_path.join("status"), root_status).unwrap();
+        fs::write(monitor_path.join("sessionid"), "12").unwrap();
+        fs::write(worker_path.join("sessionid"), "12").unwrap();
+        let ruled_out = |audit_sessions: Option<&[u32]>| match scan_for_survivor(
+            SurvivorEvidence::new(&source),
+            &source,
+            u32::MAX,
+            root,
+            &[],
+            || {
+                Some(LineageBirth::Born {
+                    since: 50,
+                    contained_in: None,
+                    audit_sessions: audit_sessions
+                        .map(|sessions| sessions.iter().copied().collect()),
+                })
+            },
+            None,
+        ) {
+            Ok(None) => true,
+            Err(ScanError::Unreadable(processes)) if processes.len() == 1 => {
+                assert_eq!(processes[0].pid, worker);
+                false
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!(ruled_out(Some(&[3, 7])), "another SSH login");
+        assert!(
+            !ruled_out(Some(&[3, 12])),
+            "a login the lineage launched in"
+        );
+        assert!(!ruled_out(None), "a launch had no audit session");
+        assert!(!ruled_out(Some(&[])), "an empty audit record");
+        assert!(
+            !ruled_out(Some(&[3, u32::MAX])),
+            "an unknown recorded audit session"
+        );
+
+        set_worker(monitor, worker);
+        assert!(!ruled_out(Some(&[3])), "a command in its own POSIX session");
+        set_worker(1, monitor);
+        assert!(!ruled_out(Some(&[3])), "a reparented descendant");
+        set_worker(monitor, monitor);
+        fs::write(monitor_path.join("status"), "Uid:\t1000\t0\t0\t0\n").unwrap();
+        assert!(!ruled_out(Some(&[3])), "a parent with a non-root UID");
+        fs::write(monitor_path.join("status"), root_status).unwrap();
+        fs::write(worker_path.join("comm"), "ssh-agent\n").unwrap();
+        assert!(!ruled_out(Some(&[3])), "another process in that login");
+        fs::write(worker_path.join("comm"), "sshd-session\n").unwrap();
+        fs::write(worker_path.join("sessionid"), "13").unwrap();
+        assert!(
+            !ruled_out(Some(&[3])),
+            "a different audit session from the monitor"
+        );
+        fs::write(worker_path.join("sessionid"), u32::MAX.to_string()).unwrap();
+        assert!(!ruled_out(Some(&[3])), "no audit session");
+        fs::remove_file(worker_path.join("sessionid")).unwrap();
+        assert!(!ruled_out(Some(&[3])), "a kernel without audit sessions");
     }
 
     /// An `ssh-agent -D` started in another shell is in that shell's session.
@@ -5121,7 +5313,7 @@ mod tests {
         readable_process(directory.path(), leader, "S", other, 100);
         fs::write(
             directory.path().join(leader.to_string()).join("stat"),
-            process_stat(leader, "S", 1, 100),
+            process_stat(leader, "S", 1, 1, 100),
         )
         .unwrap();
         assert!(unreadable(directory.path()));

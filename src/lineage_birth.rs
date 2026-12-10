@@ -5,7 +5,7 @@
 //! terminal launch sets in its environment. A process that made itself
 //! undumpable (ssh-agent) or changed credentials (an SSH login's
 //! `sshd-session`) doesn't show its environment, so the scan can't read them.
-//! Two facts about the lineage can rule such a process out without them:
+//! The lineage records when and where its processes could have started.
 //!
 //! - A process started before the lineage's first launch on this boot can't
 //!   descend from it. Every launch records the time before its holder forks,
@@ -14,11 +14,20 @@
 //!   launched it. When that is inside the user manager's tree, nothing the
 //!   lineage starts can move out of it: the user can't write the root-owned
 //!   cgroups beside it, such as an SSH login's `session-N.scope`.
+//! - Every process the lineage starts inherits the kernel audit session
+//!   (`/proc/<pid>/sessionid`) of the daemon that launched it. Once a login
+//!   sets one, changing it requires `CAP_AUDIT_CONTROL`. This can distinguish
+//!   separate, root-managed SSH logins when `pam_loginuid` sets an audit
+//!   session, even without a systemd user manager. Every launch needs a
+//!   known session. Only the login's transport processes are eligible.
+//!   Services such as tmux can start a command in another audit session for
+//!   a terminal. Darwin and hosts without audit sessions retain the existing
+//!   proof.
 //!
 //! A launch is recorded under both lineages its processes are marked with,
 //! its own terminal and its recovery chain's origin, and a scan reads both.
 //!
-//! Both facts need every launch on this boot to be recorded. The first daemon
+//! These facts need every launch on this boot to be recorded. The first daemon
 //! of an instance on a boot opens an epoch before launching anything. A daemon
 //! that isn't the first, or that finds launches of this boot on record without
 //! an epoch (an older version, or one before the end of the last login), opens
@@ -44,6 +53,7 @@
 use crate::model::{BootId, TerminalId};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
@@ -59,7 +69,18 @@ pub(crate) enum LineageBirth {
         /// The cgroup namespace every launch was recorded in, when every launch
         /// was inside the user manager's tree. `None` when any wasn't.
         contained_in: Option<String>,
+        /// The audit session of every launch, when each had one.
+        audit_sessions: Option<BTreeSet<u32>>,
     },
+}
+
+fn combined_audit_sessions(
+    left: Option<BTreeSet<u32>>,
+    right: Option<BTreeSet<u32>>,
+) -> Option<BTreeSet<u32>> {
+    let mut sessions = left?;
+    sessions.extend(right?);
+    Some(sessions)
 }
 
 impl LineageBirth {
@@ -71,15 +92,18 @@ impl LineageBirth {
                 Self::Born {
                     since,
                     contained_in,
+                    audit_sessions,
                 },
                 Self::Born {
                     since: other_since,
                     contained_in: other_contained_in,
+                    audit_sessions: other_audit_sessions,
                 },
             ) => Self::Born {
                 since: since.min(other_since),
                 contained_in: contained_in
                     .filter(|namespace| other_contained_in.as_ref() == Some(namespace)),
+                audit_sessions: combined_audit_sessions(audit_sessions, other_audit_sessions),
             },
         }
     }
@@ -96,6 +120,10 @@ struct Record {
     since: u64,
     /// See [`LineageBirth::Born::contained_in`].
     contained_in: Option<String>,
+    /// See [`LineageBirth::Born::audit_sessions`]. A record from a version before it
+    /// has none, which vouches for no audit session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audit_sessions: Option<BTreeSet<u32>>,
 }
 
 /// The ledger of one instance, under its state directory.
@@ -193,6 +221,7 @@ impl Ledger {
                         boot: boot.clone(),
                         since: 0,
                         contained_in: None,
+                        audit_sessions: None,
                     };
                     self.write(&path, &record)?;
                 }
@@ -214,6 +243,7 @@ impl Ledger {
         lineages: &[TerminalId],
         since: u64,
         contained_in: Option<String>,
+        audit_sessions: Option<BTreeSet<u32>>,
     ) -> io::Result<()> {
         let _lock = self.lock()?;
         for &lineage in lineages {
@@ -225,11 +255,16 @@ impl Ledger {
                     contained_in: earlier
                         .contained_in
                         .filter(|earlier| contained_in.as_ref() == Some(earlier)),
+                    audit_sessions: combined_audit_sessions(
+                        earlier.audit_sessions,
+                        audit_sessions.clone(),
+                    ),
                 },
                 _ => Record {
                     boot: boot.clone(),
                     since,
                     contained_in: contained_in.clone(),
+                    audit_sessions: audit_sessions.clone(),
                 },
             };
             self.write(&path, &record)?;
@@ -263,6 +298,7 @@ impl Ledger {
             Some(record) if record.boot == *boot => LineageBirth::Born {
                 since: record.since,
                 contained_in: record.contained_in,
+                audit_sessions: record.audit_sessions,
             },
             _ => LineageBirth::Unborn,
         };
@@ -361,6 +397,19 @@ pub(crate) fn placement(cgroup: &str, uid: u32) -> Placement {
     }
 }
 
+/// The kernel audit session of the process at `process`, a `/proc` entry.
+/// `None` when no login set one, or the kernel keeps none. Darwin has no
+/// `/proc`.
+pub(crate) fn audit_session(process: &Path) -> Option<u32> {
+    fs::read_to_string(process.join("sessionid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        // The kernel's AUDIT_SID_UNSET, which a process can replace unprivileged.
+        .filter(|&session| session != u32::MAX)
+}
+
 /// Where a launch from this process is born, for [`Ledger::record_launch`].
 /// Always `None` on Darwin, which has no cgroups; see [`cgroup_namespace`].
 #[cfg(feature = "host")]
@@ -405,6 +454,7 @@ pub fn record_instance_launch(session: &crate::model::TerminalSession) -> Result
             &lineages(session),
             crate::process::clock::start_ticks_now()?,
             launch_containment(),
+            audit_session(Path::new("/proc/self")).map(|session| BTreeSet::from([session])),
         )
     })();
     let Err(error) = recorded else {
@@ -469,42 +519,44 @@ mod tests {
         assert_eq!(ledger.birth(&boot("b"), origin), None, "another boot");
 
         ledger
-            .record_launch(&boot("a"), &[origin], 50, Some("cgroup:[1]".into()))
+            .record_launch(&boot("a"), &[origin], 50, Some("cgroup:[1]".into()), None)
             .unwrap();
         ledger
-            .record_launch(&boot("a"), &[origin], 40, Some("cgroup:[1]".into()))
+            .record_launch(&boot("a"), &[origin], 40, Some("cgroup:[1]".into()), None)
             .unwrap();
         ledger
-            .record_launch(&boot("a"), &[origin], 60, Some("cgroup:[1]".into()))
+            .record_launch(&boot("a"), &[origin], 60, Some("cgroup:[1]".into()), None)
             .unwrap();
         assert_eq!(
             ledger.birth(&boot("a"), origin),
             Some(LineageBirth::Born {
                 since: 40,
-                contained_in: Some("cgroup:[1]".into())
+                contained_in: Some("cgroup:[1]".into()),
+                audit_sessions: None,
             })
         );
         // One launch outside the user manager, or seen through another
         // namespace, and the lineage is no longer contained.
         ledger
-            .record_launch(&boot("a"), &[origin], 70, None)
+            .record_launch(&boot("a"), &[origin], 70, None, None)
             .unwrap();
         ledger
-            .record_launch(&boot("a"), &[origin], 80, Some("cgroup:[1]".into()))
+            .record_launch(&boot("a"), &[origin], 80, Some("cgroup:[1]".into()), None)
             .unwrap();
         assert_eq!(
             ledger.birth(&boot("a"), origin),
             Some(LineageBirth::Born {
                 since: 40,
-                contained_in: None
+                contained_in: None,
+                audit_sessions: None,
             })
         );
         let other = TerminalId::new();
         ledger
-            .record_launch(&boot("a"), &[other], 90, Some("cgroup:[1]".into()))
+            .record_launch(&boot("a"), &[other], 90, Some("cgroup:[1]".into()), None)
             .unwrap();
         ledger
-            .record_launch(&boot("a"), &[other], 95, Some("cgroup:[2]".into()))
+            .record_launch(&boot("a"), &[other], 95, Some("cgroup:[2]".into()), None)
             .unwrap();
         assert!(matches!(
             ledger.birth(&boot("a"), other),
@@ -552,7 +604,7 @@ mod tests {
         let other = Ledger::at(directory.path().join("other"));
         other.open_epoch(&boot("a"), false).unwrap();
         other
-            .record_launch(&boot("a"), &[TerminalId::new()], 10, None)
+            .record_launch(&boot("a"), &[TerminalId::new()], 10, None, None)
             .unwrap();
         other.open_epoch(&boot("a"), true).unwrap();
         assert_eq!(other.birth(&boot("a"), TerminalId::new()), None);
@@ -630,11 +682,69 @@ mod tests {
         assert_eq!(unified_cgroup("1:name=systemd:/a\n"), None);
     }
 
+    /// #7017: a lineage keeps every audit session it was launched in, so a
+    /// daemon restarted from another login still vouches for both, and one
+    /// launch without a session, or a record from before sessions were kept,
+    /// vouches for none.
+    #[test]
+    fn a_lineage_records_the_audit_session_of_every_launch() {
+        let launch = |session| Some(BTreeSet::from([session]));
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(directory.path().join("lineages"));
+        ledger.open_epoch(&boot("a"), true).unwrap();
+        let sessions = |lineage| match ledger.birth(&boot("a"), lineage) {
+            Some(LineageBirth::Born { audit_sessions, .. }) => audit_sessions,
+            other => panic!("{other:?}"),
+        };
+        let origin = TerminalId::new();
+        ledger
+            .record_launch(&boot("a"), &[origin], 50, None, launch(7))
+            .unwrap();
+        ledger
+            .record_launch(&boot("a"), &[origin], 60, None, launch(9))
+            .unwrap();
+        assert_eq!(sessions(origin), Some(BTreeSet::from([7, 9])));
+        ledger
+            .record_launch(&boot("a"), &[origin], 70, None, None)
+            .unwrap();
+        ledger
+            .record_launch(&boot("a"), &[origin], 80, None, launch(7))
+            .unwrap();
+        assert_eq!(sessions(origin), None, "a launch without one");
+
+        let earlier = TerminalId::new();
+        fs::write(
+            directory.path().join("lineages").join(earlier.to_string()),
+            r#"{"boot":"a","since":5,"contained_in":null}"#,
+        )
+        .unwrap();
+        assert_eq!(sessions(earlier), None, "recorded by an older version");
+        ledger
+            .record_launch(&boot("a"), &[earlier], 90, None, launch(7))
+            .unwrap();
+        assert_eq!(sessions(earlier), None);
+
+        let born = |sessions: &[u32]| LineageBirth::Born {
+            since: 1,
+            contained_in: None,
+            audit_sessions: Some(sessions.iter().copied().collect()),
+        };
+        assert_eq!(born(&[7]).either(born(&[9])), born(&[7, 9]));
+        let without = LineageBirth::Born {
+            since: 1,
+            contained_in: None,
+            audit_sessions: None,
+        };
+        assert_eq!(born(&[7]).either(without.clone()), without);
+        assert_eq!(LineageBirth::Unborn.either(born(&[7])), born(&[7]));
+    }
+
     #[test]
     fn a_scan_covers_the_lineages_of_both_markers() {
         let born = |since, contained_in: Option<&str>| LineageBirth::Born {
             since,
             contained_in: contained_in.map(str::to_owned),
+            audit_sessions: None,
         };
         assert_eq!(
             LineageBirth::Unborn.either(LineageBirth::Unborn),
@@ -658,7 +768,7 @@ mod tests {
         ledger.open_epoch(&boot("a"), true).unwrap();
         let (id, origin) = (TerminalId::new(), TerminalId::new());
         ledger
-            .record_launch(&boot("a"), &[id, origin], 20, None)
+            .record_launch(&boot("a"), &[id, origin], 20, None, None)
             .unwrap();
         for lineage in [id, origin] {
             assert_eq!(ledger.birth(&boot("a"), lineage), Some(born(20, None)));
