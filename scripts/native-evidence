@@ -625,7 +625,10 @@ cmd_build() {
     # it holds for all three: on the build host, or with
     # CAGENTS_BUILD_REMOTE=local here. The hold is the checkout's, whose
     # builds alone can use it.
-    (cd -- "$checkout" && "$tool_root/scripts/cargo-gate" exec --hold "$self" --task "$task" \
+    # A shared build doesn't read the slot's incremental state, which the
+    # parallel frontend may have left wrong in a way rustc doesn't detect:
+    # other tasks run what it builds.
+    (cd -- "$checkout" && ${shared:+env CARGO_INCREMENTAL=0} "$tool_root/scripts/cargo-gate" exec --hold "$self" --task "$task" \
         __build "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane" 5>&-)
     if [ -n "$shared" ]; then
         # Keeping it is a courtesy to later tasks; this one is built either way.

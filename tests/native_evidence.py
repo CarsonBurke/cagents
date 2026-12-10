@@ -202,6 +202,7 @@ STUBS = {
         [ -z "${STUB_CARGO_FAILS:-}" ] || exit 101
         printf '%s %s\\n' "$CARGO_TARGET_DIR" "$CARGO_BUILD_JOBS" >> "$STUB_LOG/cargo-env"
         printf '%s\\n' "${CAGENTS_BUILD_SEED:-unset}" >> "$STUB_LOG/cargo-seed"
+        printf '%s\\n' "${CARGO_INCREMENTAL:-unset}" >> "$STUB_LOG/cargo-incremental"
         printf '%s\\n' "${CAGENTS_BUILD_REMOTE_LOOPBACK:-unset}" >> "$STUB_LOG/cargo-loopback"
         mkdir -p "$CARGO_TARGET_DIR/dev-runtime"
         for name in cagents cagentsd cagents-ui cagents-dictate cagents-browser; do
@@ -1104,6 +1105,8 @@ class Evidence(unittest.TestCase):
         result = self.run_tool("build", "before", str(checkout))
         self.assertIn("built before", result.stdout)
         self.assertIn("for other tasks", result.stdout)
+        # Other tasks run it, so it never starts from a slot's incremental state.
+        self.assertEqual(set((self.logs / "cargo-incremental").read_text().split()), {"0"})
         kept = self.main_builds / self.head(checkout)
         self.assertEqual((kept / "arguments").read_text(),
                          self.run_tool("__build-arguments", cwd=checkout).stdout)
@@ -1119,6 +1122,8 @@ class Evidence(unittest.TestCase):
     def test_only_a_clean_main_before_side_with_its_own_build_arguments_is_kept(self) -> None:
         # The after side is the change under review.
         self.run_tool("build", "after", str(self.shared_checkout("after")))
+        # It keeps the slot's incremental state.
+        self.assertEqual(set((self.logs / "cargo-incremental").read_text().split()), {"unset"})
         dirty = self.shared_checkout("dirty")
         (dirty / "edited").write_text("new")
         self.run_tool("build", "before", str(dirty))
