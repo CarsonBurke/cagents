@@ -881,19 +881,31 @@ is set, as for a lock used as a mutex). A build takes extra shares only when
 they complete what it needs. The incoming peak estimate plus the unspent
 reservations for other admitted builds must fit in `MemAvailable` less
 8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
-over 10 seconds) must be at most 1%. Both limits leave out reclaimable
+over 10 seconds) must be at most 1%. Pressure past that, or swap-in faster
+than 256 pages a second over 5 to 30 seconds, also holds extras off until
+neither has been seen for 3 minutes (`settling`), as does a swap-in reading
+older than 30 seconds, until a new one spans 5. Both memory limits leave out reclaimable
 cache: `MemAvailable` already counts it as available, and the slice's charge
 counts its inactive page cache only up to what the cache trimmer below
 keeps, 3 GiB, since the trimmer drops the rest as builds need it. So
 each admitted build is credited only with the memory reclaim cannot free,
-and the estimate measures the same: the maximum recent peak, for the same
-command kind and share count, of what reclaim could not free in a build's
-scope, swap included, sampled every quarter second, with 25% headroom and at
-least 2 GiB per share. The kernel's `memory.peak` would also count the page
+and the estimate measures the same: the 90th percentile of the recent peaks,
+for the same command kind, share count and warmth, of what reclaim could not
+free in a build's scope, swap included, sampled every quarter second, with
+25% headroom and at least 2 GiB per share. A build is warm when the gate
+judges its slot's output stale by less than a lockfile change would make it
+(`CAGENTS_BUILD_DISTANCE` under 1000): it recompiles a few crates rather than
+most of its graph, and peaks far lower than a cold one. Until six builds as
+warm as it are known, or where the gate cannot tell, the estimate is the
+largest recent peak of the command's builds of any warmth, with the same
+headroom. The kernel's `memory.peak` would also count the page
 cache a build's outputs fill, gigabytes for a compile of the `cagents` crate,
 which overstated builds' needs until no extra share could be admitted. Idle
 builds, combined doctests and commands with fewer than six recent
-observations reserve 4 GiB per share. The extra shares overcommit the
+observations reserve 4 GiB per share. Each admission on extra shares appends
+its cohort, forecast and the peak the build reached to
+`/run/user/UID/cagents-jobserver.extra-shares.jsonl`, newest 256 KiB, so a
+forecast that falls short shows. The extra shares overcommit the
 slice's `MemoryHigh`, below: where builds run in scopes, it throttles builds
 whose peaks coincide after all.
 
@@ -1474,6 +1486,8 @@ granted over the lease. `conditional_blockers` lists the limits encountered
 when extra shares were free and could have completed an admission. Several
 limits may apply to one lease. A lease can record both a blocker and a grant
 if its admission retries, and its wait time can also include the share queue.
+`forecast_bytes` and `peak_bytes` are the largest memory forecast and peak of
+the lease's builds.
 `probe_ms` covers a freshness probe
 when used. `build_ms` covers the admitted Cargo build and any matched helper.
 `run_ms` covers the subsequent Cargo test phase, including its freshness

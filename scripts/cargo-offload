@@ -2865,6 +2865,17 @@ elif command in ("run", "run-client"):
             file.write(text)
         os.chmod(os.path.join(tools, name + ".new"), 0o755)
         os.replace(os.path.join(tools, name + ".new"), os.path.join(tools, name))
+    # How stale the slot's output is for this command, for build-host's
+    # memory forecast: a warm build peaks far below a cold one.
+    environment.pop("CAGENTS_BUILD_DISTANCE", None)
+    try:
+        synced = synced_tree(base)
+        if synced is not None and isinstance(request.get("compiles"), str) and request["compiles"]:
+            environment["CAGENTS_BUILD_DISTANCE"] = str(tree_distance(
+                {group: entry[0] for group, entry in synced.items()}, synced,
+                built_record(base).get(request["compiles"])))
+    except Exception:
+        pass
     admission = ["--shares", str(request.get("shares") or 1)]
     if request.get("admission_seconds") is not None:
         admission += ["--wait-seconds", str(request["admission_seconds"])]

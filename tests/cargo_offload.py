@@ -2602,6 +2602,40 @@ class RemoteRun(unittest.TestCase):
                     agent.stdin.close()
                     self.assertFalse(crate.exists())
 
+    def test_build_host_learns_how_stale_the_slot_is_for_the_command(self):
+        with FixtureDirectory() as scope:
+            slot = Path(scope.name, "slot-0")
+            (slot / "src/target").mkdir(parents=True)
+            (slot / "owner").write_text("key\n")
+            os.utime(slot / "owner", (time.time() - 60,) * 2)
+            seen = Path(scope.name, "distance")
+            host = ("import os\n"
+                    f"open({str(seen)!r}, 'w').write(os.environ.get('CAGENTS_BUILD_DISTANCE', 'none'))\n")
+
+            def distance():
+                agent = self.agent(scope, "run", str(slot), ".", "true",
+                                   stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                # A value the caller's environment carries is never the slot's.
+                request = {"environment": {"CAGENTS_BUILD_DISTANCE": "7"},
+                           "tools": {"build-host": host}, "compiles": "check"}
+                agent.stdin.write(json.dumps(request).encode() + b"\n")
+                agent.stdin.flush()
+                self.assertEqual(agent.wait(timeout=HANG_GUARD), 0, agent.stderr.read().decode())
+                agent.stdin.close()
+                agent.stderr.close()
+                return seen.read_text()
+
+            # Sources no gate compared since the lease: unknown.
+            self.assertEqual(distance(), "none")
+            namespace = offload_agent()
+            namespace["write_record"](str(slot / namespace["SYNCED_TREE"]),
+                                      {"src:": ("abc", time.time() - 30)})
+            namespace["write_record"](str(slot / namespace["SYNCED_FILES"]), {})
+            # Known sources, never built for the command.
+            self.assertEqual(distance(), str(namespace["UNBUILT"]))
+            # Built since, from the same sources: warm.
+            self.assertEqual(distance(), "0")
+
     def test_what_cargo_says_of_the_workspace_is_kept_until_a_manifest_changes(self):
         with FixtureDirectory() as scope:
             slot = Path(scope.name, "slot-0")

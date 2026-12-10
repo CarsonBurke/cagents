@@ -128,7 +128,10 @@ class BuildHostFixture(unittest.TestCase):
             # The tests that lint give the toolchain they lint with.
             "CAGENTS_LINT_TESTS": "0",
             "CAGENTS_BUILD_LOCK": str(self.lock), "CAGENTS_BUILD_SLOTS": str(self.slots),
-            "CAGENTS_BUILD_SCOPE": "0", "FIXTURE_ROOT": str(self.root)}
+            "CAGENTS_BUILD_SCOPE": "0", "FIXTURE_ROOT": str(self.root),
+            # The host's records beside the jobserver, such as the memory
+            # kill switch's, stay the fixture's.
+            "CAGENTS_BUILD_JOBSERVER": str(self.root / "jobserver")}
         self.holders = []
         self.addCleanup(self.release_holders)
 
@@ -225,7 +228,8 @@ class Admission(BuildHostFixture):
         status, _, stderr = self.finish(build)
         self.assertEqual(status, 0, stderr)
         records = dict(json.loads(line) for line in journal.read_text().splitlines())
-        self.assertEqual(set(records), {"share_wait_ms", "build_ms", "run_started_ns", "conditional_shares"})
+        self.assertEqual(set(records), {"share_wait_ms", "build_ms", "run_started_ns", "conditional_shares",
+                                        "forecast_bytes"})
         self.assertEqual(records["conditional_shares"], 0)
         self.assertGreaterEqual(records["share_wait_ms"], 0)
 
@@ -525,7 +529,14 @@ class ExtraShares(BuildHostFixture):
         super().setUp()
         self.proc = self.root / "proc"
         (self.proc / "pressure").mkdir(parents=True)
-        self.env |= {"CAGENTS_BUILD_EXTRA_SHARES": "2", "CAGENTS_BUILD_PROC": str(self.proc)}
+        self.env |= {"CAGENTS_BUILD_EXTRA_SHARES": "2", "CAGENTS_BUILD_PROC": str(self.proc),
+                     "CAGENTS_BUILD_SETTLE_SECONDS": "1"}
+        # Builds this process admits keep their records in the fixture too.
+        patch = unittest.mock.patch.dict(os.environ, {
+            "CAGENTS_BUILD_JOBSERVER": self.env["CAGENTS_BUILD_JOBSERVER"],
+            "CAGENTS_BUILD_SETTLE_SECONDS": "1"})
+        patch.start()
+        self.addCleanup(patch.stop)
         self.memory(available=64 * self.GiB)
         # The host's own shares are another build's.
         for index in range(self.slots):
@@ -665,6 +676,100 @@ class ExtraShares(BuildHostFixture):
             with unittest.mock.patch.object(build_host.time, "time", return_value=time.time() + 86401):
                 self.assertIsNone(build_host.estimated_peak("test-2", 2))
 
+    def test_the_forecast_is_a_high_quantile_of_builds_as_warm(self):
+        with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_SCOPE": "1"}):
+            # Until warm builds are known, the command's largest peak decides.
+            for size in (3, 4, 3, 4, 3, 9):
+                build_host.peak_history("clippy-1", size * self.GiB)
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "warm"), 11.25 * self.GiB)
+            for size in [4] * 15 + [10]:
+                build_host.peak_history("clippy-1-warm", size * self.GiB)
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "warm"), 5 * self.GiB)
+            build_host.peak_history("clippy-1-warm", 10 * self.GiB)
+            # Two in sixteen is past the quantile.
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "warm"), 12.5 * self.GiB)
+            # Cold builds and those of unknown warmth keep the conservative forecast.
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 11.25 * self.GiB)
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1), 11.25 * self.GiB)
+
+    def test_warmth_is_the_gates_judgment_of_the_slot(self):
+        for distance, expected in (("20", "warm"), ("999", "warm"), ("1000", "cold"),
+                                   ("1500", "cold"), ("", None), ("unknown", None)):
+            with self.subTest(distance=distance), \
+                    unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_DISTANCE": distance}):
+                self.assertEqual(build_host.warmth(), expected)
+
+    def test_swap_in_holds_extras_off_until_the_host_settles(self):
+        vmstat = self.proc / "vmstat"
+        now = [1000.0]
+        def at(seconds, swapped, pressed=False):
+            now[0] = seconds
+            self.write(vmstat, f"pgpgin 1\npswpin {swapped}\npswpout 3\n")
+            return build_host.unsettled(str(self.proc), pressed)
+        with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_SETTLE_SECONDS": "180"}), \
+                unittest.mock.patch.object(build_host.time, "monotonic", lambda: now[0]):
+            # No rate yet: extras wait for a window.
+            self.assertTrue(at(1000, 5000))
+            self.assertTrue(at(1003, 5000))
+            # Background swap-in, a few pages a second, is calm.
+            self.assertFalse(at(1010, 5040))
+            # Fast swap-in over less than the window is not yet judged.
+            self.assertFalse(at(1012, 9000))
+            self.assertTrue(at(1016, 9000))
+            self.assertTrue(at(1030, 9000))
+            self.assertTrue(at(1050, 9010))
+            # Checks far apart start afresh, but a trip still holds.
+            self.assertTrue(at(1195, 9010))
+            self.assertFalse(at(1201, 9010))
+            # Pressure trips it too, and it settles the same way.
+            self.assertTrue(at(1205, 9010, pressed=True))
+            self.assertTrue(at(1385, 9010))
+            self.assertFalse(at(1390, 9010))
+            # A reading from long ago would average a burst away: start afresh.
+            self.assertTrue(at(2000, 9010 + 256 * 600))
+            self.assertFalse(at(2006, 9010 + 256 * 600))
+            self.assertTrue(at(2012, 9010 + 256 * 700))
+            with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}), \
+                    unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB):
+                self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), {"settling"})
+                at(2200, 9010 + 256 * 700)
+                at(2206, 9010 + 256 * 700)
+                self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), set())
+            # A trip from a clock that went back, or an unreadable record, is not trusted.
+            record = Path(self.env["CAGENTS_BUILD_JOBSERVER"] + ".memory-calm.json")
+            record.write_text("[1, 2]")
+            self.assertTrue(at(2220, 1))
+            self.assertFalse(at(2226, 1))
+
+    def test_a_trip_holds_even_when_it_cannot_be_kept(self):
+        vmstat = self.proc / "vmstat"
+        self.write(vmstat, "pswpin 1\n")
+        with unittest.mock.patch.object(build_host.tempfile, "NamedTemporaryFile",
+                                        side_effect=OSError("read-only")):
+            self.assertTrue(build_host.unsettled(str(self.proc), True))
+
+    def test_without_a_swap_reading_pressure_alone_decides(self):
+        self.assertFalse(build_host.unsettled(str(self.proc), False))
+        self.assertTrue(build_host.unsettled(str(self.proc), True))
+
+    def test_an_extra_admission_is_logged_with_its_forecast(self):
+        self.memory(available=(2 * 4 + 8) * self.GiB)
+        build = self.held_build("logged", 2)
+        self.wait_for(lambda: self.started("logged"), "the build on extra shares")
+        self.assertEqual(self.finish(build, "logged")[0], 0)
+        log = Path(self.env["CAGENTS_BUILD_JOBSERVER"] + ".extra-shares.jsonl")
+        [entry] = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual((entry["shares"], entry["extra"], entry["forecast"]), (2, 2, 8 * self.GiB))
+
+    def test_the_extra_admission_log_keeps_its_newest_lines(self):
+        with unittest.mock.patch.object(build_host, "EXTRA_LOG_BYTES", 1000):
+            for index in range(100):
+                build_host.log_extra_admission({"index": index})
+        log = Path(self.env["CAGENTS_BUILD_JOBSERVER"] + ".extra-shares.jsonl")
+        indices = [json.loads(line)["index"] for line in log.read_text().splitlines()]
+        self.assertLessEqual(len(log.read_bytes()), 1000)
+        self.assertEqual(indices, list(range(indices[0], 100)))
+
     def test_a_build_waits_under_memory_pressure_and_starts_once_it_eases(self):
         self.memory(pressure=5.0)
         build = self.held_build("pressed", 1)
@@ -740,7 +845,8 @@ class ExtraShares(BuildHostFixture):
                 with build.admitted(queue_up=False):
                     self.fail("admitted without the memory for an extra share")
             self.assertFalse(self.is_locked(self.share(2)))
-            self.assertEqual(records, [("conditional_shares", 0), ("conditional_blocker", "host_memory")])
+            self.assertEqual(records, [("forecast_bytes", 4 * self.GiB), ("conditional_shares", 0),
+                                       ("conditional_blocker", "host_memory")])
             records.clear()
             self.memory(available=(4 + 8) * self.GiB)
             with build.admitted(queue_up=False):
