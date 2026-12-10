@@ -22,7 +22,7 @@ passed through untouched, with nothing filtered.
 The workspace is the one Cargo uses from the current directory, so a
 checkout other than this script's is judged by its own members. --gate runs
 that checkout's scripts/cargo-gate in place of this one's, as
-native-evidence does to build a side as the side's own runner would.
+native-evidence-remote does to build a checkout here as its own runner would.
 
 Environment:
   CAGENTS_VENDORED_WARNINGS=1  Show the vendored crates' warnings too

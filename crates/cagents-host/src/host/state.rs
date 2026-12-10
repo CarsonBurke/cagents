@@ -387,7 +387,7 @@ pub(crate) struct HostState {
     /// it runs the hook cagents installs for it. Lost with the daemon; the
     /// provider's next hook call shows it again.
     pub(super) terminal_hooks:
-        BTreeMap<TerminalId, crate::model::agent_recovery::AgentProcessIdentity>,
+        BTreeMap<TerminalId, super::agent_execution::mailbox::TerminalHookProof>,
     pub(super) execution_startups: BTreeMap<
         crate::model::AgentId,
         (

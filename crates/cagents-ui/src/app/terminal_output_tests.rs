@@ -422,10 +422,10 @@ fn semantic_terminal_changes_invalidate_but_identical_reports_do_not() {
             hint: Some("resume-output".into()),
         },
         WireTerminalEvent::AgentActivityChanged {
-            activity: Some(crate::agent::Activity {
-                provider: crate::agent::Provider::Claude,
-                state: crate::agent::ActivityState::Working,
-            }),
+            activity: Some(crate::agent::Activity::new(
+                crate::agent::Provider::Claude,
+                crate::agent::ActivityState::Working,
+            )),
         },
     ];
     for event in events {
@@ -924,10 +924,7 @@ fn indexed_owners_preserve_duplicate_rows_folder_precedence_and_explicit_filing(
         ),
     ];
     let folder = app.sidebar_model.projects[0].folder_key().unwrap();
-    let working = Activity {
-        provider: Provider::Claude,
-        state: ActivityState::Working,
-    };
+    let working = Activity::new(Provider::Claude, ActivityState::Working);
     app.sidebar_state.set_card_activity(card, working);
     app.sidebar_state.observe_card_update(card);
     drop(app.resize_main_window(1200.0, 800.0));
@@ -1452,10 +1449,7 @@ fn unchanged_agent_output_reuses_ownership_and_topology_rebinds_attention() {
     // Output from a background window remains unread; no focus or navigation
     // action is needed to exercise its real sidebar ownership.
     app.refresh_ui.focused = false;
-    let working = Activity {
-        provider: Provider::Claude,
-        state: ActivityState::Working,
-    };
+    let working = Activity::new(Provider::Claude, ActivityState::Working);
     apply(
         &mut app,
         card,
@@ -1933,10 +1927,7 @@ fn local_relaunch_retires_old_unread_without_acknowledging_it_or_same_session_re
         };
         let old_journal = journal(notice, original.id);
         drop(app.update_notifications(notification_ui::Action::Snapshot(old_journal.clone())));
-        let waiting = Activity {
-            provider: Provider::Claude,
-            state: ActivityState::Waiting,
-        };
+        let waiting = Activity::new(Provider::Claude, ActivityState::Waiting);
         apply(
             &mut app,
             card,
@@ -2275,10 +2266,7 @@ fn passive_folder_loads_rebind_cached_attention_without_navigation_or_losing_exp
                 .card_scopes
                 .insert(card, parent.clone());
         }
-        let working = Activity {
-            provider: Provider::Omp,
-            state: ActivityState::Working,
-        };
+        let working = Activity::new(Provider::Omp, ActivityState::Working);
         apply(
             &mut app,
             card,

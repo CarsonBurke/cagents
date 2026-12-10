@@ -497,6 +497,8 @@ enum NoticeKey {
     /// Saving this copy of a device file, open in this computer's app, back
     /// to the device.
     DeviceCopy(uuid::Uuid),
+    /// Watching this copy for new edits to save back to the device.
+    DeviceCopyWatch(uuid::Uuid),
     /// Opening the image the app stores itself with this digest, read
     /// from the device, in another app.
     StoredImageOpen(String),
@@ -3841,10 +3843,13 @@ fn changes_attention_scope(message: &Message) -> bool {
 }
 
 /// Timers that exist only to repaint elapsed time or a progress animation.
-/// Their handlers change nothing a workspace projection reads.
+/// Their handlers change nothing a workspace projection reads, except that
+/// a loop mark that came due projects the channel rows itself.
 fn repaint_tick(message: &Message) -> bool {
     match message {
-        Message::ChatUi(chat_ui::Action::Tick | chat_ui::Action::RelabelTimes) => true,
+        Message::ChatUi(
+            chat_ui::Action::Tick | chat_ui::Action::RelabelTimes | chat_ui::Action::SchedulesDue,
+        ) => true,
         #[cfg(feature = "integrated-browser")]
         Message::BrowserProgressTick => true,
         _ => false,
@@ -4220,6 +4225,7 @@ pub enum Message {
     TerminalDropped {
         card: CardId,
         payload: crate::file_drop::Payload,
+        input: cagents_terminal_client::PendingInput,
     },
     OpenRepository,
     RepositorySelected(Result<PathBuf, String>),
@@ -13134,6 +13140,7 @@ impl Cagents {
             Some(CardRuntime::Terminal(handle)) => {
                 let terminal = handle.terminal_id();
                 let find = self.terminal_find.get(&id).filter(|find| find.open);
+                let drop_target = handle.clone();
                 let terminal = crate::file_drop::target(
                     TerminalWidget::new(handle.clone())
                         .review_boundary(
@@ -13252,7 +13259,19 @@ impl Cagents {
                     self.ended_terminal(id).is_none()
                         && !self.terminal_close_pending(id)
                         && !self.pane_content_inputs_blocked(id),
-                    move |payload| Message::TerminalDropped { card: id, payload },
+                    // The terminal widget sends keys directly, possibly before
+                    // the app handles the messages from this event batch.
+                    move |payload| match drop_target.reserve_input() {
+                        Ok(input) => Message::TerminalDropped {
+                            card: id,
+                            payload,
+                            input,
+                        },
+                        Err(error) => Message::TerminalError {
+                            card: id,
+                            message: error.to_string(),
+                        },
+                    },
                 );
                 let terminal = crate::ui_controls::popover_menu(
                     terminal,
@@ -13779,6 +13798,21 @@ impl Cagents {
             // Under the final screen, where the reader's eye already is when
             // the output stops: the last lines it printed stay in view.
             rows.push(self.ended_terminal_footer(id, session, pane_offers_actions));
+        } else if !closing_terminal
+            && let Some(CardRuntime::Terminal(handle)) = self.cards.get(&id)
+            && let Some(at) = handle
+                .agent_activity()
+                .and_then(|activity| activity.last_scheduled_at)
+        {
+            let when = jiff::Timestamp::from_millisecond(at as i64)
+                .map(|when| when.to_zoned(jiff::tz::TimeZone::system()))
+                .map(|when| when.strftime("%b %-d, %H:%M").to_string())
+                .unwrap_or_else(|_| crate::chat::clock_label(at));
+            rows.push(
+                widget::container(design::caption(format!("Last scheduled run at {when}")))
+                    .padding([space::XXS, space::S])
+                    .into(),
+            );
         }
         let surface: Element<'a, Message> =
             widget::container(widget::column::with_children(rows).height(Length::Fill))
@@ -18299,10 +18333,8 @@ impl Application for Cagents {
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
-            sidebar_model: SidebarModel {
-                device: crate::device::selected().map(|device| device.name.clone()),
-                ..SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
-            },
+            sidebar_model: SidebarModel::ready(SidebarMode::Expanded, sidebar_projects)
+                .on_device(crate::device::selected().map(|device| device.name.clone())),
             sidebar_state: SidebarState::default(),
             project_ui,
             worktree_protections: Default::default(),
@@ -19341,11 +19373,7 @@ impl Cagents {
             _ => None,
         };
         let sending = match &message {
-            Message::ChatUi(
-                chat_ui::Action::Submit(target, _)
-                | chat_ui::Action::SubmitControl(target, _)
-                | chat_ui::Action::SubmitDraftWithPermission(target, ..),
-            ) => Some(*target),
+            Message::ChatUi(action) => action.submission_target(),
             _ => None,
         };
         // A popup's surface closing is a completion too: held, the popup
@@ -19365,6 +19393,7 @@ impl Cagents {
             if let Some(target) = sending {
                 let _ = self.decline_send(
                     target,
+                    chat_ui::SendRefusal::UpdatePrepared,
                     "An update is being prepared. Your message is kept; send it again afterwards.",
                 );
             } else if let Some(card) = closing {
@@ -19412,7 +19441,8 @@ impl Cagents {
             if let Some(target) = sending {
                 let _ = self.decline_send(
                     target,
-                    "Close or answer the open dialog first, then send again.",
+                    chat_ui::SendRefusal::DialogOpen,
+                    chat_ui::DIALOG_OPEN_REFUSAL,
                 );
             } else if let Some(card) = closing {
                 let me = self.pane_name(card);
@@ -19698,41 +19728,8 @@ impl Cagents {
                 self.status = Some(TransientNotice::error(message));
                 Task::none()
             }
-            Message::TerminalDropped { card, payload } => {
-                let Some(CardRuntime::Terminal(handle)) = self.cards.get(&card) else {
-                    return Task::none();
-                };
-                if self.ended_terminal(card).is_some()
-                    || self.terminal_close_pending(card)
-                {
-                    return Task::none();
-                }
-                // A device's shell can't open this computer's files, so they
-                // are sent there and pasted by the paths of their copies.
-                let dropped = payload.decode();
-                if crate::device::is_remote()
-                    && let crate::file_drop::Dropped::Items(items) = &dropped
-                    && items
-                        .iter()
-                        .any(|item| matches!(item, crate::file_drop::Item::File(_)))
-                {
-                    return Task::batch([
-                        self.transfer_drop_to_device(card, dropped),
-                        cosmic::task::message(Message::FocusCard(card)),
-                    ]);
-                }
-                let insertion = dropped.insertion(crate::file_drop::Spelling::Shell);
-                if !insertion.text.is_empty()
-                    && let Err(error) =
-                        handle.paste(insertion.text.as_str(), crate::terminal::PasteOrigin::Drop)
-                {
-                    self.status = Some(TransientNotice::error(error.to_string()));
-                } else if let Some(refusal) = insertion.refusal() {
-                    self.status = Some(TransientNotice::warning(refusal));
-                }
-                // A drop is aimed the way a click is, so typing carries on in
-                // the pane the drop landed in.
-                cosmic::task::message(Message::FocusCard(card))
+            Message::TerminalDropped { card, payload, input } => {
+                self.handle_terminal_drop(card, payload, input)
             }
             #[cfg(feature = "integrated-browser")]
             Message::BrowserError { card, message } => {

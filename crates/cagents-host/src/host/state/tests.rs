@@ -3509,10 +3509,10 @@ fn the_phone_hears_a_terminal_agent_renamed_by_its_title_but_not_each_spinner_fr
     record_event(
         &weak,
         id,
-        TerminalEvent::AgentActivityChanged(Some(crate::agent::Activity {
-            provider: crate::agent::Provider::Claude,
-            state: crate::agent::ActivityState::Working,
-        })),
+        TerminalEvent::AgentActivityChanged(Some(crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Working,
+        ))),
     );
     assert!(told());
     assert!(!title("✳ Claude Code"), "the default title names nothing");

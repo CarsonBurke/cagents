@@ -523,6 +523,12 @@ impl Cagents {
                 }
                 self.repository_load_task(repository, Some(project_id), false)
             }
+            SidebarAction::RetryUnavailableProject(repository) => {
+                self.retry_shared_checkout(&repository)
+            }
+            SidebarAction::RemoveUnavailableProject(repository) => {
+                self.ask_unavailable_project_removal(&repository, None)
+            }
             SidebarAction::CreatePullRequest {
                 project_id,
                 worktree,

@@ -324,6 +324,16 @@ pub(in crate::app) fn published_events(
     after_views: Vec<View>,
     model: WorkspaceModel,
 ) -> Vec<ModelUpdate> {
+    published_events_with_conflict(request, receipt, after_views, model, None)
+}
+
+pub(in crate::app) fn published_events_with_conflict(
+    request: ModelRequest,
+    receipt: EditReceipt,
+    after_views: Vec<View>,
+    model: WorkspaceModel,
+    conflict: Option<(View, u64)>,
+) -> Vec<ModelUpdate> {
     let identity = receipt.identity;
     let guarded = match (request.edit.clone(), request.reopen.as_deref()) {
         (
@@ -341,14 +351,13 @@ pub(in crate::app) fn published_events(
         }),
         _ => None,
     };
-    let ordinary = ClientRequest::ApplyWorkspaceEdit {
+    let mut ordinary = ClientRequest::ApplyWorkspaceEdit {
         edit: request.edit.clone(),
     };
     let capabilities = guarded.as_ref().map_or(Capabilities::default(), |_| {
         Capabilities::only(Capability::ReopenObservedProject)
     });
     let (mut client, server) = publisher_connection_with(capabilities, move |peer, proof| {
-        let sequence = receipt.sequence;
         if let Some(expected) = guarded {
             let (id, request) = read_observed_project_reopen(peer, proof);
             assert_eq!(request, expected);
@@ -364,8 +373,34 @@ pub(in crate::app) fn published_events(
             .unwrap();
             write_frame(peer, &response.wire()).unwrap();
         } else {
-            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            let mut request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
             assert_eq!(request.request, ordinary);
+            if let Some((view, sequence)) = conflict {
+                let ClientRequest::ApplyWorkspaceEdit {
+                    edit:
+                        ModelEdit::ChangeView {
+                            expected_revision, ..
+                        },
+                } = &mut ordinary
+                else {
+                    panic!("only a scoped write can conflict");
+                };
+                assert_ne!(*expected_revision, view.revision);
+                *expected_revision = view.revision;
+                publisher_reply(
+                    peer,
+                    proof,
+                    request.request_id,
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::ViewConflict,
+                        "view revision changed",
+                        true,
+                    )),
+                );
+                reply_to_view_read(peer, proof, view, sequence);
+                request = read_frame(peer).unwrap().unwrap();
+                assert_eq!(request.request, ordinary);
+            }
             publisher_reply(
                 peer,
                 proof,
@@ -376,7 +411,7 @@ pub(in crate::app) fn published_events(
             );
         }
         for view in after_views {
-            reply_to_view_read(peer, proof, view, sequence);
+            reply_to_view_read(peer, proof, view, model.sequence);
         }
         if let Some(read) = read_frame::<ClientEnvelope>(peer).unwrap() {
             assert_eq!(read.request, ClientRequest::ReadWorkspaceModel);

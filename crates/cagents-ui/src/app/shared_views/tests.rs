@@ -826,6 +826,143 @@ fn peer_move_retries_keep_two_queued_renames_in_order() {
 }
 
 #[test]
+fn peer_move_retry_uses_only_absence_at_the_empty_receipts_sequence() {
+    use super::super::chrome_ui::Action;
+
+    for exact in [true, false] {
+        let (mut app, source, destination, pane) = channel_move_fixture();
+        let (tx, rx) = test_model_channel();
+        app.workspace_model_tx = tx;
+        let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+        let mut model = app.workspace_model.clone();
+        let title = "Rename entered before the peer moved the pane";
+        drop(app.update(Message::FocusCard(pane.id)));
+        drop(app.update(Message::ChromeUi(Action::Rename(pane.id))));
+        drop(app.update(Message::ChromeUi(Action::RenameChanged(title.into()))));
+        drop(app.update(Message::ChromeUi(Action::RenameSubmit)));
+        let original = rx.try_recv_request().unwrap();
+        views::transfer(&mut model.views, &scopes[0], pane.id, &scopes[1], None).unwrap();
+        advance_views(&mut model, &scopes);
+        let source_view = view_in(&model, &scopes[0]).unwrap().clone();
+        let absence_sequence = model.sequence;
+        if !exact {
+            model.channels[0].title = "Unrelated edit before the receipt".into();
+            model.sequence += 1;
+        }
+        let receipt = EditReceipt {
+            identity: model.identity,
+            sequence: model.sequence,
+            effects: EditEffects::default(),
+        };
+        model.channels[0].title = "Unrelated edit after the receipt".into();
+        model.sequence += 1;
+        let events = test_server::published_events_with_conflict(
+            original,
+            receipt,
+            vec![source_view.clone()],
+            model.clone(),
+            Some((source_view, absence_sequence)),
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|event| matches!(event, ModelUpdate::MovedPresentationNoop { .. })),
+            exact,
+        );
+        for event in events {
+            drop(app.update(Message::WorkspaceModelObserved(event)));
+        }
+        if exact {
+            let retry = rx.try_recv_request().unwrap();
+            drop(
+                app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
+                    &mut model, retry,
+                ))),
+            );
+            let committed = &view_in(&model, &scopes[1]).unwrap().panes[0];
+            assert_eq!(committed.user_title.as_deref(), Some(title));
+            assert_moving_metadata(&app, committed);
+        }
+        assert!(app.shared_views.pending.is_empty());
+        assert!(rx.try_recv_request().is_err());
+    }
+}
+
+#[test]
+fn refused_peer_move_retry_retires_only_its_own_presentation() {
+    use super::super::chrome_ui::Action;
+
+    let (mut app, source, destination, pane) = channel_move_fixture();
+    let (tx, rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let scopes = [Scope::Channel(source), Scope::Channel(destination)];
+    let mut model = app.workspace_model.clone();
+    drop(app.update(Message::FocusCard(pane.id)));
+    drop(app.update(Message::ChromeUi(Action::Rename(pane.id))));
+    drop(app.update(Message::ChromeUi(Action::RenameChanged(
+        "Refused rename".into(),
+    ))));
+    drop(app.update(Message::ChromeUi(Action::RenameSubmit)));
+    app.workspace.resize_viewport(1000.0);
+    drop(app.update(Message::CyclePaneWidth));
+    let wanted = app.local_view_panes(&scopes[0]).pop().unwrap();
+    let originals = [
+        rx.try_recv_request().unwrap(),
+        rx.try_recv_request().unwrap(),
+    ];
+    views::transfer(&mut model.views, &scopes[0], pane.id, &scopes[1], None).unwrap();
+    advance_views(&mut model, &scopes);
+    let [rename, resize] = originals.map(|original| {
+        for event in test_server::published_events(
+            original,
+            EditReceipt {
+                identity: model.identity,
+                sequence: model.sequence,
+                effects: EditEffects::default(),
+            },
+            vec![view_in(&model, &scopes[0]).unwrap().clone()],
+            model.clone(),
+        ) {
+            drop(app.update(Message::WorkspaceModelObserved(event)));
+        }
+        rx.try_recv_request().unwrap()
+    });
+    let operation = |request: &ModelRequest| match &request.edit {
+        ModelEdit::ChangeView { operation, .. } => *operation,
+        _ => panic!("expected a presentation retry"),
+    };
+    let refused = operation(&rename);
+    let later = operation(&resize);
+    assert_eq!(app.shared_views.peer_presentation.len(), 2);
+    drop(
+        app.update(Message::WorkspaceModelObserved(ModelUpdate::ViewRefused {
+            scope: scopes[1].clone(),
+            operation: refused,
+            error: "fixture refusal".into(),
+        })),
+    );
+    assert!(!app.shared_views.peer_presentation.contains_key(&refused));
+    assert!(matches!(
+        app.shared_views.peer_presentation.get(&later),
+        Some(PeerPresentation::Retargeted)
+    ));
+    assert_eq!(app.shared_views.pending.len(), 1);
+    drop(
+        app.update(Message::WorkspaceModelObserved(commit_fixture_view_edit(
+            &mut model, resize,
+        ))),
+    );
+    let committed = &view_in(&model, &scopes[1]).unwrap().panes[0];
+    assert_eq!(committed.user_title, pane.user_title);
+    assert_ne!(pane.width_fraction, wanted.width_fraction);
+    assert_eq!(committed.width_fraction, wanted.width_fraction);
+    assert_moving_metadata(&app, committed);
+    assert!(app.shared_views.peer_presentation.is_empty());
+    assert!(app.shared_views.pending.is_empty());
+    assert!(rx.try_recv_request().is_err());
+}
+
+#[test]
 fn a_delayed_success_cannot_replay_over_a_peers_newer_destination_title() {
     use super::super::chrome_ui::Action;
 
@@ -7742,10 +7879,10 @@ fn attention_passive_shared_removal_forgets_closed_unread_without_retaining_a_gh
         closed,
         project,
         worktree,
-        crate::agent::Activity {
-            provider: crate::agent::Provider::Codex,
-            state: crate::agent::ActivityState::Waiting,
-        },
+        crate::agent::Activity::new(
+            crate::agent::Provider::Codex,
+            crate::agent::ActivityState::Waiting,
+        ),
     );
     app.shared_views.pending.clear();
     let mut view = View::empty(channel);
@@ -7859,10 +7996,7 @@ fn same_card_session_replacement_retires_old_attention_without_reading_its_notic
         }],
     };
     drop(app.update_notifications(notification_ui::Action::Snapshot(snapshot.clone())));
-    let waiting = Activity {
-        provider: Provider::Codex,
-        state: ActivityState::Waiting,
-    };
+    let waiting = Activity::new(Provider::Codex, ActivityState::Waiting);
     app.observe_agent_activity_for_card(original.id, Some(waiting));
     app.observe_agent_update_for_card(unrelated.id);
     assert_eq!(app.sidebar_state.card_activity(original.id), Some(waiting));

@@ -25,6 +25,8 @@ pub mod readable;
 mod request_answer;
 mod request_summary;
 pub mod schedule;
+#[cfg(any(test, feature = "ui", feature = "host", feature = "test-support"))]
+pub(crate) mod shell;
 pub use request_answer::{AnswerError, PlainAnswer, QUICK_CHOICES, QUICK_LABEL_CHARS, QuickAnswer};
 pub use request_summary::{
     ApprovalLine, ApprovalTarget, CLAUDE_QUESTION_WAITING, CODEX_OPTIONAL_QUESTION,
@@ -2730,7 +2732,7 @@ pub struct Snapshot {
     )]
     pub history: HistoryExtent,
     /// What the provider will run in this conversation by itself; see
-    /// [`schedule`]. It lasts as long as the provider process.
+    /// [`schedule`]. The schedule describes work for the running provider.
     #[serde(default, skip_serializing_if = "crate::terminal_ipc::before_schedules")]
     pub schedule: Schedule,
     /// The provider stopped after an idle retirement. The conversation can

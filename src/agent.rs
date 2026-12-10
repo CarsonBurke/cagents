@@ -214,9 +214,44 @@ impl Serialize for ActivityState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Activity {
     pub provider: Provider,
     pub state: ActivityState,
+    /// The latest scheduled turn observed in this terminal conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_terminal_scheduled_runs"
+    )]
+    pub last_scheduled_at: Option<u64>,
+}
+
+impl Activity {
+    pub const fn new(provider: Provider, state: ActivityState) -> Self {
+        Self {
+            provider,
+            state,
+            last_scheduled_at: None,
+        }
+    }
+}
+
+impl Serialize for Activity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Activity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use crate::terminal_ipc::{TERMINAL_SCHEDULED_RUNS, WithoutTrailing, decoding_before};
+
+        if decoding_before(TERMINAL_SCHEDULED_RUNS) {
+            Self::deserialize(WithoutTrailing::new(deserializer, 1))
+        } else {
+            Self::deserialize(deserializer)
+        }
+    }
 }
 
 struct ProviderAdapter {

@@ -2279,14 +2279,11 @@ impl ControlClient {
         }
     }
 
-    pub fn resolve_upgrade_chat(
+    pub fn resolve_existing_chat(
         &mut self,
         source: crate::chat::Session,
-    ) -> Result<crate::chat::Session, ControlError> {
-        match self.request_strict(ClientRequest::ResolveUpgradeChat { source })? {
-            ServerResponse::UpgradeChatResolved { session } => Ok(session),
-            response => Err(unexpected_response("a restored native chat", &response)),
-        }
+    ) -> Result<Option<crate::chat::Session>, ControlError> {
+        self.request_named(terminal::ipc::named::ResolveExistingChat { source })
     }
 
     pub fn reserve_terminal_ids(&mut self) -> Result<Vec<TerminalId>, ControlError> {
@@ -3857,6 +3854,7 @@ impl ControlClient {
             | ServerMessage::ChatAgentAddresses { chat_id, .. }
             | ServerMessage::ChatActiveModel { chat_id, .. }
             | ServerMessage::ChatSideAnswer { chat_id, .. }
+            | ServerMessage::ChatSchedule { chat_id, .. }
                 if self.attached_chats.contains(&chat_id) => {}
             ServerMessage::ChatQueueEnded { source, .. }
                 if self.attached_chats.contains(&source.id) => {}
@@ -4091,6 +4089,7 @@ fn message_targets(message: &ServerMessage, expected: TerminalId) -> bool {
         | ServerMessage::CommandRunConfirmation { .. }
         | ServerMessage::ChatActiveModel { .. }
         | ServerMessage::ChatSideAnswer { .. }
+        | ServerMessage::ChatSchedule { .. }
         | ServerMessage::Error(_) => false,
     }
 }
@@ -4116,6 +4115,7 @@ fn message_name(message: &ServerMessage) -> &'static str {
         ServerMessage::ChatAgentAddresses { .. } => "chat_agent_addresses",
         ServerMessage::ChatActiveModel { .. } => "chat_active_model",
         ServerMessage::ChatSideAnswer { .. } => "chat_side_answer",
+        ServerMessage::ChatSchedule { .. } => "chat_schedule",
         ServerMessage::NotificationsChanged => "notifications_changed",
         ServerMessage::MobileChanged { .. } => "mobile_changed",
         ServerMessage::ChatQueueEnded { .. } => "chat_queue_ended",

@@ -432,3 +432,135 @@ fn ended_actor_collection_removes_only_unnamed_verified_retirements() {
         0
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes() {
+    if isolated_root().is_none() {
+        return;
+    }
+    let proof = HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("final-storage"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: crate::model::HostIncarnation::new("original"),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let original_lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let ended = reaped_process();
+    let legacy = fixture::publish(uuid::Uuid::new_v4(), &proof, &ended, Stage::Verified);
+    let runtime = legacy.final_receipt.parent().unwrap();
+
+    chat::runtime::start_final_snapshot_storage(&proof).unwrap();
+    let instance = uuid::Uuid::new_v4();
+    let closed = fixture::publish(instance, &proof, &ended, Stage::Verified);
+    // There is no retirement to reconstruct when the Close reply was lost.
+    fs::remove_file(&closed.retirement_receipt).unwrap();
+    let filename = closed.final_receipt.file_name().unwrap();
+    let old_path = runtime.join(filename);
+    assert!(!old_path.exists());
+    let dirs = crate::instance::project_dirs().unwrap();
+    assert!(closed.final_receipt.starts_with(dirs.cache_dir()));
+    let disk = closed.final_receipt.parent().unwrap();
+    let expected = fixture::recover_lost_close(instance, &closed, &proof).unwrap();
+    let original_bytes = fs::read(&closed.final_receipt).unwrap();
+    assert!(!expected.items.is_empty());
+
+    // A daemon replacement in the same boot can still read a Close with the
+    // attachment proof under which it was issued.
+    let replacement = HostSessionProof {
+        host_incarnation: crate::model::HostIncarnation::new("replacement"),
+        ..proof.clone()
+    };
+    drop(original_lease);
+    let replacement_lease = crate::daemon::HostLease::acquire(&paths, &replacement).unwrap();
+    chat::runtime::start_final_snapshot_storage(&replacement).unwrap();
+    assert!(fixture::recover_lost_close(instance, &closed, &replacement).is_err());
+    assert_eq!(
+        fixture::recover_lost_close(instance, &closed, &proof).unwrap(),
+        expected
+    );
+
+    let interrupted = disk.join(format!(".actor-final-payload-{}", uuid::Uuid::new_v4()));
+    fs::write(&interrupted, b"incomplete publication").unwrap();
+    // Old boot payloads can have a different runtime path. A shared cache
+    // may also hold a different machine's disk copies.
+    let obsolete_name = format!("{}-{}", "1".repeat(64), "2".repeat(64));
+    let previous_boot = disk.with_file_name(&obsolete_name);
+    let another_machine = disk
+        .parent()
+        .unwrap()
+        .with_file_name("3".repeat(64))
+        .join(obsolete_name);
+    crate::secure_file::prepare_private_directory(&another_machine).unwrap();
+    crate::secure_file::prepare_private_directory(&previous_boot).unwrap();
+    fs::write(previous_boot.join(filename), &original_bytes).unwrap();
+    chat::runtime::collect_final_snapshot_storage(&replacement).unwrap();
+    assert!(!interrupted.exists());
+    assert!(!previous_boot.exists());
+    assert!(another_machine.is_dir());
+    assert!(!legacy.final_receipt.exists());
+    let migrated = disk.join(legacy.final_receipt.file_name().unwrap());
+    let migrated_bytes = fs::read(&migrated).unwrap();
+    assert_eq!(fs::read(&closed.final_receipt).unwrap(), original_bytes);
+
+    let retired = fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
+    assert!(Handle::compact_retired_receipt(&retired.record, &replacement).unwrap() > 0);
+    assert!(fixture::compacted(&retired.final_receipt));
+    fs::remove_file(&retired.retirement_receipt).unwrap();
+    assert!(Handle::remove_retired_receipts(&retired.record, &replacement).unwrap() > 0);
+    assert!(!retired.final_receipt.exists());
+    assert_eq!(
+        Handle::remove_retired_receipts(&retired.record, &replacement).unwrap(),
+        0
+    );
+
+    // Model a rollback stopped after rename and before unlink. The retry
+    // preserves the complete legacy copy and relinquishes the disk copy.
+    fs::write(&old_path, &original_bytes).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(replacement_lease);
+    chat::runtime::export_final_snapshots_for_downgrade().unwrap();
+    assert!(!migrated.exists());
+    assert_eq!(fs::read(&legacy.final_receipt).unwrap(), migrated_bytes);
+    assert!(!closed.final_receipt.exists());
+    assert_eq!(
+        serde_json::from_reader::<_, serde_json::Value>(
+            crate::secure_file::open_existing_private_file_readonly(&old_path).unwrap()
+        )
+        .unwrap()["snapshot"],
+        serde_json::to_value(expected).unwrap()
+    );
+
+    // Helpers can finish after the export while the old daemon is starting.
+    let after_export =
+        fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
+    assert_eq!(after_export.final_receipt.parent(), Some(runtime));
+
+    fs::remove_file(&old_path).unwrap();
+    chat::runtime::start_final_snapshot_storage(&replacement).unwrap();
+    assert!(fixture::recover_lost_close(instance, &closed, &proof).is_err());
+
+    let location = runtime.join("final-snapshot-storage");
+    let saved_location = fs::read(&location).unwrap();
+    fs::write(&location, b"interrupted location").unwrap();
+    let fallback = fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
+    assert_eq!(fallback.final_receipt.parent(), Some(runtime));
+
+    fs::write(&location, saved_location).unwrap();
+    fs::remove_dir(disk).unwrap();
+    chat::runtime::start_final_snapshot_storage(&replacement).unwrap();
+    let after_cache_loss =
+        fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
+    assert_eq!(after_cache_loss.final_receipt.parent(), Some(disk));
+
+    let substitute = runtime.with_file_name("substitute-holders");
+    crate::secure_file::prepare_private_directory(&substitute).unwrap();
+    let foreign_temp = substitute.join(interrupted.file_name().unwrap());
+    fs::write(&foreign_temp, b"leave this file alone").unwrap();
+    fs::rename(runtime, runtime.with_file_name("original-holders")).unwrap();
+    std::os::unix::fs::symlink(&substitute, runtime).unwrap();
+    assert!(chat::runtime::collect_final_snapshot_storage(&replacement).is_err());
+    assert!(foreign_temp.exists());
+    assert!(!substitute.join("final-snapshot.lock").exists());
+}

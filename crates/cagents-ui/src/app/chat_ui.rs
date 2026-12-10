@@ -36,6 +36,14 @@ const WORKSPACE_HOLDS_CHANGE: &str =
 /// What Enter and Send say while the shared workspace holds a first
 /// message back.
 const WORKSPACE_REFUSAL: &str = "The conversation can start once the shared workspace is ready. Try sending then; your message is kept.";
+const STALE_COMPOSER: &str =
+    "This draft changed before it could be sent. Check it and send it again.";
+pub(super) const DIALOG_OPEN_REFUSAL: &str =
+    "Close or answer the open dialog first, then send again.";
+const FIRST_MESSAGE_PENDING: &str =
+    "Your first message is still being sent. Send this one after it.";
+const STARTING_REFUSAL: &str =
+    "This conversation is still starting. Your message is kept. Try sending in a moment.";
 
 /// A value the whole application shares, such as an admission queue. Each
 /// libtest thread is its own application, so a concurrent test can neither
@@ -177,6 +185,8 @@ mod update_recovery;
 mod view;
 mod warm;
 
+pub(super) use view::{schedule_changes_at, schedule_row_headline};
+
 pub(super) fn invalidate_copy_intent() {
     text_copy::invalidate();
 }
@@ -257,6 +267,8 @@ pub struct Target {
     pub card: CardId,
     pub generation: u64,
 }
+
+pub(super) use crate::diagnostics::ChatSendRefusal as SendRefusal;
 
 /// A row in the active transcript. Its allocation identifies it, except when
 /// an exact timestamp-only update carries that ownership to a new allocation.
@@ -893,6 +905,9 @@ pub enum Action {
     Tick,
     /// Time has passed: reread "5 min ago" and the like where one is due.
     RelabelTimes,
+    /// Time has passed: project the channel rows again if a loop mark's run
+    /// has come due or its work has lapsed.
+    SchedulesDue,
     ClearCopied(Target, Instant),
     DropHover(Target, bool),
     Attach(Target),
@@ -1060,6 +1075,9 @@ pub(super) struct ProjectionInputs {
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
     attention: sidebar::AttentionSummary,
+    /// The revision of what panes' agents will run by themselves, which
+    /// their channels' rows mark.
+    schedules: u64,
     attention_stale: bool,
     update: bool,
     preview: Option<usize>,
@@ -1102,6 +1120,7 @@ impl ProjectionInputs {
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
+            schedules: app.sidebar_state.schedules_revision(),
             // Attention can change owner without changing its summary.
             attention_stale: app.sidebar_state.attention_projection_stale(),
             update: card.is_some_and(|card| app.sidebar_state.has_card_update(card)),
@@ -1136,6 +1155,7 @@ impl ProjectionInputs {
             && self.scope == after.scope
             && self.activity == after.activity
             && self.attention == after.attention
+            && self.schedules == after.schedules
             && self.attention_stale == after.attention_stale
             && self.update == after.update
             && self.preview == after.preview
@@ -1215,6 +1235,7 @@ impl Action {
         match self {
             Self::PreparationAvailable => "PreparationAvailable",
             Self::RelabelTimes => "RelabelTimes",
+            Self::SchedulesDue => "SchedulesDue",
             Self::Dictate(..) => "Dictate",
             Self::DictationStop(..) => "DictationStop",
             Self::DictationDiscard(..) => "DictationDiscard",
@@ -1606,6 +1627,15 @@ impl Action {
         }
     }
 
+    pub(super) fn submission_target(&self) -> Option<Target> {
+        match self {
+            Self::Submit(target, _)
+            | Self::SubmitControl(target, _)
+            | Self::SubmitDraftWithPermission(target, ..) => Some(*target),
+            _ => None,
+        }
+    }
+
     fn mutation_target(&self) -> Option<Target> {
         match self {
             Self::Composer(target, action) if action.is_edit() => Some(*target),
@@ -1618,8 +1648,6 @@ impl Action {
             | Self::SignIn(target, _)
             | Self::ResumeAfterSignIn(target)
             | Self::AcceptSuggestion(target, _)
-            | Self::Submit(target, _)
-            | Self::SubmitDraftWithPermission(target, ..)
             | Self::RetryRefusedView(target)
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)
@@ -2990,6 +3018,10 @@ fn recorded_message_stamp(
 /// How often visible conversations check whether a relative time is due to
 /// read differently; a minute label lags by at most this.
 const RELABEL_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How often the window checks whether a channel row's loop mark is due to
+/// read differently, while one shows; the mark lags by at most this.
+const SCHEDULE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The sooner of two times a label changes.
 fn sooner(a: Option<jiff::Timestamp>, b: Option<jiff::Timestamp>) -> Option<jiff::Timestamp> {
@@ -7069,6 +7101,18 @@ impl Runtime {
         chat::permission_mode::between_turns_refusal(self.session.launch.provider)
     }
 
+    fn draft_start_refusal(&self) -> Option<(SendRefusal, &'static str)> {
+        if self.choosing_attachments() {
+            Some((SendRefusal::FileChooserOpen, CHOOSING_REFUSAL))
+        } else if self.queued.is_some() {
+            Some((SendRefusal::FirstMessagePending, FIRST_MESSAGE_PENDING))
+        } else if !self.is_draft() {
+            Some((SendRefusal::DraftAlreadyStarted, ALREADY_STARTED))
+        } else {
+            None
+        }
+    }
+
     fn inherits_antigravity_permissions(&self) -> bool {
         self.is_draft()
             && self.session.launch.provider == Provider::Antigravity
@@ -10042,6 +10086,7 @@ impl Cagents {
         use crate::performance::ui_trace::{Phase, part};
         let board_part = part(Phase::Projection, "labels board refresh");
         let now = unix_ms();
+        let pull_requests_lapse_at = self.hold_pull_requests(now);
         let github = &self.github_availability;
         let refresh = &self.refresh_ui;
         self.pull_request_board.refresh(
@@ -10107,7 +10152,53 @@ impl Cagents {
                 _ => None,
             })
             .chain(self.pull_request_board.lapses_at())
+            .chain(pull_requests_lapse_at)
             .min();
+    }
+
+    /// Stamps each project's pull requests, wherever the sidebar, Projects
+    /// and Work show them, with what its last successful read of GitHub
+    /// still vouches for at `now`, by the rule the chat's links follow, and
+    /// returns when time alone next changes any of them. A project whose
+    /// rows already carry their stamp is not borrowed mutably, so an update
+    /// that changes no stamp leaves the projects' revision alone.
+    fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
+        use crate::ui_controls::Holds;
+        let refresh = &self.refresh_ui;
+        let mut lapse_at = None::<u64>;
+        let stale: Vec<(usize, Holds)> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, project)| {
+                let listed_at = refresh.listed_at(project.id);
+                if let Some(at) = Holds::next_lapse(now, listed_at) {
+                    lapse_at = Some(lapse_at.map_or(at, |soonest| soonest.min(at)));
+                }
+                let holds = Holds::at(now, listed_at);
+                (!project.pull_requests_held_as(holds)).then_some((index, holds))
+            })
+            .collect();
+        // Only the projects whose holds changed are borrowed mutably, since
+        // that marks the whole list revised. The views that copy the
+        // projects' rows have already been projected for this update, so
+        // they take them again.
+        if !stale.is_empty() {
+            let projects = &mut *self.sidebar_model.projects;
+            for (index, holds) in stale {
+                projects[index].hold_pull_requests(holds);
+            }
+            self.refresh_worktrees_pane();
+            self.refresh_candidates_pane();
+        }
+        let inspected_lapse_at = self.pull_request_inspector.hold_pull_requests(now);
+        self.work_ui
+            .hold_pull_requests(now)
+            .into_iter()
+            .chain(lapse_at)
+            .chain(inspected_lapse_at)
+            .min()
     }
 
     /// Builds one chat's labels from the window's index and what the
@@ -10804,9 +10895,27 @@ impl Cagents {
             runtime.note_attempt(refusal);
             return Task::none();
         }
-        account
-            .and_then(|account| self.select_chat_draft_account(target, &account, false))
-            .unwrap_or_else(Task::none)
+        let Some(account) = account else {
+            return Task::none();
+        };
+        match self.select_chat_draft_account(target, &account, false) {
+            Ok(task) => task,
+            Err((reason, note)) => {
+                let note = match reason {
+                    SendRefusal::Starting => {
+                        "This conversation is already starting, so its account can't be changed now. Your draft is kept.".into()
+                    }
+                    SendRefusal::StaleComposer => {
+                        "This draft changed before the account could be changed. Check it and choose the account again.".into()
+                    }
+                    _ => note,
+                };
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.note_attempt(note);
+                }
+                Task::none()
+            }
+        }
     }
 
     /// Rebind an unstarted draft while keeping its permission mode and other
@@ -10816,27 +10925,42 @@ impl Cagents {
         target: Target,
         account: &Account,
         automatic: bool,
-    ) -> Option<Task<Message>> {
+    ) -> Result<Task<Message>, (SendRefusal, String)> {
         if self.chat_start_pending(target.card) {
-            return None;
+            return Err((SendRefusal::Starting, STARTING_REFUSAL.into()));
         }
         let recovering = self.chat_ui.removed_accounts.contains(&target.card)
             || self.chat_ui.restorable_accounts.contains_key(&target.card);
-        let runtime = self.chat_runtime_mut(target)?;
+        let runtime = self
+            .chat_runtime_mut(target)
+            .ok_or_else(|| (SendRefusal::StaleComposer, STALE_COMPOSER.into()))?;
         runtime.close_account_picker();
-        if !runtime.choosing()
-            || !runtime.session.is_unstarted()
-            || account.provider != runtime.session.launch.provider
-        {
-            return None;
+        if let Some((reason, note)) = runtime.draft_start_refusal() {
+            return Err((reason, note.into()));
+        }
+        if !runtime.session.is_unstarted() {
+            return Err((SendRefusal::DraftAlreadyStarted, ALREADY_STARTED.into()));
+        }
+        if account.provider != runtime.session.launch.provider {
+            return Err((
+                SendRefusal::AccountProviderMismatch,
+                "That account belongs to a different provider. Choose an account for this draft’s provider and try again.".into(),
+            ));
         }
         let mut session = runtime.session.clone();
         let recipe = &mut session.launch.recipe;
         if let Err(error) = bind_chat_account(recipe, account) {
-            runtime.note_attempt(format!(
-                "Couldn’t change accounts while keeping this draft’s launch settings. Your message wasn’t sent. {error}"
+            return Err((
+                SendRefusal::AccountLaunchSettings,
+                format!(
+                    "Couldn’t change accounts while keeping this draft’s launch settings.{} {error}",
+                    if automatic {
+                        " Your message wasn’t sent."
+                    } else {
+                        ""
+                    }
+                ),
             ));
-            return None;
         }
         // The picker is a pin even when it names the account already in use.
         if automatic {
@@ -10850,9 +10974,11 @@ impl Cagents {
         }
         let changed_home = chat_account_home(&session) != chat_account_home(&runtime.session);
         if automatic && !changed_home {
-            runtime
-                .note_attempt("Couldn’t select the available account. Your message wasn’t sent.");
-            return None;
+            return Err((
+                SendRefusal::AccountUnchanged,
+                "Couldn’t switch to another account. Review the draft’s account and try again."
+                    .into(),
+            ));
         }
         if automatic && account.provider == Provider::Antigravity {
             // Routing is part of this Send. Carry its existing mode to the
@@ -10863,7 +10989,10 @@ impl Cagents {
                 account.provider,
                 mode,
             ) {
-                return None;
+                return Err((
+                    SendRefusal::PermissionModeChanged,
+                    "Review the draft’s permission mode, then try again.".into(),
+                ));
             }
         }
         if changed_home
@@ -10894,10 +11023,10 @@ impl Cagents {
                         preview,
                         effective.as_deref(),
                     ) {
-                        runtime.note_attempt(
-                            "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.",
-                        );
-                        return None;
+                        return Err((
+                            SendRefusal::PermissionModeChanged,
+                            "The available account couldn't keep this draft's permission mode. Your message wasn’t sent.".into(),
+                        ));
                     }
                 }
             }
@@ -10908,7 +11037,7 @@ impl Cagents {
                 .insert(REMEMBERED_DRAFT_PERMISSION.into(), mode);
         }
         if session == runtime.session {
-            return Some(Task::none());
+            return Ok(Task::none());
         }
         if account.provider == Provider::Antigravity || runtime.inherits_device_draft_permission() {
             runtime.cancel_deferred_send();
@@ -10923,7 +11052,7 @@ impl Cagents {
             self.clear_chat_account_recovery(target.card);
         }
         self.replace_chat_conversation(target.card, session);
-        Some(self.load_draft_details(target))
+        Ok(self.load_draft_details(target))
     }
 
     fn clear_chat_account_recovery(&mut self, card: CardId) {
@@ -11492,30 +11621,49 @@ impl Cagents {
 
     /// Why Enter or Send can't send what this composer holds now, or `None`
     /// when it can go.
-    pub(super) fn chat_send_refusal(&self, target: Target) -> Option<String> {
+    pub(super) fn chat_send_refusal(&self, target: Target) -> Option<(SendRefusal, String)> {
         let runtime = self.chat_runtime(target)?;
         if self.chat_closed_elsewhere(target.card) {
-            return Some(stopped::CLOSED_ELSEWHERE_REFUSAL.into());
+            return Some((
+                SendRefusal::PaneClosed,
+                stopped::CLOSED_ELSEWHERE_REFUSAL.into(),
+            ));
         }
         let provider = runtime.session.launch.provider.label();
-        if let Some(refusal) = self
-            .chat_transition_refusal(target.card, runtime)
-            .or_else(|| self.account_home_refusal(target.card))
-        {
+        let opening = || {
+            if self.chat_awaiting_admission(target.card) {
+                Some(SendRefusal::AwaitingAdmission)
+            } else if self.chat_start_pending(target.card) {
+                Some(SendRefusal::Starting)
+            } else {
+                None
+            }
+        };
+        if let Some(refusal) = self.chat_transition_refusal(target.card, runtime) {
             return Some(refusal);
         }
+        if let Some(note) = self.account_home_refusal(target.card) {
+            return Some((SendRefusal::AccountRecoveryRequired, note));
+        }
         if runtime.workspace_holds_submission(self.workspace_holds_chat_start(target.card)) {
-            return Some(WORKSPACE_REFUSAL.into());
+            let reason = if self.shared_views.reopening.is_some() {
+                SendRefusal::WorkspaceReopening
+            } else {
+                SendRefusal::WaitingForWorkspace
+            };
+            return Some((reason, WORKSPACE_REFUSAL.into()));
         }
         runtime
             .send_refusal(self.chat_offers_fresh_conversation(target.card))
             .or_else(|| {
-                (self.chat_awaiting_admission(target.card) || self.chat_start_pending(target.card))
-                    .then(|| {
+                opening().map(|reason| {
+                    (
+                        reason,
                         format!(
                             "{provider} is still starting. Try sending in a moment; your message is kept."
-                        )
-                    })
+                        ),
+                    )
+                })
             })
     }
 
@@ -11526,20 +11674,24 @@ impl Cagents {
         if !self.antigravity_account_recovery_required(card) || self.chat_retry_blocked(card) {
             return None;
         }
+        Some(self.account_home_recovery_note(card))
+    }
+
+    fn account_home_recovery_note(&self, card: CardId) -> String {
         let home = self.antigravity_recovery_home(card);
         let restorable = self
             .chat_ui
             .restorable_accounts
             .get(&card)
             .filter(|restorable| home.is_none() || restorable.failure.is_none());
-        Some(match restorable {
+        match restorable {
             Some(restorable) if restorable.request.is_some() => {
                 "The account's sign-in is being checked. Try sending in a moment; your message is kept."
                     .into()
             }
             Some(_) => stopped::kept_until(RESTORE_ACCOUNT),
             None => stopped::kept_until(RELINK_HOME),
-        })
+        }
     }
 
     /// The chat runtime `target` names, on screen or parked.
@@ -11586,20 +11738,23 @@ impl Cagents {
                 );
             }
         }
-        self.chat_send_refusal(target)
+        self.chat_send_refusal(target).map(|(_, note)| note)
     }
 
     /// Whether this composer's draft can't be sent now. Where it holds one,
     /// the composer says why, where Enter or Send was pressed; an empty one
-    /// has nothing to explain.
+    /// has nothing to explain, so the refusal is only recorded.
     fn refuse_send(&mut self, target: Target) -> bool {
-        let Some(refusal) = self.chat_send_refusal(target) else {
+        let Some((reason, note)) = self.chat_send_refusal(target) else {
             return false;
         };
-        if let Some(runtime) = self.chat_runtime_mut(target)
-            && runtime.composer_has_draft()
+        if self
+            .chat_runtime(target)
+            .is_some_and(Runtime::composer_has_draft)
         {
-            runtime.note_attempt(refusal);
+            let _ = self.decline_send(target, reason, note);
+        } else {
+            reason.record(target.card, target.generation);
         }
         true
     }
@@ -13604,6 +13759,14 @@ impl Cagents {
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
             );
         }
+        // A row's loop mark says when the next run is, and goes once the
+        // work lapses, with no word from the provider.
+        if self.channel_ui.schedule_changes_at.is_some() {
+            subscriptions.push(
+                iced::time::every(SCHEDULE_CHECK_INTERVAL)
+                    .map(|_| Message::ChatUi(Action::SchedulesDue)),
+            );
+        }
         // A turn's time counts while it runs, and an agent's while it works
         // or waits on its own work after the turn that started it ended.
         if self.cards.values().any(|card| {
@@ -14597,24 +14760,67 @@ impl Cagents {
         true
     }
 
-    fn chat_submit_workspace_hold(&mut self, action: &Action) -> bool {
-        let target = match action {
-            Action::Submit(target, _)
-            | Action::SubmitControl(target, _)
-            | Action::SubmitDraftWithPermission(target, ..) => *target,
-            _ => return false,
+    fn chat_submit_blocked(&mut self, action: &Action) -> bool {
+        let Some(target) = action.submission_target() else {
+            return false;
         };
-        let held = self.workspace_holds_chat_start(target.card);
-        if !self
-            .chat_runtime_mut(target)
-            .is_some_and(|runtime| runtime.workspace_holds_submission(held))
+        if self.chat_runtime(target).is_some_and(|runtime| {
+            runtime.workspace_holds_submission(self.workspace_holds_chat_start(target.card))
+        }) && self.refuse_send(target)
         {
+            return true;
+        }
+        // The button restores keyboard focus after dispatching the same
+        // Submit as Enter, even if that Submit is refused.
+        if matches!(action, Action::SubmitControl(..)) {
             return false;
         }
-        // Said at the composer, where it was pressed (see
-        // `chat_send_refusal`).
-        self.refuse_send(target);
-        true
+        // An opening pane may not be in the writable workspace yet.
+        if (self.chat_closed_elsewhere(target.card)
+            || self.chat_awaiting_admission(target.card)
+            || self.chat_start_pending(target.card))
+            && self.refuse_send(target)
+        {
+            return true;
+        }
+        if let Some((reason, note)) = self.chat_send_card_refusal(target.card) {
+            let _ = self.decline_send(target, reason, note);
+            return true;
+        }
+        if self.chat_runtime(target).is_none() {
+            // A second press aimed at the composer a successful Send just
+            // replaced, such as a double press handled together, has
+            // nothing to warn about: its message went. Only a draft still
+            // waiting in the card's current composer is worth a word.
+            let current_holds_draft = !self.chat_start_pending(target.card)
+                && matches!(
+                    self.cards.get(&target.card),
+                    Some(CardRuntime::Chat(runtime)) if runtime.composer_has_draft()
+                );
+            if current_holds_draft {
+                let _ = self.decline_send(target, SendRefusal::StaleComposer, STALE_COMPOSER);
+            } else {
+                SendRefusal::StaleComposer.record(target.card, target.generation);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn chat_send_card_refusal(&self, card: CardId) -> Option<(SendRefusal, &'static str)> {
+        match self.card_state(card).map(|state| &state.existence) {
+            Some(crate::model::Existence::Open) => None,
+            Some(crate::model::Existence::Closing { .. }) => {
+                Some((SendRefusal::PaneClosing, "The chat pane is closing."))
+            }
+            Some(crate::model::Existence::Closed { .. }) => {
+                Some((SendRefusal::PaneClosed, "The chat pane is closed."))
+            }
+            None => Some((
+                SendRefusal::CardStateMissing,
+                "The chat pane is unavailable.",
+            )),
+        }
     }
 
     fn defer_chat_transition_until_writable(&mut self, target: Target, action: Action) -> bool {
@@ -15764,10 +15970,7 @@ impl Cagents {
         let Some(handle) = runtime.handle() else {
             return;
         };
-        let activity = Activity {
-            provider: runtime.session.launch.provider,
-            state: handle.take_activity(),
-        };
+        let activity = Activity::new(runtime.session.launch.provider, handle.take_activity());
         self.observe_agent_activity_for_card(target.card, Some(activity));
     }
     /// The chat runtime the card `target` names shows, never one parked
@@ -16149,30 +16352,38 @@ impl Cagents {
         account: Option<Account>,
         backend: Option<(String, String, String)>,
     ) -> Task<Message> {
-        if self.shared_views.reopening.is_some()
-            || self.chat_start_pending(target.card)
-            || self.antigravity_account_recovery_required(target.card)
-            || self
-                .card_state(target.card)
-                .is_none_or(|state| !state.existence.is_open())
-            || self.refuse_chat_for_deleting_card(target.card)
-        {
-            return Task::none();
+        if self.shared_views.reopening.is_some() {
+            return self.decline_send(target, SendRefusal::WorkspaceReopening, WORKSPACE_REFUSAL);
         }
-        if self.pane_transfer_pending(target.card) {
-            return self.decline_send(target, PANE_MOVING);
+        if self.chat_start_pending(target.card) {
+            let (reason, note) = self
+                .chat_send_refusal(target)
+                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+            return self.decline_send(target, reason, note);
         }
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
-            return Task::none();
-        };
-        if runtime.target != target {
-            return Task::none();
+        if self.antigravity_account_recovery_required(target.card) {
+            let note = self.account_home_recovery_note(target.card);
+            return self.decline_send(target, SendRefusal::AccountRecoveryRequired, note);
         }
-        if !runtime.choosing() {
+        if let Some((reason, note)) = self.chat_send_card_refusal(target.card) {
+            return self.decline_send(target, reason, note);
+        }
+        if let Some(reason) = self.deleting_card_reason(target.card) {
             return self.decline_send(
                 target,
-                "Choose files or close the file chooser, then send again.",
+                SendRefusal::WorkspaceRemoving,
+                format!("{reason} This conversation can't start there."),
             );
+        }
+        if self.pane_transfer_pending(target.card) {
+            return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
+        }
+        let runtime = match self.cards.get(&target.card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.target == target => runtime,
+            _ => return self.decline_send(target, SendRefusal::StaleComposer, STALE_COMPOSER),
+        };
+        if let Some((reason, note)) = runtime.draft_start_refusal() {
+            return self.decline_send(target, reason, note);
         }
         let source = runtime.session.clone();
         let stored = match self.card_state(target.card).map(|state| &state.kind) {
@@ -16180,6 +16391,7 @@ impl Cagents {
             _ => {
                 return self.decline_send(
                     target,
+                    SendRefusal::StaleComposer,
                     "This pane no longer holds a chat. Nothing was started; copy your draft into a new chat and send it there.",
                 );
             }
@@ -16188,12 +16400,17 @@ impl Cagents {
             return self.resume_replaced_draft(target, stored);
         }
         if !source.is_unstarted() {
-            return self.decline_send(target, ALREADY_STARTED);
+            return self.decline_send(target, SendRefusal::DraftAlreadyStarted, ALREADY_STARTED);
         }
         if self.shared_views.registry_unavailable {
-            return self.decline_send(target, FIRST_SEND_WORKSPACE_UNAVAILABLE);
+            return self.decline_send(
+                target,
+                SendRefusal::WorkspaceUnavailable,
+                FIRST_SEND_WORKSPACE_UNAVAILABLE,
+            );
         }
         let Some(writer) = self.session.as_ref() else {
+            SendRefusal::StorageUnavailable.record(target.card, target.generation);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.error = Some(
                     "Session storage is unavailable. Nothing was started; your draft is retained."
@@ -16220,18 +16437,20 @@ impl Cagents {
                 let Some(allowed) = preview.device_allows_preference.filter(|_| {
                     preview.matches(provider, &source.launch.recipe) && preview.pending.is_none()
                 }) else {
-                    let reason = if preview.pending.is_some() {
+                    let note = if preview.pending.is_some() {
                         "Checking permission settings on the device. Your message is still in the composer."
                     } else {
                         "Choose a permission mode if the device can't verify the remembered one. Your message is still in the composer."
                     };
                     let check = self.read_draft_permission(target, true);
-                    let kept = self.decline_send(target, reason);
+                    let kept =
+                        self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, note);
                     return Task::batch([check, kept]);
                 };
                 if preview.mode.is_none() {
                     return self.decline_send(
                         target,
+                        SendRefusal::DevicePermissionUnconfirmed,
                         "Choose a permission mode before sending. The device couldn't confirm a fallback for this draft.",
                     );
                 }
@@ -16240,19 +16459,21 @@ impl Cagents {
                     let Some(shown) = preview.mode.clone() else {
                         return self.decline_send(
                             target,
+                            SendRefusal::DevicePermissionUnconfirmed,
                             "The device couldn't confirm this draft's permission mode. Choose a mode before switching accounts.",
                         );
                     };
                     if let Err(error) = bind_chat_account(recipe, &account) {
                         return self.decline_send(
                             target,
-                            &format!("Couldn't change accounts. Your message wasn't sent. {error}"),
+                            SendRefusal::AccountLaunchSettings,
+                            format!("Couldn't change accounts. Your message wasn't sent. {error}"),
                         );
                     }
                     verify_route = Some((shown, account));
                 } else if allowed {
                     if preview.mode.as_deref() != Some(remembered.as_str()) {
-                        return self.decline_send(target, "The device's permission answer changed. Review the mode and send again.");
+                        return self.decline_send(target, SendRefusal::PermissionModeChanged, "The device's permission answer changed. Review the mode and send again.");
                     }
                     set_draft_permission_mode(recipe, provider, &remembered);
                 } else if provider == Provider::Claude
@@ -16281,6 +16502,7 @@ impl Cagents {
                 ) {
                     return self.decline_send(
                         target,
+                        SendRefusal::PermissionModeChanged,
                         "The account's permission policy changed. Choose a permission mode, then send again.",
                     );
                 }
@@ -16295,7 +16517,11 @@ impl Cagents {
                 candidate.launch.provider,
                 mode,
             ) {
-                return self.decline_send(target, "Choose a permission mode, then send again.");
+                return self.decline_send(
+                    target,
+                    SendRefusal::PermissionModeChanged,
+                    "Choose a permission mode, then send again.",
+                );
             }
             if mode != chat::ANTIGRAVITY_BYPASS {
                 // This also requires the daemon that starts the chat to
@@ -16461,22 +16687,42 @@ impl Cagents {
         }
         runtime.draft_permission.checking_start = None;
         let same_permission = runtime.chosen_permission_mode() == Some(shown.as_str());
-        if self.refuse_chat_for_deleting_card(target.card) {
-            return Task::none();
+        if let Some(reason) = self.deleting_card_reason(target.card) {
+            return self.decline_send(
+                target,
+                SendRefusal::WorkspaceRemoving,
+                format!("{reason} This conversation can't start there."),
+            );
         }
         if self.pane_transfer_pending(target.card) {
-            return self.decline_send(target, PANE_MOVING);
+            return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
         }
-        if !same_permission
-            || self.chat_start_pending(target.card)
-            || !self.draft_start_source_matches(&checkpoint)
+        if self.chat_start_pending(target.card) {
+            let (reason, note) = self
+                .chat_send_refusal(target)
+                .unwrap_or_else(|| (SendRefusal::Starting, STARTING_REFUSAL.into()));
+            return self.decline_send(target, reason, note);
+        }
+        if self.modal_is_open() {
+            return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
+        }
+        if self.workspace_holds_chat_start(target.card) {
+            return self.decline_send(target, SendRefusal::WaitingForWorkspace, WORKSPACE_REFUSAL);
+        }
+        if !same_permission {
+            return self.decline_send(
+                target,
+                SendRefusal::PermissionModeChanged,
+                "The permission mode changed during the device's permission check. Review it and send again.",
+            );
+        }
+        if !self.draft_start_source_matches(&checkpoint)
             || !self.draft_start_context_matches(&checkpoint)
             || !self.draft_start_message_matches(&checkpoint)
-            || self.workspace_holds_chat_start(target.card)
-            || self.modal_is_open()
         {
             return self.decline_send(
                 target,
+                SendRefusal::StaleComposer,
                 "The draft changed during the device's permission check. Review it and send again.",
             );
         }
@@ -16484,13 +16730,13 @@ impl Cagents {
             .automatic_chat_account(target, PromptMode::Send)
             .is_some_and(|(selected, generation, _)| generation.is_none() && selected == account);
         if !same_account {
-            return self.decline_send(target, "The available account changed during the device's permission check. Send again to retry.");
+            return self.decline_send(target, SendRefusal::AccountUnavailable, "The available account changed during the device's permission check. Send again to retry.");
         }
         let resolution = match resolution {
             Ok(resolution) => resolution,
             Err(error) => {
                 tracing::warn!(%error, "could not check the Device account's draft permissions");
-                return self.decline_send(target, "The device couldn't check the available account's permissions. Your message wasn't sent.");
+                return self.decline_send(target, SendRefusal::DevicePermissionUnconfirmed, "The device couldn't check the available account's permissions. Your message wasn't sent.");
             }
         };
         let provider = checkpoint.candidate.launch.provider;
@@ -16498,7 +16744,7 @@ impl Cagents {
         if !draft_permission_preserves_authority(provider, Some(&shown), effective)
             || (resolution.apply_remembered && effective != Some(shown.as_str()))
         {
-            return self.decline_send(target, "The available account couldn't keep this draft's permission mode. Your message wasn't sent.");
+            return self.decline_send(target, SendRefusal::PermissionModeChanged, "The available account couldn't keep this draft's permission mode. Your message wasn't sent.");
         }
         if let Some(mode) = effective
             && (resolution.apply_remembered || provider == Provider::Claude)
@@ -16513,9 +16759,21 @@ impl Cagents {
 
     /// Says beside composer `target` why its message was not sent: a Send that
     /// does nothing looks like a broken composer.
-    pub(super) fn decline_send(&mut self, target: Target, reason: &str) -> Task<Message> {
-        if let Some(runtime) = self.chat_card_runtime_mut(target) {
-            runtime.note_attempt(reason);
+    pub(super) fn decline_send(
+        &mut self,
+        target: Target,
+        reason: SendRefusal,
+        note: impl Into<String>,
+    ) -> Task<Message> {
+        reason.record(target.card, target.generation);
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.note_attempt(note);
+        } else {
+            let pane = self.pane_name(target.card);
+            self.status = Some(TransientNotice::warning(format!(
+                "Couldn’t send from {pane}. {}",
+                note.into()
+            )));
         }
         Task::none()
     }
@@ -16546,7 +16804,8 @@ impl Cagents {
     fn resume_replaced_draft(&mut self, target: Target, stored: chat::Session) -> Task<Message> {
         let card = target.card;
         if !stored.is_unstarted() {
-            let declined = self.decline_send(target, ALREADY_STARTED);
+            let declined =
+                self.decline_send(target, SendRefusal::DraftAlreadyStarted, ALREADY_STARTED);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.declined_started = true;
             }
@@ -16555,7 +16814,7 @@ impl Cagents {
             let attached = self.attach_draft_started_elsewhere(card, &stored);
             return Task::batch([declined, attached]);
         }
-        let declined = self.decline_send(target, REPLACED_DRAFT);
+        let declined = self.decline_send(target, SendRefusal::DraftReplaced, REPLACED_DRAFT);
         let same_draft = matches!(
             self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if runtime.session.id == stored.id
@@ -18512,9 +18771,6 @@ impl Cagents {
                 return Task::none();
             }
         }
-        if self.chat_submit_workspace_hold(&action) {
-            return Task::none();
-        }
         // A queued click on a retired child cannot select Main or move focus.
         if let Action::SelectSubagent(target, Some(id)) = &action
             && self.chat_runtime_mut(*target).is_none_or(|runtime| {
@@ -18566,6 +18822,9 @@ impl Cagents {
                 Some(job.target())
             }
             Action::HistoryOlder(target) | Action::HistoryNewer(target) => Some(*target),
+            Action::Submit(target, _) | Action::SubmitDraftWithPermission(target, ..) => {
+                Some(*target)
+            }
             _ => action.mutation_target(),
         };
         let recovery_target = match &action {
@@ -18726,7 +18985,7 @@ impl Cagents {
             self.say_in_chat(card, WORKSPACE_HOLDS_START);
             return Task::none();
         }
-        if self.chat_submit_workspace_hold(&action) {
+        if self.chat_submit_blocked(&action) {
             return Task::none();
         }
         if let Some(target) = action.settings_choice()
@@ -18751,16 +19010,6 @@ impl Cagents {
         Task::batch(focus.into_iter().chain(std::iter::once(action)))
     }
     fn handle_chat_action(&mut self, action: Action) -> Task<Message> {
-        // A conversation closed in another window, or still opening, takes
-        // nothing here yet; Enter and Send say so at the composer.
-        if let Action::Submit(target, _) = &action
-            && (self.chat_closed_elsewhere(target.card)
-                || self.chat_awaiting_admission(target.card)
-                || self.chat_start_pending(target.card))
-        {
-            self.refuse_send(*target);
-            return Task::none();
-        }
         if let Some(target) = action.settings_choice()
             && let Some(note) = self.chat_settings_unavailable(target.card)
         {
@@ -19456,11 +19705,10 @@ impl Cagents {
                     Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
                     None => (None, false, None),
                 };
-                let upgrade_source = result
+                let upgrade = result
                     .as_ref()
                     .ok()
-                    .and_then(|handle| handle.upgrade_recovery())
-                    .map(|(source, _)| source);
+                    .and_then(|handle| handle.authenticated_upgrade_recovery());
                 let resumed_source = result
                     .as_ref()
                     .ok()
@@ -19474,10 +19722,16 @@ impl Cagents {
                                     || {
                                         account_source
                                             .as_ref()
-                                            .or(upgrade_source)
+                                            .or(upgrade.map(|recovery| recovery.source()))
                                             .or(resumed_source.as_ref())
                                             .map_or(session.id == attempt.session.id, |source| {
                                                 session == source
+                                                    || upgrade.is_some_and(|recovery| {
+                                                        // The workspace can publish the exact
+                                                        // successor before this reply arrives.
+                                                        source == recovery.source()
+                                                            && session == recovery.replacement()
+                                                    })
                                             })
                                     },
                                     |attachment| session == attachment.session(),
@@ -19787,10 +20041,8 @@ impl Cagents {
                         };
                         let channel_name = self.observe_channel_name(target, &snapshot);
                         let title = channel_name.as_ref().map(|(title, _)| title.clone());
-                        let activity = Activity {
-                            provider: session.launch.provider,
-                            state: handle.take_activity(),
-                        };
+                        let activity =
+                            Activity::new(session.launch.provider, handle.take_activity());
                         handle.take_observed();
                         let visible = self.workspace.visibility(target.card)
                             == Some(VisibilityClass::Visible);
@@ -20010,6 +20262,8 @@ impl Cagents {
                             runtime.agent_addresses = handle.agent_addresses();
                             self.sidebar_state
                                 .set_card_limited(target.card, runtime.usage_limit.is_some());
+                            self.sidebar_state
+                                .set_card_schedule(target.card, handle.schedule());
                         }
                         // A new request can reject before its first Changed
                         // wake reaches this window. Historical reopen alone
@@ -20945,10 +21199,8 @@ impl Cagents {
                         } else {
                             None
                         };
-                        let activity = Activity {
-                            provider: runtime.session.launch.provider,
-                            state: handle.take_activity(),
-                        };
+                        let activity =
+                            Activity::new(runtime.session.launch.provider, handle.take_activity());
                         runtime.usage_limit = handle.limit();
                         runtime.agent_addresses = handle.agent_addresses();
                         let limited = runtime.usage_limit.is_some();
@@ -20964,6 +21216,8 @@ impl Cagents {
                         }
                         self.observe_agent_activity_for_card(target.card, Some(activity));
                         self.sidebar_state.set_card_limited(target.card, limited);
+                        self.sidebar_state
+                            .set_card_schedule(target.card, handle.schedule());
                         self.commit_chat_session(target.card, session);
                         self.trim_warm_chats();
                         if title.is_some_and(|title| self.apply_reported_title(target.card, title))
@@ -21009,6 +21263,13 @@ impl Cagents {
                         self.sidebar_state.set_card_limited(target.card, limited);
                         return Task::none();
                     }
+                    // A hidden conversation's row learns this way that it
+                    // will run again by itself, without its transcript.
+                    Wake::Schedule => {
+                        self.sidebar_state
+                            .set_card_schedule(target.card, handle.schedule());
+                        return Task::none();
+                    }
                     // A card's turn is drawn again only for what its
                     // fingerprint holds, which counts the addresses.
                     Wake::AgentAddresses => {
@@ -21016,10 +21277,8 @@ impl Cagents {
                         return Task::none();
                     }
                     Wake::Activity => {
-                        let activity = Activity {
-                            provider: runtime.session.launch.provider,
-                            state: handle.take_activity(),
-                        };
+                        let activity =
+                            Activity::new(runtime.session.launch.provider, handle.take_activity());
                         let session = runtime.session.clone();
                         self.commit_chat_session(target.card, session);
                         self.observe_agent_activity_for_card(target.card, Some(activity));
@@ -21310,6 +21569,7 @@ impl Cagents {
                 }
             }
             Action::SubmitControl(target, mode) => {
+                let was_current = self.chat_card_runtime_mut(target).is_some();
                 let submitted = self.handle_chat_ui(Action::Submit(target, mode));
                 // A picker the draft named, `/permissions` or `/resume`, takes
                 // the keyboard itself.
@@ -21329,7 +21589,7 @@ impl Cagents {
                 if let Some(focus) = self.focus_open_rename() {
                     return Task::batch([submitted, focus]);
                 }
-                if self.resume_ui.open || !composer || self.chrome_ui.is_open() {
+                if !was_current || self.resume_ui.open || !composer || self.chrome_ui.is_open() {
                     return submitted;
                 }
                 let focus = if viewing {
@@ -21350,6 +21610,7 @@ impl Cagents {
                 }) {
                     return self.decline_send(
                         target,
+                        SendRefusal::PermissionModeChanged,
                         "The permission mode changed. Review it and send again.",
                     );
                 }
@@ -21378,8 +21639,11 @@ impl Cagents {
                     }
                 }
                 if runtime.choosing_attachments() {
-                    runtime.note_attempt(CHOOSING_REFUSAL);
-                    return Task::none();
+                    return self.decline_send(
+                        target,
+                        SendRefusal::FileChooserOpen,
+                        CHOOSING_REFUSAL,
+                    );
                 }
                 // A side question goes beside whatever the conversation is
                 // doing: no account routing, queue or wait for the turn. It
@@ -21393,6 +21657,11 @@ impl Cagents {
                 // message still on its way; the draft stays as written.
                 if self.refuse_send(target) {
                     return Task::none();
+                }
+                // Say why the message can't go before an attachment can
+                // defer it to a pane that is already on its way elsewhere.
+                if draft && self.pane_transfer_pending(target.card) {
+                    return self.decline_send(target, SendRefusal::PaneMoving, PANE_MOVING);
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -21429,11 +21698,7 @@ impl Cagents {
                     return Task::none();
                 }
                 // Routing an account writes the composer's conversation over
-                // the card's, so a pane on its way elsewhere is left alone and
-                // a conversation the card has left is caught up first.
-                if draft && self.pane_transfer_pending(target.card) {
-                    return self.decline_send(target, PANE_MOVING);
-                }
+                // the card's, so catch up if the card has moved on first.
                 let workspace_admitted = self.shared_views.reopening.is_none()
                     && !self.chat_has_reopening_attachment(target.card);
                 if workspace_admitted && let Some(stored) = self.replaced_draft(target) {
@@ -21450,9 +21715,9 @@ impl Cagents {
                         {
                             return self.start_chat_draft_for_account(target, Some(account));
                         }
-                        let Some(changed) = self.select_chat_draft_account(target, &account, true)
-                        else {
-                            return Task::none();
+                        let changed = match self.select_chat_draft_account(target, &account, true) {
+                            Ok(task) => task,
+                            Err((reason, note)) => return self.decline_send(target, reason, note),
                         };
                         let held_for_update = self.chat_held_for_update(target);
                         if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -21461,10 +21726,11 @@ impl Cagents {
                         return Task::batch([changed, self.start_chat_draft(target)]);
                     }
                     if account.provider == Provider::Antigravity {
-                        if let Some(runtime) = self.chat_runtime_mut(target) {
-                            runtime.note_attempt(ANTIGRAVITY_NEW_CHAT_NOTE);
-                        }
-                        return Task::none();
+                        return self.decline_send(
+                            target,
+                            SendRefusal::AccountUnavailable,
+                            ANTIGRAVITY_NEW_CHAT_NOTE,
+                        );
                     }
                     // The daemon closes the conversation before moving it, and
                     // a conversation whose turn has ended can still hold a
@@ -21474,8 +21740,7 @@ impl Cagents {
                     if let Some(runtime) = self.chat_runtime_mut(target)
                         && let Some(refusal) = account_switch_hold(&runtime.snapshot)
                     {
-                        runtime.note_attempt(refusal);
-                        return Task::none();
+                        return self.decline_send(target, SendRefusal::AccountUnavailable, refusal);
                     }
                     return self.change_chat_account(
                         target.card,
@@ -21591,11 +21856,26 @@ impl Cagents {
                         },
                     ]);
                 }
-                if (mode == PromptMode::Steer && !runtime.snapshot.capabilities.steer)
-                    || (mode == PromptMode::Queue && !runtime.snapshot.capabilities.queue)
-                    || (mode == PromptMode::Send && runtime.turn_under_way())
-                {
-                    return Task::none();
+                let unavailable = match mode {
+                    PromptMode::Steer if !runtime.snapshot.capabilities.steer => {
+                        Some("This conversation can't accept a message in the current turn.")
+                    }
+                    PromptMode::Queue if !runtime.snapshot.capabilities.queue => {
+                        Some("This conversation can't queue a message right now.")
+                    }
+                    PromptMode::Send if runtime.turn_under_way() => {
+                        // Providers without their own queue can still hold
+                        // a follow-up in this window until the turn ends.
+                        Some(if runtime.submit_modes().contains(&PromptMode::Steer) {
+                            "A turn is under way. Steer your message into it or queue it for the next turn."
+                        } else {
+                            "A turn is under way. Queue your message for the next turn or send it when this one finishes."
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(note) = unavailable {
+                    return self.decline_send(target, SendRefusal::ModeUnavailable, note);
                 }
                 let text = runtime.composer.text();
                 let command = match submission(&text, &runtime.snapshot, &runtime.attachments, mode)
@@ -21618,6 +21898,7 @@ impl Cagents {
                     .unwrap_or_else(|| {
                         self.decline_send(
                             target,
+                            SendRefusal::CommandNotAdmitted,
                             "The conversation could not take this message. Send the draft again.",
                         )
                     });
@@ -23451,6 +23732,16 @@ impl Cagents {
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::Tick => {}
+            Action::SchedulesDue => {
+                let now = chat::now_ms().unwrap_or_default();
+                if self
+                    .channel_ui
+                    .schedule_changes_at
+                    .is_some_and(|at| at <= now)
+                {
+                    self.refresh_sidebar_channels();
+                }
+            }
             Action::RelabelTimes => {
                 let calendar = crate::ui_controls::Calendar::now();
                 for card in self.cards.values_mut() {

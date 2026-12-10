@@ -16,9 +16,7 @@
 //! one. The item itself is untouched, so the raw command and its output stay
 //! one click away.
 
-pub(crate) mod shell;
-
-use super::{Item, ItemContent, ToolStatus};
+use super::{Item, ItemContent, ToolStatus, shell};
 use crate::agent::Provider;
 use serde_json::Value;
 

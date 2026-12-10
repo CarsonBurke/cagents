@@ -2406,6 +2406,125 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
     }
 }
 
+/// A hidden chat's channel row learns from the schedule's own wake that the
+/// provider will run the chat again by itself (#7368): the row shows the
+/// loop mark's words while the chat is idle, not while it works, and drops
+/// them when the work lapses or is stopped, with no new turn.
+#[test]
+fn a_channel_row_says_when_its_idle_chat_runs_again() {
+    use crate::agent::ActivityState;
+    use crate::model::{ChannelId, ProjectChannel, ProjectId, WorktreeId};
+    use crate::repository::RepositoryId;
+    use crate::sidebar::{SidebarFilter, SidebarProject, SidebarWorktree};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let project = ProjectId::new();
+    let channel = ChannelId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "project".into(),
+        FIXTURE_DIRECTORY.into(),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            FIXTURE_DIRECTORY.into(),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+        id: channel,
+        project_id: project,
+        title: "Watch CI".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![card],
+        focused: Some(card),
+        checkout: None,
+    }];
+    drop(app.update(Message::Sidebar(SidebarAction::SetFilter(
+        SidebarFilter::All,
+    ))));
+    let scheduled = |app: &Cagents| {
+        app.sidebar_model.projects[0]
+            .channels
+            .iter()
+            .find(|row| row.id == channel)
+            .unwrap()
+            .scheduled
+            .clone()
+    };
+    // Later than any generation the attach observed.
+    let mut generation = 1 << 40;
+    let mut observe = |app: &mut Cagents, schedule: chat::Schedule| {
+        generation += 1;
+        assert!(handle.observe_schedule_for_test(generation, schedule));
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
+    };
+    let activity = |app: &mut Cagents, state| {
+        handle.observe_activity_for_test(state);
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    };
+    activity(&mut app, ActivityState::Idle);
+    assert_eq!(scheduled(&app), None);
+
+    let now = chat::now_ms().unwrap();
+    let wakeup = chat::Schedule {
+        wakeup: Some(chat::Wakeup {
+            at: now + 30 * 60_000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    observe(&mut app, wakeup.clone());
+    let words = scheduled(&app).expect("an idle chat's wakeup marks its row");
+    assert!(words.starts_with("Wakes at "), "{words}");
+    assert_eq!(
+        app.channel_ui.schedule_changes_at,
+        super::schedule_changes_at(&wakeup, now)
+    );
+
+    // A working chat is already marked as working.
+    activity(&mut app, ActivityState::Working);
+    assert_eq!(scheduled(&app), None);
+    activity(&mut app, ActivityState::Idle);
+    assert!(scheduled(&app).is_some());
+    // Activity that clears and comes back, as it does when the window
+    // stops reading it a while, does not take the schedule with it.
+    app.sidebar_state.clear_agent_activity(card);
+    app.refresh_sidebar_channels();
+    assert_eq!(scheduled(&app), None);
+    activity(&mut app, ActivityState::Idle);
+    assert!(scheduled(&app).is_some());
+
+    // Work that lapsed while nothing was said clears at the check.
+    let lapsed = chat::Schedule {
+        wakeup: Some(chat::Wakeup {
+            at: now - chat::schedule::LAPSE_MS - 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    app.sidebar_state.set_card_schedule(card, lapsed);
+    app.channel_ui.schedule_changes_at = Some(now);
+    drop(app.update(Message::ChatUi(Action::SchedulesDue)));
+    assert_eq!(scheduled(&app), None);
+    assert_eq!(app.channel_ui.schedule_changes_at, None);
+
+    // Stopped work clears the mark without a turn.
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
+    assert!(
+        scheduled(&app).is_some(),
+        "the connection still holds the wakeup"
+    );
+    observe(&mut app, chat::Schedule::default());
+    assert_eq!(scheduled(&app), None);
+}
+
 #[test]
 fn tail_only_history_cannot_replace_a_channels_first_task() {
     use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
@@ -12590,13 +12709,109 @@ fn queue_replaces_steer_during_the_same_pending_paste() {
     assert_eq!(chat_runtime(&app, card).followups.len(), 1);
 }
 
+pub(super) fn assert_send_refusal(
+    target: Target,
+    reason: SendRefusal,
+    draft: &str,
+    attempt: impl FnOnce(),
+) {
+    let refusal = assert_send_recorded(target, draft, attempt);
+    assert!(refusal.contains(&format!("reason={reason:?}")), "{refusal}");
+}
+
+/// Asserts that `attempt` records exactly one refused Send for `target`,
+/// without `draft`'s text, and returns that record.
+pub(super) fn assert_send_recorded(target: Target, draft: &str, attempt: impl FnOnce()) -> String {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("send.log");
+    let log = std::fs::File::create(&path).unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_writer(move || log.try_clone().unwrap())
+        .finish();
+    crate::test_tracing::with_thread_subscriber(subscriber, attempt);
+    let log = std::fs::read_to_string(path).unwrap();
+    let refusals: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("cagents::chat::send:"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{log}");
+    let refusal = refusals[0];
+    assert!(
+        refusal.contains(&format!("card={}", target.card)),
+        "{refusal}"
+    );
+    assert!(
+        refusal.contains(&format!("generation={}", target.generation)),
+        "{refusal}"
+    );
+    assert!(!refusal.contains(draft), "{refusal}");
+    refusal.to_owned()
+}
+
+/// A second press aimed at the composer a successful Send replaced, such as
+/// a double press handled together, is recorded but says nothing: its
+/// message went, and the new composer holds nothing to send.
+#[test]
+fn a_repeated_send_after_the_message_went_stays_quiet() {
+    for (control, started) in [(false, false), (true, false), (false, true)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "first prompt");
+        let sent = chat_runtime(&app, card).target;
+        submit(&mut app, card);
+        let attempt = app
+            .chat_ui
+            .attempt(card)
+            .expect("the first message starts the conversation")
+            .target;
+        assert_ne!(attempt, sent, "the start replaced the draft's composer");
+        if started {
+            let handle = fixture_handle(&app, card, None);
+            answer_start(&mut app, attempt, Ok(handle));
+            assert!(!app.chat_start_pending(card));
+        }
+        app.notices.clear();
+        app.status = None;
+
+        assert_send_recorded(sent, "first prompt", || {
+            let action = if control {
+                Action::SubmitControl(sent, PromptMode::Send)
+            } else {
+                Action::Submit(sent, PromptMode::Send)
+            };
+            drop(app.update(Message::ChatUi(action)));
+        });
+
+        assert!(app.notices.recent().next().is_none());
+        assert!(app.status.is_none());
+        assert!(chat_runtime(&app, card).composer_note().is_none());
+    }
+}
+
 #[test]
 fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
     let _admission = attachment_draft::test_admission();
     let (mut app, card, target) = live_app(Some("thread"));
     write(&mut app, card, "wait until the paste arrives");
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    let paste = app.chat_runtime_mut(target).unwrap().begin_text_paste();
+    drop(app.update(Message::ChatUi(Action::Paste(target))));
+    let clipboard = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_clipboard()
+            .unwrap(),
+    );
+    drop(app.update(Message::ChatUi(Action::PastedImage(clipboard, Ok(None)))));
+    let paste = attachment_inserts::Work::from_pending(
+        chat_runtime(&app, card)
+            .attachment_inserts
+            .admission
+            .pending_text()
+            .unwrap(),
+    );
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     assert!(
         chat_runtime(&app, card)
@@ -12610,10 +12825,17 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
         snapshot.turn_generation += 1;
     });
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
-    drop(app.update(Message::ChatUi(Action::PastedText(
-        paste,
-        Ok(Some(" until it does".into())),
-    ))));
+    assert_send_refusal(
+        target,
+        SendRefusal::TurnChanged,
+        "wait until the paste arrives",
+        || {
+            drop(app.update(Message::ChatUi(Action::PastedText(
+                paste,
+                Ok(Some(" until it does".into())),
+            ))));
+        },
+    );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.turn_under_way());
     assert!(runtime.commands.is_idle());
@@ -12628,6 +12850,55 @@ fn deferred_idle_send_keeps_the_draft_when_a_new_turn_accepts_work_first() {
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+}
+
+#[test]
+fn idle_send_after_a_turn_starts_explains_why_it_cannot_send() {
+    let draft = "Keep this message for later";
+    for (steer, queue, stopping, guidance) in [
+        (
+            true,
+            true,
+            false,
+            "Steer your message into it or queue it for the next turn.",
+        ),
+        (
+            false,
+            false,
+            false,
+            "Queue your message for the next turn or send it when this one finishes.",
+        ),
+        (
+            true,
+            false,
+            true,
+            "Queue your message for the next turn or send it when this one finishes.",
+        ),
+    ] {
+        let (mut app, card, target) = live_app(Some("thread"));
+        write(&mut app, card, draft);
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        republish(&handle, |snapshot| {
+            snapshot.busy = true;
+            snapshot.capabilities.steer = steer;
+            snapshot.capabilities.queue = queue;
+            if stopping {
+                snapshot.detail = chat::TURN_STOPPING.into();
+            }
+        });
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert_send_refusal(target, SendRefusal::ModeUnavailable, draft, || {
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        });
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), draft);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.followups.is_empty());
+        assert_eq!(
+            runtime.composer_note().unwrap(),
+            format!("A turn is under way. {guidance}"),
+        );
+    }
 }
 
 #[test]
@@ -20386,10 +20657,7 @@ fn a_restart_under_way_never_starts_its_replacement_in_a_worktree_being_deleted(
         .begin_deleting(PathBuf::from(FIXTURE_DIRECTORY));
     app.sidebar_state.set_card_activity(
         card,
-        crate::agent::Activity {
-            provider: Provider::Codex,
-            state: crate::agent::ActivityState::Working,
-        },
+        crate::agent::Activity::new(Provider::Codex, crate::agent::ActivityState::Working),
     );
 
     let _ = app.update(Message::ChatUi(fresh_close_answer(closing, Ok(()))));
@@ -23295,6 +23563,27 @@ fn a_first_message_waits_for_its_provider_to_be_ready() {
     );
 }
 
+#[test]
+fn draft_account_selection_keeps_an_already_queued_first_message() {
+    let (mut app, card, target) = starting_app();
+    let handle = fixture_handle(&app, card, None);
+    handle.replace_snapshot_for_test(Snapshot::default());
+    answer_start(&mut app, target, Ok(handle));
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let account = Account::managed(
+        runtime.session.launch.provider,
+        uuid::Uuid::new_v4(),
+        runtime.session.launch.recipe.working_directory.clone(),
+    );
+    let Err((reason, note)) = app.select_chat_draft_account(target, &account, true) else {
+        panic!("an already queued message prevents an account change");
+    };
+    assert_eq!(reason, SendRefusal::FirstMessagePending);
+    assert_eq!(note, FIRST_MESSAGE_PENDING);
+    assert!(chat_runtime(&app, card).queued.is_some());
+}
+
 /// A ready provider's refusal of the first message is its answer, and
 /// is never met by sending the message again: the card goes back to its
 /// draft, with the message where it was written, and the conversation
@@ -24672,6 +24961,79 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
 }
 
 #[test]
+fn explicit_codex_reopen_attaches_after_the_workspace_projects_its_successor() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    app.workspace.resize_viewport(1_600.0);
+    let mut source = chat_runtime(&app, card).session.clone();
+    source.launch.provider = Provider::Codex;
+    source.launch.recipe.program = "codex".into();
+    source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+    source.launch.session_id = None;
+    let allocator = source.proof.clone().unwrap();
+    assert!(
+        source.claim_owned_codex_listener(std::path::Path::new("/run/test-native"), &allocator)
+    );
+    source.launch.session_id = Some(KNOWN_THREAD.into());
+    source.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+    app.fail_runtime(card, "The previous owner stopped".into());
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    app.persist();
+    flush_session(&app);
+
+    let target = app.chat_ui.next_target(card);
+    app.chat_ui.phases.insert(
+        card,
+        Phase::Starting(Box::new(Attempt {
+            target,
+            intent: chat::Intent::RetryStart,
+            session: source.clone(),
+            recovery: None,
+            disconnect: None,
+            upgrade_committed: false,
+            resume_committed: false,
+            shared_attachment: None,
+            reopening_admission: None,
+        })),
+    );
+    let mut successor = source.clone();
+    successor.proof.as_mut().unwrap().host_incarnation = "successor-daemon".into();
+    // The registry publishes the exact descriptor before Resolve returns.
+    app.shared_views.attached.insert(card);
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(successor.clone());
+    let history = vec![presentation_text(
+        "existing-answer",
+        "The saved transcript returns",
+    )];
+    let snapshot = Snapshot {
+        session_id: successor.launch.session_id.clone(),
+        ready: true,
+        items: history.clone(),
+        ..Snapshot::default()
+    };
+    let handle = Arc::new(ClientHandle::fixture_upgrade(
+        source,
+        successor.clone(),
+        snapshot,
+    ));
+    let checkpoint = app.update(Message::ChatUi(Action::Ready(
+        target,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    let receipt = account_commit_reply(checkpoint);
+    assert!(matches!(
+        &receipt,
+        Message::ChatUi(Action::UpgradeCommitted(_, _, Ok(())))
+    ));
+    drop(app.update(receipt));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.connected());
+    assert_eq!(runtime.session, successor);
+    assert_eq!(runtime.snapshot.items, history);
+}
+
+#[test]
 fn account_recovery_keeps_the_saved_identity_until_exact_confirmation() {
     for close_before_ack in [false, true] {
         let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
@@ -24952,10 +25314,7 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
     );
     assert!(old_handle.observe_activity_for_test(ActivityState::Waiting));
     drop(app.update(Message::ChatUi(Action::Wake(old_target, Wake::Activity))));
-    let waiting = Activity {
-        provider: Provider::Codex,
-        state: ActivityState::Waiting,
-    };
+    let waiting = Activity::new(Provider::Codex, ActivityState::Waiting);
     assert_eq!(app.sidebar_state.card_activity(card), Some(waiting));
     assert!(app.sidebar_state.has_card_update(card));
     // Metadata on the same UUID must not spend that actor's attention.
@@ -25065,10 +25424,7 @@ fn confirmed_account_replacement_retires_only_predecessor_attention_without_ackn
     assert!(!app.sidebar_state.has_card_update(card));
     assert_eq!(
         app.sidebar_state.card_activity(card),
-        Some(Activity {
-            provider: Provider::Codex,
-            state: ActivityState::Idle,
-        })
+        Some(Activity::new(Provider::Codex, ActivityState::Idle))
     );
     assert!(app.sidebar_state.has_card_update(unrelated));
     assert_eq!(app.workspace.focused(), focused);

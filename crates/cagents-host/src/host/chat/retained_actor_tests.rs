@@ -1675,6 +1675,16 @@ for line in sys.stdin:
             import signal
             os.kill(os.getpid(), signal.SIGKILL)
         send({'type':'command_lifecycle','command_uuid':received,'state':'started','session_id':session,'uuid':'lifecycle-'+received})
+        if (root/'schedule-before-owner-loss').is_file():
+            send({'type':'assistant','uuid':'schedule-'+received,'session_id':session,'message':{
+                'id':'schedule-'+received,'role':'assistant','content':[
+                    {'type':'tool_use','id':'toolu_retained_schedule','name':'CronCreate',
+                     'input':{'cron':'*/10 * * * *','prompt':'Check the build','recurring':True}}]}})
+            send({'type':'user','uuid':'scheduled-'+received,'session_id':session,'message':{
+                'role':'user','content':[{'type':'tool_result','tool_use_id':'toolu_retained_schedule',
+                    'content':'Scheduled recurring job aaaaaaaa (Every 10 minutes).'}]},
+                'tool_use_result':{'id':'aaaaaaaa','humanSchedule':'Every 10 minutes',
+                                   'recurring':True,'durable':False}})
         for index in range(40):
             message_id=f'frame-{received}-{index}'
             send({'type':'assistant','uuid':message_id,'message':{'id':message_id,'role':'assistant','content':[{'type':'text','text':f'FRAME_{index:03}|'}]}})
@@ -2228,6 +2238,7 @@ fn sigkill_host_fixture(semantic_held: bool) {
             fs::create_dir_all(root.join(path)).unwrap();
         }
         install_provider(&root.join("bin/claude"));
+        fs::write(root.join("schedule-before-owner-loss"), "").unwrap();
         let case = SigkillCase {
             id: uuid::Uuid::new_v4(),
             selected_test: thread::current().name().unwrap().to_owned(),
@@ -2572,6 +2583,11 @@ fn sigkill_host_fixture(semantic_held: bool) {
             },
             "provider never began",
         );
+        case.wait(
+            Duration::from_secs(15),
+            || handle.schedule_pending_until().is_some(),
+            "helper did not learn the schedule before its host died",
+        );
         sigkill_write(
             &root.join("source-ready.json"),
             &SigkillMarker::for_actor(&case, &receipt.identity),
@@ -2621,6 +2637,36 @@ fn sigkill_host_fixture(semantic_held: bool) {
         "transcript did not hydrate after host SIGKILL",
     );
     let snapshot = handle.snapshot(None).unwrap();
+    let [job] = snapshot.schedule.jobs.as_slice() else {
+        panic!("the original helper must still report its scheduled job");
+    };
+    assert_eq!(job.id, "aaaaaaaa");
+    assert!(!job.durable);
+    let now = chat::now_ms().unwrap();
+    assert!(
+        handle
+            .schedule_pending_until()
+            .is_some_and(|until| until > now)
+    );
+    let retirement = handle.try_retire_idle_provider(
+        snapshot.generation,
+        crate::daemon::owned_children::DetachedWork::Stop,
+    );
+    assert_eq!(
+        retirement,
+        Ok(false),
+        "idle retirement must keep the provider"
+    );
+    assert!(
+        handle
+            .try_stop_if_idle(
+                snapshot.generation,
+                crate::daemon::owned_children::DetachedWork::Stop
+            )
+            .is_err_and(|error| error.contains("scheduled work")),
+        "making capacity must also keep the provider while its schedule is pending"
+    );
+    assert!(receipt.identity.record.root.is_current());
     assert_retained_copy_sources(&handle, &snapshot, "One exact killed-host turn");
     let text = snapshot
         .items

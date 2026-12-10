@@ -97,6 +97,134 @@ fn only_the_url_create_prints_last_is_created_and_a_failed_create_creates_nothin
 }
 
 #[test]
+fn heredoc_prose_does_not_hide_a_later_pull_request_create() {
+    let script = "cat >pr.md <<'PR BODY' 3<<-EXAMPLE\n\
+        Don't run the following command.\n\
+        gh pr merge 7\n\
+        PR BODY\n\
+        \tgh pr create --fill\n\
+        \tEXAMPLE\n\
+        gh pr create --body-file pr.md";
+    let output = "https://github.com/o/r/pull/42\n";
+    for script in [
+        script.to_owned(),
+        format!("/bin/bash -lc {}", shell_quote(script)),
+    ] {
+        assert_eq!(
+            of(&command(&script, output, Some(true))),
+            vec![(key("o", "r", 42), Relation::Created)]
+        );
+        assert!(command(&script, output, Some(false)).is_empty());
+    }
+}
+
+#[test]
+fn unquoted_heredoc_joins_escaped_newlines_before_matching_the_delimiter() {
+    for script in [
+        "cat <<EOF\nprefix\\\nEOF\ngh pr merge 7\nEOF\ngh pr view 8",
+        "cat <<-EOF\nE\\\n\tOF\ngh pr merge 7\n\tEOF\ngh pr view 8",
+    ] {
+        assert_eq!(
+            of(&command(script, "", Some(true))),
+            vec![(Reference::Number(8), Relation::Mentioned)]
+        );
+    }
+}
+
+#[test]
+fn create_uses_its_own_output_and_exit_status() {
+    let output = "https://github.com/o/r/pull/42";
+    for script in [
+        "gh pr create --fill | cat",
+        "cd /work/app && gh pr create --fill |\n /bin/cat",
+        "gh pr create --fill && gh pr view --web",
+        "(cd /work/app && gh pr create --fill 2>&1)",
+        "/bin/bash --noprofile --norc -lc 'gh pr create --fill'",
+        "cat <<-EOF\n\\\n\tEOF\ngh pr create --fill",
+        "gh pr create --body \"$(cat <<< text\n)\"",
+        "gh pr create --title '--dry-run'",
+    ] {
+        assert!(
+            of(&command(script, output, Some(true)))
+                .contains(&(key("o", "r", 42), Relation::Created)),
+            "{script}"
+        );
+        assert!(
+            !of(&command(script, output, Some(false)))
+                .contains(&(key("o", "r", 42), Relation::Created)),
+            "{script}"
+        );
+    }
+    for script in [
+        "cat <<'EOF'\nDon't mention this example.\nEOF\ngh pr create --fill || gh pr view 42 --json url",
+        "gh pr create --fill; gh pr view 42 --json url",
+        "gh pr view 42 --jq .url && gh pr create --fill | cat",
+        "gh pr create --fill | cat <&3",
+        "gh pr create --fill | cat 0>&3",
+        "gh pr create --fill | cat <>result",
+        "gh pr create --fill &",
+        "true ||\n gh pr create --fill",
+        "true || (cd /work/app && gh pr create --fill)",
+        "gh pr view 42 --jq .url && gh pr create --fill >/dev/null",
+        "gh pr view 42 --jq .url && gh pr create --fill 1>&-",
+        "gh pr view 42 --jq .url && gh pr create --fill; result=$?",
+        "gh pr create --dry-run",
+    ] {
+        assert!(
+            command(script, output, Some(true))
+                .iter()
+                .all(|signal| signal.relation != Relation::Created),
+            "{script}"
+        );
+    }
+}
+
+#[test]
+fn provider_trailers_can_follow_the_created_pull_request_url() {
+    let output = "https://github.com/o/r/pull/42\n\
+        Process exited with code 0\n\
+        Wall time: 0.2 seconds\n\
+        Original token count: 12\n\
+        <system-reminder>Example: https://github.com/o/r/pull/50\n\
+        </system-reminder>\n";
+    assert_eq!(
+        of(&command("gh pr create --fill", output, None)),
+        vec![(key("o", "r", 42), Relation::Created)]
+    );
+    assert!(
+        command(
+            "gh pr create --fill",
+            &output.replace("code 0", "code 1"),
+            None
+        )
+        .is_empty()
+    );
+    assert!(
+        command(
+            "gh pr create --fill",
+            "https://github.com/o/r/pull/42\nfailed to create",
+            None
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_command_that_cannot_be_lexed_preserves_explicit_mentions() {
+    assert_eq!(
+        of(&command(
+            "gh pr create --body 'Broken quote for https://github.com/o/r/pull/41",
+            "https://github.com/o/r/pull/42\nExit code: 1",
+            Some(false)
+        )),
+        vec![
+            (key("o", "r", 41), Relation::Mentioned),
+            (key("o", "r", 42), Relation::Mentioned),
+        ]
+    );
+}
+
+#[test]
 fn gh_flags_with_and_without_values_keep_the_selector() {
     assert_eq!(
         of(&command("gh pr checks --fail-fast 12", "", Some(true))),

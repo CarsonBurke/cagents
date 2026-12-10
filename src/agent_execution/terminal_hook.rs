@@ -9,11 +9,16 @@
 //! fails, it prints nothing and succeeds, so the provider carries on as if no
 //! hook ran. It never starts a daemon.
 
+#[cfg(feature = "host")]
+pub mod launch;
+
 use crate::{
     agent::Provider,
     agent_execution::{AUTHORITY_ENV, Authority, Operation, Reply, mailbox::Hook},
     control::ControlClient,
+    terminal_ipc::named::{Operation as _, TerminalHookActivity},
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
@@ -24,8 +29,9 @@ use std::{
 /// The argument that runs [`entry`].
 pub const HOOK_ARG: &str = "--terminal-hook";
 
-/// The most hook input read. Antigravity's is a few hundred bytes.
-const MAX_INPUT_BYTES: u64 = 64 * 1024;
+/// Tool hooks can include the tool's input and result. Retain only the fields
+/// used to route the event, with a separate bound on the wire payload.
+const MAX_INPUT_BYTES: u64 = 8 * 1024 * 1024;
 
 /// How long the hook waits for the daemon, connecting included. It runs
 /// before every model call, so a busy daemon must not slow the agent; the
@@ -48,26 +54,34 @@ pub fn entry() -> bool {
         .next()
         .and_then(|name| Provider::from_program(&name.to_string_lossy()));
     let event = arguments.next();
-    let mut input = Vec::new();
-    // The provider waits for its input to be read.
-    let read = io::stdin()
-        .take(MAX_INPUT_BYTES + 1)
-        .read_to_end(&mut input);
-    if read.is_err() || input.len() as u64 > MAX_INPUT_BYTES {
-        return true;
-    }
-    let (Some(provider), Some(event)) = (provider, event) else {
-        return true;
+    let mut stdin = io::stdin().lock();
+    let input = match (provider, event) {
+        (Some(provider), Some(event))
+            if std::env::var_os(AUTHORITY_ENV).is_some()
+                && std::env::var_os(TERMINAL_MARKER).is_some() =>
+        {
+            let mut bounded = (&mut stdin).take(MAX_INPUT_BYTES + 1);
+            let input = serde_json::from_reader::<_, Input>(&mut bounded).ok();
+            input
+                .filter(|_| bounded.limit() > 0)
+                .map(|input| (provider, event, input))
+        }
+        _ => None,
     };
-    if std::env::var_os(AUTHORITY_ENV).is_none() || std::env::var_os(TERMINAL_MARKER).is_none() {
-        return true;
-    }
-    let Ok(input) = serde_json::from_slice::<Value>(&input) else {
+    // Read through EOF even when an invalid or oversized event is ignored.
+    // A provider sending its payload should never see a broken pipe from us.
+    let _ = io::copy(&mut stdin, &mut io::sink());
+    let Some((provider, event, input)) = input else {
         return true;
     };
     let deadline = Instant::now() + ANSWER_WAIT;
     if let Some(answer) = answer(provider, &event.to_string_lossy(), &input, |take| {
-        ask(provider, take, deadline)
+        let working = match (provider, event.to_str()?) {
+            (Provider::Antigravity, "PreInvocation") => Some(true),
+            (Provider::Antigravity, "SessionStart" | "Stop") => Some(false),
+            _ => None,
+        };
+        ask(provider, take, working, deadline)
     }) {
         let mut stdout = io::stdout().lock();
         let _ = writeln!(stdout, "{answer}").and_then(|()| stdout.flush());
@@ -77,27 +91,63 @@ pub fn entry() -> bool {
 
 /// Ask the daemon, by `deadline`, for the messages waiting for this session,
 /// framed as one prompt when `take`, or only show it that the hook runs.
-fn ask(provider: Provider, take: bool, deadline: Instant) -> Option<String> {
+fn ask(provider: Provider, take: bool, working: Option<bool>, deadline: Instant) -> Option<String> {
     let socket = crate::terminal_ipc::local_daemon_socket_path().ok()?;
     let mut client = ControlClient::connect_before(&socket, deadline).ok()?;
-    let take_until_ms = take.then(|| {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let left = deadline.saturating_duration_since(Instant::now());
-        u64::try_from((now + left).as_millis()).unwrap_or(u64::MAX)
-    });
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let left = deadline.saturating_duration_since(Instant::now());
+    let deadline_ms = u64::try_from((now + left).as_millis()).unwrap_or(u64::MAX);
+    let authority = Authority::from_environment();
+    if let Some(working) = working
+        && client.supports(TerminalHookActivity::CAPABILITY)
+    {
+        return client
+            .request_named_until(
+                TerminalHookActivity {
+                    authority,
+                    working,
+                    take,
+                    deadline_ms,
+                },
+                deadline,
+            )
+            .ok()
+            .flatten()
+            .flatten();
+    }
+    // Old daemons already know how to deliver, without the activity report.
     match client.agent_before(
-        Authority::from_environment(),
+        authority,
         Operation::Hook(Hook {
             provider,
-            take_until_ms,
+            take_until_ms: take.then_some(deadline_ms),
         }),
         Some(deadline),
     ) {
         Ok(Reply::Hook(text)) => text,
         _ => None,
     }
+}
+
+#[derive(Deserialize)]
+struct Input {
+    hook_event_name: Option<String>,
+    #[serde(rename = "agent_id", default, deserialize_with = "present")]
+    subagent: bool,
+    #[serde(rename = "parentConversationId")]
+    parent_conversation: Option<String>,
+    #[serde(rename = "rootConversationId")]
+    root_conversation: Option<String>,
+    #[serde(rename = "conversationId")]
+    conversation: Option<String>,
+    #[serde(rename = "terminationReason")]
+    termination: Option<String>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 /// The provider's answer to `event`, carrying the messages `ask(true)`
@@ -108,11 +158,29 @@ fn ask(provider: Provider, take: bool, deadline: Instant) -> Option<String> {
 fn answer(
     provider: Provider,
     event: &str,
-    input: &Value,
+    input: &Input,
     ask: impl FnOnce(bool) -> Option<String>,
 ) -> Option<Value> {
     match provider {
         Provider::Antigravity => antigravity(event, input, ask),
+        Provider::Claude | Provider::Codex
+            if !input.subagent && input.hook_event_name.as_deref() == Some(event) =>
+        {
+            match event {
+                "SessionStart" => {
+                    ask(false);
+                    None
+                }
+                "UserPromptSubmit" | "PostToolUse" => Some(json!({
+                    "hookSpecificOutput": {
+                        "hookEventName": event,
+                        "additionalContext": ask(true)?,
+                    }
+                })),
+                "Stop" => Some(json!({ "decision": "block", "reason": ask(true)? })),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -127,19 +195,14 @@ fn answer(
 /// its own conversation; the messages are its lead's, so it takes none.
 fn antigravity(
     event: &str,
-    input: &Value,
+    input: &Input,
     ask: impl FnOnce(bool) -> Option<String>,
 ) -> Option<Value> {
-    let field = |name| {
-        input
-            .get(name)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-    };
-    let subagent = field("parentConversationId").is_some()
-        || field("rootConversationId")
-            .zip(field("conversationId"))
-            .is_some_and(|(root, conversation)| root != conversation);
+    let nonempty = |value: &Option<String>| value.as_ref().is_some_and(|text| !text.is_empty());
+    let subagent = nonempty(&input.parent_conversation)
+        || (nonempty(&input.root_conversation)
+            && nonempty(&input.conversation)
+            && input.root_conversation != input.conversation);
     if subagent {
         return None;
     }
@@ -152,10 +215,12 @@ fn antigravity(
             "injectSteps": [{ "systemMessage": { "systemMessage": ask(true)? } }]
         })),
         // A turn the person cancelled or that failed is theirs to restart.
-        "Stop"
-            if input.get("terminationReason").and_then(Value::as_str) == Some("NO_TOOL_CALL") =>
-        {
+        "Stop" if input.termination.as_deref() == Some("NO_TOOL_CALL") => {
             Some(json!({ "decision": "continue", "reason": ask(true)? }))
+        }
+        "Stop" => {
+            ask(false);
+            None
         }
         _ => None,
     }
@@ -169,8 +234,17 @@ mod tests {
     /// The answer to `event`, and what the daemon was asked: `Some(true)`
     /// to take the messages, `Some(false)` only to see the hook.
     fn answered(event: &str, input: Value) -> (Option<Value>, Option<bool>) {
+        provider_answer(Provider::Antigravity, event, input)
+    }
+
+    fn provider_answer(
+        provider: Provider,
+        event: &str,
+        input: Value,
+    ) -> (Option<Value>, Option<bool>) {
+        let input = serde_json::from_value(input).unwrap();
         let asked = Cell::new(None);
-        let answer = answer(Provider::Antigravity, event, &input, |take| {
+        let answer = answer(provider, event, &input, |take| {
             asked.set(Some(take));
             take.then(|| "From lead: hello".into())
         });
@@ -208,7 +282,7 @@ mod tests {
         for reason in ["USER_CANCELED", "ERROR"] {
             assert_eq!(
                 answered("Stop", json!({"terminationReason": reason})),
-                (None, None)
+                (None, Some(false))
             );
         }
     }
@@ -226,7 +300,8 @@ mod tests {
 
     #[test]
     fn nothing_waiting_answers_nothing() {
-        let answer = answer(Provider::Antigravity, "PreInvocation", &json!({}), |_| None);
+        let input = serde_json::from_value(json!({})).unwrap();
+        let answer = answer(Provider::Antigravity, "PreInvocation", &input, |_| None);
         assert_eq!(answer, None);
     }
 
@@ -240,12 +315,51 @@ mod tests {
     }
 
     #[test]
-    fn other_providers_take_nothing() {
-        let asked = Cell::new(false);
-        let answer = answer(Provider::Claude, "PreInvocation", &json!({}), |_| {
-            asked.set(true);
-            None
-        });
-        assert_eq!((answer, asked.get()), (None, false));
+    fn claude_and_codex_prove_the_hook_and_deliver_at_turn_boundaries() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            assert_eq!(
+                provider_answer(
+                    provider,
+                    "SessionStart",
+                    json!({"hook_event_name": "SessionStart"})
+                ),
+                (None, Some(false))
+            );
+            for event in ["UserPromptSubmit", "PostToolUse"] {
+                assert_eq!(
+                    provider_answer(provider, event, json!({"hook_event_name": event})),
+                    (
+                        Some(json!({"hookSpecificOutput": {
+                            "hookEventName": event,
+                            "additionalContext": "From lead: hello",
+                        }})),
+                        Some(true)
+                    )
+                );
+            }
+            assert_eq!(
+                provider_answer(provider, "Stop", json!({"hook_event_name": "Stop"})),
+                (
+                    Some(json!({"decision": "block", "reason": "From lead: hello"})),
+                    Some(true)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn claude_and_codex_ignore_subagents_and_misrouted_events() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            for input in [
+                json!({"hook_event_name": "PostToolUse", "agent_id": "child"}),
+                json!({"hook_event_name": "UserPromptSubmit"}),
+                json!({}),
+            ] {
+                assert_eq!(
+                    provider_answer(provider, "PostToolUse", input),
+                    (None, None)
+                );
+            }
+        }
     }
 }

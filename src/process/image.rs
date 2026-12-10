@@ -342,7 +342,7 @@ mod darwin {
         pub(crate) fn clone_image() -> io::Result<PathBuf> {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let image = pinned_image()?;
-            let images = crate::instance::runtime_directory()?.join("images");
+            let images = crate::user_runtime::runtime_directory()?.join("images");
             crate::secure_file::prepare_private_directory(&images)?;
             sweep(&images);
             let directory = images.join(format!(

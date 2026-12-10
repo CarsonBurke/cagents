@@ -734,8 +734,11 @@ fn row_name(
     }
     if let Some(pr) = indicators.pull_request {
         name.push_str(&format!(", pull request #{}", pr.number));
-        if let Some(state) = pr.state {
+        if let Some(state) = pr.shown_state() {
             name.push_str(&format!(" {}", state.label().to_lowercase()));
+        } else if pr.state_lapsed() {
+            name.push_str(", ");
+            name.push_str(&pr.state_words());
         }
         if pr.review_requested() {
             name.push_str(", review requested");
@@ -1349,7 +1352,15 @@ impl<'a> View<'a> {
             .center(Length::Fixed(f32::from(design::ROW_ICON_SIZE)))
             .into()
         } else if let Some(pr) = indicators.pull_request {
-            crate::ui_controls::pull_request_state_glyph(pr.state, design::ROW_ICON_SIZE)
+            let glyph = crate::ui_controls::pull_request_state_glyph(
+                pr.shown_state(),
+                design::ROW_ICON_SIZE,
+            );
+            if pr.state_lapsed() {
+                crate::interaction::tooltip(glyph, pr.state_words())
+            } else {
+                glyph
+            }
         } else {
             widget::icon(
                 if primary {
@@ -1563,7 +1574,7 @@ impl<'a> View<'a> {
             // checkout is the one worth cleaning up.
             if let Some(
                 state @ (WorktreePullRequestState::Merged | WorktreePullRequestState::Closed),
-            ) = pr.state
+            ) = pr.shown_state()
             {
                 facts.push(
                     design::caption(state.label())
@@ -1940,6 +1951,58 @@ mod tests {
         )
     }
 
+    /// A checkout's pull request says its state, checks and review only
+    /// while its project's last read of GitHub vouches for them, and then
+    /// says what it was and that GitHub has not confirmed it since.
+    #[test]
+    fn a_checkout_stops_announcing_its_pull_request_state_once_it_lapses() {
+        use crate::ui_controls::Holds;
+        let mut project = project("widgets", vec![worktree("/src/widgets", "fix", 0)]);
+        let mut pull_request = crate::sidebar::SidebarPullRequest::new(
+            project.id,
+            20,
+            "Change 20".into(),
+            "https://github.com/acme/widgets/pull/20".parse().unwrap(),
+            "fix".into(),
+            None,
+            false,
+            crate::sidebar::CheckStatus::Pending,
+        );
+        pull_request.state = Some(WorktreePullRequestState::Open);
+        pull_request.needs_review = true;
+        project.worktrees[0].set_pull_request(pull_request);
+        let announced = |project: &SidebarProject| {
+            let tree = &project.worktrees[0];
+            let indicators = crate::sidebar::worktree_indicators(tree);
+            row_name(tree, false, false, &indicators, 0)
+        };
+        let read = Some(1_000);
+        let lapse = WorktreePullRequestState::Open.holds_until(read);
+
+        // A read that still vouches for every state is the rows' default.
+        let fresh = Holds::at(lapse - 1, read);
+        assert!(project.pull_requests_held_as(fresh));
+        project.hold_pull_requests(fresh);
+        assert!(project.pull_requests_held_as(fresh));
+        let name = announced(&project);
+        assert!(name.contains("pull request #20 open"), "{name}");
+        assert!(name.contains("review requested"), "{name}");
+        let pr = project.worktrees[0].pull_request().unwrap();
+        assert!(pr.active_checks().is_some());
+
+        project.hold_pull_requests(Holds::at(lapse, read));
+        let name = announced(&project);
+        assert!(name.contains("pull request #20, Open as of "), "{name}");
+        assert!(!name.contains("review requested"), "{name}");
+        let pr = project.worktrees[0].pull_request().unwrap();
+        assert_eq!(pr.shown_state(), None);
+        assert_eq!(pr.active_checks(), None);
+
+        // A newer read brings it all back.
+        project.hold_pull_requests(Holds::at(lapse, Some(lapse)));
+        assert!(announced(&project).contains("pull request #20 open"));
+    }
+
     fn worktree_labels(state: &State, projects: &[SidebarProject]) -> Vec<String> {
         state
             .entries
@@ -2149,6 +2212,7 @@ mod tests {
                 review: None,
                 merges_cleanly: None,
                 size: None,
+                holds: Default::default(),
             });
         let mut state = State::default();
         state.refresh(1, &projects);
