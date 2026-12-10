@@ -1124,9 +1124,16 @@ A failing verdict is not retested on its own: to test a commit again, such as
 after a flaky failure, remove its `verdicts/SHA.json`. If that commit is the
 newest one tested, the watcher tests it again on its next run.
 
-After this change merges, install **one** user timer on fw16, from an updated
-main checkout. Put this in `~/.config/systemd/user/cagents-main-sentinel.service`,
-replacing `/absolute/path/to/cagents` in both places:
+Install **one** user timer on fw16. The watcher runs from its own worktree,
+`.worktrees/main-build-sentinel-runner`, which it moves to the `origin/main` its
+previous run fetched before handing each run over to the copy there, so fixes to
+the watcher take effect within a run of merging, whatever the main checkout
+holds. It leaves the worktree where it is while another watcher runs from it,
+and runs the copy it was started from if it cannot use the worktree. Create the
+worktree with `git worktree add --detach .worktrees/main-build-sentinel-runner
+origin/main` from the repository, then put this in
+`~/.config/systemd/user/cagents-main-sentinel.service`, replacing
+`/absolute/path/to/cagents` in both places:
 
 ```ini
 [Unit]
@@ -1134,7 +1141,7 @@ Description=Compile cagents main after merges
 
 [Service]
 Type=oneshot
-ExecStart=/absolute/path/to/cagents/scripts/main-build-sentinel --repository /absolute/path/to/cagents
+ExecStart=/absolute/path/to/cagents/.worktrees/main-build-sentinel-runner/scripts/main-build-sentinel --repository /absolute/path/to/cagents
 TimeoutStartSec=infinity
 Environment=PATH=%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 ```

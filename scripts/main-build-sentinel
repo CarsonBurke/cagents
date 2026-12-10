@@ -1278,6 +1278,59 @@ def rustup_first(environment):
     return dict(environment, PATH=os.pathsep.join([str(proxies), *rest]))
 
 
+RUNNER = "main-build-sentinel-runner"
+HANDED_OVER = "CAGENTS_SENTINEL_HANDED_OVER"
+
+
+def newest_watcher(repository):
+    """This watcher as of the newest main the repository has fetched.
+
+    A unit starts the watcher from a checkout nobody updates, so fixes to it
+    would never run. The watcher keeps `.worktrees/main-build-sentinel-runner`
+    at the `origin/main` its last run fetched and hands each run over to the
+    copy there. The lock it returns, shared, stays held while that copy runs,
+    so a later run moves the worktree only when no watcher is running from it.
+    Returns None, to run as is, when it cannot use the worktree."""
+    worktrees = repository / ".worktrees"
+    runner = worktrees / RUNNER
+    worktrees.mkdir(exist_ok=True)
+    lock = (worktrees / f".{RUNNER}.lock").open("a")
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Another watcher runs from it: run that copy as it is.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        else:
+            tip = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
+            if not (runner / ".git").exists():
+                git(repository, "worktree", "add", "--detach", str(runner), tip)
+            elif git(runner, "rev-parse", "HEAD") != tip:
+                git(runner, "checkout", "--quiet", "--force", "--detach", tip)
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        script = runner / "scripts/main-build-sentinel"
+        if not os.access(script, os.X_OK):
+            raise FileNotFoundError(script)
+    except Exception as error:
+        lock.close()
+        print(f"main-build-sentinel: running this checkout's watcher, not main's: {error!r}",
+              file=sys.stderr, flush=True)
+        return None
+    return script, lock
+
+
+def hand_over(repository):
+    """Run the rest of this command as main's watcher, if there is one."""
+    if os.environ.get(HANDED_OVER) == "1":
+        return
+    found = newest_watcher(repository)
+    if found is None:
+        return
+    script, lock = found
+    os.set_inheritable(lock.fileno(), True)
+    os.execve(script, [str(script), *sys.argv[1:]], os.environ | {HANDED_OVER: "1"})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repository", type=Path, required=True)
@@ -1291,6 +1344,7 @@ def main():
     if socket.gethostname().split(".")[0] != "fw16":
         parser.error("run this watcher on fw16; builds still go through scripts/cargo-gate")
     os.environ.update(rustup_first(os.environ))
+    hand_over(args.repository.resolve())
     # Some UI test runs need more files than a service's default limit of 1024.
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
