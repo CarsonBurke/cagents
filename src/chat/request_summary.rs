@@ -14,6 +14,7 @@
 //! it from the call it was asked about, as an [`ApprovalLine`]; only such a
 //! line can show the whole approval and offer it in one tap.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -165,9 +166,33 @@ impl Request {
             text
         };
         let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-        let first = lines.next().unwrap_or_default();
+        let first = self.redact_approval(lines.next().unwrap_or_default());
         let ending = if lines.next().is_some() { "…" } else { "" };
-        presentation::line_ending_with(first, ending, SUMMARY_CHARS)
+        presentation::line_ending_with(&first, ending, SUMMARY_CHARS)
+    }
+
+    /// A title kept in a decision may itself name the command.
+    pub(crate) fn recorded_title(&self) -> String {
+        let title = if self.kind == RequestKind::Approval {
+            scanned(&self.title)
+        } else {
+            &self.title
+        };
+        self.redact_approval(title).into_owned()
+    }
+
+    fn redact_approval<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        if self.kind != RequestKind::Approval {
+            return Cow::Borrowed(text);
+        }
+        // Look at the same characters that can appear in the saved headline,
+        // even if the provider inserted control sequences inside a key.
+        let plain = presentation::line(text, SCANNED_BYTES);
+        if let Some(end) = credential_prefix(&plain) {
+            let separator = if plain[..end].ends_with('=') { "" } else { " " };
+            return Cow::Owned(format!("{}{separator}[redacted]", &plain[..end]));
+        }
+        Cow::Borrowed(text)
     }
 
     /// What the request's line reads, from the provider's own `line` for an
@@ -510,6 +535,52 @@ fn secret(key: &str) -> bool {
         ]
         .iter()
         .any(|word| key.contains(word))
+}
+
+/// The prefix ending at a credential assignment, option, or header. Drop
+/// the rest of the line, since an approval can quote a shell script or a
+/// multiword value and its display text cannot reliably delimit the value.
+fn credential_prefix(line: &str) -> Option<usize> {
+    let name_char =
+        |character: char| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.');
+    let mut end = 0;
+    while let Some(start) = line[end..].find(name_char) {
+        let start = end + start;
+        end = start
+            + line[start..]
+                .find(|c| !name_char(c))
+                .unwrap_or(line.len() - start);
+        let name = &line[start..end];
+        let tail = line[end..]
+            .strip_prefix(['\'', '"'])
+            .unwrap_or(&line[end..]);
+        let delimiter = tail.trim_start();
+        let assignment = ["+=", "=", ":"]
+            .into_iter()
+            .find(|&mark| delimiter.starts_with(mark));
+        if (name.starts_with('-') || assignment.is_some()) && credential_name(name) {
+            return Some(assignment.map_or(end, |mark| line.len() - delimiter.len() + mark.len()));
+        }
+    }
+    None
+}
+
+fn credential_name(name: &str) -> bool {
+    let name = name.trim_start_matches('-').to_ascii_lowercase();
+    if matches!(name.as_str(), "pgpassword" | "mysql_pwd") {
+        return true;
+    }
+    let mut parts = name.rsplit(['-', '_', '.']);
+    match parts.next().unwrap_or_default() {
+        "token" | "password" | "passwd" | "secret" | "credential" | "credentials"
+        | "authorization" | "cookie" | "apikey" | "accesskey" | "privatekey" | "clientsecret"
+        | "accesstoken" | "refreshtoken" | "authtoken" => true,
+        "key" => matches!(
+            parts.next(),
+            None | Some("api" | "access" | "private" | "secret")
+        ),
+        _ => false,
+    }
 }
 
 /// What the request is called, or the start of what it says, when nothing

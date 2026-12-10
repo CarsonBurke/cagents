@@ -71,6 +71,82 @@ fn a_headline_keeps_only_a_commands_first_line() {
 }
 
 #[test]
+fn recorded_command_headlines_drop_credential_values() {
+    for (command, expected) in [
+        ("TOKEN=fixture-secret ./deploy", "TOKEN=[redacted]"),
+        (
+            "env GH_TOKEN='fixture secret' ./deploy",
+            "env GH_TOKEN=[redacted]",
+        ),
+        (
+            "run --password fixture\\ secret --verbose",
+            "run --password [redacted]",
+        ),
+        (
+            "run --client-secret=\"fixture secret\"",
+            "run --client-secret=[redacted]",
+        ),
+        (
+            "curl -H 'Authorization: Bearer fixture-secret' example.test",
+            "curl -H 'Authorization: [redacted]",
+        ),
+        (
+            "curl --header=\"X-Api-Key: fixture-secret\" example.test",
+            "curl --header=\"X-Api-Key: [redacted]",
+        ),
+        ("run --apiKey fixture-secret", "run --apiKey [redacted]"),
+        ("PGPASSWORD=fixture-secret psql", "PGPASSWORD=[redacted]"),
+        (
+            "sh -c 'run -password fixture-secret'",
+            "sh -c 'run -password [redacted]",
+        ),
+        (
+            "run --max-tokens 100 APP_MODE=test",
+            "run --max-tokens 100 APP_MODE=test",
+        ),
+    ] {
+        let approval = request(
+            RequestKind::Approval,
+            "Command approval",
+            &format!("Run the command\n\n{command}\n\nWorking directory: /work"),
+        );
+        assert_eq!(
+            crate::permission_review::summary(&approval),
+            format!("Run: {expected}")
+        );
+    }
+
+    let approval = request(
+        RequestKind::Approval,
+        "Claude: Bash",
+        &format!(
+            "Deploy\n\n```sh\nOPENAI_API_KEY=\"{}\" ./deploy\n```",
+            "界".repeat(400)
+        ),
+    );
+    assert_eq!(
+        crate::permission_review::summary(&approval),
+        "Bash: OPENAI_API_KEY=[redacted]"
+    );
+}
+
+#[test]
+fn a_recorded_approval_title_cannot_keep_credentials_outside_its_headline() {
+    let mut approval = request(RequestKind::Approval, "run --token fixture-secret", "");
+    assert_eq!(
+        crate::permission_review::title(&approval),
+        "run --token [redacted]"
+    );
+    assert_eq!(
+        crate::permission_review::summary(&approval),
+        "run --token [redacted]"
+    );
+
+    approval.title = format!("{} TOKEN=fixture-secret", "x".repeat(SCANNED_BYTES));
+    assert!(!crate::permission_review::title(&approval).contains("fixture-secret"));
+}
+
+#[test]
 fn a_claude_edit_names_its_file_inside_the_session_directory() {
     let edit = request(
         RequestKind::Approval,
