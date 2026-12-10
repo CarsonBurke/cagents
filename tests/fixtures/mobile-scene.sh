@@ -99,15 +99,22 @@ chat() {
     sleep 4
 }
 
+# untitled JSON PROJECT: whether a session listing has a live terminal agent
+# in PROJECT that nothing names yet.
+untitled() {
+    jq -e --arg project "$2" 'any(.data.sessions[]; .surface == "terminal" and .project == $project and (.title // "") == "" and .state != "exited")' <<<"$1" >/dev/null
+}
+
 # terminal PROJECT PROMPT TITLE LISTING: Claude Code's interactive CLI in a terminal of
 # its own, which the daemon adopts as a terminal agent. (`agent spawn
 # --surface terminal` would start a chat with a console view instead.) An
 # adopted terminal belongs to no channel; the fixture's interactive claude
 # plays the prompt's turns from fixture-terminal-turns.json. One LISTING
-# (\`ls --all\`) shows as TITLE is kept rather than started again.
+# (\`ls --all\`) shows as TITLE is kept rather than started again; with an
+# empty TITLE, an unnamed one in the project is.
 terminal() {
-    if titled "$4" "$3"; then
-        printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
+    if { [ -n "$3" ] && titled "$4" "$3"; } || { [ -z "$3" ] && untitled "$4" "$1"; }; then
+        printf 'mobile-scene: kept "%s" from an earlier run\n' "${3:-$2}" >&2
         return 0
     fi
     evidence cli terminal spawn --cwd "$projects/$1" -- claude "$2" >/dev/null
@@ -160,7 +167,8 @@ JSON
 JSON
     chat ferry "Crash on resume" "Find why the app crashes when resuming from the background" waiting
 
-    # Terminal agents: one at work, one stopped at a permission prompt.
+    # Terminal agents: one at work, one stopped at a permission prompt, and
+    # one that hasn't set a terminal title, so nothing names it yet.
     cat >"$config/fixture-terminal-turns.json" <<'JSON'
 {
   "Renew the staging TLS certificates": {
@@ -179,6 +187,14 @@ JSON
       {"text": "Two files changed. I'll commit the sync fix and drop the scratch notes."}
     ],
     "permission": {"title": "Bash command", "command": "git clean -fd && git commit -am 'Resolve sync conflicts offline'", "description": "Remove untracked files and commit", "always": "git commands in this project"}
+  },
+  "Tidy the changelog before the release": {
+    "steps": [
+      {"tool": "Read", "args": "CHANGELOG.md", "result": ["Read 212 lines"]},
+      {"text": "Three entries repeat the same fix. I'll merge them under 4.12."}
+    ],
+    "spinner": "Merging entries…",
+    "elapsed": "24s"
   }
 }
 JSON
@@ -186,6 +202,7 @@ JSON
     sessions=$(evidence cli --json ls --all)
     terminal edge-proxy "Renew the staging TLS certificates" "Renew staging TLS" "$sessions"
     terminal journal "Clean up the offline-mode branch" "Offline-mode cleanup" "$sessions"
+    terminal atlas "Tidy the changelog before the release" "" "$sessions"
 
     # The working chat: a plan, a command and an edit, then it waits for
     # `stream` and streams a long answer.

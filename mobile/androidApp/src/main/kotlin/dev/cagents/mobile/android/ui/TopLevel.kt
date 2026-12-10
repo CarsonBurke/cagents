@@ -214,8 +214,49 @@ fun ThreePaneScaffoldScope.ChoosePlaceholder(text: String) {
     }
 }
 
-fun sessionTitle(session: Session): String =
-    session.title?.takeIf { it.isNotBlank() }
-        ?: session.project?.takeIf { it.isNotBlank() }?.let { "Untitled · $it" }
-        ?: session.providerLabel
-        ?: "Untitled session"
+/**
+ * What a session is called, and what that name already says, so the lines
+ * beside it needn't say it again. One the provider hasn't named yet, such as
+ * a terminal agent before its first title, is called by what it is and where
+ * it works, "Claude Code in journal", so agents in one project stay apart and
+ * a notification still says which it is.
+ */
+data class SessionName(
+    val text: String,
+    /** The provider's label, when the name says it. */
+    val provider: String? = null,
+    /** The folder or project, when the name says it. */
+    val folder: String? = null,
+) {
+    /** [label], unless this name says it already. */
+    fun besideIt(label: String?): String? = label?.takeIf { it.isNotBlank() && it != provider }
+
+    /** [place], a project's name, unless this name says it already. */
+    fun placeBesideIt(place: String?): String? = place?.takeIf { it.isNotBlank() && it != folder }
+}
+
+fun sessionName(session: Session): SessionName {
+    session.title?.takeIf { it.isNotBlank() }?.let { return SessionName(it) }
+    val provider = session.providerLabel?.takeIf { it.isNotBlank() }
+    val folder = sessionFolder(session)
+    return when {
+        provider != null && folder != null -> SessionName("$provider in $folder", provider, folder)
+        provider != null -> SessionName(provider, provider)
+        folder != null -> SessionName("Untitled session in $folder", folder = folder)
+        else -> SessionName("Untitled session")
+    }
+}
+
+fun sessionTitle(session: Session): String = sessionName(session).text
+
+/**
+ * The folder a session works in, by name, else its project's name. A linked
+ * worktree's folder is named after its branch, which the session's row shows
+ * already, so it goes by its project.
+ */
+private fun sessionFolder(session: Session): String? {
+    val project = session.project?.takeIf { it.isNotBlank() }
+    if (session.worktree != null && project != null) return project
+    return session.directory?.trimEnd('/', '\\')?.substringAfterLast('/')?.substringAfterLast('\\')?.takeIf { it.isNotBlank() }
+        ?: project
+}
