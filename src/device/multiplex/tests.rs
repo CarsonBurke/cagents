@@ -1,11 +1,13 @@
 use super::*;
+use crate::device::ssh_carrier::{remote_command, spawn_link, unsupported};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn transport(directory: &Path) -> Arc<Transport> {
-    transport_for(directory, CarrierDiagnostics::Ssh)
+    transport_for(directory, Arc::new(SshCarrier))
 }
 
-fn transport_for(directory: &Path, carrier: CarrierDiagnostics) -> Arc<Transport> {
+fn transport_for(directory: &Path, carrier: Arc<dyn Carrier>) -> Arc<Transport> {
     Arc::new(Transport {
         carrier,
         device: Device {
@@ -39,21 +41,57 @@ fn echo_daemon() -> Result<UnixStream, Refusal> {
     Ok(ours)
 }
 
+struct FixtureLink;
+
+impl LinkLifecycle for FixtureLink {
+    fn finish(
+        self: Box<Self>,
+        transport: &Transport,
+        status: &StreamStatus,
+        _: Greeting,
+    ) -> LinkEnd {
+        LinkEnd::Failed(StreamFailure {
+            diagnostic: Some(format!(
+                "the session with {} ended",
+                status.carrier().peer_label(&transport.device)
+            )),
+            ..StreamFailure::default()
+        })
+    }
+}
+
 /// A device served in-process over socket pairs, as SSH would carry it.
 fn device(open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>, stale: bool) -> Link {
     let (window_input, device_input) = UnixStream::pair().unwrap();
     let (device_output, window_output) = UnixStream::pair().unwrap();
-    let (device_stderr, window_stderr) = UnixStream::pair().unwrap();
     thread::spawn(move || {
         let _ = serve(file(device_input), file(device_output), open, move || stale);
-        drop(device_stderr);
     });
     Link {
-        carrier: CarrierDiagnostics::Ssh,
+        diagnostics: CarrierDiagnostics::Ssh,
+        peer_reached: false,
         input: file(window_input),
         output: file(window_output),
-        stderr: file(window_stderr),
-        child: None,
+        lifecycle: Box::new(FixtureLink),
+    }
+}
+
+struct FixtureCarrier<F> {
+    diagnostics: CarrierDiagnostics,
+    sessions: Arc<AtomicUsize>,
+    connect: F,
+}
+
+impl<F> Carrier for FixtureCarrier<F>
+where
+    F: Fn(usize) -> Result<Link, StartFailure> + Send + Sync,
+{
+    fn diagnostics(&self) -> CarrierDiagnostics {
+        self.diagnostics
+    }
+
+    fn connect(&self, _: &Device, _: bool) -> Result<Link, StartFailure> {
+        (self.connect)(self.sessions.fetch_add(1, Ordering::SeqCst))
     }
 }
 
@@ -76,17 +114,20 @@ impl Bridge {
         connect: impl Fn(usize) -> Result<Link, StartFailure> + Send + Sync + 'static,
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
-        let transport = transport_for(directory.path(), carrier);
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let transport = transport_for(
+            directory.path(),
+            Arc::new(FixtureCarrier {
+                diagnostics: carrier,
+                sessions: sessions.clone(),
+                connect,
+            }),
+        );
         let socket = directory.path().join("daemon.sock");
         let listener = crate::descriptor::bind(&socket).unwrap();
         listener.set_nonblocking(true).unwrap();
-        let sessions = Arc::new(AtomicUsize::new(0));
-        let counted = sessions.clone();
-        let connect: Arc<Connect> =
-            Arc::new(move |_: &Transport| connect(counted.fetch_add(1, Ordering::SeqCst)));
         let owned = transport.clone();
-        let worker =
-            thread::spawn(move || run(listener, owned, connect, crate::descriptor::accept));
+        let worker = thread::spawn(move || run_bridge(listener, owned));
         Self {
             socket,
             transport,
@@ -112,6 +153,15 @@ impl Drop for Bridge {
             worker.join().unwrap();
         }
     }
+}
+
+fn settle(mut ending: Ending, transport: &Transport) -> (Ended, Vec<Waiting>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ending.settled(Instant::now(), false) {
+        assert!(Instant::now() < deadline, "carrier did not settle");
+        thread::sleep(Duration::from_millis(5));
+    }
+    ending.finish(transport)
 }
 
 fn round_trip(stream: &mut UnixStream, message: &[u8]) {
@@ -334,15 +384,12 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
         let config = Arc::get_mut(&mut transport).unwrap();
         config.device.executable = executable.into();
         config.no_start = no_start;
-        let mut session = Session::start(&transport, &|transport| {
-            let mut command = Command::new("/bin/sh");
-            command
-                .args(["-c", &remote_command(transport)])
-                .env("HOME", &transport.directory)
-                .env("PATH", &transport.directory);
-            spawn_link(command).map_err(StartFailure::ssh)
-        })
-        .unwrap();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", &remote_command(&transport.device, transport.no_start)])
+            .env("HOME", &transport.directory)
+            .env("PATH", &transport.directory);
+        let mut session = Session::with_link(spawn_link(command).unwrap()).unwrap();
         let (socket, _client) = UnixStream::pair().unwrap();
         let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
         session.open(
@@ -358,9 +405,7 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
             thread::sleep(Duration::from_millis(10));
         }
         let before_hello = silence(&status, &status.failure());
-        let mut ending = session.end();
-        assert!(ending.child.as_mut().unwrap().wait().unwrap().success());
-        let diagnostics = ending.diagnostics.take().unwrap().join().unwrap();
+        settle(session.end(), &transport);
 
         assert_eq!(
             before_hello,
@@ -372,8 +417,10 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
         } else {
             "daemon bridge --multiplex"
         };
-        assert_eq!(diagnostics.text, arguments);
-        assert_eq!(diagnostics.tail, diagnostics.text);
+        assert_eq!(
+            status.failure().diagnostic.as_deref(),
+            Some(format!("SSH to fixture exited exit status: 0: {arguments}").as_str())
+        );
     }
 }
 
@@ -381,15 +428,12 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
 fn ssh_that_exits_before_login_is_unreachable() {
     let directory = tempfile::tempdir().unwrap();
     let transport = transport(directory.path());
-    let mut session = Session::start(&transport, &|_| {
-        let mut command = Command::new("/bin/sh");
-        command.args([
-            "-c",
-            "printf 'ssh: connect to host fixture port 22: Connection refused\\n' >&2; exit 255",
-        ]);
-        spawn_link(command).map_err(StartFailure::ssh)
-    })
-    .unwrap();
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "printf 'ssh: connect to host fixture port 22: Connection refused\n' >&2; exit 255",
+    ]);
+    let mut session = Session::with_link(spawn_link(command).unwrap()).unwrap();
     let (socket, _client) = UnixStream::pair().unwrap();
     let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
     session.open(
@@ -400,9 +444,7 @@ fn ssh_that_exits_before_login_is_unreachable() {
             retried: false,
         },
     );
-    let mut ending = session.end();
-    let exit = ending.child.as_mut().unwrap().wait().unwrap();
-    ending.finish(&transport, Some(exit));
+    settle(session.end(), &transport);
     assert_eq!(status.reached(), None);
     assert!(
         matches!(silence(&status, &status.failure()), Some(Silence::Unreachable(reason)) if reason.to_string().contains("Connection refused"))
@@ -457,7 +499,8 @@ fn a_relayed_session_keeps_its_path_and_latency_on_the_stream() {
             Arc::new(|| Err(Refusal::Failed("daemon unavailable".into()))),
             false,
         );
-        link.carrier = CarrierDiagnostics::Peer(Some(connection));
+        link.diagnostics = CarrierDiagnostics::Peer(Some(connection));
+        link.peer_reached = true;
         Ok(link)
     });
     let mut client = bridge.connect();
@@ -469,6 +512,119 @@ fn a_relayed_session_keeps_its_path_and_latency_on_the_stream() {
         Some("fixture could not open a daemon connection: daemon unavailable (relayed, 80 ms)")
     );
     assert!(silence(&stream, &stream.failure()).is_none());
+}
+
+#[test]
+fn a_device_window_uses_its_carrier_for_both_start_policies_and_teardown() {
+    struct WindowCarrier {
+        calls: Arc<Mutex<Vec<(String, bool)>>>,
+        settled: Arc<AtomicUsize>,
+    }
+
+    struct WindowLink(Arc<AtomicUsize>);
+
+    impl Carrier for WindowCarrier {
+        fn diagnostics(&self) -> CarrierDiagnostics {
+            CarrierDiagnostics::Peer(None)
+        }
+
+        fn connect(&self, device: &Device, no_start: bool) -> Result<Link, StartFailure> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((device.name.clone(), no_start));
+            let (window, peer) = UnixStream::pair().unwrap();
+            let input = file(window.try_clone().unwrap());
+            let peer_input = file(peer.try_clone().unwrap());
+            thread::spawn(move || {
+                let _ = serve(peer_input, file(peer), Arc::new(echo_daemon), || false);
+            });
+            Ok(Link {
+                diagnostics: CarrierDiagnostics::Peer(Some(ConnectionDiagnostics {
+                    path: ConnectionPath::Direct,
+                    rtt_ms: Some(12),
+                })),
+                peer_reached: true,
+                input,
+                output: file(window),
+                lifecycle: Box::new(WindowLink(self.settled.clone())),
+            })
+        }
+    }
+
+    impl LinkLifecycle for WindowLink {
+        fn poll_end(&mut self, force: bool) -> bool {
+            assert!(force, "the window cancelled an open session");
+            self.0.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+
+        fn finish(self: Box<Self>, _: &Transport, _: &StreamStatus, _: Greeting) -> LinkEnd {
+            LinkEnd::Failed(StreamFailure::default())
+        }
+    }
+
+    // Keep socket paths short and separate from the caller's normal runtime.
+    let runtime = tempfile::Builder::new()
+        .prefix("dc-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let settled = Arc::new(AtomicUsize::new(0));
+    let mut context = ConnectionContext::new(Device {
+        name: "fake-device".into(),
+        host: "unused.invalid".into(),
+        executable: "unused".into(),
+    });
+    context.no_start = false;
+    context.carrier = Arc::new(WindowCarrier {
+        calls: calls.clone(),
+        settled: settled.clone(),
+    });
+    let mut open = Vec::new();
+    for no_start in [false, true] {
+        let path = context
+            .socket_path_in(no_start, || Ok(runtime.path().to_owned()))
+            .unwrap();
+        assert_eq!(
+            context
+                .socket_path_in(no_start, || panic!("cached bridge should be reused"))
+                .unwrap(),
+            path
+        );
+        for bytes in [b"one", b"two"] {
+            let mut stream = UnixStream::connect(&path).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            round_trip(&mut stream, bytes);
+            open.push(stream);
+        }
+        let bridges = context.bridges.lock().unwrap();
+        let status = bridges[usize::from(no_start)]
+            .as_ref()
+            .unwrap()
+            .transport
+            .newest_stream()
+            .unwrap();
+        assert_eq!(status.reached(), Some(Reached::BridgeStarted));
+        assert_eq!(
+            status.carrier().connection(),
+            Some(ConnectionDiagnostics {
+                path: ConnectionPath::Direct,
+                rtt_ms: Some(12)
+            })
+        );
+    }
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [("fake-device".into(), false), ("fake-device".into(), true)]
+    );
+    context.close();
+    for mut stream in open {
+        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+    }
+    assert_eq!(settled.load(Ordering::Relaxed), 2);
 }
 
 /// Connections opened at once on a cold session wait for it together, and
@@ -641,26 +797,15 @@ fn a_session_that_recovers_keeps_its_connections() {
 fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
     let directory = tempfile::tempdir().unwrap();
     let transport = transport(directory.path());
-    let connect: Arc<Connect> = Arc::new(|_: &Transport| {
-        let (window_input, _device_input) = UnixStream::pair().unwrap();
-        let (mut device_output, window_output) = UnixStream::pair().unwrap();
-        let (_device_stderr, window_stderr) = UnixStream::pair().unwrap();
-        let mut greeting = Outbound::default();
-        let mut payload = HELLO.to_vec();
-        payload.extend((VERSION + 1).to_be_bytes());
-        greeting.push(Kind::Hello, 0, &payload);
-        device_output
-            .write_all(&greeting.bytes.iter().copied().collect::<Vec<_>>())
-            .unwrap();
-        Ok(Link {
-            carrier: CarrierDiagnostics::Ssh,
-            input: file(window_input),
-            output: file(window_output),
-            stderr: file(window_stderr),
-            child: None,
-        })
-    });
-    let mut session = Session::start(&transport, &*connect).unwrap();
+    let mut greeting = Outbound::default();
+    let mut payload = HELLO.to_vec();
+    payload.extend((VERSION + 1).to_be_bytes());
+    greeting.push(Kind::Hello, 0, &payload);
+    let reply = directory.path().join("reply");
+    fs::write(&reply, greeting.bytes.make_contiguous()).unwrap();
+    let mut command = Command::new("/bin/cat");
+    command.arg(reply);
+    let mut session = Session::with_link(spawn_link(command).unwrap()).unwrap();
     let (_client, socket) = UnixStream::pair().unwrap();
     session.open(
         1,
@@ -679,7 +824,7 @@ fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(read.is_err());
-    let (ended, waiting) = session.end().finish(&transport, None);
+    let (ended, waiting) = settle(session.end(), &transport);
     assert!(matches!(ended, Ended::Unsupported));
     assert_eq!(waiting.len(), 1);
 }
