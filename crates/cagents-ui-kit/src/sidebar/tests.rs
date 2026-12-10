@@ -1579,6 +1579,22 @@ fn ranked_search_prefers_prefixes_then_substrings_then_abbreviations_and_paths()
 }
 
 #[test]
+fn renaming_a_project_refreshes_search_and_accessible_labels() {
+    let mut project = project();
+    project.set_name("git-metadata".into());
+    assert!(project.matches("git-metadata"));
+    let open_id = project.chrome.open_id.clone();
+
+    project.set_name("Primary Checkout".into());
+
+    assert_eq!(project.name, "Primary Checkout");
+    assert!(project.matches("primary checkout"));
+    assert!(!project.matches("git-metadata"));
+    assert_eq!(&*project.chrome.open_name, "Open project Primary Checkout");
+    assert_eq!(project.chrome.open_id, open_id);
+}
+
+#[test]
 fn fuzzy_highlights_preserve_utf8_boundaries_and_casefold_expansions() {
     assert_eq!(
         search_highlight_ranges("Feature authentication", "fauth"),
