@@ -863,6 +863,23 @@ pub(super) fn reopen(
     source: &Session,
     basis: Basis<'_>,
 ) -> Result<Reopened, String> {
+    reopen_at(host, source, basis, None)
+}
+
+pub(super) fn reopen_ordinary_pane(
+    host: &SharedHost,
+    source: &Session,
+    pane: crate::terminal_ipc::PaneResumeOrigin,
+) -> Result<Reopened, String> {
+    reopen_at(host, source, Basis::Prompt, Some(pane))
+}
+
+fn reopen_at(
+    host: &SharedHost,
+    source: &Session,
+    basis: Basis<'_>,
+    pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
+) -> Result<Reopened, String> {
     let registry = registry(host)?;
     // An agent's record keeps the descriptor it launched; the window showing
     // it saves the conversation its provider confirmed into the pane.
@@ -949,6 +966,7 @@ pub(super) fn reopen(
                 Basis::Explicit(origin) => Some(origin),
                 _ => None,
             },
+            pane,
         )
         .map_err(|error| error.message)?;
         let ServerResponse::ChatAttached { session, .. } = response else {
@@ -1014,10 +1032,16 @@ pub(super) fn reopen(
         || original.is_some()
         || codex_pair;
     let mut start = if prepare {
-        let ServerResponse::ChatResumePrepared { session: prepared } =
-            request(ClientRequest::ChatPrepareResume {
+        let ServerResponse::ChatResumePrepared { session: prepared } = request(match pane {
+            Some(origin) => ClientRequest::ChatPreparePaneResume {
+                origin: Box::new(origin),
                 source: saved.clone(),
-            })?
+                with_queue: false,
+            },
+            None => ClientRequest::ChatPrepareResume {
+                source: saved.clone(),
+            },
+        })?
         else {
             return Err("The daemon answered the resume with something else".into());
         };

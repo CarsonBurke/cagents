@@ -2848,6 +2848,11 @@ fn start_publishing(
         retrying,
         replacing_login,
     )?;
+    if let Some((_, resume, _)) = direct_resume
+        && let Some(pane) = &resume.pane
+    {
+        require_direct_resume_pane(host, pane)?;
+    }
     if pane.is_none() {
         pane_start::validate_known_allocation(host, &session)?;
     }
@@ -4996,6 +5001,7 @@ pub(super) struct DirectResume {
     permission_mode: Option<String>,
     login_refusal: bool,
     parked_settings: Option<ParkedSettings>,
+    pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
 }
 
 #[derive(Clone)]
@@ -5233,6 +5239,7 @@ fn recover_account(
                         permission_mode: None,
                         login_refusal: false,
                         parked_settings: None,
+                        pane: None,
                     },
                 );
             }
@@ -5378,8 +5385,12 @@ pub(in crate::host) fn resume_direct(
     source: Session,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
     retry_origin: Option<&Origin>,
+    pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
 ) -> Result<ServerResponse, ProtocolError> {
-    let (current, ended, resume) = {
+    if let Some(pane) = &pane {
+        require_direct_resume_pane(host, pane)?;
+    }
+    let (current, ended, mut resume) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(source.proof.as_ref(), state.proof())?;
         let changed =
@@ -5456,6 +5467,7 @@ pub(in crate::host) fn resume_direct(
         state.direct_chat_resumes.insert(source.id, resume.clone());
         (current, ended, resume)
     };
+    resume.pane = pane;
     let session = normalize_start_session(
         host,
         Session {
@@ -5483,6 +5495,17 @@ pub(in crate::host) fn resume_direct(
         super::agent_execution::follow_restart(host, session);
     }
     Ok(response)
+}
+
+fn require_direct_resume_pane(
+    host: &SharedHost,
+    pane: &crate::terminal_ipc::PaneResumeOrigin,
+) -> Result<(), ProtocolError> {
+    super::workspace::writer(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .require_pane_resume_origin(pane)
+        .map_err(retryable_unavailable)
 }
 
 fn confirm_reopened_conversation(
@@ -5594,6 +5617,7 @@ fn parked_direct_resume(state: &HostState, source: &Session) -> Option<DirectRes
         permission_mode,
         login_refusal: false,
         parked_settings: Some(ParkedSettings { model, reasoning }),
+        pane: None,
     })
 }
 
@@ -7057,6 +7081,7 @@ fn process_inner(
                 source,
                 execution_environment,
                 (client != super::agent_execution::EXECUTION_CLIENT).then_some(&Origin::User),
+                None,
             )
         }
         ClientRequest::ChatPreview { session, source } => preview(host, session, source),
@@ -7527,6 +7552,7 @@ fn process_inner(
                             permission_mode: Some(mode.clone()),
                             login_refusal: false,
                             parked_settings: None,
+                            pane: None,
                         });
                     let can_resume = resume.is_some();
                     if let Some(resume) = resume {

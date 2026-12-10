@@ -46,6 +46,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
         permission_mode,
         login_refusal: true,
         parked_settings: None,
+        pane: None,
     })
 }
 

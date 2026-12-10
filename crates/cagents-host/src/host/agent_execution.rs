@@ -784,7 +784,7 @@ fn reopen_parked_pane(
     let Some(thread) = expected.confirmed_session_id() else {
         return Ok(None);
     };
-    let source = {
+    let (source, origin) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
         if store.lineage_agent(lineage)?.is_some() {
@@ -805,6 +805,11 @@ fn reopen_parked_pane(
         let Some(pane) = store.chat_pane_descriptor(id)? else {
             return Ok(None);
         };
+        let placement = store.chat_placement(id)?;
+        let Some(&card) = placement.panes.iter().next() else {
+            return Ok(None);
+        };
+        let identity = store.pane_chat_start_view(card)?.identity;
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(record) = state.chats.get(&id) else {
             return Ok(None);
@@ -818,11 +823,18 @@ fn reopen_parked_pane(
         }
         match state.chat_availability(id) {
             super::chat::Availability::Running => return Ok(Some((id, record.handle.clone()))),
-            super::chat::Availability::Parked if record.handle.same_attachment(expected) => source,
+            super::chat::Availability::Parked if record.handle.same_attachment(expected) => (
+                source,
+                crate::terminal_ipc::PaneResumeOrigin {
+                    registry: identity,
+                    card,
+                    source: pane,
+                },
+            ),
             _ => return Ok(None),
         }
     };
-    let successor = resume::reopen(host, &source, resume::Basis::Prompt)?.session;
+    let successor = resume::reopen_ordinary_pane(host, &source, origin)?.session;
     let handle = live_chat(host, &successor)
         .ok_or("The reopened conversation's provider is no longer running")?;
     Ok(Some((successor.id, handle)))
