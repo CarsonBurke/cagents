@@ -434,6 +434,17 @@ fn holds_project(model: &WorkspaceModel, repository: &Path, name: &str, kind: Pr
             .is_some_and(|held| held.name == name && held.kind == kind)
 }
 
+/// Only replace a Git metadata label with a name already learned by a peer.
+fn learned_project_name<'a>(project: &SidebarProject, shared: &'a ModelProject) -> Option<&'a str> {
+    (project.kind == ProjectKind::Git
+        && shared.kind == ProjectKind::Git
+        && project.repository == shared.repository
+        && project.name != shared.name
+        && project.name
+            == crate::workspace_model::repository_display_name(&shared.repository, None))
+    .then_some(shared.name.as_str())
+}
+
 /// A title edge may use the metadata-only projector only when its canonical
 /// effects contain no other work. Scoped recovery or lifecycle effects still
 /// need the complete reconciliation, even when the original edit was a title.
@@ -4920,7 +4931,7 @@ impl Cagents {
         Adoption::Applied
     }
 
-    /// Opens a project this window does not have.
+    /// Opens a shared project or applies a checkout name another window found.
     fn adopt_shared_project(&mut self, shared: &ModelProject) -> Adoption {
         if self.project_ui.closed.contains(&shared.repository) {
             return Adoption::Retained;
@@ -4938,6 +4949,30 @@ impl Cagents {
                     false,
                     Some(shared.kind),
                 ));
+            }
+            if let Some(name) = self
+                .sidebar_model
+                .project(project_id)
+                .and_then(|project| learned_project_name(project, shared))
+            {
+                let project = self
+                    .sidebar_model
+                    .projects
+                    .iter_mut()
+                    .find(|project| project.id == project_id)
+                    .expect("the project was just matched");
+                project.set_name(name.to_owned());
+                if let Some(session) = &self.session {
+                    session.save_project(ProjectState {
+                        id: project_id,
+                        generation: 0,
+                        repository: shared.repository.clone(),
+                        name: name.to_owned(),
+                        kind: shared.kind,
+                        existence: Existence::Open,
+                    });
+                }
+                return Adoption::Applied;
             }
             return Adoption::Retained;
         }
@@ -5282,13 +5317,17 @@ impl Cagents {
             return;
         };
         let repository = project.repository.clone();
-        let name = project.name.clone();
-        let kind = project.kind;
-        // The project first: a channel in a repository no project owns is
-        // reachable from no sidebar. Both edits go through one queue, so the
-        // registry sees them in this order.
+        // Open the project before its first channel, including if the
+        // registry was replaced while these edits waited in the queue.
+        // Use its known name when the window still shows a fallback.
+        let name = self
+            .workspace_model
+            .project(&repository)
+            .and_then(|known| learned_project_name(project, known))
+            .unwrap_or(&project.name)
+            .to_owned();
         self.publish_model_edit(ModelEdit::OpenProject {
-            kind,
+            kind: project.kind,
             repository: repository.clone(),
             name,
         });
@@ -5405,9 +5444,7 @@ impl Cagents {
         } else {
             None
         };
-        if !holds_project(model, &repository, &project.name, project.kind)
-            && opened.insert(repository.clone())
-        {
+        if model.project(&repository).is_none() && opened.insert(repository.clone()) {
             self.publish_model_edit(ModelEdit::OpenProject {
                 repository: repository.clone(),
                 name: project.name.clone(),

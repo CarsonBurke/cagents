@@ -225,6 +225,7 @@ impl RestoredWorkspace {
                 project_id: id,
                 generation: 1,
                 result: Ok(Box::new(LoadedRepository {
+                    name_from_checkout: true,
                     project: ProjectState {
                         kind: Default::default(),
                         id,

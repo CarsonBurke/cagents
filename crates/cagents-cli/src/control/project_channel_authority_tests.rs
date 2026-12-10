@@ -389,13 +389,13 @@ fn public_user_open_and_spawn_preserve_folder_identity_order_and_readiness_polic
                     ModelEdit::ReopenProject {
                         repository: repository.clone(),
                         kind: ProjectKind::Folder,
-                        name: repository_display_name(&repository),
+                        name: repository_display_name(&repository, None),
                     }
                 } else {
                     ModelEdit::OpenProject {
                         repository: repository.clone(),
                         kind: ProjectKind::Folder,
-                        name: repository_display_name(&repository),
+                        name: repository_display_name(&repository, None),
                     }
                 };
                 assert_eq!(

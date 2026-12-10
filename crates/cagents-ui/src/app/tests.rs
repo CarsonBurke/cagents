@@ -8742,6 +8742,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
     app.repository_generations.insert(broken, 1);
     app.repository_generations.insert(healthy, 1);
     let loaded = LoadedRepository {
+        name_from_checkout: true,
         project: ProjectState {
             kind: Default::default(),
             id: healthy,

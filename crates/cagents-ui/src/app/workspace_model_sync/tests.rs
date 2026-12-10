@@ -7554,9 +7554,50 @@ fn a_confirming_receipt_ahead_of_the_model_advances_only_its_clocks() {
     );
 }
 
+#[test]
+fn a_window_with_a_metadata_label_adopts_the_shared_checkout_name() {
+    let (mut app, project, _) = app_with_project();
+    let repository = PathBuf::from("/device/git-metadata");
+    app.sidebar_model.projects[0].repository = repository.clone();
+    app.sidebar_model.projects[0].kind = ProjectKind::Git;
+    app.sidebar_model.projects[0].set_name("git-metadata".into());
+    let mut model = registry(Vec::new());
+    model.projects.push(ModelProject {
+        name: "primary".into(),
+        ..held_project(&repository)
+    });
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(model.identity);
+    app.workspace_model = model.into();
+    let published = intercept_publishes(&mut app);
+    let channel = ChannelId::new();
+
+    // Even before the next projection, a channel must not write back the
+    // fallback label still visible in this window.
+    app.publish_channel_creation(channel, project);
+    assert!(matches!(
+        drain(&published).as_slice(),
+        [ModelEdit::OpenProject { name, .. }, ModelEdit::CreateChannel { id, .. }]
+            if name == "primary" && *id == channel
+    ));
+    drop(app.reconcile_workspace_model());
+    assert_eq!(app.sidebar_model.project(project).unwrap().name, "primary");
+
+    app.workspace_model.projects[0].name = "git-metadata".into();
+    drop(app.reconcile_workspace_model());
+    assert_eq!(app.sidebar_model.project(project).unwrap().name, "primary");
+    // A channel opened before the registry sees this window's correction
+    // must publish the checkout name, not the old name in its snapshot.
+    app.publish_channel_creation(channel, project);
+    assert!(matches!(
+        drain(&published).as_slice(),
+        [ModelEdit::OpenProject { name, .. }, ModelEdit::CreateChannel { id, .. }]
+            if name == "primary" && *id == channel
+    ));
+}
+
 /// A channel this window introduces names its project. When the registry
-/// already holds that project as this window has it, the channel alone is
-/// sent; when it does not, the project is opened first.
+/// already holds that project, the channel alone is sent. A missing project
+/// is opened first.
 #[test]
 fn introducing_a_channel_opens_its_project_only_when_the_registry_lacks_it() {
     let (mut app, project, repository) = app_with_project();
@@ -7568,7 +7609,11 @@ fn introducing_a_channel_opens_its_project_only_when_the_registry_lacks_it() {
         .channels
         .push(local(id, project, "mine", 4));
     app.workspace_model = registry(Vec::new()).into();
-    app.workspace_model.projects.push(held_project(&repository));
+    app.workspace_model.projects.push(ModelProject {
+        name: "known to the registry".into(),
+        ..held_project(&repository)
+    });
+    app.sidebar_model.projects[0].set_name("local checkout".into());
     Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
     let published = intercept_publishes(&mut app);
 

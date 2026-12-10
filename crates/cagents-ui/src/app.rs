@@ -2733,6 +2733,7 @@ fn proven_pull_request_base(changes: &sidebar::BranchChanges, remotes: &[String]
 #[derive(Debug, Clone)]
 pub struct LoadedRepository {
     project: ProjectState,
+    name_from_checkout: bool,
     repository: Option<RepositoryInfo>,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     github: GitHubAvailability,
@@ -22685,11 +22686,12 @@ fn load_project(
         project: ProjectState {
             id: project_id.unwrap_or_default(),
             generation: 0,
-            name: crate::workspace_model::repository_display_name(&directory),
+            name: crate::workspace_model::repository_display_name(&directory, Some(&directory)),
             repository: directory,
             kind: ProjectKind::Folder,
             existence: Existence::Open,
         },
+        name_from_checkout: true,
         repository: None,
         worktrees: Vec::new(),
         github: GitHubAvailability::NotAssociated,
@@ -22783,11 +22785,20 @@ fn load_repository_checkout(
             Some((record.id, key))
         })
         .collect();
-    // The shared model's own derivation, not a second copy of it: a project
-    // this window opened and one the CLI opened are one row in the registry,
-    // and two rules for its name would make the sidebar show whichever of them
-    // wrote last.
-    let name = crate::workspace_model::repository_display_name(&repository.common_dir);
+    let primary = (!repository.is_bare)
+        .then(|| {
+            crate::project_location::primary_git_checkout(
+                &directory,
+                &repository.common_dir,
+                cancellation,
+            )
+        })
+        .flatten()
+        .filter(|root| {
+            !crate::workspace_model::main_checkout_location(&repository.common_dir, root)
+        });
+    let name =
+        crate::workspace_model::repository_display_name(&repository.common_dir, primary.as_deref());
     Ok(LoadedRepository {
         project: ProjectState {
             kind: Default::default(),
@@ -22797,6 +22808,7 @@ fn load_repository_checkout(
             repository: repository.common_dir.clone(),
             existence: Existence::Open,
         },
+        name_from_checkout: primary.is_some(),
         repository: Some(repository),
         worktrees,
         github: GitHubAvailability::Loading { confirmed: None },

@@ -2807,6 +2807,7 @@ fn execute_project_with(
 enum ResolvedProject {
     Open {
         repository: PathBuf,
+        name: String,
         kind: cagents::model::ProjectKind,
     },
     List,
@@ -2837,9 +2838,10 @@ impl ResolveProject for ProjectCommand {
     ) -> Result<ResolvedProject, AppError> {
         Ok(match self {
             Self::Open { path } => {
-                let location = resolve_project_location(path, model)?;
+                let (location, name) = resolve_named_project(path, model)?;
                 ResolvedProject::Open {
                     repository: location.key,
+                    name,
                     kind: location.kind,
                 }
             }
@@ -2857,16 +2859,16 @@ fn project_output(
     command: ResolvedProject,
 ) -> Result<CommandOutput, AppError> {
     match command {
-        ResolvedProject::Open { repository, kind } => {
-            // The same upsert a window publishes when it opens a repository,
-            // carrying the name derived from the same key, so a project opened
-            // from a shell and one opened in a window are one row that no
-            // sidebar can tell apart.
+        ResolvedProject::Open {
+            repository,
+            name,
+            kind,
+        } => {
             let model = client
                 .edit_workspace_model(ModelEdit::ReopenProject {
                     kind,
                     repository: repository.clone(),
-                    name: repository_display_name(&repository),
+                    name,
                 })
                 .map_err(protocol_error)?;
             let project = model.project(&repository).cloned().ok_or_else(|| {
@@ -3077,6 +3079,7 @@ enum ResolvedChannel {
     },
     Spawn {
         repository: PathBuf,
+        name: String,
         title: String,
         kind: cagents::model::ProjectKind,
         checkout: Option<PathBuf>,
@@ -3156,10 +3159,11 @@ impl ResolveChannel for ChannelCommand {
                 let checkout = checkout
                     .map(|checkout| project_directory(Some(checkout)))
                     .transpose()?;
-                let location =
-                    resolve_project_location(repository.or_else(|| checkout.clone()), model)?;
+                let (location, name) =
+                    resolve_named_project(repository.or_else(|| checkout.clone()), model)?;
                 ResolvedChannel::Spawn {
                     repository: location.key,
+                    name,
                     kind: location.kind,
                     title,
                     checkout,
@@ -3187,6 +3191,7 @@ fn channel_output(
         ResolvedChannel::Move { target, to } => channels::move_pane(client, target.as_deref(), to),
         ResolvedChannel::Spawn {
             repository,
+            name,
             title,
             kind,
             checkout,
@@ -3198,7 +3203,7 @@ fn channel_output(
                 .edit_workspace_model(ModelEdit::OpenProject {
                     kind,
                     repository: repository.clone(),
-                    name: repository_display_name(&repository),
+                    name,
                 })
                 .map_err(protocol_error)?;
             // The id is minted here, exactly as `terminal spawn` mints its
@@ -3489,16 +3494,65 @@ fn resolve_project_location(
     repository: Option<PathBuf>,
     model: Option<&WorkspaceModel>,
 ) -> Result<cagents::project_location::ProjectLocation, AppError> {
-    let from = project_directory(repository)?;
+    resolve_project_at(&project_directory(repository)?, model)
+}
+
+fn resolve_named_project(
+    path: Option<PathBuf>,
+    model: Option<&WorkspaceModel>,
+) -> Result<(cagents::project_location::ProjectLocation, String), AppError> {
+    use cagents::{
+        device_service::{Operation, Reply},
+        model::ProjectKind,
+    };
+    let from = project_directory(path)?;
+    let location = resolve_project_at(&from, model)?;
+    let key = &location.key;
+    let primary = if location.kind == ProjectKind::Folder {
+        Some(key.clone())
+    } else if cagents::device::is_remote() {
+        match cagents::device_service::request(Operation::ProjectNavigation {
+            repository: from,
+            kind: location.kind,
+        }) {
+            Ok(Reply::ProjectNavigation(navigation)) if navigation.repository == *key => navigation
+                .separate_primary_checkout()
+                .map(Path::to_path_buf),
+            _ => None,
+        }
+    } else {
+        cagents::project_location::primary_git_checkout(
+            &from,
+            key,
+            &cagents::process::CancellationToken::new(),
+        )
+        .filter(|root| !cagents::workspace_model::main_checkout_location(key, root))
+    };
+    let name = if let Some(project) = model.and_then(|model| model.project(key))
+        && primary.is_none()
+    {
+        project.name.clone()
+    } else {
+        repository_display_name(key, primary.as_deref())
+    };
+    Ok((location, name))
+}
+
+fn resolve_project_at(
+    from: &Path,
+    model: Option<&WorkspaceModel>,
+) -> Result<cagents::project_location::ProjectLocation, AppError> {
     if cagents::device::is_remote() {
-        if let Some(project) = model.and_then(|model| model.project(&from)) {
+        if let Some(project) = model.and_then(|model| model.project(from)) {
             return Ok(cagents::project_location::ProjectLocation {
-                key: from,
+                key: from.to_path_buf(),
                 kind: project.kind,
             });
         }
         return match cagents::device_service::request(
-            cagents::device_service::Operation::Discover { path: from },
+            cagents::device_service::Operation::Discover {
+                path: from.to_path_buf(),
+            },
         ) {
             Ok(cagents::device_service::Reply::Project { key, kind, .. }) => {
                 Ok(cagents::project_location::ProjectLocation { key, kind })
@@ -3510,7 +3564,7 @@ fn resolve_project_location(
             Err(error) => Err(AppError::new("repository", error)),
         };
     }
-    cagents::project_location::resolve(&from, model)
+    cagents::project_location::resolve(from, model)
         .map_err(|error| AppError::new("repository", error))
 }
 
@@ -5318,6 +5372,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn project_and_channel_open_name_a_separate_git_directory_from_its_checkout() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let primary = root.join("primary");
+        let metadata = root.join("metadata");
+        let linked = root.join("linked");
+        git(
+            &root,
+            &[
+                "init",
+                "--template=",
+                "--separate-git-dir",
+                "metadata",
+                "primary",
+            ],
+        );
+        git(&primary, &["commit", "--allow-empty", "-m", "initial"]);
+        git(&primary, &["worktree", "add", "--detach", "../linked"]);
+
+        let ResolvedProject::Open {
+            repository, name, ..
+        } = (ProjectCommand::Open {
+            path: Some(primary.clone()),
+        })
+        .resolved()
+        .unwrap()
+        else {
+            panic!("expected a project open");
+        };
+        assert_eq!(repository, metadata);
+        assert_eq!(name, "primary");
+
+        let mut model = model_with_channels(&metadata, &[]);
+        model.projects[0].name = name;
+        let ResolvedChannel::Spawn {
+            repository, name, ..
+        } = (ChannelCommand::Spawn {
+            repository: None,
+            title: "Work".into(),
+            checkout: Some(linked.clone()),
+        })
+        .resolved_with_model(Some(&model))
+        .unwrap()
+        else {
+            panic!("expected a channel spawn");
+        };
+        assert_eq!(repository, metadata);
+        assert_eq!(name, "primary");
+
+        git(&primary, &["config", "core.worktree", "../primary"]);
+        let (_, name) = resolve_named_project(Some(linked), None).unwrap();
+        assert_eq!(name, "primary");
+    }
+
     /// Both argument errors are settled by the argument alone, so they answer
     /// without a daemon: starting one for a command that cannot succeed leaves
     /// a process behind that the user never asked for and did not get a result
@@ -6137,7 +6246,7 @@ mod tests {
             projects: vec![ModelProject {
                 kind: Default::default(),
                 repository: repository.to_path_buf(),
-                name: repository_display_name(repository),
+                name: repository_display_name(repository, None),
                 ordinal: 1,
             }],
             channels: channels

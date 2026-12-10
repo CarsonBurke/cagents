@@ -251,6 +251,55 @@ fn checkout(directory: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
+/// Find the primary checkout on the machine that owns the repository. A
+/// linked checkout's private Git directory differs from the common directory.
+/// A separate Git directory has no backlink unless Git can resolve its
+/// configured worktree, so a metadata-only open may have no answer.
+pub fn primary_git_checkout(
+    selected: &Path,
+    repository: &Path,
+    cancellation: &crate::process::CancellationToken,
+) -> Option<PathBuf> {
+    use crate::process::{CommandSpec, ProcessExecutor, SystemProcessExecutor};
+    use std::os::unix::ffi::OsStrExt;
+
+    let is_primary = |directories: &GitDirectories| {
+        directories.private == repository && directories.common == repository
+    };
+    let mut command = CommandSpec::new("git")
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+        ])
+        .output_limits(64 * 1024, 64 * 1024);
+    for variable in GIT_REPOSITORY_ENVIRONMENT {
+        command = command.env_remove(variable);
+    }
+    let verified_root = |from: &Path| {
+        let output = SystemProcessExecutor
+            .execute(&command.clone().cwd(from), cancellation)
+            .ok()?;
+        if !output.success {
+            return None;
+        }
+        let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+        let path = Path::new(std::ffi::OsStr::from_bytes(path));
+        if !path.is_absolute() {
+            return None;
+        }
+        let root = path.canonicalize().ok()?;
+        git_directories(&root).filter(is_primary).map(|_| root)
+    };
+    verified_root(selected).or_else(|| {
+        (selected != repository)
+            .then(|| verified_root(repository))
+            .flatten()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,8 +605,8 @@ mod tests {
             &root,
             &["init", "--quiet", "--bare", "--template=", "mirror.git"],
         );
-        // A Git directory kept apart from its checkout names no folder of its
-        // own, so only the project's rows can show one (#5810).
+        // A separate Git directory remains the key, while the checkout
+        // supplies the project's display name.
         let metadata = root.join("meta");
         run(
             &root,
@@ -571,12 +620,34 @@ mod tests {
             ],
         );
 
-        for (opened, folder) in [
-            (main.clone(), &main),
-            (main.join("src"), &main),
-            (root.join("acme-api-fix"), &main),
-            (bare.clone(), &bare),
-            (root.join("apart"), &metadata),
+        let apart = root.join("apart");
+        let superproject = root.join("superproject");
+        run(&root, &["init", "--quiet", "--template=", "superproject"]);
+        run(
+            &superproject,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "--name",
+                "module-storage",
+                "../acme-api",
+                "module-checkout",
+            ],
+        );
+        let submodule_key = superproject.join(".git/modules/module-storage");
+        for (opened, folder, name) in [
+            (main.clone(), &main, "acme-api"),
+            (main.join("src"), &main, "acme-api"),
+            (root.join("acme-api-fix"), &main, "acme-api"),
+            (bare.clone(), &bare, "mirror.git"),
+            (apart, &metadata, "apart"),
+            (
+                superproject.join("module-checkout"),
+                &submodule_key,
+                "module-checkout",
+            ),
         ] {
             let key = discover(&opened).unwrap().key;
             assert_eq!(
@@ -586,8 +657,11 @@ mod tests {
                 opened.display()
             );
             assert_eq!(
-                crate::workspace_model::repository_display_name(&key),
-                folder.file_name().unwrap().to_string_lossy(),
+                crate::workspace_model::repository_display_name(
+                    &key,
+                    primary_git_checkout(&opened, &key, &Default::default()).as_deref(),
+                ),
+                name,
             );
         }
         assert_eq!(discover(&main).unwrap().key, main.join(".git"));
