@@ -175,9 +175,10 @@ impl Cagents {
                         let activity = super::request_failure::Activity::automation(&request);
                         let scoped = context.is_scoped();
                         let mut client = context.connect(activity)?;
-                        let response = client.request(request).map_err(|error| {
-                            super::request_failure::message(error, activity, scoped)
-                        })?;
+                        let response =
+                            client.request_with_visibility(request).map_err(|error| {
+                                super::request_failure::message(error, activity, scoped)
+                            })?;
                         // An explicit Open must have its accepted title before
                         // adoption, even if it overtook the workspace watcher.
                         let labels = if opens_run {

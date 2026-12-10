@@ -42,6 +42,13 @@ impl Connection {
         &mut self,
         request: Request,
     ) -> Result<Response, crate::control::ControlError> {
+        self.client.automation(self.authority.clone(), request)
+    }
+
+    pub(super) fn request_with_visibility(
+        &mut self,
+        request: Request,
+    ) -> Result<Response, crate::control::ControlError> {
         self.client
             .automation_with_visibility(self.authority.clone(), request)
     }

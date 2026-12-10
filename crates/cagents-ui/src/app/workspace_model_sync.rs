@@ -4360,15 +4360,18 @@ impl Cagents {
             {
                 continue;
             }
-            // The daemon publishes automatic automation panes as shared
-            // views. An unpublished background agent needs explicit opening.
-            if matches!(
-                agent.origin,
-                crate::agent_execution::Origin::Automation { .. }
-            ) {
-                continue;
-            }
             if let Some(display) = display_index.resolve(agent) {
+                // The daemon grants automatic visibility through the exact
+                // canonical pane it published. Without it, opening the agent
+                // still requires a history or notification action.
+                if display.pane.is_none()
+                    && matches!(
+                        agent.origin,
+                        crate::agent_execution::Origin::Automation { .. }
+                    )
+                {
+                    continue;
+                }
                 let card = CardId::from_uuid(agent.id.as_uuid());
                 let unpublished = display.pane.is_none()
                     && !self.durable.cards.iter().any(|entry| entry.id == card);

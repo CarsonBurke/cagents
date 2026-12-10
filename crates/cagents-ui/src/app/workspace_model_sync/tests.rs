@@ -4438,6 +4438,9 @@ fn an_automation_pane_in_the_shared_view_appears_once_without_changing_focus() {
         agent.origin = Origin::Automation {
             id: uuid::Uuid::new_v4(),
         };
+        app.chrome_ui
+            .agent_labels
+            .insert(agent.id, pane.title.clone());
         let active = agent.spec.target.channel().unwrap();
         Arc::make_mut(&mut app.durable).active_channel = Some(active);
         let focus = app.workspace.focused();
