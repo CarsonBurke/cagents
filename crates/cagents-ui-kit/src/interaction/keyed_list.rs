@@ -10,14 +10,14 @@ pub(super) fn view<'a, Message: 'a>(
     vertical_observed(rows, spacing, Padding::ZERO, None, None)
 }
 
-type ListPositions = (usize, Rc<[Option<usize>]>);
+pub(super) type ListRows = Rc<[Option<(usize, [u8; 32])>]>;
 
 pub(super) fn vertical_observed<'a, Key, Message: 'a>(
     rows: Vec<(Key, Element<'a, Message>)>,
     spacing: f32,
     padding: Padding,
     on_focus: Option<Box<dyn Fn(Option<usize>) + 'a>>,
-    positions: Option<ListPositions>,
+    accessible_rows: Option<(usize, ListRows)>,
 ) -> Element<'a, Message>
 where
     Key: Copy + Eq + Hash + 'static,
@@ -27,8 +27,8 @@ where
         .spacing(spacing)
         .padding(padding)
         .width(Length::Fill);
-    if let Some((count, positions)) = positions {
-        column = column.a11y_virtual_list(count, positions);
+    if let Some((count, rows)) = accessible_rows {
+        column = column.a11y_keyed_virtual_list(count, rows);
     }
     Element::new(KeyedList {
         keys,
