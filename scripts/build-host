@@ -1739,7 +1739,7 @@ def lint_tests(toolchain):
         os.environ["RUSTC_WORKSPACE_WRAPPER"] = driver
     else:
         say("found no clippy-driver in the toolchain, so these tests build without linting; "
-            "install its clippy component")
+            "is rustc on PATH, with the clippy component?")
 
 
 def cargo_command(build, cargo, arguments):
