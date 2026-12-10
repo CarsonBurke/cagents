@@ -1193,6 +1193,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retry_checks_holders_of_skipped_replacements() {
+        use crate::daemon::holder_registry::Kind;
+
+        for (holder_exited, kind, blocks_retry) in [
+            (false, Kind::Terminal, true),
+            (true, Kind::Native, true),
+            (true, Kind::Terminal, false),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let socket = directory.path().join("daemon.sock");
+            let owner = proof("replacement");
+            let original = session(directory.path(), &proof("old"));
+            let first = recovery::recovery_terminal_id(original.id, &owner);
+            let second = recovery::recovery_terminal_id(first, &owner);
+            let next = recovery::recovery_terminal_id(second, &owner);
+            let terminals = vec![
+                exited(first, &original.launch),
+                TerminalDescriptor::relaunchable(second, original.launch.clone(), None),
+            ];
+            let held = if holder_exited { first } else { second };
+            let _lease = lease(directory.path(), &owner);
+            let server = discovery(&socket, owner, terminals, if blocks_retry { 1 } else { 2 });
+            let result = reconcile_with(
+                original,
+                true,
+                &socket,
+                directory.path(),
+                |terminal, holder_kind| {
+                    Ok((terminal == held && holder_kind == kind).then_some(4242))
+                },
+            );
+            if blocks_retry {
+                let reason = result
+                    .err()
+                    .expect("Retry must preserve the skipped holder");
+                assert!(reason.contains("process 4242"), "{reason}");
+            } else {
+                assert_eq!(result.unwrap().session.id, next);
+            }
+            server.join().unwrap();
+        }
+    }
+
     /// A finished terminal's holder stays up to keep its output. The daemon lists
     /// that terminal as ready to run again, so its holder isn't a hidden process.
     #[test]
