@@ -1399,15 +1399,22 @@ impl Editor {
         let mut refresh = Vec::new();
         for tab in &mut self.tabs {
             let root = &tab.runtime.descriptor.worktree;
-            if !source.starts_with(root) {
+            let Ok(relative_source) = source.strip_prefix(root) else {
                 continue;
-            }
+            };
+            let relative_destination = destination
+                .strip_prefix(root)
+                .expect("a same-directory rename stays in every containing root");
             let pending_source = tab.pending_file.as_ref().is_some_and(|pending| {
                 pending.canonical.as_deref() == Some(source.as_path())
                     || root.join(&pending.path) == source
             });
             let reopen =
                 !dialog.duplicate && (tab.owned_file.as_ref() == Some(&source) || pending_source);
+            if !dialog.duplicate {
+                tab.runtime.invalidate_file_history(relative_source);
+            }
+            tab.runtime.invalidate_file_history(relative_destination);
             refresh.push((tab.id, reopen));
             if reopen {
                 tasks.push(repository_task(
@@ -1415,10 +1422,7 @@ impl Editor {
                         .update(RepositoryAction::BackToFiles { card: tab.id }),
                 ));
                 tab.owned_file = None;
-                let path = destination
-                    .strip_prefix(&tab.runtime.descriptor.worktree)
-                    .expect("a same-directory rename stays in every containing root")
-                    .to_path_buf();
+                let path = relative_destination.to_path_buf();
                 tab.title = path
                     .file_name()
                     .unwrap_or_default()

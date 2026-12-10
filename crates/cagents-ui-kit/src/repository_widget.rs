@@ -14,12 +14,14 @@ pub mod text_editor;
 mod device_host;
 mod diff_layout;
 mod document_watch;
+mod file_history;
 mod file_host;
 pub use device_host::{EarlierSaves, SelectedDevice};
 pub use file_host::{DeviceFiles, FileHost};
 #[cfg(test)]
 mod live_tests;
 use document_watch::DocumentWatch;
+use file_history::{DiskRevision, FileHistories, FileHistory};
 mod preview;
 #[cfg(test)]
 pub(crate) mod retained_save_tests;
@@ -1126,6 +1128,10 @@ struct EditorDocument {
     saved_history_revision: u64,
     saved_snapshot: text_editor::TextSnapshot,
     disk_hash: blake3::Hash,
+    /// The local snapshot from which this history may be retained. A live
+    /// external reload keeps its undo step in the active buffer, and only
+    /// our own saves advance this revision for retention.
+    local_history_revision: Option<crate::fs_safety::FileRevision>,
     device_revision: Option<crate::fs_safety::FileRevision>,
     /// Disconnected saves that may yet publish, even if Undo returns the
     /// buffer to the last acknowledged bytes: the version each was held to,
@@ -1188,8 +1194,7 @@ struct EditorDocument {
     error_from_document_watch: bool,
     durability_warning: Option<String>,
     cleanup_recovery: Option<crate::recovery_authority::RecoveryAuthority>,
-    /// Undo and redo for this buffer. It lives exactly as long as the buffer:
-    /// a document loaded afresh starts a history of its own.
+    /// Undo and redo for this buffer, which a matching disk read can restore.
     history: History,
     #[cfg(any(test, feature = "test-support"))]
     history_time: Option<Instant>,
@@ -1269,6 +1274,7 @@ impl EditorDocument {
             saved_text: text,
             saved_history_revision: 0,
             disk_hash,
+            local_history_revision: None,
             device_revision: None,
             device_unconfirmed: Vec::new(),
             markdown,
@@ -1331,6 +1337,28 @@ impl EditorDocument {
         {
             self.disk_version = None;
         }
+    }
+
+    fn disk_revision(&self) -> DiskRevision {
+        DiskRevision {
+            source: self.source.clone(),
+            content_hash: self.disk_hash,
+            file_revision: self.local_history_revision.or(self.device_revision),
+        }
+    }
+
+    /// Undo addresses native lines. Equal saved bytes can split differently
+    /// on reopening, for example adjacent LF and CR inserted in separate edits.
+    fn history_line_layout(&self) -> blake3::Hash {
+        let mut hash = blake3::Hasher::new();
+        let count = self.content.line_count();
+        for index in 0..count {
+            self.content.with_line(index, |text, ending| {
+                hash.update(&text.len().to_le_bytes());
+                hash.update(&[ending as u8]);
+            });
+        }
+        hash.finalize()
     }
 
     /// A document that is its own file, which is every fixture that is not
@@ -3051,6 +3079,7 @@ pub struct RepositoryRuntime {
     preview_scroll_id: widget::Id,
     viewports: FileViewportAnchors,
     retained_viewports: VecDeque<(PathBuf, FileViewportAnchors)>,
+    file_histories: FileHistories,
     restored_navigation: Option<crate::model::RepositoryNavigation>,
     pending_editor_navigation: Option<(PathBuf, crate::model::EditorNavigation)>,
     pending_editor_focus: Option<AsyncIdentity>,
@@ -3273,6 +3302,7 @@ impl RepositoryRuntime {
             preview_scroll_id: widget::Id::new(format!("repository.preview.{identity}")),
             viewports: FileViewportAnchors::default(),
             retained_viewports: VecDeque::new(),
+            file_histories: FileHistories::default(),
             restored_navigation: None,
             pending_editor_navigation: None,
             pending_editor_focus: None,
@@ -4150,6 +4180,7 @@ impl RepositoryRuntime {
         if self.descriptor.worktree != view.worktree {
             self.original_editor_root = None;
             self.original_read_attested = false;
+            self.file_histories.clear();
             // The host tracks mutations per worktree, and this pane has left
             // the one it was told about.
             self.index_mutation_in_flight = false;
@@ -4168,6 +4199,21 @@ impl RepositoryRuntime {
             return Task::none();
         }
         self.initial_load(card)
+    }
+
+    /// Forgets histories bound to a path whose identity changed, including
+    /// histories opened through links to it.
+    pub fn invalidate_file_history(&mut self, path: &Path) {
+        self.file_histories.invalidate(path);
+        if let DocumentState::Editable(document) = &mut self.document
+            && (document.path == path || document.source == path)
+            && !document.dirty
+            && document.active_save.is_none()
+        {
+            document.history.clear();
+            document.saved_history_revision = document.history.revision();
+            document.reload_undo = None;
+        }
     }
 
     /// Poll only visible panes. Keep the mounted list, viewport, and document
@@ -7579,8 +7625,10 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let mut device_revision = None;
+                let mut local_revision = None;
                 let result = match result {
                     Ok(read) if read.worktree() == identity.worktree => {
+                        local_revision = read.local_revision;
                         let (origin, result) = read.into_parts();
                         if let crate::editor::ReadOrigin::Device { revision } = origin {
                             device_revision = revision;
@@ -7604,6 +7652,15 @@ impl RepositoryRuntime {
                 // A refused noneditable replacement does not attest the old
                 // retained buffer merely because its read succeeded.
                 let attested = result.is_ok() && !self.rejects_reload_replacement(&result);
+                if !matches!(
+                    &result,
+                    Ok(LoadedFile {
+                        content: FileContent::Editable { .. },
+                        ..
+                    })
+                ) {
+                    self.file_histories.invalidate(&identity.path);
+                }
                 if background {
                     let comparing = self.current_disk_comparison().is_some();
                     if let DocumentState::Editable(document) = &mut self.document {
@@ -7705,10 +7762,22 @@ impl RepositoryRuntime {
                     self.drop_mutable_diffs();
                 }
                 let card = identity.card;
+                let opening = matches!(self.document, DocumentState::Loading { .. });
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
                 self.original_read_attested = attested;
                 if attested && let DocumentState::Editable(document) = &mut self.document {
                     document.device_revision = device_revision;
+                    document.local_history_revision = local_revision;
+                    if opening
+                        && let Some(retained) = self
+                            .file_histories
+                            .take(&document.path, &document.disk_revision())
+                        && retained.line_layout == document.history_line_layout()
+                    {
+                        document.history = retained.history;
+                        document.saved_history_revision = document.history.revision();
+                        document.reload_undo = retained.reload_undo;
+                    }
                 }
                 if background {
                     // Restoring the caret is not a foreground navigation.
@@ -8243,6 +8312,13 @@ impl RepositoryRuntime {
                     .cloned();
                 let owns_snapshot = matches!(&self.document, DocumentState::Editable(document)
                     if document.active_save.as_ref().is_some_and(|active| active.id == ticket && active.identity == identity && active.revision == revision && active.snapshot == saved_text));
+                if owns_snapshot
+                    && let Ok(outcome) = &result
+                    && matches!(outcome.outcome(), SaveOutcome::Saved { .. })
+                    && let DocumentState::Editable(document) = &mut self.document
+                {
+                    document.local_history_revision = outcome.published_revision;
+                }
                 let result = result
                     .map(|outcome| outcome.into_parts().0)
                     .map_err(|error| FileIoError::Io(error.to_string()));
@@ -8586,6 +8662,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 self.retain_viewports();
+                self.retain_current_file_history();
                 self.push_lsp_close();
                 self.selected = None;
                 self.committed_selection = None;
@@ -9493,6 +9570,7 @@ impl RepositoryRuntime {
             .and_then(|index| self.retained_viewports.remove(index))
             .map(|(_, anchors)| anchors);
         self.retain_viewports();
+        self.retain_current_file_history();
         self.push_lsp_close();
         self.viewports = retained.unwrap_or_default();
         self.selected = Some(RepositoryFile {
@@ -9539,6 +9617,36 @@ impl RepositoryRuntime {
         self.open_file_entry(card, file)
     }
 
+    fn retain_current_file_history(&mut self) {
+        let DocumentState::Editable(document) = &mut self.document else {
+            return;
+        };
+        if !self.original_read_attested
+            || document.dirty
+            || document.conflict
+            || document.active_save.is_some()
+            || !document.device_unconfirmed.is_empty()
+            || document.error.is_some()
+            || document.durability_warning().is_some()
+            || document
+                .local_history_revision
+                .or(document.device_revision)
+                .is_none()
+            || (!document.history.can_undo() && !document.history.can_redo())
+        {
+            return;
+        }
+        self.file_histories.insert(
+            document.path.clone(),
+            document.disk_revision(),
+            FileHistory {
+                history: std::mem::take(&mut document.history),
+                reload_undo: document.reload_undo,
+                line_layout: document.history_line_layout(),
+            },
+        );
+    }
+
     fn open_file_entry(&mut self, card: CardId, file: RepositoryFile) -> Task<RepositoryAction> {
         if let Err(error) = self.protect_editor_worktree(&self.descriptor.worktree.clone()) {
             self.fail_file_open(card, file.path, &error);
@@ -9563,6 +9671,8 @@ impl RepositoryRuntime {
         self.retain_viewports();
         if !reopening {
             self.viewports = retained.unwrap_or_default();
+            self.file_histories.touch(&path);
+            self.retain_current_file_history();
         }
         let retain_buffer = reopening
             && matches!(&self.document, DocumentState::Editable(document)
@@ -9650,6 +9760,7 @@ impl RepositoryRuntime {
         self.committed_selection = None;
         self.original_editor_root = None;
         self.original_read_attested = false;
+        self.file_histories.clear();
         self.selected = Some(RepositoryFile {
             path: path.clone(),
             ..RepositoryFile::default()

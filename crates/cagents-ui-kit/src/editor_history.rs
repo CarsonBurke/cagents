@@ -276,6 +276,12 @@ impl<E> History<E> {
         !self.redo.is_empty()
     }
 
+    /// Heap bytes kept by the two stacks, including unused stack capacity.
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.bytes - (self.undo.len() + self.redo.len()) * TRANSACTION_OVERHEAD
+            + (self.undo.capacity() + self.redo.capacity()) * std::mem::size_of::<Transaction<E>>()
+    }
+
     /// Ends the step in progress, so the next edit starts a new one.
     ///
     /// Called for every caret movement and selection change: typing that
