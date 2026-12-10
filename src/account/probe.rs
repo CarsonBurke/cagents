@@ -1432,25 +1432,30 @@ impl Group {
                 }
                 let spawned = command.spawn();
                 drop(account_lease);
-                let spawned = spawned.and_then(|child| {
+                let spawned = spawned.map(|child| {
                     if let Some(directory) = &mut temp_dir {
                         directory.launched();
                     }
                     let id = child.id().and_then(|id| i32::try_from(id).ok());
-                    let mut group = Self {
+                    Self {
                         child,
                         id,
                         temp_dir,
                         activity: None,
                         #[cfg(feature = "host")]
                         background,
-                    };
-                    #[cfg(feature = "host")]
-                    if let (Some(background), Some(id)) = (&group.background, id) {
+                    }
+                });
+                #[cfg(feature = "host")]
+                let spawned = spawned.and_then(|group| {
+                    if let (Some(background), Some(id)) = (&group.background, group.id) {
                         background.register(id)?;
                     }
-                    group.activity = launch.and_then(|launch| launch.started(group.child.id()?));
                     Ok(group)
+                });
+                let spawned = spawned.map(|mut group| {
+                    group.activity = launch.and_then(|launch| launch.started(group.child.id()?));
+                    group
                 });
                 Ok::<_, String>((command, Some(spawned)))
             })
