@@ -2841,6 +2841,17 @@ impl LocalHandle {
         ) {
             return Err("This native provider has no verified durable owner".into());
         }
+        if self.0.completed.load(Ordering::Acquire)
+            && self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .provider_parked
+        {
+            // A timed park has already settled the provider for shutdown.
+            return Ok(());
+        }
         if self.0.release_native.load(Ordering::Acquire) {
             return Err("Native provider has already been explicitly closed".into());
         }
