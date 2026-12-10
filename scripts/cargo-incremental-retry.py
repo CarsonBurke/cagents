@@ -370,7 +370,7 @@ def record_metadata_shadow(arguments, started, elapsed_ms, diagnostic_digest):
                  sorted((key, None if value is None else normalize(value))
                         for key, value in tracked.items())]
     entry = {
-        "version": 1, "crate": SHADOW_CRATE, "kind": "metadata",
+        "version": 2, "crate": SHADOW_CRATE, "kind": "metadata",
         "started_ns": started, "elapsed_ms": elapsed_ms,
         "unproven_candidate": digest(candidate),
         "compiler": digest(compiler_id),
