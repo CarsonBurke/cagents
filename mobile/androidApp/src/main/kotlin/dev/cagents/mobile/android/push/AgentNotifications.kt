@@ -149,15 +149,24 @@ class AgentNotifications(
     /**
      * Says an agent needs the person without saying which, when a wake
      * said so and the phone couldn't reach the computer to ask. It says
-     * nothing more on the lock screen either.
+     * nothing more on the lock screen either. [inApp] when cagents is open,
+     * which shows which once it reaches the computer.
+     *
+     * Nothing shows once [offline] stops holding: the app's connection went
+     * live, and [withdraw], which takes this down, runs or ran for it. It's
+     * checked under [withdraw]'s lock, so this can't come after it.
      */
-    fun showUnknown(computer: String) {
+    @Synchronized
+    fun showUnknown(computer: String, inApp: Boolean, offline: () -> Boolean) {
+        if (!offline()) return
         manager.notify(
             computer,
             UNKNOWN,
             builder(AGENTS)
                 .setContentTitle(NEEDS_YOU)
-                .setContentText("Open cagents to see which.")
+                .setContentText(
+                    if (inApp) "cagents shows which once it reaches your computer." else "Open cagents to see which.",
+                )
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setContentIntent(openApp())
                 .setAutoCancel(true)

@@ -149,14 +149,21 @@ suspend fun glance(
  * While the app is in the foreground and connected it doesn't check: it
  * shows the computer live. Open but not connected, as while it retries
  * from a network that can't reach the computer, it checks as it would in
- * the background, so the wake isn't lost. A failed check after a wake that said an agent needs the
- * person shows [showUnknown], since the phone can't say which.
+ * the background, so the wake isn't lost.
+ *
+ * When a check fails after a wake that said an agent needs the person:
+ * - if the app's own connection is live by then, [showLive] shows what it
+ *   holds, unless the app is open and shows it already;
+ * - otherwise [showUnknown] says an agent needs them without saying which,
+ *   given whether the app is open.
  */
 class WakeCheck(
     private val ledger: WakeLedgerStore,
     private val look: suspend () -> Glance,
     private val show: suspend (Glance) -> Unit,
-    private val showUnknown: () -> Unit,
+    private val showUnknown: (inApp: Boolean) -> Unit,
+    /** Shows what the app's own live connection holds, as [show] does what a check found. */
+    private val showLive: () -> Unit,
     private val inForeground: () -> Boolean,
     /** Whether the app's own connection is live, so what it shows is current. */
     private val live: () -> Boolean,
@@ -196,7 +203,13 @@ class WakeCheck(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                if (current.needsYou) showUnknown()
+                if (current.needsYou) {
+                    val open = inForeground()
+                    when {
+                        !live() -> showUnknown(open)
+                        !open -> showLive()
+                    }
+                }
             }
             ledger.update { it.checked(current.received) }
         }

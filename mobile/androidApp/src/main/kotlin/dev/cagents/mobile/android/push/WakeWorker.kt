@@ -63,7 +63,17 @@ class WakeWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
                     throw e
                 }
             },
-            showUnknown = { graph.agentNotifications.showUnknown(computer) },
+            showUnknown = { inApp ->
+                graph.agentNotifications.showUnknown(computer, inApp, offline = { !graph.controller.state.value.live })
+            },
+            showLive = {
+                val state = graph.controller.state.value
+                val sessions = state.sessions?.takeIf { state.live }
+                if (sessions != null) {
+                    val seen = SeenAlerts.read(graph.attentionPrefs, computer)
+                    graph.agentNotifications.show(computer, sessions, state.notices, seen)
+                }
+            },
             inForeground = { graph.inForeground },
             live = { graph.controller.state.value.live },
             now = System::currentTimeMillis,
