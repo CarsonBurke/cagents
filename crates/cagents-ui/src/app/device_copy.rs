@@ -860,14 +860,15 @@ impl Cagents {
                 return Task::none();
             }
             let message = format!(
-                "Saves to {} in this computer's app can't go back to {} for now: this \
-                 computer couldn't watch the copy.",
-                copy.name, copy.record.device
+                "Can't watch this computer's copy of {}. New edits won't go back to {} \
+                 until watching resumes.",
+                copy.record.root.join(&copy.record.path).display(),
+                copy.record.device,
             );
-            self.report_device_copy(
-                id,
-                TransientNotice::error(message).with_details(error),
-                false,
+            self.report_notice(
+                TransientNotice::error(message)
+                    .with_key(NoticeKey::DeviceCopyWatch(id))
+                    .with_details(error),
             );
             return Task::none();
         }
@@ -883,9 +884,7 @@ impl Cagents {
             Change::NotText { .. } | Change::Unwatched(_) => false,
         };
         if rewatched {
-            // What the notice said no longer holds; whatever else does is
-            // reported again below.
-            self.resolve_notice(NoticeKey::DeviceCopy(id));
+            self.resolve_notice(NoticeKey::DeviceCopyWatch(id));
         }
         let Some(copy) = self.device_copies.get_mut(&id) else {
             return Task::none();
@@ -1004,7 +1003,6 @@ impl Cagents {
             return Task::none();
         }
         let device = copy.record.device.clone();
-        let name = copy.name.clone();
         match sent {
             Sent::Saved { base, durability } => {
                 copy.record.base = base;
@@ -1013,10 +1011,12 @@ impl Cagents {
                 copy.state = State::Idle;
                 let root = copy.record.root.clone();
                 let path = copy.record.path.clone();
+                let destination = root.join(&path);
+                let saved = format!("Saved {} to {device}", destination.display());
                 let notice = match durability {
-                    None => TransientNotice::success(format!("Saved {name} to {device}")),
+                    None => TransientNotice::success(saved),
                     Some(error) => TransientNotice::warning(format!(
-                        "Saved {name} to {device}, but {device} couldn't confirm it's on disk."
+                        "{saved}, but {device} couldn't confirm it's on disk."
                     ))
                     .with_details(error),
                 };
@@ -1105,6 +1105,7 @@ impl Cagents {
             hold,
             ..
         } = copy;
+        self.resolve_notice(NoticeKey::DeviceCopyWatch(id));
         // In the question's place until the answer replaces it, so the
         // notices stay open for that answer; the keyboard was on a choice
         // that went with the question. The device dialog, whose banner
@@ -1710,7 +1711,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             app.device_ui.notice.as_deref(),
-            Some("Saved first to the device")
+            Some("Saved /remote/project/first to the device")
         );
         assert!(in_window(&app, id).is_none(), "the dialog says it");
         let copy = &app.device_copies[&id];
@@ -1733,8 +1734,45 @@ pub(super) mod tests {
             },
         );
         let notice = in_window(&app, id).expect("the window says it once the dialog closed");
-        assert_eq!(notice.message, "Saved first to the device");
+        assert_eq!(notice.message, "Saved /remote/project/first to the device");
         assert_eq!(notice.severity, NoticeSeverity::Success);
+    }
+
+    #[test]
+    fn save_notices_identify_same_named_files_by_their_device_paths() {
+        let work = writable("/remote/work", "notes.md", "original");
+        let personal = writable("/remote/personal", "notes.md", "original");
+        let mut app = app();
+        app.device_ui.open = true;
+        let work_id = app.watch_device_copy(work.copy.clone(), work.writable.clone(), true);
+        let personal_id =
+            app.watch_device_copy(personal.copy.clone(), personal.writable.clone(), false);
+        for (id, durability) in [(work_id, None), (personal_id, Some("sync failed".into()))] {
+            changed(&mut app, id, "edited");
+            sent(
+                &mut app,
+                id,
+                "edited",
+                Sent::Saved {
+                    base: Base {
+                        text: "edited".into(),
+                        revision: other_revision(),
+                    },
+                    durability,
+                },
+            );
+        }
+        assert_eq!(
+            app.device_ui.notice.as_deref(),
+            Some("Saved /remote/work/notes.md to the device")
+        );
+        let notice = in_window(&app, personal_id).unwrap();
+        assert_eq!(notice.severity, NoticeSeverity::Warning);
+        assert_eq!(
+            notice.message,
+            "Saved /remote/personal/notes.md to the device, but the device couldn't confirm it's on disk."
+        );
+        assert_eq!(notice.details.as_deref(), Some("sync failed"));
     }
 
     /// A device file that changed meanwhile is never written over: the edit
@@ -2211,6 +2249,7 @@ pub(super) mod tests {
         let test = writable("/remote/project", "first", "original");
         let mut app = app();
         let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        let key = NoticeKey::DeviceCopyWatch(id);
         let unwatched = |app: &mut Cagents| {
             drop(app.update(Message::DeviceCopy(Event::Changed(
                 id,
@@ -2218,16 +2257,55 @@ pub(super) mod tests {
             ))));
         };
         unwatched(&mut app);
-        assert!(in_window(&app, id).is_some());
-        app.resolve_notice(NoticeKey::DeviceCopy(id));
+        assert!(app.notice_stands(key.clone()));
+        app.resolve_notice(key.clone());
         unwatched(&mut app);
-        assert!(in_window(&app, id).is_none(), "said once");
+        assert!(!app.notice_stands(key.clone()), "said once");
         // The watch's first read once it's back.
         changed(&mut app, id, "original");
         unwatched(&mut app);
-        assert!(in_window(&app, id).is_some(), "a new failure says so");
+        assert!(app.notice_stands(key.clone()), "a new failure says so");
         changed(&mut app, id, "original");
-        assert!(in_window(&app, id).is_none(), "withdrawn once it's back");
+        assert!(!app.notice_stands(key), "withdrawn once it's back");
+    }
+
+    #[test]
+    fn a_watch_failure_and_an_in_flight_save_keep_their_own_notices() {
+        let test = writable("/remote/project", "notes.md", "original");
+        let mut app = app();
+        app.device_ui.open = true;
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), true);
+        changed(&mut app, id, "edited");
+        drop(app.update(Message::DeviceCopy(Event::Changed(
+            id,
+            Change::Unwatched("cannot watch the copy directory".into()),
+        ))));
+
+        sent(
+            &mut app,
+            id,
+            "edited",
+            Sent::Saved {
+                base: Base {
+                    text: "edited".into(),
+                    revision: other_revision(),
+                },
+                durability: None,
+            },
+        );
+        let key = NoticeKey::DeviceCopyWatch(id);
+        assert!(app.notice_stands(key.clone()));
+        assert_eq!(app.device_copy_banners().len(), 1);
+        let saved = Some("Saved /remote/project/notes.md to the device");
+        assert_eq!(app.device_ui.notice.as_deref(), saved);
+
+        app.device_ui.open = false;
+        assert!(app.notice_stands(key.clone()), "the window still shows it");
+        app.device_ui.open = true;
+        changed(&mut app, id, "edited");
+        assert!(!app.notice_stands(key));
+        assert!(app.device_copy_banners().is_empty());
+        assert_eq!(app.device_ui.notice.as_deref(), saved);
     }
 
     /// A save the device answered from a changed file that loses nothing,

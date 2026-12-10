@@ -4013,8 +4013,7 @@ impl Cagents {
                 ),
             ));
         }
-        // Copies of device files waiting on the person, whose choices the
-        // window's notices behind the dialog can't offer.
+        // Copy warnings and choices from the notices behind the dialog.
         rows.extend(self.device_copy_banners());
         if let Some(notice) = &state.notice {
             rows.push(design::caption(notice).into());
