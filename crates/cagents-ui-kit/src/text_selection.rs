@@ -209,31 +209,49 @@ where
         let translation = bounds.position() - Point::ORIGIN;
         let style = theme.style(&<Theme as iced::widget::text::Catalog>::default());
         let ink = style.color.unwrap_or(defaults.text_color);
+        let selected = !state.text.selection.is_empty();
+        let mut chips = Vec::new();
         for (index, span) in spans.iter().enumerate() {
             let Some(highlight) = span.highlight else {
                 continue;
             };
             for region in paragraph.span_bounds(index) {
+                let bounds = Rectangle::new(
+                    region.position() - Vector::new(span.padding.left, span.padding.top),
+                    region.size() + Size::new(span.padding.x(), span.padding.y()),
+                ) + translation;
                 renderer.fill_quad(
                     renderer::Quad {
-                        bounds: Rectangle::new(
-                            region.position() - Vector::new(span.padding.left, span.padding.top),
-                            region.size() + Size::new(span.padding.x(), span.padding.y()),
-                        ) + translation,
+                        bounds,
                         border: highlight.border,
                         ..Default::default()
                     },
                     highlight.background,
                 );
+                if selected {
+                    chips.push(Chip {
+                        bounds,
+                        radius: highlight.border.radius,
+                    });
+                }
             }
         }
-        if !state.text.selection.is_empty() {
-            paint_ranges(
-                renderer,
+        if selected {
+            // The kit's Markdown highlights only inline code, so a selected
+            // highlight is a chip taken from the wash.
+            let mut runs = Vec::new();
+            visit_range_bounds(
                 paragraph,
                 std::slice::from_ref(&state.text.selection),
-                translation,
-                crate::design::selection_wash(theme),
+                |run| runs.push(run + translation),
+            );
+            let wash = crate::design::selection_wash(theme);
+            paint_wash(
+                renderer,
+                &runs,
+                wash,
+                &chips,
+                crate::design::code_chip_over(wash, theme),
             );
         }
         // Decorations stay visible over the selection's wash.
@@ -1166,6 +1184,80 @@ pub fn paint_ranges(
             color,
         );
     });
+}
+
+/// The rounded surface a span's highlight paints, such as inline code's
+/// chip, in the frame its washes are painted in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Chip {
+    bounds: Rectangle,
+    radius: iced::border::Radius,
+}
+
+impl Chip {
+    /// The part of the chip inside `run`. Its corners stay round where they
+    /// are the chip's own, and square where `run`'s edge cuts across it.
+    fn within(self, run: Rectangle) -> Option<Self> {
+        let bounds = self.bounds.intersection(&run)?;
+        let (outer, inner) = (self.bounds, bounds);
+        let same = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let left = same(inner.x, outer.x);
+        let top = same(inner.y, outer.y);
+        let right = same(inner.x + inner.width, outer.x + outer.width);
+        let bottom = same(inner.y + inner.height, outer.y + outer.height);
+        let keep = |kept: bool, radius: f32| if kept { radius } else { 0.0 };
+        Some(Self {
+            bounds,
+            radius: iced::border::Radius {
+                top_left: keep(left && top, self.radius.top_left),
+                top_right: keep(right && top, self.radius.top_right),
+                bottom_right: keep(right && bottom, self.radius.bottom_right),
+                bottom_left: keep(left && bottom, self.radius.bottom_left),
+            },
+        })
+    }
+}
+
+/// Paints `wash` over `runs`, then over it again the part of each of
+/// `chips` a run covers, in `chip`. Runs are in visual line order, so each
+/// chip only needs to check the lines it touches.
+fn paint_wash(
+    renderer: &mut Renderer,
+    runs: &[Rectangle],
+    wash: iced::Color,
+    chips: &[Chip],
+    chip: iced::Color,
+) {
+    for &run in runs {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: run,
+                ..Default::default()
+            },
+            wash,
+        );
+    }
+    for part in chips.iter().flat_map(|&chip| {
+        let top = chip.bounds.y;
+        let bottom = top + chip.bounds.height;
+        let first = runs.partition_point(|run| run.y + run.height <= top);
+        runs[first..]
+            .iter()
+            .take_while(move |run| run.y < bottom)
+            .filter_map(move |&run| chip.within(run))
+    }) {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: part.bounds,
+                border: iced::Border {
+                    radius: part.radius,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            chip,
+        );
+    }
 }
 
 /// Calls `paint` with the bounds, in the paragraph's frame, of each run of

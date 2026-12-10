@@ -40,6 +40,7 @@ struct Preview {
     clipboard: Recorder,
     links: Vec<markdown::Uri>,
     pointer: Point,
+    theme: cosmic::Theme,
 }
 
 impl Preview {
@@ -52,15 +53,39 @@ impl Preview {
             clipboard: Recorder::default(),
             links: Vec::new(),
             pointer: Point::ORIGIN,
+            theme: cosmic::Theme::dark(),
         }
     }
 
-    fn send(&mut self, event: Event) {
-        let settings = crate::design::markdown_settings(&cosmic::Theme::dark(), 16.0);
-        let mut ui = UserInterface::build(
-            crate::code_fence::view(&self.items, settings, &self.fences),
+    fn themed(source: &str, theme: cosmic::Theme) -> Self {
+        Self {
+            theme,
+            ..Self::new(source)
+        }
+    }
+
+    /// The rendered document's interface, borrowing only what it draws.
+    fn interface<'a>(
+        items: &'a [markdown::Item],
+        fences: &'a crate::code_fence::Fences,
+        theme: &cosmic::Theme,
+        cache: &mut Option<Cache>,
+        renderer: &mut cosmic::Renderer,
+    ) -> UserInterface<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> {
+        UserInterface::build(
+            crate::code_fence::view(items, crate::design::markdown_settings(theme, 16.0), fences),
             Size::new(480.0, 600.0),
-            self.cache.take().expect("a cache between events"),
+            cache.take().expect("a cache between events"),
+            renderer,
+        )
+    }
+
+    fn send(&mut self, event: Event) {
+        let mut ui = Self::interface(
+            &self.items,
+            &self.fences,
+            &self.theme,
+            &mut self.cache,
             &mut self.renderer,
         );
         let _ = ui.update(
@@ -91,11 +116,11 @@ impl Preview {
                 }
             }
         }
-        let settings = crate::design::markdown_settings(&cosmic::Theme::dark(), 16.0);
-        let mut ui = UserInterface::build(
-            crate::code_fence::view(&self.items, settings, &self.fences),
-            Size::new(480.0, 600.0),
-            self.cache.take().expect("a cache between events"),
+        let mut ui = Self::interface(
+            &self.items,
+            &self.fences,
+            &self.theme,
+            &mut self.cache,
             &mut self.renderer,
         );
         let mut blocks = Blocks(Vec::new());
@@ -148,6 +173,27 @@ impl Preview {
             text: None,
             repeat: false,
         }));
+    }
+
+    /// The preview as drawn now, in RGBA.
+    fn pixels(&mut self) -> Vec<u8> {
+        use cosmic::iced::advanced::renderer::{Headless as _, Style};
+        let mut ui = Self::interface(
+            &self.items,
+            &self.fences,
+            &self.theme,
+            &mut self.cache,
+            &mut self.renderer,
+        );
+        ui.draw(
+            &mut self.renderer,
+            &self.theme,
+            &Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        self.cache = Some(ui.into_cache());
+        self.renderer
+            .screenshot(Size::new(480, 600), 1.0, cosmic::iced::Color::TRANSPARENT)
     }
 
     /// What Ctrl+C copies now, if anything.
@@ -319,4 +365,72 @@ fn tab_never_stops_on_the_preview() {
     let mut stops = Stops(0);
     ui.operate(&preview.renderer, &mut stops);
     assert_eq!(stops.0, 0, "nothing on screen would show the focus");
+}
+
+#[test]
+fn selected_inline_code_keeps_its_chip_on_both_themes() {
+    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+        let wash = crate::design::selection_wash(&theme);
+        let chip = crate::design::code_chip_over(wash, &theme);
+        let count = |pixels: &[u8], color: cosmic::iced::Color| {
+            let color = color.into_rgba8();
+            pixels
+                .chunks_exact(4)
+                .filter(|pixel| pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 1))
+                .count()
+        };
+        let mut preview = Preview::themed(REPORT, theme);
+        let unselected = preview.pixels();
+        assert_eq!(count(&unselected, chip), 0, "nothing is selected yet");
+        preview.drag(Point::new(1.0, 4.0), Point::new(470.0, 590.0));
+        let selected = preview.pixels();
+        assert!(count(&selected, wash) > 0, "the selection shows its wash");
+        assert!(
+            count(&selected, chip) > 200,
+            "selected inline code keeps a chip over the wash"
+        );
+    }
+}
+
+#[test]
+fn a_chip_cut_by_a_wash_keeps_round_corners_only_where_they_are_its_own() {
+    use super::Chip;
+    use cosmic::iced::border::Radius;
+    let chip = Chip {
+        bounds: Rectangle::new(Point::new(10.0, 2.0), Size::new(40.0, 14.0)),
+        radius: Radius::from(3.0),
+    };
+    // A line's wash, taller than the chip, that begins inside it.
+    let part = chip
+        .within(Rectangle::new(
+            Point::new(30.0, 0.0),
+            Size::new(100.0, 20.0),
+        ))
+        .expect("the wash covers part of the chip");
+    assert_eq!(
+        part.bounds,
+        Rectangle::new(Point::new(30.0, 2.0), Size::new(20.0, 14.0))
+    );
+    assert_eq!(
+        part.radius,
+        Radius {
+            top_left: 0.0,
+            top_right: 3.0,
+            bottom_right: 3.0,
+            bottom_left: 0.0,
+        }
+    );
+    // A wash over all of it leaves the chip whole.
+    assert_eq!(
+        chip.within(Rectangle::new(Point::ORIGIN, Size::new(100.0, 20.0))),
+        Some(chip)
+    );
+    // One on another line misses it.
+    assert_eq!(
+        chip.within(Rectangle::new(
+            Point::new(0.0, 20.0),
+            Size::new(100.0, 20.0)
+        )),
+        None
+    );
 }

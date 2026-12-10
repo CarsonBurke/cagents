@@ -207,7 +207,14 @@ pub fn raised(theme: &Theme) -> Color {
 /// toward the ink, so it reads the same way on light and dark surfaces and
 /// stays well under the text's own contrast.
 pub fn code_chip(theme: &Theme) -> Color {
-    mix(base(theme), theme.current_container().on.into(), 0.1)
+    code_chip_over(base(theme), theme)
+}
+
+/// The inline code chip where something else covers the pane beneath it,
+/// such as a selection's or a Find match's wash: the same tint toward the
+/// ink, taken from that ground, so selected or found code keeps its chip.
+pub fn code_chip_over(ground: Color, theme: &Theme) -> Color {
+    mix(ground, theme.current_container().on.into(), 0.1)
 }
 
 /// One step below the surface, for content quoted from elsewhere.
