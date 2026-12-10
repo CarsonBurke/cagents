@@ -3138,11 +3138,6 @@ impl Draft {
             .into(),
             self.model_picker(models),
             self.effort_picker(models),
-            crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
-                .label("Show the agent in the workspace")
-                .on_toggle(Action::ShowAgent)
-                .into(),
-            crate::design::caption("When off, you can open the agent from run history.").into(),
             crate::design::caption("Instructions").into(),
             crate::ui_controls::field::editor("Automation instructions", &self.prompt)
                 .on_action(Action::Prompt)
@@ -3191,6 +3186,14 @@ impl Draft {
             )
             .push(crate::design::caption(
                 "Otherwise, each run starts a fresh session. Taking over the agent pauses reuse.",
+            ))
+            .push(
+                crate::ui_controls::field::checkbox(self.visibility == Visibility::Headfull)
+                    .label("Show the agent in the workspace")
+                    .on_toggle(Action::ShowAgent),
+            )
+            .push(crate::design::caption(
+                "When off, you can open the agent from run history.",
             ));
         let work = form_section("Work", "What the agent should do", work.into());
         let schedule = form_section("Schedule", "When it should run", schedule.into());
