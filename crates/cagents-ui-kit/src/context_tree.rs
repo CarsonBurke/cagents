@@ -1,5 +1,5 @@
 //! A subtree that shows one of several contexts and keeps the widget state of
-//! the one it showed last.
+//! the ones it showed last.
 //!
 //! A chat pane shows either the conversation's transcript or a subagent's in
 //! the same place. Without this, choosing the other one diffs its rows against
@@ -231,16 +231,22 @@ impl<Message, Key: Clone + PartialEq + 'static> Widget<Message, Theme, Renderer>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic::iced::advanced::widget::Id;
     use std::cell::Cell;
 
     thread_local! { static NEXT: Cell<u32> = const { Cell::new(1) }; }
 
-    /// A leaf whose tree state records which tree it is.
-    struct Probe;
+    /// A leaf whose tree state records which tree it is, named like the
+    /// transcript's scrollable when it has a name.
+    struct Probe(Option<&'static str>);
 
     impl Widget<(), Theme, Renderer> for Probe {
         fn tag(&self) -> tree::Tag {
             tree::Tag::of::<u32>()
+        }
+
+        fn id(&self) -> Option<Id> {
+            self.0.map(Id::new)
         }
 
         fn state(&self) -> tree::State {
@@ -270,13 +276,22 @@ mod tests {
 
     /// Shows each context in turn, returning which tree each one showed.
     fn show(contexts: &[&'static str]) -> Vec<u32> {
+        show_named(contexts, None)
+    }
+
+    /// Shows each context in turn as iced does, which takes named states
+    /// out of the tree before every diff.
+    fn show_named(contexts: &[&'static str], name: Option<&'static str>) -> Vec<u32> {
         let mut tree: Option<Tree> = None;
         contexts
             .iter()
             .map(|&context| {
-                let mut element: Element<'_, ()> = keep(context, Element::new(Probe));
+                let mut element: Element<'_, ()> = keep(context, Element::new(Probe(name)));
                 match &mut tree {
-                    Some(tree) => tree.diff(element.as_widget_mut()),
+                    Some(tree) => {
+                        tree::NAMED.with(|named| *named.borrow_mut() = tree.take_all_named());
+                        tree.diff(element.as_widget_mut());
+                    }
                     None => tree = Some(Tree::new(&element)),
                 }
                 *tree.as_ref().unwrap().children[0]
@@ -302,5 +317,15 @@ mod tests {
             !trees[..4].contains(&trees[4]),
             "a third context left releases the first"
         );
+    }
+
+    #[test]
+    fn a_kept_context_keeps_its_named_state() {
+        // Both contexts name their widget alike, as each transcript names its
+        // scrollable, so a state left out of a kept tree would be handed to
+        // the other context or come back empty.
+        let trees = show_named(&["main", "scout", "main", "scout"], Some("transcript"));
+        assert_ne!(trees[0], trees[1]);
+        assert_eq!(&trees[2..], &[trees[0], trees[1]]);
     }
 }
