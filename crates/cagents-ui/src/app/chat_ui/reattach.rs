@@ -1756,8 +1756,8 @@ mod tests {
 
     /// As the window follows a lost conversation from one attempt to the
     /// next, its pane's notice changes words. Among the states that read
-    /// alike, with or without a button, it keeps one height, so the
-    /// transcript doesn't move; it changes only as a button comes or goes.
+    /// alike it keeps one height, so the transcript doesn't move; it changes
+    /// only as what the reader can do changes.
     #[test]
     fn the_outage_notice_keeps_its_height_among_states_that_read_alike() {
         use cosmic::iced::Size;
@@ -1767,14 +1767,14 @@ mod tests {
         lose(&mut app, card, Instant::now());
         let target = chat_runtime(&app, card).target;
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let height = |mut element: Element<'_, Message>| {
+        let height = |mut element: Element<'_, Message>, width: f32| {
             let mut tree = Tree::new(&element);
             element
                 .as_widget_mut()
                 .layout(
                     &mut tree,
                     &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(420.0, 2000.0)),
+                    &layout::Limits::new(Size::ZERO, Size::new(width, 2000.0)),
                 )
                 .size()
                 .height
@@ -1784,57 +1784,66 @@ mod tests {
                 .expect("chat runtime")
                 .set_rejoin(rejoin);
         };
-        let with_button = [
-            Rejoin::Left,
-            Rejoin::Following,
-            Rejoin::Lingering,
-            Rejoin::DaemonStopped,
+        // How each state's notice is laid out at `width`: kept, and alone.
+        let measure = |app: &mut Cagents, rejoin, width, waiting_for_workspace| {
+            set(app, rejoin);
+            let runtime = chat_runtime(app, card);
+            let stopped = runtime.stopped(false, false);
+            let alone = if waiting_for_workspace {
+                stopped.waiting_for_workspace()
+            } else {
+                stopped
+            };
+            (
+                height(
+                    runtime.stopped_controls(false, false, false, waiting_for_workspace),
+                    width,
+                ),
+                height(runtime.stopped_notice(alone), width),
+            )
+        };
+        let groups: [&[Rejoin]; 2] = [
+            &[Rejoin::Left, Rejoin::Following, Rejoin::Lingering],
+            &[Rejoin::Rejoining, Rejoin::OutOfReach],
         ];
-        let without = [Rejoin::Rejoining, Rejoin::OutOfReach];
+        for group in groups {
+            // A width at which their words wrap differently said alone, so
+            // the room kept is what holds them level.
+            let mut differed = false;
+            for width in (200..=700).step_by(10).map(|width| width as f32) {
+                let sizes: Vec<_> = group
+                    .iter()
+                    .map(|rejoin| measure(&mut app, *rejoin, width, false))
+                    .collect();
+                assert!(
+                    sizes.iter().all(|(kept, _)| *kept == sizes[0].0),
+                    "{group:?} at {width}: {sizes:?}"
+                );
+                differed |= sizes.iter().any(|(_, alone)| *alone != sizes[0].1);
+            }
+            assert!(differed, "{group:?} never wrap differently");
+        }
         // Also while the shared workspace is away, which takes the buttons
         // of some states but not others.
-        for waiting_for_workspace in [false, true] {
-            for group in [&with_button[..], &without[..]] {
-                let heights: Vec<_> = group
-                    .iter()
-                    .map(|rejoin| {
-                        set(&mut app, *rejoin);
-                        let runtime = chat_runtime(&app, card);
-                        let stopped = runtime.stopped(false, false);
-                        let acts = stopped.primary.is_some() && !waiting_for_workspace;
-                        (
-                            *rejoin,
-                            acts,
-                            height(runtime.stopped_controls(
-                                false,
-                                false,
-                                false,
-                                waiting_for_workspace,
-                            )),
-                        )
-                    })
-                    .collect();
-                for (_, acts, height) in &heights {
-                    if *acts == heights[0].1 {
-                        assert_eq!(
-                            *height, heights[0].2,
-                            "{waiting_for_workspace}: {heights:?}"
-                        );
-                    }
-                }
-            }
+        for group in groups {
+            let kept: Vec<_> = group
+                .iter()
+                .map(|rejoin| measure(&mut app, *rejoin, 420.0, true).0)
+                .collect();
+            assert!(
+                kept.iter().all(|height| *height == kept[0]),
+                "{group:?}: {kept:?}"
+            );
         }
-        // Said alone, a shorter state's words take less room: the room is
-        // kept for the longest.
-        set(&mut app, Rejoin::Following);
-        let runtime = chat_runtime(&app, card);
-        let kept = height(runtime.stopped_controls(false, false, false, false));
-        let alone = height(runtime.stopped_notice(runtime.stopped(false, false)));
-        assert!(alone < kept, "{alone} < {kept}");
+        // A device back without cagents changes what Reconnect does, so the
+        // others keep no room for its longer words: kept together, a lost
+        // chat would be as tall as one whose device came back without it.
+        let (stopped, _) = measure(&mut app, Rejoin::DaemonStopped, 420.0, false);
+        let (following, _) = measure(&mut app, Rejoin::Following, 420.0, false);
+        assert!(following < stopped, "{following} < {stopped}");
         // A state without a button keeps no room for one.
-        set(&mut app, Rejoin::OutOfReach);
-        let runtime = chat_runtime(&app, card);
-        assert!(height(runtime.stopped_controls(false, false, false, false)) < alone);
+        let (waiting, _) = measure(&mut app, Rejoin::OutOfReach, 420.0, false);
+        assert!(waiting < following, "{waiting} < {following}");
 
         // A card that isn't following an outage keeps no room for one, though
         // it offers to connect as a lost one does.
@@ -1849,8 +1858,8 @@ mod tests {
             Some(("Reconnect", stopped::Press::Reconnect, true))
         );
         assert_eq!(
-            height(runtime.stopped_controls(false, false, false, false)),
-            height(runtime.stopped_notice(stopped))
+            height(runtime.stopped_controls(false, false, false, false), 420.0),
+            height(runtime.stopped_notice(stopped), 420.0)
         );
     }
 

@@ -36,7 +36,7 @@ impl Stopped {
 
     /// As it reads while the shared workspace is unavailable: only a way to
     /// close the card stays, as nothing else could work until it is back.
-    fn waiting_for_workspace(mut self) -> Self {
+    pub(super) fn waiting_for_workspace(mut self) -> Self {
         if [self.primary, self.secondary]
             .into_iter()
             .flatten()
@@ -485,20 +485,26 @@ impl Runtime {
         };
         // While its connection is lost, the notice follows the window's
         // attempts from one wording to the next. Among the states that read
-        // alike, with or without a button, it keeps the footprint of the
-        // largest, so the transcript above it doesn't move as the words
-        // change; it moves only when a button comes or goes with what the
-        // reader can do. The notice stays against the composer it is about.
-        // A disconnected card reads no live saved history.
+        // alike it keeps the footprint of the largest, so the transcript
+        // above it doesn't move as the words change. It moves only when what
+        // the reader can do changes: a button comes or goes, or Reconnect
+        // comes to mean starting cagents on a device that is back without it.
+        // The notice stays against the composer it is about. A disconnected
+        // card reads no live saved history.
         if self.disconnected {
             let enabled = self.offer_enabled(transitioning, false);
-            let outage =
-                reattach::Rejoin::ALL.map(|rejoin| self.disconnected_offer(rejoin, enabled));
-            if outage.contains(&stopped) {
+            let outage = reattach::Rejoin::ALL
+                .map(|rejoin| (rejoin, self.disconnected_offer(rejoin, enabled)));
+            if outage.iter().any(|(_, state)| *state == stopped) {
+                let alike = |rejoin, state: &Stopped| {
+                    (state.acts(), rejoin == reattach::Rejoin::DaemonStopped)
+                };
                 let current = shown(stopped);
+                let group = alike(self.rejoin, &current);
                 let mut states: Vec<Stopped> = Vec::with_capacity(outage.len());
-                for state in outage.into_iter().map(shown) {
-                    if state.acts() == current.acts() && !states.contains(&state) {
+                for (rejoin, state) in outage {
+                    let state = shown(state);
+                    if alike(rejoin, &state) == group && !states.contains(&state) {
                         states.push(state);
                     }
                 }
