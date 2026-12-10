@@ -4955,6 +4955,56 @@ class RemoteEvidence(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotEqual(result.returncode, 77)
 
+    def behind_main(self) -> tuple[Path, str]:
+        """An agent's checkout of this tool on a branch from an older main,
+        whose origin/main has since changed the tool: its usage, and its
+        native-evidence, which on the host is the stub."""
+        agent = self.root / "agent"
+        for tree in ("scripts", "tests/fixtures"):
+            shutil.copytree(REPOSITORY / tree, agent / tree, symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        subprocess.run(["git", "init", "-q", "--initial-branch=main", str(agent)], check=True, env=self.env)
+        self.git(agent, "add", ".")
+        self.git(agent, "commit", "-qm", "older main")
+        self.git(agent, "checkout", "-qb", "feature")
+        (agent / "src.rs").write_text("feature\n")
+        self.git(agent, "add", ".")
+        self.git(agent, "commit", "-qm", "feature")
+        self.git(agent, "checkout", "-q", "main")
+        remote = agent / "scripts" / "native-evidence-remote"
+        remote.write_text(remote.read_text().replace("Runs native-evidence on HOST", "Runs main's native-evidence on HOST", 1))
+        write_executable(agent / "scripts" / "native-evidence", REMOTE_TOOL, self.logs)
+        self.git(agent, "commit", "-qam", "newer main")
+        main = self.git(agent, "rev-parse", "HEAD")
+        self.git(agent, "update-ref", "refs/remotes/origin/main", main)
+        self.git(agent, "checkout", "-q", "feature")
+        return agent, main
+
+    def test_a_checkout_behind_main_runs_mains_tool(self) -> None:
+        agent, main = self.behind_main()
+        env = {**self.env, "XDG_CACHE_HOME": str(self.root / "cache")}
+        del env["CAGENTS_EVIDENCE_REMOTE_TOOL"]
+        via = agent / "scripts" / "native-evidence-remote"
+
+        def usage(**extra):
+            return subprocess.run([str(via), "--help"], env={**env, **extra}, capture_output=True,
+                                  text=True, timeout=HANG_GUARD).stdout
+
+        self.assertIn("Runs main's native-evidence", usage())
+        self.assertNotIn("Runs main's native-evidence", usage(CAGENTS_EVIDENCE_TOOL="own"))
+        # Main's tool is what the host runs, from main's commit.
+        checkout = self.checkout("after", {"src.rs": "new\n"})
+        result = subprocess.run([str(via), "--remote", "buildhost", "--task", str(self.task), "build", "after", str(checkout)],
+                                env=env, capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("running origin/main's tool", result.stderr)
+        tool = self.remote_repository / ".worktrees" / "cev-mytask-tool"
+        self.assertEqual(self.git(tool, "rev-parse", "HEAD"), main)
+        self.assertIn("build after", "\n".join(self.tool_calls()))
+        # A branch that changes the tool runs its own.
+        (agent / "scripts" / "cargo-lane").write_text("changed\n")
+        self.assertNotIn("Runs main's native-evidence", usage())
+
     def test_a_task_name_the_host_cannot_use_is_refused_before_anything_runs(self) -> None:
         self.task = self.root / "local" / "a-name-much-too-long-for-sockets"
         result = self.run_tool("status", check=False)

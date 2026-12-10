@@ -16,6 +16,49 @@ set -euo pipefail
 self=$(readlink -f "$0")
 tool_root=${self%/scripts/*}
 
+# Agents run this from worktrees that may be days behind main, and with an
+# old copy they miss main's fixes, such as Before builds shared between
+# tasks. So a checkout that hasn't changed the tool since it branched from
+# origin/main runs main's tool instead, as the build gate runs the newest
+# gate: these scripts and the fixtures, kept by commit in the cache, and on
+# the host that commit as the task's tool. A checkout whose branch changes
+# the tool runs its own, and CAGENTS_EVIDENCE_TOOL=own keeps any checkout's.
+# Prints the copy's directory and main's commit, or fails to keep this one.
+newest_tool() (
+    local main base dir staging cache paths=(scripts tests/fixtures)
+    main=$(git -C "$tool_root" rev-parse -q --verify 'refs/remotes/origin/main^{commit}' 2>/dev/null) || exit 1
+    base=$(git -C "$tool_root" merge-base HEAD "$main" 2>/dev/null) || exit 1
+    # Up to date with main, or changed since: this checkout's own.
+    [ "$base" != "$main" ] || exit 1
+    git -C "$tool_root" diff --quiet "$base" -- "${paths[@]}" 2>/dev/null || exit 1
+    [ -z "$(git -C "$tool_root" ls-files --others --exclude-standard -- "${paths[@]}" 2>/dev/null)" ] || exit 1
+    # Main hasn't changed it since either: nothing newer to run.
+    ! git -C "$tool_root" diff --quiet "$base" "$main" -- "${paths[@]}" 2>/dev/null || exit 1
+    cache=${XDG_CACHE_HOME:-$HOME/.cache}/cagents-evidence-tool
+    dir=$cache/$main
+    if [ ! -d "$dir" ]; then
+        mkdir -p -- "$cache" && staging=$(mktemp -d -- "$cache/.incoming.XXXXXXXX") || exit 1
+        if ! git -C "$tool_root" archive "$main" "${paths[@]}" | tar -x -C "$staging"; then
+            rm -rf -- "$staging"
+            exit 1
+        fi
+        # Another command may have made it meanwhile; either copy is the same.
+        mv -T -- "$staging" "$dir" 2>/dev/null || rm -rf -- "$staging"
+        # Copies no command has used for two days, which none still runs.
+        find "$cache" -mindepth 1 -maxdepth 1 -mtime +2 -exec rm -rf -- {} + 2>/dev/null
+    fi
+    [ -x "$dir/scripts/native-evidence-remote" ] || exit 1
+    touch -c -- "$dir"
+    printf '%s\n%s\n' "$dir" "$main"
+)
+if [ -z "${CAGENTS_EVIDENCE_TOOL_COMMIT:-}" ] && [ "${CAGENTS_EVIDENCE_TOOL:-}" != own ] &&
+    [ -z "${CAGENTS_EVIDENCE_REMOTE_TOOL:-}" ] && newest=$(newest_tool); then
+    export CAGENTS_EVIDENCE_TOOL_COMMIT=${newest#*$'\n'} CAGENTS_EVIDENCE_TOOL_CHECKOUT=$tool_root
+    exec "${newest%%$'\n'*}/scripts/native-evidence-remote" "$@"
+fi
+# The checkout this tool came from, in which Git finds the repository.
+tool_checkout=${CAGENTS_EVIDENCE_TOOL_CHECKOUT:-$tool_root}
+
 # A signal sent to this wrapper alone, such as a tool timeout's TERM, would end
 # only this shell. Its SSH connections, Git's and rsync's among them, would run
 # on, and the host would go on building or comparing for nobody: Bash runs no
@@ -161,8 +204,8 @@ name=${task##*/}
 # as this one, which is how the build host is set up.
 repository=${CAGENTS_EVIDENCE_REMOTE_REPOSITORY:-}
 if [ -z "$repository" ]; then
-    common=$(git -C "$tool_root" rev-parse --path-format=absolute --git-common-dir) ||
-        die "cannot find the repository of $tool_root; set CAGENTS_EVIDENCE_REMOTE_REPOSITORY"
+    common=$(git -C "$tool_checkout" rev-parse --path-format=absolute --git-common-dir) ||
+        die "cannot find the repository of $tool_checkout; set CAGENTS_EVIDENCE_REMOTE_REPOSITORY"
     repository=${common%/.git}
 fi
 [[ $repository =~ ^/[A-Za-z0-9._/-]+$ ]] || die "unsupported repository path on $host: $repository" 2
@@ -410,6 +453,23 @@ snapshot() {
         native-evidence-snapshot "$@"
 }
 
+# The commit the host runs as the task's tool: main's, when this is main's
+# copy run in place of an older checkout's, else the tool's checkout as it is.
+tool_snapshot() {
+    if [ -n "${CAGENTS_EVIDENCE_TOOL_COMMIT:-}" ]; then
+        printf '%s\n' "$CAGENTS_EVIDENCE_TOOL_COMMIT"
+    else
+        snapshot "$tool_source"
+    fi
+}
+
+# Says, where it decides what is built, that main's tool runs.
+say_tool() {
+    [ -z "${CAGENTS_EVIDENCE_TOOL_COMMIT:-}" ] ||
+        printf 'native-evidence: running origin/main'"'"'s tool (%s), newer than %s'"'"'s; CAGENTS_EVIDENCE_TOOL=own runs that one\n' \
+            "${CAGENTS_EVIDENCE_TOOL_COMMIT:0:10}" "$CAGENTS_EVIDENCE_TOOL_CHECKOUT" >&2
+}
+
 # Resolves SOURCE to the checkout that sends it and the commit it is.
 resolve_source() {
     local source=$1
@@ -419,7 +479,7 @@ resolve_source() {
         source_head=$(git -C "$source_checkout" rev-parse HEAD)
     else
         # A revision of the repository this was run from.
-        source_checkout=$(git rev-parse --show-toplevel 2>/dev/null) || source_checkout=$tool_root
+        source_checkout=$(git rev-parse --show-toplevel 2>/dev/null) || source_checkout=$tool_checkout
         source_commit=$(git -C "$source_checkout" rev-parse --verify --quiet "$source^{commit}") ||
             die "$source is neither a directory nor a revision in $source_checkout"
         source_head=$source_commit
@@ -681,6 +741,7 @@ cmd_build() {
             *) die "unknown build option: $1" 2 ;;
         esac
     done
+    say_tool
     resolve_source "$source"
     build_source "$side" "$source" "${build_options[@]}"
 }
@@ -692,7 +753,7 @@ build_source() {
     shift 2
     local -a build_options=("$@")
     # A pair snapshots the tool once, so both sides run the same one.
-    tool_commit=${pair_tool_commit:-$(snapshot "$tool_source")}
+    tool_commit=${pair_tool_commit:-$(tool_snapshot)}
     # Take the task's name on the host, or be refused, before anything is
     # sent there; and not while a session runs from what would be rewritten.
     local running=0 prebuilt=false answer
@@ -739,7 +800,7 @@ $locked_prelude"'
         255) die "could not reach $host over ssh, or it lost the connection" 255 ;;
         *) exit "$running" ;;
     esac
-    sync_checkout tool "$tool_source" "$tool_commit" >/dev/null
+    sync_checkout tool "${CAGENTS_EVIDENCE_TOOL_CHECKOUT:-$tool_source}" "$tool_commit" >/dev/null
     local upload= options=()
     # Built here and main's prebuilt executables are browserless; the
     # integrated and CEF lanes compile on HOST.
@@ -911,6 +972,7 @@ cmd_pair() {
     done
     [ -n "$before" ] && [ -n "$after" ] && [ -n "$steps" ] ||
         die 'pair needs --before, --after and --steps' 2
+    say_tool
     [ -f "$steps" ] || die "no steps file: $steps" 2
     # A steps file Bash cannot parse fails on the first side's session, so
     # check it before anything is built.
@@ -927,7 +989,7 @@ cmd_pair() {
     local before_checkout=$source_checkout before_head=$source_head before_commit=$source_commit
     # The tool as the pair started, even if its checkout changes meanwhile.
     local pair_tool_commit
-    pair_tool_commit=$(snapshot "$tool_source")
+    pair_tool_commit=$(tool_snapshot)
     # The after side, the change under review, runs first, so steps that
     # fail on it end the pair before the before side is built or takes a
     # native slot. A state kept for the next session goes from before to after.

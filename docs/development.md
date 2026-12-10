@@ -3487,7 +3487,13 @@ scripts/native-evidence stop
 - **One tool.** Both sides run the `native-evidence` and synthetic provider of
   the checkout you run it from, copied to `.worktrees/cev-TASK-tool`, as a local
   run would. Each side has its own source checkout on the host, including
-  when you build the checkout you run the tool from.
+  when you build the checkout you run the tool from. A checkout behind
+  `origin/main` whose branch leaves `scripts/` and `tests/fixtures/` as they
+  were runs main's tool instead, as the build gate runs the newest gate, so a
+  days-old worktree still gets main's fixes. `build` and `pair` then say so.
+  The copy is cached by commit under `~/.cache/cagents-evidence-tool`, and
+  main's commit is the task's tool on the host. A branch that changes the
+  tool runs its own, and `CAGENTS_EVIDENCE_TOOL=own` keeps any checkout's.
 - **The task.** Its directory's name, 1–18 letters, digits, dots, hyphens or
   underscores, names `~/.local/state/cev/NAME` on the host. Locally it holds
   `shots/`, their originals in `raw/`, and `sources.tsv`. Run one `build`,
