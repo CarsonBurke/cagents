@@ -30135,6 +30135,7 @@ fn copying_in_a_native_field_supersedes_async_message_copy() {
         )),
         "the native clipboard write supersedes the outstanding read",
     );
+    assert!(!shows_copied(app.chat_runtime_mut(target).unwrap()));
 }
 
 #[test]

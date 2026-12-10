@@ -3766,6 +3766,28 @@ mod tests {
     }
 
     #[test]
+    fn worker_search_and_copy_errors_keep_their_operation() {
+        // The UI reports these as notices; "remote terminal" fails the pane.
+        for operation in [
+            "search terminal",
+            "copy terminal selection",
+            "copy completed terminal selection",
+            "retain completed terminal history",
+            "retain completed terminal screen",
+            "review completed terminal",
+        ] {
+            let event = TerminalEvent::from(WireTerminalEvent::Error {
+                operation: operation.into(),
+                message: "refused".into(),
+            });
+            assert!(
+                matches!(event, TerminalEvent::Error { operation: received, .. } if received == operation),
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
     fn alternating_large_frames_and_acknowledgements_keep_hot_capacity_until_hidden() {
         let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
         let large = "x".repeat(3 * 1024 * 1024);
