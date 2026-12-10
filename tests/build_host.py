@@ -688,9 +688,24 @@ class ExtraShares(BuildHostFixture):
             build_host.peak_history("clippy-1-warm", 10 * self.GiB)
             # Two in sixteen is past the quantile.
             self.assertEqual(build_host.estimated_peak("clippy-1", 1, "warm"), 12.5 * self.GiB)
-            # Cold builds and those of unknown warmth keep the conservative forecast.
+            # A high pooled peak still protects cold and unknown builds.
             self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 11.25 * self.GiB)
             self.assertEqual(build_host.estimated_peak("clippy-1", 1), 11.25 * self.GiB)
+
+    def test_cold_forecasts_start_with_a_full_share_and_learn_from_cold_peaks(self):
+        with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_SCOPE": "1"}):
+            for _ in range(build_host.PEAK_SAMPLES):
+                build_host.peak_history("clippy-1", self.GiB)
+                build_host.peak_history("clippy-1-warm", self.GiB)
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 4 * self.GiB)
+            build_host.peak_history("clippy-1-cold", 6 * self.GiB)
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 7.5 * self.GiB)
+            for size in [2] * 5:
+                build_host.peak_history("clippy-1-cold", size * self.GiB)
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 7.5 * self.GiB)
+            for _ in range(build_host.PEAK_SAMPLES):
+                build_host.peak_history("clippy-1-cold", 2 * self.GiB)
+            self.assertEqual(build_host.estimated_peak("clippy-1", 1, "cold"), 2.5 * self.GiB)
 
     def test_warmth_is_the_gates_judgment_of_the_slot(self):
         for distance, expected in (("20", "warm"), ("999", "warm"), ("1000", "cold"),
@@ -751,6 +766,34 @@ class ExtraShares(BuildHostFixture):
             with unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}), \
                     unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB):
                 self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), {"swap_unknown"})
+
+    def test_periodic_sampling_preserves_a_trip_between_admission_attempts(self):
+        vmstat = self.proc / "vmstat"
+        now = 1000
+        self.write(vmstat, "pswpin 0\n")
+        with unittest.mock.patch.dict(os.environ, self.env | {"CAGENTS_BUILD_SETTLE_SECONDS": "180"}), \
+                unittest.mock.patch.object(build_host.time, "monotonic", lambda: now):
+            self.assertEqual(build_host.unsettled(str(self.proc), False), "swap_unknown")
+            sampler = build_host.SwapSampler()
+            for now in range(1001, 1037):
+                if now == 1011:
+                    self.write(vmstat, f"pswpin {build_host.EXTRA_SWAP_IN * 2 * build_host.SWAP_WINDOW}\n")
+                sampler.sample(now)
+            # More than a stale interval passed without checking admission;
+            # the burst ended long before the next build asked for shares.
+            self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), {"settling"})
+
+    def test_unscoped_builds_sample_swap_even_on_ordinary_or_inherited_shares(self):
+        self.write(self.proc / "vmstat", "pswpin 42\n")
+        record = Path(self.env["CAGENTS_BUILD_JOBSERVER"] + ".memory-calm.json")
+        for shares in ("0", "1"):
+            with self.subTest(shares=shares):
+                if shares == "1":
+                    self.holders[0].close()
+                result = self.run_host("cargo", "--shares", shares, "--", str(self.cargo), "check")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(record.read_text())["pswpin"], 42)
+                record.unlink()
 
     def test_a_trip_holds_even_when_it_cannot_be_kept(self):
         vmstat = self.proc / "vmstat"
@@ -866,6 +909,57 @@ class ExtraShares(BuildHostFixture):
             self.assertIn(("conditional_shares", 1), records)
             self.assertNotIn(("conditional_blocker", "host_memory"), records)
         self.assertIn("admitted on 1 extra build memory share", said.getvalue())
+
+    def test_background_admission_retries_only_for_swap_and_releases_its_locks(self):
+        self.holders[0].close()  # A two-share build needs one ordinary and one extra share.
+        vmstat = self.proc / "vmstat"
+        self.write(vmstat, "pswpin 0\n")
+        window = build_host.SWAP_WINDOW * 10**9
+        start = (1000 + build_host.SWAP_STALE + 1) * 10**9
+        for variation, elapsed in (("calm", window), ("deadline", window // 2),
+                                   ("queue", 250_000_000), ("pressure", 250_000_000),
+                                   ("no reading", window)):
+            with self.subTest(variation=variation):
+                now = 1000 * 10**9
+                deadline = start + elapsed if variation == "deadline" else None
+                self.memory()
+                self.write(vmstat, "pswpin 0\n")
+                holder = None
+
+                def sleep(seconds):
+                    nonlocal now, holder
+                    self.assertFalse(self.is_locked(f"{self.lock}.queue"))
+                    self.assertFalse(self.is_locked(self.share(0)))
+                    self.assertFalse(self.is_locked(self.share(2)))
+                    if variation == "queue":
+                        holder = self.hold(f"{self.lock}.queue")
+                    elif variation == "pressure":
+                        self.memory(pressure=5)
+                    elif variation == "no reading":
+                        self.write(vmstat, f"pswpin {start + window - now}\n")
+                    now += round(seconds * 10**9)
+
+                with unittest.mock.patch.dict(os.environ, self.env | {"CAGENTS_BUILD_YIELD": "1"}), \
+                        unittest.mock.patch.object(build_host.time, "monotonic_ns", lambda: now), \
+                        unittest.mock.patch.object(build_host.time, "monotonic", lambda: now / 1e9), \
+                        unittest.mock.patch.object(build_host.time, "sleep", sleep), \
+                        contextlib.redirect_stderr(io.StringIO()) as errors:
+                    build_host.unsettled(str(self.proc), False)
+                    now = start  # The last reading is stale when admission first checks it.
+                    build = build_host.Build(2, deadline)
+                    if variation == "calm":
+                        with build.admitted():
+                            self.assertTrue(self.is_locked(self.share(0)))
+                            self.assertTrue(self.is_locked(self.share(2)))
+                    else:
+                        with self.assertRaises(SystemExit) as stopped, build.admitted():
+                            self.fail("admitted without a usable swap reading")
+                        self.assertEqual(stopped.exception.code, 124)
+                        self.assertIn("build admission timed out" if variation == "deadline"
+                                      else "deferring background build", errors.getvalue())
+                if holder:
+                    holder.close()
+                self.assertEqual(now - start, elapsed)
 
     def test_the_build_slices_room_under_its_cap_bounds_extra_shares(self):
         stat = self.root / "memory.current"
@@ -1523,13 +1617,21 @@ os.execvpe(command[0], command, os.environ)
             scope = root / "cgroup/build.slice"
             observed = []
             clock = iter((0,))
+            proc = root / "proc"
+            proc.mkdir()
+            (proc / "vmstat").write_text("pswpin 17\n")
+            jobserver = root / "jobserver"
             with unittest.mock.patch.object(build_host, "slice_directory", return_value=str(scope)), \
                     unittest.mock.patch.object(build_host.time, "monotonic", lambda: next(clock, 12)):
                 status = build_host.run(["/bin/sh", "-c", 'printf "17326080\\n" > "$TEST_PEAK_FILE"'],
-                                        {"PATH": f"{root}:{os.defpath}"}, scoped=True,
+                                        {"PATH": f"{root}:{os.defpath}", "CAGENTS_BUILD_EXTRA_SHARES": "1",
+                                         "CAGENTS_BUILD_JOBSERVER": str(jobserver),
+                                         "CAGENTS_BUILD_PROC": str(proc)}, scoped=True,
                                         sample_peak=observed.append)
             self.assertEqual(status, 0)
             self.assertEqual(observed, [17326080])
+            record = jobserver.with_suffix(".memory-calm.json")
+            self.assertEqual(json.loads(record.read_text())["pswpin"], 17)
 
     def test_the_scope_reports_memory_reclaim_cannot_free_rather_than_page_cache(self):
         with tempfile.TemporaryDirectory(prefix="build-peak-", dir="/var/tmp") as directory:
@@ -1567,7 +1669,7 @@ echo 0 > "${stat%/*}/memory.swap.current"
 sleep 0.6
 printf '93540\\n' > "$TEST_PEAK_FILE"
 """],
-                                        {"PATH": f"{root}:{os.defpath}"}, scoped=True,
+                                        {"PATH": f"{root}:{os.defpath}", "CAGENTS_BUILD_EXTRA_SHARES": "0"}, scoped=True,
                                         sample_peak=observed.append)
             self.assertEqual(status, 0)
             # Its highest anon + shmem + kernel less reclaimable slab, with

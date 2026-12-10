@@ -107,8 +107,9 @@ Environment:
                        build runs normally and any separate test phase is
                        niced after returning its shares
   CAGENTS_BUILD_YIELD=1 Lower the build's priority and exit 124 if shares
-                       aren't immediately available or a foreground build
-                       starts waiting for them
+                       aren't available or a foreground build starts waiting
+                       for them. If only a fresh swap-in reading is needed,
+                       retry for up to one swap window
   CAGENTS_LINT_TESTS=0 Build `test` with rustc alone, not through
                        Clippy's driver
 """
@@ -146,6 +147,7 @@ EXTRA_PRESSURE = 1.0
 EXTRA_SWAP_IN = 256
 SWAP_WINDOW = 5
 SWAP_STALE = 30
+SWAP_SAMPLE_SECONDS = 1
 SETTLE_SECONDS = 180
 # A build whose slot's output is stale by less than the gate's cost of a
 # lockfile change (scripts/cargo-offload's group weights; a never-built
@@ -499,6 +501,10 @@ class Busy(Exception):
     """The shares were not free at once."""
 
 
+class SwapUnknown(Busy):
+    """An available extra share only needs a fresh swap-in reading."""
+
+
 def flock_until(file, deadline):
     """Takes the lock on `file`, blocking in the kernel's queue of waiters,
     which keeps their order, until the CLOCK_MONOTONIC `deadline`."""
@@ -615,7 +621,7 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
     held = []
     with open_lock(f"{lock}.queue") as queue:
         announced = False
-        short = [False]
+        blockers = set()
         def wait(take):
             nonlocal announced
             told = False
@@ -626,7 +632,7 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
                     announced = True
                     say(f"waiting for {needed} of the {total} build memory shares on "
                         f"{os.uname().nodename}; the others are in use")
-                if short[0] and not told:
+                if blockers and not told:
                     told = True
                     say("an extra share is free, but not the memory for it")
                 time.sleep(0.25)
@@ -668,6 +674,8 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
                 taken.append((path, share))
             return taken
         def take():
+            nonlocal blockers
+            blockers = set()
             for path in paths[:total]:
                 if len(held) == needed:
                     break
@@ -676,7 +684,6 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
             # they are taken on is the memory it starts with.
             if len(held) < needed and extras:
                 taken = free(extras)
-                short[0] = False
                 if len(held) + len(taken) >= needed:
                     try:
                         reservation.prepare()
@@ -695,7 +702,6 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
                             f"share{'s' if extra > 1 else ''}, as memory allows")
                     else:
                         observation.conditional_blockers.update(blockers)
-                        short[0] = True
                 for _, share in taken:
                     share.close()
             elif len(held) == needed:
@@ -707,6 +713,8 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
             if queue_up:
                 wait(take)
             elif not take():
+                if blockers == {"swap_unknown"}:
+                    raise SwapUnknown
                 raise Busy
         except BaseException:
             reservation.close()
@@ -719,6 +727,31 @@ def shares(needed, deadline, queue_up=True, peak=None, observation=None):
         reservation.close()
         for _, share in held:
             share.close()
+
+
+@contextlib.contextmanager
+def background_shares(needed, deadline, peak, observation):
+    """Retry while we only need a swap reading, outside the share queue."""
+    retry_until = None
+    with contextlib.ExitStack() as admission:
+        while True:
+            if deadline is not None and time.monotonic_ns() >= deadline:
+                raise Expired
+            try:
+                reservation = admission.enter_context(shares(needed, deadline, False, peak, observation))
+            except SwapUnknown:
+                now = time.monotonic_ns()
+                if retry_until is None:
+                    retry_until = now + SWAP_WINDOW * 10**9
+                if now >= retry_until:
+                    raise
+                wake = min(retry_until, now + 250_000_000)
+                if deadline is not None:
+                    wake = min(wake, deadline)
+                time.sleep(max(0, wake - time.monotonic_ns()) / 1e9)
+            else:
+                break
+        yield reservation
 
 
 def systemctl(*arguments):
@@ -797,17 +830,22 @@ def peak_history(cohort, peak=None):
 
 def estimated_peak(cohort, needed, warmth=None):
     """The forecast of a build in `cohort`: the high quantile of recent peaks
-    of builds as warm as it, or, until enough of those are known, as before,
-    the largest recent peak of the command's builds of any warmth."""
+    of builds as warm as it. Until enough are known, use the largest recent
+    peak of the command. A cold build also keeps at least the default budget
+    and enough for any cold peak already seen."""
+    floor = needed * SHARE // 2
+    cold_fallback = None
     if warmth is not None:
         recent = sorted(peak_history(f"{cohort}-{warmth}"))
         if len(recent) >= PEAK_MIN_SAMPLES:
             high = recent[math.ceil(len(recent) * PEAK_QUANTILE) - 1]
-            return max(needed * SHARE // 2, high * 5 // 4)
+            return max(floor, high * 5 // 4)
+        if warmth == "cold":
+            cold_fallback = max(needed * SHARE, max(recent, default=0) * 5 // 4)
     recent = peak_history(cohort)
     if len(recent) < PEAK_MIN_SAMPLES:
-        return None
-    return max(needed * SHARE // 2, max(recent) * 5 // 4)
+        return cold_fallback
+    return max(cold_fallback or floor, max(recent) * 5 // 4)
 
 
 def warmth():
@@ -828,18 +866,12 @@ def settle_seconds():
 def unsettled(proc, pressed):
     """Why extras are held off, if they are: `settling` after memory
     pressure (`pressed`) or fast swap-in, now or within the settling time,
-    and `swap_unknown` while no recent swap-in rate can be judged; else None. Build hosts share one record, beside the jobserver's,
+    and `swap_unknown` while no recent swap-in rate can be judged. Build
+    hosts share one record, beside the jobserver's,
     of the last swap-in reading and the last trip, on the host's monotonic
     clock. A rate is judged over at least SWAP_WINDOW seconds and at most
     SWAP_STALE: a reading older than that would average a burst away, so it
     starts afresh and extras wait for a new window."""
-    now = time.monotonic()
-    try:
-        with open(os.path.join(proc, "vmstat")) as file:
-            swapped = next(int(line.split()[1]) for line in file if line.startswith("pswpin "))
-    except (OSError, StopIteration, ValueError, IndexError):
-        # Without a swap reading, pressure alone decides, as before.
-        return "settling" if pressed else None
     path = f"{jobserver_directory()}.memory-calm.json"
     try:
         lock = open_lock(path + ".lock", missing_ok=True)
@@ -853,6 +885,14 @@ def unsettled(proc, pressed):
         except OSError:
             # Another host is judging; this check waits for the next.
             return "swap_unknown"
+        # Sample under the same lock as the update so concurrent samplers
+        # cannot publish readings out of time or counter order.
+        try:
+            with open(os.path.join(proc, "vmstat")) as file:
+                swapped = next(int(line.split()[1]) for line in file if line.startswith("pswpin "))
+            now = time.monotonic()
+        except (OSError, StopIteration, ValueError, IndexError):
+            return "settling" if pressed else None
         record = {}
         with contextlib.suppress(OSError, ValueError, RecursionError):
             with open(path) as source:
@@ -872,21 +912,34 @@ def unsettled(proc, pressed):
             at, before, judged = now, swapped, True
         if pressed:
             tripped = now
-        record = {"at": at, "pswpin": before, "judged": judged, "tripped": tripped}
         held = ("settling" if pressed or tripped is not None and now - tripped < settle_seconds()
                 else None if judged else "swap_unknown")
+        updated = {"at": at, "pswpin": before, "judged": judged, "tripped": tripped}
+        if record == updated:
+            return held
         # A trip judged here holds whether or not it can be kept.
         with contextlib.suppress(OSError):
             with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(path),
                                              delete=False) as output:
                 try:
-                    json.dump(record, output)
+                    json.dump(updated, output)
                     output.flush()
                     os.replace(output.name, path)
                 finally:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(output.name)
         return held
+
+
+class SwapSampler:
+    def __init__(self):
+        self.proc = os.environ.get("CAGENTS_BUILD_PROC") or "/proc"
+        self.next_sample = 0
+
+    def sample(self, now):
+        if now >= self.next_sample:
+            self.next_sample = now + SWAP_SAMPLE_SECONDS
+            unsettled(self.proc, False)
 
 
 def pending(descriptor):
@@ -1258,6 +1311,7 @@ def run_scope_command(descriptor, peak_file, command):
     scope = Path(peak_file).parent
     highest = []
     finished = threading.Event()
+    swap = SwapSampler() if extra_share_count() else None
 
     def sample():
         while True:
@@ -1268,6 +1322,8 @@ def run_scope_command(descriptor, peak_file, command):
                 with contextlib.suppress(OSError, ValueError):
                     seen += int((scope / "memory.swap.current").read_text())
                 highest[:] = [max([seen, *highest])]
+            if swap is not None:
+                swap.sample(time.monotonic())
             if finished.wait(PEAK_SAMPLE_SECONDS):
                 return
 
@@ -1312,7 +1368,7 @@ def run_scope_command(descriptor, peak_file, command):
 
 
 def run(command, environment, scoped, group=True, capture=False, idle=False, queue=None,
-        sample_peak=None, reservation=None):
+        sample_peak=None, reservation=None, sample_swap=False):
     """Runs `command` to its end, in a scope of the build slice when
     `scoped`, and returns its status, with its standard output when
     `capture`. A signal to this process interrupts it: first as a Ctrl-C
@@ -1350,6 +1406,9 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
                    *command]
         environment = {key: value for key, value in environment.items()
                        if key not in MANAGER_VARIABLES} | manager_environment_only()
+    # Keep sampling when there is no scoped peak sampler, including idle
+    # builds, unscoped builds, and commands with no peak forecast.
+    swap = SwapSampler() if sample_swap and peak_read is None and extra_share_count() else None
     parent = os.getpid()
     try:
         group = group and not scoped
@@ -1389,11 +1448,13 @@ def run(command, environment, scoped, group=True, capture=False, idle=False, que
     previous = {number: signal.signal(number, forward) for number in SIGNALS}
     contended_since = None
     yielded_at = None
-    started = time.monotonic()
+    started = now = time.monotonic()
     status = None
     try:
         stopped = False
         while True:
+            if swap is not None:
+                swap.sample(now)
             try:
                 status = child.wait(timeout=0.2)
                 break
@@ -1692,7 +1753,8 @@ class Build:
 
     @contextlib.contextmanager
     def admitted(self, queue_up=True):
-        queue_up = queue_up and not yielding()
+        background = yielding()
+        queue_up = queue_up and not background
         started = time.monotonic()
         acquired = False
         observation = ShareAdmission()
@@ -1703,12 +1765,16 @@ class Build:
             peak = estimated_peak(self.cohort, self.shares, self.warmth) if estimate else None
             if estimate:
                 forecast = peak or self.shares * SHARE
-            admission = (shares(self.shares, self.deadline, queue_up, peak, observation)
-                         if self.shares else contextlib.nullcontext())
+            if not self.shares:
+                admission = contextlib.nullcontext()
+            elif background:
+                admission = background_shares(self.shares, self.deadline, peak, observation)
+            else:
+                admission = shares(self.shares, self.deadline, queue_up, peak, observation)
             with admission as self.reservation:
                 acquired = True
                 waited = time.monotonic() - started
-                self.mark("share_wait_ms", round(waited * 1000) if queue_up else 0)
+                self.mark("share_wait_ms", round(waited * 1000) if queue_up or background else 0)
                 if waited >= 2:
                     say(f"admitted after {waited:.0f}s")
                 # A build that another build-host started, such as Cargo
@@ -1746,7 +1812,7 @@ class Build:
                             "forecast": forecast, "peak": self.peak or None,
                             "distance": os.environ.get("CAGENTS_BUILD_DISTANCE")})
         except Busy:
-            if not yielding():
+            if not background:
                 raise
             say("deferring background build until memory shares are free")
             raise SystemExit(124)
@@ -1754,7 +1820,7 @@ class Build:
             say("build admission timed out")
             raise SystemExit(124)
         finally:
-            if queue_up and not acquired:
+            if (queue_up or background) and not acquired:
                 self.mark("share_wait_ms", round((time.monotonic() - started) * 1000))
             if forecast:
                 self.mark("forecast_bytes", forecast)
@@ -1779,7 +1845,7 @@ class Build:
             sample = self.observe_peak if self.cohort and self.build_event != "combined_ms" else None
             return run(command, build_environment(environment, auth), self.scoped,
                        group=not self.nested, capture=capture, idle=idle(), queue=queue,
-                       sample_peak=sample, reservation=self.reservation)
+                       sample_peak=sample, reservation=self.reservation, sample_swap=not self.nested)
 
     def observe_peak(self, peak):
         self.peak = max(self.peak, peak)
