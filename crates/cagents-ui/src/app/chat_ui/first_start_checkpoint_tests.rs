@@ -275,7 +275,7 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
         assert_ne!(pending.candidate.id, source.id);
         assert_eq!(pending.text, "First prompt remains local");
         assert_eq!(pending.attachments, attachments);
-        assert_eq!(pending.device_permission.as_deref(), Some(mode));
+        assert_eq!(pending.expected_permission.as_deref(), Some(mode));
         let candidate = &pending.candidate.launch.recipe;
         assert_eq!(
             recipe_permission_mode(candidate, provider),
@@ -336,7 +336,7 @@ fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPe
             .selected_model
             .clone()
             .map(|model| (model, draft.snapshot.reasoning.clone())),
-        device_permission: Some(shown.clone()),
+        expected_permission: Some(shown.clone()),
         automatic_account: true,
     };
     drop(app.check_device_draft_start(checkpoint.clone(), shown.clone(), account.clone()));
@@ -447,7 +447,7 @@ fn a_device_first_send_without_permission_confirmation_returns_to_the_composer()
         .queued
         .as_mut()
         .unwrap();
-    queued.device_permission = Some("read-only".into());
+    queued.expected_permission = Some("read-only".into());
 
     let handle = super::tests::fixture_handle(&app, card, None);
     handle.replace_snapshot_for_test(Snapshot {

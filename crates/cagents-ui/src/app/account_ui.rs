@@ -928,17 +928,20 @@ impl State {
         })
     }
 
+    fn usage_available_for_routing(&self, candidate: &AccountState, now: Millis) -> bool {
+        candidate.usage().present
+            && candidate.usage().failure.is_none()
+            && self.login_conflict(candidate).is_none()
+            && candidate
+                .usage()
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| account::routing::available(snapshot, now))
+    }
+
     fn available_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
         self.alternate_accounts(current)
-            .filter(|candidate| candidate.usage().present && candidate.usage().failure.is_none())
-            .filter(|candidate| self.login_conflict(candidate).is_none())
-            .filter(|candidate| {
-                candidate
-                    .usage()
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| account::routing::available(snapshot, now))
-            })
+            .filter(|candidate| self.usage_available_for_routing(candidate, now))
             .max_by(|left, right| {
                 let allowance = |candidate: &AccountState| {
                     candidate
@@ -7113,6 +7116,32 @@ impl Cagents {
 
     pub(super) fn available_routing_account(&self, current: &Account) -> Option<Account> {
         self.account_ui.available_alternate(current, now_ms())
+    }
+
+    pub(super) fn routing_account_available(&self, account: &Account) -> bool {
+        self.account_ui.account(&account.id()).is_some_and(|state| {
+            state.account == *account
+                && self.account_ui.listed(state)
+                && self.account_ui.usage_available_for_routing(state, now_ms())
+        })
+    }
+
+    /// While Send checks stale backups, prefer the first confirmed account in
+    /// the account list. Report whether an earlier account is still checking.
+    pub(super) fn routing_alternate_in_order(
+        &self,
+        current: &Account,
+        remaining: &BTreeSet<AccountId>,
+    ) -> Option<(Account, bool)> {
+        let now = now_ms();
+        let mut earlier_pending = false;
+        for candidate in self.account_ui.alternate_accounts(current) {
+            if self.account_ui.usage_available_for_routing(candidate, now) {
+                return Some((candidate.account.clone(), earlier_pending));
+            }
+            earlier_pending |= remaining.contains(&candidate.id);
+        }
+        None
     }
 
     /// The longest known worktree or repository root containing `directory`

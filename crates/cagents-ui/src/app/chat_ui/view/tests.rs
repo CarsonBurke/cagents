@@ -8724,7 +8724,7 @@ fn queued_and_notice_widgets_copy_through_logical_catalog() {
         prompt: prompt::LocalPrompt::new("Queued message".into(), vec![]),
         resolved_text: "Queued message".into(),
         model: None,
-        device_permission: None,
+        expected_permission: None,
         device_draft_recipe: None,
         draft: runtime.session.clone(),
         shared_source: None,

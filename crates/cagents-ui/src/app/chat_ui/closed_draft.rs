@@ -307,7 +307,7 @@ mod tests {
             prompt: prompt::LocalPrompt::new("the first message".into(), Vec::new()),
             resolved_text: "the first message".into(),
             model: None,
-            device_permission: None,
+            expected_permission: None,
             device_draft_recipe: None,
             draft: sending.session.clone(),
             shared_source: None,
