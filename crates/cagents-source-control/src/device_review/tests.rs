@@ -117,6 +117,22 @@ fn a_lost_answer_to_a_change_is_not_reported_as_unmade() {
             review.set_thread_resolved(&repository, "PRRT_1", true, &cancellation),
         ]
     };
+    let checkout_missing = device(Arc::new(|_| {
+        Ok(RepositoryReply::Review(Err(ReviewFailure::Refused(
+            "The device checkout could not be found".into(),
+        ))))
+    }));
+    for outcome in changes(&checkout_missing) {
+        let Err(GitHubError::Process(failure)) = outcome else {
+            panic!("the checkout rejection never sent the change: {outcome:?}");
+        };
+        assert_eq!(failure.kind, ProcessFailureKind::Refused);
+        assert!(!failure.started);
+        assert_eq!(
+            failure.to_string(),
+            "The device checkout could not be found"
+        );
+    }
     for outcome in changes(&lost) {
         let Ok(ReviewMutationOutcome::OutcomeUnknown { failure }) = outcome else {
             panic!("a lost change may have been made: {outcome:?}");
