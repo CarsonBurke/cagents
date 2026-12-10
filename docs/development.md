@@ -60,7 +60,7 @@ dependencies and compiles. Run tasks from anywhere in the checkout.
 | `check:isolation` | Check, without compiling, that each lane resolves only its own dependency graph ([feature boundaries](#feature-boundaries)) |
 | `check:protocol` | The [IPC source contract](#testing) and its companion checks, against the merge base with `origin/main` or `--base REF` |
 | `check:bundled` | That each bundled asset's current SHA-256, such as the cagents skill's, is the last entry of its append-only list ([`scripts/check-bundled-assets`](#testing)) |
-| `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default |
+| `test:cli`, `test:host`, `test:ui` | Test one lane, all targets by default, linting them as its check does ([feature boundaries](#feature-boundaries)) |
 | `test:contracts` | Test the focused vendored-crate contract packages |
 | `test` | The three lane test suites, one after another |
 | `test:lib` | Build one lane's library tests once and run the named ones; `--clippy` also lints the lane ([`scripts/test-lib`](#testing)) |
@@ -316,7 +316,19 @@ downloaded or copied there with `env`, and dictates from
 
 Without arguments, `check:cli`, `check:host`, `check:ui` and `check:browser`
 check all targets, tests included, and `check` runs the first three: what a
-change needs before review. A change to code the shared library compiles only
+change needs before review. A lane's test task, without arguments, does the
+same and runs the tests: the gate compiles `test` builds through Clippy's
+driver, so one build lints every target and makes the tests, and its warnings
+fail the task as the check's do. `test:host` and `test:ui` add the opt-in
+targets their checks add, the Codex qualification and the timing workloads,
+whose tests are ignored unless asked for. Run `test:cli`, `test:host` or
+`test:ui` in place of the matching check, not after it: the check would compile
+everything again, after another wait for the build host. A narrowed test task
+still checks the lane's library, binaries and examples afterwards.
+On fw16, Clippy added about a fifth to a library's type checking and two fifths
+to its test harness's; a separate check costs that compile again plus another
+lease. Benchmarks, `test:lib` and the main build sentinel's tests build with
+rustc alone, and `CAGENTS_LINT_TESTS=0` does the same for any test build. A change to code the shared library compiles only
 for tests (`cfg(test)` or its `test-support` feature) should also run
 `mise run check:host -- --lib --bins`, main's `daemon` lane, which lints the
 library as the daemon ships it. The integrated-browser lane compiles the
@@ -862,15 +874,21 @@ is set, as for a lock used as a mutex). A build takes extra shares only when
 they complete what it needs. The incoming peak estimate plus the unspent
 reservations for other admitted builds must fit in `MemAvailable` less
 8 GiB and under the build slice's `MemoryHigh`. Memory pressure (PSI "some"
-over 10 seconds) must be at most 1%. The slice credits each scope's
-`memory.current`. The host credits unreclaimable memory because
-`MemAvailable` already treats reclaimable cache as available. The estimate uses the maximum recent
-kernel `memory.peak` for the same command kind and share count with 25%
-headroom, at least 2 GiB per share. Idle builds, combined doctests and
-commands with fewer than six recent observations reserve 4 GiB per share.
-The extra
-shares overcommit the slice's `MemoryHigh`, below: where builds run in scopes,
-it throttles builds whose peaks coincide after all.
+over 10 seconds) must be at most 1%. Both limits leave out reclaimable
+cache: `MemAvailable` already counts it as available, and the slice's charge
+counts its inactive page cache only up to what the cache trimmer below
+keeps, 3 GiB, since the trimmer drops the rest as builds need it. So
+each admitted build is credited only with the memory reclaim cannot free,
+and the estimate measures the same: the maximum recent peak, for the same
+command kind and share count, of what reclaim could not free in a build's
+scope, swap included, sampled every quarter second, with 25% headroom and at
+least 2 GiB per share. The kernel's `memory.peak` would also count the page
+cache a build's outputs fill, gigabytes for a compile of the `cagents` crate,
+which overstated builds' needs until no extra share could be admitted. Idle
+builds, combined doctests and commands with fewer than six recent
+observations reserve 4 GiB per share. The extra shares overcommit the
+slice's `MemoryHigh`, below: where builds run in scopes, it throttles builds
+whose peaks coincide after all.
 
 The main sentinel tries background checks, bisection and tests at idle CPU
 priority with private Cargo jobs and opportunistic memory admission. On a
@@ -1098,14 +1116,18 @@ across commits. It records the fourth such failure and names the stray marker
 as a possible cause in the issue. A recorded verdict or a change in the marker
 set starts a new count. Other outside-code stops preserve the count.
 
-After the test lanes finish, the sentinel bisects any check failures and
-reports the test verdict. It then builds the three executables
-[native evidence](#native-evidence) uses and keeps them under `builds/` for the
-six newest built commits, about 0.6 GiB each. This build joins the ordinary
-queue and uses the shared jobserver. The sentinel allows up to three build
-attempts for the current revision, including retries after interruption or
-publication failure. Native evidence copies a cached build when available
-and builds the requested commit when needed.
+Once the checks are done, the sentinel bisects any check failures and reports
+a test verdict still waiting to be sent. If the tip compiled, it then builds
+the three executables [native evidence](#native-evidence) uses, before that
+tip's tests: a test pass runs a lane per tick over hours, and Before sides
+near main's tip would otherwise compile main themselves meanwhile. While a
+pass of another commit is running, it builds at most one tip each half hour.
+It keeps the executables under `builds/` for the six newest built commits,
+about 0.6 GiB each. This build joins the ordinary queue and uses the shared
+jobserver. A failed evidence build doesn't stop the tests. The sentinel
+allows up to three build attempts for the current revision, including
+retries after interruption or publication failure. Native evidence copies a
+cached build when available and builds the requested commit when needed.
 
 `scripts/main-build-sentinel --repository PATH --require-tests SHA` prints a
 commit's verdict and exits 0 if its tests passed, 1 if they failed, 3 if a
@@ -1118,9 +1140,26 @@ A failing verdict is not retested on its own: to test a commit again, such as
 after a flaky failure, remove its `verdicts/SHA.json`. If that commit is the
 newest one tested, the watcher tests it again on its next run.
 
-After this change merges, install **one** user timer on fw16, from an updated
-main checkout. Put this in `~/.config/systemd/user/cagents-main-sentinel.service`,
-replacing `/absolute/path/to/cagents` in both places:
+Install **one** user timer on fw16. Each run hands itself over to the watcher
+as of the newest main: it fetches main at most once every two minutes, moves
+`.worktrees/main-build-sentinel-runner` to `origin/main`, and continues as the
+copy there. A fix to the watcher therefore takes effect on the first run after it
+merges, whatever the main checkout holds. The run leaves the worktree where it
+is while another watcher runs from it. If the run can't use the worktree, it
+says why and continues as the copy it was started from.
+
+The unit starts from a second worktree, `.worktrees/main-build-sentinel-bootstrap`,
+which nothing moves. A watcher on main that fails before it hands over (at import,
+for example) therefore can't keep the next fix from arriving. Create the bootstrap
+worktree once from the repository with
+`git worktree add --detach .worktrees/main-build-sentinel-bootstrap origin/main`.
+Recreate it only if the hand-over itself changes.
+
+To run a checkout's own watcher, for example to try a change to it, set
+`CAGENTS_SENTINEL_HANDED_OVER=1`.
+
+Put this in `~/.config/systemd/user/cagents-main-sentinel.service`, replacing
+`/absolute/path/to/cagents` in both places:
 
 ```ini
 [Unit]
@@ -1128,15 +1167,20 @@ Description=Compile cagents main after merges
 
 [Service]
 Type=oneshot
-ExecStart=/absolute/path/to/cagents/scripts/main-build-sentinel --repository /absolute/path/to/cagents
+ExecStart=/absolute/path/to/cagents/.worktrees/main-build-sentinel-bootstrap/scripts/main-build-sentinel --repository /absolute/path/to/cagents
 TimeoutStartSec=infinity
-Environment=PATH=%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=PATH=%h/.local/share/mise/shims:%h/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 ```
 
 The user manager's default `PATH` has no mise shims, and without them the
 host and daemon lanes fail in `ghostty-vt-sys`'s build script because it can't
 find Zig. Adjust the shim directory if mise keeps its data elsewhere, or set
-`Environment=ZIG=` to a Zig 0.17.1 executable instead.
+`Environment=ZIG=` to a Zig 0.17.1 executable instead. Nor does it have
+rustup's proxies, so the sentinel puts `$CARGO_HOME/bin` (by default
+`~/.cargo/bin`) first on its `PATH` itself whenever rustup is there. Without
+that it would check main with whatever Cargo the system installs, not the
+toolchain `rust-toolchain.toml` pins, and could not build the executables
+native evidence takes its Before side from, so every Before would compile.
 
 Put this in `~/.config/systemd/user/cagents-main-sentinel.timer`:
 
@@ -1585,6 +1629,36 @@ the gate's default compiler wrapper, an undefined-symbol link error in a
 workspace crate moves out that crate's incremental cache and retries the
 compiler once, suppressing repeated diagnostics. The compiler fix is tracked in
 [rust-lang/rust#159287](https://github.com/rust-lang/rust/pull/159287).
+
+The same wrapper runs each workspace crate's frontend (type checking, borrow
+checking and lints) on eight threads with `-Zthreads=8`. The root crate's
+check spends most of its time there on one core: threads cut its library
+check from 32 to 18 seconds and its test check from 39 to 24. The threads take
+Cargo's jobserver tokens, so they use cores left idle while one large crate
+compiles rather than adding to the build's parallelism. The flag is unstable
+on our stable toolchain, so the wrapper sets `RUSTC_BOOTSTRAP` to the crate's
+name for that compiler process and passes `-Zallow-features=` with it: a
+`#![feature]` still fails to compile, and code that builds on fw16 builds on
+stable. Set `CAGENTS_FRONTEND_THREADS` to choose the thread count; `0`, `1` or
+any other value that isn't a number turns this off, and is the first thing to
+try if a compile hangs, since the parallel frontend is still unstable. When
+it crashes the compiler, with a panic or the abort of a query deadlock, the
+wrapper compiles that crate again with `-Zthreads=1` and shows only the
+retry's result, after a `cargo-gate:` note naming the crate. Rustc doesn't
+track the thread count, so the retry keeps the crate's incremental state. A
+crash that persists on one thread, on any workspace crate, gets one more
+compile after the wrapper moves the crate's incremental cache aside, as it
+does for a failed link. A crash while rustc loads that cache, such as a
+corrupt dep graph whose panic says "A clean build may also work around the
+issue", gets fresh state first. The wrapper finds the crashed unit's cache by
+the session the crash left behind; when it can't, or the compiler crashes on
+fresh state too, the crash is reported as usual. Each crash is recorded in
+`frontend-crashes.jsonl` beside the build host's slots
+(`~/.cache/cagents-offload/cagents/`) with the retry it got, if any, so its
+rate can be checked. Rustc tracks `-Zallow-features`, so turning the threads
+off or on discards the workspace crates' incremental state once. Dependencies,
+commands that already pass `-Z` options, and a `RUSTC_BOOTSTRAP` you set
+yourself are left as they are.
 
 Set `CAGENTS_METADATA_SHADOW=1` on an ordinary offloaded check to observe
 debug library metadata compiles of `cagents-git-watch` through this wrapper.
@@ -2965,7 +3039,7 @@ and saved seeds.
 Each task keeps everything in one directory outside Git ancestry. The
 default keeps the task under `~/.local/state/cev/`.
 
-Build before taking a native slot, and never wait for Cargo while holding one: other native sessions queue behind you. A `scripts/run-development` launch under that lock, whether an ancestor has it open or it runs in a nested niri session while the lock is held, won't compile or join the Cargo queue: Cargo may confirm the build is current, a compile fails naming the crate, and after `CAGENTS_NATIVE_LOCK_BUILD_SECONDS` (default 180) the launch gives up. `build` holds one of the build host's [shared slots](#building-on-another-host) for its three builds, even on the build host itself, so it reuses what that slot last compiled and leaves the build output there; the side's target gets only the three executables, about 0.6 GiB. A clean checkout of a main commit that the [main build sentinel](#watching-main-after-merges) has built takes its executables instead, without compiling, so build `before` from the newest `origin/main` tip it checked. A build that changes how Rust compiles, with `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS` or a `CARGO_PROFILE_*` setting as a measurement at another optimization level does, compiles both sides with them, since the sentinel's executables were built without them; through `--remote`, a revision or the integrated lane that the host compiles gets them too. `build SIDE CHECKOUT --executables DIR` copies a completed browserless build from another native-evidence `target-SIDE/dev-runtime` directory when the recorded Git revision and working tree match. The source build stays available to its original task. When `DIR` is an external staging directory, as in the remote route below, the command moves its executables into the new target. With `CAGENTS_BUILD_REMOTE=local` it builds a full Cargo target in the task instead. A session runs the real `scripts/run-development`, but until the harness reports it ready, shortly after its window appears, its `cargo` only accepts what `build` compiled, with the same arguments. Anything else ends the session at once with the reason and releases the lock, and `start` returns once that is done, so `build` can follow straight away. After that it is real Cargo, so a terminal or language server in the app works; one that runs Cargo before then ends the session. Real Cargo run from inside a ready session still holds the native lock while it works, so keep builds out of a session. A hand-written session needs the same care: prebuild, give the runner a private `CAGENTS_BUILD_LOCK` with `CAGENTS_BUILD_SLOTS=1`, close the lock descriptor in children (`9>&-`), bound its stop command with `timeout`, and run `niri-harness` without a mise shim, which re-executes itself forever under a private `XDG_DATA_HOME`.
+Build before taking a native slot, and never wait for Cargo while holding one: other native sessions queue behind you. A `scripts/run-development` launch under that lock, whether an ancestor has it open or it runs in a nested niri session while the lock is held, won't compile or join the Cargo queue: Cargo may confirm the build is current, a compile fails naming the crate, and after `CAGENTS_NATIVE_LOCK_BUILD_SECONDS` (default 180) the launch gives up. `build` holds one of the build host's [shared slots](#building-on-another-host) for its three builds, even on the build host itself, so it reuses what that slot last compiled and leaves the build output there; the side's target gets only the three executables, about 0.6 GiB. A clean checkout of a main commit that the [main build sentinel](#watching-main-after-merges) has built takes its executables instead, without compiling, so build `before` from the newest `origin/main` tip it checked. Where the sentinel keeps them, a clean `before` checkout of a commit on main that nobody has built yet is compiled once for every task when its own tool lists the same build arguments. The running tool's gate compiles it, or a newer installed one, as for the sentinel's builds, so the commit's own `cargo-gate` and `cargo-lane` don't matter. Its executables join the sentinel's under `builds/`, which keeps the six most recently used (`CAGENTS_EVIDENCE_MAIN_BUILDS_KEPT`), and a task that asks for the same commit meanwhile says it is waiting for another task's build, then copies it. `--remote` says which commits are on main with `build --main`; otherwise the checkout's `origin/main` must contain it. Building a side again from an unchanged checkout, with the same tools, build arguments and compiler settings, compiles nothing and says the side is already built, so a retried `pair` goes straight to its sessions. A build that changes how Rust compiles, with `RUSTFLAGS`, `CARGO_ENCODED_RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `CARGO_TARGET_*_RUSTFLAGS` or a `CARGO_PROFILE_*` setting as a measurement at another optimization level does, or with `GHOSTTY_VT_OPTIMIZE` or `GHOSTTY_VT_SYSTEM`, compiles both sides with them, since the sentinel's executables were built without them; through `--remote`, a revision or the integrated lane that the host compiles gets them too. `build SIDE CHECKOUT --executables DIR` copies a completed browserless build from another native-evidence `target-SIDE/dev-runtime` directory when the recorded Git revision and working tree match. The source build stays available to its original task. When `DIR` is an external staging directory, as in the remote route below, the command moves its executables into the new target. With `CAGENTS_BUILD_REMOTE=local` it builds a full Cargo target in the task instead. A session runs the real `scripts/run-development`, but until the harness reports it ready, shortly after its window appears, its `cargo` only accepts what `build` compiled, with the same arguments. Anything else ends the session at once with the reason and releases the lock, and `start` returns once that is done, so `build` can follow straight away. After that it is real Cargo, so a terminal or language server in the app works; one that runs Cargo before then ends the session. Real Cargo run from inside a ready session still holds the native lock while it works, so keep builds out of a session. A hand-written session needs the same care: prebuild, give the runner a private `CAGENTS_BUILD_LOCK` with `CAGENTS_BUILD_SLOTS=1`, close the lock descriptor in children (`9>&-`), bound its stop command with `timeout`, and run `niri-harness` without a mise shim, which re-executes itself forever under a private `XDG_DATA_HOME`.
 
 ```sh
 export CAGENTS_EVIDENCE_TASK=$HOME/.local/state/cev/pr1234-prs
@@ -3274,19 +3348,45 @@ scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-prs clean
 ```
 
 `pair` takes minutes: it builds two sides and may wait up to 30 minutes for
-a native slot while other sessions hold them all. Run it in the background,
-or with a command timeout of at least an hour. A command killed by a short
-tool timeout drops the SSH connection, and that ends the work on the host too.
-TERM, HUP or INT sent to the wrapper alone also ends and reaps its SSH
-connections, Git's and rsync's included, and then the wrapper dies by that
-signal; the host ends the build or comparison they started. A signal its
-caller ignores stays ignored. If the invoking shell exits, the wrapper ends
-the connections it owns. A session detached by an explicit `start` keeps
-running until `stop`.
+a native slot while other sessions hold them all. So it runs as a job of its
+own, with its output and exit status kept in the task's `pair-job/`, and the
+command only follows it. A command that a tool's timeout ends, or that you
+stop, leaves the pair running: `wait` follows it again, from its last lines,
+and exits with its status, and `wait --timeout SECONDS` exits 75 if the pair
+is still running then, so a short tool call can check on it. It runs the
+steps file as it was when the pair started. The same `pair`, with the same
+sources and steps, asked again while one runs follows it; a different one
+refuses until the first finishes or `cancel` ends it, its builds and its
+session.
 
-`pair` builds both sides, then for each starts a session, runs the steps file
-on the host with `SIDE` set and `evidence` standing for `native-evidence` there,
-stops the session even when a step fails, and brings back the shots.
+The other commands end with the command that runs them. TERM, HUP or INT sent
+to the wrapper ends and reaps its SSH connections, Git's and rsync's
+included, and then the wrapper dies by that signal; the host ends the build
+or session they started. A signal its caller ignores stays ignored. If the
+invoking shell exits, the wrapper ends the connections it owns. A session
+detached by an explicit `start` keeps running until `stop`.
+
+`pair` first checks that Bash can parse the steps file. Then, for each side,
+it builds the side, starts a session, runs the steps file on the host with
+`SIDE` set and `evidence` standing for `native-evidence` there, stops the
+session even when a step fails, and brings back the shots. The after side
+runs first, so steps that fail on the change under review end the pair
+before the before side is built or waits for a native slot; fix the steps and
+run the same `pair` again, which reuses the after build but starts a new
+after session. A before side that then fails to build has cost that after
+session too. With `--keep-state`,
+which carries the fixture's state from one session to the next, the before
+side runs first.
+
+To fix a failed step against the app as the steps left it, add
+`--keep-on-failure SECONDS`: the side whose steps failed keeps its session,
+and its native slot, for up to that long, never past its `--limit`. The
+failure says how to reach it. Use `drive observe` and `drive` to find the
+step that works, and `shot`, then `stop`. The next `pair` or `build` of the
+task ends a session left this way before it builds; `cancel` does not. With
+`--keep-state`, what you change in it carries into that pair's first
+session. Keep the time short: other agents wait for the slot. `stop --after SECONDS` ends any running
+session after that long.
 
 `drive` passes its arguments to the host's `niri-harness`, so a steps file
 uses that harness's commands: `drive hover X,Y` moves the pointer (there is no
@@ -3301,7 +3401,9 @@ session's private AT-SPI bus first. When a name is missing from the tree, the
 harness reads the screen and joins adjacent words on the same line, so use
 the full label, for example `drive click 'Long chat'`. A click checks once.
 A wait checks until its deadline. A lookup that fails lists the closest
-labels it saw with their references and positions. Use `drive --json
+labels it saw with their references and positions. An empty target, as a
+command substitution that printed nothing leaves, is refused before the
+screen is read rather than matching every label. Use `drive --json
 observe` to inspect the labels and coordinates or `drive --observer ocr
 observe` to check what the fallback reads.
 
@@ -3360,8 +3462,11 @@ scripts/native-evidence stop
 - **Builds.** A main commit the host's
   [sentinel](#watching-main-after-merges) has built compiles nothing: the
   host copies its executables. It builds only the tips it checks, usually one
-  commit in each burst of merges, and keeps the six newest; `ls
-  ~/.local/state/cagents-main-sentinel/builds` on the host lists them.
+  commit in each burst of merges; a task that builds another main commit as
+  its before side keeps that build there too, and the six newest stay; `ls
+  ~/.local/state/cagents-main-sentinel/builds` on the host lists them. A side
+  the host already holds, built from the same files with the same build
+  arguments, is neither built nor sent again.
   For a browserless `pair` with default compiler settings, a `--before`
   revision uses the nearest cached commit on the same ancestry when the
   commits between them leave every path in the after-side patch untouched.

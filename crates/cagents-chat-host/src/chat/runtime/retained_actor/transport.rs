@@ -51,6 +51,11 @@ const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 const SCOPED_CLOSE: &str = "retained-close-scope-1";
 const PROVIDER_RETIREMENT: &str = "retained-provider-retirement-1";
 const TIMEOUT: Duration = Duration::from_secs(5);
+/// Explicit close waits for the provider to acknowledge interruption and exit,
+/// then allows time for the helper to reap orphans and publish the final state.
+const CLOSE_TIMEOUT: Duration = chat::INTERRUPT_TIMEOUT
+    .saturating_add(chat::TERMINATE_GRACE)
+    .saturating_add(Duration::from_secs(8));
 /// How often the serve loop checks admitted inputs for completion.
 const INPUT_COMPLETION_POLL: Duration = Duration::from_millis(20);
 /// How long a caller waits for an input's acknowledgement before reporting
@@ -264,6 +269,11 @@ pub struct Resident {
     /// none, as does one with nothing scheduled.
     #[serde(default)]
     pub schedule_pending_until: Option<u64>,
+    /// What the provider will run by itself, as its outline (see
+    /// [`chat::Schedule::outline`]), which every subscriber is told of. A
+    /// helper that predates it reports nothing scheduled.
+    #[serde(default)]
+    pub schedule: chat::Schedule,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -780,6 +790,7 @@ impl RemoteActor {
             interrupt_subagents: Vec::new(),
             background_tasks: Some(0),
             schedule_pending_until: None,
+            schedule: Default::default(),
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),
@@ -2084,6 +2095,12 @@ impl RemoteActor {
                     generation,
                 });
             }
+            if resident.schedule != state.schedule {
+                updates.push(Update::Schedule {
+                    generation,
+                    schedule: resident.schedule.clone(),
+                });
+            }
             if resident.failure != state.failure {
                 updates.push(Update::FailureChanged);
             }
@@ -2166,6 +2183,7 @@ impl RemoteActor {
         self.publish_closed_inner(snapshot, None);
     }
     fn publish_closed_inner(&self, snapshot: Snapshot, resident: Option<Resident>) {
+        let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
         *self
             .0
@@ -2202,9 +2220,14 @@ impl RemoteActor {
         closed.close.completed = true;
         closed.close.owns_work = false;
         closed.close.closing = true;
+        closed.provider_parked |= snapshot_parked;
+        let parked = closed.provider_parked;
         drop(state);
         if !settled {
             (self.0.notify)(Update::RetainedOutcomes);
+        }
+        if parked {
+            (self.0.notify)(Update::Presentation);
         }
     }
     fn endpoint_failed(&self, error: &str) -> bool {
@@ -3004,7 +3027,7 @@ impl RemoteActor {
         chat: crate::model::TerminalId,
         command: Command,
         key: chat::DeliveryKey,
-        begin_work: impl FnOnce() -> F,
+        begin_work: impl FnOnce() -> Result<F, Rejection>,
     ) -> Result<(), Rejection> {
         deliveries.deliver_observed(
             chat,
@@ -3012,11 +3035,18 @@ impl RemoteActor {
             ACKNOWLEDGEMENT_WAIT,
             || Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()),
             || {
-                let settled = begin_work();
-                (
-                    self.enqueue(None, command).map_err(Rejection::Refused),
-                    settled,
-                )
+                let (reply, settled) = match begin_work() {
+                    Ok(settled) => (
+                        self.enqueue(None, command).map_err(Rejection::Refused),
+                        Some(settled),
+                    ),
+                    Err(refusal) => (Err(refusal), None),
+                };
+                (reply, move |accepted| {
+                    if let Some(settled) = settled {
+                        settled(accepted);
+                    }
+                })
             },
         )
     }
@@ -3176,6 +3206,10 @@ impl RemoteActor {
             None => self.call("snapshot", json!([after])).ok().flatten(),
         };
         if let Some(snapshot) = snapshot.as_mut() {
+            if snapshot.exited && !snapshot.provider_parked {
+                let state = self.state();
+                snapshot.provider_parked = state.completed && state.provider_parked;
+            }
             if let Some(frames) = self.0.frames.get() {
                 frames.recognize_snapshot(snapshot);
             }
@@ -3277,11 +3311,16 @@ impl RemoteActor {
             }
         }
     }
-    fn close_method(&self, method: &str, args: Value, require_exact: bool) -> Result<(), String> {
-        self.publish_close_result(
-            self.call(method, self.close_args(args, require_exact)),
-            require_exact,
-        )
+    fn close_method(
+        &self,
+        method: &str,
+        args: Value,
+        require_exact: bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let args = self.close_args(args, require_exact);
+        let result = self.call_until(method, args, Instant::now() + timeout);
+        self.publish_close_result(result, require_exact)
     }
 
     fn close_args(&self, args: Value, require_exact: bool) -> Value {
@@ -3312,7 +3351,7 @@ impl RemoteActor {
         detached: DetachedWork,
     ) -> Result<(), String> {
         if detached == DetachedWork::Stop {
-            return self.close_method("close_if_idle", json!([generation]), true);
+            return self.close_method("close_if_idle", json!([generation]), true, TIMEOUT);
         }
         let args = self.close_args(json!([generation, true]), false);
         match self.call("close_if_idle_for_resume", args) {
@@ -3449,7 +3488,7 @@ impl RemoteActor {
     /// A helper from before sparing ignores the decision and stops it all.
     pub fn close(&self) -> Result<(), String> {
         let spare = self.0.spare_detached.load(Ordering::Acquire);
-        self.close_method("close", json!([spare]), !spare)
+        self.close_method("close", json!([spare]), !spare, CLOSE_TIMEOUT)
     }
 }
 impl RemoteActor {
@@ -4117,6 +4156,7 @@ impl Server {
         let work_hold = state.work_hold();
         let background_tasks = state.background_tasks;
         let schedule_pending_until = state.schedule.pending_until();
+        let schedule = state.schedule.outline();
         let queued_input = !state.queued_messages.is_empty();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
         let compact = state.capabilities.compact;
@@ -4219,6 +4259,7 @@ impl Server {
             interrupt_subagents,
             background_tasks: Some(background_tasks),
             schedule_pending_until,
+            schedule,
             work_hold: Some(work_hold),
             account_reports,
             side_answers,

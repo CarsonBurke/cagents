@@ -152,6 +152,10 @@ TEST_ENVIRONMENT_IGNORED = re.compile(r"CAGENTS_TEST_|RUST_TEST_|RUSTFLAGS$|RUST
 EXCERPT_CHARACTERS = 12000
 # How many main commits keep their native-evidence executables, about 0.6 GiB each.
 BUILDS_KEPT = 6
+# While a test pass runs a lane a tick, each tick may check a newer tip. Keep
+# at most one of those built per interval, so the kept builds still reach back
+# a few hours and the builds cost a fraction of a slot.
+EVIDENCE_INTERVAL = 30 * 60
 EVIDENCE_BUILD_ATTEMPTS = 3
 # How often the sentinel's own build directory is trimmed. The guard before
 # each of its builds keeps that build's directory out of the pruner's runs,
@@ -556,6 +560,9 @@ def keep_main_build(repository, directory, state):
     # Warnings fail the check, not the build evidence starts from.
     if not sha or state.get("compiled") != sha or state.get("built") == sha:
         return
+    passing = state.get("background_tests", {}).get("sha")
+    if passing not in (None, sha) and time.time() < state.get("built_at", 0) + EVIDENCE_INTERVAL:
+        return
     builds = directory / "builds"
     builds.mkdir(exist_ok=True)
     (builds / ".lock").touch()
@@ -592,7 +599,9 @@ def keep_main_build(repository, directory, state):
                 return
             staging = builds / f".{sha}.new"
             try:
-                if built == 0:
+                # A native-evidence that keeps a clean main build for every
+                # task has already put it there.
+                if built == 0 and not (builds / sha).is_dir():
                     shutil.rmtree(staging, ignore_errors=True)
                     staging.mkdir()
                     for line in listed.stdout.splitlines():
@@ -607,6 +616,7 @@ def keep_main_build(repository, directory, state):
                 return
     attempts.pop(sha, None)
     state["built"] = sha
+    state["built_at"] = time.time()
     save(directory / "state.json", state)
     with (builds / ".lock").open("a") as lock:
         # native-evidence holds this shared while it copies from a build.
@@ -652,6 +662,8 @@ def test_environment(lane, background, yielding):
     environment = {name: value for name, value in source.items()
                    if not TEST_ENVIRONMENT_IGNORED.match(name)}
     environment["CAGENTS_BUILD_REMOTE"] = "fw16"
+    # Its checks lint the commit already.
+    environment["CAGENTS_LINT_TESTS"] = "0"
     if not background:
         environment.pop("CAGENTS_BUILD_YIELD", None)
         environment.pop("CAGENTS_BUILD_IDLE", None)
@@ -928,13 +940,13 @@ def report_tests(directory, state, verdict):
 
 
 def test_main(repository, directory, state):
-    """Run the automatic test pass. Return whether a fetch is now due."""
+    """Run the automatic test pass."""
     path = directory / "state.json"
     sha = state.get("checked")
     if state.get("tests_pending") or not sha:
-        return False
+        return
     if state.get("compiled") != sha:
-        return False
+        return
     # Once a lane completed, finish that exact pass even as new tips arrive.
     # A pass deferred before running can still pick up the newest compiled tip.
     progress = state.get("background_tests", {})
@@ -942,16 +954,15 @@ def test_main(repository, directory, state):
         sha = progress["sha"]
     tested = state.get("tested")
     verdict = read_verdict(directory, sha)
-    postpone_evidence = False
     if tested == sha and verdict is not None:
         if progress.get("sha") == sha:
             del state["background_tests"]
             save(path, state)
-        return False
+        return
     if verdict is None:
         now = time.time()
         if now < state.get("tests_retry_after", 0):
-            return False
+            return
         # Only a different, previously reported verdict can delay this pass.
         # Deleting the last reported verdict requests a rerun of that tip.
         if tested and tested != sha:
@@ -960,21 +971,19 @@ def test_main(repository, directory, state):
                 if isinstance(previous, dict) and previous.get("sha") == tested:
                     finished = previous.get("finished")
                     if type(finished) in (int, float) and now - TEST_PASS_COOLDOWN < finished <= now:
-                        return False
+                        return
         verdict = test_commit(repository, directory, state, sha, background=True)
-        postpone_evidence = main_fetch_due(state)
     if verdict.get("deferred"):
-        return postpone_evidence
+        return
     state.pop("background_tests", None)
     if verdict.get("outside_code"):
         # Not the code's verdict; tested again after a pause.
         state["tests_retry_after"] = time.time() + 1800
         save(path, state)
-        return postpone_evidence
+        return
     state.pop("tests_retry_after", None)
     state["tests_pending"] = sha
     save(path, state)
-    return postpone_evidence
 
 
 def report_pending_tests(directory, state):
@@ -1023,9 +1032,9 @@ def require_tests(repository, directory, revision):
                 break
             except BlockingIOError:
                 fcntl.flock(checkout_lock, fcntl.LOCK_UN)
-                # The watcher publishes the verdict before building its native
-                # evidence. An exact commit can return while that work still
-                # holds the checkout and state locks.
+                # The watcher may be building native evidence or running
+                # another commit's tests. An exact commit with a verdict can
+                # return while that work still holds the checkout and state locks.
                 if known_sha is not None and revision == known_sha:
                     verdict = read_verdict(directory, known_sha)
                     if verdict is not None:
@@ -1248,7 +1257,6 @@ def tick_locked(repository, directory, github_repository):
             save(path, state)
         # Before the tests, which take long enough to bundle the commit beside.
         start_prebuild()
-        postpone_evidence = test_main(repository, directory, state)
         if state.get("bisect"):
             bisect(repository, directory, state)
         # A build-slot wait for optional evidence must not hide a verdict.
@@ -1257,9 +1265,103 @@ def tick_locked(repository, directory, github_repository):
         try:
             report_pending_tests(directory, state)
         finally:
-            if not postpone_evidence:
+            # The checks proved the tip compiles, and a test pass, run a lane
+            # a tick over the next hours, would keep evidence waiting for it.
+            # Evidence is optional: its failure must not stop the tests.
+            try:
                 keep_main_build(repository, directory, state)
+            except Exception as error:
+                print(f"main-build-sentinel: native-evidence build failed: {error!r}", flush=True)
+        test_main(repository, directory, state)
+        report_pending_tests(directory, state)
         return True
+
+
+def rustup_first(environment):
+    """`environment` with rustup's proxies first on its PATH, so every Cargo
+    the watcher runs, the gate's and native evidence's included, builds with
+    the toolchain `rust-toolchain.toml` pins, as agents' builds do. A systemd
+    unit's PATH names only system directories, where a distribution's own
+    Cargo of another version may be found first, and no rustup at all, which
+    native evidence needs to build main's executables. Unchanged without a
+    rustup in Cargo's home."""
+    proxies = Path(environment.get("CARGO_HOME") or Path.home() / ".cargo") / "bin"
+    if not os.access(proxies / "rustup", os.X_OK):
+        return environment
+    rest = [entry for entry in environment.get("PATH", "").split(os.pathsep)
+            if entry and Path(entry) != proxies]
+    return dict(environment, PATH=os.pathsep.join([str(proxies), *rest]))
+
+
+RUNNER = "main-build-sentinel-runner"
+HANDED_OVER = "CAGENTS_SENTINEL_HANDED_OVER"
+
+
+def newest_watcher(repository):
+    """This watcher as of the newest main.
+
+    A unit starts the watcher from a checkout nobody updates, so fixes to it
+    would never run. The watcher keeps `.worktrees/main-build-sentinel-runner`
+    at `origin/main`, fetching main itself at most once a fetch interval, and
+    hands each run over to the copy there. The unit starts a copy this never
+    moves, so a broken watcher on main is replaced by the next fix to merge.
+    The lock it returns, shared, stays held while that copy runs, so a later
+    run moves the worktree only when no watcher is running from it. Returns
+    None, to run as is, when it cannot use the worktree."""
+    worktrees = repository / ".worktrees"
+    runner = worktrees / RUNNER
+    worktrees.mkdir(exist_ok=True)
+    lock = (worktrees / f".{RUNNER}.lock").open("a")
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Another watcher runs from it: run that copy as it is.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        else:
+            fetched = worktrees / f".{RUNNER}.fetched"
+            try:
+                due = time.time() - fetched.stat().st_mtime >= MAIN_FETCH_INTERVAL
+            except FileNotFoundError:
+                due = True
+            if due:
+                fetched.touch()
+                try:
+                    git(repository, "fetch", "--quiet", "--no-tags", "origin", "main")
+                except subprocess.CalledProcessError:
+                    pass  # Run main as last fetched; git said why.
+            tip = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
+            if not (runner / ".git").exists():
+                git(repository, "worktree", "prune")
+                git(repository, "worktree", "add", "--quiet", "--detach", str(runner), tip)
+            elif git(runner, "rev-parse", "HEAD") != tip:
+                git(runner, "checkout", "--quiet", "--force", "--detach", tip)
+            # Not atomic: another run may take the lock between these and move
+            # the worktree, and this one then waits for it to finish and runs
+            # that whole, newer copy.
+            fcntl.flock(lock, fcntl.LOCK_SH)
+        script = runner / "scripts/main-build-sentinel"
+        if not os.access(script, os.X_OK):
+            raise FileNotFoundError(script)
+    except Exception as error:
+        lock.close()
+        print(f"main-build-sentinel: running this checkout's watcher, not main's: {error!r}",
+              file=sys.stderr, flush=True)
+        return None
+    return script, lock
+
+
+def hand_over(repository):
+    """Run the rest of this command as main's watcher, if there is one. Set
+    CAGENTS_SENTINEL_HANDED_OVER=1 to run this checkout's watcher instead."""
+    if os.environ.pop(HANDED_OVER, None) == "1":
+        return
+    found = newest_watcher(repository)
+    if found is None:
+        return
+    script, lock = found
+    os.set_inheritable(lock.fileno(), True)
+    os.execve(script, [str(script), *sys.argv[1:]], os.environ | {HANDED_OVER: "1"})
 
 
 def main():
@@ -1274,6 +1376,8 @@ def main():
     args = parser.parse_args()
     if socket.gethostname().split(".")[0] != "fw16":
         parser.error("run this watcher on fw16; builds still go through scripts/cargo-gate")
+    os.environ.update(rustup_first(os.environ))
+    hand_over(args.repository.resolve())
     # Some UI test runs need more files than a service's default limit of 1024.
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))

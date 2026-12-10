@@ -878,6 +878,7 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
     crate::device_service::image_upload::forget_connection(client_id);
     crate::device_service::file_upload::forget_connection(client_id);
     crate::device_service::file_download::forget_connection(client_id);
+    crate::device_service::editor_save::forget_connection(client_id);
     if let Some(work) = work {
         work.unwatch(client_id);
         work.unwatch_conversation(client_id);
@@ -1505,6 +1506,18 @@ fn admission(
     })
 }
 
+fn admit_shared_request(
+    host: &SharedHost,
+    client: ClientId,
+    request: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    ensure_request_open(host, request)?;
+    ensure_startup_recovery_request(host, request)?;
+    super::agent_execution::terminals::admit(host, client, request)?;
+    super::account_lifecycle::admit(host, request)?;
+    super::worktree_removal::admit(host, request)
+}
+
 /// Inspect the connection without consuming a pipelined frame. A full
 /// hangup can accompany readable input. For an automatic switch only, EOF
 /// also withdraws the pending request. Its caller can close the write half
@@ -1824,13 +1837,7 @@ fn process_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    admission(&request, || {
-        ensure_request_open(host, &request)?;
-        ensure_startup_recovery_request(host, &request)?;
-        super::agent_execution::terminals::admit(host, client_id, &request)?;
-        super::account_lifecycle::admit(host, &request)?;
-        super::worktree_removal::admit(host, &request)
-    })?;
+    admission(&request, || admit_shared_request(host, client_id, &request))?;
     if let ClientRequest::Command {
         authority,
         operation: crate::commands::Request::Run(run),
@@ -2215,6 +2222,17 @@ fn process_admitted_request(
                                 request,
                                 stream.map(AsFd::as_fd),
                             )
+                        }
+                        Operation::RepositorySave(part) => {
+                            device_service::editor_save::receive(client_id, part, |write| {
+                                cagents_source_control::device::execute_request_for_peer(
+                                    crate::repository::RepositoryRequest::WriteFile(write),
+                                    stream.map(AsFd::as_fd),
+                                )
+                            })
+                            .map(|reply| {
+                                reply.unwrap_or(device_service::Reply::RepositorySavePending)
+                            })
                         }
                         // A page reads up to hundreds of transcripts, which
                         // must not hold back shutdown or an upgrade, so

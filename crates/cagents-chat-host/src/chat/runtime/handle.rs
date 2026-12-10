@@ -441,7 +441,7 @@ impl Handle {
         chat: crate::model::TerminalId,
         command: Command,
         key: chat::DeliveryKey,
-        begin_work: impl FnOnce() -> F,
+        begin_work: impl FnOnce() -> Result<F, Rejection>,
     ) -> Result<(), Rejection> {
         match &self.0 {
             Owner::Local(local) => local.deliver(deliveries, chat, command, key, begin_work),
@@ -728,6 +728,18 @@ impl Handle {
                     ProviderState::Running
                 }
             }
+            Owner::Local(local)
+                if local
+                    .0
+                    .provider_parked
+                    .load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                if local.is_completed() {
+                    ProviderState::Parked
+                } else {
+                    ProviderState::Retiring
+                }
+            }
             Owner::Local(local) if !local.is_read_only_history() && !local.is_completed() => {
                 ProviderState::Running
             }
@@ -767,7 +779,12 @@ impl Handle {
         }
     }
     pub fn supports_provider_retirement(&self) -> bool {
-        matches!(&self.0, Owner::Remote(remote) if remote.supports_provider_retirement())
+        match &self.0 {
+            Owner::Remote(remote) => remote.supports_provider_retirement(),
+            Owner::Local(_) => self
+                .antigravity_startup_policy()
+                .is_some_and(|policy| policy.preserves_tool_rules()),
+        }
     }
 
     /// A completed provider that its helper deliberately parked while idle.
@@ -782,7 +799,7 @@ impl Handle {
     ) -> Result<bool, String> {
         match &self.0 {
             Owner::Remote(remote) => remote.try_retire_idle_provider(generation, detached),
-            Owner::Local(_) => Ok(false),
+            Owner::Local(local) => local.try_retire_idle_provider(generation, detached),
         }
     }
     pub fn usage(&self) -> chat::Usage {
@@ -1115,6 +1132,14 @@ impl Handle {
                 .snapshot(None)
                 .and_then(|snapshot| snapshot.permission_mode),
         }
+    }
+
+    pub fn local_model_settings(&self) -> Option<(Option<String>, Option<String>)> {
+        let Owner::Local(local) = &self.0 else {
+            return None;
+        };
+        let state = local.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some((state.selected_model.clone(), state.reasoning.clone()))
     }
 
     pub fn antigravity_startup_policy(

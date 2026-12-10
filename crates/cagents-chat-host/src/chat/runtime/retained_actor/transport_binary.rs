@@ -75,7 +75,23 @@ impl RemoteActor {
     ) -> Result<PreparedResponse, ReadFailure> {
         let read = self
             .read_presentation_by(id, after, deadline)
-            .map(|response| {
+            .map(|mut response| {
+                // Older helpers report idle retirement in resident metadata
+                // but omit it from their JSON presentation.
+                if let PreparedResponse::Decoded(response) = &mut response {
+                    let metadata = match response {
+                        ServerResponse::ChatSnapshot { snapshot, .. } => snapshot.as_mut(),
+                        ServerResponse::ChatUpdate { update, .. } => Some(&mut update.metadata),
+                        _ => None,
+                    };
+                    if let Some(metadata) = metadata
+                        && metadata.exited
+                        && !metadata.provider_parked
+                    {
+                        let state = self.state();
+                        metadata.provider_parked = state.completed && state.provider_parked;
+                    }
+                }
                 if self.shows_internal_prompts_as_users() {
                     crate::agent_execution::mailbox::present_internal_prompts(response)
                 } else {

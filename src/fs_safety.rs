@@ -167,7 +167,7 @@ impl Root {
     /// not a directory, or is a symbolic link.
     pub fn open(root: &Path) -> io::Result<Self> {
         #[cfg(feature = "ui")]
-        if crate::device::is_remote() {
+        if crate::device_selection::is_remote() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "remote paths must be opened through the selected daemon",

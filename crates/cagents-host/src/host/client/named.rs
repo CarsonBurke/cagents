@@ -6,7 +6,8 @@ use crate::terminal_ipc::named::{
     ChatAnswerPendingReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
     ChatPendingRequestsReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject,
-    ReopenObservedProjectReply, WorkspaceSequence, WorkspaceSequenceReply,
+    ReopenObservedProjectReply, ResolveExistingChat, TerminalHookActivity, WorkspaceSequence,
+    WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -122,6 +123,40 @@ fn dispatch(
     use crate::{device_service, workspace_model::metadata};
 
     match capability {
+        Some(TerminalHookActivity::CAPABILITY) => {
+            use crate::agent_execution::{Operation, mailbox::Hook};
+            let request = payload::<TerminalHookActivity>(frame)?;
+            let hook = Hook {
+                provider: crate::agent::Provider::Antigravity,
+                take_until_ms: request.take.then_some(request.deadline_ms),
+            };
+            let baseline = ClientRequest::Agent {
+                authority: request.authority.clone(),
+                operation: Operation::Hook(hook.clone()),
+            };
+            let gate = control_gate(host);
+            let _shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
+            super::super::account_lifecycle::admit(host, &baseline)?;
+            super::super::worktree_removal::admit(host, &baseline)?;
+            let peer = host
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .client_peer_pid(client_id);
+            let text = super::super::agent_execution::mailbox::take_for_hook(
+                host,
+                &request.authority,
+                hook,
+                peer,
+                Some((request.deadline_ms, request.working)),
+            )
+            .map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::NotAdmitted, error.to_string(), false)
+            })?;
+            reply::<TerminalHookActivity>(frame, proof, text, Vec::new())
+        }
         Some(WorkspaceSequence::CAPABILITY) => {
             frame.decode_payload::<WorkspaceSequence>().map_err(|_| {
                 ProtocolError::new(
@@ -197,6 +232,20 @@ fn dispatch(
                 ChatOpenHistoryReply { session, snapshot },
                 Vec::new(),
             )
+        }
+        Some(ResolveExistingChat::CAPABILITY) => {
+            let ResolveExistingChat { source } = payload::<ResolveExistingChat>(frame)?;
+            let admission = ClientRequest::ResolveUpgradeChat {
+                source: source.clone(),
+            };
+            ensure_request_open(host, &admission)?;
+            ensure_startup_recovery_request(host, &admission)?;
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            admit_shared_request(host, client_id, &admission)?;
+            let session =
+                super::super::chat::upgrade_resolution::resolve_existing(host, client_id, &source)?;
+            reply::<ResolveExistingChat>(frame, proof, session, Vec::new())
         }
         Some(RecoverTerminal::CAPABILITY) => {
             let recovery = payload::<RecoverTerminal>(frame)?;
@@ -295,6 +344,36 @@ fn dispatch(
                 ProtocolError::new(ProtocolErrorCode::InvalidRequest, error, false)
             })?;
             reply::<Request>(frame, proof, saved, Vec::new())
+        }
+        Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
+            use device_service::file_upload::TerminalFilePart;
+            let part = payload::<TerminalFilePart>(frame)?;
+            // Uploads use the same User and lifecycle admission as the
+            // original file-staging request. Admission only needs its kind.
+            let baseline = ClientRequest::DeviceOperation {
+                operation: device_service::Operation::StageFilePart(
+                    device_service::file_upload::FilePart {
+                        upload: part.upload,
+                        name: String::new(),
+                        provider: crate::agent::Provider::Codex,
+                        total: 0,
+                        sha256: String::new(),
+                        offset: 0,
+                        bytes: Vec::new(),
+                    },
+                ),
+            };
+            let gate = control_gate(host);
+            let _shared = gate.shared();
+            ensure_request_open(host, &baseline)?;
+            ensure_startup_recovery_request(host, &baseline)?;
+            super::super::agent_execution::terminals::admit(host, client_id, &baseline)?;
+            super::super::account_lifecycle::admit(host, &baseline)?;
+            super::super::worktree_removal::admit(host, &baseline)?;
+            let staged = device_service::file_upload::receive_terminal(client_id, part).map_err(
+                |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false),
+            )?;
+            reply::<TerminalFilePart>(frame, proof, staged, Vec::new())
         }
         Some(device_service::stored_image::Request::CAPABILITY) => {
             use device_service::stored_image::Request;

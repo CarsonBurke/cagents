@@ -177,6 +177,8 @@ mod update_recovery;
 mod view;
 mod warm;
 
+pub(super) use view::{schedule_changes_at, schedule_row_headline};
+
 pub(super) fn invalidate_copy_intent() {
     text_copy::invalidate();
 }
@@ -647,6 +649,7 @@ pub enum Action {
     /// send it, keeping it in the composer.
     CancelAutomaticSend(CardId),
     CommandFinished(Target, u64, Result<(), String>),
+    ProviderParkedBeforeSend(Target, u64),
     /// Sends again the message whose outcome was never confirmed under its
     /// key, which delivers it at most once.
     RetryUnconfirmed(Target, chat::DeliveryKey),
@@ -892,6 +895,9 @@ pub enum Action {
     Tick,
     /// Time has passed: reread "5 min ago" and the like where one is due.
     RelabelTimes,
+    /// Time has passed: project the channel rows again if a loop mark's run
+    /// has come due or its work has lapsed.
+    SchedulesDue,
     ClearCopied(Target, Instant),
     DropHover(Target, bool),
     Attach(Target),
@@ -1059,6 +1065,9 @@ pub(super) struct ProjectionInputs {
     scope: Option<std::path::PathBuf>,
     activity: Option<crate::agent::Activity>,
     attention: sidebar::AttentionSummary,
+    /// The revision of what panes' agents will run by themselves, which
+    /// their channels' rows mark.
+    schedules: u64,
     attention_stale: bool,
     update: bool,
     preview: Option<usize>,
@@ -1101,6 +1110,7 @@ impl ProjectionInputs {
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
+            schedules: app.sidebar_state.schedules_revision(),
             // Attention can change owner without changing its summary.
             attention_stale: app.sidebar_state.attention_projection_stale(),
             update: card.is_some_and(|card| app.sidebar_state.has_card_update(card)),
@@ -1135,6 +1145,7 @@ impl ProjectionInputs {
             && self.scope == after.scope
             && self.activity == after.activity
             && self.attention == after.attention
+            && self.schedules == after.schedules
             && self.attention_stale == after.attention_stale
             && self.update == after.update
             && self.preview == after.preview
@@ -1214,6 +1225,7 @@ impl Action {
         match self {
             Self::PreparationAvailable => "PreparationAvailable",
             Self::RelabelTimes => "RelabelTimes",
+            Self::SchedulesDue => "SchedulesDue",
             Self::Dictate(..) => "Dictate",
             Self::DictationStop(..) => "DictationStop",
             Self::DictationDiscard(..) => "DictationDiscard",
@@ -1312,6 +1324,7 @@ impl Action {
             Self::DisarmInterrupt(..) => "DisarmInterrupt",
             Self::CancelAutomaticSend(..) => "CancelAutomaticSend",
             Self::CommandFinished(..) => "CommandFinished",
+            Self::ProviderParkedBeforeSend(..) => "ProviderParkedBeforeSend",
             Self::RetryUnconfirmed(..) => "RetryUnconfirmed",
             Self::DismissUnconfirmed(..) => "DismissUnconfirmed",
             Self::CommandsDue(..) => "CommandsDue",
@@ -1513,6 +1526,7 @@ impl Action {
                 | Self::UpdateRecoveryReady
                 | Self::UpdatesAcknowledged(..)
                 | Self::CommandFinished(..)
+                | Self::ProviderParkedBeforeSend(..)
                 | Self::CommandsDue(..)
                 | Self::ChangesLoaded(..)
                 | Self::ChangesRecoloured(..)
@@ -2900,7 +2914,7 @@ struct CachedItem {
     /// The pull requests the prepared text links to or mentions by number,
     /// so a change of labels finds what it relabels without reading any
     /// text.
-    pull_request_links: Box<[pull_request_links::Named]>,
+    pull_request_links: Arc<[pull_request_links::Named]>,
 }
 impl Drop for CachedItem {
     fn drop(&mut self) {
@@ -2987,6 +3001,10 @@ fn recorded_message_stamp(
 /// How often shown relative times are checked, or redrawn, to read as time
 /// has passed; a minute label lags by at most this.
 const RELABEL_INTERVAL: Duration = Duration::from_secs(20);
+
+/// How often the window checks whether a channel row's loop mark is due to
+/// read differently, while one shows; the mark lags by at most this.
+const SCHEDULE_CHECK_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The sooner of two times a label changes.
 fn sooner(a: Option<jiff::Timestamp>, b: Option<jiff::Timestamp>) -> Option<jiff::Timestamp> {
@@ -3607,9 +3625,9 @@ impl CachedItem {
             .coordination
             .iter()
             .flat_map(|coordinated| coordinated.contents())
-            .flat_map(markdown::Content::items);
+            .flat_map(markdown::Content::iter);
         self.fences
-            .inline(self.markdown.items().iter().chain(coordinated), theme, edit);
+            .inline(self.markdown.iter().chain(coordinated), theme, edit);
     }
 
     /// Discards the highlighting and does it again in `theme`.
@@ -3834,17 +3852,33 @@ fn run_chat_command(
         delivery,
     } = dispatch;
     cosmic::task::future(async move {
+        let prompt = matches!(
+            &command,
+            Command::Prompt {
+                mode: PromptMode::Send,
+                ..
+            }
+        );
         let result = match handle {
             Some(handle) => tokio::task::spawn_blocking(move || match delivery {
-                Some(key) => handle.send_once(command, key),
-                None => handle.send(command),
+                Some(key) => handle.send_once_with_receipt(command, key),
+                None => handle.send(command).map_err(chat::StartFailure::from),
             })
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| chat::StartFailure::from(error.to_string()))
             .and_then(|result| result),
-            None => Err("The conversation disconnected before this was sent.".to_owned()),
+            None => Err("The conversation disconnected before this was sent.".into()),
         };
-        Message::ChatUi(Action::CommandFinished(target, id, result))
+        let action = if prompt
+            && result.as_ref().err().is_some_and(|failure| {
+                failure.recovery == chat::Recovery::NotAdmitted
+                    && failure.message == chat::failure::PARKED_BEFORE_INPUT
+            }) {
+            Action::ProviderParkedBeforeSend(target, id)
+        } else {
+            Action::CommandFinished(target, id, result.map_err(|failure| failure.message))
+        };
+        Message::ChatUi(action)
     })
 }
 
@@ -4442,6 +4476,8 @@ pub(super) struct Runtime {
     /// How the provider addresses this conversation's subagents, as the
     /// daemon last said: what a message card resolves its recipient through.
     agent_addresses: crate::chat::client::AgentAddresses,
+    /// The composer revision and send mode awaiting an exact idle resume.
+    idle_resume_send: Option<(Target, u64, PromptMode)>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
@@ -6320,6 +6356,7 @@ impl Runtime {
             view_refused: None,
             close_refusal: None,
             resume_failed: false,
+            idle_resume_send: None,
             terminal_handoff_stopped: false,
             start_blocked: None,
             update_wait: UpdateWait::default(),
@@ -6635,6 +6672,13 @@ impl Runtime {
         self.terminal_handoff_stopped || self.resume_failed || self.snapshot.exited
     }
 
+    fn can_send_after_idle_resume(&self) -> bool {
+        self.snapshot.provider_parked
+            && self.resumes_in_place()
+            && !self.resume_failed
+            && self.commands.is_idle()
+    }
+
     /// A conversation attached to here whose first start has yet to finish. Its
     /// provider would refuse a message, so one waits in the composer until it
     /// can go. One with history that isn't ready has lost its provider instead,
@@ -6656,7 +6700,7 @@ impl Runtime {
         !transitioning
             && !self.closed_elsewhere
             && !self.disconnected
-            && !self.provider_stopped()
+            && (!self.provider_stopped() || self.can_send_after_idle_resume())
             && self.queued.is_none()
     }
 
@@ -7088,7 +7132,7 @@ impl Runtime {
             && self.queued.is_none()
             && (self.is_draft()
                 || (!self.disconnected
-                    && !self.provider_stopped()
+                    && (!self.provider_stopped() || self.can_send_after_idle_resume())
                     && self.snapshot.read_only_reason.is_none()
                     && !self.provider_coming_up()))
     }
@@ -9202,10 +9246,11 @@ impl Runtime {
                 || self.resume_failed
                 || (self.connected()
                     && self.snapshot.exited
-                    && matches!(
-                        self.session.native_continuity,
-                        chat::NativeContinuity::RetainedClaudeActor { .. }
-                    )))
+                    && (self.snapshot.provider_parked
+                        || matches!(
+                            self.session.native_continuity,
+                            chat::NativeContinuity::RetainedClaudeActor { .. }
+                        ))))
     }
     /// Whether this runtime still has a daemon connection to its own actor.
     fn connected(&self) -> bool {
@@ -10012,6 +10057,7 @@ impl Cagents {
         use crate::performance::ui_trace::{Phase, part};
         let board_part = part(Phase::Projection, "labels board refresh");
         let now = unix_ms();
+        let pull_requests_lapse_at = self.hold_pull_requests(now);
         let github = &self.github_availability;
         let refresh = &self.refresh_ui;
         self.pull_request_board.refresh(
@@ -10077,7 +10123,53 @@ impl Cagents {
                 _ => None,
             })
             .chain(self.pull_request_board.lapses_at())
+            .chain(pull_requests_lapse_at)
             .min();
+    }
+
+    /// Stamps each project's pull requests, wherever the sidebar, Projects
+    /// and Work show them, with what its last successful read of GitHub
+    /// still vouches for at `now`, by the rule the chat's links follow, and
+    /// returns when time alone next changes any of them. A project whose
+    /// rows already carry their stamp is not borrowed mutably, so an update
+    /// that changes no stamp leaves the projects' revision alone.
+    fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
+        use crate::ui_controls::Holds;
+        let refresh = &self.refresh_ui;
+        let mut lapse_at = None::<u64>;
+        let stale: Vec<(usize, Holds)> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, project)| {
+                let listed_at = refresh.listed_at(project.id);
+                if let Some(at) = Holds::next_lapse(now, listed_at) {
+                    lapse_at = Some(lapse_at.map_or(at, |soonest| soonest.min(at)));
+                }
+                let holds = Holds::at(now, listed_at);
+                (!project.pull_requests_held_as(holds)).then_some((index, holds))
+            })
+            .collect();
+        // Only the projects whose holds changed are borrowed mutably, since
+        // that marks the whole list revised. The views that copy the
+        // projects' rows have already been projected for this update, so
+        // they take them again.
+        if !stale.is_empty() {
+            let projects = &mut *self.sidebar_model.projects;
+            for (index, holds) in stale {
+                projects[index].hold_pull_requests(holds);
+            }
+            self.refresh_worktrees_pane();
+            self.refresh_candidates_pane();
+        }
+        let inspected_lapse_at = self.pull_request_inspector.hold_pull_requests(now);
+        self.work_ui
+            .hold_pull_requests(now)
+            .into_iter()
+            .chain(lapse_at)
+            .chain(inspected_lapse_at)
+            .min()
     }
 
     /// Builds one chat's labels from the window's index and what the
@@ -13578,6 +13670,14 @@ impl Cagents {
         if self.refresh_ui.focused || visible().any(|runtime| runtime.stamps_change_at.is_some()) {
             subscriptions.push(
                 iced::time::every(RELABEL_INTERVAL).map(|_| Message::ChatUi(Action::RelabelTimes)),
+            );
+        }
+        // A row's loop mark says when the next run is, and goes once the
+        // work lapses, with no word from the provider.
+        if self.channel_ui.schedule_changes_at.is_some() {
+            subscriptions.push(
+                iced::time::every(SCHEDULE_CHECK_INTERVAL)
+                    .map(|_| Message::ChatUi(Action::SchedulesDue)),
             );
         }
         // A turn's time counts while it runs, and an agent's while it works
@@ -18545,7 +18645,9 @@ impl Cagents {
             _ => action.mutation_target(),
         };
         let recovery_target = match &action {
-            Action::CommandFinished(target, ..) => Some(*target),
+            Action::CommandFinished(target, ..) | Action::ProviderParkedBeforeSend(target, _) => {
+                Some(*target)
+            }
             _ => mutation,
         };
         let insertion_before = mutation.filter(|target| {
@@ -19430,11 +19532,10 @@ impl Cagents {
                     Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
                     None => (None, false, None),
                 };
-                let upgrade_source = result
+                let upgrade = result
                     .as_ref()
                     .ok()
-                    .and_then(|handle| handle.upgrade_recovery())
-                    .map(|(source, _)| source);
+                    .and_then(|handle| handle.authenticated_upgrade_recovery());
                 let resumed_source = result
                     .as_ref()
                     .ok()
@@ -19448,10 +19549,16 @@ impl Cagents {
                                     || {
                                         account_source
                                             .as_ref()
-                                            .or(upgrade_source)
+                                            .or(upgrade.map(|recovery| recovery.source()))
                                             .or(resumed_source.as_ref())
                                             .map_or(session.id == attempt.session.id, |source| {
                                                 session == source
+                                                    || upgrade.is_some_and(|recovery| {
+                                                        // The workspace can publish the exact
+                                                        // successor before this reply arrives.
+                                                        source == recovery.source()
+                                                            && session == recovery.replacement()
+                                                    })
                                             })
                                     },
                                     |attachment| session == attachment.session(),
@@ -19937,6 +20044,12 @@ impl Cagents {
                                 .history_chat_readers
                                 .remove(&target.card);
                         }
+                        let confirmed_idle_resume = resumed_source.is_some()
+                            || (attempt.intent == chat::Intent::Resume
+                                && session.id == attempt.session.id
+                                && snapshot.session_id == attempt.session.launch.session_id
+                                && snapshot.ready
+                                && !snapshot.exited);
                         self.chat_ui.explicit_starts.remove(&target.card);
                         self.resolve_notice(NoticeKey::ChatAttach(target.card));
                         if account_source.is_some()
@@ -19978,6 +20091,8 @@ impl Cagents {
                             runtime.agent_addresses = handle.agent_addresses();
                             self.sidebar_state
                                 .set_card_limited(target.card, runtime.usage_limit.is_some());
+                            self.sidebar_state
+                                .set_card_schedule(target.card, handle.schedule());
                         }
                         // A new request can reject before its first Changed
                         // wake reaches this window. Historical reopen alone
@@ -20038,6 +20153,18 @@ impl Cagents {
                                 ));
                             }
                         }
+                        let idle_resume_mode = match self.cards.get_mut(&target.card) {
+                            Some(CardRuntime::Chat(runtime)) if confirmed_idle_resume => runtime
+                                .idle_resume_send
+                                .take()
+                                .filter(|(attempt, revision, _)| {
+                                    !disconnected
+                                        && *attempt == target
+                                        && *revision == runtime.revision
+                                })
+                                .map(|(_, _, mode)| mode),
+                            _ => None,
+                        };
                         let submitted = automatic_submit
                             .filter(|send| !disconnected && send.cancelled.is_none())
                             .and_then(|send| match self.cards.get(&target.card) {
@@ -20049,6 +20176,7 @@ impl Cagents {
                                 }
                                 _ => None,
                             })
+                            .or(idle_resume_mode)
                             .map(|mode| self.handle_chat_ui(Action::Submit(target, mode)))
                             .unwrap_or_else(Task::none);
                         // The focused pane's input takes the keyboard once it
@@ -20919,6 +21047,8 @@ impl Cagents {
                         }
                         self.observe_agent_activity_for_card(target.card, Some(activity));
                         self.sidebar_state.set_card_limited(target.card, limited);
+                        self.sidebar_state
+                            .set_card_schedule(target.card, handle.schedule());
                         self.commit_chat_session(target.card, session);
                         self.trim_warm_chats();
                         if title.is_some_and(|title| self.apply_reported_title(target.card, title))
@@ -20962,6 +21092,13 @@ impl Cagents {
                         runtime.usage_limit = handle.limit();
                         let limited = runtime.usage_limit.is_some();
                         self.sidebar_state.set_card_limited(target.card, limited);
+                        return Task::none();
+                    }
+                    // A hidden conversation's row learns this way that it
+                    // will run again by itself, without its transcript.
+                    Wake::Schedule => {
+                        self.sidebar_state
+                            .set_card_schedule(target.card, handle.schedule());
                         return Task::none();
                     }
                     // A card's turn is drawn again only for what its
@@ -21487,6 +21624,19 @@ impl Cagents {
                 }
                 if runtime.is_draft() {
                     return self.start_chat_draft(target);
+                }
+                if runtime.can_send_after_idle_resume() {
+                    let revision = runtime.revision;
+                    let reconnect = self.handle_chat_ui(Action::Reconnect(target));
+                    if let Some(Phase::Starting(attempt)) = self.chat_ui.phases.get(&target.card)
+                        && attempt.intent == chat::Intent::Resume
+                    {
+                        let attempted = attempt.target;
+                        if let Some(runtime) = self.chat_runtime_mut(target) {
+                            runtime.idle_resume_send = Some((attempted, revision, mode));
+                        }
+                    }
+                    return reconnect;
                 }
                 // A confirmed update holds new turns: the prompt waits in
                 // the queue like any other until the update is installed.
@@ -22374,6 +22524,38 @@ impl Cagents {
                     },
                     false,
                 );
+            }
+            Action::ProviderParkedBeforeSend(target, id) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                let Some(pending) = runtime
+                    .commands
+                    .in_flight()
+                    .filter(|pending| pending.id == id)
+                else {
+                    return Task::none();
+                };
+                // Preserve any later draft or messages. The in-flight prompt
+                // itself is the first unsent entry until its refusal is applied.
+                let can_resubmit = pending.has_fresh_unsent_prompt()
+                    && !runtime.composer_has_draft()
+                    && runtime.commands.unsent().nth(1).is_none()
+                    && runtime.followups.is_empty();
+                let snapshot = Arc::make_mut(&mut runtime.snapshot);
+                snapshot.provider_parked = true;
+                snapshot.exited = true;
+                let restored = self.handle_chat_ui_inner(Action::CommandFinished(
+                    target,
+                    id,
+                    Err(chat::failure::PARKED_BEFORE_INPUT.into()),
+                ));
+                let submit = if can_resubmit {
+                    self.handle_chat_ui(Action::Submit(target, PromptMode::Send))
+                } else {
+                    Task::none()
+                };
+                return Task::batch([restored, submit]);
             }
             Action::CommandFinished(target, id, result) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -23361,6 +23543,16 @@ impl Cagents {
                 return iced::clipboard::write(text).map(cosmic::Action::App);
             }
             Action::Tick => {}
+            Action::SchedulesDue => {
+                let now = chat::now_ms().unwrap_or_default();
+                if self
+                    .channel_ui
+                    .schedule_changes_at
+                    .is_some_and(|at| at <= now)
+                {
+                    self.refresh_sidebar_channels();
+                }
+            }
             Action::RelabelTimes => {
                 let calendar = crate::ui_controls::Calendar::now();
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {

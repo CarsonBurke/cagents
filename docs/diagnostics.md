@@ -85,11 +85,16 @@ output can contain application data: its caller-selected file has caller-managed
 retention and is never returned by `cagents diagnostics`. No support upload or
 network telemetry is performed.
 
-`cagents diagnostics` reports the number of chat cache directories and the
-total bytes of their direct regular files across this instance's per-user
-cache and runtime directories. A retained helper can own a transcript
-directory and a separate runtime journal directory, both included in the
-count. The scan includes orphaned caches, skips symlink entries, and never
-contacts the daemon, opens a database, or reclaims files. Missing directories
-contribute zero. An unavailable path or failed scan reports unavailable
-(`transcript_caches: null` in JSON).
+`cagents diagnostics` reports transcript database counts and bytes for the
+per-user disk cache and the runtime directory. The byte totals include SQLite
+sidecar files. Runtime usage can reveal a fallback when the disk cache cannot
+be opened. The two locations are scanned independently. An absent directory
+reports zero. An unknown path or failed scan reports unavailable for that
+location, represented by `null` under `transcript_databases.disk` or
+`transcript_databases.runtime` in JSON.
+
+The legacy JSON field `transcript_caches` totals chat cache directories and
+their direct regular files across both locations, including separate actor
+journal directories. It is `null` if either location is unavailable. The
+scans include orphaned caches, skip symlink entries, and never contact the
+daemon, open a database, or reclaim files.

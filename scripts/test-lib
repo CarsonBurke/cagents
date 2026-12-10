@@ -249,6 +249,9 @@ def main():
         command += ["--prefix", prefix]
     if args.test_threads is not None:
         command += ["--test-threads", str(args.test_threads)]
+    # The library tests build with rustc alone, for the quickest loop; the
+    # lane's own test task lints while it builds.
+    os.environ.setdefault("CAGENTS_LINT_TESTS", "0")
     status = supervise(command)
     if status or not args.clippy:
         sys.exit(status)

@@ -15,13 +15,47 @@ use crate::{
         AcceptanceError, Authority, Lineage, MAX_PROMPT_BYTES,
         mailbox::{FramedPrompt, Hook},
     },
-    model::TerminalId,
+    model::{TerminalId, agent_recovery::AgentProcessIdentity},
+    terminal::TerminalHandle,
 };
 use std::collections::BTreeSet;
 
 /// How long before the hook stops waiting the daemon stops handing messages
 /// over, for the reply to reach it.
 const REPLY_MARGIN_MS: u64 = 500;
+/// The hook fails open, so a missed Stop cannot silence later inbox alerts
+/// forever. Each new lead model step renews the proof that it is working.
+const WORKING_LEASE_MS: u64 = 30 * 60 * 1000;
+const MAX_HOOK_DEADLINE_MS: u64 = 2_000;
+
+#[derive(Clone, Copy)]
+pub(in crate::host) struct Proof {
+    process: AgentProcessIdentity,
+    worker: uuid::Uuid,
+    activity: Option<(u64, bool)>,
+}
+
+impl Proof {
+    pub(in crate::host) fn current(self, handle: &TerminalHandle) -> bool {
+        self.worker == handle.execution_instance()
+            && handle
+                .cached_agent_process()
+                .is_some_and(|agent| agent.identity() == self.process)
+    }
+
+    pub(in crate::host) fn working(self, now: u64) -> Option<bool> {
+        let (_, working) = self.activity?;
+        if working && self.work_expires_at()? <= now {
+            return None;
+        }
+        Some(working)
+    }
+
+    pub(in crate::host) fn work_expires_at(self) -> Option<u64> {
+        let (deadline, working) = self.activity?;
+        working.then(|| deadline.saturating_add(WORKING_LEASE_MS))
+    }
+}
 
 /// The framed messages waiting for the caller, settled as delivered to it,
 /// for its hook to put into its agent's turn. `peer` is the process that
@@ -33,6 +67,7 @@ pub(in crate::host) fn take(
     authority: &Authority,
     hook: Hook,
     peer: Option<u32>,
+    activity: Option<(u64, bool)>,
 ) -> Result<Option<String>, AcceptanceError> {
     let (_, session) = caller(host, authority)?;
     let Some(session) = session else {
@@ -63,7 +98,7 @@ pub(in crate::host) fn take(
     if !own(handle.cached_agent_process()) && !own(handle.observe_agent_process()) {
         return Ok(None);
     }
-    {
+    let changed = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !state
             .terminals
@@ -72,11 +107,43 @@ pub(in crate::host) fn take(
         {
             return Ok(None);
         }
-        state.terminal_hooks.insert(session, process);
-    }
-    let Some(until) = hook.take_until_ms else {
-        return Ok(None);
+        let worker = handle.execution_instance();
+        let previous = state
+            .terminal_hooks
+            .get(&session)
+            .copied()
+            .filter(|proof| proof.worker == worker && proof.process == process);
+        let old_activity = previous.and_then(|proof| proof.activity);
+        let now = super::super::now();
+        let activity = activity
+            .filter(|(deadline, _)| {
+                (now..=now.saturating_add(MAX_HOOK_DEADLINE_MS)).contains(deadline)
+                    && old_activity.is_none_or(|(old, _)| *deadline >= old)
+            })
+            .or(old_activity);
+        let proof = Proof {
+            process,
+            worker,
+            activity,
+        };
+        state.terminal_hooks.insert(session, proof);
+        previous.and_then(|proof| proof.working(now)) != proof.working(now)
     };
+    let text = match hook.take_until_ms {
+        Some(until) => hand_waiting_messages(host, session, until),
+        None => Ok(None),
+    };
+    if changed || text.as_ref().is_ok_and(Option::is_some) {
+        wake(host);
+    }
+    text
+}
+
+fn hand_waiting_messages(
+    host: &SharedHost,
+    session: TerminalId,
+    until: u64,
+) -> Result<Option<String>, AcceptanceError> {
     let registry = registry(host)?;
     let now = super::super::now();
     let given = {
@@ -100,8 +167,6 @@ pub(in crate::host) fn take(
     if given.is_empty() {
         return Ok(None);
     }
-    // Inbox attention for these messages is over.
-    wake(host);
     Ok(Some(FramedPrompt::batch(&given, now).text))
 }
 
@@ -133,13 +198,36 @@ pub(in crate::host) fn hooked_terminals(host: &SharedHost) -> BTreeSet<TerminalI
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let state = &mut *state;
     let terminals = &state.terminals;
-    state.terminal_hooks.retain(|id, process| {
-        terminals.get(id).is_some_and(|record| {
-            record
-                .handle
-                .cached_agent_process()
-                .is_some_and(|agent| agent.pid == process.pid && agent.start == process.start)
-        })
+    state.terminal_hooks.retain(|id, proof| {
+        terminals
+            .get(id)
+            .is_some_and(|record| proof.current(&record.handle))
     });
     state.terminal_hooks.keys().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missed_stop_expires_working_evidence_without_forgetting_the_hook() {
+        let deadline = 1500;
+        let busy = Proof {
+            process: AgentProcessIdentity { pid: 1, start: 1 },
+            worker: uuid::Uuid::nil(),
+            activity: Some((deadline, true)),
+        };
+        let expires = deadline + WORKING_LEASE_MS;
+        assert_eq!(busy.work_expires_at(), Some(expires));
+        assert_eq!(busy.working(expires - 1), Some(true));
+        assert_eq!(busy.working(expires), None);
+
+        let idle = Proof {
+            activity: Some((deadline, false)),
+            ..busy
+        };
+        assert_eq!(idle.work_expires_at(), None);
+        assert_eq!(idle.working(expires + 1), Some(false));
+    }
 }

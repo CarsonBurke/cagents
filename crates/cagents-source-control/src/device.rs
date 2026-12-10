@@ -25,8 +25,14 @@ pub fn execute_for_peer(
 ) -> Result<Reply, String> {
     serde_json::from_str(&request)
         .map_err(|error| format!("{UNREADABLE_REQUEST}: {error}"))
-        .and_then(|request| repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer))
-        .map(Reply::Repository)
+        .and_then(|request| execute_request_for_peer(request, output_peer))
+}
+
+pub fn execute_request_for_peer(
+    request: RepositoryRequest,
+    output_peer: Option<BorrowedFd<'_>>,
+) -> Result<Reply, String> {
+    repository(request, MAX_DEVICE_IMAGE_BYTES, output_peer).map(Reply::Repository)
 }
 
 /// The largest diff side a device sends. Two of them, escaped as JSON, stay

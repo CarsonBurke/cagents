@@ -3124,15 +3124,21 @@ fn synchronous_refresh_publishes_all_transitions_and_rejects_a_delayed_observer_
         subagent: "toolu_relocate".into(),
     }];
     next.agent_addresses = addresses.clone();
+    let schedule = chat::Schedule {
+        jobs: Vec::new(),
+        wakeup: Some(chat::Wakeup {
+            at: 600_000,
+            ..Default::default()
+        }),
+    };
+    next.schedule = schedule.clone();
     // A helper that predates them reports none.
-    let mut predating = serde_json::to_value(&old).unwrap();
+    let mut predating = serde_json::to_value(&next).unwrap();
     predating.as_object_mut().unwrap().remove("agent_addresses");
-    assert!(
-        serde_json::from_value::<Resident>(predating)
-            .unwrap()
-            .agent_addresses
-            .is_empty()
-    );
+    predating.as_object_mut().unwrap().remove("schedule");
+    let predating = serde_json::from_value::<Resident>(predating).unwrap();
+    assert!(predating.agent_addresses.is_empty());
+    assert!(predating.schedule.is_empty());
     let delayed = old.clone();
     let expected = vec![
         Update::Observed {
@@ -3142,6 +3148,10 @@ fn synchronous_refresh_publishes_all_transitions_and_rejects_a_delayed_observer_
         Update::Activity {
             state: next.activity,
             generation: next.generation,
+        },
+        Update::Schedule {
+            generation: next.generation,
+            schedule,
         },
         Update::Ready,
         Update::PromptAvailable,

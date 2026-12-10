@@ -43,6 +43,54 @@ pub(super) fn require_current_binding(
     Ok(())
 }
 
+fn matches_saved_chat(
+    agent: &Agent,
+    previous: &Session,
+    source: &Session,
+    live: &HostSessionProof,
+) -> bool {
+    !agent.closed
+        && agent.console.is_none()
+        && previous.terminal.is_none()
+        && !previous.native_continuity.retains_provider()
+        && previous.owns_codex_listener()
+        && previous
+            .launch
+            .session_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+        && previous
+            .proof
+            .as_ref()
+            .is_some_and(|saved| saved.is_complete() && saved != live)
+        && (source == previous || chat::is_confirmed_identity_update(source, previous))
+}
+
+/// A missing holder for an exact managed chat leaves the saved thread
+/// available for an explicit reopen. Launch still needs ordinary admission.
+pub(super) fn can_reopen_saved_chat(host: &SharedHost, source: &Session) -> bool {
+    if source.launch.provider != Provider::Codex || source.launch.session_id.is_none() {
+        return false;
+    }
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.chats.contains_key(&source.id)
+            || state.chat_spawning.contains_key(&source.id)
+            || state.chat_handoffs.contains_key(&source.id)
+            || state.native_closing.contains_key(&source.id)
+        {
+            return false;
+        }
+        state.proof().clone()
+    };
+    let Ok(Some((_, agent))) = binding(host, source.id) else {
+        return false;
+    };
+    matches!(&agent.session, Some(HostedSession::Chat(previous))
+        if matches_saved_chat(&agent, previous, source, &proof)
+            && matches!(has_native_owner(previous), Ok(false)))
+}
+
 /// Resolve may reopen the exact registered conversation after a daemon loss.
 /// An unowned saved pane still has an attachment-only Resolve operation.
 pub(in crate::host) fn restore(host: &SharedHost, source: &Session) -> Result<bool, ProtocolError> {
@@ -54,12 +102,21 @@ pub(in crate::host) fn restore(host: &SharedHost, source: &Session) -> Result<bo
     };
     let starts = agent_execution::start_gate(host, agent.id);
     let _starting = starts.lock().unwrap_or_else(|p| p.into_inner());
-    let gate = agent_execution::agent_gate(host, agent.id);
+    restore_under_start_gate(host, source, registry, agent.id)
+}
+
+pub(in crate::host) fn restore_under_start_gate(
+    host: &SharedHost,
+    source: &Session,
+    registry: SharedRegistry,
+    agent: AgentId,
+) -> Result<bool, ProtocolError> {
+    let gate = agent_execution::agent_gate(host, agent);
     let _dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
     let agent = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .agent(agent.id)
+        .agent(agent)
         .map_err(retryable_unavailable)?;
     // A concurrent window may already have recovered the agent while we
     // waited. Its exact alias is checked by resolve_upgrade.
@@ -70,44 +127,31 @@ pub(in crate::host) fn restore(host: &SharedHost, source: &Session) -> Result<bo
         }
         state.proof().clone()
     };
-    let Some(HostedSession::Chat(previous)) = agent.session else {
+    let Some(HostedSession::Chat(previous)) = &agent.session else {
         return Err(unavailable("The agent no longer has this conversation"));
     };
-    if agent.closed
-        || agent.console.is_some()
-        || previous.terminal.is_some()
-        || previous.native_continuity.retains_provider()
-        || !previous.owns_codex_listener()
-        || previous
-            .launch
-            .session_id
-            .as_deref()
-            .is_none_or(str::is_empty)
-        || !previous
-            .proof
-            .as_ref()
-            .is_some_and(HostSessionProof::is_complete)
-        || previous.proof.as_ref() == Some(&proof)
-        || !(source == &previous || chat::is_confirmed_identity_update(source, &previous))
-    {
+    if !matches_saved_chat(&agent, previous, source, &proof) {
         return Err(retryable_unavailable(
             "The agent's exact saved Codex conversation is unavailable for reconnect",
         ));
     }
     reconcile_startup(host, &registry, agent.id).map_err(retryable_unavailable)?;
-    if has_native_owner(&previous)? {
+    if has_native_owner(previous)? {
         return Err(retryable_unavailable(
             "The agent's earlier Codex holder still owns this conversation",
         ));
     }
-    let opened = agent_execution::working_directory::for_conversation(&registry, &previous)
+    let opened = agent_execution::working_directory::for_conversation(&registry, previous)
         .map_err(retryable_unavailable)?
         .ok_or_else(|| unavailable("The agent's working directory could not be pinned"))?;
     let context = Arc::new(ExecutionContext::new(Some(opened.directory.clone())));
     let mut successor = previous.clone();
     successor.proof = Some(proof);
     let successor = HostedSession::Chat(successor);
-    let reconnect = Managed { registry, previous };
+    let reconnect = Managed {
+        registry,
+        previous: previous.clone(),
+    };
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
         .execution_startups

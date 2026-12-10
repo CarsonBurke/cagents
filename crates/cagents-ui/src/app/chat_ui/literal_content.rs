@@ -248,9 +248,7 @@ impl Content {
         expanded: bool,
     ) {
         match self {
-            Self::Search(document) if expanded => {
-                builder.markdown(&item.id, &[7], document.items())
-            }
+            Self::Search(document) if expanded => builder.markdown(&item.id, &[7], document.iter()),
             Self::Notice(notice) => {
                 let text = notice.data().body.shown(expanded);
                 if !text.is_empty() {
@@ -323,7 +321,8 @@ pub(super) fn search_view(
         settings,
         find,
     );
-    let mut rows = Vec::with_capacity(document.items().len().saturating_sub(1));
+    let results = document.iter().len().saturating_sub(1);
+    let mut rows = Vec::with_capacity(results);
     let item_id: Arc<str> = item.id.as_str().into();
     let revision = {
         use std::hash::{Hash, Hasher};
@@ -337,7 +336,7 @@ pub(super) fn search_view(
             .hash(&mut hash);
         hash.finish()
     };
-    for index in 1..document.items().len() {
+    for index in 1..=results {
         let document = document.clone();
         let cache = cached.flow_cache.clone();
         let id = item_id.clone();

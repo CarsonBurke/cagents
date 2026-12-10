@@ -24,13 +24,13 @@
 
 use std::{
     ffi::OsStr,
-    fs, io,
+    fs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
 use super::RuntimePaths;
-use crate::instance;
+use crate::{instance, process::stat::parent_of};
 
 const DAEMON_EXECUTABLE: &str = "cagentsd";
 pub(super) const MAX_ANCESTORS: usize = 1024;
@@ -163,21 +163,6 @@ pub(super) fn daemon_executable(executable: &Path) -> bool {
         let name = name.as_bytes();
         name.strip_suffix(b" (deleted)").unwrap_or(name) == DAEMON_EXECUTABLE.as_bytes()
     })
-}
-
-pub(crate) fn parent_of(process: &Path) -> io::Result<u32> {
-    let stat = fs::read(process.join("stat"))?;
-    // The command name in parentheses may itself contain spaces or parentheses.
-    let fields = stat
-        .iter()
-        .rposition(|byte| *byte == b')')
-        .map(|end| &stat[end + 1..])
-        .ok_or_else(|| io::Error::other("malformed stat"))?;
-    std::str::from_utf8(fields)
-        .ok()
-        .and_then(|fields| fields.split_ascii_whitespace().nth(1))
-        .and_then(|parent| parent.parse().ok())
-        .ok_or_else(|| io::Error::other("malformed stat"))
 }
 
 fn daemon_runtime_directories(environment: &[u8]) -> Option<Vec<PathBuf>> {

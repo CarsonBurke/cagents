@@ -963,6 +963,7 @@ class Evidence(unittest.TestCase):
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("has not been built", self.run_tool("start", "after", check=False).stderr)
         self.run_tool("build", "after", str(after))
+        (after / "changed").write_text("since")
         self.assertNotEqual(self.run_tool("build", "after", str(after), check=False,
                                           extra={"STUB_CARGO_FAILS": "1"}).returncode, 0)
         self.assertIn("has not been built", self.run_tool("start", "after", check=False).stderr)
@@ -1003,24 +1004,27 @@ class Evidence(unittest.TestCase):
     def test_a_pair_reuses_its_sentinel_copy_after_cache_eviction(self) -> None:
         checkout = self.checkout()
         prebuilt = self.main_build(checkout)
-        self.run_tool("build", "before", str(checkout), "--reuse-main")
+        self.run_tool("build", "before", str(checkout))
         shutil.rmtree(prebuilt)
-        result = self.run_tool("build", "before", str(checkout), "--reuse-main")
-        self.assertIn("reused before", result.stdout)
+        result = self.run_tool("build", "before", str(checkout))
+        self.assertIn("already built before", result.stdout)
         self.assertFalse((self.logs / "cargo").exists())
 
         (self.task / "target-before/dev-runtime/cagentsd").unlink()
-        result = self.run_tool("build", "before", str(checkout), "--reuse-main")
+        result = self.run_tool("build", "before", str(checkout))
         self.assertIn("built before", result.stdout)
         self.assertTrue((self.logs / "cargo").exists())
 
     def test_a_build_with_its_own_compiler_settings_skips_main_prebuilt(self) -> None:
         checkout = self.checkout()
         self.main_build(checkout)
-        result = self.run_tool("build", "after", str(checkout),
-                               extra={"CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL": "2"})
-        self.assertNotIn("prebuilt", result.stdout)
-        self.assertTrue((self.logs / "cargo").exists())
+        for setting in ({"CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL": "2"},
+                        {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-Cdebug-assertions"},
+                        {"GHOSTTY_VT_OPTIMIZE": "ReleaseSafe"}):
+            result = self.run_tool("build", "after", str(checkout), extra=setting)
+            self.assertNotIn("prebuilt", result.stdout, setting)
+            self.assertTrue((self.logs / "cargo").exists(), setting)
+            (self.logs / "cargo").unlink()
 
     def test_a_prebuilt_copy_that_fails_is_compiled_instead(self) -> None:
         checkout = self.checkout()
@@ -1041,6 +1045,146 @@ class Evidence(unittest.TestCase):
         (other / "edited").write_text("new")
         self.run_tool("build", "before", str(other))
         self.assertTrue((self.logs / "cargo").exists())
+
+    def test_an_unchanged_side_is_not_built_again(self) -> None:
+        checkout = self.built()
+        (self.logs / "cargo").unlink()
+        result = self.run_tool("build", "after", str(checkout))
+        self.assertIn("already built after (browserless)", result.stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+        self.run_tool("start", "after")
+        self.run_tool("stop")
+        # Anything that changes what it would build builds it again.
+        (checkout / "edited").write_text("new")
+        self.assertIn("built after", self.run_tool("build", "after", str(checkout)).stdout)
+        self.assertTrue((self.logs / "cargo").exists())
+        (self.logs / "cargo").unlink()
+        measured = {"CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL": "2"}
+        self.run_tool("build", "after", str(checkout), extra=measured)
+        self.assertTrue((self.logs / "cargo").exists())
+        (self.logs / "cargo").unlink()
+        # Built with those settings, it is current for them alone.
+        self.assertIn("already built", self.run_tool("build", "after", str(checkout), extra=measured).stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+        self.assertIn("built after", self.run_tool("build", "after", str(checkout)).stdout)
+        self.assertTrue((self.logs / "cargo").exists())
+        (self.logs / "cargo").unlink()
+        (self.task / "target-after" / "evidence-arguments").write_text("--other\n")
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((self.logs / "cargo").exists())
+
+    def shared_checkout(self, name: str = "before", *, on_main: bool = True,
+                        arguments: str | None = None) -> Path:
+        """A clean checkout of a main commit, with the arguments its own tool
+        lists, as a main commit has when the tool is run from a recent branch,
+        where a sentinel keeps main's builds."""
+        path = self.checkout(name)
+        own = f"printf '%s\\n' {shlex.quote(arguments)}" if arguments is not None \
+            else f"exec {shlex.quote(str(SCRIPT))} __build-arguments"
+        write_executable(path / "scripts" / "native-evidence", f"#!/bin/bash\n{own}\n")
+        git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "add", "."], check=True, env=self.env)
+        subprocess.run([*git, "commit", "-qm", "tool"], check=True, env=self.env)
+        if on_main:
+            subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, env=self.env)
+        self.main_builds.mkdir(parents=True, exist_ok=True)
+        (self.main_builds / ".lock").touch()
+        return path
+
+    def head(self, checkout: Path) -> str:
+        return subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"], check=True,
+                              env=self.env, capture_output=True, text=True).stdout.strip()
+
+    @property
+    def main_builds(self) -> Path:
+        return self.root / "real-home" / ".local" / "state" / "cagents-main-sentinel" / "builds"
+
+    def test_a_clean_before_build_is_kept_for_the_next_task(self) -> None:
+        checkout = self.shared_checkout()
+        result = self.run_tool("build", "before", str(checkout))
+        self.assertIn("built before", result.stdout)
+        self.assertIn("for other tasks", result.stdout)
+        kept = self.main_builds / self.head(checkout)
+        self.assertEqual((kept / "arguments").read_text(),
+                         self.run_tool("__build-arguments", cwd=checkout).stdout)
+        (self.logs / "cargo").unlink()
+        other = {"CAGENTS_EVIDENCE_TASK": str(self.root / "other-task")}
+        result = self.run_tool("build", "before", str(checkout), extra=other)
+        self.assertIn("from main's prebuilt executables", result.stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+        self.run_tool("start", "before", extra=other)
+        self.assertTrue((self.logs / "ui-ran").exists())
+        self.run_tool("stop", extra=other)
+
+    def test_only_a_clean_main_before_side_with_its_own_build_arguments_is_kept(self) -> None:
+        # The after side is the change under review.
+        self.run_tool("build", "after", str(self.shared_checkout("after")))
+        dirty = self.shared_checkout("dirty")
+        (dirty / "edited").write_text("new")
+        self.run_tool("build", "before", str(dirty))
+        # Another branch's commit, which would show its changes as main's.
+        self.run_tool("build", "before", str(self.shared_checkout("branch", on_main=False)))
+        # One its own tool builds otherwise, which the sentinel and other
+        # tasks would then never take.
+        self.run_tool("build", "before", str(self.shared_checkout("older", arguments="--other cagents")))
+        self.assertEqual([p for p in self.main_builds.glob("*") if not p.name.startswith(".")], [])
+        # A commit on main, as the caller says, is kept.
+        branch = self.root / "branch"
+        self.assertIn("for other tasks", self.run_tool("build", "before", str(branch), "--main", extra={
+            "CAGENTS_EVIDENCE_TASK": str(self.root / "other-task")}).stdout)
+
+    def test_a_build_is_kept_across_gate_and_lane_edits(self) -> None:
+        # This tool's gate builds the commit, never the commit's own, which
+        # here refuses to.
+        checkout = self.shared_checkout()
+        ran = self.root / "checkout-gate-ran"
+        for script in ("cargo-lane", "cargo-gate"):
+            write_executable(checkout / "scripts" / script, f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexit 1\n")
+        git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run([*git, "add", "scripts"], check=True, env=self.env)
+        subprocess.run([*git, "commit", "-qm", "gate"], check=True, env=self.env)
+        subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, env=self.env)
+        self.assertIn("for other tasks", self.run_tool("build", "before", str(checkout)).stdout)
+        self.assertTrue((self.main_builds / self.head(checkout)).is_dir())
+        self.assertFalse(ran.exists())
+
+    def test_without_a_sentinel_nothing_is_kept(self) -> None:
+        checkout = self.shared_checkout()
+        (self.main_builds / ".lock").unlink()
+        self.assertNotIn("for other tasks", self.run_tool("build", "before", str(checkout)).stdout)
+        self.assertEqual(list(self.main_builds.iterdir()), [])
+
+    def test_kept_builds_stay_few(self) -> None:
+        for number in range(3):
+            checkout = self.shared_checkout(f"before-{number}")
+            self.run_tool("build", "before", str(checkout), extra={
+                "CAGENTS_EVIDENCE_TASK": str(self.root / f"task-{number}"),
+                "CAGENTS_EVIDENCE_MAIN_BUILDS_KEPT": "2",
+            })
+            time.sleep(0.02)
+        kept = sorted(p.name for p in self.main_builds.glob("*") if not p.name.startswith("."))
+        self.assertEqual(len(kept), 2)
+        self.assertNotIn(self.head(self.root / "before-0"), kept)
+
+    def test_a_task_waits_for_another_tasks_build_of_the_same_commit(self) -> None:
+        checkout = self.shared_checkout()
+        flight = self.main_builds / ".building" / self.head(checkout)
+        flight.parent.mkdir(parents=True)
+        (self.main_builds / ".lock").touch()
+        with open(flight, "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            waiting = subprocess.Popen(
+                [str(SCRIPT), "build", "before", str(checkout)], env=self.env,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(waiting.kill)
+            self.wait_for(lambda: self.blocked_on(flight), "the build to wait its turn")
+            # The other task finishes and keeps its build.
+            self.main_build(checkout)
+        stdout, stderr = waiting.communicate(timeout=HANG_GUARD)
+        self.assertEqual(waiting.returncode, 0, stderr)
+        self.assertIn("waiting for another task's build", stdout)
+        self.assertIn("from main's prebuilt executables", stdout)
+        self.assertFalse((self.logs / "cargo").exists())
 
     def test_executables_built_elsewhere_are_moved_into_the_target(self) -> None:
         checkout = self.checkout()
@@ -1751,9 +1895,11 @@ class Evidence(unittest.TestCase):
         before = (self.logs / "cargo").read_text()
         with self.cargo_lock.open("a") as shared:
             fcntl.flock(shared, fcntl.LOCK_EX)
+            # Built with other compiler settings, so it has something to
+            # compile once it gets a share.
             queued = subprocess.Popen(
                 [str(SCRIPT), "build", "after", str(self.root / "after")],
-                env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                env={**self.env, "RUSTFLAGS": "-Cdebuginfo=0"}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             )
             queue = Path(f"{self.cargo_lock}.queue")
             self.wait_for(lambda: queue.exists() and not self.lock_is_free(queue), "the build to queue for a share")
@@ -3363,6 +3509,18 @@ exec(compile(code, "native-evidence copy helper", "exec"))
         self.assertTrue(self.lock_is_free(self.native_lock))
         self.assertIn("none", self.run_tool("status").stdout)
 
+    def test_a_session_left_for_a_while_ends_then(self) -> None:
+        self.built()
+        refused = self.run_tool("stop", "--after", "5", check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("no session is running", refused.stderr)
+        self.run_tool("start", "after", "--startup-timeout", "600")
+        for value in ("0", "1801", "soon"):
+            self.assertEqual(self.run_tool("stop", "--after", value, check=False).returncode, 2, value)
+        self.assertIn("ends by itself in at most 1 s", self.run_tool("stop", "--after", "1").stdout)
+        self.wait_for(lambda: self.lock_is_free(self.native_lock), 'self.lock_is_free(self.native_lock)')
+        self.assertIn("none", self.run_tool("status").stdout)
+
     def test_a_failed_app_start_reports_and_releases(self) -> None:
         self.built()
         result = self.run_tool("start", "after", check=False, extra={"STUB_APP_FAILS": "1"})
@@ -3463,6 +3621,15 @@ REMOTE_TOOL = """
         printf -- '--profile dev-runtime --bin %s\\n' cagents cagentsd cagents-ui
         exit 0
     fi
+    # The arguments and the compiler settings, which a side records.
+    record() {
+        printf -- '--profile dev-runtime --bin %s\\n' cagents cagentsd cagents-ui
+        [ -z "${RUSTFLAGS+x}" ] || printf 'env RUSTFLAGS=%q\\n' "$RUSTFLAGS"
+    }
+    if [ "$1" = __build-record ]; then
+        record
+        exit 0
+    fi
     [ "$1" = --task ] && task=$2 && shift 2
     printf '%s\\t%s\\n' "$task" "$*" >> "$STUB_LOG/remote-tool"
     env > "$STUB_LOG/remote-env"
@@ -3475,7 +3642,9 @@ REMOTE_TOOL = """
     : > "$task/.native-evidence"
     case $1 in
         start) printf '%s\\n' "$2" > "$task/side"; echo "session ready: $2" ;;
-        stop) [ ! -e "$task/stop-fails" ] || exit 1; rm -f "$task/side"; echo stopped ;;
+        stop) [ ! -e "$task/stop-fails" ] || exit 1
+              if [ "${2:-}" = --after ]; then echo "ends by itself within $3 seconds"; exit 0; fi
+              rm -f "$task/side"; echo stopped ;;
         # More than one line, written apart, as the real status is: a reader
         # that stops at the first ends it with SIGPIPE.
         status) [ ! -e "$STUB_LOG/status-holds" ] || exec /usr/bin/python3 "$STUB_LOG/hold.py"
@@ -3493,7 +3662,8 @@ REMOTE_TOOL = """
                mkdir -p "$task/target-$2"
                revision=$(git -C "$3" rev-parse HEAD)
                [ ! -f "$task/wrong-revision" ] || revision=$(cat "$task/wrong-revision")
-               printf '%s\\n' "$3" zig cargo "$revision" tree > "$task/target-$2/evidence-source"
+               printf '%s\\n' "$3" zig cargo "$revision" tree "lane browserless" > "$task/target-$2/evidence-source"
+               record > "$task/target-$2/evidence-arguments"
                if [ "${4:-}" = --executables ]; then
                    printf '%s\\n' "$5" > "$task/executables-$2"
                    cat "$5"/* > "$task/took-$2"
@@ -4038,6 +4208,8 @@ class RemoteEvidence(unittest.TestCase):
         checkout = self.checkout("after", {"src.rs": "\n"})
         self.run_tool("build", "after", str(checkout))
         first_upload = (self.remote_task / "executables-after").read_text().strip()
+        # Changed, so it is sent again rather than found already built.
+        (checkout / "src.rs").write_text("changed\n")
         (self.remote_task / "build-fails").touch()
         result = self.run_tool("build", "after", str(checkout), check=False)
         self.assertNotEqual(result.returncode, 0)
@@ -4162,6 +4334,51 @@ class RemoteEvidence(unittest.TestCase):
         first = (self.task / "sources.tsv").read_text().split()[3]
         self.run_tool("build", "after", str(checkout))
         self.assertEqual((self.task / "sources.tsv").read_text().split()[3], first)
+
+    def test_a_side_the_host_already_holds_is_neither_built_nor_sent_again(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        (checkout / "new.rs").write_text("fn new() {}\n")
+        self.run_tool("build", "after", str(checkout))
+        (self.logs / "gate").unlink()
+        result = self.run_tool("build", "after", str(checkout))
+        self.assertIn("already built", result.stdout)
+        self.assertFalse((self.logs / "gate").exists())
+        # The host still checks its build, and records the source here.
+        builds = [call for call in self.tool_calls() if call.startswith("build after")]
+        self.assertEqual(builds[-1], "build after " + str(
+            self.remote_repository / ".worktrees" / "cev-mytask-after"))
+        # An edit is built and sent.
+        (checkout / "new.rs").write_text("fn newer() {}\n")
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((self.logs / "gate").exists())
+        (self.logs / "gate").unlink()
+        # So is a build the host made with other arguments.
+        self.run_tool("build", "after", str(checkout))
+        self.assertFalse((self.logs / "gate").exists())
+        (self.remote_task / "target-after" / "evidence-arguments").write_text("--other\n")
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((self.logs / "gate").exists())
+        (self.logs / "gate").unlink()
+        # And one made with other compiler settings, either way.
+        measured = {"RUSTFLAGS": "-Copt-level=1"}
+        self.run_tool("build", "after", str(checkout), extra=measured)
+        self.assertTrue((self.logs / "gate").exists())
+        (self.logs / "gate").unlink()
+        self.assertIn("already built", self.run_tool("build", "after", str(checkout), extra=measured).stdout)
+        self.assertFalse((self.logs / "gate").exists())
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((self.logs / "gate").exists())
+
+    def test_a_before_side_on_main_is_built_for_every_task(self) -> None:
+        on_main = self.checkout("before", {"src.rs": "\n"})
+        subprocess.run(["git", "-C", str(on_main), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                       check=True, env=self.env)
+        self.run_tool("build", "before", str(on_main))
+        self.assertIn("--main", self.tool_calls()[-1])
+        # A change under review is not main's.
+        (on_main / "new.rs").write_text("fn new() {}\n")
+        self.run_tool("build", "before", str(on_main))
+        self.assertNotIn("--main", self.tool_calls()[-1])
 
     def test_a_legacy_session_running_from_the_tool_checkout_is_not_changed_under_it(self) -> None:
         self.run_tool("build", "after", str(self.tool), "--integrated")
@@ -4382,7 +4599,8 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(first.returncode, 23, first.stderr)
         self.assertIn(f"before pinned to {selected}", first.stdout)
         sources = self.task / "sources.tsv"
-        self.assertIn(f"before\t{checkout}\t{requested}\t{selected}", sources.read_text())
+        # The steps failed on the after side, so the before side never built.
+        self.assertNotIn("before\t", sources.read_text())
         self.assertIn(f"after\t{checkout}\t{after}\t{after}", sources.read_text())
 
         self.git(checkout, "branch", "-f", "baseline", safe)
@@ -4390,6 +4608,7 @@ class RemoteEvidence(unittest.TestCase):
         steps.write_text("evidence shot home\n")
         retried = self.run_tool(*args, cwd=checkout)
         self.assertIn(f"before pinned to {selected} (retry", retried.stdout)
+        self.assertIn(f"before\t{checkout}\t{requested}\t{selected}", sources.read_text())
 
         after = commit("other", "new patch path")
         reconsidered = self.run_tool(*args, cwd=checkout)
@@ -4541,15 +4760,85 @@ class RemoteEvidence(unittest.TestCase):
 
     def test_a_failing_step_still_stops_its_session(self) -> None:
         before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
         steps = self.root / "steps.sh"
         steps.write_text("evidence shot first\nfalse\nevidence shot never\n")
-        result = self.run_tool("pair", "--before", str(before), "--after", str(before),
+        result = self.run_tool("pair", "--before", str(before), "--after", str(after),
                                "--steps", str(steps), check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("steps failed on the before side", result.stderr)
-        self.assertTrue((self.task / "shots" / "before-first.webp").exists())
-        self.assertFalse((self.task / "shots" / "before-never.webp").exists())
+        self.assertIn("steps failed on the after side", result.stderr)
+        self.assertTrue((self.task / "shots" / "after-first.webp").exists())
+        self.assertFalse((self.task / "shots" / "after-never.webp").exists())
         self.assertEqual(self.tool_calls()[-1], "stop")
+        # The after side runs first, so steps that fail there cost neither a
+        # build nor a session of the before side.
+        self.assertIn("the before side was not built or run", result.stderr)
+        self.assertFalse(any(call.startswith(("build before", "start before")) for call in self.tool_calls()))
+
+    def test_a_pair_that_keeps_state_runs_the_before_side_first(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
+        steps = self.root / "steps.sh"
+        steps.write_text("evidence shot first\n")
+        self.run_tool("pair", "--before", str(before), "--after", str(after),
+                      "--steps", str(steps), "--keep-state")
+        starts = [call for call in self.tool_calls() if call.startswith("start ")]
+        self.assertEqual(starts, ["start before --keep-state", "start after --keep-state"])
+
+    def test_a_steps_file_that_does_not_parse_is_refused_before_anything_is_built(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        steps = self.root / "steps.sh"
+        steps.write_text('evidence shot first\nif [ "$SIDE" = after ]; then\n  evidence shot other\n')
+        result = self.run_tool("pair", "--before", str(before), "--after", str(before),
+                               "--steps", str(steps), check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("does not parse, so nothing was built or run", result.stderr)
+        self.assertIn("syntax error", result.stderr)
+        self.assertFalse((self.logs / "remote-tool").exists())
+
+    def test_a_pair_can_leave_its_failed_session_open_until_the_next_pair(self) -> None:
+        before = self.checkout("before", {"src.rs": "old\n"})
+        after = self.checkout("after", {"src.rs": "new\n"})
+        steps = self.root / "steps.sh"
+        steps.write_text("evidence shot first\nfalse\n")
+        arguments = ("pair", "--before", str(before), "--after", str(after), "--steps", str(steps))
+        result = self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("the after session stays open as the steps left it, for at most 300 seconds", result.stderr)
+        self.assertIn("drive observe", result.stderr)
+        calls = self.tool_calls()
+        self.assertEqual(calls[-1], "stop --after 300")
+        self.assertIn("session: after", self.run_tool("status").stdout)
+        # The next pair ends it before building, and then runs as usual.
+        steps.write_text("evidence shot home\n")
+        self.assertIn("shots in", self.run_tool(*arguments).stdout)
+        calls = self.tool_calls()[len(calls) + 1:]
+        self.assertLess(calls.index("stop"), calls.index("start after"))
+        self.assertTrue((self.task / "shots" / "before-home.webp").exists())
+        # A pair that keeps nothing still stops its failed session.
+        steps.write_text("false\n")
+        self.run_tool(*arguments, check=False)
+        self.assertEqual(self.tool_calls()[-1], "stop")
+        # Nor is a session said to stay that couldn't be kept.
+        (self.remote_task / "stop-fails").touch()
+        result = self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
+        self.assertNotIn("stays open", result.stderr)
+        (self.remote_task / "stop-fails").unlink()
+        # A session started by hand is not ended by a build.
+        self.run_tool("stop")
+        steps.write_text("false\n")
+        self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
+        self.run_tool("stop")
+        self.run_tool("start", "after")
+        self.run_tool("build", "before", str(before))
+        self.assertIn("session: after", self.run_tool("status").stdout)
+
+    def test_a_pair_keeps_a_failed_session_for_a_bounded_time(self) -> None:
+        for value in ("0", "1801", "soon"):
+            result = self.run_tool("pair", "--keep-on-failure", value, check=False)
+            self.assertEqual(result.returncode, 2, value)
+            self.assertIn("--keep-on-failure takes 1 to 1800 seconds", result.stderr)
+        self.assertFalse((self.logs / "ssh").exists())
 
     def test_a_lost_connection_still_stops_the_session(self) -> None:
         before = self.checkout("before", {"src.rs": "old\n"})
@@ -4564,6 +4853,101 @@ class RemoteEvidence(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.tool_calls()[-1], "stop")
         self.assertNotIn("shot never", self.tool_calls())
+
+    def held_pair(self, steps_text: str = "") -> tuple[subprocess.Popen, Path, list[str]]:
+        """A pair whose first side's steps wait for a release file."""
+        before = self.checkout("before", {"src.rs": "old\n"})
+        release = self.root / "release"
+        steps = self.root / "steps.sh"
+        steps.write_text(f"evidence shot first\nwhile [ ! -e {release} ]; do sleep 0.05; done\n{steps_text}")
+        arguments = ["pair", "--before", str(before), "--after", str(before), "--steps", str(steps)]
+        follower = subprocess.Popen(
+            [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True)
+        self.addCleanup(follower.communicate)
+        self.addCleanup(lambda: follower.poll() is not None or follower.kill())
+        self.addCleanup(release.touch)
+        self.wait_for_call("shot first")
+        return follower, release, arguments
+
+    def wait_for_call(self, call: str) -> None:
+        deadline = time.monotonic() + HANG_GUARD
+        while not ((self.logs / "remote-tool").exists() and call in self.tool_calls()):
+            self.assertLess(time.monotonic(), deadline, f"no {call}")
+            time.sleep(0.05)
+
+    def test_a_pair_outlives_the_command_that_started_it(self) -> None:
+        follower, release, arguments = self.held_pair()
+        # As a tool's timeout ends a command and everything it started.
+        os.killpg(follower.pid, signal.SIGKILL)
+        follower.wait(timeout=HANG_GUARD)
+        waiting = self.run_tool("wait", "--timeout", "1", check=False)
+        self.assertEqual(waiting.returncode, 75, waiting.stderr)
+        self.assertIn("still running", waiting.stderr)
+        # Both sides run the steps it was given, though the file changes.
+        Path(arguments[-1]).write_text("evidence shot changed\n")
+        # A wait that outlasts the pair ends with it, leaving nothing behind
+        # that holds its output open.
+        started = time.monotonic()
+        waiting = subprocess.Popen(
+            [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), "wait", "--timeout", "120"],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: waiting.poll() is not None or waiting.kill())
+        release.touch()
+        result, _ = waiting.communicate(timeout=HANG_GUARD)
+        self.assertEqual(waiting.returncode, 0)
+        self.assertLess(time.monotonic() - started, 60)
+        self.assertIn("shots in", result)
+        self.assertTrue((self.task / "shots" / "after-first.webp").exists())
+        self.assertNotIn("shot changed", self.tool_calls())
+        self.assertEqual(self.tool_calls()[-1], "stop")
+        # Its output and status stay for a later wait, which finds its
+        # process gone without saying so.
+        again = self.run_tool("wait")
+        self.assertIn("shots in", again.stdout)
+        self.assertNotIn("No such file", again.stderr)
+
+    def test_the_same_pair_asked_again_follows_the_running_one(self) -> None:
+        follower, release, arguments = self.held_pair()
+        other = self.root / "other-steps.sh"
+        other.write_text("evidence shot other\n")
+        refused = self.run_tool(*arguments[:-1], str(other), check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("another pair is running", refused.stderr)
+        # As is the same pair of sources changed since.
+        source = self.root / "before" / "src.rs"
+        source.write_text("new\n")
+        refused = self.run_tool(*arguments, check=False)
+        self.assertIn("another pair is running", refused.stderr)
+        source.write_text("old\n")
+        again = subprocess.Popen(
+            [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
+            env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: again.poll() is not None or again.kill())
+        self.addCleanup(again.communicate)
+        release.touch()
+        stdout, stderr = again.communicate(timeout=HANG_GUARD)
+        self.assertEqual(again.returncode, 0, stderr)
+        self.assertIn("following the pair already running", stderr)
+        self.assertIn("shots in", stdout)
+        follower.communicate(timeout=HANG_GUARD)
+        self.assertEqual(follower.returncode, 0)
+        # One pair ran: each side started once.
+        self.assertEqual(self.tool_calls().count("start before"), 1)
+
+    def test_cancel_ends_a_running_pair(self) -> None:
+        # Its connections end as a cancelled command's do; how the host then
+        # stops the session is test_a_lost_connection_ends_what_it_started_on_the_host's.
+        follower, release, _ = self.held_pair("evidence shot never\n")
+        self.assertIn("cancelled the pair", self.run_tool("cancel").stdout)
+        _, stderr = follower.communicate(timeout=HANG_GUARD)
+        self.assertNotEqual(follower.returncode, 0)
+        self.assertIn("the pair was cancelled", stderr)
+        release.touch()
+        time.sleep(1)
+        self.assertNotIn("shot never", self.tool_calls())
+        self.assertIn("no pair is running", self.run_tool("cancel").stdout)
 
     def test_an_unknown_host_fails_plainly(self) -> None:
         result = self.run_tool("status", check=False, extra={"CAGENTS_EVIDENCE_REMOTE": "elsewhere"},

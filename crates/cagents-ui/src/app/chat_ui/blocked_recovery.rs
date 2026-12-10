@@ -703,8 +703,18 @@ impl Cagents {
         self.retry_card_as(card, Some(intent))
     }
 
+    pub(in crate::app) fn fresh_conversation_waits_for_registry(&self, card: CardId) -> bool {
+        // Before the first snapshot, a scoped pane may already belong to
+        // a shared view. Wait to learn that before retiring its conversation.
+        self.shared_registry_connecting() && !self.pane_is_private(card)
+    }
+
     pub(super) fn begin_fresh_conversation(&mut self, card: CardId) -> Task<Message> {
         if self.workspace_holds_chat_start(card) || !self.chat_offers_fresh_conversation(card) {
+            return Task::none();
+        }
+        if self.fresh_conversation_waits_for_registry(card) {
+            self.say_in_chat(card, WORKSPACE_HOLDS_START);
             return Task::none();
         }
         // The draft Fresh keeps must be complete: its button is disabled
@@ -958,11 +968,8 @@ impl Cagents {
                 .views
                 .iter()
                 .any(|view| view.panes.iter().any(|pane| pane.id == target.card));
-        if !shared && self.pane_is_private(target.card) {
-            return self.record_local_fresh_draft(target.card, source, requested, replacement);
-        }
         if !shared {
-            return self.show_fresh_draft(target.card, replacement);
+            return self.record_local_fresh_draft(target.card, source, requested, replacement);
         }
 
         // Keep the stopped pane and unsent composer until the daemon accepts

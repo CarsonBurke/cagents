@@ -5133,6 +5133,66 @@ fn an_unread_count_is_one_badge_beside_any_more_urgent_mark() {
     }
 }
 
+/// A channel whose idle chat the provider will run again by itself says so
+/// in its tooltip and accessible name, and shows the muted loop mark in
+/// place of its chat count (#7368); any attention state outranks the mark.
+#[test]
+fn a_scheduled_channel_shows_its_loop_mark_below_attention() {
+    let scheduled = "Every 10 minutes · next 3:40 PM";
+    let row = |unread: usize| {
+        let mut channel = SidebarChannel::new(
+            ChannelId::new(),
+            "Watch CI".into(),
+            false,
+            None,
+            unread > 0,
+            3,
+            true,
+            0,
+        )
+        .with_scheduled(Some(scheduled.into()));
+        channel.attention.unread = unread;
+        channel
+    };
+    let quiet = row(0);
+    assert_eq!(
+        quiet.tooltip_for_test(),
+        format!("Watch CI · 3 chats\nScheduled: {scheduled}")
+    );
+    assert!(
+        quiet
+            .accessible_name_for_test()
+            .ends_with(&format!(", Scheduled: {scheduled}")),
+        "{}",
+        quiet.accessible_name_for_test()
+    );
+    let status = channel_status(quiet.attention, quiet.chats, Some(scheduled))
+        .expect("a scheduled channel shows its mark");
+    assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
+    assert!(
+        channel_row_layout(&quiet, 280.0, false).badge().is_none(),
+        "the loop mark takes the count's place"
+    );
+    let news = row(120);
+    let layout = channel_row_layout(&news, 280.0, false);
+    let (count, _) = layout.badge().expect("unread news outranks the loop mark");
+    assert_eq!(count, "99+");
+    assert!(
+        !SidebarChannel::new(
+            ChannelId::new(),
+            "Watch CI".into(),
+            false,
+            None,
+            false,
+            3,
+            true,
+            0,
+        )
+        .tooltip_for_test()
+        .contains("Scheduled")
+    );
+}
+
 /// A status wider than its slot widens the slot towards the title rather
 /// than drawing over it, and stays under the delete control's fill.
 #[test]
@@ -5149,7 +5209,7 @@ fn a_wide_channel_status_gives_way_to_its_title_and_hides_under_delete() {
     );
     channel.attention.unread = 120;
     let cover = quick_delete_width(
-        channel_status(channel.attention, channel.chats)
+        channel_status(channel.attention, channel.chats, None)
             .expect("the channel has news")
             .width_bound,
     );
@@ -6844,7 +6904,7 @@ fn project_drag_does_not_activate_the_pressed_header() {
     }));
     let mut element = RowInteraction::projects(
         content.into(),
-        vec![project_id(1), project_id(2)],
+        vec![Some(project_id(1)), Some(project_id(2))],
         true,
         row_interaction::StickyViewport::default(),
     );
@@ -7705,7 +7765,7 @@ fn nested_member_drag_translates_accessibility_bounds_once_when_scrolled() {
     );
     let mut element = RowInteraction::projects(
         widget::column::with_children(vec![members]).into(),
-        vec![project_id(9)],
+        vec![Some(project_id(9))],
         true,
         row_interaction::StickyViewport::default(),
     );
@@ -7974,7 +8034,7 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
     });
     let mut element = RowInteraction::projects(
         widget::column::with_children(groups).into(),
-        vec![project_id(1), project_id(2)],
+        vec![Some(project_id(1)), Some(project_id(2))],
         true,
         sticky,
     );
@@ -8234,6 +8294,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                     data_state: data_state.clone(),
                     projects: projects.into(),
                     unavailable_projects: Revisioned::default(),
+                    project_ranks: Revisioned::default(),
                     source_control: None,
                     external_editors: Vec::new(),
                     file_management: false,
@@ -12048,7 +12109,7 @@ fn folder_projects_remain_selectable_without_git_actions_in_both_sidebar_modes()
 }
 
 #[test]
-fn an_unreadable_project_keeps_its_row_and_offers_only_a_reload() {
+fn an_unreadable_project_keeps_its_row_and_offers_try_again_and_remove() {
     let renderer = headless_renderer();
     let mut entry = project();
     entry.channels.push(SidebarChannel::new(
@@ -12063,6 +12124,11 @@ fn an_unreadable_project_keeps_its_row_and_offers_only_a_reload() {
     ));
     entry.unreachable = Some("fatal: not a git repository".into());
     let reload = project_heading_action(&entry).unwrap();
+    let remove = SidebarAction::ProjectCommand {
+        project_id: entry.id,
+        worktree_id: None,
+        command: ProjectCommand::Remove,
+    };
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let state = SidebarState::default();
     for compact in [false, true] {
@@ -12071,25 +12137,37 @@ fn an_unreadable_project_keeps_its_row_and_offers_only_a_reload() {
             actions.contains(&reload),
             "compact {compact}: the row cannot be read again: {actions:?}"
         );
+        // The rail has no room for Remove beside the chip; its context menu
+        // offers it there.
+        assert_eq!(
+            actions.contains(&remove),
+            !compact,
+            "compact {compact}: {actions:?}"
+        );
         assert!(
-            actions.iter().all(|action| *action == reload),
-            "compact {compact}: an unreadable project offered more than a reload: {actions:?}"
+            actions
+                .iter()
+                .all(|action| *action == reload || *action == remove),
+            "compact {compact}: an unreadable project offered more than its recovery: {actions:?}"
         );
         assert!(
             frame_enter_presses(&renderer, body(&model, &state, compact, true)).is_empty(),
-            "compact {compact}: the reload stays withheld while a modal is up"
+            "compact {compact}: the recovery stays withheld while a modal is up"
         );
         let names = accessible_names(&renderer, body(&model, &state, compact, false));
         assert!(
             names.iter().any(|name| name
-                == "Couldn’t read project Cagents: fatal: not a git repository. Try again"),
+                == "Couldn’t read project Cagents. Fatal: not a git repository. Try again"),
             "compact {compact}: no accessible name reports the failure: {names:?}"
         );
     }
 }
 
+/// A shared project this computer has not read yet is drawn as an
+/// unreadable project is (#6523): the same name, reason, Try again and
+/// Remove, rather than a dim row with no way out of it.
 #[test]
-fn an_unavailable_shared_project_explains_the_failure_in_both_sidebar_modes() {
+fn an_unavailable_shared_project_recovers_as_an_unreadable_project_does() {
     let renderer = headless_renderer();
     let mut model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
     let state = SidebarState::default();
@@ -12098,13 +12176,30 @@ fn an_unavailable_shared_project_explains_the_failure_in_both_sidebar_modes() {
     model.unavailable_projects.push(UnavailableProject {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
-        reason: "Checkout not found at /mnt/tools".into(),
+        reason: "No checkout found at /mnt/tools".into(),
+        reloading: false,
     });
     assert_ne!(cache.generation(&model, &state), empty);
+    let retry = SidebarAction::RetryUnavailableProject("/mnt/tools".into());
+    let remove = SidebarAction::RemoveUnavailableProject("/mnt/tools".into());
     for compact in [false, true] {
         let names = accessible_names(&renderer, body(&model, &state, compact, false));
-        assert!(names.iter().any(|name| name == "Shared tools is unavailable. Checkout not found at /mnt/tools"));
-        assert!(frame_enter_presses(&renderer, body(&model, &state, compact, false)).is_empty());
+        assert!(
+            names.iter().any(|name| name
+                == "Couldn’t read project Shared tools. No checkout found at /mnt/tools. Try again"),
+            "compact {compact}: {names:?}"
+        );
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(actions.contains(&retry), "compact {compact}: {actions:?}");
+        assert_eq!(
+            actions.contains(&remove),
+            !compact,
+            "compact {compact}: {actions:?}"
+        );
+        assert!(
+            frame_enter_presses(&renderer, body(&model, &state, compact, true)).is_empty(),
+            "compact {compact}: the recovery stays withheld while a modal is up"
+        );
         let searching = SidebarState {
             controls_expanded: true,
             query: "unrelated".into(),
@@ -12113,6 +12208,198 @@ fn an_unavailable_shared_project_explains_the_failure_in_both_sidebar_modes() {
         let names = accessible_names(&renderer, body(&model, &searching, compact, false));
         assert!(!names.iter().any(|name| name.contains("Shared tools")));
     }
+
+    model.unavailable_projects[0].reloading = true;
+    for compact in [false, true] {
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
+        assert!(!actions.contains(&retry), "compact {compact}: {actions:?}");
+        let names = accessible_names(&renderer, body(&model, &state, compact, false));
+        assert!(
+            names.iter().any(|name| name.ends_with("Trying again")),
+            "compact {compact}: {names:?}"
+        );
+    }
+}
+
+/// Both kinds of unavailable row start their reason where the project's
+/// name starts, rather than at the sidebar's edge (#6523).
+#[test]
+fn an_unavailable_rows_reason_is_aligned_with_its_name() {
+    let mut unreadable = project();
+    unreadable.unreachable = Some("No folder found at /work/cagents".into());
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![unreadable]);
+    model.unavailable_projects.push(UnavailableProject {
+        name: "Shared tools".into(),
+        repository: "/mnt/tools".into(),
+        reason: "No checkout found at /mnt/tools".into(),
+        reloading: false,
+    });
+    let texts = drawn_texts(
+        project_list(&model, &SidebarState::default(), false, false),
+        320.0,
+    );
+    let left = |label: &str| {
+        texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("{label} is not drawn: {texts:?}"))
+            .1
+            .x
+    };
+    for (name, reason) in [
+        (
+            "Cagents",
+            "Couldn’t read this project. No folder found at /work/cagents.",
+        ),
+        (
+            "Shared tools",
+            "Couldn’t read this project. No checkout found at /mnt/tools.",
+        ),
+    ] {
+        assert!(
+            (left(name) - left(reason)).abs() < 0.5,
+            "{name} starts at {}, its reason at {}",
+            left(name),
+            left(reason)
+        );
+        assert!(
+            (left(name) - left("Try again")).abs() < design::list::TEXT_INDENT,
+            "{name}'s actions are not under it: {texts:?}"
+        );
+    }
+}
+
+/// An unavailable project is drawn where its project will sort once it
+/// loads, in the shared order and otherwise by path, so it does not jump
+/// when it recovers (#6523).
+#[test]
+fn an_unavailable_project_stands_where_it_will_sort_once_it_loads() {
+    let listed = |id: u128, name: &str| {
+        SidebarProject::new(
+            ProjectId::from_uuid(Uuid::from_u128(id)),
+            RepositoryId(Uuid::from_u128(id)),
+            name.into(),
+            PathBuf::from(format!("/work/{name}")),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let mut model = SidebarModel::ready(
+        SidebarMode::Expanded,
+        vec![listed(1, "api"), listed(2, "web")],
+    );
+    model.unavailable_projects.push(UnavailableProject {
+        name: "docs".into(),
+        repository: "/work/docs".into(),
+        reason: "No folder found at /work/docs".into(),
+        reloading: false,
+    });
+    // Each project's row, top to bottom, by the label it draws: its name, or
+    // in the rail its initials.
+    let order = |model: &SidebarModel, compact: bool| {
+        let texts = drawn_texts(
+            project_list(model, &SidebarState::default(), compact, false),
+            if compact { COMPACT_WIDTH } else { 320.0 },
+        );
+        let mut rows = ["api", "docs", "web"]
+            .into_iter()
+            .map(|project| {
+                let label = if compact {
+                    project_identity(project).0
+                } else {
+                    project.to_owned()
+                };
+                let (_, bounds) = texts
+                    .iter()
+                    .find(|(text, _)| *text == label)
+                    .unwrap_or_else(|| panic!("{label} is not drawn: {texts:?}"));
+                (bounds.y, project)
+            })
+            .collect::<Vec<_>>();
+        rows.sort_by(|left, right| left.0.total_cmp(&right.0));
+        rows.into_iter()
+            .map(|(_, project)| project)
+            .collect::<Vec<_>>()
+    };
+    for compact in [false, true] {
+        // Nobody arranged the projects: by path.
+        assert_eq!(order(&model, compact), ["api", "docs", "web"]);
+    }
+    let ranks = [("/work/web", 0), ("/work/docs", 1), ("/work/api", 2)]
+        .into_iter()
+        .map(|(path, rank)| (Path::new(path), rank))
+        .collect();
+    assert!(model.apply_shared_project_order(&ranks));
+    for compact in [false, true] {
+        assert_eq!(order(&model, compact), ["web", "docs", "api"]);
+    }
+    // An unranked project follows every ranked one, as it will once listed.
+    let ranks = [("/work/web", 0), ("/work/api", 1)]
+        .into_iter()
+        .map(|(path, rank)| (Path::new(path), rank))
+        .collect();
+    model.apply_shared_project_order(&ranks);
+    assert_eq!(order(&model, false), ["web", "api", "docs"]);
+    // This window's own order ranks the projects it holds.
+    model.apply_project_order(&[
+        ProjectId::from_uuid(Uuid::from_u128(2)),
+        ProjectId::from_uuid(Uuid::from_u128(1)),
+    ]);
+    assert_eq!(order(&model, false), ["web", "api", "docs"]);
+    model.apply_project_order(&[]);
+    assert_eq!(order(&model, false), ["api", "docs", "web"]);
+    // A first reorder arranges the order drawn, so the unavailable project
+    // keeps its place in it.
+    assert_eq!(
+        model.listed_repositories(),
+        ["/work/api", "/work/docs", "/work/web"].map(PathBuf::from)
+    );
+    // Search results follow their score, with unavailable matches after them.
+    let state = SidebarState {
+        query: "/work/".into(),
+        ..SidebarState::default()
+    };
+    let texts = drawn_texts(project_list(&model, &state, false, false), 320.0);
+    let y = |label: &str| {
+        texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("{label} is not drawn: {texts:?}"))
+            .1
+            .y
+    };
+    assert!(y("docs") > y("api") && y("docs") > y("web"), "{texts:?}");
+}
+
+/// The navigation cache sees a new order even when no listed project moves,
+/// since an unavailable project's place can change alone.
+#[test]
+fn a_new_order_that_moves_only_an_unavailable_project_redraws_the_list() {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    model.unavailable_projects.push(UnavailableProject {
+        name: "docs".into(),
+        repository: "/work/docs".into(),
+        reason: "No folder found at /work/docs".into(),
+        reloading: false,
+    });
+    let state = SidebarState::default();
+    let cache = NavigationCache::default();
+    let repository = model.projects[0].repository.clone();
+    let first = [(repository.as_path(), 0)].into_iter().collect();
+    model.apply_shared_project_order(&first);
+    let before = cache.generation(&model, &state);
+    assert_eq!(cache.generation(&model, &state), before);
+    model.apply_shared_project_order(&first);
+    assert_eq!(
+        cache.generation(&model, &state),
+        before,
+        "an unchanged order"
+    );
+    let docs_first = [(Path::new("/work/docs"), 0), (repository.as_path(), 1)]
+        .into_iter()
+        .collect();
+    assert!(!model.apply_shared_project_order(&docs_first));
+    assert_ne!(cache.generation(&model, &state), before);
 }
 
 #[test]
@@ -12124,14 +12411,22 @@ fn a_read_already_in_flight_withholds_the_retry_and_says_so() {
     let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
     let state = SidebarState::default();
     for compact in [false, true] {
+        // Remove stays: a read in flight is no reason to keep the project.
+        let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
         assert!(
-            frame_enter_presses(&renderer, body(&model, &state, compact, false)).is_empty(),
-            "compact {compact}: a retry was offered while a read was already running"
+            actions.iter().all(|action| matches!(
+                action,
+                SidebarAction::ProjectCommand {
+                    command: ProjectCommand::Remove,
+                    ..
+                }
+            )),
+            "compact {compact}: a retry was offered while a read was already running: {actions:?}"
         );
         let names = accessible_names(&renderer, body(&model, &state, compact, false));
         assert!(
             names.iter().any(|name| name
-                == "Couldn’t read project Cagents: fatal: not a git repository. Trying again"),
+                == "Couldn’t read project Cagents. Fatal: not a git repository. Trying again"),
             "compact {compact}: nothing reports that the read is running: {names:?}"
         );
     }

@@ -15,6 +15,7 @@ use crate::work::{
     Check, ConversationPullRequest, ConversationPullRequests, ConversationWorktree,
     TranscriptCoverage,
 };
+use cagents_ui_transcript::chat_ui::pull_request_links::conversation_read_at;
 use cagents_work_client as work_client;
 use cosmic::iced::futures::SinkExt;
 
@@ -182,6 +183,9 @@ pub struct State {
     /// How many rows the Work section lists, counted once per list rather
     /// than on every frame that shows it.
     work_count: usize,
+    /// The moment its pull requests' states were last held to, by the rule
+    /// the chat's links follow (see [`State::hold_pull_requests`]).
+    held_at: u64,
 }
 
 /// What one Work row is known by: its pull request, its worktree, or both
@@ -310,6 +314,25 @@ impl State {
         self.list = Some(shown);
         self.work_count = self.count_work();
         changed.then_some(self.conversation).flatten()
+    }
+
+    /// Holds the listed pull requests' states to what their last reads still
+    /// vouch for at `now`, as the chat's links to them do, and returns when
+    /// time alone next changes that.
+    pub(super) fn hold_pull_requests(&mut self, now: u64) -> Option<u64> {
+        self.held_at = now;
+        self.list.as_deref().and_then(|list| {
+            list.pull_requests
+                .iter()
+                .filter_map(|row| {
+                    let state = crate::sidebar::WorktreePullRequestState::from_work(
+                        row.pull_request.as_ref()?,
+                    );
+                    Some(state.holds_until(conversation_read_at(row)))
+                })
+                .filter(|&until| until > now && until != u64::MAX)
+                .min()
+        })
     }
 
     /// The inspected conversation's latest list, with its revision.
@@ -800,6 +823,7 @@ pub(super) fn view<'a>(
             work_row(
                 card,
                 list,
+                state.held_at,
                 *item,
                 chosen && shown_open,
                 details,
@@ -883,10 +907,12 @@ fn uncommitted_count(worktree: &ConversationWorktree) -> Option<String> {
 }
 
 /// What a pull request's number says on hover: its size, and how old its
-/// state is while GitHub cannot be reached to refresh it.
+/// state is while GitHub cannot be reached to refresh it. Once the state has
+/// `lapsed`, the words for that say when it was confirmed instead.
 fn pull_request_detail(
     list: Option<&ConversationPullRequests>,
     row: &ConversationPullRequest,
+    lapsed: bool,
 ) -> Vec<String> {
     let mut detail = Vec::with_capacity(2);
     if let Some(diff) = row.diff {
@@ -896,7 +922,8 @@ fn pull_request_detail(
             detail.push(format!("{lines} lines in the pull request"));
         }
     }
-    if let Some(list) = list
+    if !lapsed
+        && let Some(list) = list
         && list.forge_error.is_some()
         && let Some(at) = row.observed_at_unix_ms
         && list.generated_at_unix_ms.saturating_sub(at) > STALE_AFTER_MS
@@ -942,6 +969,7 @@ fn head_marks(
 fn pull_request_marks<'a>(
     row: &ConversationPullRequest,
     worktree: Option<&ConversationWorktree>,
+    confirmed: bool,
 ) -> Vec<(Element<'a, Action>, String)> {
     let mut marks = Vec::with_capacity(4);
     for mark in head_marks(row, worktree) {
@@ -950,11 +978,9 @@ fn pull_request_marks<'a>(
             mark.label().to_owned(),
         ));
     }
-    let Some(pull_request) = row
-        .pull_request
-        .as_ref()
-        .filter(|pull_request| pull_request.state == crate::work::PullRequestState::Open)
-    else {
+    let Some(pull_request) = row.pull_request.as_ref().filter(|pull_request| {
+        confirmed && pull_request.state == crate::work::PullRequestState::Open
+    }) else {
         return marks;
     };
     if let Some(checks) =
@@ -1040,6 +1066,7 @@ impl RowParts<'_> {
 
 fn row_parts<'a>(
     list: Option<&ConversationPullRequests>,
+    now: u64,
     work: Work<'_>,
     openable: &dyn Fn(&Path) -> bool,
 ) -> RowParts<'a> {
@@ -1056,10 +1083,14 @@ fn row_parts<'a>(
     let unlisted = |path: &Path| (!openable(path)).then_some("not in Projects");
     match work {
         Work::PullRequest { row, worktree } => {
-            let state = row
+            let last_state = row
                 .pull_request
                 .as_ref()
                 .map(crate::sidebar::WorktreePullRequestState::from_work);
+            // A state no recent read confirms is not shown as current, as
+            // the chat's link to the pull request no longer shows it.
+            let holds = crate::ui_controls::Holds::at(now, conversation_read_at(row));
+            let state = holds.shown(last_state);
             let number = number_label(list, row);
             // Not yet known, a pull request is named by its number, which
             // the faint text would only repeat. A finished one says so in
@@ -1067,15 +1098,20 @@ fn row_parts<'a>(
             let (name, faint) = match &row.pull_request {
                 Some(pull_request) => (
                     pull_request.title.clone(),
-                    Some(match finished_state(row) {
-                        Some(finished) => format!("{number} {}", finished.label()),
-                        None => number.clone(),
-                    }),
+                    Some(
+                        match finished_state(row).filter(|state| holds.shows(*state)) {
+                            Some(finished) => format!("{number} {}", finished.label()),
+                            None => number.clone(),
+                        },
+                    ),
                 ),
                 None => (number.clone(), None),
             };
             let spoken = match state {
                 Some(state) => format!("{name}, {}, {number}", state.label().to_lowercase()),
+                None if last_state.is_some() => {
+                    format!("{name}, {}, {number}", holds.lapsed_words(last_state))
+                }
                 None => format!("{name}, state unknown"),
             };
             // The branch and folder are said on hover of the name, and the
@@ -1088,7 +1124,11 @@ fn row_parts<'a>(
                 Some(branch) => format!("Branch {branch}\n{}", folder(&worktree.path)),
                 None => folder(&worktree.path),
             });
-            let mut number_detail = pull_request_detail(list, row);
+            let lapsed = state.is_none() && last_state.is_some();
+            let mut number_detail = pull_request_detail(list, row, lapsed);
+            if lapsed {
+                number_detail.push(holds.lapsed_words(last_state));
+            }
             number_detail.splice(
                 0..0,
                 head_marks(row, worktree)
@@ -1111,7 +1151,7 @@ fn row_parts<'a>(
                 number_detail,
                 faint_tip,
                 label_tip,
-                marks: pull_request_marks(row, worktree),
+                marks: pull_request_marks(row, worktree, state.is_some()),
                 uncommitted: worktree.and_then(uncommitted),
                 uncommitted_mark: true,
                 unlisted: worktree.and_then(|worktree| unlisted(&worktree.path)),
@@ -1164,6 +1204,7 @@ fn row_parts<'a>(
 fn work_row<'a>(
     card: CardId,
     list: Option<&ConversationPullRequests>,
+    now: u64,
     work: Work<'_>,
     marked: bool,
     details: bool,
@@ -1171,7 +1212,7 @@ fn work_row<'a>(
     review: bool,
     candidate: Option<CandidateLink>,
 ) -> Element<'a, Action> {
-    let mut parts = row_parts(list, work, openable);
+    let mut parts = row_parts(list, now, work, openable);
     // A candidate filed from the row's worktree is marked at rest and
     // opened from the row's hover actions or its menu.
     if let Some(candidate) = &candidate {
@@ -1651,7 +1692,7 @@ mod tests {
                 checks: None,
                 review: None,
                 updated_at: String::new(),
-                read: None,
+                read: Some(crate::work::Read::new("reader", 0)),
             }),
             observed_at_unix_ms: None,
             diff: None,
@@ -2685,14 +2726,14 @@ mod tests {
             check("build", CheckState::Passed),
         ];
         open.pull_request.as_mut().unwrap().review = Some(crate::work::Review::ChangesRequested);
-        let said: Vec<String> = pull_request_marks(&open, None)
+        let said: Vec<String> = pull_request_marks(&open, None, true)
             .into_iter()
             .map(|(_, said)| said)
             .collect();
         assert_eq!(said, ["Checks: 1 failing, 2 passed", "Changes requested"]);
         let mut merged = open.clone();
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
-        assert!(pull_request_marks(&merged, None).is_empty());
+        assert!(pull_request_marks(&merged, None, true).is_empty());
         // How its worktree differs from it leads, while it is open: commits
         // not pushed to it, then its own not pulled here.
         let mut reworked = worktree("/rework", Some(1));
@@ -2700,7 +2741,7 @@ mod tests {
             unpushed: Some(true),
             unpulled: Some(true),
         });
-        let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
+        let said: Vec<String> = pull_request_marks(&open, Some(&reworked), true)
             .into_iter()
             .map(|(_, said)| said)
             .collect();
@@ -2714,8 +2755,8 @@ mod tests {
             ]
         );
         // Without a worktree here there is nothing local to push.
-        assert_eq!(pull_request_marks(&open, None).len(), 2);
-        assert!(pull_request_marks(&merged, Some(&reworked)).is_empty());
+        assert_eq!(pull_request_marks(&open, None, true).len(), 2);
+        assert!(pull_request_marks(&merged, Some(&reworked), true).is_empty());
         open.checks.clear();
         open.pull_request.as_mut().unwrap().review = None;
         // Not known to be unpushed is not marked so.
@@ -2723,13 +2764,13 @@ mod tests {
             unpushed: None,
             unpulled: Some(true),
         });
-        let said: Vec<String> = pull_request_marks(&open, Some(&reworked))
+        let said: Vec<String> = pull_request_marks(&open, Some(&reworked), true)
             .into_iter()
             .map(|(_, said)| said)
             .collect();
         assert_eq!(said, ["Pull request has commits not pulled here"]);
         reworked.head_comparison = Some(crate::work::HeadComparison::default());
-        assert!(pull_request_marks(&open, Some(&reworked)).is_empty());
+        assert!(pull_request_marks(&open, Some(&reworked), true).is_empty());
     }
 
     /// A row's accessible name says what its glyphs and number draw, what
@@ -2765,7 +2806,7 @@ mod tests {
             row: &draft,
             worktree: Some(&checked_out),
         };
-        let parts = row_parts(list, work, &|_| true);
+        let parts = row_parts(list, 0, work, &|_| true);
         assert_eq!(parts.faint.as_deref(), Some("#9"), "after the title");
         // The branch and folder are on the title's hover, the pull
         // request's size on its number's.
@@ -2803,7 +2844,7 @@ mod tests {
             worktree: None,
         };
         assert_eq!(
-            row_parts(list, work, &|_| true).described(work, true, true),
+            row_parts(list, 0, work, &|_| true).described(work, true, true),
             "Change 3, merged, #3, shown below"
         );
         // A finished one says so in words after its number too, which its
@@ -2814,7 +2855,7 @@ mod tests {
             worktree: None,
         };
         assert_eq!(
-            row_parts(list, work, &|_| true).faint.as_deref(),
+            row_parts(list, 0, work, &|_| true).faint.as_deref(),
             Some("#3 Merged")
         );
         merged.pull_request.as_mut().unwrap().state = PullRequestState::Closed;
@@ -2822,7 +2863,7 @@ mod tests {
             row: &merged,
             worktree: None,
         };
-        let parts = row_parts(list, work, &|_| true);
+        let parts = row_parts(list, 0, work, &|_| true);
         assert_eq!(parts.faint.as_deref(), Some("#3 Closed"));
         assert_eq!(
             parts.described(work, false, false),
@@ -2836,7 +2877,7 @@ mod tests {
             row: &upstream,
             worktree: None,
         };
-        let parts = row_parts(list, work, &|_| true);
+        let parts = row_parts(list, 0, work, &|_| true);
         assert_eq!(parts.faint.as_deref(), Some("upstream/repo#4"));
         assert_eq!(
             parts.described(work, false, false),
@@ -2849,7 +2890,7 @@ mod tests {
             row: &upstream,
             worktree: None,
         };
-        let parts = row_parts(list, work, &|_| true);
+        let parts = row_parts(list, 0, work, &|_| true);
         assert_eq!(parts.faint, None);
         assert_eq!(
             parts.described(work, false, false),
@@ -2860,12 +2901,12 @@ mod tests {
         // folder's tooltip says why, and its name says so aloud.
         let edited = worktree("/repo/notes", None);
         let work = Work::Worktree(&edited);
-        let parts = row_parts(list, work, &|_| false);
+        let parts = row_parts(list, 0, work, &|_| false);
         assert_eq!(
             parts.described(work, true, false),
             "repo/notes, shown below, 1 uncommitted change, not in Projects"
         );
-        let listed = row_parts(list, work, &|_| true);
+        let listed = row_parts(list, 0, work, &|_| true);
         assert_eq!(
             listed.described(work, true, false),
             "repo/notes, shown below, 1 uncommitted change"

@@ -343,7 +343,8 @@ class Behavior(unittest.TestCase):
         self.assertEqual(self.mise_run("test:host").returncode, 0)
         self.assertEqual(self.calls(), [
             ["cargo-lane", "test", "--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-chat-host", "--package", "cagents-terminal-host",
-             "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets"],
+             "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--features", "cagents/host", "--all-targets",
+             "--features", "cagents-host/qualification"],
         ])
         self.log.unlink()
         # Failing tests are the news; the check waits for them.
@@ -404,7 +405,7 @@ class Behavior(unittest.TestCase):
 
     def test_the_test_aggregate_runs_each_lane_in_order_and_stops_at_a_failure(self):
         self.assertEqual(self.mise_run("test").returncode, 0)
-        self.assertEqual([sorted(features(call)) for call in self.calls()], [[], ["host"], ["ui"]])
+        self.assertEqual([sorted(features(call)) for call in self.calls()], [[], ["host", "qualification"], ["measurements", "ui"]])
         self.log.unlink()
         self.assertEqual(self.mise_run("test", status=3).returncode, 3)
         self.assertEqual(len(self.calls()), 1)

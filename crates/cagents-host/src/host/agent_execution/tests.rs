@@ -3357,7 +3357,7 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
         let accepted = submit(&host, &Authority::default(), request).unwrap();
         let run = settled(&host, accepted.run.id);
         assert_eq!(run.state, State::Succeeded, "{run:?}");
-        resume::confirmed_conversation(&host, &path, &accepted);
+        resume::show_in_a_channel(&host, &path, &accepted);
         let control_gate = host.lock().unwrap().control_gate.clone();
         let control = control_gate.exclusive();
         let capability = host
@@ -8004,7 +8004,7 @@ fn console_keeps_a_label_that_reads_like_a_part_mark() {
 }
 
 /// Waits for `condition`, failing with `reason` after a few seconds.
-fn eventually(mut condition: impl FnMut() -> bool, reason: &str) {
+pub(in crate::host) fn eventually(mut condition: impl FnMut() -> bool, reason: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !condition() {
         assert!(Instant::now() < deadline, "{reason}");

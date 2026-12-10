@@ -2406,6 +2406,125 @@ fn a_read_usage_limited_channel_stays_visible_after_selecting_another_channel() 
     }
 }
 
+/// A hidden chat's channel row learns from the schedule's own wake that the
+/// provider will run the chat again by itself (#7368): the row shows the
+/// loop mark's words while the chat is idle, not while it works, and drops
+/// them when the work lapses or is stopped, with no new turn.
+#[test]
+fn a_channel_row_says_when_its_idle_chat_runs_again() {
+    use crate::agent::ActivityState;
+    use crate::model::{ChannelId, ProjectChannel, ProjectId, WorktreeId};
+    use crate::repository::RepositoryId;
+    use crate::sidebar::{SidebarFilter, SidebarProject, SidebarWorktree};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat(&mut app, Some(KNOWN_THREAD));
+    let target = chat_runtime(&app, card).target;
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    let project = ProjectId::new();
+    let channel = ChannelId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "project".into(),
+        FIXTURE_DIRECTORY.into(),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            FIXTURE_DIRECTORY.into(),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    Arc::make_mut(&mut app.durable).channels = vec![ProjectChannel {
+        id: channel,
+        project_id: project,
+        title: "Watch CI".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![card],
+        focused: Some(card),
+        checkout: None,
+    }];
+    drop(app.update(Message::Sidebar(SidebarAction::SetFilter(
+        SidebarFilter::All,
+    ))));
+    let scheduled = |app: &Cagents| {
+        app.sidebar_model.projects[0]
+            .channels
+            .iter()
+            .find(|row| row.id == channel)
+            .unwrap()
+            .scheduled
+            .clone()
+    };
+    // Later than any generation the attach observed.
+    let mut generation = 1 << 40;
+    let mut observe = |app: &mut Cagents, schedule: chat::Schedule| {
+        generation += 1;
+        assert!(handle.observe_schedule_for_test(generation, schedule));
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
+    };
+    let activity = |app: &mut Cagents, state| {
+        handle.observe_activity_for_test(state);
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Activity))));
+    };
+    activity(&mut app, ActivityState::Idle);
+    assert_eq!(scheduled(&app), None);
+
+    let now = chat::now_ms().unwrap();
+    let wakeup = chat::Schedule {
+        wakeup: Some(chat::Wakeup {
+            at: now + 30 * 60_000,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    observe(&mut app, wakeup.clone());
+    let words = scheduled(&app).expect("an idle chat's wakeup marks its row");
+    assert!(words.starts_with("Wakes at "), "{words}");
+    assert_eq!(
+        app.channel_ui.schedule_changes_at,
+        super::schedule_changes_at(&wakeup, now)
+    );
+
+    // A working chat is already marked as working.
+    activity(&mut app, ActivityState::Working);
+    assert_eq!(scheduled(&app), None);
+    activity(&mut app, ActivityState::Idle);
+    assert!(scheduled(&app).is_some());
+    // Activity that clears and comes back, as it does when the window
+    // stops reading it a while, does not take the schedule with it.
+    app.sidebar_state.clear_agent_activity(card);
+    app.refresh_sidebar_channels();
+    assert_eq!(scheduled(&app), None);
+    activity(&mut app, ActivityState::Idle);
+    assert!(scheduled(&app).is_some());
+
+    // Work that lapsed while nothing was said clears at the check.
+    let lapsed = chat::Schedule {
+        wakeup: Some(chat::Wakeup {
+            at: now - chat::schedule::LAPSE_MS - 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    app.sidebar_state.set_card_schedule(card, lapsed);
+    app.channel_ui.schedule_changes_at = Some(now);
+    drop(app.update(Message::ChatUi(Action::SchedulesDue)));
+    assert_eq!(scheduled(&app), None);
+    assert_eq!(app.channel_ui.schedule_changes_at, None);
+
+    // Stopped work clears the mark without a turn.
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Schedule))));
+    assert!(
+        scheduled(&app).is_some(),
+        "the connection still holds the wakeup"
+    );
+    observe(&mut app, chat::Schedule::default());
+    assert_eq!(scheduled(&app), None);
+}
+
 #[test]
 fn tail_only_history_cannot_replace_a_channels_first_task() {
     use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, ProjectId};
@@ -16289,6 +16408,70 @@ fn a_resumed_successor_replaces_its_card_only_after_the_store_commits_it() {
 }
 
 #[test]
+fn sending_a_parked_chat_resumes_with_the_composer_intact() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let handle = runtime.handle().unwrap();
+    let mut parked = (*handle.snapshot()).clone();
+    parked.generation += 1;
+    parked.exited = true;
+    parked.ready = false;
+    parked.provider_parked = true;
+    parked.session_id = Some(KNOWN_THREAD.into());
+    parked.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    handle.publish_snapshot_for_test(parked);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.replace_draft(text_editor::Content::with_text("Continue from here"));
+    let revision = runtime.revision;
+    assert!(runtime.composer_submit_available());
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+
+    let attempt = app.chat_ui.attempt(card).unwrap();
+    assert_eq!(attempt.intent, chat::Intent::Resume);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Continue from here");
+    assert_eq!(
+        runtime.idle_resume_send,
+        Some((attempt.target, revision, PromptMode::Send))
+    );
+}
+
+#[test]
+fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let handle = runtime.handle().unwrap();
+    let mut ready = (*handle.snapshot()).clone();
+    ready.generation += 1;
+    ready.session_id = Some(KNOWN_THREAD.into());
+    ready.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    handle.publish_snapshot_for_test(ready);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    write(&mut app, card, "Continue the stopped conversation");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+
+    drop(app.handle_chat_ui(Action::ProviderParkedBeforeSend(target, id + 1)));
+    assert!(!chat_runtime(&app, card).snapshot.provider_parked);
+    assert!(app.chat_ui.attempt(card).is_none());
+
+    drop(app.handle_chat_ui(Action::ProviderParkedBeforeSend(target, id)));
+    let attempt = app.chat_ui.attempt(card).unwrap();
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(attempt.intent, chat::Intent::Resume);
+    assert_eq!(runtime.composer.text(), "Continue the stopped conversation");
+    assert_eq!(
+        runtime.idle_resume_send,
+        Some((attempt.target, runtime.revision, PromptMode::Send))
+    );
+}
+
+#[test]
 fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
     use crate::app::workspace_model_sync::{EdgeChanges, ModelUpdate, test_model_channel};
     use crate::workspace_model::{
@@ -24605,6 +24788,79 @@ fn upgraded_identity_is_installed_only_after_its_exact_durable_receipt() {
             );
         }
     }
+}
+
+#[test]
+fn explicit_codex_reopen_attaches_after_the_workspace_projects_its_successor() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    app.workspace.resize_viewport(1_600.0);
+    let mut source = chat_runtime(&app, card).session.clone();
+    source.launch.provider = Provider::Codex;
+    source.launch.recipe.program = "codex".into();
+    source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+    source.launch.session_id = None;
+    let allocator = source.proof.clone().unwrap();
+    assert!(
+        source.claim_owned_codex_listener(std::path::Path::new("/run/test-native"), &allocator)
+    );
+    source.launch.session_id = Some(KNOWN_THREAD.into());
+    source.native_continuity = chat::NativeContinuity::ReconnectOnly;
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+    app.fail_runtime(card, "The previous owner stopped".into());
+    let directory = tempfile::tempdir().unwrap();
+    open_session(&mut app, directory.path());
+    app.persist();
+    flush_session(&app);
+
+    let target = app.chat_ui.next_target(card);
+    app.chat_ui.phases.insert(
+        card,
+        Phase::Starting(Box::new(Attempt {
+            target,
+            intent: chat::Intent::RetryStart,
+            session: source.clone(),
+            recovery: None,
+            disconnect: None,
+            upgrade_committed: false,
+            resume_committed: false,
+            shared_attachment: None,
+            reopening_admission: None,
+        })),
+    );
+    let mut successor = source.clone();
+    successor.proof.as_mut().unwrap().host_incarnation = "successor-daemon".into();
+    // The registry publishes the exact descriptor before Resolve returns.
+    app.shared_views.attached.insert(card);
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(successor.clone());
+    let history = vec![presentation_text(
+        "existing-answer",
+        "The saved transcript returns",
+    )];
+    let snapshot = Snapshot {
+        session_id: successor.launch.session_id.clone(),
+        ready: true,
+        items: history.clone(),
+        ..Snapshot::default()
+    };
+    let handle = Arc::new(ClientHandle::fixture_upgrade(
+        source,
+        successor.clone(),
+        snapshot,
+    ));
+    let checkpoint = app.update(Message::ChatUi(Action::Ready(
+        target,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    )));
+    let receipt = account_commit_reply(checkpoint);
+    assert!(matches!(
+        &receipt,
+        Message::ChatUi(Action::UpgradeCommitted(_, _, Ok(())))
+    ));
+    drop(app.update(receipt));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.connected());
+    assert_eq!(runtime.session, successor);
+    assert_eq!(runtime.snapshot.items, history);
 }
 
 #[test]

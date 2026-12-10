@@ -21,7 +21,7 @@
 //! The item is untouched: an opened row still shows the exact command, and
 //! Copy takes it whole.
 
-use super::coordination::shell::{self, Simple, Stdin};
+use super::shell::{self, Simple, Stdin};
 
 /// What a command did, and what of it a row shows.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -12,7 +12,7 @@ use crate::{
         DirectoryNamespace, OwnedPrivateSibling, RecoveryDirectoryStamp, Root, StickyParent,
         open_parent_beneath, recovery_directory_stamp, retained_parent_directory,
     },
-    worktree_cleanup::Protection,
+    worktree_protection::Protection,
 };
 use std::{
     collections::HashSet,
@@ -45,7 +45,7 @@ pub(super) struct SaveTargetAuthority {
 impl SaveTargetAuthority {
     pub(super) fn acquire(source: Arc<Root>, relative_path: &Path) -> io::Result<Arc<Self>> {
         Self::acquire_with_protection(source, relative_path, |parent| {
-            crate::worktree_cleanup::protect_root_operation(parent)
+            crate::worktree_protection::protect_root_operation(parent)
         })
     }
     fn acquire_with_protection(
@@ -379,7 +379,7 @@ mod tests {
     // production runtime selection is covered by isolated caller tests.
     fn target(source: Arc<Root>, relative: &Path, runtime: &Path) -> Arc<SaveTargetAuthority> {
         SaveTargetAuthority::acquire_with_protection(source, relative, |parent| {
-            crate::worktree_cleanup::fixture_protection(runtime, parent.path(), false)
+            crate::worktree_protection::fixture_protection(runtime, parent.path(), false)
         })
         .unwrap()
     }
@@ -582,7 +582,7 @@ mod tests {
         let source = Arc::new(Root::open(fixture.path()).unwrap());
         let target = target(source, Path::new("nested/file"), runtime.path());
         assert!(
-            crate::worktree_cleanup::fixture_protection(
+            crate::worktree_protection::fixture_protection(
                 runtime.path(),
                 target.parent().path(),
                 true
@@ -591,7 +591,7 @@ mod tests {
         );
         target.validate().unwrap();
         drop(target);
-        crate::worktree_cleanup::fixture_protection(
+        crate::worktree_protection::fixture_protection(
             runtime.path(),
             &fixture.path().join("nested"),
             true,

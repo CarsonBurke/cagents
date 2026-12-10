@@ -42,7 +42,7 @@ class BuildThroughput(unittest.TestCase):
             ])
 
             def observation(started, artifact):
-                return {"version": 1, "started_ns": started * 1_000_000_000, "elapsed_ms": 100,
+                return {"version": 2, "started_ns": started * 1_000_000_000, "elapsed_ms": 100,
                         "unproven_candidate": "key", "rmeta": artifact, "diagnostics": "same"}
 
             log(root / "slot-0/metadata-shadow.jsonl", [observation(90, "equal"), observation(101, "equal")])

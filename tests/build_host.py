@@ -66,7 +66,8 @@ entry = dict(program=Path(sys.argv[0]).name, arguments=sys.argv[1:], held=held, 
              parent=os.getppid(),
              environment={name: os.environ.get(name) for name in (
                  "CAGENTS_BUILD_SLOT_HELD", "CARGO_BUILD_JOBS", "MAKEFLAGS",
-                 "CAGENTS_TEST_RETAINED_ACTOR_HELPER", "CAGENTS_BUILD_PROBE_DIRECTORY", "RUSTC_WRAPPER")})
+                 "CAGENTS_TEST_RETAINED_ACTOR_HELPER", "CAGENTS_BUILD_PROBE_DIRECTORY", "RUSTC_WRAPPER",
+                 "RUSTC_WORKSPACE_WRAPPER")})
 with (root / "calls.jsonl").open("a") as calls:
     calls.write(json.dumps(entry) + "\n")
 # As Cargo would: says something, asks the compiler its version and compiles,
@@ -123,7 +124,9 @@ class BuildHostFixture(unittest.TestCase):
         self.lock = self.root / "slot.lock"
         self.env = {key: value for key, value in os.environ.items()
                     if not key.startswith(("CAGENTS_", "CARGO_"))
-                    and key not in ("MAKEFLAGS", "MFLAGS")} | {
+                    and key not in ("MAKEFLAGS", "MFLAGS", "RUSTC", "RUSTC_WORKSPACE_WRAPPER")} | {
+            # The tests that lint give the toolchain they lint with.
+            "CAGENTS_LINT_TESTS": "0",
             "CAGENTS_BUILD_LOCK": str(self.lock), "CAGENTS_BUILD_SLOTS": str(self.slots),
             "CAGENTS_BUILD_SCOPE": "0", "FIXTURE_ROOT": str(self.root)}
         self.holders = []
@@ -615,21 +618,21 @@ class ExtraShares(BuildHostFixture):
         scopes = self.root / "slice"
         scope = scopes / f"cagents-build-{first.name}-42.scope"
         scope.mkdir(parents=True)
-        self.assertEqual(other.outstanding(scopes)[first.name], (4 * self.GiB, 4 * self.GiB))
+        self.assertEqual(other.outstanding(scopes)[first.name], 4 * self.GiB)
         self.assertFalse(abandoned.exists())
         for current, outstanding in ((3, 1), (4, 0), (5, 0)):
             with self.subTest(current=current):
                 self.write(scope / "memory.current", str(current * self.GiB))
                 self.write(scope / "memory.stat", f"anon {current * self.GiB}\n")
-                self.assertEqual(other.outstanding(scopes)[first.name], (outstanding * self.GiB,) * 2)
+                self.assertEqual(other.outstanding(scopes)[first.name], outstanding * self.GiB)
         self.write(scope / "memory.current", str(4 * self.GiB))
         self.write(scope / "memory.stat", f"anon {self.GiB}\nfile {3 * self.GiB}\n")
-        self.assertEqual(other.outstanding(scopes)[first.name], (3 * self.GiB, 0))
+        self.assertEqual(other.outstanding(scopes)[first.name], 3 * self.GiB)
 
     def test_admission_keeps_each_scopes_larger_reservation(self):
         self.memory(available=16 * self.GiB)
-        amount = (4 * self.GiB,) * 2
-        readings = iter(({"a": amount, "b": (0, 0)}, {"a": (0, 0), "b": amount}))
+        amount = 4 * self.GiB
+        readings = iter(({"a": amount, "b": 0}, {"a": 0, "b": amount}))
         with unittest.mock.patch.object(build_host, "budget", return_value=32 * self.GiB), \
                 unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
             self.assertEqual(build_host.memory_blockers(4 * self.GiB, None), set())
@@ -768,6 +771,21 @@ class ExtraShares(BuildHostFixture):
                 self.write(stat, "file 1\n")
                 self.assertEqual(build_host.memory_blockers(8 * self.GiB, str(stat)), {"memory_unavailable"})
 
+    def test_the_build_slice_credits_inactive_cache_the_trimmer_can_drop(self):
+        current = self.root / "memory.current"
+        budget = 32 * self.GiB
+        headroom = build_host.RECLAIM_HEADROOM + build_host.RECLAIM_SLACK
+        self.write(current, str(budget - 2 * self.GiB))
+        with unittest.mock.patch.object(build_host, "budget", return_value=budget), \
+                unittest.mock.patch.dict(os.environ, {"CAGENTS_BUILD_PROC": str(self.proc)}):
+            # Without the credit, 30 GiB charged leaves room for only 2 of
+            # the 4 GiB forecast: 2 GiB of inactive cache past the trimmer's target fit it.
+            for inactive, expected in ((2 * self.GiB + headroom, set()),
+                                       (2 * self.GiB + headroom - 1, {"slice_memory"})):
+                with self.subTest(inactive=inactive):
+                    self.write(self.root / "memory.stat", f"active_file 1\ninactive_file {inactive}\n")
+                    self.assertEqual(build_host.memory_blockers(4 * self.GiB, str(current)), expected)
+
     def test_admission_reports_overlapping_memory_limits(self):
         stat = self.root / "memory.current"
         self.write(stat, str(31 * self.GiB))
@@ -856,6 +874,58 @@ class CargoPhases(BuildHostFixture):
             ("cargo", ["build", "--bin", "app"], [0, 1]),
             ("cargo", ["run", "--bin", "app", "--", "argument with spaces"], []),
         ])
+
+    def toolchain(self, driver=True):
+        """A rustc whose sysroot holds a Clippy driver, unless not."""
+        path = self.root / "sysroot/bin/clippy-driver"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if driver:
+            path.write_text("#!/bin/sh\n")
+            path.chmod(0o755)
+        rustc = self.root / "bin/rustc"
+        rustc.write_text(f"#!/bin/sh\necho \"$*\" >> {self.root / 'rustc-calls'}\necho {path.parent.parent}\n")
+        rustc.chmod(0o755)
+        env = {name: value for name, value in self.env.items() if name != "CAGENTS_LINT_TESTS"}
+        return str(path), env | {"RUSTC": str(rustc)}
+
+    def wrappers(self):
+        return [call["environment"]["RUSTC_WORKSPACE_WRAPPER"] for call in self.calls()]
+
+    def test_tests_build_and_run_through_clippys_driver(self):
+        driver, env = self.toolchain()
+        for arguments in (("test", "--lib"), ("t",), ("+nightly", "test")):
+            with self.subTest(arguments):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.phases(*arguments, env=env)
+                # The build, the tests' run and the limit around it.
+                self.assertEqual(self.wrappers(), [driver] * 3)
+        self.assertIn("+nightly --print sysroot", (self.root / "rustc-calls").read_text().splitlines())
+
+    def test_only_tests_lint_and_a_setting_or_wrapper_of_the_callers_keeps_rustc(self):
+        _, env = self.toolchain()
+        for arguments, extra, expected in (
+            (("check",), {}, None),
+            (("build",), {}, None),
+            (("bench",), {}, None),
+            (("test",), {"CAGENTS_LINT_TESTS": "0"}, None),
+            (("test",), {"RUSTC_WORKSPACE_WRAPPER": "/caller/wrapper"}, "/caller/wrapper"),
+            (("test",), {"CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER": "/caller/wrapper"}, None),
+        ):
+            with self.subTest(arguments=arguments, extra=extra):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                self.phases(*arguments, env=env | extra)
+                self.assertEqual(set(self.wrappers()), {expected})
+
+    def test_tests_without_a_driver_build_unlinted_and_say_so(self):
+        for driver, rustc in ((False, None), (True, str(self.root / "missing-rustc"))):
+            with self.subTest(driver=driver, rustc=rustc):
+                (self.root / "calls.jsonl").unlink(missing_ok=True)
+                _, env = self.toolchain(driver)
+                result = self.run_host("cargo", "--shares", "2", "--", str(self.cargo), "test",
+                                       env=env | ({"RUSTC": rustc} if rustc else {}))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("found no clippy-driver", result.stderr)
+                self.assertEqual(set(self.wrappers()), {None})
 
     def test_a_toolchain_argument_stays_before_the_subcommand(self):
         self.assertEqual([arguments for _, arguments, _ in self.phases("+nightly", "test", "--lib")],
@@ -1343,6 +1413,49 @@ os.execvpe(command[0], command, os.environ)
                                         sample_peak=observed.append)
             self.assertEqual(status, 0)
             self.assertEqual(observed, [17326080])
+
+    def test_the_scope_reports_memory_reclaim_cannot_free_rather_than_page_cache(self):
+        with tempfile.TemporaryDirectory(prefix="build-peak-", dir="/var/tmp") as directory:
+            root = Path(directory)
+            run = root / "systemd-run"
+            run.write_text(r"""#!/usr/bin/python3
+import os, sys
+from pathlib import Path
+command = sys.argv[sys.argv.index("--") + 1:]
+peak = Path(command[command.index("scope-command") + 2])
+peak.parent.mkdir(parents=True)
+peak.write_text("10\n")
+(peak.parent / "memory.stat").write_text(
+    "anon 3000\nfile 90000\nkernel 500\nslab_reclaimable 200\nshmem 40\n")
+os.environ["TEST_PEAK_FILE"] = str(peak)
+os.execvpe(command[0], command, os.environ)
+""")
+            run.chmod(0o700)
+            scope = root / "cgroup/build.slice"
+            observed = []
+            clock = iter((0,))
+            with unittest.mock.patch.object(build_host, "slice_directory", return_value=str(scope)), \
+                    unittest.mock.patch.object(build_host.time, "monotonic", lambda: next(clock, 12)):
+                # The build's memory rises and falls again before it ends.
+                status = build_host.run(["/bin/sh", "-c", """
+stat=${TEST_PEAK_FILE%/*}/memory.stat
+sleep 0.6
+printf 'anon 8000\\nfile 90000\\nkernel 500\\nslab_reclaimable 200\\nshmem 40\\n' > "$stat.new"
+mv "$stat.new" "$stat"
+echo 60 > "${stat%/*}/memory.swap.current"
+sleep 0.6
+printf 'anon 1000\\nfile 90000\\n' > "$stat.new"
+mv "$stat.new" "$stat"
+echo 0 > "${stat%/*}/memory.swap.current"
+sleep 0.6
+printf '93540\\n' > "$TEST_PEAK_FILE"
+"""],
+                                        {"PATH": f"{root}:{os.defpath}"}, scoped=True,
+                                        sample_peak=observed.append)
+            self.assertEqual(status, 0)
+            # Its highest anon + shmem + kernel less reclaimable slab, with
+            # what it had swapped out then; the file pages go.
+            self.assertEqual(observed, [8000 + 40 + 500 - 200 + 60])
 
     def test_the_build_still_runs_if_the_peak_pipe_cannot_be_inherited(self):
         scope = "/fixture/background-cagents.slice"
