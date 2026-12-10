@@ -2036,12 +2036,24 @@ impl Handle {
             let limited = chats.iter().any(|chat| {
                 lineages.get(&chat.id) == Some(&recipient) && limits.contains_key(&chat.id)
             });
+            // Give fallback answers a chance between recipients. While any
+            // are outstanding, leave the next prompt's answer to its own
+            // waiter once the fallback recheck interval has elapsed.
+            let waits = if self.poll_late_answers() {
+                Waits {
+                    prompt: ANSWER_RECHECK,
+                    ..Waits::PASS
+                }
+            } else {
+                Waits::PASS
+            };
             // One recipient at a time, as reopening an agent's conversation
             // for one can take a while and must not hold off an upgrade for
             // all.
             let Some(delivered) = with_control(host, || {
                 self.deliver_message(
                     host, &message, recipient, head.exact, limited, &chats, &lineages, limits,
+                    waits,
                 )
             }) else {
                 // The daemon takes no work while an upgrade or shutdown holds
@@ -2183,6 +2195,7 @@ impl Handle {
         chats: &[Conversation],
         lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
         limits: &BTreeMap<TerminalId, UsageLimit>,
+        waits: Waits,
     ) -> Result<Delivered, String> {
         let returned = if exact.is_none() {
             match to_agent(host, &self.0.registry, &self.0.seal, message, limited) {
@@ -2209,15 +2222,8 @@ impl Handle {
         } else {
             false
         };
-        let delivered = self.to_conversation(
-            message,
-            recipient,
-            exact,
-            chats,
-            lineages,
-            limits,
-            Waits::PASS,
-        )?;
+        let delivered =
+            self.to_conversation(message, recipient, exact, chats, lineages, limits, waits)?;
         if !matches!(delivered, Delivered::Elsewhere) {
             return Ok(delivered);
         }
@@ -2603,9 +2609,14 @@ impl Handle {
             .map(drop)
     }
 
-    fn poll_late_answers(&self) {
+    /// Settles ready answers outside the state lock and reports whether any
+    /// still need checking, including answers added by concurrent senders.
+    fn poll_late_answers(&self) -> bool {
         let pending = {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.late_answers.is_empty() {
+                return false;
+            }
             std::mem::take(&mut state.late_answers)
         };
         let mut waiting = Vec::new();
@@ -2616,14 +2627,9 @@ impl Handle {
                 waiting.push(pending);
             }
         }
-        if !waiting.is_empty() {
-            self.0
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .late_answers
-                .extend(waiting);
-        }
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.late_answers.extend(waiting);
+        !state.late_answers.is_empty()
     }
 
     fn retry_delivery(&self) {
@@ -4652,21 +4658,99 @@ mod tests {
     }
 
     #[test]
+    fn fallback_answers_are_collected_while_another_recipient_holds_a_prompt() {
+        let fixture = Delivering::new(&["Late steer"]);
+        fixture.hold_fallback_steer();
+        let mut other = Delivering::new(&["Unrelated prompt"]);
+        let record = other
+            .host
+            .lock()
+            .unwrap()
+            .chats
+            .remove(&other.session)
+            .unwrap();
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .chats
+            .insert(other.session, record);
+        fixture
+            .registry
+            .lock()
+            .unwrap()
+            .post_message(&other.messages[0])
+            .unwrap();
+        other.actor.begin_request();
+
+        let (completed_while_held, steer_state) = std::thread::scope(|scope| {
+            let (finished, result) = std::sync::mpsc::channel();
+            let courier = &fixture.courier;
+            let host = &fixture.host;
+            scope.spawn(move || {
+                let _ = finished.send(courier.deliver(host, true));
+            });
+            other.actor.wait_for_queued_prompt();
+            fixture.actor.set_state("refuse-steer");
+            fixture.actor.handle.check_update_readiness().unwrap();
+            let completed_while_held = result.recv_timeout(ANSWER_RECHECK * 3);
+            let steer_state = fixture.states();
+            other.actor.release_request();
+            (completed_while_held, steer_state)
+        });
+
+        completed_while_held
+            .expect("the unrelated prompt held up the fallback refusal")
+            .unwrap();
+        assert_eq!(steer_state, fixture.all(State::Pending));
+    }
+
+    #[test]
+    fn fallback_answers_wake_a_quiescent_courier_at_the_retry_deadline() {
+        let fixture = Delivering::new(&["Late steer"]);
+        fixture.hold_fallback_steer();
+        let (report, observed) = std::sync::mpsc::channel();
+        let owner = fixture.courier.clone();
+        let mut actor = Some(fixture.actor.handle.clone());
+        let thread = std::thread::spawn(move || {
+            owner.run_with(
+                || Ok(()),
+                |host| {
+                    let began = super::super::now();
+                    let generation = owner.0.state.lock().unwrap().generation;
+                    let due = owner.deliver(host, true)?;
+                    if let Some(actor) = actor.take() {
+                        // The reply arrives after the first scan, without a wake edge.
+                        actor.command(chat::Command::SetModel {
+                            model: "answer-steer".into(),
+                            reasoning: None,
+                        })?;
+                        actor.check_update_readiness()?;
+                    }
+                    report.send((began, generation, due)).unwrap();
+                    Ok(due)
+                },
+            );
+        });
+        let _courier = Courier {
+            handle: fixture.courier.clone(),
+            thread: Some(thread),
+        };
+        let (began, generation, due) = observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let due = due.expect("the outstanding answer needs a timer");
+        assert!(due >= began + ANSWER_RECHECK.as_millis() as u64);
+        let (retried_at, retry_generation, next) =
+            observed.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(retried_at >= due);
+        assert_eq!(retry_generation, generation, "no edge woke the courier");
+        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        assert_eq!(next, None, "no fallback timer remains after settlement");
+    }
+
+    #[test]
     fn the_courier_collects_a_late_refusal_when_the_answer_thread_cannot_start() {
         let mut fixture = Delivering::new(&["Late"]);
-        fixture.host.lock().unwrap().execution_registry = Some(fixture.registry.clone());
-        fixture.courier.0.state.lock().unwrap().fail_answer_spawn = true;
-        fixture.actor.set_state("busy");
-        fixture.actor.set_state("steer-late");
-        assert!(
-            fixture
-                .courier
-                .deliver(&fixture.host, true)
-                .unwrap()
-                .is_some()
-        );
-        fixture.actor.wait_for_held_steer();
-        assert_eq!(fixture.states(), fixture.all(State::Delivered));
+        fixture.hold_fallback_steer();
         fixture.actor.set_state("refuse-steer");
         fixture.actor.handle.check_update_readiness().unwrap();
         fixture.courier.deliver(&fixture.host, true).unwrap();
@@ -4752,6 +4836,16 @@ mod tests {
     }
 
     impl Delivering {
+        fn hold_fallback_steer(&self) {
+            self.host.lock().unwrap().execution_registry = Some(self.registry.clone());
+            self.courier.0.state.lock().unwrap().fail_answer_spawn = true;
+            self.actor.set_state("busy");
+            self.actor.set_state("steer-late");
+            self.pass();
+            self.actor.wait_for_held_steer();
+            assert_eq!(self.states(), self.all(State::Delivered));
+        }
+
         /// Restarts the conversation with a fresh provider, idle.
         fn restart(&mut self) {
             self.actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
