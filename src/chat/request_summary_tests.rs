@@ -73,37 +73,57 @@ fn a_headline_keeps_only_a_commands_first_line() {
 #[test]
 fn recorded_command_headlines_drop_credential_values() {
     for (command, expected) in [
-        ("TOKEN=fixture-secret ./deploy", "TOKEN=[redacted]"),
+        (
+            "TOKEN=fixture-secret ./deploy production",
+            "TOKEN=[redacted] ./deploy production",
+        ),
         (
             "env GH_TOKEN='fixture secret' ./deploy",
-            "env GH_TOKEN=[redacted]",
+            "env GH_TOKEN=[redacted] ./deploy",
         ),
         (
             "run --password fixture\\ secret --verbose",
-            "run --password [redacted]",
+            "run --password [redacted] --verbose",
         ),
         (
-            "run --client-secret=\"fixture secret\"",
-            "run --client-secret=[redacted]",
+            "run --client-secret=\"fixture secret\" --dry-run",
+            "run --client-secret=[redacted] --dry-run",
         ),
         (
             "curl -H 'Authorization: Bearer fixture-secret' example.test",
-            "curl -H 'Authorization: [redacted]",
+            "curl -H 'Authorization: [redacted]' example.test",
         ),
         (
             "curl --header=\"X-Api-Key: fixture-secret\" example.test",
-            "curl --header=\"X-Api-Key: [redacted]",
+            "curl --header=\"X-Api-Key: [redacted]\" example.test",
+        ),
+        (
+            "curl -d '{\"token\": \"fixture-secret\"}' example.test",
+            "curl -d '{\"token\": [redacted]}' example.test",
         ),
         ("run --apiKey fixture-secret", "run --apiKey [redacted]"),
-        ("PGPASSWORD=fixture-secret psql", "PGPASSWORD=[redacted]"),
+        (
+            "PGPASSWORD=fixture-secret psql",
+            "PGPASSWORD=[redacted] psql",
+        ),
+        (
+            "A_TOKEN=one B_SECRET=two ./sync",
+            "A_TOKEN=[redacted] B_SECRET=[redacted] ./sync",
+        ),
         (
             "sh -c 'run -password fixture-secret'",
             "sh -c 'run -password [redacted]",
         ),
         (
+            "Authorization: Bearer fixture-secret then more",
+            "Authorization: [redacted]",
+        ),
+        ("TOKEN='fixture secret ./deploy", "TOKEN=[redacted]"),
+        (
             "run --max-tokens 100 APP_MODE=test",
             "run --max-tokens 100 APP_MODE=test",
         ),
+        ("run --token", "run --token"),
     ] {
         let approval = request(
             RequestKind::Approval,
@@ -122,6 +142,21 @@ fn recorded_command_headlines_drop_credential_values() {
         &format!(
             "Deploy\n\n```sh\nOPENAI_API_KEY=\"{}\" ./deploy\n```",
             "界".repeat(400)
+        ),
+    );
+    assert_eq!(
+        crate::permission_review::summary(&approval),
+        "Bash: OPENAI_API_KEY=[redacted] ./deploy"
+    );
+
+    // A value longer than what is read has no closing quote in it, so the
+    // rest of the line goes with it.
+    let approval = request(
+        RequestKind::Approval,
+        "Claude: Bash",
+        &format!(
+            "Deploy\n\n```sh\nOPENAI_API_KEY=\"{}\" ./deploy\n```",
+            "界".repeat(4000)
         ),
     );
     assert_eq!(

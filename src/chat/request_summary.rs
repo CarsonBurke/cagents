@@ -188,11 +188,7 @@ impl Request {
         // Look at the same characters that can appear in the saved headline,
         // even if the provider inserted control sequences inside a key.
         let plain = presentation::line(text, SCANNED_BYTES);
-        if let Some(end) = credential_prefix(&plain) {
-            let separator = if plain[..end].ends_with('=') { "" } else { " " };
-            return Cow::Owned(format!("{}{separator}[redacted]", &plain[..end]));
-        }
-        Cow::Borrowed(text)
+        redact_credentials(&plain).map_or(Cow::Borrowed(text), Cow::Owned)
     }
 
     /// What the request's line reads, from the provider's own `line` for an
@@ -537,12 +533,18 @@ fn secret(key: &str) -> bool {
         .any(|word| key.contains(word))
 }
 
-/// The prefix ending at a credential assignment, option, or header. Drop
-/// the rest of the line, since an approval can quote a shell script or a
-/// multiword value and its display text cannot reliably delimit the value.
-fn credential_prefix(line: &str) -> Option<usize> {
+/// `line` with the value of each credential assignment, option or header
+/// replaced by `[redacted]`, or `None` when it names none. The rest of the
+/// command stays readable: a value ends where the shell's word would, or for
+/// a header at the end of the quoted argument holding it. A value whose end
+/// can't be found, such as an unclosed quote, takes the rest of the line
+/// with it.
+fn redact_credentials(line: &str) -> Option<String> {
     let name_char =
         |character: char| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.');
+    let mut redacted = String::new();
+    // Where the text not yet copied to `redacted` begins.
+    let mut copied = 0;
     let mut end = 0;
     while let Some(start) = line[end..].find(name_char) {
         let start = end + start;
@@ -558,11 +560,64 @@ fn credential_prefix(line: &str) -> Option<usize> {
         let assignment = ["+=", "=", ":"]
             .into_iter()
             .find(|&mark| delimiter.starts_with(mark));
-        if (name.starts_with('-') || assignment.is_some()) && credential_name(name) {
-            return Some(assignment.map_or(end, |mark| line.len() - delimiter.len() + mark.len()));
+        if !((name.starts_with('-') || assignment.is_some()) && credential_name(name)) {
+            continue;
+        }
+        let after = assignment.map_or(end, |mark| line.len() - delimiter.len() + mark.len());
+        let value = after + (line[after..].len() - line[after..].trim_start().len());
+        // A header's value runs to the end of the argument that quotes it,
+        // `-H 'Authorization: Bearer …'`, or else to the end of the line.
+        let value_end = if assignment == Some(":") {
+            match line[..start].chars().next_back() {
+                Some(quote @ ('\'' | '"')) if !line[after..].trim_start().starts_with(quote) => {
+                    line[value..].find(quote).map(|at| value + at)
+                }
+                // A quoted value, as JSON writes one, ends at its quote.
+                _ => line[value..]
+                    .chars()
+                    .next()
+                    .filter(|&quote| matches!(quote, '\'' | '"'))
+                    .and_then(|quote| line[value + 1..].find(quote))
+                    .map(|at| value + 1 + at + 1),
+            }
+        } else {
+            word_end(line, value)
+        };
+        if value_end == Some(value) {
+            // Nothing follows the name, so there is nothing to hide.
+            continue;
+        }
+        redacted.push_str(&line[copied..value]);
+        redacted.push_str("[redacted]");
+        match value_end {
+            Some(value_end) => (copied, end) = (value_end, value_end),
+            None => return Some(redacted),
         }
     }
-    None
+    (copied > 0).then(|| {
+        redacted.push_str(&line[copied..]);
+        redacted
+    })
+}
+
+/// Where the shell word starting at `start` ends: at the first whitespace
+/// outside quotes and not escaped. `None` when a quote is left open, as when
+/// the line was cut short inside it.
+fn word_end(line: &str, start: usize) -> Option<usize> {
+    let mut quote = None;
+    let mut characters = line[start..].char_indices();
+    while let Some((at, character)) = characters.next() {
+        match (quote, character) {
+            (None, character) if character.is_whitespace() => return Some(start + at),
+            (None, '\\') | (Some('"'), '\\') => {
+                characters.next();
+            }
+            (None, '\'' | '"') => quote = Some(character),
+            (Some(open), character) if character == open => quote = None,
+            _ => {}
+        }
+    }
+    quote.is_none().then_some(line.len())
 }
 
 fn credential_name(name: &str) -> bool {
