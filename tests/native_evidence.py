@@ -1018,10 +1018,13 @@ class Evidence(unittest.TestCase):
     def test_a_build_with_its_own_compiler_settings_skips_main_prebuilt(self) -> None:
         checkout = self.checkout()
         self.main_build(checkout)
-        result = self.run_tool("build", "after", str(checkout),
-                               extra={"CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL": "2"})
-        self.assertNotIn("prebuilt", result.stdout)
-        self.assertTrue((self.logs / "cargo").exists())
+        for setting in ({"CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL": "2"},
+                        {"CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": "-Cdebug-assertions"},
+                        {"GHOSTTY_VT_OPTIMIZE": "ReleaseSafe"}):
+            result = self.run_tool("build", "after", str(checkout), extra=setting)
+            self.assertNotIn("prebuilt", result.stdout, setting)
+            self.assertTrue((self.logs / "cargo").exists(), setting)
+            (self.logs / "cargo").unlink()
 
     def test_a_prebuilt_copy_that_fails_is_compiled_instead(self) -> None:
         checkout = self.checkout()
@@ -1076,8 +1079,6 @@ class Evidence(unittest.TestCase):
         lists, as a main commit has when the tool is run from a recent branch,
         where a sentinel keeps main's builds."""
         path = self.checkout(name)
-        for script in ("cargo-lane", "cargo-gate"):
-            shutil.copy(REPOSITORY / "scripts" / script, path / "scripts" / script)
         own = f"printf '%s\\n' {shlex.quote(arguments)}" if arguments is not None \
             else f"exec {shlex.quote(str(SCRIPT))} __build-arguments"
         write_executable(path / "scripts" / "native-evidence", f"#!/bin/bash\n{own}\n")
@@ -1115,7 +1116,7 @@ class Evidence(unittest.TestCase):
         self.assertTrue((self.logs / "ui-ran").exists())
         self.run_tool("stop", extra=other)
 
-    def test_only_a_clean_before_side_built_by_its_own_scripts_is_kept(self) -> None:
+    def test_only_a_clean_main_before_side_with_its_own_build_arguments_is_kept(self) -> None:
         # The after side is the change under review.
         self.run_tool("build", "after", str(self.shared_checkout("after")))
         dirty = self.shared_checkout("dirty")
@@ -1133,17 +1134,19 @@ class Evidence(unittest.TestCase):
             "CAGENTS_EVIDENCE_TASK": str(self.root / "other-task")}).stdout)
 
     def test_a_build_is_kept_across_gate_and_lane_edits(self) -> None:
-        # This tool's gate builds the commit either way, and an edit that
-        # gates or reports builds differently changes nothing it compiles.
+        # This tool's gate builds the commit, never the commit's own, which
+        # here refuses to.
         checkout = self.shared_checkout()
+        ran = self.root / "checkout-gate-ran"
         for script in ("cargo-lane", "cargo-gate"):
-            with (checkout / "scripts" / script).open("a") as edited:
-                edited.write("\n# An unrelated edit since.\n")
+            write_executable(checkout / "scripts" / script, f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexit 1\n")
         git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
-        subprocess.run([*git, "commit", "-qam", "gate"], check=True, env=self.env)
+        subprocess.run([*git, "add", "scripts"], check=True, env=self.env)
+        subprocess.run([*git, "commit", "-qm", "gate"], check=True, env=self.env)
         subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, env=self.env)
         self.assertIn("for other tasks", self.run_tool("build", "before", str(checkout)).stdout)
         self.assertTrue((self.main_builds / self.head(checkout)).is_dir())
+        self.assertFalse(ran.exists())
 
     def test_without_a_sentinel_nothing_is_kept(self) -> None:
         checkout = self.shared_checkout()

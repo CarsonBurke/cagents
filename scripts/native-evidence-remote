@@ -468,12 +468,15 @@ build_record() {
 # The caller's settings that change how Rust compiles, as Bash that exports
 # them: RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS and CARGO_PROFILE_*, as a
 # measurement at another optimization level sets them, and as the build
-# gate forwards them to the build host.
+# gate forwards them to the build host; Cargo's other flag settings, and
+# the terminal library's optimization and linking.
 compiler_settings() {
     local name
     for name in $(compgen -e); do
         case $name in
-            RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_PROFILE_*) printf 'export %s=%q\n' "$name" "${!name}" ;;
+            RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_BUILD_RUSTFLAGS | CARGO_PROFILE_* | \
+                CARGO_TARGET_*_RUSTFLAGS | GHOSTTY_VT_OPTIMIZE | GHOSTTY_VT_SYSTEM)
+                printf 'export %s=%q\n' "$name" "${!name}" ;;
         esac
     done
 }
