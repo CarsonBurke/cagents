@@ -7660,11 +7660,10 @@ fn agent_own_title(provider: crate::agent::Provider, title: &str) -> String {
                 .activity_from_title(title)
                 .map(|state| crate::agent::Activity::new(provider, state)),
         ),
-        crate::agent::Provider::Codex => {
-            crate::agent::without_activity_glyph(crate::agent::codex_title_without_status(title))
-                .to_owned()
-        }
-        _ => crate::agent::without_activity_glyph(title).to_owned(),
+        crate::agent::Provider::Codex => provider
+            .without_activity_glyph(crate::agent::codex_title_without_status(title))
+            .to_owned(),
+        _ => provider.without_activity_glyph(title).to_owned(),
     }
 }
 

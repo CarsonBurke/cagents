@@ -738,6 +738,7 @@ fn a_recognized_agent_replaces_the_shells_title() {
     for frame in ["⠐", "◐", "◑", "✳"] {
         worker.process_output(format!("\x1b]2;{frame} Offline-mode cleanup\x07").into_bytes());
         assert_eq!(titles(&events), Vec::<String>::new(), "{frame}");
+        assert_eq!(worker.reported_title, "Offline-mode cleanup");
         assert_eq!(worker.display_title, "Offline-mode cleanup");
     }
     // A placeholder of its own gives way to its provider's name for it,

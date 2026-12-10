@@ -854,7 +854,7 @@ impl Provider {
         if matches!(self, Self::Omp | Self::Codex) {
             return self.conversation_title(title, cwd);
         }
-        let label = without_activity_glyph(title);
+        let label = self.without_activity_glyph(title);
         let command = label
             .split_whitespace()
             .next()
@@ -864,6 +864,22 @@ impl Provider {
             && !command
             && crate::names::process_title_command(label, cwd).is_none())
         .then_some(label)
+    }
+
+    /// Strip the activity glyph at the start of a title and trim its spacing.
+    /// Claude Code also uses half-filled circles in place of Braille frames.
+    pub fn without_activity_glyph(self, title: &str) -> &str {
+        let title = title.trim_start();
+        match title.chars().next() {
+            Some(glyph)
+                if matches!(glyph, '\u{2800}'..='\u{28ff}' | '✳')
+                    || (self == Self::Claude && matches!(glyph, '◐' | '◑')) =>
+            {
+                &title[glyph.len_utf8()..]
+            }
+            _ => title,
+        }
+        .trim()
     }
 }
 
@@ -884,26 +900,6 @@ fn placeholder_title(label: &str, cwd: &std::path::Path) -> bool {
         ]
         .iter()
         .any(|default| label.eq_ignore_ascii_case(default))
-}
-
-/// A glyph agents put before their terminal title to show whether they are
-/// working: a spinner frame, a Braille pattern (Codex, and earlier Claude
-/// Code) or a half-filled circle (Claude Code 2.1.325 alternates "◐" and "◑"),
-/// or Claude Code's idle star.
-fn is_activity_glyph(glyph: char) -> bool {
-    matches!(glyph, '\u{2800}'..='\u{28ff}' | '◐'..='◓' | '✳')
-}
-
-/// `title` without the glyph an agent leads it with to animate its activity,
-/// which a pane shows with its status icon instead, and without the spacing
-/// around what remains. A glyph is stripped only as the first character.
-pub fn without_activity_glyph(title: &str) -> &str {
-    let title = title.trim_start();
-    match title.chars().next() {
-        Some(glyph) if is_activity_glyph(glyph) => &title[glyph.len_utf8()..],
-        _ => title,
-    }
-    .trim()
 }
 
 /// Strip Codex's activity decoration from the conversation name. The app
@@ -1125,6 +1121,10 @@ mod tests {
         assert_eq!(
             Provider::Claude.terminal_title("Fix ✳ rendering", cwd),
             Some("Fix ✳ rendering")
+        );
+        assert_eq!(
+            Provider::Antigravity.terminal_title("◐ Color palette", cwd),
+            Some("◐ Color palette")
         );
         // Codex's and OMP's grammar decides, so a title it refuses stays
         // unnamed rather than showing its status markers.
