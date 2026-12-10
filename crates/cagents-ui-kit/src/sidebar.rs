@@ -9173,6 +9173,9 @@ fn stand_in_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::project(compact);
     let waiting = matches!(row.stand_in, StandIn::Waiting(_));
+    // A dialog disables both buttons rather than hiding either, so the row
+    // keeps its shape while the dialog covers it.
+    let removable = row.remove.is_some();
     let retry = row.retry.and_then(|action| gated(action, modal_open));
     let remove = row.remove.and_then(|action| gated(action, modal_open));
     let (description, caption) = match row.stand_in {
@@ -9259,11 +9262,11 @@ fn stand_in_row(
             .spacing(space::XS)
             .align_y(Alignment::Center)
             .push(try_again);
-        if let Some(remove) = remove {
+        if removable {
             actions = actions.push(
                 crate::ui_controls::button::quiet("Remove…")
                     .name(format!("Remove project {}", row.name))
-                    .on_press(remove),
+                    .on_press_maybe(remove),
             );
         }
         failure = failure.push(actions);

@@ -707,6 +707,43 @@ mod tests {
         assert!(cancellation.is_cancelled());
     }
 
+    /// Every kind of project says a missing path the same way, so a local
+    /// row and a shared one cannot word one failure two ways (#7465).
+    #[test]
+    fn a_missing_path_is_a_missing_folder_for_every_kind_of_project() {
+        let fixture = tempfile::tempdir().unwrap();
+        let folder = fixture.path().join("missing");
+        let git = folder.join(".git");
+        for (path, kind) in [
+            (&git, Some(ProjectKind::Git)),
+            (&folder, Some(ProjectKind::Folder)),
+            (&git, None),
+        ] {
+            assert_eq!(
+                project_path_error(path, kind, std::io::ErrorKind::NotFound.into()),
+                format!("No folder found at {}", folder.display()),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_git_metadata_does_not_report_an_existing_checkout_as_missing() {
+        let checkout = tempfile::tempdir().unwrap();
+        let git = checkout.path().join(".git");
+        assert_eq!(
+            project_path_error(
+                &git,
+                Some(ProjectKind::Git),
+                git.canonicalize().unwrap_err()
+            ),
+            format!(
+                "Could not read Git metadata for the checkout at {}",
+                checkout.path().display()
+            )
+        );
+    }
+
     #[test]
     fn a_git_path_error_names_the_checkout_and_explains_permission_denied() {
         assert_eq!(
