@@ -1749,7 +1749,9 @@ class HandOverTests(unittest.TestCase):
     def publish(self, version):
         script = self.origin / "scripts/main-build-sentinel"
         script.parent.mkdir(exist_ok=True)
-        script.write_text(f"#!/bin/sh\necho {version} \"$CAGENTS_SENTINEL_HANDED_OVER\" \"$@\"\n")
+        lock = "$(dirname \"$0\")/../../.main-build-sentinel-runner.lock"
+        script.write_text(f"#!/bin/sh\nflock -n -x \"{lock}\" true && held=free || held=held\n"
+                          f"echo {version} \"$CAGENTS_SENTINEL_HANDED_OVER\" $held \"$@\"\n")
         script.chmod(0o755)
         self.git("add", "-A", cwd=self.origin)
         self.git("commit", "-qm", version, cwd=self.origin)
@@ -1774,6 +1776,26 @@ class HandOverTests(unittest.TestCase):
         self.assertIn("second", script.read_text())
         self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.runner),
                          self.git("rev-parse", "origin/main", cwd=self.repo))
+
+    def test_the_watcher_fetches_main_once_an_interval_has_passed(self):
+        _, lock = self.watcher()
+        lock.close()
+        self.publish("second")
+        script, lock = self.watcher()
+        self.assertIn("first", script.read_text())
+        lock.close()
+        stamp = self.repo / ".worktrees/.main-build-sentinel-runner.fetched"
+        past = time.time() - sentinel.MAIN_FETCH_INTERVAL
+        os.utime(stamp, (past, past))
+        script, _ = self.watcher()
+        self.assertIn("second", script.read_text())
+
+    def test_a_removed_runner_is_checked_out_again(self):
+        _, lock = self.watcher()
+        lock.close()
+        subprocess.run(["rm", "-rf", str(self.runner)], check=True)
+        script, _ = self.watcher()
+        self.assertIn("first", script.read_text())
 
     def test_a_running_watcher_keeps_its_copy_in_place(self):
         self.watcher()
@@ -1804,7 +1826,8 @@ class HandOverTests(unittest.TestCase):
     def test_a_run_continues_as_mains_watcher_once(self):
         environment = {name: value for name, value in os.environ.items()
                        if name != sentinel.HANDED_OVER}
-        self.assertEqual(self.hand_over(environment), f"first 1 --repository {self.repo}\n")
+        # The copy runs with the runner's lock held, so no run moves it meanwhile.
+        self.assertEqual(self.hand_over(environment), f"first 1 held --repository {self.repo}\n")
         self.assertEqual(self.hand_over(environment | {sentinel.HANDED_OVER: "1"}), "not handed over\n")
 
 

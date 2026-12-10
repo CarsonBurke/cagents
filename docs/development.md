@@ -1124,15 +1124,25 @@ A failing verdict is not retested on its own: to test a commit again, such as
 after a flaky failure, remove its `verdicts/SHA.json`. If that commit is the
 newest one tested, the watcher tests it again on its next run.
 
-Install **one** user timer on fw16. The watcher runs from its own worktree,
-`.worktrees/main-build-sentinel-runner`, which it moves to the `origin/main` its
-previous run fetched before handing each run over to the copy there, so fixes to
-the watcher take effect within a run of merging, whatever the main checkout
-holds. It leaves the worktree where it is while another watcher runs from it,
-and runs the copy it was started from if it cannot use the worktree. Create the
-worktree with `git worktree add --detach .worktrees/main-build-sentinel-runner
-origin/main` from the repository, then put this in
-`~/.config/systemd/user/cagents-main-sentinel.service`, replacing
+Install **one** user timer on fw16. Each run hands itself over to the watcher
+as of the newest main: it fetches main at most once every two minutes, moves
+`.worktrees/main-build-sentinel-runner` to `origin/main`, and continues as the
+copy there. A fix to the watcher therefore takes effect on the first run after it
+merges, whatever the main checkout holds. The run leaves the worktree where it
+is while another watcher runs from it. If the run can't use the worktree, it
+says why and continues as the copy it was started from.
+
+The unit starts from a second worktree, `.worktrees/main-build-sentinel-bootstrap`,
+which nothing moves. A watcher on main that fails before it hands over (at import,
+for example) therefore can't keep the next fix from arriving. Create the bootstrap
+worktree once from the repository with
+`git worktree add --detach .worktrees/main-build-sentinel-bootstrap origin/main`.
+Recreate it only if the hand-over itself changes.
+
+To run a checkout's own watcher, for example to try a change to it, set
+`CAGENTS_SENTINEL_HANDED_OVER=1`.
+
+Put this in `~/.config/systemd/user/cagents-main-sentinel.service`, replacing
 `/absolute/path/to/cagents` in both places:
 
 ```ini
@@ -1141,7 +1151,7 @@ Description=Compile cagents main after merges
 
 [Service]
 Type=oneshot
-ExecStart=/absolute/path/to/cagents/.worktrees/main-build-sentinel-runner/scripts/main-build-sentinel --repository /absolute/path/to/cagents
+ExecStart=/absolute/path/to/cagents/.worktrees/main-build-sentinel-bootstrap/scripts/main-build-sentinel --repository /absolute/path/to/cagents
 TimeoutStartSec=infinity
 Environment=PATH=%h/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
 ```
