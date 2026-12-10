@@ -354,6 +354,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         )
         .unwrap();
         std::fs::write(home.join("fixture-idle-goal.json"), "null").unwrap();
+        std::fs::write(home.join("fixture-rollouts"), "").unwrap();
         std::fs::write(home.join("fixture-resume-audit"), "").unwrap();
         let Destination::New(spec) = &mut request.destination else {
             unreachable!();
