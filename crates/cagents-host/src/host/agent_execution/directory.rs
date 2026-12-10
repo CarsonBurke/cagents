@@ -4,6 +4,7 @@
 mod hosted;
 
 use hosted::hosted_sessions;
+pub(super) use hosted::live_session;
 pub(in crate::host) use hosted::{Live, live_sessions};
 
 use super::{SharedHost, caller, registry};

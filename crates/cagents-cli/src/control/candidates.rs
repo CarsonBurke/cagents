@@ -594,6 +594,7 @@ mod tests {
                 lineage: cagents::agent_execution::Lineage(session),
                 channel: None,
                 transcript_item: None,
+                identity: None,
             }),
             created_ms: 1,
             updated_ms: 2,

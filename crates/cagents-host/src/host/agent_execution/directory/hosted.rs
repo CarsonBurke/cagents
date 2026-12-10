@@ -63,36 +63,51 @@ impl Hosted {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let mut sessions = Vec::with_capacity(state.chats.len() + state.terminals.len());
         for (id, record) in &state.chats {
-            sessions.push(Self {
-                id: *id,
-                directory: record.session.launch.recipe.working_directory.clone(),
-                worker: Worker::Chat {
-                    provider: record.session.launch.provider,
-                    handle: record.handle.clone(),
-                    retiring: state.retiring_providers.contains_key(id),
-                },
-            });
+            sessions.push(Self::chat(&state, *id, record));
         }
         for (id, record) in &state.terminals {
             // The chat's own terminal or a managed agent's console would
             // present the same conversation a second time.
-            if state.chats.contains_key(id)
-                || crate::agent_execution::console_agent(&record.session.launch).is_some()
+            if !state.chats.contains_key(id)
+                && crate::agent_execution::console_agent(&record.session.launch).is_none()
             {
-                continue;
+                sessions.push(Self::terminal(&state, *id, record));
             }
-            sessions.push(Self {
-                id: *id,
-                directory: record.current_directory().to_path_buf(),
-                worker: Worker::Terminal {
-                    title: record.conversation_title().map(str::to_owned),
-                    display_title: record.display_title().map(str::to_owned),
-                    handle: record.handle.clone(),
-                    hook: state.terminal_hooks.get(id).copied(),
-                },
-            });
         }
         sessions
+    }
+
+    fn chat(
+        state: &super::super::HostState,
+        id: TerminalId,
+        record: &crate::host::chat::Record,
+    ) -> Self {
+        Self {
+            id,
+            directory: record.session.launch.recipe.working_directory.clone(),
+            worker: Worker::Chat {
+                provider: record.session.launch.provider,
+                handle: record.handle.clone(),
+                retiring: state.retiring_providers.contains_key(&id),
+            },
+        }
+    }
+
+    fn terminal(
+        state: &super::super::HostState,
+        id: TerminalId,
+        record: &crate::host::state::TerminalRecord,
+    ) -> Self {
+        Self {
+            id,
+            directory: record.current_directory().to_path_buf(),
+            worker: Worker::Terminal {
+                title: record.conversation_title().map(str::to_owned),
+                display_title: record.display_title().map(str::to_owned),
+                handle: record.handle.clone(),
+                hook: state.terminal_hooks.get(&id).copied(),
+            },
+        }
     }
 
     fn project(self, include_stopped: bool, now: u64) -> Option<Live> {
@@ -177,6 +192,21 @@ impl Hosted {
 /// shells matter.
 pub(in crate::host) fn live_sessions(host: &SharedHost) -> Vec<Live> {
     hosted_sessions(host, false)
+}
+
+pub(in crate::host::agent_execution) fn live_session(
+    host: &SharedHost,
+    id: TerminalId,
+) -> Option<Live> {
+    let session = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(record) = state.chats.get(&id) {
+            Hosted::chat(&state, id, record)
+        } else {
+            Hosted::terminal(&state, id, state.terminals.get(&id)?)
+        }
+    };
+    session.project(false, super::super::now())
 }
 
 pub(super) fn hosted_sessions(host: &SharedHost, include_stopped: bool) -> Vec<Live> {

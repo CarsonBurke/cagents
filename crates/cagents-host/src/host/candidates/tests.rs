@@ -470,6 +470,182 @@ fn listing_marks_a_candidate_with_new_commits_updated_since_it_was_viewed() {
 }
 
 #[test]
+fn candidate_list_counts_the_latest_diff_and_backfills_archived_rows() {
+    use crate::candidates::DiffStat;
+
+    let (temp, host, repo, worktree) = fixture();
+    std::fs::write(repo.join("notes"), "Remove this\nKeep this\n").unwrap();
+    git(&repo, &["add", "notes"]);
+    git(&repo, &["commit", "-m", "Notes"]);
+    git(&worktree, &["merge", "--ff-only", "main"]);
+
+    let id = Uuid::new_v4();
+    create(&host, id, &worktree);
+    let handle = host.lock().unwrap().candidates.clone().unwrap();
+    let read = || {
+        handle
+            .project_list_rows(&host, list(&host))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    assert_eq!(read().diff_stat, Some(DiffStat::default()));
+
+    std::fs::write(worktree.join("notes"), "New one\nNew two\nKeep this\n").unwrap();
+    git(&worktree, &["commit", "-am", "Revise notes"]);
+    assert_eq!(
+        read().diff_stat,
+        Some(DiffStat {
+            files: 1,
+            additions: 2,
+            deletions: 1
+        })
+    );
+
+    std::fs::write(
+        worktree.join("notes"),
+        "New one\nNew two\nNew three\nKeep this\n",
+    )
+    .unwrap();
+    git(&worktree, &["commit", "-am", "Finish notes"]);
+    show(&host, Request::Discard { id });
+    let archived = Some(DiffStat {
+        files: 1,
+        additions: 3,
+        deletions: 1,
+    });
+    assert_eq!(read().diff_stat, archived);
+
+    // A v1 store already had the observed object IDs, but no count yet.
+    let database = rusqlite::Connection::open(temp.path().join("candidates.sqlite3")).unwrap();
+    database
+        .execute_batch("DROP TABLE candidate_diff_stats; DROP TABLE candidate_author_identity;")
+        .unwrap();
+    host.lock().unwrap().candidates =
+        Some(Handle::at(&temp.path().join("candidates.sqlite3")).unwrap());
+    git(&repo, &["worktree", "remove", worktree.to_str().unwrap()]);
+    git(&repo, &["branch", "-D", "work"]);
+    let row = read();
+    assert!(row.candidate.worktree_gone);
+    assert_eq!(row.diff_stat, archived);
+    assert!(handle.store().row_metadata(std::iter::once(id)).unwrap()[&id].diff_checked);
+}
+
+#[test]
+fn candidate_list_keeps_filed_author_identity_and_reports_live_activity() {
+    use crate::{
+        agent::{Activity as AgentActivity, ActivityState, Provider},
+        agent_execution::HostedSession,
+        candidates::{Activity, AuthorIdentity},
+        model::{LaunchRecipe, TerminalContinuity},
+        terminal::{RenderStreamFixture, TerminalEvent},
+        terminal_ipc::TerminalDescriptor,
+    };
+
+    let (temp, host, _repo, worktree) = fixture();
+    host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&temp.path().join("workspace.sqlite3")).unwrap(),
+    );
+    let launch = |directory: PathBuf| {
+        let terminal = TerminalId::new();
+        let fixture = RenderStreamFixture::new(|_| {});
+        let recipe = LaunchRecipe::shell(directory).unwrap();
+        let mut state = host.lock().unwrap();
+        let proof = state.proof();
+        let mut session = TerminalDescriptor::relaunchable(terminal, recipe, None).session;
+        session.continuity = TerminalContinuity::Live {
+            host_session_id: proof.host_session_id.clone(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: proof.host_incarnation.clone(),
+        };
+        state.reserve_spawn(terminal).unwrap();
+        state
+            .finish_spawn(USER, session.clone(), fixture.handle.clone(), false)
+            .unwrap();
+        (session, fixture)
+    };
+
+    let (author, working) = launch(worktree.clone());
+    working.set_agent_activity(Some(AgentActivity::new(
+        Provider::Claude,
+        ActivityState::Working,
+    )));
+    crate::host::state::record_event(
+        &Arc::downgrade(&host),
+        author.id,
+        TerminalEvent::ConversationTitleChanged("Review transport".into()),
+    );
+    let registry = agent_execution::registry(&host).unwrap();
+    let authority = registry
+        .lock()
+        .unwrap()
+        .register_agent_authority(&HostedSession::Terminal(author.clone()))
+        .unwrap();
+    let id = Uuid::new_v4();
+    client::process_request(
+        &host,
+        AGENT,
+        ClientRequest::Candidates {
+            authority,
+            request: Request::Create {
+                id,
+                title: "Transport patch".into(),
+                description: String::new(),
+                directory: None,
+                base_branch: Some("main".into()),
+            },
+        },
+    )
+    .unwrap();
+
+    let read = || {
+        let handle = host.lock().unwrap().candidates.clone().unwrap();
+        handle
+            .project_list_rows(&host, list(&host))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let identity = Some(AuthorIdentity {
+        title: Some("Review transport".into()),
+        provider: Some(Provider::Claude),
+    });
+    assert_eq!(read().author_identity, identity);
+    assert_eq!(read().activity, Some(Activity::Working));
+
+    let nested = worktree.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let (peer, waiting) = launch(nested);
+    waiting.set_agent_activity(Some(AgentActivity::new(
+        Provider::Codex,
+        ActivityState::Question,
+    )));
+    assert_eq!(read().activity, Some(Activity::Waiting));
+
+    // Both workers can leave the directory and a downgraded store can
+    // rewrite the v1 record without losing the identity.
+    {
+        let mut state = host.lock().unwrap();
+        state.terminals.remove(&author.id);
+        state.terminals.remove(&peer.id);
+    }
+    let file = temp.path().join("candidates.sqlite3");
+    let database = rusqlite::Connection::open(&file).unwrap();
+    database
+        .execute(
+            "UPDATE candidates SET record = json_set(record, '$.title', 'Edited after downgrade')",
+            [],
+        )
+        .unwrap();
+    host.lock().unwrap().candidates = Some(Handle::at(&file).unwrap());
+    let row = read();
+    assert_eq!(row.candidate.title, "Edited after downgrade");
+    assert!(row.candidate.session_ended);
+    assert_eq!(row.author_identity, identity);
+    assert_eq!(row.activity, None);
+}
+
+#[test]
 fn feedback_failure_is_retryable_with_one_anchored_timeline_event() {
     let (_temp, host, _repo, worktree) = fixture();
     let id = Uuid::new_v4();

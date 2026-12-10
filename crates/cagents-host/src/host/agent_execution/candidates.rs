@@ -4,16 +4,18 @@ use super::{SharedHost, caller, registry};
 use crate::host::chat::Availability;
 use crate::{
     account::{AccountId, probe},
-    agent::Provider,
+    agent::{ActivityState, Provider},
     agent_execution::{
         Accepted, Authority, Destination, Lineage, Origin, Placement, Spec, State, Submit, Surface,
         Target,
         mailbox::{Message, Outgoing, Party, To},
     },
-    candidates::{Author, Candidate, FeedbackDelivery, SessionStatus},
+    candidates::{
+        Activity, Author, AuthorIdentity, Candidate, FeedbackDelivery, ListRow, SessionStatus,
+    },
     model::{ChannelId, MessageId, TerminalId},
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, hash::Hash, path::PathBuf};
 use uuid::Uuid;
 
 pub(in crate::host) fn author(
@@ -41,6 +43,7 @@ pub(in crate::host) fn author(
         }
         snapshot.items.last().map(|item| item.id.clone())
     });
+    let identity = super::directory::live_session(host, session).map(|live| identity(&live));
     let registry = registry(host)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let saved_channel = registry
@@ -58,6 +61,7 @@ pub(in crate::host) fn author(
         lineage: parent,
         channel,
         transcript_item,
+        identity,
     }))
 }
 
@@ -93,6 +97,122 @@ pub(in crate::host) fn statuses(
         (id, status)
     })
     .collect()
+}
+
+/// Candidate activity is computed per hosted session, independently of the
+/// number of candidates in a page. A waiting agent wins over a working peer.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::host) struct Roster {
+    sessions: HashMap<TerminalId, AuthorIdentity>,
+    lineages: HashMap<Lineage, TerminalId>,
+    by_lineage: HashMap<Lineage, Activity>,
+    by_channel: HashMap<ChannelId, Activity>,
+    by_worktree: HashMap<PathBuf, Activity>,
+}
+
+impl Roster {
+    pub(in crate::host) fn read(host: &SharedHost) -> Self {
+        let live = super::live_sessions(host);
+        let (lineages, channels) = registry(host).map_or_else(
+            |_| Default::default(),
+            |registry| {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                let lineages = registry
+                    .session_lineages(live.iter().map(|entry| entry.id))
+                    .unwrap_or_default();
+                let active = live
+                    .iter()
+                    .filter(|entry| activity(entry.state).is_some())
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>();
+                let channels = registry.session_channels(&active).unwrap_or_default();
+                (lineages, channels)
+            },
+        );
+        let mut roster = Self::default();
+        let mut worktrees = HashMap::new();
+        for entry in live {
+            let lineage = lineages
+                .get(&entry.id)
+                .copied()
+                .unwrap_or(Lineage(entry.id));
+            roster.sessions.insert(entry.id, identity(&entry));
+            roster.lineages.entry(lineage).or_insert(entry.id);
+            let Some(activity) = activity(entry.state) else {
+                continue;
+            };
+            note_activity(&mut roster.by_lineage, lineage, activity);
+            if let Some(channel) = channels.get(&entry.id) {
+                note_activity(&mut roster.by_channel, channel.id, activity);
+            }
+            let worktree = worktrees
+                .entry(entry.directory)
+                .or_insert_with_key(|directory| {
+                    crate::project_location::place_among(directory, &[]).worktree
+                });
+            if let Some(worktree) = worktree {
+                note_activity(&mut roster.by_worktree, worktree.clone(), activity);
+            }
+        }
+        roster
+    }
+
+    pub(in crate::host) fn project(&self, row: &mut ListRow) {
+        let candidate = &mut row.candidate;
+        let mut author_activity = None;
+        if let Some(author) = &candidate.author {
+            let live = self.sessions.get(&author.session).or_else(|| {
+                self.lineages
+                    .get(&author.lineage)
+                    .and_then(|id| self.sessions.get(id))
+            });
+            candidate.session_ended = live.is_none();
+            // Preexisting candidates have no filed identity. A live author
+            // can still supply the name until its conversation is closed.
+            if row.author_identity.is_none() {
+                row.author_identity = live.cloned();
+            }
+            author_activity = self.by_lineage.get(&author.lineage);
+        }
+        let channel = candidate
+            .channel
+            .and_then(|channel| self.by_channel.get(&channel));
+        let checkout = (!candidate.worktree_gone)
+            .then(|| self.by_worktree.get(&candidate.worktree))
+            .flatten();
+        row.activity = [author_activity, channel, checkout]
+            .into_iter()
+            .flatten()
+            .copied()
+            .max_by_key(|activity| *activity == Activity::Waiting);
+    }
+}
+
+fn identity(live: &super::directory::Live) -> AuthorIdentity {
+    AuthorIdentity {
+        title: live
+            .title
+            .as_ref()
+            .filter(|title| !title.trim().is_empty())
+            .or(live.terminal_title.as_ref())
+            .cloned(),
+        provider: live.provider,
+    }
+}
+
+fn activity(state: ActivityState) -> Option<Activity> {
+    if state.waits_on_user() {
+        Some(Activity::Waiting)
+    } else {
+        (state == ActivityState::Working).then_some(Activity::Working)
+    }
+}
+
+fn note_activity<K: Eq + Hash>(activities: &mut HashMap<K, Activity>, key: K, activity: Activity) {
+    let previous = activities.entry(key).or_insert(activity);
+    if activity == Activity::Waiting {
+        *previous = activity;
+    }
 }
 
 /// The session that now runs the authoring agent: the original, or the one
