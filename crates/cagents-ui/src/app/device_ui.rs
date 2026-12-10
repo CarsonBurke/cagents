@@ -4016,7 +4016,11 @@ impl Cagents {
         // Copy warnings and choices from the notices behind the dialog.
         rows.extend(self.device_copy_banners());
         if let Some(notice) = &state.notice {
-            rows.push(design::caption(notice).into());
+            rows.push(
+                design::caption(notice)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .into(),
+            );
         }
         if let Some(caption) = state.queued_browse_caption() {
             rows.push(design::caption(caption).into());
