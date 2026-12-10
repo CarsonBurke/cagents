@@ -3383,8 +3383,9 @@ To fix a failed step against the app as the steps left it, add
 and its native slot, for up to that long, never past its `--limit`. The
 failure says how to reach it. Use `drive observe` and `drive` to find the
 step that works, and `shot`, then `stop`. The next `pair` or `build` of the
-task ends a session left this way before it builds. Keep the time short:
-other agents wait for the slot. `stop --after SECONDS` ends any running
+task ends a session left this way before it builds; `cancel` does not. With
+`--keep-state`, what you change in it carries into that pair's first
+session. Keep the time short: other agents wait for the slot. `stop --after SECONDS` ends any running
 session after that long.
 
 `drive` passes its arguments to the host's `niri-harness`, so a steps file

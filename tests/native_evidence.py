@@ -3517,7 +3517,7 @@ exec(compile(code, "native-evidence copy helper", "exec"))
         self.run_tool("start", "after", "--startup-timeout", "600")
         for value in ("0", "1801", "soon"):
             self.assertEqual(self.run_tool("stop", "--after", value, check=False).returncode, 2, value)
-        self.assertIn("ends by itself within 1 seconds", self.run_tool("stop", "--after", "1").stdout)
+        self.assertIn("ends by itself in at most 1 s", self.run_tool("stop", "--after", "1").stdout)
         self.wait_for(lambda: self.lock_is_free(self.native_lock), 'self.lock_is_free(self.native_lock)')
         self.assertIn("none", self.run_tool("status").stdout)
 
@@ -4804,7 +4804,7 @@ class RemoteEvidence(unittest.TestCase):
         arguments = ("pair", "--before", str(before), "--after", str(after), "--steps", str(steps))
         result = self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("the after session stays open for up to 300 seconds", result.stderr)
+        self.assertIn("the after session stays open as the steps left it, for at most 300 seconds", result.stderr)
         self.assertIn("drive observe", result.stderr)
         calls = self.tool_calls()
         self.assertEqual(calls[-1], "stop --after 300")
@@ -4819,6 +4819,19 @@ class RemoteEvidence(unittest.TestCase):
         steps.write_text("false\n")
         self.run_tool(*arguments, check=False)
         self.assertEqual(self.tool_calls()[-1], "stop")
+        # Nor is a session said to stay that couldn't be kept.
+        (self.remote_task / "stop-fails").touch()
+        result = self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
+        self.assertNotIn("stays open", result.stderr)
+        (self.remote_task / "stop-fails").unlink()
+        # A session started by hand is not ended by a build.
+        self.run_tool("stop")
+        steps.write_text("false\n")
+        self.run_tool(*arguments, "--keep-on-failure", "300", check=False)
+        self.run_tool("stop")
+        self.run_tool("start", "after")
+        self.run_tool("build", "before", str(before))
+        self.assertIn("session: after", self.run_tool("status").stdout)
 
     def test_a_pair_keeps_a_failed_session_for_a_bounded_time(self) -> None:
         for value in ("0", "1801", "soon"):

@@ -83,7 +83,7 @@ or underscores, names the task on HOST: ~/.local/state/cev/NAME there.
                   --keep-on-failure leaves the session whose steps failed
                   open for up to SECONDS (1-1800, never past its --limit), to
                   look at with drive and shot; stop, or the next pair or build
-                  of the task, ends it.
+                  of the task, ends it, and cancel does not.
                   The pair runs as a job of its own, which this command only
                   follows: a tool that ends the command leaves the pair
                   running. It runs the steps as they were when it started.
@@ -654,10 +654,10 @@ $(app_settings)"'
         side=$1 expected=$2
         shift 2
         verify_build_revision "$side" "$expected"
-        # A session started by hand is not one a failed pair left open.
-        rm -f -- "$task/pair-kept"
         # The detached session must not keep this lock after start returns.
         evidence start "$side" "$@" 9>&-
+        # A session started by hand is not one a failed pair left open.
+        rm -f -- "$task/pair-kept"
     ' "$side" "$(recorded_revision "$side")" "$@"
 }
 
@@ -716,7 +716,7 @@ $locked_prelude"'
         running=$(sed -n "s/^session: \([a-z]*\),.*/\1/p" <<<"$status")
         # A session a failed pair left to look at ends with the next build.
         if [ -e "$task/pair-kept" ]; then
-            [ -z "$running" ] || evidence stop >/dev/null 9>&- || exit 12
+            evidence stop >/dev/null 9>&- || exit 12
             rm -f -- "$task/pair-kept"
             running=
         fi
@@ -952,8 +952,8 @@ cmd_pair() {
         printf 'running %s on %s\n' "$side" "$host"
         status=0
         on_host --long "$locked_prelude"'
-            side=$1 expected=$2 body=$3 keep=$4
-            shift 4
+            side=$1 expected=$2 body=$3 keep=$4 route=$5
+            shift 5
             verify_build_revision "$side" "$expected"
             # A lost connection sends TERM; the session still stops.
             trap "evidence stop >/dev/null 2>&1 || :" EXIT
@@ -967,30 +967,30 @@ cmd_pair() {
             export tool task
             status=0
             SIDE=$side bash -euo pipefail "$steps" 9>&- || status=$?
-            trap - EXIT
             # Kept as it failed, for a while, to look at; the next pair or
-            # build of this task ends it.
-            if [ "$status" -ne 0 ] && [ "$keep" -gt 0 ] && evidence stop --after "$keep" >/dev/null 9>&-; then
-                : >"$task/pair-kept"
+            # build of this task ends it. Until it is marked, a lost
+            # connection still stops it.
+            if [ "$status" -ne 0 ] && [ "$keep" -gt 0 ] &&
+                evidence stop --after "$keep" >/dev/null 9>&- && : >"$task/pair-kept"; then
+                trap - EXIT
+                printf "%s\n" "the $side session stays open as the steps left it, for at most $keep seconds and no later than its --limit." \
+                    "Look with: $route drive observe" "Try a step with: $route drive ..., and take: $route shot NAME" \
+                    "End it with: $route stop (cancel does not); the next pair or build of this task ends it too." >&2
                 exit "$status"
             fi
+            trap - EXIT
             if ! stopped=$(evidence stop 2>&1); then
                 printf "%s\n" "$stopped" >&2
                 [ "$status" -ne 0 ] || status=1
             fi
             exit "$status"
-        ' "$side" "$(recorded_revision "$side")" "$(cat -- "$steps")" "$keep" "${options[@]}" || status=$?
+        ' "$side" "$(recorded_revision "$side")" "$(cat -- "$steps")" "$keep" \
+            "scripts/native-evidence --remote $host --task $task" "${options[@]}" || status=$?
         fetch_shots
         if [ "$status" -ne 0 ]; then
-            local skipped= kept=
+            local skipped=
             [ "$index" -eq 0 ] && skipped="; the ${sides[1]} side was not built or run"
-            if [ "$keep" -gt 0 ]; then
-                local route="scripts/native-evidence --remote $host --task $task"
-                kept=$'\n'"the $side session stays open for up to $keep seconds as the steps left it, unless it failed to start: "
-                kept+="look with $route drive observe, try a step with $route drive ..., or take $route shot NAME; "
-                kept+="$route stop ends it, and so does the next pair or build of this task"
-            fi
-            die "the steps failed on the $side side (status $status)$skipped; the shots taken so far are in $task/shots$kept" "$status"
+            die "the steps failed on the $side side (status $status)$skipped; the shots taken so far are in $task/shots" "$status"
         fi
     done
     printf 'shots in %s\n' "$task/shots"

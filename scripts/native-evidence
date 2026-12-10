@@ -177,10 +177,10 @@ both use the same fixture data and selected providers.
                   panes show existing conversations and retained history,
                   and start a provider only when asked to in the pane.
   stop            End the session, its daemon and its processes; release its slot.
+                  Also ends what remains of a session whose supervisor was killed.
   stop --after SECONDS
                   Leave the running session for at most SECONDS more (1-1800,
                   never past its --limit), then end it as stop does.
-                  Also ends what remains of a session whose supervisor was killed.
   save-seed       Keep the stopped fixture as the data every later start restores.
   seed --profile NAME [--seed N] [--side SIDE]
                   Generate a workspace with scripts/fixture-workspace (see
@@ -2506,11 +2506,13 @@ cmd_stop() {
         [ "$1" = --after ] && [ "$#" -eq 2 ] || die 'usage: stop [--after SECONDS]' 2
         [[ $2 =~ ^[1-9][0-9]*$ ]] && [ "$2" -le "$maximum_limit" ] ||
             die "stop --after takes 1 to $maximum_limit seconds" 2
+        # Under the lock a start takes, so this can't reach the next session.
+        lock_fixture_lifecycle
         live_session || die 'no session is running'
         # The session's supervisor ends it then, if its limit hasn't first.
         printf '%s\n' "$((EPOCHSECONDS + $2))" >"$state/stop-at.new"
         mv -- "$state/stop-at.new" "$state/stop-at"
-        printf 'the %s session ends by itself within %s seconds\n' "$(cat "$state/side")" "$2"
+        printf 'the %s session ends by itself in at most %s s\n' "$(cat "$state/side")" "$2"
         return
     fi
     lock_fixture_lifecycle
