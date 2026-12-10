@@ -2667,6 +2667,52 @@ impl Cagents {
         iced::widget::operation::focus(self.project_ui.focus_target()).map(cosmic::Action::App)
     }
 
+    /// What removing the project closes, and what it leaves where it is.
+    fn project_removal_note(&self, removal: &ProjectRemoval) -> String {
+        let sessions = match removal.kind {
+            ProjectKind::Folder => {
+                "Terminals and chats in this folder, including detached sessions, will close."
+            }
+            ProjectKind::Git => {
+                "Terminals and chats in its worktrees, including detached sessions, will close."
+            }
+        };
+        // A project that could not be read may have no folder left to
+        // keep, so its dialog says why it could not be read and promises
+        // only that removing it touches nothing on disk.
+        let kept = match self.project_removal_read_failure(removal) {
+            Some(reason) => format!(
+                "Couldn’t read this project. {} Any project files stay {}.",
+                crate::ui_controls::sentence(reason),
+                files_stay()
+            ),
+            None => match removal.kind {
+                ProjectKind::Folder => {
+                    format!("The folder and its files stay {}.", files_stay())
+                }
+                ProjectKind::Git => format!(
+                    "The repository, worktrees, and branches stay {}.",
+                    files_stay()
+                ),
+            },
+        };
+        format!("{sessions} {kept}")
+    }
+
+    /// Why the project a removal names could not be read, as its row says
+    /// now: the listed project's failed read, or the unavailable row's.
+    fn project_removal_read_failure(&self, removal: &ProjectRemoval) -> Option<&str> {
+        match removal.project {
+            Some(project) => self.sidebar_model.project(project)?.unreachable.as_deref(),
+            None => self
+                .sidebar_model
+                .unavailable_projects
+                .iter()
+                .find(|row| row.repository == removal.repository)
+                .map(|row| row.reason.as_str()),
+        }
+    }
+
     /// Confirms a removal asked for from an unavailable row. A checkout that
     /// loaded meanwhile is a listed project now, with whatever that brings
     /// to confirm, so it is asked about again as one.
@@ -2964,16 +3010,7 @@ impl Cagents {
                         .to_string(),
                 ),
                 super::notice_body(detail),
-                super::notice_detail(match removal.kind {
-                    ProjectKind::Folder => format!(
-                        "Terminals and chats in this folder, including detached sessions, will close. The folder and its files stay {}.",
-                        files_stay()
-                    ),
-                    ProjectKind::Git => format!(
-                        "Terminals and chats in its worktrees, including detached sessions, will close. The repository, worktrees, and branches stay {}.",
-                        files_stay()
-                    ),
-                }),
+                super::notice_detail(self.project_removal_note(removal)),
             ];
             if let Some(reason) = workspace_hold {
                 rows.push(super::notice_detail(reason));
@@ -4398,6 +4435,13 @@ pub(in crate::app) mod tests {
         assert_eq!(removal.channels, BTreeSet::from([channel]));
         assert!(removal.local_channels.is_empty());
         assert_eq!(removal.registry, app.workspace_model.identity);
+        // The folder is gone, so the dialog says so rather than promising
+        // that it stays on disk (#7465).
+        assert_eq!(
+            app.project_removal_note(removal),
+            "Terminals and chats in this folder, including detached sessions, will close. \
+             Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk."
+        );
 
         // The checkout loads while the dialog is open.
         let project = ProjectId::new();
@@ -4410,6 +4454,12 @@ pub(in crate::app) mod tests {
             vec![],
             vec![],
         ));
+        assert_eq!(
+            app.project_removal_note(app.project_ui.remove_dialog.as_ref().unwrap()),
+            "Terminals and chats in this folder, including detached sessions, will close. \
+             The folder and its files stay on disk.",
+            "a folder that loaded is kept again"
+        );
         drop(app.handle_project_action(Action::ConfirmRemove));
         let removal = app
             .project_ui

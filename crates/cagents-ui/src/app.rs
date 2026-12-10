@@ -22743,7 +22743,13 @@ fn project_path_error(path: &Path, kind: Option<ProjectKind>, error: std::io::Er
     let (location, subject) = project_read_location(path, kind);
     tracing::debug!(path = %path.display(), %error, "Project path could not be read");
     match error.kind() {
-        std::io::ErrorKind::NotFound => format!("No {subject} found at {}", location.display()),
+        std::io::ErrorKind::NotFound if location != path && location.is_dir() => {
+            format!(
+                "Could not read Git metadata for the checkout at {}",
+                location.display()
+            )
+        }
+        std::io::ErrorKind::NotFound => format!("No folder found at {}", location.display()),
         std::io::ErrorKind::PermissionDenied => {
             format!(
                 "Permission denied reading the {subject} at {}",

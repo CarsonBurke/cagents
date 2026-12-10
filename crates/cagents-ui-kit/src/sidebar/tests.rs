@@ -12290,7 +12290,7 @@ fn an_unavailable_shared_project_recovers_as_an_unreadable_project_does() {
     model.unavailable_projects.push(UnavailableProject {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
-        reason: "No checkout found at /mnt/tools".into(),
+        reason: "No folder found at /mnt/tools".into(),
         reloading: false,
     });
     assert_ne!(cache.generation(&model, &state), empty);
@@ -12300,7 +12300,7 @@ fn an_unavailable_shared_project_recovers_as_an_unreadable_project_does() {
         let names = accessible_names(&renderer, body(&model, &state, compact, false));
         assert!(
             names.iter().any(|name| name
-                == "Couldn’t read project Shared tools. No checkout found at /mnt/tools. Try again"),
+                == "Couldn’t read project Shared tools. No folder found at /mnt/tools. Try again"),
             "compact {compact}: {names:?}"
         );
         let actions = frame_enter_presses(&renderer, body(&model, &state, compact, false));
@@ -12345,7 +12345,7 @@ fn an_unavailable_rows_reason_is_aligned_with_its_name() {
     model.unavailable_projects.push(UnavailableProject {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
-        reason: "No checkout found at /mnt/tools".into(),
+        reason: "No folder found at /mnt/tools".into(),
         reloading: false,
     });
     let texts = drawn_texts(
@@ -12367,7 +12367,7 @@ fn an_unavailable_rows_reason_is_aligned_with_its_name() {
         ),
         (
             "Shared tools",
-            "Couldn’t read this project. No checkout found at /mnt/tools.",
+            "Couldn’t read this project. No folder found at /mnt/tools.",
         ),
     ] {
         assert!(
@@ -12381,6 +12381,39 @@ fn an_unavailable_rows_reason_is_aligned_with_its_name() {
             "{name}'s actions are not under it: {texts:?}"
         );
     }
+}
+
+/// A dialog disables an unavailable row's Try again and Remove… without
+/// dropping either, so the row keeps its shape under the dialog (#7465).
+#[test]
+fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
+    let mut unreadable = project();
+    unreadable.unreachable = Some("No folder found at /work/cagents".into());
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![unreadable]);
+    model.unavailable_projects.push(UnavailableProject {
+        name: "Shared tools".into(),
+        repository: "/mnt/tools".into(),
+        reason: "No folder found at /mnt/tools".into(),
+        reloading: false,
+    });
+    let state = SidebarState::default();
+    let drawn = |modal_open: bool| {
+        let mut texts = drawn_texts(project_list(&model, &state, false, modal_open), 320.0);
+        texts.retain(|(text, _)| text == "Try again" || text == "Remove…");
+        texts
+    };
+    let open = drawn(false);
+    assert_eq!(
+        open.iter().filter(|(text, _)| text == "Remove…").count(),
+        2,
+        "{open:?}"
+    );
+    assert_eq!(drawn(true), open, "a dialog moves or drops a row's action");
+    let renderer = headless_renderer();
+    assert!(
+        frame_enter_presses(&renderer, body(&model, &state, false, true)).is_empty(),
+        "the dialog still withholds both"
+    );
 }
 
 /// An unavailable project is drawn where its project will sort once it
