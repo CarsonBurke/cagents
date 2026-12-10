@@ -5541,6 +5541,38 @@ pub(in crate::host) fn reopened_unnamed_login(
     stopped_login::reopened_unnamed(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
 }
 
+/// Park only when a normal Codex resume can rebuild the same physical home
+/// from the saved recipe and daemon environment, without per-start overrides.
+pub(super) fn require_reproducible_codex_account(
+    session: &Session,
+    handle: &Handle,
+) -> Result<(), ProtocolError> {
+    let captured = direct_resume_account(handle)?;
+    let launch = prepare_native_process_launch(
+        &session.launch,
+        Some(crate::model::agent_recovery::fresh_native_environment(
+            Provider::Codex,
+            false,
+        )),
+        &BTreeMap::new(),
+        None,
+    )?;
+    let selected = crate::account::scope::LaunchAccountScope::resolve(
+        Provider::Codex,
+        &launch.recipe.working_directory,
+        &launch.recipe.arguments,
+        |name| {
+            launch
+                .recipe
+                .environment
+                .get(name)
+                .map(std::ffi::OsString::from)
+        },
+    )
+    .map_err(retryable_unavailable)?;
+    require_same_resume_account(captured, &selected)
+}
+
 fn require_same_account_for_direct_resume(
     original: &CloseTarget,
     spec: &chat::protocol::ProcessSpec,
@@ -6376,6 +6408,18 @@ fn prepare_resume(
     // proved retired or abandoned actor is not a present owner.
     if !retirement.is_classified() && has_native_owner(&ended)? {
         return Ok(ended);
+    }
+    if source.launch.provider == Provider::Codex {
+        let parked = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chats
+            .get(&source.id)
+            .filter(|record| record.handle.provider_parked())
+            .map(|record| record.handle.clone());
+        if let Some(handle) = parked {
+            require_reproducible_codex_account(&source, &handle)?;
+        }
     }
     if prepare_shared_codex_join(host, &source)? {
         return Ok(source);

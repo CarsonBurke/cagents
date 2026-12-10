@@ -213,6 +213,15 @@ impl Retirement {
             .unwrap_or_else(|p| p.into_inner())
             .agent_for_session(id)
             .ok()??;
+        if candidate.provider == Provider::Codex {
+            let Some(crate::agent_execution::HostedSession::Chat(source)) = &agent.session else {
+                return None;
+            };
+            if super::super::require_reproducible_codex_account(source, &candidate.handle).is_err()
+            {
+                return None;
+            }
+        }
         let gate = agent_execution::start_gate(host, agent.id);
         let _starts = gate.try_lock().ok()?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
