@@ -14504,6 +14504,34 @@ fn the_model_search_names_the_model_enter_takes_to_assistive_technologies() {
     assert_eq!(by_id(top).is_selected(), Some(false));
     assert_eq!(by_id(current).is_selected(), Some(true));
 
+    // A provider that lists a model twice gets a node for each row.
+    let doubled = [model("gpt-5.5", "GPT-5.5"), model("gpt-5.5", "GPT-5.5")];
+    let doubled_offers = picker_offers(&doubled, &claude);
+    let (mut list, _) = model_list(
+        target,
+        &doubled_offers,
+        true,
+        (Provider::Claude, Some("opus")),
+        "",
+        Provider::Codex,
+    );
+    let (tree, node) = laid_out(&mut list, &renderer, iced::Size::new(500.0, 800.0));
+    let accessible = list.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let listbox = a11y_nodes(&accessible)
+        .map(|node| node.node())
+        .find(|node| node.role() == Role::ListBox)
+        .expect("the models are a list box");
+    let mut children = listbox.children().to_vec();
+    let count = children.len();
+    children.sort_unstable();
+    children.dedup();
+    assert_eq!(children.len(), count, "no node is listed twice");
+    drop(list);
+
     // An empty search takes nothing on Enter, so names no model.
     let accessible = read("");
     let field = a11y_nodes(&accessible)

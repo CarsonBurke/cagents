@@ -11239,6 +11239,7 @@ fn model_list<'a>(
     let headed = draft && offers.len() > 1;
     let mut enter = top.is_some();
     let mut answer = None;
+    let mut seen = HashMap::<String, usize>::new();
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if groups.is_empty() {
         rows.push(
@@ -11310,13 +11311,22 @@ fn model_list<'a>(
             let submits = std::mem::take(&mut enter);
             // The same node in every snapshot: the search names the row
             // Enter takes as its active descendant.
+            let key = match id {
+                Some(id) => format!("chat-model-choice-{provider:?}-named-{id}"),
+                None => format!("chat-model-choice-{provider:?}-default"),
+            };
+            // A provider that lists a model twice gets a node for each row,
+            // since one node in two places is a tree assistive technology
+            // refuses.
+            let repeat = seen.entry(key.clone()).or_insert(0);
             let control = card_option_id(
                 target.card,
-                &match id {
-                    Some(id) => format!("chat-model-choice-{provider:?}-named-{id}"),
-                    None => format!("chat-model-choice-{provider:?}-default"),
+                &match *repeat {
+                    0 => key,
+                    repeat => format!("{key}#{repeat}"),
                 },
             );
+            *repeat += 1;
             if submits {
                 answer = Some(control.clone());
             }
