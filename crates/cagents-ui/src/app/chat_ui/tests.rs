@@ -1623,20 +1623,78 @@ fn combined_followup_attachment_limit_keeps_both_messages_editable() {
         .map(|index| Attachment::file(format!("{index}.png")))
         .collect::<Vec<_>>();
     runtime.followups = vec![Followup::new(0, "first".into(), attachments.clone(), None)];
-    runtime.replace_draft(text_editor::Content::with_text("second"));
+    let draft = "Keep this follow-up editable";
+    runtime.replace_draft(text_editor::Content::with_text(draft));
     runtime.attach([PathBuf::from("extra.png")]);
-    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
-    let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.followups.len(), 1);
-    assert_eq!(runtime.followups[0].attachments, attachments);
-    assert_eq!(runtime.composer.text().trim(), "second");
-    assert_eq!(runtime.attachments, [Attachment::file("extra.png")]);
-    assert!(
-        runtime
-            .composer_note()
-            .unwrap()
-            .contains("attachment limit")
-    );
+    assert_send_refusal(target, SendRefusal::QueuedAttachmentLimit, draft, || {
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Queue)));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(runtime.followups[0].attachments, attachments);
+        assert_eq!(runtime.composer.text().trim(), draft);
+        assert_eq!(runtime.attachments, [Attachment::file("extra.png")]);
+        assert!(
+            runtime
+                .composer_note()
+                .unwrap()
+                .contains("attachment limit")
+        );
+    });
+}
+
+#[test]
+fn a_chat_command_with_an_attachment_records_the_refused_send() {
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    let draft = "/compact";
+    let attachment = Attachment::file("/fixture/private.png");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).capabilities.compact = true;
+    runtime.replace_draft(text_editor::Content::with_text(draft));
+    runtime.replace_attachments(vec![attachment.clone()]);
+    let record = assert_send_recorded(target, draft, || {
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer.text(), draft);
+        assert_eq!(runtime.attachments, [attachment]);
+        assert!(runtime.composer_note().unwrap().contains("compaction"));
+    });
+    assert!(record.contains("reason=SubmissionRejected"));
+    assert!(!record.contains("/fixture/private.png"));
+}
+
+#[test]
+fn a_provider_conversation_switch_records_the_refused_send() {
+    let (mut app, card, target) = live_app_for(Provider::Omp, Some(KNOWN_THREAD));
+    let draft = "Keep the newer draft";
+    let refused = "Keep the recovered draft too";
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.replace_draft(text_editor::Content::with_text(draft));
+    runtime.show_refused_prompt(refused.into(), Vec::new());
+    assert!(runtime.history.recalling_recoverable());
+    let handle = runtime.handle().unwrap().clone();
+    let next_thread = "12345678-1234-4234-8234-123456789abc";
+    republish(&handle, |snapshot| {
+        snapshot.session_id = Some(next_thread.into())
+    });
+
+    // The provider's new thread is published before the window handles its wake.
+    let record = assert_send_recorded(target, refused, || {
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.composer.text(), draft);
+        assert!(
+            runtime
+                .composer_note()
+                .unwrap()
+                .contains("switched conversations")
+        );
+        assert!(!runtime.history.recalling_recoverable());
+    });
+    assert!(!record.contains(draft));
+    assert!(record.contains("reason=ProviderConversationChanged"));
+    assert!(!record.contains(next_thread));
 }
 
 #[test]
@@ -5994,34 +6052,34 @@ fn antigravity_routes_a_fresh_draft_and_keeps_an_existing_chat_on_its_home() {
     assert_eq!(original_chat.attachments, [attachment]);
 }
 
+pub(super) fn report_codex_quota(app: &mut Cagents, id: &account::AccountId, allowed: bool) {
+    let now = crate::chat::now_ms().unwrap();
+    let ticket = app
+        .account_ui
+        .begin_probe_for_test(id, account::schedule::Trigger::Focus, now);
+    drop(app.update(Message::AccountUi(
+        crate::app::account_ui::Action::ProbeFinished(ticket.answered(
+            account::probe::Outcome::Answered {
+                identity: None,
+                catalog: None,
+                snapshot: Box::new(account::codex::parse_rate_limits(
+                    &serde_json::json!({"ordinaryUsageAllowed": allowed}),
+                    now,
+                )),
+            },
+            false,
+        )),
+    )));
+}
+
 /// A live Codex conversation on automatic routing whose own account has
 /// run out while another has quota, so sending `draft` would move it.
 fn limited_automatic_chat(app: &mut Cagents, draft: &str) -> (CardId, Target) {
     let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
     let card = live_chat(app, Some(KNOWN_THREAD));
     let target = chat_runtime(app, card).target;
-    let now = crate::chat::now_ms().unwrap();
-    for (id, allowed) in [
-        (Account::system(Provider::Codex).id(), false),
-        (alternate.clone(), true),
-    ] {
-        let ticket =
-            app.account_ui
-                .begin_probe_for_test(&id, crate::account::schedule::Trigger::Focus, now);
-        let _ = app.update(Message::AccountUi(
-            crate::app::account_ui::Action::ProbeFinished(ticket.answered(
-                account::probe::Outcome::Answered {
-                    identity: None,
-                    catalog: None,
-                    snapshot: Box::new(account::codex::parse_rate_limits(
-                        &serde_json::json!({"ordinaryUsageAllowed": allowed}),
-                        now,
-                    )),
-                },
-                false,
-            )),
-        ));
-    }
+    report_codex_quota(app, &Account::system(Provider::Codex).id(), false);
+    report_codex_quota(app, &alternate, true);
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime
         .session

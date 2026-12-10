@@ -21560,10 +21560,11 @@ impl Cagents {
                     let recovering = runtime.history.recalling_recoverable();
                     runtime.refresh_session();
                     if recovering && !runtime.history.recalling_recoverable() {
-                        runtime.note_attempt(
+                        return self.decline_send(
+                            target,
+                            SendRefusal::ProviderConversationChanged,
                             "The provider switched conversations. Review the draft and send again.",
                         );
-                        return Task::none();
                     }
                 }
                 if runtime.choosing_attachments() {
@@ -21757,10 +21758,11 @@ impl Cagents {
                         .max_count
                         .is_some_and(|limit| count > limit)
                     {
-                        runtime.note_attempt(
+                        return self.decline_send(
+                            target,
+                            SendRefusal::QueuedAttachmentLimit,
                             "The combined queued message exceeds this chat's attachment limit.",
                         );
-                        return Task::none();
                     }
                     let id = runtime.next_written;
                     runtime.next_written += 1;
@@ -21810,8 +21812,7 @@ impl Cagents {
                 {
                     Ok(command) => command,
                     Err(refusal) => {
-                        runtime.note_attempt(refusal);
-                        return Task::none();
+                        return self.decline_send(target, SendRefusal::SubmissionRejected, refusal);
                     }
                 };
                 let continued = self.update_resume_continued(target.card);

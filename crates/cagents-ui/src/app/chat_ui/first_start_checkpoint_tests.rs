@@ -1,4 +1,4 @@
-use super::tests::chat_runtime as runtime;
+use super::tests::{assert_send_refusal, chat_runtime as runtime, report_codex_quota};
 use super::*;
 use crate::app::workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
 use crate::workspace_model::{
@@ -6,6 +6,7 @@ use crate::workspace_model::{
     delta::{EditEffects, EditReceipt, ViewRevision},
     views::View,
 };
+use cagents_conversation_history::wire::DraftPermissionResolution;
 
 fn fixture() -> (Cagents, tempfile::TempDir, CardId, Target) {
     fixture_for_provider(Provider::Codex)
@@ -170,8 +171,7 @@ fn no_starter(app: &Cagents, card: CardId) {
 
 #[test]
 fn a_device_first_send_waits_for_the_current_permission_answer() {
-    use cagents_conversation_history::wire::DraftPermissionResolution;
-
+    const DRAFT: &str = "First prompt remains local";
     for (mode, apply_remembered) in [("acceptEdits", false), ("bypassPermissions", true)] {
         let (mut app, _directory, card, target) = fixture_for_provider(Provider::Claude);
         let mut source = runtime(&app, card).session.clone();
@@ -204,8 +204,21 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
                 apply_remembered: true,
             }),
         )));
-        drop(app.start_chat_draft_on(target, None, backend.clone()));
+        assert_send_refusal(
+            target,
+            SendRefusal::DevicePermissionUnconfirmed,
+            DRAFT,
+            || {
+                drop(app.start_chat_draft_on(target, None, backend.clone()));
+            },
+        );
         let draft = runtime(&app, card);
+        assert!(
+            draft
+                .composer_note()
+                .unwrap()
+                .contains("Checking permission settings on the device")
+        );
         assert_eq!(draft.snapshot.permission_mode, None);
         assert_eq!(draft.composer.text(), "First prompt remains local");
         assert_eq!(draft.attachments, attachments);
@@ -220,8 +233,21 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
                 apply_remembered: false,
             }),
         )));
-        drop(app.start_chat_draft_on(target, None, backend.clone()));
+        assert_send_refusal(
+            target,
+            SendRefusal::DevicePermissionUnconfirmed,
+            DRAFT,
+            || {
+                drop(app.start_chat_draft_on(target, None, backend.clone()));
+            },
+        );
         let draft = runtime(&app, card);
+        assert!(
+            draft
+                .composer_note()
+                .unwrap()
+                .contains("couldn't confirm a fallback")
+        );
         assert_eq!(draft.chosen_permission_mode(), None);
         assert_eq!(draft.session, source);
         assert_eq!(draft.composer.text(), "First prompt remains local");
@@ -260,6 +286,125 @@ fn a_device_first_send_waits_for_the_current_permission_answer() {
                 .environment
                 .contains_key(REMEMBERED_DRAFT_PERMISSION)
         );
+    }
+}
+
+/// Prepare the reply to a permission query without contacting a device.
+fn check_device_account(app: &mut Cagents, target: Target) -> DeviceDraftStartPermission {
+    let current = Account::system(Provider::Codex).id();
+    let alternate = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    report_codex_quota(app, &current, false);
+    report_codex_quota(app, &alternate, true);
+
+    let shown = "read-only".to_owned();
+    let draft = app.chat_card_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut draft.snapshot).permission_mode = Some(shown.clone());
+    draft
+        .session
+        .launch
+        .recipe
+        .environment
+        .insert(account::routing::AUTOMATIC_MARKER.into(), "1".into());
+    let source = draft.session.clone();
+    app.replace_chat_conversation(target.card, source.clone());
+    let (account, generation, _) = app
+        .automatic_chat_account(target, PromptMode::Send)
+        .unwrap();
+    assert_eq!(account.id(), alternate);
+    assert_eq!(generation, None);
+
+    let mut candidate = source.clone();
+    candidate.id = TerminalId::new();
+    bind_chat_account(&mut candidate.launch.recipe, &account).unwrap();
+    let draft = runtime(app, target.card);
+    let text = draft.composer.text();
+    let checkpoint = DraftStartCheckpoint {
+        target,
+        attempt: uuid::Uuid::new_v4(),
+        source,
+        candidate,
+        writer: Arc::downgrade(&app.session.as_ref().unwrap().operation_store()),
+        registry: app.workspace_model.identity,
+        scope: app.draft_start_scope(target.card),
+        backend: draft_start_backend(),
+        revision: draft.revision,
+        resolved_text: text.clone(),
+        text,
+        attachments: draft.attachments.clone(),
+        model: draft
+            .snapshot
+            .selected_model
+            .clone()
+            .map(|model| (model, draft.snapshot.reasoning.clone())),
+        device_permission: Some(shown.clone()),
+    };
+    drop(app.check_device_draft_start(checkpoint.clone(), shown.clone(), account.clone()));
+    DeviceDraftStartPermission {
+        checkpoint,
+        shown,
+        account,
+    }
+}
+
+#[test]
+fn device_account_permission_check_records_why_the_first_send_stopped() {
+    for (reason, note) in [
+        (SendRefusal::StaleComposer, "The draft changed"),
+        (
+            SendRefusal::AccountUnavailable,
+            "The available account changed",
+        ),
+        (SendRefusal::DevicePermissionUnconfirmed, "couldn't check"),
+        (SendRefusal::PermissionModeChanged, "couldn't keep"),
+    ] {
+        let (mut app, _directory, card, target) = fixture();
+        let checked = check_device_account(&mut app, target);
+        let source = checked.checkpoint.source.clone();
+        let resolution = match reason {
+            SendRefusal::StaleComposer => {
+                app.chat_card_runtime_mut(target)
+                    .unwrap()
+                    .replace_draft(text_editor::Content::with_text("Edited during check"));
+                Ok(DraftPermissionResolution {
+                    mode: Some(checked.shown.clone()),
+                    apply_remembered: true,
+                })
+            }
+            SendRefusal::AccountUnavailable => {
+                report_codex_quota(&mut app, &Account::system(Provider::Codex).id(), true);
+                Ok(DraftPermissionResolution {
+                    mode: Some(checked.shown.clone()),
+                    apply_remembered: true,
+                })
+            }
+            SendRefusal::DevicePermissionUnconfirmed => {
+                Err("simulated device query failure".into())
+            }
+            SendRefusal::PermissionModeChanged => Ok(DraftPermissionResolution {
+                mode: Some("workspace-write".into()),
+                apply_remembered: false,
+            }),
+            _ => unreachable!(),
+        };
+        let draft = runtime(&app, card);
+        let text = draft.composer.text();
+        let attachments = draft.attachments.clone();
+        assert_send_refusal(target, reason, &text, || {
+            drop(
+                app.handle_chat_ui(Action::DeviceDraftStartPermissionChecked(
+                    Box::new(checked),
+                    resolution,
+                )),
+            );
+        });
+        let draft = runtime(&app, card);
+        assert_eq!(draft.draft_permission.checking_start, None);
+        assert!(draft.composer_note().unwrap().contains(note));
+        assert_eq!(draft.session, source);
+        assert_eq!(draft.composer.text(), text);
+        assert_eq!(draft.attachments, attachments);
+        assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
+        no_starter(&app, card);
     }
 }
 
