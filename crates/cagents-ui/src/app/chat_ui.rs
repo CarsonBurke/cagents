@@ -10891,7 +10891,12 @@ impl Cagents {
             return Err((
                 SendRefusal::AccountLaunchSettings,
                 format!(
-                    "Couldn’t change accounts while keeping this draft’s launch settings. {error}"
+                    "Couldn’t change accounts while keeping this draft’s launch settings.{} {error}",
+                    if automatic {
+                        " Your message wasn’t sent."
+                    } else {
+                        ""
+                    }
                 ),
             ));
         }
@@ -11676,7 +11681,7 @@ impl Cagents {
 
     /// Whether this composer's draft can't be sent now. Where it holds one,
     /// the composer says why, where Enter or Send was pressed; an empty one
-    /// has nothing to explain.
+    /// has nothing to explain, so the refusal is only recorded.
     fn refuse_send(&mut self, target: Target) -> bool {
         let Some((reason, note)) = self.chat_send_refusal(target) else {
             return false;
@@ -11686,6 +11691,8 @@ impl Cagents {
             .is_some_and(Runtime::composer_has_draft)
         {
             let _ = self.decline_send(target, reason, note);
+        } else {
+            reason.record(target.card, target.generation);
         }
         true
     }
