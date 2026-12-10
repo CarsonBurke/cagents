@@ -3,7 +3,7 @@
 use std::{borrow::Cow, path::Path, sync::Arc, time::Duration};
 
 use cagents_terminal_client::PendingInput;
-use cagents_ui_kit::file_drop::{Dropped, Insertion, Item, Spelling, URI_LIST};
+use cagents_ui_kit::file_drop::{Dropped, Insertion, Item, Payload, Spelling, URI_LIST};
 use cagents_ui_terminal::ClipboardPaste;
 use cagents_ui_transcript::chat_ui::clipboard_image::{self, Image};
 use cosmic::iced::clipboard::mime::AllowedMimeTypes;
@@ -343,23 +343,45 @@ impl Cagents {
         }
     }
 
-    pub(super) fn transfer_drop_to_device(
+    pub(super) fn handle_terminal_drop(
         &mut self,
         card: CardId,
-        dropped: Dropped,
+        payload: Payload,
+        input: PendingInput,
     ) -> Task<Message> {
-        let Some(handle) = self.live_transfer_terminal(card) else {
+        if !self
+            .live_transfer_terminal(card)
+            .is_some_and(|handle| input.belongs_to(handle))
+        {
+            input.discard();
             return Task::none();
+        }
+        // A device's shell can only open the copies made on the device.
+        let dropped = payload.decode();
+        let focus = cosmic::task::message(Message::FocusCard(card));
+        if crate::device::is_remote()
+            && let Dropped::Items(items) = &dropped
+            && items.iter().any(|item| matches!(item, Item::File(_)))
+        {
+            let id = self.begin_transfer(card, input, "the dropped files");
+            return Task::batch([self.transfer_files(id, dropped, "the dropped files"), focus]);
+        }
+
+        let insertion = dropped.insertion(Spelling::Shell);
+        let refusal = insertion.refusal();
+        let result = if insertion.text.is_empty() {
+            input.release()
+        } else {
+            input.paste(insertion.text, PasteOrigin::Drop)
         };
-        let input = match handle.reserve_input() {
-            Ok(input) => input,
-            Err(error) => {
-                self.report_terminal_input(Err(error));
-                return Task::none();
-            }
-        };
-        let id = self.begin_transfer(card, input, "the dropped files");
-        self.transfer_files(id, dropped, "the dropped files")
+        if let Err(error) = result {
+            self.report_terminal_input(Err(error));
+        } else if let Some(refusal) = refusal {
+            self.status = Some(TransientNotice::warning(refusal));
+        }
+        // A drop is aimed the way a click is, so typing carries on in
+        // the pane the drop landed in.
+        focus
     }
 
     fn transfer_files(
@@ -536,6 +558,86 @@ fn transfer_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_drop_holds_a_key_from_the_same_widget_event_batch() {
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+        use cosmic::iced::clipboard::dnd::{DndEvent, OfferEvent};
+        use cosmic::iced::{Event, Rectangle, Size, keyboard::key, mouse, window};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
+            panic!("terminal fixture");
+        };
+        let (handle, _receiver) =
+            cagents_terminal_client::HostedTerminalHandle::blocked_commands_for_test(session.id);
+        let terminal = TerminalSurface::from(handle);
+        app.cards
+            .insert(card, CardRuntime::Terminal(terminal.clone()));
+
+        let renderer = super::super::tests::headless_renderer();
+        let size = Size::new(900.0, 600.0);
+        let mut pane = app.card_view(card, true, false);
+        let mut tree = Tree::new(pane.as_widget());
+        let node =
+            pane.as_widget_mut()
+                .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+        let layout = Layout::new(&node);
+        let mut destinations = clipboard::DndDestinationRectangles::new();
+        pane.as_widget()
+            .drag_destinations(&tree, layout, &renderer, &mut destinations);
+        let destinations = destinations.into_rectangles();
+        let [destination] = destinations.as_slice() else {
+            panic!("expected one terminal drop target");
+        };
+        let id = Some(destination.id);
+        let mut messages = Vec::new();
+        let mut update = |event| {
+            let mut shell = Shell::new(&mut messages);
+            pane.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(size),
+            );
+            shell.is_event_captured()
+        };
+        update(Event::Dnd(DndEvent::Offer(
+            id,
+            OfferEvent::Enter {
+                x: destination.rectangle.x + 1.0,
+                y: destination.rectangle.y + 1.0,
+                mime_types: vec![URI_LIST.into()],
+                surface: window::Id::unique(),
+            },
+        )));
+        update(Event::Dnd(DndEvent::Offer(id, OfferEvent::Drop)));
+        update(Event::Dnd(DndEvent::Offer(
+            id,
+            OfferEvent::Data {
+                data: b"file:///tmp/report.txt\r\n".to_vec(),
+                mime_type: URI_LIST.into(),
+            },
+        )));
+        let key_captured = update(Event::Keyboard(
+            super::super::tests::KeyPress::named(key::Named::Enter)
+                .code(key::Code::Enter)
+                .event(),
+        ));
+
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, Message::TerminalDropped { .. }))
+        );
+        assert!(key_captured, "the following key must queue at the widget");
+        assert!(terminal.interrupt_pending_input());
+    }
 
     #[test]
     fn copied_file_lists_keep_the_drop_parser_and_its_file_order() {
