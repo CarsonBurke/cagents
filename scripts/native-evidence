@@ -48,12 +48,16 @@ Usage: scripts/native-evidence --task DIR COMMAND
 Sides are "before" and "after". Each has its own checkout and target directory;
 both use the same fixture data and selected providers.
 
-  build SIDE CHECKOUT [--integrated | --cef | --executables DIR]
+  build SIDE CHECKOUT [--integrated | --cef | --executables DIR] [--main]
                   Build the runner's three browserless executables in one of
                   the build host's shared slots, and keep them in the side's
-                  target. A clean checkout of a main commit that
-                  scripts/main-build-sentinel built takes its executables
-                  instead, without compiling. --executables copies an exact
+                  target. A side already built from the checkout as it is,
+                  with the same tools and compiler settings, is kept. A clean
+                  checkout of a main commit that scripts/main-build-sentinel
+                  or another task built takes its executables instead,
+                  without compiling; a clean before checkout of a commit on
+                  main, which --main says it is, is built once for every
+                  task and kept there. --executables copies an exact
                   browserless build from another side's dev-runtime directory,
                   or moves the executables from an external staging directory.
                   --integrated builds the UI with the embedded browser instead,
@@ -371,13 +375,25 @@ built_executables() {
 # Main's prebuilt executables were built without them, so such a build
 # compiles its own.
 build_environment_changed() {
+    [ -n "$(compiler_settings)" ]
+}
+
+# Those settings, sorted, one per line.
+compiler_settings() {
     local name
-    for name in $(compgen -e); do
+    for name in $(compgen -e | LC_ALL=C sort); do
         case $name in
-            RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_PROFILE_*) return 0 ;;
+            RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_PROFILE_*) printf 'env %s=%q\n' "$name" "${!name}" ;;
         esac
     done
-    return 1
+}
+
+# What a side's executables were built from, beyond its source and tools:
+# the build arguments for LANE in CHECKOUT, and the compiler settings. A side
+# keeps it in evidence-arguments, and is built again when it differs.
+build_record() {
+    build_arguments "$1" "$2"
+    compiler_settings
 }
 
 # The directory of main's prebuilt executables for CHECKOUT: a clean checkout
@@ -481,14 +497,14 @@ take_built() {
     if [ "$how" = reuse ]; then
         arguments=$(cat -- "$producer/evidence-arguments" 2>/dev/null) || arguments=
     else
-        arguments=$(build_arguments browserless "$checkout")
+        arguments=$(build_record browserless "$checkout")
     fi
     write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" browserless "$origin" "$arguments"
     exec 7>&-
 }
 
 cmd_build() {
-    local side=${1:-} checkout=${2:-} lane=browserless executables=''
+    local side=${1:-} checkout=${2:-} lane=browserless executables='' main_commit=false
     require_side "$side"
     [ -n "$checkout" ] || die 'build needs a checkout' 2
     shift 2
@@ -497,6 +513,9 @@ cmd_build() {
             # An unchanged side is never built again now; older wrappers
             # still ask for that of a before side taken from main.
             --reuse-main) shift ;;
+            # The checkout is of a commit on main, as the caller found, which
+            # other tasks may want too.
+            --main) main_commit=true; shift ;;
             --integrated) lane=integrated; shift ;;
             --cef) lane=cef; shift ;;
             --executables)
@@ -555,11 +574,11 @@ cmd_build() {
         return
     fi
     # A retry, or a pair run again after a failed step, finds its side
-    # already built from the same source, tools and arguments.
-    # It reads the side under the side's lock, as a build writes it. Main's
-    # copy taken earlier is found the same way after the sentinel drops it.
-    if ! build_environment_changed &&
-        (lock_build_side "$side" && built_current "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane"); then
+    # already built from the same source, tools, arguments and compiler
+    # settings. It reads the side under the side's lock, as a build writes
+    # it. Main's copy taken earlier is found the same way after the sentinel
+    # drops it.
+    if (lock_build_side "$side" && built_current "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane"); then
         printf 'already built %s (%s) at %s\n' "$side" "$lane" "$(git -C "$checkout" rev-parse HEAD)"
         return
     fi
@@ -573,10 +592,9 @@ cmd_build() {
     # Descriptor 5 holds that build's turn until it is kept.
     local shared=
     if [ "$side" = before ] && [ "$lane" = browserless ] && ! build_environment_changed &&
-        shared=$(shareable_build "$checkout"); then
-        mkdir -p -- "$main_builds/.building" && touch -- "$main_builds/.lock" ||
-            die "could not prepare $main_builds"
-        exec 5>"$main_builds/.building/$shared"
+        shared=$(shareable_build "$checkout" "$main_commit") &&
+        mkdir -p -- "$main_builds/.building" 2>/dev/null &&
+        { exec 5>"$main_builds/.building/$shared"; } 2>/dev/null; then
         if ! flock -n 5; then
             printf 'waiting for another task'"'"'s build of %s\n' "$shared"
             flock 5
@@ -586,6 +604,8 @@ cmd_build() {
             exec 5>&-
             return
         fi
+    else
+        shared=
     fi
     # Builds in shared slots skip the gate's disk guard, which starts the
     # pruner on its schedule and refuses a build when the disk is too full.
@@ -621,7 +641,7 @@ built_current() {
         [ "${recorded[2]-}" = "$cargo_bin" ] &&
         [ "${recorded[3]-}"$'\n'"${recorded[4]-}" = "$(source_state "$checkout")" ] &&
         [ "${recorded[5]-}" = "lane $lane" ] &&
-        [ "$(cat -- "$target/evidence-arguments")" = "$(build_arguments "$lane" "$checkout")" ] || return 1
+        [ "$(cat -- "$target/evidence-arguments")" = "$(build_record "$lane" "$checkout")" ] || return 1
     while IFS= read -r executable; do
         [ -f "$target/dev-runtime/$executable" ] && [ -x "$target/dev-runtime/$executable" ] || return 1
     done < <(build_arguments "$lane" "$checkout" | sed 's/.* //')
@@ -640,19 +660,28 @@ take_main_build() {
         [ -d "$prebuilt" ] || exit 1
         take_built "$side" "$checkout" "$prebuilt" copy "$zig" "$cargo_bin"
     ) 9<"$main_builds/.lock" || return 1
+    # Kept by use: of main's builds, the least recently used go first.
+    touch -c -- "$prebuilt" 2>/dev/null || :
     printf 'took %s at %s from main'"'"'s prebuilt executables\n' "$side" "$(git -C "$checkout" rev-parse HEAD)"
 }
 
-# The commit whose build CHECKOUT would make for every task: a clean checkout,
-# compiled through the same gate and lane as the commit's own. Its build
-# arguments are kept with it, and a task takes it only when they are its own.
+# The commit whose build CHECKOUT would make for every task, where a main
+# build sentinel keeps main's builds: a clean checkout of a commit on main,
+# as MAIN says or the checkout's origin/main shows, compiled through the same
+# gate and lane, from the same arguments, as the commit's own tool would, so
+# the sentinel and every task take it as their own.
 shareable_build() {
-    local checkout=$1 script
+    local checkout=$1 main=$2 script
+    [ -f "$main_builds/.lock" ] || return 1
+    [ "$main" = true ] ||
+        git -C "$checkout" merge-base --is-ancestor HEAD refs/remotes/origin/main 2>/dev/null || return 1
     [ -z "$(cd -- "$checkout" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
         git -c core.excludesFile=/dev/null status --porcelain=v1)" ] || return 1
     for script in cargo-lane cargo-gate; do
         cmp -s -- "$tool_root/scripts/$script" "$checkout/scripts/$script" || return 1
     done
+    [ "$(cd -- "$checkout" && scripts/native-evidence __build-arguments 2>/dev/null)" = \
+        "$(build_arguments browserless "$checkout")" ] || return 1
     git -C "$checkout" rev-parse HEAD
 }
 
@@ -663,19 +692,21 @@ publish_main_build() {
     local checkout=$1 commit=$2 target staging executable kept
     target=$(target_of before)
     [ ! -d "$main_builds/$commit" ] || return 0
-    built_current before "$checkout" "$(sed -n 2p "$target/evidence-source")" \
-        "$(sed -n 3p "$target/evidence-source")" browserless || return 1
     staging=$(mktemp -d -- "$main_builds/.incoming-$commit.XXXXXXXX") || return 1
-    while IFS= read -r executable; do
-        cp --reflink=auto -- "$target/dev-runtime/$executable" "$staging/$executable" || {
-            rm -rf -- "$staging"
-            return 1
-        }
-    done < <(built_executables "$checkout")
-    build_arguments browserless "$checkout" >"$staging/arguments" || {
+    # Copied under the side's lock, as it was built, so another build of
+    # the side can't replace it meanwhile.
+    if ! (
+        lock_build_side before 2>/dev/null
+        built_current before "$checkout" "$(sed -n 2p "$target/evidence-source")" \
+            "$(sed -n 3p "$target/evidence-source")" browserless || exit 1
+        while IFS= read -r executable; do
+            cp --reflink=auto -- "$target/dev-runtime/$executable" "$staging/$executable" || exit 1
+        done < <(built_executables "$checkout")
+        build_arguments browserless "$checkout" >"$staging/arguments"
+    ); then
         rm -rf -- "$staging"
         return 1
-    }
+    fi
     (
         flock -s 9 || exit 1
         mv -T -- "$staging" "$main_builds/$commit" 2>/dev/null
@@ -747,7 +778,7 @@ run_build() {
     [ "$(source_state "$checkout")" = "$revision" ] ||
         die "$checkout changed during the build; build it again"
     write_build_record "$target" "$checkout" "$zig" "$cargo_bin" "$revision" "$lane" '' \
-        "$(build_arguments "$lane" "$checkout")"
+        "$(build_record "$lane" "$checkout")"
     exec 7>&-
     printf 'built %s (%s) at %s\n' "$side" "$lane" "$(head -n1 <<<"$revision")"
 }
@@ -2523,6 +2554,11 @@ cmd_status() {
 # by native-evidence-remote, and of main by scripts/main-build-sentinel.
 if [ "${1:-}" = __build-arguments ]; then
     build_arguments browserless . "${2:-}"
+    exit 0
+fi
+# And what a side built here from the caller's checkout records of it.
+if [ "${1:-}" = __build-record ]; then
+    build_record browserless .
     exit 0
 fi
 

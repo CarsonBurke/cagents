@@ -1056,23 +1056,39 @@ class Evidence(unittest.TestCase):
         self.assertIn("built after", self.run_tool("build", "after", str(checkout)).stdout)
         self.assertTrue((self.logs / "cargo").exists())
         (self.logs / "cargo").unlink()
-        self.run_tool("build", "after", str(checkout),
-                      extra={"CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL": "2"})
+        measured = {"CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL": "2"}
+        self.run_tool("build", "after", str(checkout), extra=measured)
+        self.assertTrue((self.logs / "cargo").exists())
+        (self.logs / "cargo").unlink()
+        # Built with those settings, it is current for them alone.
+        self.assertIn("already built", self.run_tool("build", "after", str(checkout), extra=measured).stdout)
+        self.assertFalse((self.logs / "cargo").exists())
+        self.assertIn("built after", self.run_tool("build", "after", str(checkout)).stdout)
         self.assertTrue((self.logs / "cargo").exists())
         (self.logs / "cargo").unlink()
         (self.task / "target-after" / "evidence-arguments").write_text("--other\n")
         self.run_tool("build", "after", str(checkout))
         self.assertTrue((self.logs / "cargo").exists())
 
-    def shared_checkout(self, name: str = "before") -> Path:
-        """A clean checkout that builds through this tool's gate and lane, as
-        a main commit does when the tool is run from a recent branch."""
+    def shared_checkout(self, name: str = "before", *, on_main: bool = True,
+                        arguments: str | None = None) -> Path:
+        """A clean checkout of a main commit that builds through this tool's
+        gate and lane, from the arguments its own tool lists, as a main commit
+        does when the tool is run from a recent branch, where a sentinel keeps
+        main's builds."""
         path = self.checkout(name)
         for script in ("cargo-lane", "cargo-gate"):
             shutil.copy(REPOSITORY / "scripts" / script, path / "scripts" / script)
+        own = f"printf '%s\\n' {shlex.quote(arguments)}" if arguments is not None \
+            else f"exec {shlex.quote(str(SCRIPT))} __build-arguments"
+        write_executable(path / "scripts" / "native-evidence", f"#!/bin/bash\n{own}\n")
         git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
         subprocess.run([*git, "add", "."], check=True, env=self.env)
         subprocess.run([*git, "commit", "-qm", "tool"], check=True, env=self.env)
+        if on_main:
+            subprocess.run([*git, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True, env=self.env)
+        self.main_builds.mkdir(parents=True, exist_ok=True)
+        (self.main_builds / ".lock").touch()
         return path
 
     def head(self, checkout: Path) -> str:
@@ -1108,8 +1124,22 @@ class Evidence(unittest.TestCase):
         dirty = self.shared_checkout("dirty")
         (dirty / "edited").write_text("new")
         self.run_tool("build", "before", str(dirty))
-        self.assertEqual([p for p in self.main_builds.glob("*") if not p.name.startswith(".")]
-                         if self.main_builds.exists() else [], [])
+        # Another branch's commit, which would show its changes as main's.
+        self.run_tool("build", "before", str(self.shared_checkout("branch", on_main=False)))
+        # One its own tool builds otherwise, which the sentinel and other
+        # tasks would then never take.
+        self.run_tool("build", "before", str(self.shared_checkout("older", arguments="--other cagents")))
+        self.assertEqual([p for p in self.main_builds.glob("*") if not p.name.startswith(".")], [])
+        # A commit on main, as the caller says, is kept.
+        branch = self.root / "branch"
+        self.assertIn("for other tasks", self.run_tool("build", "before", str(branch), "--main", extra={
+            "CAGENTS_EVIDENCE_TASK": str(self.root / "other-task")}).stdout)
+
+    def test_without_a_sentinel_nothing_is_kept(self) -> None:
+        checkout = self.shared_checkout()
+        (self.main_builds / ".lock").unlink()
+        self.assertNotIn("for other tasks", self.run_tool("build", "before", str(checkout)).stdout)
+        self.assertEqual(list(self.main_builds.iterdir()), [])
 
     def test_kept_builds_stay_few(self) -> None:
         for number in range(3):
@@ -3566,6 +3596,15 @@ REMOTE_TOOL = """
         printf -- '--profile dev-runtime --bin %s\\n' cagents cagentsd cagents-ui
         exit 0
     fi
+    # The arguments and the compiler settings, which a side records.
+    record() {
+        printf -- '--profile dev-runtime --bin %s\\n' cagents cagentsd cagents-ui
+        [ -z "${RUSTFLAGS+x}" ] || printf 'env RUSTFLAGS=%q\\n' "$RUSTFLAGS"
+    }
+    if [ "$1" = __build-record ]; then
+        record
+        exit 0
+    fi
     [ "$1" = --task ] && task=$2 && shift 2
     printf '%s\\t%s\\n' "$task" "$*" >> "$STUB_LOG/remote-tool"
     env > "$STUB_LOG/remote-env"
@@ -3597,7 +3636,7 @@ REMOTE_TOOL = """
                revision=$(git -C "$3" rev-parse HEAD)
                [ ! -f "$task/wrong-revision" ] || revision=$(cat "$task/wrong-revision")
                printf '%s\\n' "$3" zig cargo "$revision" tree "lane browserless" > "$task/target-$2/evidence-source"
-               printf -- '--profile dev-runtime --bin %s\\n' cagents cagentsd cagents-ui > "$task/target-$2/evidence-arguments"
+               record > "$task/target-$2/evidence-arguments"
                if [ "${4:-}" = --executables ]; then
                    printf '%s\\n' "$5" > "$task/executables-$2"
                    cat "$5"/* > "$task/took-$2"
@@ -4292,6 +4331,27 @@ class RemoteEvidence(unittest.TestCase):
         (self.remote_task / "target-after" / "evidence-arguments").write_text("--other\n")
         self.run_tool("build", "after", str(checkout))
         self.assertTrue((self.logs / "gate").exists())
+        (self.logs / "gate").unlink()
+        # And one made with other compiler settings, either way.
+        measured = {"RUSTFLAGS": "-Copt-level=1"}
+        self.run_tool("build", "after", str(checkout), extra=measured)
+        self.assertTrue((self.logs / "gate").exists())
+        (self.logs / "gate").unlink()
+        self.assertIn("already built", self.run_tool("build", "after", str(checkout), extra=measured).stdout)
+        self.assertFalse((self.logs / "gate").exists())
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((self.logs / "gate").exists())
+
+    def test_a_before_side_on_main_is_built_for_every_task(self) -> None:
+        on_main = self.checkout("before", {"src.rs": "\n"})
+        subprocess.run(["git", "-C", str(on_main), "update-ref", "refs/remotes/origin/main", "HEAD"],
+                       check=True, env=self.env)
+        self.run_tool("build", "before", str(on_main))
+        self.assertIn("--main", self.tool_calls()[-1])
+        # A change under review is not main's.
+        (on_main / "new.rs").write_text("fn new() {}\n")
+        self.run_tool("build", "before", str(on_main))
+        self.assertNotIn("--main", self.tool_calls()[-1])
 
     def test_a_legacy_session_running_from_the_tool_checkout_is_not_changed_under_it(self) -> None:
         self.run_tool("build", "after", str(self.tool), "--integrated")
