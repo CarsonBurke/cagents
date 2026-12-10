@@ -62,7 +62,16 @@ impl FencedTarget {
     /// Identifies the worktree at `path`, a canonical directory registered
     /// with `repository`, as it is now.
     pub fn capture(repository: &Path, path: &Path, branch: Option<String>) -> Result<Self, String> {
-        let checkout = crate::fs_safety::Root::open(path).map_err(|error| error.to_string())?;
+        let open = |path, replaced: &str| {
+            crate::fs_safety::Root::open(path).map_err(|error| {
+                if crate::fs_safety::names_no_directory(&error) {
+                    replaced.to_owned()
+                } else {
+                    error.to_string()
+                }
+            })
+        };
+        let checkout = open(path, "Worktree is not a directory")?;
         let cancellation = crate::process::CancellationToken::new();
         let service = crate::repository::RepositoryService::system("git");
         let common_dir = service
@@ -90,7 +99,7 @@ impl FencedTarget {
         let admin_dir = service
             .git_dir(path, &cancellation)
             .map_err(|error| error.to_string())?;
-        let admin = crate::fs_safety::Root::open(&admin_dir).map_err(|error| error.to_string())?;
+        let admin = open(&admin_dir, "Worktree administrative identity changed")?;
         let target = Self {
             repository: repository.to_owned(),
             branch,

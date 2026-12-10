@@ -3624,6 +3624,14 @@ fn delete_worktree_with(
     use cagents::fs_safety::Root;
     use std::io::ErrorKind;
 
+    // A symbolic link or file now at a registered path means it changed.
+    let changed_or = |error: &std::io::Error| {
+        if cagents::fs_safety::names_no_directory(error) {
+            WORKTREE_CHANGED.to_owned()
+        } else {
+            error.to_string()
+        }
+    };
     let id = target
         .worktree
         .ok_or("The primary repository cannot be deleted.")?;
@@ -3631,7 +3639,7 @@ fn delete_worktree_with(
         Ok(checkout) => Some(checkout),
         // Git can still retire the registration of a missing directory.
         Err(error) if error.kind() == ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
+        Err(error) => return Err(changed_or(&error)),
     };
     let cancellation = CancellationToken::default();
     let records = service
@@ -3664,7 +3672,7 @@ fn delete_worktree_with(
                 })?;
             Some((
                 checkout,
-                Root::open(&admin).map_err(|error| error.to_string())?,
+                Root::open(&admin).map_err(|error| changed_or(&error))?,
             ))
         }
         None => None,
