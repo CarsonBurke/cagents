@@ -916,6 +916,7 @@ impl State {
     /// project over the authoritative view until their own acknowledgments.
     pub(super) fn refused(&mut self, operation: uuid::Uuid) {
         self.requested_transfers.remove(&operation);
+        self.peer_presentation.remove(&operation);
         self.source_bases.remove(&operation);
         self.pending.retain(|(id, _, _)| *id != operation);
     }
@@ -1400,6 +1401,7 @@ impl Cagents {
         }
         let retried_layout = retry.is_some();
         self.shared_views.pending.remove(index);
+        self.shared_views.peer_presentation.remove(&operation);
         let source_basis = self.shared_views.source_bases.remove(&operation);
         if let Some((operation, scope, revision, change)) = retry {
             if let Some(source_basis) = source_basis {
