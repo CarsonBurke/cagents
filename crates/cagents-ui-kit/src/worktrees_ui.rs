@@ -1344,15 +1344,14 @@ impl<'a> View<'a> {
             .center(Length::Fixed(f32::from(design::ROW_ICON_SIZE)))
             .into()
         } else if let Some(pr) = indicators.pull_request {
-            let glyph = crate::ui_controls::pull_request_state_glyph(
-                pr.shown_state(),
-                design::ROW_ICON_SIZE,
-            );
-            if pr.state_lapsed() {
-                crate::interaction::tooltip(glyph, pr.state_words())
-            } else {
-                glyph
-            }
+            // With no word beside it, the glyph says its state on hover.
+            crate::interaction::tooltip(
+                crate::ui_controls::pull_request_state_glyph(
+                    pr.shown_state(),
+                    design::ROW_ICON_SIZE,
+                ),
+                pr.state_words(),
+            )
         } else {
             widget::icon(
                 if primary {
@@ -1560,20 +1559,6 @@ impl<'a> View<'a> {
             }
             if let Some(checks) = pr.active_checks() {
                 facts.push(crate::sidebar::check_indicator(checks));
-            }
-            // A finished pull request says so in words too, as a
-            // conversation's Work rows do, since a merged or closed
-            // checkout is the one worth cleaning up.
-            if let Some(
-                state @ (WorktreePullRequestState::Merged | WorktreePullRequestState::Closed),
-            ) = pr.shown_state()
-            {
-                facts.push(
-                    design::caption(state.label())
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .wrapping(iced::widget::text::Wrapping::None)
-                        .into(),
-                );
             }
         }
         facts
