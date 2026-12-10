@@ -1635,6 +1635,91 @@ fn a_carried_terminal_keeps_its_process_and_screen_for_a_successor() {
 }
 
 #[test]
+fn a_carried_terminal_keeps_receiving_conversation_reports_from_its_original_process() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let runtime = crate::daemon::RuntimePaths::discover().unwrap().directory;
+    crate::secure_file::prepare_private_directory(&runtime).unwrap();
+    let terminal_env = runtime.join("terminal-env");
+    let holder_socket = runtime.join("carried-holder");
+    let mut session = shell_session(
+        "printf '%s\\n' \"$CAGENTS_CONVERSATION_SOCKET\" \"$CAGENTS_CONVERSATION_TOKEN\" \
+         > \"$REPORT_TEST_ENV\"; read line",
+    );
+    session.launch.environment.insert(
+        "REPORT_TEST_ENV".into(),
+        terminal_env.to_str().unwrap().into(),
+    );
+    let start = |config| {
+        let (_commands, receiver) = command_channel(1);
+        let (events, _receiver) = crossbeam_channel::unbounded();
+        let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+        Worker::start(session.clone(), config, None, receiver, events, published)
+            .unwrap()
+            .0
+    };
+    let mut first = start(TerminalConfig::default());
+    let process = crate::terminal::holder::Process::read(first.child.pid()).unwrap();
+    crate::test_timing::eventually("the original terminal's report environment", || {
+        fs::read_to_string(&terminal_env).is_ok_and(|value| value.lines().count() == 2)
+    });
+    let environment = fs::read_to_string(terminal_env).unwrap();
+    let mut lines = environment.lines();
+    let report_socket = std::path::Path::new(lines.next().unwrap());
+    let token = lines.next().unwrap();
+    assert!(!token.is_empty());
+    let sender = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    let send = |source, session_id| {
+        let report = serde_json::json!({
+            "token": token,
+            "pid": process.pid,
+            "start": process.start,
+            "provider": crate::agent::Provider::Claude,
+            "account": runtime.join("claude"),
+            "sent_at": std::time::SystemTime::now(),
+            "hook": {
+                "hook_event_name": "SessionStart",
+                "source": source,
+                "session_id": session_id,
+            },
+        });
+        let bytes = serde_json::to_vec(&report).unwrap();
+        crate::descriptor::with_socket_address(report_socket, |address| {
+            sender.send_to(&bytes, address)
+        })
+        .map(|_| reports::Report::decode(&bytes, uuid::Uuid::parse_str(token).unwrap()).unwrap())
+    };
+    assert!(first.carry(&runtime.join("missing/holder")).is_err());
+    let started = send("startup", "a1b2c3d4-2222-4111-8111-123456789aaa").unwrap();
+    assert_eq!(
+        first.conversation_reports.as_ref().unwrap().latest(),
+        [started]
+    );
+
+    first.carry(&holder_socket).unwrap();
+    drop(first);
+
+    let cleared = send("clear", "a1b2c3d4-2222-4111-8111-123456789abc");
+    let second = start(TerminalConfig {
+        adoption: Some(holder_socket),
+        ..TerminalConfig::default()
+    });
+    assert_eq!(
+        crate::terminal::holder::Process::read(second.child.pid()).unwrap(),
+        process
+    );
+    let cleared = cleared.expect("the original report socket must survive carry");
+    let inbox = second.conversation_reports.as_ref().unwrap();
+    assert_eq!(inbox.latest(), [cleared]);
+
+    let resumed = send("resume", "a1b2c3d4-2222-4111-8111-123456789def").unwrap();
+    assert_eq!(inbox.latest(), [resumed]);
+    drop(second);
+    assert!(!report_socket.exists());
+}
+
+#[test]
 fn a_terminal_that_cannot_be_carried_keeps_running_here() {
     let directory = tempdir().unwrap();
     let session = shell_session("echo before; read line; echo \"after:$line\"; read line");

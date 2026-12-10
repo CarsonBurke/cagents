@@ -51,7 +51,12 @@ use crossbeam_channel::{Receiver, Sender};
 use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{ChildExit, TerminalSize, crash_history::History};
+use super::{
+    ChildExit, TerminalSize,
+    conversation_reports::{Endpoint, Token},
+    crash_history::History,
+};
+use crate::model::agent_recovery::reports::REPORTER_ENV;
 use crate::pinned_process::{PinnedChild, PinnedProcess, peer_credentials};
 use crate::terminal::{
     SPAWN_START_TIMEOUT as START_TIMEOUT,
@@ -74,7 +79,7 @@ const HISTORY_VERSION: u32 = 2;
 /// comes near this.
 const MAX_FRAME: u32 = 16 << 20;
 /// Descriptors any one message may carry.
-const MAX_DESCRIPTORS: usize = 4;
+const MAX_DESCRIPTORS: usize = 5;
 /// How long a released holder has to exit before it is killed. It exits as
 /// soon as it reads the release, so this only bounds a wedged one.
 const RELEASE_GRACE: Duration = Duration::from_millis(500);
@@ -149,6 +154,8 @@ enum Request {
         protect_replay: bool,
         #[serde(default)]
         history_version: u32,
+        #[serde(default)]
+        conversation_reports: bool,
     },
 }
 
@@ -170,6 +177,8 @@ enum Report {
         /// leave it out.
         #[serde(default)]
         adopts_orphans: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report_token: Option<Token>,
     },
     Failed(String),
     /// The root's raw wait status, reported once, after the holder reaps it.
@@ -210,6 +219,8 @@ enum Report {
         /// As in [`Report::Started`].
         #[serde(default)]
         adopts_orphans: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report_token: Option<Token>,
     },
 }
 
@@ -277,6 +288,7 @@ pub(super) struct Held {
     pub(super) holder: Holder,
     pub(super) launch_directory: Option<LaunchDirectoryPin>,
     pub(super) history: Option<Arc<History>>,
+    pub(super) conversation_reports: Option<(Token, OwnedFd)>,
 }
 
 pub(super) type LaunchDirectoryPin = (crate::agent_execution::DirectoryIdentity, Arc<File>);
@@ -500,14 +512,21 @@ pub(super) fn spawn_reserved(
     })
     .map_err(|error| format!("start terminal holder: {error}"))?;
     let (report, mut descriptors) = started;
-    let (pid, launch_directory, root_started, adopts_orphans) = match report {
+    let (pid, launch_directory, root_started, adopts_orphans, report_token) = match report {
         Report::Started {
             protocol,
             pid,
             launch_directory,
             root_started,
             adopts_orphans,
-        } if protocol == PROTOCOL => (pid, launch_directory, root_started, adopts_orphans),
+            report_token,
+        } if protocol == PROTOCOL => (
+            pid,
+            launch_directory,
+            root_started,
+            adopts_orphans,
+            report_token,
+        ),
         Report::Started { protocol, .. } => {
             return Err(format!(
                 "terminal holder speaks protocol {protocol}, expected {PROTOCOL}"
@@ -538,6 +557,7 @@ pub(super) fn spawn_reserved(
     if expected_directory.is_some() && launch_directory != expected_directory {
         return Err("Terminal holder acknowledged a different launch directory".into());
     }
+    let conversation_reports = offered_reports(report_token, &mut descriptors)?;
     let history = offered_history(&mut descriptors).map_err(|error| error.to_string())?;
     watched(
         holder,
@@ -549,6 +569,7 @@ pub(super) fn spawn_reserved(
         launch_directory,
         adopts_orphans,
         history,
+        conversation_reports,
     )
 }
 
@@ -721,6 +742,7 @@ fn attach_with_replay_protection(
         recovery,
         protect_replay: protect_replay && evidence.is_some(),
         history_version,
+        conversation_reports: true,
     };
     crate::descriptor_frame::send_json_with_fds_until(
         &holder.control,
@@ -752,6 +774,7 @@ fn attach_with_replay_protection(
         launch_directory,
         root_started,
         adopts_orphans,
+        report_token,
     } = report
     else {
         return Err(format!(
@@ -773,6 +796,7 @@ fn attach_with_replay_protection(
     }) {
         return Err("holder root process no longer matches discovery evidence".into());
     }
+    let conversation_reports = offered_reports(report_token, &mut descriptors)?;
     let history = if protocol == PROTOCOL && history_version == HISTORY_VERSION {
         match offered_history(&mut descriptors) {
             Ok(history) => history,
@@ -820,6 +844,7 @@ fn attach_with_replay_protection(
         launch_directory,
         adopts_orphans,
         history,
+        conversation_reports,
     )?;
     held.holder.detached = false;
     let parkable = held.holder.registered && protocol >= PARKABLE;
@@ -848,6 +873,7 @@ fn watched(
     launch_directory: Option<crate::agent_execution::DirectoryIdentity>,
     adopts_orphans: bool,
     history: Option<Arc<History>>,
+    conversation_reports: Option<(Token, OwnedFd)>,
 ) -> Result<Held, String> {
     let (master, root, launch_directory) = decode_held_descriptors(
         holder.protocol,
@@ -911,15 +937,32 @@ fn watched(
         holder,
         launch_directory,
         history,
+        conversation_reports,
     })
 }
 
 fn offered_history(descriptors: &mut Vec<OwnedFd>) -> io::Result<Option<Arc<History>>> {
-    if cfg!(target_os = "linux") && descriptors.len() == MAX_DESCRIPTORS {
+    // The optional report socket has already been removed. Linux history
+    // follows the PTY master, root pin and launch directory.
+    if cfg!(target_os = "linux") && descriptors.len() == 4 {
         let fd = descriptors.pop().expect("counted history descriptor");
         return History::open(fd).map(Arc::new).map(Some);
     }
     Ok(None)
+}
+
+fn offered_reports(
+    token: Option<Token>,
+    descriptors: &mut Vec<OwnedFd>,
+) -> Result<Option<(Token, OwnedFd)>, String> {
+    token
+        .map(|token| {
+            descriptors
+                .pop()
+                .map(|socket| (token, socket))
+                .ok_or_else(|| "terminal holder did not send its conversation report socket".into())
+        })
+        .transpose()
 }
 
 fn decode_held_descriptors(
@@ -1572,6 +1615,7 @@ struct PtyRoot {
     activity: Option<crate::account::login_activity::Activity>,
     /// The terminal's orphans, which this holder reaps.
     orphans: Option<Orphans>,
+    conversation_reports: Option<Endpoint>,
 }
 
 impl PtyRoot {
@@ -1754,6 +1798,18 @@ fn serve(control: UnixStream) -> i32 {
             crate::account::login_activity::ProcessKind::Terminal,
         )
     });
+    let conversation_reports = if command.get_env(REPORTER_ENV).is_some() {
+        match Endpoint::bind(&mut command) {
+            Ok(endpoint) => Some(endpoint),
+            Err(error) => {
+                command.env_remove(REPORTER_ENV);
+                tracing::debug!(%error, "Conversation reporting is unavailable for this terminal");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let child = match pair.slave.spawn_command(command) {
         Ok(child) => child,
         Err(error) => return fail(format!("spawn {program}: {error:#}")),
@@ -1800,12 +1856,14 @@ fn serve(control: UnixStream) -> i32 {
         }
     };
     let history = residence.as_ref().and_then(|_| History::create(size).ok());
+    let report_offer = conversation_reports.as_ref().map(Endpoint::offer);
     let started = Report::Started {
         protocol: PROTOCOL,
         pid,
         launch_directory: Some(launch_directory.0),
         root_started: RootPin::started(pin.process()),
         adopts_orphans: orphans.as_ref().is_some_and(Orphans::adopted),
+        report_token: report_offer.map(|(token, _)| token),
     };
     let activity = activity.and_then(|activity| activity.started(pid as u32));
     // SAFETY: pair.master owns this exact live descriptor through the send.
@@ -1814,6 +1872,7 @@ fn serve(control: UnixStream) -> i32 {
     rights.extend(RootPin::rights(pin.process()));
     rights.push(launch_directory.1.as_fd());
     rights.extend(history.as_ref().map(History::fd));
+    rights.extend(report_offer.map(|(_, socket)| socket));
     let mut lost = crate::descriptor_frame::send_json_with_fds_until(
         &control,
         &started,
@@ -1833,6 +1892,7 @@ fn serve(control: UnixStream) -> i32 {
         private_tmp,
         activity,
         orphans,
+        conversation_reports,
     };
     let mut cached_screen = None;
     let mut pending_replay: Option<Replay> = None;
@@ -2235,6 +2295,7 @@ fn await_successor(
                 launch_directory,
                 root.adopts_orphans(),
                 history,
+                root.conversation_reports.as_ref(),
             )
         {
             replay.protective = protective;
@@ -2261,6 +2322,7 @@ fn hand_over(
     launch_directory: &LaunchDirectoryPin,
     adopts_orphans: bool,
     history: Option<&History>,
+    conversation_reports: Option<&Endpoint>,
 ) -> io::Result<Option<bool>> {
     // SAFETY: getuid cannot fail.
     let peer = peer_credentials(successor)?;
@@ -2276,7 +2338,7 @@ fn hand_over(
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     )
     .map_err(io::Error::other)?;
-    let (proposed, protective, history_version) = match Some(request) {
+    let (proposed, protective, history_version, accepts_reports) = match Some(request) {
         Some((
             Request::Inspect {
                 proof,
@@ -2342,12 +2404,14 @@ fn hand_over(
                 recovery: proposed,
                 protect_replay,
                 history_version,
+                conversation_reports,
             },
             _,
         )) if protocol >= PROTOCOL => (
             proposed,
             record.is_some() && (protect_replay || replay.protective),
             history_version,
+            conversation_reports,
         ),
         _ => return Err(io::ErrorKind::InvalidData.into()),
     };
@@ -2393,6 +2457,11 @@ fn hand_over(
         screen.extend_from_slice(presented);
         STANDARD.encode(screen)
     };
+    // Protocol 5 adopters that predate reporting still expect the original
+    // rights. Keep the endpoint in the holder even if they cannot read it.
+    let report_offer = conversation_reports
+        .filter(|_| accepts_reports)
+        .map(Endpoint::offer);
     let attached = Report::Attached {
         protocol: PROTOCOL,
         pid,
@@ -2404,6 +2473,7 @@ fn hand_over(
         launch_directory: Some(launch_directory.0),
         root_started: RootPin::started(root),
         adopts_orphans,
+        report_token: report_offer.map(|(token, _)| token),
     };
     // SAFETY: the caller owns this live master for the whole bounded send.
     let master = unsafe { std::os::fd::BorrowedFd::borrow_raw(master) };
@@ -2413,6 +2483,7 @@ fn hand_over(
     if history_version == HISTORY_VERSION {
         rights.extend(history.map(History::fd));
     }
+    rights.extend(report_offer.map(|(_, socket)| socket));
     crate::descriptor_frame::send_json_with_fds_until(
         successor,
         &attached,
@@ -2785,6 +2856,7 @@ mod tests {
             private_tmp: None,
             activity: None,
             orphans: None,
+            conversation_reports: None,
         };
         let result = attend(&holder, &mut root, &mut None, &mut replay, None);
         assert!(matches!(result, Attendance::Lost));
@@ -2811,6 +2883,52 @@ mod tests {
     }
 
     #[test]
+    fn an_older_adopter_receives_only_the_original_terminal_descriptors() {
+        let (successor, holder) = UnixStream::pair().unwrap();
+        // Requests from before report custody do not have an opt-in field.
+        send(
+            &successor,
+            &serde_json::json!({"Attach": {"protocol": PROTOCOL}}),
+            &[],
+        )
+        .unwrap();
+        let report_directory = tempfile::tempdir().unwrap();
+        crate::secure_file::prepare_private_directory(report_directory.path()).unwrap();
+        let mut command = command("true");
+        let endpoint = Endpoint::bind_in(report_directory.path(), &mut command).unwrap();
+        let directory = pin_launch_directory(&command).unwrap();
+        let master = tempfile::tempfile().unwrap();
+        let root = PinnedProcess::open(std::process::id()).unwrap();
+        assert_eq!(
+            hand_over(
+                &holder,
+                master.as_raw_fd(),
+                std::process::id() as i32,
+                &root,
+                None,
+                &Replay::default(),
+                None,
+                &mut None,
+                &directory,
+                false,
+                None,
+                Some(&endpoint),
+            )
+            .unwrap(),
+            Some(false)
+        );
+        let (reply, rights) = receive::<Report>(&successor).unwrap().unwrap();
+        assert!(matches!(
+            reply,
+            Report::Attached {
+                report_token: None,
+                ..
+            }
+        ));
+        assert_eq!(rights.len(), 2 + usize::from(cfg!(target_os = "linux")));
+    }
+
+    #[test]
     fn an_adopter_that_stops_reading_cannot_hold_the_output_loop_forever() {
         let (successor, holder) = UnixStream::pair().unwrap();
         let limit: libc::c_int = 4096;
@@ -2834,6 +2952,7 @@ mod tests {
                 recovery: None,
                 protect_replay: false,
                 history_version: 0,
+                conversation_reports: false,
             },
             &[],
         )
@@ -2859,6 +2978,7 @@ mod tests {
                 &mut None,
                 &directory,
                 false,
+                None,
                 None,
             )
             .unwrap_err()
@@ -2984,6 +3104,7 @@ mod tests {
                 launch_directory: None,
                 root_started: None,
                 adopts_orphans: false,
+                report_token: None,
             },
             &[write.as_raw_fd()],
         )
@@ -3304,6 +3425,7 @@ mod tests {
                     launch_directory: Some(expected),
                     root_started: RootPin::started(&root),
                     adopts_orphans: false,
+                    report_token: None,
                 },
                 &[master.as_fd()]
                     .into_iter()
@@ -3913,15 +4035,13 @@ mod tests {
             );
             let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
             let (exits, _exited) = crossbeam_channel::bounded(1);
-            let held = spawn_recoverable(
-                command("echo ready; while read line; do if [ \"$line\" = finish ]; then echo completed-result; exit 7; fi; echo still-running:$line; done"),
-                size(),
-                exits,
-                Some(recovery),
-                false,
-                None,
-            )
-            .unwrap();
+            let mut command = command(
+                "echo ready; while read line; do if [ \"$line\" = finish ]; then echo completed-result; exit 7; fi; echo still-running:$line; done",
+            );
+            command.env(REPORTER_ENV, std::env::current_exe().unwrap());
+            let held =
+                spawn_recoverable(command, size(), exits, Some(recovery), false, None).unwrap();
+            assert!(held.conversation_reports.is_some());
             read_until(&held.master, "ready");
             crate::daemon::process_scope::test_support::assert_separate(
                 holder_pid(&held),
@@ -4040,6 +4160,7 @@ mod tests {
         let (exits, _exited) = crossbeam_channel::bounded(1);
         let adopted = adopt_recoverable(&socket, exits, Some(recovery.clone())).unwrap();
         assert_eq!(adopted.held.child.pid(), record.root.pid);
+        assert!(adopted.held.conversation_reports.is_some());
         assert_eq!(adopted.replay_history, cfg!(target_os = "linux"));
         if let Some(history) = &adopted.held.history {
             // The direct PTY reads below stand in for an unrecorded reader.

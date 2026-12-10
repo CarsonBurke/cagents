@@ -3970,17 +3970,16 @@ impl Worker {
         ] {
             command.env_remove(name);
         }
-        let conversation_reports = if config.adoption.is_none() {
-            match conversation_reports::Reports::bind(&mut command, published.capture_tx.clone()) {
-                Ok(reports) => Some(reports),
-                Err(error) => {
-                    tracing::debug!(%error, "Conversation reporting is unavailable for this terminal");
-                    None
-                }
-            }
+        let reporter = if config.adoption.is_none() {
+            crate::process::current_executable().ok()
         } else {
             None
         };
+        if let Some(executable) = &reporter {
+            // Use the daemon's installed path. The holder can be running a
+            // private copy of that image that a provider cannot execute.
+            command.env(reports::REPORTER_ENV, executable);
+        }
         command.env("CAGENTS_TERMINAL_ID", session.id.to_string());
         match crate::instance::development_instance() {
             Some(instance) => command.env(crate::instance::DEVELOPMENT_INSTANCE_ENV, instance),
@@ -4026,7 +4025,7 @@ impl Worker {
         let (child_exit_tx, child_exit_rx) = crossbeam_channel::bounded(1);
         let mut applied_parser_size = current_size;
         let mut recorder = None;
-        let (held, output, redraw_on_promotion) = match &config.adoption {
+        let (mut held, output, redraw_on_promotion) = match &config.adoption {
             Some(socket) => {
                 let mut adopted = if parked {
                     holder::attach_parked(socket, child_exit_tx, config.holder_recovery.clone())?
@@ -4175,7 +4174,7 @@ impl Worker {
                 .map_err(|error| error.to_string())?;
                 use crate::agent_execution::terminal_hook::launch as terminal_hook;
                 command.env_remove(terminal_hook::OPTION_ENV);
-                if conversation_reports.is_some() && config.agent_authority.token().is_some() {
+                if reporter.is_some() && config.agent_authority.token().is_some() {
                     match terminal_hook::option(
                         &execution,
                         command.get_env("CODEX_HOME").map(std::path::Path::new),
@@ -4190,7 +4189,7 @@ impl Worker {
                         }
                     }
                 }
-                if conversation_reports.is_some()
+                if reporter.is_some()
                     && account_lease.is_some()
                     && let Some(homes) = crate::account::home::Homes::installation()
                     && let Some(home) = environment.get("CLAUDE_CONFIG_DIR")
@@ -4256,6 +4255,15 @@ impl Worker {
                 (held, Vec::new(), false)
             }
         };
+        let conversation_reports = held.conversation_reports.take().and_then(|(token, socket)| {
+            match conversation_reports::Reports::new(token, socket, published.capture_tx.clone()) {
+                Ok(reports) => Some(reports),
+                Err(error) => {
+                    tracing::debug!(%error, "Conversation reporting is unavailable for this terminal");
+                    None
+                }
+            }
+        });
         // The holder reaps the root, so its pid identifies it only while the
         // pin still reaches an unreaped process: checked after the capture,
         // that proves the capture read the root and not a reused pid.
@@ -4489,6 +4497,11 @@ impl Worker {
             retained = Some(
                 "The prepared reader did not accept activation; original replay is retained".into(),
             );
+        }
+        if retained.is_none()
+            && let Some(reports) = &mut self.conversation_reports
+        {
+            reports.resume();
         }
         #[cfg(any(test, feature = "test-support"))]
         if retained.is_none() {
@@ -5039,6 +5052,7 @@ impl Worker {
             {
                 self.error("retain unconfirmed terminal screen", error);
             }
+            drop(self.conversation_reports.take());
             if shutting_down || natural_census {
                 self.holder.leave_after_unconfirmed_shutdown();
             } else {
@@ -5507,6 +5521,7 @@ impl Worker {
                 }
                 self.carried = true;
                 self.complete_input_handoff();
+                drop(self.conversation_reports.take());
                 self.holder.leave_for_successor();
                 let _ = reply.send(Ok(()));
                 return true;
@@ -6336,10 +6351,19 @@ impl Worker {
             // Formatting can leave the parser in the primary screen even
             // when the holder refuses to detach.
             self.viewport_cache.clear();
-            carry::screen(&mut self.terminal, holder::MAX_SCREEN).and_then(|screen| {
-                self.holder
-                    .detach(socket, &screen, Some(self.applied_parser_size))
-            })?;
+            let screen = carry::screen(&mut self.terminal, holder::MAX_SCREEN)?;
+            if let Some(reports) = &mut self.conversation_reports {
+                reports.suspend();
+            }
+            if let Err(error) = self
+                .holder
+                .detach(socket, &screen, Some(self.applied_parser_size))
+            {
+                if let Some(reports) = &mut self.conversation_reports {
+                    reports.resume();
+                }
+                return Err(error);
+            }
             self.carried = true;
             self.complete_input_handoff();
             Ok(Carried {
