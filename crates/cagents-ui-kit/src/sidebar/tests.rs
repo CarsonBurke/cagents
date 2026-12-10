@@ -14772,7 +14772,7 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
     // Committed work is still pushed from here.
     assert!(
-        names.iter().any(|name| name.starts_with("Push main")),
+        names.iter().any(|name| name == "Push 2 commits to origin/main"),
         "{names:?}"
     );
 
@@ -16388,7 +16388,7 @@ fn inspector_panels_split_out_their_title_and_controls() {
     assert_eq!(git.busy, None);
     let names = accessible_names(&renderer, widget::row::with_children(git.controls).into());
     assert!(
-        names.iter().any(|name| name.starts_with("Push main")),
+        names.iter().any(|name| name == "Push 2 commits to origin/main"),
         "{names:?}"
     );
     assert!(
@@ -16412,19 +16412,18 @@ fn inspector_panels_split_out_their_title_and_controls() {
         !names.iter().any(|name| name.starts_with("Push")),
         "{names:?}"
     );
-    assert!(files.footer.is_none());
 
     // Before the worktree is read there is no title, only the spinner.
     let unbound_state = SidebarState::default();
     let unbound = git_inspector_panel(&model, &unbound_state, false);
     assert!(unbound.title.is_none());
-    assert!(unbound.footer.is_none());
 }
 
-/// More files than a page pins the page controls below what the card
-/// scrolls, so turning a page leaves them under the pointer.
+/// More files than a page puts the page controls after the rows they turn,
+/// inside the Files section: the card stacks other sections, and controls
+/// pinned beneath all of them would sit under whichever was on screen.
 #[test]
-fn the_inspector_pins_the_files_pager_below_the_rows() {
+fn the_inspector_files_pager_follows_its_rows() {
     let renderer = headless_renderer();
     let mut model = panel_model();
     let paths: Vec<_> = (0..450)
@@ -16434,44 +16433,109 @@ fn the_inspector_pins_the_files_pager_below_the_rows() {
     let state = panel_state(&model);
     let files = files_inspector_panel(&model, &state, false);
     let body = accessible_names(&renderer, files.body);
-    assert!(
-        !body
-            .iter()
-            .any(|name| name == "Next page" || name == "Previous page"),
-        "{body:?}"
-    );
-    let footer = accessible_names(&renderer, files.footer.expect("the pager"));
-    assert!(footer.iter().any(|name| name == "Next page"), "{footer:?}");
-    assert!(
-        footer.iter().any(|name| name == "Previous page"),
-        "{footer:?}"
-    );
+    let at = |wanted: &str| body.iter().position(|name| name == wanted);
+    let next = at("Next page").expect("the pager");
+    assert!(at("Previous page").is_some(), "{body:?}");
+    let last_row = body
+        .iter()
+        .rposition(|name| name.starts_with("Open file "))
+        .expect("file rows");
+    assert!(last_row < next, "{body:?}");
 }
 
 /// The commit box comes with the Uncommitted view while there is something
-/// to commit, and with nothing else.
+/// to commit, and with nothing else. It heads the changes it commits, so a
+/// long list never puts it out of reach, and it is part of the section
+/// rather than pinned to the card beneath every section.
 #[test]
-fn the_inspector_commit_box_shows_only_while_there_is_something_to_commit() {
+fn the_inspector_commit_box_heads_the_uncommitted_view_only() {
+    let renderer = headless_renderer();
     let model = panel_model();
     let mut state = panel_state(&model);
     for tab in ChangesTab::ALL {
         state.changes_tab = tab;
+        let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
+        let commit = body.iter().position(|name| name == "Commit subject");
         assert_eq!(
-            git_inspector_panel(&model, &state, false).footer.is_some(),
+            commit.is_some(),
             tab == ChangesTab::Changes,
-            "{tab:?}"
+            "{tab:?}: {body:?}"
         );
+        if let Some(commit) = commit {
+            let first_change = body
+                .iter()
+                .position(|name| name.starts_with("Collapse ") || name.starts_with("Expand "))
+                .expect("a group of changes");
+            assert!(commit < first_change, "{body:?}");
+        }
     }
     let mut clean_model = panel_model();
     let mut clean = snapshot();
     clean.status.entries.clear();
     clean_model.source_control = Some(SourceControlModel::ready(main_key(), &clean));
     state.changes_tab = ChangesTab::Changes;
-    assert!(
-        git_inspector_panel(&clean_model, &state, false)
-            .footer
-            .is_none()
+    let body = accessible_names(
+        &renderer,
+        git_inspector_panel(&clean_model, &state, false).body,
     );
+    assert!(
+        !body.iter().any(|name| name == "Commit subject"),
+        "{body:?}"
+    );
+}
+
+/// On the branch the Branch view would compare with, such as `main` beside
+/// `origin/main`, there is no branch of its own to list: the view isn't
+/// offered, and a Branch choice made on another worktree opens Uncommitted.
+#[test]
+fn the_inspector_offers_no_branch_view_on_the_base_branch() {
+    let renderer = headless_renderer();
+    let mut model = panel_model();
+    model.source_control.as_mut().unwrap().branch_changes = BranchChanges::OnBase;
+    let mut state = panel_state(&model);
+    state.changes_tab = ChangesTab::Branch;
+    let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
+    assert!(
+        !body
+            .iter()
+            .any(|name| name.starts_with(ChangesTab::Branch.description())),
+        "{body:?}"
+    );
+    assert!(
+        body.iter()
+            .any(|name| name.starts_with(ChangesTab::History.description())),
+        "{body:?}"
+    );
+    assert!(body.iter().any(|name| name == "Commit subject"), "{body:?}");
+}
+
+/// The push control names its destination as a branch and counts commits,
+/// rather than spelling a refspec.
+#[test]
+fn the_push_control_counts_commits_to_a_named_branch() {
+    let target = PushTarget::Upstream {
+        remote: "origin".into(),
+        remote_ref: ValidatedRefName::parse("refs/remotes/origin/main").unwrap(),
+    };
+    let tracking = |ahead, behind| TrackingState::Compared {
+        upstream: "origin/main".into(),
+        ahead,
+        behind,
+    };
+    assert_eq!(
+        push_label("main", &target, &tracking(1797, 0)),
+        "Push 1,797 commits to origin/main"
+    );
+    assert_eq!(
+        push_label("main", &target, &tracking(1, 2)),
+        "Push 1 commit to origin/main. origin/main also has 2 commits that main doesn’t"
+    );
+    assert_eq!(
+        push_label("main", &target, &TrackingState::NoUpstream),
+        "Push main to origin/main"
+    );
+    assert_eq!(grouped_count(999), "999");
+    assert_eq!(grouped_count(1_000_000), "1,000,000");
 }
 
 /// The Git views are pills named for what they hold, the working tree's
