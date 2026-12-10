@@ -2503,7 +2503,20 @@ fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
 /// That account alone must still reach clients.
 #[test]
 fn an_outcome_after_the_turn_settles_is_published() {
-    struct LateOutcome(usize);
+    assert_late_turn_outcome_is_published(Event::TurnStarted);
+}
+
+#[test]
+fn an_outcome_after_an_adopted_turn_settles_is_published() {
+    assert_late_turn_outcome_is_published(Event::TurnAdopted);
+}
+
+fn assert_late_turn_outcome_is_published(start: Event) {
+    let adopted = matches!(start, Event::TurnAdopted);
+    struct LateOutcome {
+        start: Option<Event>,
+        commands: usize,
+    }
     impl Adapter for LateOutcome {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
@@ -2513,11 +2526,11 @@ fn an_outcome_after_the_turn_settles_is_published() {
         }
         fn command(&mut self, _: Command) -> Result<Step, String> {
             use crate::notifications::Kind;
-            self.0 += 1;
+            self.commands += 1;
             let finished = |outcome| Event::TurnFinished { key: None, outcome };
-            let events = match self.0 {
+            let events = match self.commands {
                 1 => vec![
-                    Event::TurnStarted,
+                    self.start.take().unwrap(),
                     Event::Status {
                         busy: false,
                         detail: "Ready".into(),
@@ -2551,7 +2564,10 @@ fn an_outcome_after_the_turn_settles_is_published() {
         working_directory: directory.path().into(),
         environment: BTreeMap::new(),
     };
-    let mut adapter: Box<dyn Adapter> = Box::new(LateOutcome(0));
+    let mut adapter: Box<dyn Adapter> = Box::new(LateOutcome {
+        start: Some(start),
+        commands: 0,
+    });
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
@@ -2559,9 +2575,14 @@ fn an_outcome_after_the_turn_settles_is_published() {
     handle.command(Command::Refresh).unwrap();
     let settled = handle.snapshot(None).unwrap();
     assert_eq!(settled.detail, "Ready");
+    assert_eq!(settled.finished_at.is_none(), adopted);
     handle.command(Command::Refresh).unwrap();
     let unknown = handle.snapshot(None).unwrap();
     assert_eq!(unknown.detail, crate::chat::TURN_OUTCOME_UNKNOWN);
+    assert!(unknown.finished_at.is_some());
+    if !adopted {
+        assert_eq!(unknown.finished_at, settled.finished_at);
+    }
     assert!(unknown.generation > settled.generation);
     handle.command(Command::Refresh).unwrap();
     assert_eq!(

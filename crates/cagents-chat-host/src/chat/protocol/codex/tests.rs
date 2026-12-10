@@ -1930,6 +1930,43 @@ fn scalar_idle_releases_adopted_activity_before_the_exact_completion() {
 }
 
 #[test]
+fn an_adopted_turn_keeps_awaiting_its_outcome_after_scalar_idle() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+    use crate::notifications::Kind;
+
+    let mut adapter = adapter();
+    let mut live = HistoryHarness::default();
+    live.apply_step(attach_with_history_turn(
+        &mut adapter,
+        "active",
+        json!({"id":"adopted","status":"inProgress","items":[]}),
+    ));
+    assert!(live.parent_turn_active);
+
+    let receive = |adapter: &mut Codex, method, params| {
+        adapter
+            .receive(json!({"method":method,"params":params}))
+            .unwrap()
+    };
+    live.apply_step(receive(
+        &mut adapter,
+        "thread/status/changed",
+        json!({"threadId":"thread-exact","status":{"type":"idle"}}),
+    ));
+    assert!(!live.parent_turn_active);
+    assert!(live.turn_awaits_outcome);
+
+    let completion = json!({"threadId":"thread-exact",
+        "turn":{"id":"adopted","status":"interrupted","items":[]}});
+    live.apply_step(receive(&mut adapter, "turn/completed", completion.clone()));
+    assert_eq!(live.turn_outcome, Some(Kind::Cancelled));
+    assert_eq!(live.detail, chat::TURN_INTERRUPTED);
+    assert!(!live.turn_awaits_outcome);
+    live.apply_step(receive(&mut adapter, "turn/completed", completion));
+    assert_eq!(live.completions.len(), 1);
+}
+
+#[test]
 fn an_idle_adopted_turn_cannot_settle_successor_activity() {
     for local in [false, true] {
         let mut adapter = adapter();

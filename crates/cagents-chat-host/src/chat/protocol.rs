@@ -741,6 +741,10 @@ pub trait Adapter: Send {
         None
     }
 
+    /// Keep a turn's observed outcome where the provider's own history
+    /// cannot reconstruct it after the actor exits.
+    fn save_unknown_turn(&mut self, _finished_at: u64) {}
+
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
     fn prepared_launch_identity(&self) -> Option<claude::PreparedIdentity> {

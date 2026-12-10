@@ -5609,6 +5609,17 @@ pub enum Event {
     /// What the provider will now run by itself, replacing what it would
     /// before; see [`Snapshot::schedule`].
     Schedule(Schedule),
+    /// The provider identified a turn that was already running when attached.
+    /// The actor follows its outcome without announcing a new start.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    TurnAdopted,
+    /// The provider's confirmed history matches a saved unknown outcome.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    UnknownTurnRestored {
+        finished_at: u64,
+    },
 }
 
 #[cfg(feature = "host")]
