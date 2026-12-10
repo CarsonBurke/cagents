@@ -8040,9 +8040,11 @@ impl Cagents {
                         .in_sentence()
                 },
             );
+            // How old the reading is says what the reader needs; a reading
+            // shared by the daemon or another window is as good as this
+            // window's own, so where it came from goes unsaid.
             let source = match snapshot.source {
-                UsageSource::Probe => "",
-                UsageSource::Cache => " · saved",
+                UsageSource::Probe | UsageSource::Cache => "",
                 UsageSource::Live => " · from a running conversation",
                 UsageSource::Recorded => " · as Omp recorded it",
             };
