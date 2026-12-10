@@ -153,9 +153,13 @@ fn public_question_preview(request: &Request) -> Option<String> {
 /// Stream the actionable request metadata into a fixed-size fingerprint.
 /// Do not truncate identity, clone its payload, or include secret answers
 /// and unrelated streaming/output changes while waiting.
+///
+/// It covers the leading request, the one the notice describes
+/// ([`crate::chat::leading_request`]): the notice is new exactly when what
+/// it says is.
 pub(crate) fn waiting_fingerprint(requests: &[Request]) -> Option<String> {
     use sha2::{Digest, Sha256};
-    let request = requests.first()?;
+    let request = crate::chat::leading_request(requests)?;
     let mut digest = Sha256::new();
     for text in [
         request.id.as_str(),
@@ -211,7 +215,7 @@ pub(crate) fn notification_content(state: &Snapshot, kind: Kind) -> Content {
         request: None,
     };
     if kind == Kind::Waiting
-        && let Some(request) = state.requests.first()
+        && let Some(request) = crate::chat::leading_request(&state.requests)
     {
         content.request = Some(match request.kind {
             RequestKind::Approval => RequestType::Approval,
@@ -413,6 +417,39 @@ mod tests {
         let content = notification_content(&snapshot, Kind::Waiting);
         assert!(content.preview.chars().count() <= 240);
         assert!(!content.preview.chars().any(char::is_control));
+    }
+
+    /// A notice is new when the request it describes is, and only then.
+    #[test]
+    fn the_waiting_fingerprint_follows_the_request_the_notice_describes() {
+        use crate::chat::{Request, RequestKind};
+        let request = |kind, id: &str| Request {
+            kind,
+            id: id.into(),
+            title: id.into(),
+            description: String::new(),
+            fields: vec![],
+            actions: vec![],
+        };
+        let approval = vec![request(RequestKind::Approval, "deploy")];
+        let mut both = vec![
+            request(RequestKind::Question, "platforms"),
+            request(RequestKind::Approval, "deploy"),
+        ];
+        // A question arriving ahead of the approval changes nothing the notice says.
+        assert_eq!(waiting_fingerprint(&both), waiting_fingerprint(&approval));
+        // Another approval in its place is news, though the question still leads the list.
+        let before = waiting_fingerprint(&both);
+        both[1] = request(RequestKind::Approval, "publish");
+        assert_ne!(waiting_fingerprint(&both), before);
+        let content = notification_content(
+            &Snapshot {
+                requests: both,
+                ..Default::default()
+            },
+            Kind::Waiting,
+        );
+        assert_eq!(content.request, Some(RequestType::Approval));
     }
 
     #[test]

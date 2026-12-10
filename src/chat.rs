@@ -3280,19 +3280,8 @@ impl Snapshot {
     pub fn activity(&self) -> ActivityState {
         if self.exited {
             ActivityState::Unknown
-        } else if let Some(state) = self.requests.iter().map(Request::wait).max_by_key(|state| {
-            // A permission holds the agent up mid-action, so it outranks a
-            // plan, which holds it up before it acts; either outranks a
-            // question asked between actions, which says more than a wait
-            // that is neither.
-            match state {
-                ActivityState::Approval => 3,
-                ActivityState::Plan => 2,
-                ActivityState::Question => 1,
-                _ => 0,
-            }
-        }) {
-            state
+        } else if let Some(request) = leading_request(&self.requests) {
+            request.wait()
         } else if self.waiting
             || self
                 .subagents
@@ -4928,6 +4917,28 @@ pub fn plan_approval_mode(action: &str) -> Option<&str> {
         .filter(|mode| !mode.is_empty())
 }
 
+/// The pending request that says what the agent waits on: the first of
+/// those that hold it up most. A permission holds the agent up mid-action,
+/// so it outranks a plan, which holds it up before it acts; either outranks
+/// a question asked between actions, which says more than a wait that is
+/// neither. The session's activity is this request's [`Request::wait`], and
+/// its one-line summary and notification describe this request too, so a
+/// list never says "needs your approval" over a question.
+pub fn leading_request(requests: &[Request]) -> Option<&Request> {
+    let rank = |request: &Request| match request.wait() {
+        ActivityState::Approval => 3,
+        ActivityState::Plan => 2,
+        ActivityState::Question => 1,
+        _ => 0,
+    };
+    requests
+        .iter()
+        .fold(None, |best: Option<&Request>, request| match best {
+            Some(best) if rank(best) >= rank(request) => Some(best),
+            _ => Some(request),
+        })
+}
+
 impl Request {
     /// What the agent waits on the user for while this request is open.
     pub fn wait(&self) -> ActivityState {
@@ -6389,6 +6400,48 @@ mod tests {
         snapshot.requests.clear();
         snapshot.waiting = true;
         assert_eq!(snapshot.activity(), ActivityState::Waiting);
+    }
+
+    /// The request a session's line and notification describe is the one
+    /// its activity names: the first of the highest rank, not merely the
+    /// first, so a question asked before an approval doesn't read as one.
+    #[test]
+    fn the_leading_request_is_the_first_that_holds_the_agent_up_most() {
+        let request = |kind, id: &str| super::Request {
+            kind,
+            id: id.into(),
+            title: String::new(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+        };
+        let leading = |requests: &[super::Request]| {
+            super::leading_request(requests).map(|request| request.id.clone())
+        };
+        assert_eq!(leading(&[]), None);
+        assert_eq!(
+            leading(&[
+                request(RequestKind::Question, "question"),
+                request(RequestKind::Approval, "first approval"),
+                request(RequestKind::Approval, "second approval"),
+            ]),
+            Some("first approval".into())
+        );
+        assert_eq!(
+            leading(&[
+                request(RequestKind::Consent, "form"),
+                request(RequestKind::Question, "question"),
+                request(RequestKind::Plan, "plan"),
+            ]),
+            Some("plan".into())
+        );
+        assert_eq!(
+            leading(&[
+                request(RequestKind::Consent, "form"),
+                request(RequestKind::Consent, "other form"),
+            ]),
+            Some("form".into())
+        );
     }
 
     #[test]

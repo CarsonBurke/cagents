@@ -1221,7 +1221,7 @@ impl Handle {
             Owner::Remote(_) => None,
         }
     }
-    /// What the first pending request asks, in a line, read in place rather
+    /// What the leading pending request asks, in a line, read in place rather
     /// than copying the requests: a directory listing asks this of every
     /// session whenever one changes.
     pub fn request_summary(
@@ -1235,7 +1235,7 @@ impl Handle {
             // one tap.
             Owner::Remote(remote) => {
                 let state = remote.state();
-                let request = state.requests.first()?;
+                let request = chat::leading_request(&state.requests)?;
                 request.summary(directory, state.request_readings.get(&request.id))
             }
         }
