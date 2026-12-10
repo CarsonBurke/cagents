@@ -245,7 +245,7 @@ fn configure_remote_fixture(fixture: &Fixture, failing_ssh: bool) {
 fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
     use cagents::{
         agent::Provider,
-        agent_execution::{Operation, Reply, resume::Resumed},
+        agent_execution::{Operation, Reply, mailbox::To, resume::Resumed},
         device_service,
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
         terminal_ipc::{
@@ -263,6 +263,7 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
     const SESSION: &str = "00000000-0000-4000-8000-000000000001";
     const PAIRED: &str = "00000000-0000-4000-8000-000000000002";
     const WORK_REFUSAL: &str = "Fixture received the Work target";
+    const REPLY_REFUSAL: &str = "Fixture received the reply";
     let fixture = Fixture::new();
     configure_remote_fixture(&fixture, false);
     let checkout = fixture.root.path().join("project");
@@ -276,7 +277,7 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
         .path()
         .join("run")
         .join(cagents::instance::RUNTIME_SUBDIRECTORY);
-    fs::create_dir(&directory).unwrap();
+    cagents::secure_file::prepare_private_directory(&directory).unwrap();
     let listener = UnixListener::bind(directory.join(SOCKET_FILE_NAME)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let (finished, stop) = mpsc::channel();
@@ -352,6 +353,17 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
                         ServerMessage::Error(ProtocolError::new(
                             ProtocolErrorCode::InvalidRequest,
                             WORK_REFUSAL,
+                            false,
+                        ))
+                    }
+                    ClientRequest::Agent {
+                        operation: Operation::Deliver(outgoing),
+                        ..
+                    } if matches!(&outgoing.to, To::Sender(id) if id == "ab12") => {
+                        assert_eq!(outgoing.body, "reply from tool shell");
+                        ServerMessage::Error(ProtocolError::new(
+                            ProtocolErrorCode::InvalidRequest,
+                            REPLY_REFUSAL,
                             false,
                         ))
                     }
@@ -508,6 +520,35 @@ fn daemon_requests_and_recovery_hints_keep_the_callers_device() {
             );
         }
     }
+    // The report listener may have gone away. Its address still names the
+    // instance that served this terminal, but an explicit runtime wins.
+    let mut reply = fixture
+        .command(&["reply", "ab12", "reply from tool shell", "--no-start"])
+        .env_remove("XDG_RUNTIME_DIR");
+    reply.environment.remove(OsStr::new("XDG_RUNTIME_DIR"));
+    let report_env = cagents::model::agent_recovery::reports::SOCKET_ENV;
+    let report_name = "report-0123456789abcdef0123456789abcdef";
+    let report = directory.join(report_name);
+    let output = fixture.run(reply.clone().env(report_env, &report));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["message"], REPLY_REFUSAL, "{error}");
+
+    let output = fixture.run(
+        reply
+            .clone()
+            .env(report_env, &report)
+            .env("XDG_RUNTIME_DIR", fixture.root.path().join("home")),
+    );
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "daemon_not_running", "{error}");
+
+    let wrong_instance = directory.with_file_name("cagents-development-other");
+    cagents::secure_file::prepare_private_directory(&wrong_instance).unwrap();
+    let output = fixture.run(reply.env(report_env, wrong_instance.join(report_name)));
+    let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(error["error"]["kind"], "socket_path", "{error}");
+    assert!(!fixture.root.path().join("spawned").exists());
+
     finished.send(()).unwrap();
     peer.join().unwrap();
 }
