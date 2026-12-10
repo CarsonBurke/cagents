@@ -1437,30 +1437,12 @@ a build's `CARGO_BUILD_JOBS` there. A request from the same worktree
 and directory for the same build as one building now, a command that runs
 nothing there, waits for that slot rather than build it again in another,
 outside the queue meanwhile, and then gets back in line: once it ends, little
-is left to compile. A
-build copies the
-checkout's tracked and untracked, not ignored, files into a free slot and
-removes the slot's other files. It prefers the slot this worktree used last,
-then one another worktree has built in: the one with least to compile again
-for this worktree's sources and Cargo command, in coarse bands, and within a
-band the one leased least lately. Each slot records its sources by group, such
-as a package's library, its tests, the lockfile or the toolchain, with when a
-file of each was last written there (`synced-tree`), and when it last started
-a build of each Cargo command that succeeded, with the toolchain, settings,
-lockfile and manifests it ended with (`built-at`). Those count when they differ
-from what that build had, as Cargo judges them by what they say; any other
-group when it differs from this worktree's or, as Cargo judges a package's
-files, was written since that build. Each counts by how much a change in it
-rebuilds: the
-lockfile, a manifest or the root and vendored packages' libraries far more
-than a test or a document. A slot that never built the command counts a fixed
-amount more, and one used in the last 15 minutes counts more too, as its
-worktree is likely to come back for it. A free foreign slot can take
-precedence if its record matches the requested sources and command and
-the own slot needs significant work. A substantial estimated saving can
-also justify moving when the sources differ. Cargo still checks freshness
-in the selected slot. When each
-of the worktree's own slots is busy, as with another of its commands, the
+is left to compile. A build copies the checkout's tracked and untracked,
+non-ignored files into the selected slot and removes the slot's other files.
+It prefers the worktree's own slots, with build output first and then by most
+recent lease. Among slots from other worktrees it prefers the one with build
+output leased least recently, then an existing empty slot, then a new slot.
+When each of the worktree's own slots is busy, as with another command, the
 build waits for one, outside the queue, while the time that command is
 expected still to take is less than what moving costs: the host records how
 long each lease held its slot (`holds.log` beside the slots) and what kind of
@@ -1471,7 +1453,13 @@ with recent leases of its kind that had lasted as long. It starts waiting
 only when another worktree's slot is free, and otherwise keeps its place in
 line. It says so, and until the record has enough of both it does not wait.
 `leases.log` records each lease, whether it found the worktree's own slot,
-how long it waited for it and how far the slot was by that measure.
+how long it waited for it and the selected slot's distance from the
+requested sources and command. The distance uses each source group's
+digest and last write time (`synced-tree`) and the record of successful
+commands (`built-at`). It weighs changes by expected rebuild scope, such as
+whether a library or a test changed. After syncing, the build host also
+uses the selected slot's distance to estimate the command's peak memory
+for admission. Cargo checks freshness in the selected slot.
 
 `queue_ms` measures elapsed milliseconds on the build host's monotonic
 clock from first joining the slot queue to acquiring a slot lock. It appears
@@ -1513,9 +1501,10 @@ list of the longest recorded package and target-kind groups.
 `scripts/build-throughput ~/.cache/cagents-offload/cagents --since START
 --until END` summarizes an ISO 8601 window on the build host. Compare the
 same command kinds and phase sample counts across windows alongside the
-lease rate and slot wait. An exact foreign route describes the scheduler's
-prediction. `probe_fresh` confirms that Cargo completed through the
-compiler guard without compiling. Metadata shadow comparisons report
+lease rate and slot wait. An exact foreign route means the selected slot
+belonged to another worktree and had a distance of zero. `probe_fresh`
+confirms that Cargo completed through the compiler guard without compiling.
+Metadata shadow comparisons report
 would-be cross-slot candidates and their byte and diagnostic agreement.
 
 A slot's checkout path never changes,
