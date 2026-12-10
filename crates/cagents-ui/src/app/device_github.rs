@@ -226,6 +226,11 @@ impl Cagents {
             }
             row.github_status = availability.label().into();
         }
+        // A device's successful read confirms its pull requests' states, as
+        // this computer's polls do, for every list and link that shows them.
+        if matches!(availability, GitHubAvailability::Ready { .. }) {
+            self.refresh_ui.listed(project_id);
+        }
         self.show_device_github(project_id);
         self.show_listed_pull_requests(project_id, &availability);
         self.github_availability.insert(project_id, availability);

@@ -9,6 +9,8 @@ cagents::refuse_filtered_test_run!();
 // daemon install both (see `instance::install_panic_hook`) because their
 // spawners redirect those descriptors to /dev/null.
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    restore_terminal_runtime();
     // A provider's hook waits on this; it neither starts nor routes anything.
     if cagents::agent_execution::terminal_hook::entry() {
         return std::process::ExitCode::SUCCESS;
@@ -20,4 +22,52 @@ fn main() -> std::process::ExitCode {
         cagents::agent::detach_session_environment();
     }
     cagents_cli::run_from(std::env::args_os())
+}
+
+/// Provider tool shells can drop XDG variables while keeping the terminal's
+/// conversation socket. The terminal puts that socket beside its daemon, so it
+/// identifies the runtime even for a named development instance with a private
+/// runtime root. The report listener can be gone after daemon recovery.
+#[cfg(target_os = "linux")]
+fn restore_terminal_runtime() {
+    use std::{
+        env, fs,
+        os::unix::fs::MetadataExt,
+        path::{Component, Path, PathBuf},
+    };
+
+    if env::var_os("XDG_RUNTIME_DIR").is_some_and(|path| Path::new(&path).is_absolute()) {
+        return;
+    }
+    let Some(report) = env::var_os("CAGENTS_CONVERSATION_SOCKET").map(PathBuf::from) else {
+        return;
+    };
+    if !report.is_absolute()
+        || report.components().any(|part| part == Component::ParentDir)
+        || report
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("report-"))
+            .is_none_or(|id| id.len() != 32 || uuid::Uuid::try_parse(id).is_err())
+    {
+        return;
+    }
+    let Some(directory) = report.parent() else {
+        return;
+    };
+    if !directory.ends_with(cagents::instance::runtime_subdirectory())
+        || cagents::secure_file::reject_symlink_components(directory).is_err()
+        || !fs::symlink_metadata(directory).is_ok_and(|metadata| {
+            metadata.is_dir()
+                && metadata.uid() == cagents::daemon::current_uid()
+                && metadata.mode() & 0o077 == 0
+        })
+    {
+        return;
+    }
+    if let Some(runtime) = directory.parent() {
+        // SAFETY: called at the start of main, before any threads, so all
+        // CLI paths and any matched process they launch use the same runtime.
+        unsafe { env::set_var("XDG_RUNTIME_DIR", runtime) };
+    }
 }

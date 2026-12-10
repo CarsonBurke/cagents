@@ -1643,8 +1643,14 @@ fn darwin_codex_writer(
             else {
                 return Ok(None);
             };
-            darwin_writer_matches(program.executable, &program.arguments, marker, conversation)
-                .map(|matches| matches.then_some(program.process))
+            darwin_writer_matches(program.executable, &program.arguments, marker, conversation).map(
+                |matches| {
+                    matches.then_some(crate::daemon::holder_registry::Process {
+                        pid: program.pid,
+                        start: program.start,
+                    })
+                },
+            )
         });
         match observation {
             Ok(Some(owner)) => return Ok((Some(owner), None)),

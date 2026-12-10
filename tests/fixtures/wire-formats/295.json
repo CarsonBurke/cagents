@@ -1097,6 +1097,12 @@
           {
             "Container": "cagents::agent::ActivityState"
           }
+        ],
+        [
+          "last_scheduled_at",
+          {
+            "Option": "U64"
+          }
         ]
       ]
     },
@@ -10406,6 +10412,14 @@
               ]
             ]
           }
+        ],
+        [
+          "RepositorySave",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::editor_save::Request"
+            }
+          }
         ]
       ]
     },
@@ -10712,6 +10726,10 @@
               }
             }
           }
+        ],
+        [
+          "RepositorySavePending",
+          "Unit"
         ]
       ]
     },
@@ -10758,6 +10776,141 @@
                 "path",
                 "Str"
               ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::editor_save::Request": {
+      "Enum": [
+        [
+          "Begin",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::editor_save::Start"
+            }
+          }
+        ],
+        [
+          "Append",
+          {
+            "Struct": [
+              [
+                "offset",
+                "U32"
+              ],
+              [
+                "bytes",
+                {
+                  "Seq": "U8"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Finish",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_service::editor_save::Start": {
+      "Struct": [
+        [
+          "worktree",
+          "Str"
+        ],
+        [
+          "path",
+          "Str"
+        ],
+        [
+          "revision",
+          {
+            "Container": "cagents::fs_safety::FileRevision"
+          }
+        ],
+        [
+          "content_hash",
+          {
+            "Option": {
+              "Tuple": [
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8"
+              ]
+            }
+          }
+        ],
+        [
+          "total",
+          "U32"
+        ],
+        [
+          "digest",
+          {
+            "Tuple": [
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8"
             ]
           }
         ]
@@ -11196,6 +11349,26 @@
               ]
             ]
           }
+        ]
+      ]
+    },
+    "cagents::fs_safety::FileRevision": {
+      "Struct": [
+        [
+          "device",
+          "U64"
+        ],
+        [
+          "inode",
+          "U64"
+        ],
+        [
+          "changed_seconds",
+          "I64"
+        ],
+        [
+          "changed_nanoseconds",
+          "I64"
         ]
       ]
     },
@@ -15253,6 +15426,27 @@
                 "run",
                 {
                   "Container": "cagents::commands::RunSummary"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "chat_schedule",
+          {
+            "Struct": [
+              [
+                "chat_id",
+                "Bytes"
+              ],
+              [
+                "generation",
+                "U64"
+              ],
+              [
+                "schedule",
+                {
+                  "Container": "cagents::chat::schedule::Schedule"
                 }
               ]
             ]

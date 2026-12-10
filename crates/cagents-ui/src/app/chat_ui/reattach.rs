@@ -2175,7 +2175,8 @@ mod tests {
             assert!(
                 runtime
                     .send_refusal(false)
-                    .is_some_and(|refusal| refusal.starts_with("This chat is reconnecting")),
+                    .is_some_and(|(reason, note)| reason == SendRefusal::Reconnecting
+                        && note.starts_with("This chat is reconnecting")),
                 "a message waits for the chat rather than its provider"
             );
         };
@@ -2250,8 +2251,12 @@ mod tests {
         );
         assert_eq!(runtime.reported_errors().next(), None);
         assert_eq!(
-            runtime.send_refusal(false).as_deref(),
-            Some("This chat is reconnecting by itself. Send once it's back; your message is kept.")
+            runtime.send_refusal(false),
+            Some((
+                SendRefusal::Reconnecting,
+                "This chat is reconnecting by itself. Send once it's back; your message is kept."
+                    .into()
+            ))
         );
     }
 

@@ -86,7 +86,7 @@ print(json.dumps(dict(number=int(sys.argv[-1].split('/')[-1]),title='Fixture PR'
 import json, os, sys, time
 from pathlib import Path
 r = Path(os.environ['FIXTURE_ROOT'])
-with (r/'builds').open('a') as f: f.write(json.dumps(dict(args=sys.argv[1:], source=Path('src/github_status.rs').read_text()))+'\\n')
+with (r/'builds').open('a') as f: f.write(json.dumps(dict(args=sys.argv[1:], source=Path('src/github_status.rs').read_text(), incremental=os.environ.get('CARGO_INCREMENTAL')))+'\\n')
 (r/'build-started').touch()
 deadline=time.monotonic()+float(os.environ['FIXTURE_HOLD_LIMIT'])
 while (r/'hold-build').exists() and not (r/'release-build').exists():
@@ -159,6 +159,8 @@ print(json.dumps(dict(reason='compiler-artifact',target=dict(name='cagents',kind
             self.assertTrue(all(child.returncode in (0, 4) for child in children), results)
             self.assertEqual(len(self.lines("requests")), 1)
             self.assertEqual(len(self.lines("builds")), 1)
+            # Every agent runs it, so it never starts from a slot's incremental state.
+            self.assertEqual(json.loads(self.lines("builds")[0])["incremental"], "0")
             good = [json.loads(out) for (out, err), child in zip(results, children)
                     if child.returncode == 0]
             self.assertTrue(good)

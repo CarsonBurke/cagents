@@ -449,7 +449,8 @@ fn chat_event_changed(envelope: &ServerEnvelope, expected: TerminalId) -> Result
         | ServerMessage::ChatAccountUsage { chat_id, .. }
         | ServerMessage::ChatActiveModel { chat_id, .. }
         | ServerMessage::ChatLimit { chat_id, .. }
-        | ServerMessage::ChatAgentAddresses { chat_id, .. } => (Some(chat_id), false),
+        | ServerMessage::ChatAgentAddresses { chat_id, .. }
+        | ServerMessage::ChatSchedule { chat_id, .. } => (Some(chat_id), false),
         _ => (None, false),
     };
     if envelope.request_id.is_some() || event_chat != Some(expected) {
@@ -790,10 +791,10 @@ mod tests {
             sequence: 513,
             last_output_at_unix_ms: 1_234_568,
         });
-        terminal.agent_activity = Some(crate::agent::Activity {
-            provider: crate::agent::Provider::Codex,
-            state: crate::agent::ActivityState::Waiting,
-        });
+        terminal.agent_activity = Some(crate::agent::Activity::new(
+            crate::agent::Provider::Codex,
+            crate::agent::ActivityState::Waiting,
+        ));
         let mut former = terminal.session.clone();
         former.id = previous;
         let former_socket = format!("/fixture/cagents-codex-{previous}/control.sock");

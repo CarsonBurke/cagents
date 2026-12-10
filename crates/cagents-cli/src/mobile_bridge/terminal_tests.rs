@@ -320,10 +320,10 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
     );
     terminal.attached = true;
     terminal.event_sequence = 2;
-    terminal.agent_activity = Some(cagents::agent::Activity {
-        provider: Provider::Claude,
-        state: ActivityState::Working,
-    });
+    terminal.agent_activity = Some(cagents::agent::Activity::new(
+        Provider::Claude,
+        ActivityState::Working,
+    ));
     daemon.reply(
         connect.request_id,
         ServerResponse::Connected {
@@ -345,10 +345,10 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
         (1, None),
         (
             2,
-            Some(cagents::agent::Activity {
-                provider: Provider::Codex,
-                state: ActivityState::Idle,
-            }),
+            Some(cagents::agent::Activity::new(
+                Provider::Codex,
+                ActivityState::Idle,
+            )),
         ),
     ] {
         daemon.send(
@@ -425,10 +425,10 @@ fn watches_a_terminal_with_daemon_push_until_the_provider_leaves() {
             terminal_id: session,
             sequence: 3,
             event: WireTerminalEvent::AgentActivityChanged {
-                activity: Some(cagents::agent::Activity {
-                    provider: Provider::Claude,
-                    state: ActivityState::Approval,
-                }),
+                activity: Some(cagents::agent::Activity::new(
+                    Provider::Claude,
+                    ActivityState::Approval,
+                )),
             },
         },
     );

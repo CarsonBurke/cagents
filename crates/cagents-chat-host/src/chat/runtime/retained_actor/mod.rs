@@ -8,6 +8,11 @@ const MAX_FRAME: usize = 34 * 1024 * 1024;
 mod deadline_io;
 pub(super) mod execution_exit;
 mod final_snapshot;
+pub use final_snapshot::{
+    collect_storage as collect_final_snapshot_storage,
+    export_for_downgrade as export_final_snapshots_for_downgrade,
+    start_storage as start_final_snapshot_storage,
+};
 #[cfg(debug_assertions)]
 mod fixture_refusal;
 #[cfg(any(test, feature = "test-support"))]

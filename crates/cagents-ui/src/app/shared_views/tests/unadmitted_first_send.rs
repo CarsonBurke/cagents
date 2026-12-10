@@ -112,8 +112,11 @@ fn assert_held(window: &Window, start: Task<Message>) {
     };
     assert_eq!(
         window.app.chat_send_refusal(window.target),
-        Some(format!(
-            "Your first message is waiting for this {waits} to load. Send this one after it."
+        Some((
+            crate::app::chat_ui::SendRefusal::FirstMessagePending,
+            format!(
+                "Your first message is waiting for this {waits} to load. Send this one after it."
+            )
         ))
     );
 }

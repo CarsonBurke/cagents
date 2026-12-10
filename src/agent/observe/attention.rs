@@ -13,6 +13,7 @@ use crate::notifications::{Evidence, Kind};
 const MAX_FILES: usize = 4096;
 const MAX_LINE: usize = 256 * 1024;
 const MAX_READ: u64 = 8 * 1024 * 1024;
+const SCHEDULE_LOOKBACK: u64 = 256 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) enum Format {
@@ -29,6 +30,7 @@ pub(super) struct Edges {
     /// Whether this read's completion follows its latest root Claude input.
     /// The live census still decides whether a turn started.
     pub claude_ordered_notice: bool,
+    pub last_scheduled_at: Option<u64>,
     pub notice: Option<Evidence>,
 }
 
@@ -42,9 +44,12 @@ impl Edges {
 struct Cursor {
     offset: u64,
     partial: Vec<u8>,
+    baseline_partial: bool,
     skipping: bool,
     seen: Instant,
     eligible: Option<bool>,
+    claude_session: Option<Box<str>>,
+    last_scheduled_at: Option<u64>,
 }
 
 #[derive(Default)]
@@ -63,7 +68,7 @@ impl Tails {
         format: Format,
         process: (i32, u64),
     ) -> io::Result<Edges> {
-        self.read_tail(file, format, process, false)
+        self.read_tail(file, format, process, false, None)
     }
 
     pub fn read_claude(
@@ -71,8 +76,15 @@ impl Tails {
         file: &File,
         process: (i32, u64),
         previously_absent: bool,
+        session: &str,
     ) -> io::Result<Edges> {
-        self.read_tail(file, Format::Claude, process, previously_absent)
+        self.read_tail(
+            file,
+            Format::Claude,
+            process,
+            previously_absent,
+            Some(session),
+        )
     }
 
     fn read_tail(
@@ -81,6 +93,7 @@ impl Tails {
         format: Format,
         process: (i32, u64),
         previously_absent: bool,
+        claude_session: Option<&str>,
     ) -> io::Result<Edges> {
         let metadata = file.metadata()?;
         if !metadata.is_file() {
@@ -99,7 +112,9 @@ impl Tails {
             claude_transcript: matches!(format, Format::Claude).then_some((key.2, key.3)),
             ..Edges::default()
         };
-        if self.0.get(&key).is_none_or(|cursor| cursor.offset > size) {
+        if self.0.get(&key).is_none_or(|cursor| {
+            cursor.offset > size || cursor.claude_session.as_deref() != claude_session
+        }) {
             // Prior exact absence makes the new file's beginning observable.
             // An existing history or a truncated cursor still gets a baseline.
             let read_from_start = previously_absent && !self.0.contains_key(&key);
@@ -111,14 +126,24 @@ impl Tails {
                 Format::Codex => main_codex_rollout(file)?,
                 Format::Claude => Some(true),
             };
+            // A recently scheduled turn is display metadata. Reading it from
+            // the resident transcript on attach must never replay attention.
+            let mut partial = Vec::new();
+            if !read_from_start && let Some(session) = claude_session {
+                (edges.last_scheduled_at, partial) = recent_scheduled_run(file, size, session)?;
+            }
+            let baseline_partial = !partial.is_empty();
             self.0.insert(
                 key,
                 Cursor {
                     offset: if read_from_start { 0 } else { size },
-                    partial: Vec::new(),
-                    skipping: last[0] != b'\n',
+                    partial,
+                    baseline_partial,
+                    skipping: last[0] != b'\n' && !baseline_partial,
                     seen: Instant::now(),
                     eligible,
+                    claude_session: claude_session.map(Into::into),
+                    last_scheduled_at: edges.last_scheduled_at,
                 },
             );
             edges.claude_baseline = edges.claude_transcript.is_some();
@@ -158,7 +183,11 @@ impl Tails {
                 }
                 if complete {
                     if !cursor.skipping {
-                        match boundary(&cursor.partial, format) {
+                        match boundary(&cursor.partial, format, claude_session) {
+                            Some(Boundary::ClaudeScheduled(at)) => {
+                                cursor.last_scheduled_at = Some(at);
+                            }
+                            _ if cursor.baseline_partial => {}
                             Some(Boundary::Started) => {
                                 edges.started = true;
                                 // A completion for the preceding turn should
@@ -182,11 +211,13 @@ impl Tails {
                         }
                     }
                     cursor.partial.clear();
+                    cursor.baseline_partial = false;
                     cursor.skipping = false;
                 }
             }
         }
         cursor.partial.shrink_to(4096);
+        edges.last_scheduled_at = cursor.last_scheduled_at;
         Ok(edges)
     }
 }
@@ -209,10 +240,11 @@ fn main_codex_rollout(file: &File) -> io::Result<Option<bool>> {
 enum Boundary {
     Started,
     ClaudeInput,
+    ClaudeScheduled(u64),
     Outcome(Kind, Option<String>),
 }
 
-fn boundary(line: &[u8], format: Format) -> Option<Boundary> {
+fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option<Boundary> {
     let markers: &[&[u8]] = match format {
         Format::Codex => &[
             b"\"task_started\"",
@@ -240,8 +272,12 @@ fn boundary(line: &[u8], format: Format) -> Option<Boundary> {
             // distinguishes repeated provider turn IDs in imported history.
             Some(Boundary::Outcome(kind, None))
         }
-        Format::Claude if value["type"] == "user" && crate::agent::claude::root_input(&value) => {
-            Some(Boundary::ClaudeInput)
+        Format::Claude if value["type"] == "user" => {
+            if let Some(at) = claude_session.and_then(|session| scheduled_run(&value, session)) {
+                Some(Boundary::ClaudeScheduled(at))
+            } else {
+                crate::agent::claude::root_input(&value).then_some(Boundary::ClaudeInput)
+            }
         }
         Format::Claude if value["type"] == "assistant" && value["isSidechain"] != true => {
             let kind = match value["message"]["stop_reason"].as_str()? {
@@ -258,10 +294,127 @@ fn boundary(line: &[u8], format: Format) -> Option<Boundary> {
     }
 }
 
+fn scheduled_run(value: &serde_json::Value, session: &str) -> Option<u64> {
+    if value["type"] != "user"
+        || value["isMeta"] != true
+        || value["isSidechain"] == true
+        || value["isReplay"] == true
+        || value["turnOrigin"] != "scheduled"
+        || value["sessionId"] != session
+        || !matches!(
+            value["wakeupSource"].as_str(),
+            Some("schedule_wakeup" | "loop_wakeup")
+        )
+    {
+        return None;
+    }
+    let at: jiff::Timestamp = value["timestamp"].as_str()?.parse().ok()?;
+    u64::try_from(at.as_millisecond()).ok()
+}
+
+fn recent_scheduled_run(
+    file: &File,
+    size: u64,
+    session: &str,
+) -> io::Result<(Option<u64>, Vec<u8>)> {
+    let start = size.saturating_sub(SCHEDULE_LOOKBACK);
+    let mut bytes = vec![0; (size - start) as usize];
+    file.read_exact_at(&mut bytes, start)?;
+    // Keep the split final record to finish on the next poll. It can
+    // contribute scheduled metadata once complete, but never attention.
+    let Some(end) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+        return Ok((None, if start == 0 { bytes } else { Vec::new() }));
+    };
+    let partial = bytes[end + 1..].to_owned();
+    let start = if start == 0 {
+        0
+    } else {
+        bytes.iter().position(|byte| *byte == b'\n').unwrap_or(end) + 1
+    };
+    let at = bytes[start.min(end)..end]
+        .rsplit(|byte| *byte == b'\n')
+        .filter(|line| {
+            line.windows(b"\"wakeupSource\"".len())
+                .any(|bytes| bytes == b"\"wakeupSource\"")
+        })
+        .filter_map(|line| serde_json::from_slice(line).ok())
+        .find_map(|value| scheduled_run(&value, session));
+    Ok((at, partial))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn claude_scheduled_turns_are_recovered_without_replaying_attention() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut tails = Tails::default();
+        let session = "00000000-0000-4000-8000-000000000001";
+        let mut event = serde_json::json!({
+            "type": "user", "isMeta": true, "isSidechain": false,
+            "turnOrigin": "scheduled", "wakeupSource": "schedule_wakeup",
+            "timestamp": "2026-12-09T04:38:00.887Z", "sessionId": session,
+            "message": {"role":"user","content":"Check the build"}
+        });
+        let recorded = Some(1_796_791_080_887);
+        writeln!(file, "{event}").unwrap();
+        let baseline = tails.read_claude(&file, (1, 1), false, session).unwrap();
+        assert!(baseline.is_none());
+        assert!(!baseline.claude_input);
+        assert_eq!(baseline.last_scheduled_at, recorded);
+        event["timestamp"] = serde_json::json!("2026-12-09T04:39:00.910Z");
+        event["isSidechain"] = serde_json::json!(true);
+        writeln!(file, "{event}").unwrap();
+        event["isSidechain"] = serde_json::json!(false);
+        event["sessionId"] = serde_json::json!("00000000-0000-4000-8000-000000000002");
+        writeln!(file, "{event}").unwrap();
+        let unrelated = tails.read_claude(&file, (1, 1), false, session).unwrap();
+        assert_eq!(unrelated.last_scheduled_at, recorded);
+        event["sessionId"] = serde_json::json!(session);
+        write!(file, "{event}").unwrap();
+        assert_eq!(
+            tails
+                .read_claude(&file, (1, 1), false, session)
+                .unwrap()
+                .last_scheduled_at,
+            recorded
+        );
+        let mut reconnect = Tails::default();
+        let baseline = reconnect
+            .read_claude(&file, (1, 1), false, session)
+            .unwrap();
+        assert_eq!(baseline.last_scheduled_at, recorded);
+        writeln!(file).unwrap();
+        let resumed = reconnect
+            .read_claude(&file, (1, 1), false, session)
+            .unwrap();
+        assert_eq!(resumed.last_scheduled_at, Some(1_796_791_140_910));
+        assert!(resumed.is_none());
+        assert!(!resumed.claude_input);
+        let update = tails.read_claude(&file, (1, 1), false, session).unwrap();
+        assert!(update.is_none());
+        assert!(!update.claude_input);
+        assert_eq!(update.last_scheduled_at, Some(1_796_791_140_910));
+
+        write!(
+            file,
+            r#"{{"type":"assistant","message":{{"stop_reason":"end_turn"}}}}"#
+        )
+        .unwrap();
+        let mut reconnect = Tails::default();
+        reconnect
+            .read_claude(&file, (1, 1), false, session)
+            .unwrap();
+        writeln!(file).unwrap();
+        assert!(
+            reconnect
+                .read_claude(&file, (1, 1), false, session)
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn codex_baselines_history_then_reports_only_complete_new_boundaries_once() {

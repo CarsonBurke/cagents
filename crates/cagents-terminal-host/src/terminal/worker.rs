@@ -4136,6 +4136,23 @@ impl Worker {
                     &execution.arguments,
                 )
                 .map_err(|error| error.to_string())?;
+                use crate::agent_execution::terminal_hook::launch as terminal_hook;
+                command.env_remove(terminal_hook::OPTION_ENV);
+                if conversation_reports.is_some() && config.agent_authority.token().is_some() {
+                    match terminal_hook::option(
+                        &execution,
+                        command.get_env("CODEX_HOME").map(std::path::Path::new),
+                    ) {
+                        Ok(Some(argument)) => {
+                            command.env(terminal_hook::OPTION_ENV, &argument);
+                            command.get_argv_mut().insert(1, argument.into());
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            tracing::debug!(%error, "Could not install the terminal message hook")
+                        }
+                    }
+                }
                 if conversation_reports.is_some()
                     && account_lease.is_some()
                     && let Some(homes) = crate::account::home::Homes::installation()
@@ -5248,10 +5265,10 @@ impl Worker {
                 reply,
                 deadline,
             } => {
-                let proposed = Some(activity.unwrap_or(crate::agent::Activity {
-                    provider: process.provider,
-                    state: crate::agent::ActivityState::Unknown,
-                }));
+                let proposed = Some(activity.unwrap_or(crate::agent::Activity::new(
+                    process.provider,
+                    crate::agent::ActivityState::Unknown,
+                )));
                 let current_activity = *self
                     .published
                     .agent_activity
@@ -5289,10 +5306,10 @@ impl Worker {
                 let activity = if valid {
                     // Process identity is known even when the provider cannot
                     // report a state (for example, before its first message).
-                    Some(activity.unwrap_or(crate::agent::Activity {
-                        provider: process.provider,
-                        state: crate::agent::ActivityState::Unknown,
-                    }))
+                    Some(activity.unwrap_or(crate::agent::Activity::new(
+                        process.provider,
+                        crate::agent::ActivityState::Unknown,
+                    )))
                 } else {
                     None
                 };
@@ -6085,7 +6102,7 @@ impl Worker {
                     let activity = provider.and_then(|provider| {
                         provider
                             .activity_from_title(title)
-                            .map(|state| crate::agent::Activity { provider, state })
+                            .map(|state| crate::agent::Activity::new(provider, state))
                     });
                     // What the title says apart from an agent's activity
                     // glyph. A change means a command started or ended, or an
@@ -6118,7 +6135,7 @@ impl Worker {
                     let observed = self.agent_provider.and_then(|provider| {
                         provider
                             .activity_from_title(title)
-                            .map(|state| crate::agent::Activity { provider, state })
+                            .map(|state| crate::agent::Activity::new(provider, state))
                     });
                     if self.agent_provider == Some(crate::agent::Provider::Omp) {
                         self.set_agent_activity(
@@ -6879,9 +6896,8 @@ impl Worker {
     fn adopt_agent_process(&mut self, process: Option<AgentProcess>) {
         let changed = process != self.agent_process;
         if process.is_none() || process != self.agent_process {
-            self.set_agent_activity(process.as_ref().map(|process| crate::agent::Activity {
-                provider: process.provider,
-                state: crate::agent::ActivityState::Unknown,
+            self.set_agent_activity(process.as_ref().map(|process| {
+                crate::agent::Activity::new(process.provider, crate::agent::ActivityState::Unknown)
             }));
         }
         if changed {
@@ -7574,7 +7590,7 @@ fn agent_own_title(provider: crate::agent::Provider, title: &str) -> String {
             title,
             provider
                 .activity_from_title(title)
-                .map(|state| crate::agent::Activity { provider, state }),
+                .map(|state| crate::agent::Activity::new(provider, state)),
         ),
         crate::agent::Provider::Codex => {
             crate::agent::without_activity_glyph(crate::agent::codex_title_without_status(title))

@@ -20,12 +20,17 @@
 //! wakeup. The transcript saves its prompt as a meta user record with
 //! `turnOrigin: "scheduled"` and the same UUID as the lifecycle's command.
 //!
-//! The jobs live in the provider process (unless saved as durable), so the
-//! schedule is only ever learned live, never from history.
+//! The jobs live in the provider process unless saved as durable. On resume,
+//! the project file can establish which durable jobs belong to this session.
 
 use crate::chat::{self, DeliveryKind, Item, ItemContent, Role, Schedule, ScheduledJob, Wakeup};
+use cagents::fs_safety::{Root, open_beneath, read_bounded};
+use serde::Deserialize;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::Path,
+};
 
 pub(super) const CREATE: &str = "CronCreate";
 pub(super) const DELETE: &str = "CronDelete";
@@ -77,6 +82,20 @@ impl Tracker {
         chat::now_ms().unwrap_or_default()
     }
 
+    /// Loads the legacy project store used by Claude Code 2.1.325. CronList
+    /// can list tasks that were made by another session in the same directory,
+    /// so only a record naming this exact session establishes ownership.
+    pub(super) fn restore_durable(&mut self, cwd: &Path, session: &str) {
+        let now = self.now();
+        for job in durable_jobs(cwd, session, now).unwrap_or_default() {
+            if self.schedule.jobs.iter().any(|known| known.id == job.id) {
+                continue;
+            }
+            self.schedule.jobs.push(job);
+            self.changed = true;
+        }
+    }
+
     /// Remembers a schedule call until its result arrives.
     pub(super) fn call(&mut self, id: &str, name: &str, input: &Value) {
         let tool = match name {
@@ -104,6 +123,7 @@ impl Tracker {
         structured: &Value,
         said: &str,
         now: u64,
+        conversation: Option<(&Path, &str)>,
     ) {
         let Some(index) = self.calls.iter().position(|(known, ..)| known == id) else {
             return;
@@ -120,7 +140,7 @@ impl Tracker {
                     self.remove(job);
                 }
             }
-            LIST => self.listed(structured, now),
+            LIST => self.listed(structured, now, conversation),
             WAKEUP => {
                 if input["stop"].as_bool() == Some(true)
                     || structured["stopped"].as_bool() == Some(true)
@@ -192,14 +212,22 @@ impl Tracker {
     /// Takes a full listing as the set of jobs, keeping what only their
     /// creation said: when a recurring job expires. A job never seen created
     /// expires no later than a lifetime from now.
-    fn listed(&mut self, structured: &Value, now: u64) {
+    fn listed(&mut self, structured: &Value, now: u64, conversation: Option<(&Path, &str)>) {
         let Some(listed) = structured["jobs"].as_array() else {
             return;
         };
+        // CronList on Claude 2.1.325 can see another conversation's durable
+        // jobs in this project. Its result can even omit the durable flag.
+        let foreign = conversation
+            .filter(|_| !listed.is_empty())
+            .map_or_else(HashSet::new, |(cwd, session)| foreign_jobs(cwd, session));
         let jobs = listed
             .iter()
             .filter_map(|job| {
                 let id = job["id"].as_str().filter(|id| !id.is_empty())?;
+                if foreign.contains(id) && job["durable"] != false {
+                    return None;
+                }
                 let known = self.schedule.jobs.iter().find(|known| known.id == id);
                 let recurring = job["recurring"].as_bool().unwrap_or(true);
                 let cron = text(&job["cron"]);
@@ -218,7 +246,9 @@ impl Tracker {
                     description: text(&job["humanSchedule"]),
                     prompt: text(&job["prompt"]),
                     recurring,
-                    durable: job["durable"].as_bool().unwrap_or(false),
+                    durable: job["durable"]
+                        .as_bool()
+                        .unwrap_or_else(|| known.is_some_and(|known| known.durable)),
                     expires_at: known.and_then(|known| known.expires_at).or_else(|| {
                         (recurring || next_at.is_none())
                             .then(|| now.saturating_add(RECURRING_LIFETIME_MS))
@@ -345,6 +375,92 @@ impl Tracker {
             self.changed = true;
         }
     }
+}
+
+fn durable_tasks(cwd: &Path) -> Option<Vec<Value>> {
+    #[derive(Deserialize)]
+    struct Store {
+        tasks: Vec<Value>,
+    }
+
+    // Claude limits the number of jobs. Cap the bytes as the project owns
+    // this path and a replacement may be larger or a special file.
+    const MAX_BYTES: u64 = 1024 * 1024;
+    if !cwd.is_absolute() {
+        return None;
+    }
+    let root = Root::open(cwd).ok()?;
+    let mut file = open_beneath(&root, Path::new(".claude/scheduled_tasks.json")).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let bytes = read_bounded(&mut file, MAX_BYTES).ok()?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return None;
+    }
+    Some(serde_json::from_slice::<Store>(&bytes).ok()?.tasks)
+}
+
+fn saved_owner(task: &Value) -> Option<(&Path, &str)> {
+    let project = Path::new(task["createdInProject"].as_str()?);
+    let session = task["createdBySessionId"].as_str()?;
+    (project.is_absolute() && uuid::Uuid::parse_str(session).is_ok()).then_some((project, session))
+}
+
+fn saved_id(task: &Value) -> Option<&str> {
+    let id = task["id"].as_str()?;
+    (id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
+fn foreign_jobs(cwd: &Path, session: &str) -> HashSet<String> {
+    durable_tasks(cwd)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|task| {
+            if saved_owner(task)? == (cwd, session) {
+                return None;
+            }
+            saved_id(task).map(str::to_owned)
+        })
+        .collect()
+}
+
+fn durable_jobs(cwd: &Path, session: &str, now: u64) -> Option<Vec<ScheduledJob>> {
+    let jobs = durable_tasks(cwd)?
+        .iter()
+        .filter_map(|task| {
+            if saved_owner(task)? != (cwd, session) {
+                return None;
+            }
+            let id = saved_id(task)?;
+            let created = task["createdAt"]
+                .as_u64()
+                .filter(|created| *created <= now)?;
+            let cron = task["cron"].as_str()?;
+            let recurring = task["recurring"].as_bool().unwrap_or(false);
+            let first = next_after(cron, created)?;
+            let (next_at, expires_at) = if recurring {
+                // The file carries no jitter or nextFireAt. CronList can
+                // supply the exact next run once the provider reports it.
+                (None, created.saturating_add(RECURRING_LIFETIME_MS))
+            } else {
+                // A one-shot is only due once. An elapsed cron time from
+                // before this process started is not pending on resume.
+                (Some(first), first)
+            };
+            (expires_at > now).then(|| ScheduledJob {
+                id: id.into(),
+                cron: cron.into(),
+                description: String::new(),
+                prompt: text(&task["prompt"]),
+                recurring,
+                durable: true,
+                next_at,
+                expires_at: recurring.then_some(expires_at),
+            })
+        })
+        .collect();
+    Some(jobs)
 }
 
 /// The notice that stands in the transcript for a prompt Claude Code ran on

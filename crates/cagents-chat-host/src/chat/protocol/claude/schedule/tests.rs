@@ -17,7 +17,7 @@ fn create(tracker: &mut Tracker, call: &str, cron: &str, recurring: bool, result
         CREATE,
         &json!({"cron": cron, "prompt": "Reply with the word TICK only.", "recurring": recurring}),
     );
-    tracker.result(call, false, &result, "", now);
+    tracker.result(call, false, &result, "", now, None);
 }
 
 fn every_minute(tracker: &mut Tracker) {
@@ -113,7 +113,7 @@ fn a_deleted_job_and_a_failed_call_leave_the_schedule_as_it_was() {
     every_minute(&mut tracker);
     tracker.take_change();
     tracker.call("toolu_failed", DELETE, &json!({"id": "8dfac2d3"}));
-    tracker.result("toolu_failed", true, &Value::Null, "", NOW);
+    tracker.result("toolu_failed", true, &Value::Null, "", NOW, None);
     assert_eq!(tracker.take_change(), None);
     tracker.call("toolu_delete", DELETE, &json!({"id": "8dfac2d3"}));
     tracker.result(
@@ -122,6 +122,7 @@ fn a_deleted_job_and_a_failed_call_leave_the_schedule_as_it_was() {
         &json!({"id": "8dfac2d3"}),
         "",
         NOW + MINUTE,
+        None,
     );
     assert!(tracker.take_change().unwrap().is_empty());
 }
@@ -159,6 +160,7 @@ fn a_job_is_known_from_its_results_text() {
         "Scheduled recurring job 4cdd16d5 (Every 10 minutes). Session-only (not written to \
          disk, dies when Claude exits). Auto-expires after 7 days.",
         NOW,
+        None,
     );
     let schedule = tracker.take_change().unwrap();
     assert_eq!(schedule.jobs[0].id, "4cdd16d5");
@@ -192,6 +194,7 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
         ]}),
         "",
         NOW + 2 * MINUTE + 30_000,
+        None,
     );
     let schedule = tracker.take_change().unwrap();
     assert_eq!(schedule.jobs.len(), 2);
@@ -211,6 +214,7 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
         &json!({"id": "8dfac2d3"}),
         "",
         NOW + 3 * MINUTE,
+        None,
     );
     fire(
         &mut tracker,
@@ -230,6 +234,7 @@ fn a_listing_is_the_whole_set_and_keeps_what_creation_said() {
         &json!({"jobs": []}),
         "",
         NOW + 16 * MINUTE,
+        None,
     );
     assert!(tracker.take_change().unwrap().is_empty());
 }
@@ -250,6 +255,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         &json!({"scheduledFor": at, "clampedDelaySeconds": 60, "wasClamped": false}),
         "",
         NOW + 30_000,
+        None,
     );
     let wakeup = tracker.take_change().unwrap().wakeup.unwrap();
     assert_eq!((wakeup.at, wakeup.reason.as_str()), (at, "check build"));
@@ -273,7 +279,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         WAKEUP,
         &json!({"delaySeconds": 600, "reason": "r", "prompt": "<<autonomous-loop-dynamic>>"}),
     );
-    tracker.result("toolu_again", false, &json!({}), "", at + MINUTE);
+    tracker.result("toolu_again", false, &json!({}), "", at + MINUTE, None);
     assert_eq!(
         tracker.take_change().unwrap().wakeup.unwrap().at,
         at + MINUTE + 600_000
@@ -285,6 +291,7 @@ fn a_wakeup_is_pending_until_its_own_fire_or_a_stop() {
         &json!({"stopped": true, "cancelledWakeups": 1}),
         "",
         at + 2 * MINUTE,
+        None,
     );
     assert!(tracker.take_change().unwrap().is_empty());
 }
@@ -314,6 +321,112 @@ fn a_transcript_marks_a_scheduled_prompt_as_its_notice() {
         (WAKEUP_RAN, "Continue the task on its own")
     );
     assert_eq!(recorded_notice(&json!({"isMeta": true}), None), None);
+}
+
+#[test]
+fn a_resume_publishes_only_its_own_unexpired_durable_jobs_before_the_next_prompt() {
+    use crate::chat::protocol::Adapter;
+
+    const SESSION: &str = "00000000-0000-4000-8000-000000000001";
+    let project = tempfile::tempdir().unwrap();
+    let cwd = project.path();
+    let directory = cwd.join(".claude");
+    std::fs::create_dir(&directory).unwrap();
+    let own = json!({
+        "id": "bdbf8078",
+        "cron": "*/10 * * * *",
+        "prompt": "Check the build",
+        "createdAt": NOW - MINUTE,
+        "recurring": true,
+        "createdBySessionId": SESSION,
+        "createdInProject": cwd,
+    });
+    let task = |id: &str, fields: Value| {
+        let mut task = own.clone();
+        task["id"] = json!(id);
+        task.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        task
+    };
+    let store = json!({"tasks": [
+        own.clone(),
+        task("aaaaaaaa", json!({"createdBySessionId": "00000000-0000-4000-8000-000000000002"})),
+        task("bbbbbbbb", json!({"createdInProject": "/another/worktree"})),
+        task("cccccccc", json!({"createdAt": NOW - RECURRING_LIFETIME_MS})),
+        task("dddddddd", json!({"recurring": false, "cron": "* * * * *", "createdAt": NOW - 2 * MINUTE})),
+    ]});
+    let path = directory.join("scheduled_tasks.json");
+    std::fs::write(&path, store.to_string()).unwrap();
+
+    let mut adapter = super::super::Claude {
+        session_id: Some(SESSION.into()),
+        cwd: cwd.to_owned(),
+        restore_durable_schedule: true,
+        schedule: Tracker {
+            clock: Some(NOW),
+            ..Tracker::default()
+        },
+        ..Default::default()
+    };
+    let initial = adapter.initialize().unwrap();
+    let events = adapter
+        .receive(json!({"type":"control_response","response":{
+            "subtype":"success","request_id":initial.writes[0]["request_id"],"response":{}
+        }}))
+        .unwrap()
+        .events;
+    let job = events
+        .iter()
+        .find_map(|event| match event {
+            chat::Event::Schedule(Schedule { jobs, wakeup: None }) => match jobs.as_slice() {
+                [job] => Some(job),
+                _ => panic!("only the resumed session's live job belongs in this schedule"),
+            },
+            _ => None,
+        })
+        .expect("the initialize reply should publish the restored schedule");
+    assert_eq!(job.id, "bdbf8078");
+    assert_eq!(job.prompt, "Check the build");
+    assert!(job.durable);
+    assert_eq!(job.next_at, None);
+    assert_eq!(job.expires_at, Some(NOW - MINUTE + RECURRING_LIFETIME_MS));
+
+    adapter.schedule.call("list", LIST, &json!({}));
+    adapter.schedule.result(
+        "list",
+        false,
+        &json!({"jobs":[
+            {"id":"bdbf8078","cron":"*/10 * * * *","prompt":"Check the build",
+             "recurring":true,"nextFireAt": NOW + MINUTE},
+            {"id":"aaaaaaaa","cron":"*/10 * * * *","prompt":"Another conversation’s build",
+             "recurring":true,"nextFireAt": NOW + MINUTE},
+            {"id":"a3a3a3a3","cron":"*/5 * * * *","prompt":"Session-only job",
+             "recurring":true,"durable":false,"nextFireAt": NOW + 2 * MINUTE}
+        ]}),
+        "",
+        NOW,
+        Some((cwd, SESSION)),
+    );
+    let listed = adapter.schedule.take_change().unwrap();
+    let ids: Vec<_> = listed.jobs.iter().map(|job| job.id.as_str()).collect();
+    assert_eq!(ids, ["bdbf8078", "a3a3a3a3"]);
+    assert!(listed.jobs[0].durable);
+    assert_eq!(listed.jobs[0].expires_at, job.expires_at);
+    assert_eq!(listed.jobs[0].next_at, Some(NOW + MINUTE));
+}
+
+#[test]
+fn the_durable_store_does_not_follow_a_link() {
+    let project = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(external.path(), project.path().join(".claude")).unwrap();
+    std::fs::write(
+        external.path().join("scheduled_tasks.json"),
+        r#"{"tasks":[]}"#,
+    )
+    .unwrap();
+    assert!(durable_jobs(project.path(), "00000000-0000-4000-8000-000000000001", NOW).is_none());
 }
 
 /// Feeds a recorded stream to the adapter at the times its frames were

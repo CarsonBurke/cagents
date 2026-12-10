@@ -3661,10 +3661,10 @@ mod tests {
             });
         app.sidebar_state.set_card_activity(
             card,
-            crate::agent::Activity {
-                provider: crate::agent::Provider::Codex,
-                state: crate::agent::ActivityState::Working,
-            },
+            crate::agent::Activity::new(
+                crate::agent::Provider::Codex,
+                crate::agent::ActivityState::Working,
+            ),
         );
         let notice = |kind, key: &str| crate::notifications::Notice {
             id: uuid::Uuid::new_v4(),

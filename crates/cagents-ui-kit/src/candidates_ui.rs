@@ -183,7 +183,7 @@ impl Facts {
                         PullRequest {
                             number: pull_request.number,
                             url: pull_request.url.to_string(),
-                            state: pull_request.state.or(worktree.pull_request_state),
+                            state: pull_request.shown_state(),
                         },
                     );
                 }

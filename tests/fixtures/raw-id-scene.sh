@@ -31,6 +31,10 @@
 #             an agent whose provider runs cagents' hook, one to an agent that
 #             reads its inbox. A build from before the hook reads only the
 #             second receipt.
+#   terminal-hook
+#             sends messages to an idle Claude and a working Antigravity
+#             terminal and shows the receipts in a chat. Requires --acp.
+#             After the screenshot, exercises delivery through both terminals.
 #   approval  shoots approval-dialog: a Claude conversation in the channel
 #             "Releases" runs `cagents automation propose` as a real Bash call
 #             (fixture-run-once, with the conversation's agent authority), for
@@ -40,8 +44,8 @@
 # The approval scene needs SIDE (before or after), to run that side's CLI.
 set -euo pipefail
 
-scene=${1:?usage: raw-id-scene.sh cli-send|terminal-send|approval}
-case "$scene" in cli-send | terminal-send | approval) ;; *) exit 2 ;; esac
+scene=${1:?usage: raw-id-scene.sh cli-send|terminal-send|terminal-hook|approval}
+case "$scene" in cli-send | terminal-send | terminal-hook | approval) ;; *) exit 2 ;; esac
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/../../scripts/native-evidence}" "$@"; }
 : "${CAGENTS_EVIDENCE_TASK:?name a ready native-evidence task}"
@@ -171,6 +175,104 @@ if [ "$scene" = terminal-send ]; then
     await 'reviewer|Reviewer' 10
     shot terminal-send-rows
     rm -f "$config/fixture-frames.jsonl"
+    exit 0
+fi
+
+# A terminal can draw and answer before the PTY observer publishes who is
+# running in it. The mailbox resolves currently observed agents.
+await_terminal_agent() {
+    local terminal=$1 attempt
+    for ((attempt=0; attempt<20; attempt++)); do
+        if evidence cli --json terminal show "$terminal" |
+            jq -e '.data.terminal.agent_activity.provider != null' >/dev/null; then
+            return
+        fi
+        sleep 2
+    done
+    evidence cli terminal show "$terminal" >&2 || :
+    log "agent observation did not become ready"
+    return 1
+}
+
+if [ "$scene" = terminal-hook ]; then
+    : "${SIDE:?set SIDE to before or after}"
+    flag=$config/fixture-terminal-mailbox
+    require_fixture_home CLAUDE_CONFIG_DIR "$flag"
+    touch "$flag"
+    terminal=$(evidence cli --json terminal spawn --cwd "$fixture/project" -- claude --model haiku |
+        jq -er '.data.terminal.session.id')
+    agy=''
+    trap '
+        evidence cli terminal close "$terminal" >/dev/null 2>&1 || :
+        if [ -n "$agy" ]; then evidence cli terminal close "$agy" >/dev/null 2>&1 || :; fi
+        rm -f "$flag" "$config/fixture-frames.jsonl"
+    ' EXIT
+    evidence cli terminal wait "$terminal" --text 'Claude Code' --timeout 20 >/dev/null
+    evidence cli terminal write "$terminal" $'Ready for coordination.\r' >/dev/null
+    evidence cli terminal wait "$terminal" --text 'Fixture reply: Ready for coordination.' --timeout 10 >/dev/null
+    await_terminal_agent "$terminal"
+    message='Hold the release until the integration check passes.'
+    receipt=$(evidence cli send "$terminal" "$message")
+
+    agy_config=$fixture/home/.gemini/config
+    require_fixture_home 'Antigravity configuration' "$agy_config"
+    mkdir -p "$agy_config"
+    agy=$(evidence cli --json terminal spawn --cwd "$fixture/project" -- agy |
+        jq -er '.data.terminal.session.id')
+    evidence cli terminal wait "$agy" --text 'Antigravity CLI' --timeout 20 >/dev/null
+    evidence cli terminal write "$agy" $'/mailbox-work\r' >/dev/null
+    evidence cli terminal wait "$agy" --text 'Fixture turn is working.' --timeout 10 >/dev/null
+    await_terminal_agent "$agy"
+    lead_message='The integration check failed.'
+    lead_receipt=$(evidence cli send "$agy" "$lead_message")
+    if [ "$SIDE" = after ]; then
+        printf '%s\n' "$receipt" | grep -F 'once it is at work'
+        printf '%s\n' "$lead_receipt" | grep -E 'before its next step$'
+    else
+        printf '%s\n' "$receipt" | grep -F 'reads it with'
+        printf '%s\n' "$lead_receipt" | grep -F 'once it is at work'
+    fi
+    jq -c --arg receipt "$receipt" --arg lead_receipt "$lead_receipt" \
+        --arg command "cagents send ${terminal:0:8} \"$message\"" \
+        --arg lead_command "cagents send ${agy:0:8} \"$lead_message\"" '
+        if .uuid | startswith("hook-lead-") then
+            if .type == "user" then
+                .message.content[0].content = $lead_receipt | .tool_use_result.stdout = $lead_receipt
+            else .message.content[0].input.command = $lead_command end
+        elif .uuid | startswith("hook-review-") then
+            if .type == "user" then
+                .message.content[0].content = $receipt | .tool_use_result.stdout = $receipt
+            else .message.content[0].input.command = $command end
+        else . end
+    ' "$here/raw-id-scene/terminal-send.jsonl" >"$config/fixture-frames.jsonl.next"
+    mv "$config/fixture-frames.jsonl.next" "$config/fixture-frames.jsonl"
+    printf '%s\n' 'The release check is still pending.' >"$config/fixture-reply.md"
+    id=$(channel 'Terminal messages')
+    converse "$id" 'Tell the lead and reviewer to wait for the release check.' 'Terminal messages'
+    await 'release check is still pending' 60
+    shot terminal-hook-message-receipts
+
+    evidence cli terminal write "$agy" $'/mailbox-stop\r' >/dev/null
+    evidence cli terminal wait "$agy" --text 'Fixture turn finished.' --timeout 10 >/dev/null
+    if [ "$SIDE" = after ]; then
+        # The provider's JSON output can soft-wrap at any terminal column.
+        result=$(evidence cli --json terminal snapshot "$agy" | jq -er '.data.snapshot.text')
+        if ! printf '%s' "$result" | tr -d '[:space:]' | grep -Fq 'Theintegrationcheckfailed.'; then
+            printf '%s\n' "$result" >&2
+            log "Antigravity did not receive the queued message at Stop"
+            exit 1
+        fi
+        evidence cli send "$agy" 'Review the next check.' | grep -F 'once it is at work'
+    fi
+    evidence cli terminal write "$terminal" $'Review the release check.\r' >/dev/null
+    if [ "$SIDE" = after ]; then
+        evidence cli terminal wait "$terminal" --text 'Fixture received session message' --timeout 10 >/dev/null
+        evidence cli terminal wait "$terminal" --text 'Hold the release until the integration check passes.' --timeout 10 >/dev/null
+        evidence cli terminal write "$terminal" $'Check the queue again.\r' >/dev/null
+        evidence cli terminal wait "$terminal" --text 'Fixture reply: Check the queue again.' --timeout 10 >/dev/null
+    else
+        evidence cli terminal wait "$terminal" --text 'Fixture reply: Review the release check.' --timeout 10 >/dev/null
+    fi
     exit 0
 fi
 

@@ -744,10 +744,10 @@ fn a_recognized_agent_replaces_the_shells_title() {
         let (reply, result) = crossbeam_channel::bounded(1);
         worker.handle_command(Command::ApplyAgentActivity {
             process: Box::new(process.clone()),
-            activity: Some(crate::agent::Activity {
-                provider: crate::agent::Provider::Claude,
-                state: crate::agent::ActivityState::Idle,
-            }),
+            activity: Some(crate::agent::Activity::new(
+                crate::agent::Provider::Claude,
+                crate::agent::ActivityState::Idle,
+            )),
             title: title.map(str::to_owned),
             reply,
             deadline: Instant::now() + Duration::from_secs(3),
@@ -1617,10 +1617,7 @@ fn omp_display_title_drops_lifecycle_animation_but_preserves_labels() {
             value,
             Provider::Omp
                 .activity_from_title(value)
-                .map(|state| Activity {
-                    provider: Provider::Omp,
-                    state,
-                }),
+                .map(|state| Activity::new(Provider::Omp, state)),
         )
     };
     assert_eq!(title("π ⠋ project"), title("π ⠙ project"));
@@ -2633,10 +2630,7 @@ fn fresh_omp_activity_does_not_require_a_resumable_session() {
             ActivityState::Waiting,
             ActivityState::Idle
         ]
-        .map(|state| Some(Activity {
-            provider: Provider::Omp,
-            state
-        }))
+        .map(|state| Some(Activity::new(Provider::Omp, state)))
     );
     assert_eq!(
         worker.generation, generation,
@@ -2671,10 +2665,7 @@ fn activity_application_rejects_replaced_processes_and_expired_results() {
         );
         std::thread::sleep(Duration::from_millis(1));
     };
-    let unknown = Some(Activity {
-        provider: Provider::Claude,
-        state: ActivityState::Unknown,
-    });
+    let unknown = Some(Activity::new(Provider::Claude, ActivityState::Unknown));
     assert_eq!(
         *worker.published.agent_activity.lock().unwrap(),
         unknown,
@@ -2693,10 +2684,7 @@ fn activity_application_rejects_replaced_processes_and_expired_results() {
         unknown,
         "unavailable provider state must not erase a confirmed live identity"
     );
-    let working = Some(Activity {
-        provider: Provider::Claude,
-        state: ActivityState::Working,
-    });
+    let working = Some(Activity::new(Provider::Claude, ActivityState::Working));
     let apply = |worker: &mut Worker, process: AgentProcess, deadline| {
         let (reply, result) = crossbeam_channel::bounded(1);
         worker.handle_command(Command::ApplyAgentActivity {

@@ -1,6 +1,7 @@
 //! Window-wide backend selection. Remote connections use the user's SSH trust
 //! configuration, never a network listener or a copied credential store.
 use crate::descriptor::OutputHangup;
+pub use crate::device_selection::is_remote;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -521,9 +522,6 @@ fn silence(status: &StreamStatus, failure: &StreamFailure) -> Option<Silence> {
 pub fn selected() -> Option<&'static Device> {
     SELECTED.get().map(|context| &context.device)
 }
-pub fn is_remote() -> bool {
-    selected().is_some()
-}
 /// Whether this process was asked for this computer by name.
 pub fn local_chosen() -> bool {
     LOCAL_CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -635,6 +633,9 @@ pub fn select(name: Option<&str>) -> io::Result<()> {
                 configuration.display()
             ))
         })?;
+    // Before the selection itself, so nothing that sees it still finds this
+    // process acting for the local computer.
+    crate::device_selection::select_remote();
     SELECTED
         .set(ConnectionContext::new(device))
         .map_err(|_| io::Error::other("device is already selected"))?;

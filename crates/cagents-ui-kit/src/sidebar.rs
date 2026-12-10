@@ -220,7 +220,15 @@ pub struct SidebarModel {
     /// frame, that no project changed; see [`NavigationCache`].
     pub projects: Revisioned<Vec<SidebarProject>>,
     /// Model projects waiting for their first successful local checkout read.
+    /// Each is drawn where its project will sort once it loads; see
+    /// [`Self::project_ranks`].
     pub unavailable_projects: Revisioned<Vec<UnavailableProject>>,
+    /// Each arranged project's place in the order the sidebar was last sorted
+    /// by, by repository. Projects without one follow, by path. It is kept
+    /// apart from `projects` because an unavailable project has no row there
+    /// yet, but must still be drawn where it will land once it loads, rather
+    /// than jump when it does.
+    project_ranks: Revisioned<HashMap<PathBuf, usize>>,
     /// Source-control data for the active worktree, and only for it. The panel
     /// shows exactly one worktree, so loading a snapshot per project would read
     /// Git for surfaces nobody is looking at.
@@ -268,6 +276,13 @@ impl SidebarModel {
                 project.id,
             )
         });
+        let mut ranks = HashMap::with_capacity(order.len());
+        for (rank, id) in order.iter().enumerate() {
+            if let Some(project) = self.project(*id) {
+                ranks.entry(project.repository.clone()).or_insert(rank);
+            }
+        }
+        self.set_project_ranks(ranks);
     }
 
     /// Lists projects in the shared order every window uses, by repository,
@@ -275,6 +290,16 @@ impl SidebarModel {
     /// [`crate::workspace_model::project_rank`]). Whether anything moved; an
     /// order already in place leaves the list, and its revision, untouched.
     pub fn apply_shared_project_order(&mut self, ranks: &HashMap<&Path, usize>) -> bool {
+        if self.project_ranks.len() != ranks.len()
+            || ranks
+                .iter()
+                .any(|(repository, rank)| self.project_ranks.get(*repository) != Some(rank))
+        {
+            *self.project_ranks = ranks
+                .iter()
+                .map(|(repository, rank)| (repository.to_path_buf(), *rank))
+                .collect();
+        }
         fn key<'a>(
             ranks: &HashMap<&Path, usize>,
             project: &'a SidebarProject,
@@ -299,6 +324,70 @@ impl SidebarModel {
         self.projects
             .sort_by(|left, right| key(ranks, left).cmp(&key(ranks, right)));
         true
+    }
+
+    /// Replaces the ranks only when they differ, so an order that is already
+    /// in place leaves the navigation cache valid.
+    fn set_project_ranks(&mut self, ranks: HashMap<PathBuf, usize>) {
+        if *self.project_ranks != ranks {
+            *self.project_ranks = ranks;
+        }
+    }
+
+    /// Where a project of this repository sorts: by its rank, if it has one,
+    /// then by path, as both orders list the projects they do not rank.
+    fn sort_key<'a>(&self, repository: &'a Path) -> (usize, &'a Path) {
+        (
+            self.project_ranks
+                .get(repository)
+                .copied()
+                .unwrap_or(usize::MAX),
+            repository,
+        )
+    }
+
+    /// Places each unavailable row among `projects`, already in list order,
+    /// where its project will sort once it loads, so that it does not jump
+    /// when it does. Rows of equal key go before the project, as an
+    /// unranked one sorts by path.
+    fn interleave_unavailable<'a, P>(
+        &self,
+        projects: impl IntoIterator<Item = P>,
+        repository: impl Fn(&P) -> &Path,
+        mut unavailable: Vec<&'a UnavailableProject>,
+    ) -> Vec<ListedRow<'a, P>> {
+        unavailable.sort_by(|left, right| {
+            self.sort_key(&left.repository)
+                .cmp(&self.sort_key(&right.repository))
+        });
+        let mut unavailable = unavailable.into_iter().peekable();
+        let mut rows = Vec::new();
+        for project in projects {
+            let key = self.sort_key(repository(&project));
+            while let Some(row) = unavailable.next_if(|row| self.sort_key(&row.repository) < key) {
+                rows.push(ListedRow::Unavailable(row));
+            }
+            rows.push(ListedRow::Project(project));
+        }
+        rows.extend(unavailable.map(ListedRow::Unavailable));
+        rows
+    }
+
+    /// Every project's repository in the order the list draws them,
+    /// unavailable ones included: the order a first reorder arranges, so a
+    /// project that cannot be read yet keeps the place it is drawn in.
+    pub fn listed_repositories(&self) -> Vec<PathBuf> {
+        self.interleave_unavailable(
+            &self.projects,
+            |project| &project.repository,
+            self.unavailable_projects.iter().collect(),
+        )
+        .into_iter()
+        .map(|row| match row {
+            ListedRow::Project(project) => project.repository.clone(),
+            ListedRow::Unavailable(row) => row.repository.clone(),
+        })
+        .collect()
     }
 
     pub fn reorder_project(&mut self, project: ProjectId, before: Option<ProjectId>) -> bool {
@@ -327,11 +416,18 @@ impl SidebarModel {
             data_state: SidebarDataState::Ready,
             projects: projects.into(),
             unavailable_projects: Revisioned::default(),
+            project_ranks: Revisioned::default(),
             source_control: None,
             external_editors: Vec::new(),
             file_management: false,
             device: None,
         }
+    }
+
+    /// The model for a window showing `device`'s projects, or this
+    /// computer's.
+    pub fn on_device(self, device: Option<String>) -> Self {
+        Self { device, ..self }
     }
 
     pub fn loading(mode: SidebarMode) -> Self {
@@ -347,6 +443,7 @@ impl SidebarModel {
             data_state: SidebarDataState::Error(message.into()),
             projects: Revisioned::default(),
             unavailable_projects: Revisioned::default(),
+            project_ranks: Revisioned::default(),
             source_control: None,
             external_editors: Vec::new(),
             file_management: false,
@@ -514,11 +611,23 @@ impl SidebarModel {
     }
 }
 
+/// A row of the project list: a listed project, or an unavailable one
+/// standing where it will sort.
+enum ListedRow<'a, P> {
+    Project(P),
+    Unavailable(&'a UnavailableProject),
+}
+
+/// A project the shared model names whose checkout this computer cannot read
+/// yet. It has no [`SidebarProject`] until a read succeeds, but its row looks
+/// and recovers as an unreadable project's does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnavailableProject {
     pub name: String,
     pub repository: PathBuf,
     pub reason: String,
+    /// Whether a read of the checkout is in flight.
+    pub reloading: bool,
 }
 
 /// A worktree that is being created, or whose creation ended without one.
@@ -614,6 +723,9 @@ pub struct SidebarProject {
     /// from them can tell it is current without comparing them. See
     /// [`Self::pull_requests_revision`].
     pull_requests_revision: Revision,
+    /// What the project's last read of GitHub still vouches for, stamped on
+    /// every pull request it shows. See [`Self::hold_pull_requests`].
+    pull_request_holds: crate::ui_controls::Holds,
     chrome: ProjectChrome,
 }
 
@@ -646,6 +758,10 @@ pub struct SidebarChannel {
     pub attention: AttentionSummary,
     /// Bounded derived context from the shared notification journal.
     pub notification_preview: Option<String>,
+    /// What the channel's idle chats will run by themselves, in the words
+    /// the row's loop mark says it, such as "Every 10 minutes · next 01:30".
+    /// `None` when none of them will.
+    pub scheduled: Option<String>,
     /// The live agents and plain terminals in the channel, which its glyph
     /// column draws as the lead's mark and a count. A fixed-size tally, so comparing rows stays
     /// as cheap as comparing their other fields.
@@ -700,6 +816,14 @@ impl SidebarChannel {
 
     pub fn with_notification_preview(mut self, preview: Option<String>) -> Self {
         self.notification_preview = preview;
+        self.describe();
+        self
+    }
+
+    /// What the channel's idle chats will run by themselves; see
+    /// [`Self::scheduled`].
+    pub fn with_scheduled(mut self, scheduled: Option<String>) -> Self {
+        self.scheduled = scheduled;
         self.describe();
         self
     }
@@ -801,9 +925,10 @@ impl SidebarChannel {
             ..AttentionSummary::default()
         };
         let attention = self.attention.without(described).description();
+        let scheduled = self.scheduled.as_deref().map(scheduled_line);
         for part in [Some(members.as_str()), Some(attention.as_str())]
             .into_iter()
-            .chain(std::iter::once(self.notification_preview.as_deref()))
+            .chain([scheduled.as_deref(), self.notification_preview.as_deref()])
             .flatten()
             .filter(|part| !part.is_empty())
         {
@@ -840,6 +965,7 @@ impl SidebarChannel {
             unread,
             attention: AttentionSummary::card(activity, unread, false),
             notification_preview: None,
+            scheduled: None,
             members: ChannelMembers::default(),
             chats,
             has_panes,
@@ -992,6 +1118,7 @@ impl SidebarProject {
             awaiting: None,
             reloading: false,
             pull_requests_revision: Revision::next(),
+            pull_request_holds: crate::ui_controls::Holds::default(),
             chrome,
         }
     }
@@ -1120,7 +1247,10 @@ impl SidebarProject {
     }
 
     /// Replace the listing. Worktree associations are reconciled with local Git separately.
-    pub fn replace_pull_requests(&mut self, pull_requests: Vec<SidebarPullRequest>) {
+    pub fn replace_pull_requests(&mut self, mut pull_requests: Vec<SidebarPullRequest>) {
+        for row in &mut pull_requests {
+            row.holds = self.pull_request_holds;
+        }
         if self.display_pull_requests() != pull_requests.as_slice() {
             self.pull_requests_revision = Revision::next();
         }
@@ -1155,6 +1285,46 @@ impl SidebarProject {
             if let Some(mut row) = worktree.pull_request().cloned()
                 && seen.show_sidebar(&mut row)
             {
+                worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
+            }
+        }
+    }
+
+    /// Whether every pull request the project shows, in its list and on its
+    /// worktrees, is stamped with `holds`.
+    pub fn pull_requests_held_as(&self, holds: crate::ui_controls::Holds) -> bool {
+        self.pull_request_holds == holds
+            && self
+                .display_pull_requests()
+                .iter()
+                .all(|row| row.holds == holds)
+            && self
+                .worktrees
+                .iter()
+                .filter_map(SidebarWorktree::pull_request)
+                .all(|row| row.holds == holds)
+    }
+
+    /// Stamps every pull request the project shows, in its list and on its
+    /// worktrees, with what its last read of GitHub still vouches for, so a
+    /// state shows only while the chat's links to the same pull request show
+    /// it. A worktree's row is replaced only where its stamp differs.
+    pub fn hold_pull_requests(&mut self, holds: crate::ui_controls::Holds) {
+        self.pull_request_holds = holds;
+        let cached = self.cached_display.as_mut().map(|cached| &mut cached.rows);
+        let rows = cached.unwrap_or(&mut self.pull_requests);
+        let mut changed = false;
+        for row in rows.iter_mut().filter(|row| row.holds != holds) {
+            row.holds = holds;
+            changed = true;
+        }
+        if changed {
+            self.pull_requests_revision = Revision::next();
+        }
+        for worktree in &mut self.worktrees {
+            if let Some(row) = worktree.pull_request().filter(|row| row.holds != holds) {
+                let mut row = row.clone();
+                row.holds = holds;
                 worktree.set_worktree_pull_request(row, worktree.archived_pull_request);
             }
         }
@@ -1542,14 +1712,21 @@ impl SidebarWorktree {
         );
         if let Some(pr) = &self.chrome.pull_request {
             use std::fmt::Write as _;
-            let state = match pr.state {
-                Some(WorktreePullRequestState::Draft) => "draft",
-                Some(WorktreePullRequestState::Open) => "open",
-                Some(WorktreePullRequestState::Closed) => "closed",
-                Some(WorktreePullRequestState::Merged) => "merged",
-                None => "unknown state",
+            let _ = match pr.shown_state() {
+                Some(state) => write!(
+                    status,
+                    ", pull request #{} {}",
+                    pr.number,
+                    state.label().to_lowercase()
+                ),
+                None if pr.state_lapsed() => write!(
+                    status,
+                    ", pull request #{}, {}",
+                    pr.number,
+                    pr.state_words()
+                ),
+                None => write!(status, ", pull request #{} unknown state", pr.number),
             };
-            let _ = write!(status, ", pull request #{} {state}", pr.number,);
             if let Some(checks) = pr.active_checks() {
                 let _ = write!(status, ", checks {}", check_description(checks));
             }
@@ -1721,6 +1898,10 @@ pub struct SidebarPullRequest {
     pub merges_cleanly: Option<bool>,
     /// The lines it adds and removes, and the files it changes.
     pub size: Option<PullRequestSize>,
+    /// What its project's last read of GitHub still vouches for, so the
+    /// sidebar shows its state only while the chat's links to it do. See
+    /// [`SidebarProject::hold_pull_requests`].
+    pub holds: crate::ui_controls::Holds,
 }
 
 /// How much a pull request changes.
@@ -1770,6 +1951,7 @@ impl SidebarPullRequest {
             review: None,
             merges_cleanly: None,
             size: None,
+            holds: crate::ui_controls::Holds::default(),
         }
     }
 
@@ -1834,14 +2016,35 @@ impl SidebarPullRequest {
         )
     }
 
+    /// Its state while a recent read of GitHub still confirms it.
+    pub fn shown_state(&self) -> Option<WorktreePullRequestState> {
+        self.holds.shown(self.state)
+    }
+
+    /// Whether it has a state that no recent read confirms.
+    pub fn state_lapsed(&self) -> bool {
+        self.state.is_some() && self.shown_state().is_none()
+    }
+
+    /// What its glyph says on hover: its state, or once that has lapsed,
+    /// what it was and when GitHub last said so.
+    pub fn state_words(&self) -> String {
+        match self.shown_state() {
+            Some(state) => format!("{} pull request", state.label()),
+            None if self.state_lapsed() => self.holds.lapsed_words(self.state),
+            None => "Pull request status".to_owned(),
+        }
+    }
+
     // Keep the last remote facts for a later refresh or reopening, but do not
-    // present them as outstanding work after the pull request has finished.
+    // present them as outstanding work after the pull request has finished,
+    // or as current once no recent read confirms them.
     pub(crate) fn review_requested(&self) -> bool {
-        self.needs_review && !self.is_terminal()
+        self.needs_review && !self.is_terminal() && !self.state_lapsed()
     }
 
     pub(crate) fn active_checks(&self) -> Option<CheckStatus> {
-        (!self.is_terminal()).then_some(self.checks)
+        (!self.is_terminal() && !self.state_lapsed()).then_some(self.checks)
     }
 
     fn has_pending_checks(&self) -> bool {
@@ -1862,7 +2065,7 @@ pub fn pull_request_visual(pr: &SidebarPullRequest) -> (widget::icon::Handle, co
 
 /// The glyph a pull request draws. No theme decides it.
 fn pull_request_icon(pr: &SidebarPullRequest) -> widget::icon::Handle {
-    pr.state
+    pr.shown_state()
         .map_or(Icon::PullRequest, WorktreePullRequestState::icon)
         .handle()
 }
@@ -1881,11 +2084,11 @@ enum PullRequestTone {
 }
 
 fn pull_request_tone(pr: &SidebarPullRequest) -> PullRequestTone {
-    match pr.state {
+    match pr.shown_state() {
         Some(WorktreePullRequestState::Merged) => PullRequestTone::Merged,
         Some(WorktreePullRequestState::Closed) => PullRequestTone::Danger,
         _ if pr.review_requested() => PullRequestTone::Review,
-        _ if pr.draft => PullRequestTone::Draft,
+        _ if pr.draft && !pr.state_lapsed() => PullRequestTone::Draft,
         _ => PullRequestTone::Neutral,
     }
 }
@@ -3962,6 +4165,12 @@ pub struct SidebarState {
     /// pointer stays; see [`ListHold`].
     list_hold: crate::interaction::hover_hold::Hold<ListHold>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
+    /// What each pane's provider will run by itself, as its outline; see
+    /// [`Self::set_card_schedule`]. Never holds an empty schedule.
+    card_schedules: BTreeMap<CardId, crate::chat::Schedule>,
+    /// Counts changes to [`Self::card_schedules`], so a caller can tell
+    /// whether any changed without comparing them.
+    schedules_revision: u64,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -4625,6 +4834,9 @@ impl SidebarState {
             state.approval_requests.remove(&card);
             state.agent_activity.remove(&card);
         });
+        if self.card_schedules.remove(&card).is_some() {
+            self.schedules_revision += 1;
+        }
     }
 
     /// The caller has proved alias and canonical are the same conversation.
@@ -4813,6 +5025,40 @@ impl SidebarState {
                 entry.limited = limited;
             }
         });
+    }
+
+    /// Replaces what `card`'s provider will run by itself, as its outline.
+    /// It is no attention: it changes no count, and a row reads it with
+    /// [`Self::card_schedule`]. It is kept apart from the pane's activity,
+    /// which reports replace or clear while the schedule still holds.
+    /// Returns whether it changed.
+    pub fn set_card_schedule(&mut self, card: CardId, schedule: crate::chat::Schedule) -> bool {
+        let changed = if schedule.is_empty() {
+            self.card_schedules.remove(&card).is_some()
+        } else if self.card_schedules.get(&card) == Some(&schedule) {
+            false
+        } else {
+            self.card_schedules.insert(card, schedule);
+            true
+        };
+        self.schedules_revision += u64::from(changed);
+        changed
+    }
+
+    /// Changes each time any pane's schedule does.
+    pub fn schedules_revision(&self) -> u64 {
+        self.schedules_revision
+    }
+
+    /// What `card`'s idle agent will run by itself, if anything: an agent at
+    /// work or waiting on the user shows that instead, and one whose
+    /// provider has gone runs nothing.
+    pub fn card_schedule(&self, card: CardId) -> Option<&crate::chat::Schedule> {
+        self.agent_activity
+            .get(&card)
+            .is_some_and(|entry| entry.activity.state == crate::agent::ActivityState::Idle)
+            .then(|| self.card_schedules.get(&card))
+            .flatten()
     }
 
     /// Replaces explicit unacknowledged Failed journal news. This never
@@ -6016,6 +6262,8 @@ impl SidebarState {
             | SidebarAction::WindowMenu
             | SidebarAction::Refresh
             | SidebarAction::RefreshProject { .. }
+            | SidebarAction::RetryUnavailableProject(_)
+            | SidebarAction::RemoveUnavailableProject(_)
             | SidebarAction::RefreshWorktree { .. }
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings
@@ -6222,6 +6470,12 @@ pub enum SidebarAction {
         project_id: ProjectId,
         repository: PathBuf,
     },
+    /// Reads an unavailable project's checkout again now, rather than when
+    /// its backoff next allows. See [`UnavailableProject`].
+    RetryUnavailableProject(PathBuf),
+    /// Asks to remove an unavailable project from cagents, as a listed
+    /// project's Remove does.
+    RemoveUnavailableProject(PathBuf),
     CreatePullRequest {
         project_id: ProjectId,
         worktree: Option<PathBuf>,
@@ -6549,6 +6803,7 @@ struct NavigationSnapshot {
     /// workspace, so an unchanged revision stands in for it.
     projects_revision: u64,
     unavailable_projects_revision: u64,
+    project_ranks_revision: u64,
     editors: Vec<SidebarEditor>,
     device: Option<String>,
     rows: selection::Selection,
@@ -6584,6 +6839,7 @@ impl NavigationSnapshot {
             self.projects == *model.projects
         }) && self.unavailable_projects_revision
             == Revisioned::revision(&model.unavailable_projects)
+            && self.project_ranks_revision == Revisioned::revision(&model.project_ranks)
             && self.editors == model.external_editors
             && self.device == model.device
             && self.rows == state.rows
@@ -6616,6 +6872,7 @@ impl NavigationSnapshot {
             projects: (*model.projects).clone(),
             projects_revision: Revisioned::revision(&model.projects),
             unavailable_projects_revision: Revisioned::revision(&model.unavailable_projects),
+            project_ranks_revision: Revisioned::revision(&model.project_ranks),
             editors: model.external_editors.clone(),
             device: model.device.clone(),
             rows: state.rows.clone(),
@@ -7726,42 +7983,58 @@ fn project_list<'a>(
     // the compact popover. Otherwise preserve explicit project collapses.
     let searching = (!compact || state.controls_expanded) && !state.query.trim().is_empty();
     let selection = state.drawn_selection();
-    let mut column = widget::column::with_capacity(projects.len()).spacing(if compact {
-        space::XS
+    let rows = projects.len() + unavailable.len();
+    let mut column =
+        widget::column::with_capacity(rows).spacing(if compact { space::XS } else { space::S });
+    let mut ids = Vec::with_capacity(rows);
+    let rows = if query.is_empty() {
+        model.interleave_unavailable(
+            &projects,
+            |project| &project.project.repository,
+            unavailable,
+        )
     } else {
-        space::S
-    });
-    for project in &projects {
-        let project_id = project.project.id;
-        column = column.push(project_view(
-            project,
-            searching || !state.collapsed_projects.contains(&project_id),
-            compact,
-            selection,
-            modal_open,
-            sticky_viewport.clone(),
-        ));
+        // Search results follow their score; ranks would scatter the
+        // unavailable matches among them, so they follow the rest.
+        projects
+            .iter()
+            .map(ListedRow::Project)
+            .chain(unavailable.into_iter().map(ListedRow::Unavailable))
+            .collect()
+    };
+    for row in rows {
+        match row {
+            ListedRow::Project(project) => {
+                let project_id = project.project.id;
+                column = column.push(project_view(
+                    project,
+                    searching || !state.collapsed_projects.contains(&project_id),
+                    compact,
+                    selection,
+                    modal_open,
+                    sticky_viewport.clone(),
+                ));
+                ids.push(Some(project_id));
+            }
+            ListedRow::Unavailable(row) => {
+                column = column.push(unavailable_project(
+                    row,
+                    state,
+                    compact,
+                    modal_open,
+                    sticky_viewport.clone(),
+                ));
+                ids.push(None);
+            }
+        }
     }
 
     let mut column = RowInteraction::projects(
         column.into(),
-        projects.iter().map(|project| project.project.id).collect(),
+        ids,
         !modal_open && !compact,
         sticky_viewport.clone(),
     );
-    if !unavailable.is_empty() {
-        column = widget::column::with_children(
-            std::iter::once(column)
-                .chain(
-                    unavailable
-                        .into_iter()
-                        .map(|project| unavailable_project(project, compact)),
-                )
-                .collect::<Vec<_>>(),
-        )
-        .spacing(if compact { space::XS } else { space::S })
-        .into();
-    }
     // Under the pointer, the control neither comes nor goes: it would move
     // the In progress rows below it.
     if state
@@ -8233,8 +8506,12 @@ fn project_heading_action(project: &SidebarProject) -> Option<SidebarAction> {
 /// The project's name, on one line, fading rather than wrapping so a long
 /// name cannot change a header's height.
 fn project_name_label(project: &SidebarProject, query: &str) -> Element<'static, SidebarAction> {
+    name_label(&project.name, query)
+}
+
+fn name_label(name: &str, query: &str) -> Element<'static, SidebarAction> {
     search_label(
-        &project.name,
+        name,
         query,
         design::TEXT_HEADING,
         theme::Text::default(),
@@ -8412,8 +8689,8 @@ fn operation_accessible_name(operation: &WorktreeOperationRow) -> String {
 /// A project whose checkout could not be read, or that waits on its device.
 ///
 /// The row keeps the project's name, because the reader's first question is
-/// which project is unreadable, states the reason under it, and offers a
-/// reload of just this project. The project's worktrees, channels and pull
+/// which project is unreadable, and is drawn by [`stand_in_row`] as every
+/// unavailable project's is. The project's worktrees, channels and pull
 /// requests are not drawn, because the read which would have listed them is
 /// the read that failed and rows left over from an earlier one would claim a
 /// structure the project cannot currently be shown to have. Worktree
@@ -8433,39 +8710,138 @@ fn unreachable_project<'a>(
     sticky_viewport: row_interaction::StickyViewport,
 ) -> Element<'static, SidebarAction> {
     let chrome = &project.chrome;
-    let grid = RowGrid::project(compact);
-    let reload = project_heading_action(project).and_then(|action| gated(action, modal_open));
-    // A colon rather than a full stop, because the reason comes from git or
-    // the filesystem and those messages begin in lower case.
-    let (description, caption) = match stand_in {
-        StandIn::Unreadable(reason) => (
-            if project.reloading {
-                format!(
-                    "Couldn’t read project {}: {reason}. Trying again",
-                    project.name
-                )
+    let waiting = matches!(stand_in, StandIn::Waiting(_));
+    stand_in_row(
+        StandInRow {
+            name: &project.name,
+            avatar: project.avatar.as_ref(),
+            icon: if waiting {
+                project_icon(project, ROW_ICON_SIZE)
             } else {
-                format!(
-                    "Couldn’t read project {}: {reason}. Try again",
-                    project.name
-                )
+                toned_icon(Icon::Warning, BadgeTone::Warning)
             },
-            format!("Couldn’t read this project: {reason}"),
-        ),
+            stand_in,
+            reloading: project.reloading,
+            retry: project_heading_action(project),
+            remove: (!waiting).then_some(SidebarAction::ProjectCommand {
+                project_id: project.id,
+                worktree_id: None,
+                command: ProjectCommand::Remove,
+            }),
+            open_id: Some(chrome.open_id.clone()),
+            retry_id: Some(chrome.retry_id.clone()),
+            selection: Some(SelectionRow::Project(project.id)),
+            operations: if compact {
+                compact_operation_rows(project, modal_open).collect()
+            } else {
+                operation_rows(project, modal_open).collect()
+            },
+        },
+        state,
+        compact,
+        modal_open,
+        sticky_viewport,
+    )
+}
+
+/// A project the shared model names whose checkout this computer has not
+/// read yet. It is drawn as an unreadable project is, because to the person
+/// using the sidebar it is one: the same warning, reason, Try again and
+/// Remove, in the place it will take once it loads.
+fn unavailable_project(
+    project: &UnavailableProject,
+    state: &SidebarState,
+    compact: bool,
+    modal_open: bool,
+    sticky_viewport: row_interaction::StickyViewport,
+) -> Element<'static, SidebarAction> {
+    stand_in_row(
+        StandInRow {
+            name: &project.name,
+            avatar: None,
+            icon: toned_icon(Icon::Warning, BadgeTone::Warning),
+            stand_in: StandIn::Unreadable(&project.reason),
+            reloading: project.reloading,
+            retry: (!project.reloading)
+                .then(|| SidebarAction::RetryUnavailableProject(project.repository.clone())),
+            remove: Some(SidebarAction::RemoveUnavailableProject(
+                project.repository.clone(),
+            )),
+            open_id: None,
+            retry_id: None,
+            selection: None,
+            operations: Vec::new(),
+        },
+        state,
+        compact,
+        modal_open,
+        sticky_viewport,
+    )
+}
+
+/// What an unavailable project's row says and offers, whichever list it
+/// comes from.
+struct StandInRow<'a> {
+    name: &'a str,
+    avatar: Option<&'a cosmic::iced::advanced::image::Handle>,
+    /// The expanded row's leading icon.
+    icon: Element<'static, SidebarAction>,
+    stand_in: StandIn<'a>,
+    /// A read is in flight, so Try again says so and waits for it.
+    reloading: bool,
+    /// What reading the project again presses, while that is possible.
+    retry: Option<SidebarAction>,
+    remove: Option<SidebarAction>,
+    open_id: Option<Id>,
+    retry_id: Option<Id>,
+    selection: Option<SelectionRow>,
+    /// The project's worktree operations, already laid out for the mode.
+    operations: Vec<Element<'static, SidebarAction>>,
+}
+
+/// One row for every project that cannot be listed: its name under a
+/// warning, the reason beneath it, aligned with the name, and the two ways
+/// out of the state, Try again and Remove. Pressing the header tries again,
+/// and its context menu offers both, which is how the compact rail, with no
+/// room for buttons, reaches Remove.
+fn stand_in_row(
+    row: StandInRow<'_>,
+    state: &SidebarState,
+    compact: bool,
+    modal_open: bool,
+    sticky_viewport: row_interaction::StickyViewport,
+) -> Element<'static, SidebarAction> {
+    let grid = RowGrid::project(compact);
+    let waiting = matches!(row.stand_in, StandIn::Waiting(_));
+    let retry = row.retry.and_then(|action| gated(action, modal_open));
+    let remove = row.remove.and_then(|action| gated(action, modal_open));
+    let (description, caption) = match row.stand_in {
+        StandIn::Unreadable(reason) => {
+            let reason = crate::ui_controls::sentence(reason);
+            let progress = if row.reloading {
+                "Trying again"
+            } else {
+                "Try again"
+            };
+            (
+                format!("Couldn’t read project {}. {reason} {progress}", row.name),
+                // A raw failure such as Git's needs saying what it stopped.
+                format!("Couldn’t read this project. {reason}"),
+            )
+        }
         StandIn::Waiting(device) => (
-            format!("Project {} loads once {device} is back", project.name),
+            format!("Project {} loads once {device} is back", row.name),
             format!("This project loads once {device} is back."),
         ),
     };
-    let waiting = matches!(stand_in, StandIn::Waiting(_));
     // The rail keeps the project's own chip, because which project could not
     // be read is the first thing to know, and marks a failure with the
     // warning. One that waits is only muted, as a project nobody can open
     // yet.
     let content = if compact {
-        let (initials, color) = project_identity(&project.name);
+        let (initials, color) = project_identity(row.name);
         grid.rail(
-            rail::project_chip(project.avatar.as_ref(), initials, color, true),
+            rail::project_chip(row.avatar, initials, color, true),
             if waiting {
                 rail::Badges::default()
             } else {
@@ -8473,54 +8849,74 @@ fn unreachable_project<'a>(
             },
         )
     } else {
-        grid.content(
-            if waiting {
-                project_icon(project, ROW_ICON_SIZE)
-            } else {
-                toned_icon(Icon::Warning, BadgeTone::Warning)
-            },
-            Some(project_name_label(project, &state.query)),
-            None,
-        )
+        grid.content(row.icon, Some(name_label(row.name, &state.query)), None)
     };
-    let control = grid
+    let mut control = grid
         .control(content, false)
-        .id(chrome.open_id.clone())
         .name(description.clone())
-        .on_press_maybe(reload.clone());
-    let header = RowInteraction::selectable(
-        grid.mount(crate::interaction::tooltip(control, description.clone())),
-        SelectionRow::Project(project.id),
-        state,
-        !modal_open,
-    );
+        .on_press_maybe(retry.clone());
+    if let Some(id) = row.open_id {
+        control = control.id(id);
+    }
+    let control = grid.mount(crate::interaction::tooltip(control, description.clone()));
+    let control = stand_in_menu(control, retry.clone(), remove.clone());
+    let header = match row.selection {
+        Some(selection) => RowInteraction::selectable(control, selection, state, !modal_open),
+        None => control,
+    };
     if compact {
         // The compact rail has no room for the reason, which the tooltip and
         // the accessible name carry instead, but a running operation's cancel
         // is still the only way to stop it and has to stay reachable.
-        let mut column = widget::column::with_capacity(project.operations.len() + 1)
+        let operations = !row.operations.is_empty();
+        let mut column = widget::column::with_capacity(row.operations.len() + 1)
             .width(Length::Fill)
             .push(header);
-        for row in compact_operation_rows(project, modal_open) {
-            column = column.push(row);
+        for operation in row.operations {
+            column = column.push(operation);
         }
-        return rail::group(column.into(), !project.operations.is_empty());
+        return rail::group(column.into(), operations);
     }
-    let mut details = widget::column::with_capacity(project.operations.len() + 2)
+    let mut failure = widget::column::with_capacity(2)
         .spacing(space::XS)
-        .push(design::caption(caption).wrapping(cosmic::iced::widget::text::Wrapping::Word));
-    for row in operation_rows(project, modal_open) {
-        details = details.push(row);
-    }
-    // The retry is named after its project, because two unreadable projects
-    // would otherwise offer a reader two controls announced identically.
+        .width(Length::Fill)
+        .push(design::caption(caption).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph));
     if !waiting {
-        details = details.push(
-            crate::ui_controls::button::secondary("Try again")
-                .id(chrome.retry_id.clone())
-                .name(description)
-                .on_press_maybe(reload),
-        );
+        // Each control is named after its project, because two unreadable
+        // projects would otherwise offer a reader two controls announced
+        // identically.
+        let mut try_again = crate::ui_controls::button::secondary(if row.reloading {
+            "Trying again…"
+        } else {
+            "Try again"
+        })
+        .name(description)
+        .on_press_maybe(retry);
+        if let Some(id) = row.retry_id {
+            try_again = try_again.id(id);
+        }
+        let mut actions = widget::row::with_capacity(2)
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .push(try_again);
+        if let Some(remove) = remove {
+            actions = actions.push(
+                crate::ui_controls::button::quiet("Remove…")
+                    .name(format!("Remove project {}", row.name))
+                    .on_press(remove),
+            );
+        }
+        failure = failure.push(actions);
+    }
+    let mut details = widget::column::with_capacity(row.operations.len() + 1)
+        .spacing(space::XS)
+        // The reason and its actions start where the project's name does.
+        .push(widget::container(failure).padding(Padding {
+            left: ROW_GUTTER + design::list::TEXT_INDENT,
+            ..Padding::ZERO
+        }));
+    for operation in row.operations {
+        details = details.push(operation);
     }
     // Grouped like every other project row, because the enclosing list
     // hit-tests each row's header through `sticky_header_bounds` whether the
@@ -8529,41 +8925,55 @@ fn unreachable_project<'a>(
     RowInteraction::group(header, details.into(), sticky_viewport)
 }
 
-fn unavailable_project(
-    project: &UnavailableProject,
-    compact: bool,
+/// The header's context menu: Try again, while it can run, and Remove.
+fn stand_in_menu(
+    content: Element<'static, SidebarAction>,
+    retry: Option<SidebarAction>,
+    remove: Option<SidebarAction>,
 ) -> Element<'static, SidebarAction> {
-    let grid = RowGrid::project(compact);
-    let description = format!("{} is unavailable. {}", project.name, project.reason);
-    let content = if compact {
-        let (initials, color) = project_identity(&project.name);
-        grid.rail(
-            rail::project_chip(None, initials, color, true),
-            rail::Badges::warning(),
-        )
-    } else {
-        let label = crate::ui_controls::fade_text(project.name.clone())
-            .class(theme::Text::Custom(design::muted_text))
-            .width(Length::Fill);
-        grid.content(
-            toned_icon(Icon::Warning, BadgeTone::Neutral),
-            Some(label.into()),
-            None,
-        )
-    };
-    let row = grid.control(content, false).name(description.clone());
-    let row = grid.mount(crate::interaction::tooltip(row, description));
-    if compact {
-        return row;
+    use widget::menu::{Item, items};
+    if retry.is_none() && remove.is_none() {
+        return content;
     }
-    widget::column::with_children(vec![
-        row,
-        design::caption(project.reason.clone())
-            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
-            .into(),
-    ])
-    .width(Length::Fill)
-    .into()
+    crate::interaction::context_menu_lazy(content, move || {
+        let mut entries = Vec::with_capacity(2);
+        if let Some(retry) = &retry {
+            entries.push(Item::Button(
+                "Try again".to_owned(),
+                Some(Icon::Refresh.handle()),
+                StandInCommand(retry),
+            ));
+        }
+        if let Some(remove) = &remove {
+            entries.push(Item::Button(
+                "Remove project…".to_owned(),
+                Some(Icon::Delete.handle()),
+                StandInCommand(remove),
+            ));
+        }
+        items(&std::collections::HashMap::new(), entries)
+    })
+}
+
+/// A stand-in row's menu entry, which presses what the row's own control
+/// does.
+#[derive(Clone, Copy, Debug)]
+struct StandInCommand<'a>(&'a SidebarAction);
+
+impl PartialEq for StandInCommand<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for StandInCommand<'_> {}
+
+impl widget::menu::Action for StandInCommand<'_> {
+    type Message = SidebarAction;
+
+    fn message(&self) -> SidebarAction {
+        self.0.clone()
+    }
 }
 
 fn worktree_group_focus_id(project: ProjectId) -> widget::Id {
@@ -9585,17 +9995,44 @@ fn worktree_glyph_tone(pull_request: Option<PullRequestTone>, ink: RowInk) -> Gl
 ///
 /// Attention outranks the chat count: a channel whose agent is working or
 /// waiting is the reason to look at the sidebar at all, and the count stays in
-/// the row's accessible name and tooltip either way.
-fn channel_status(attention: AttentionSummary, chats: usize) -> Option<RowStatus<SidebarAction>> {
-    attention_status(attention).or_else(|| {
-        (chats > 1).then(|| {
-            let label = rail::count_label(chats);
-            RowStatus {
-                width_bound: crate::ui_controls::count_badge_width_bound(&label),
-                element: crate::ui_controls::count_badge(label, Default::default()),
-            }
+/// the row's accessible name and tooltip either way. A chat the provider will
+/// run again by itself is next: without its mark a looping chat reads as
+/// finished.
+fn channel_status(
+    attention: AttentionSummary,
+    chats: usize,
+    scheduled: Option<&str>,
+) -> Option<RowStatus<SidebarAction>> {
+    attention_status(attention)
+        .or_else(|| scheduled.map(scheduled_status))
+        .or_else(|| {
+            (chats > 1).then(|| {
+                let label = rail::count_label(chats);
+                RowStatus {
+                    width_bound: crate::ui_controls::count_badge_width_bound(&label),
+                    element: crate::ui_controls::count_badge(label, Default::default()),
+                }
+            })
         })
-    })
+}
+
+/// What a row's tooltip and accessible name say of its chats the provider
+/// will run again by themselves, as the chat's own footer mark names it.
+fn scheduled_line(scheduled: &str) -> String {
+    format!("Scheduled: {scheduled}")
+}
+
+/// The loop mark of a row whose idle chats the provider will run again by
+/// themselves. It is muted and asks nothing of the user, so it gives way to
+/// every attention state, and its tooltip says when the next run is.
+fn scheduled_status<Message: Clone + 'static>(scheduled: &str) -> RowStatus<Message> {
+    RowStatus {
+        element: crate::interaction::tooltip(
+            crate::ui_controls::passive_icon(Icon::Repeat.handle(), ROW_ICON_SIZE),
+            scheduled_line(scheduled),
+        ),
+        width_bound: ROW_STATUS_WIDTH,
+    }
 }
 
 /// A state's mark at `size`, in its tone: the one drawing of each state that
@@ -9901,8 +10338,15 @@ fn channel_view(
             Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
             // The mark and its badge show who is there, and the tooltip
             // lists them, so the row's end keeps to news.
-            _ if has_members => RowStatus::split(attention_status(attention)),
-            _ => RowStatus::split(channel_status(attention, channel.chats)),
+            _ if has_members => RowStatus::split(
+                attention_status(attention)
+                    .or_else(|| channel.scheduled.as_deref().map(scheduled_status)),
+            ),
+            _ => RowStatus::split(channel_status(
+                attention,
+                channel.chats,
+                channel.scheduled.as_deref(),
+            )),
         };
         indicator_width = width;
         grid.content(glyph, Some(label), indicator)
@@ -11354,17 +11798,11 @@ fn worktree_status_icon(
     crate::interaction::tooltip(
         worktree_status_glyph(worktree, update, ink),
         if update {
-            "Unread agent update"
+            "Unread agent update".to_owned()
         } else if let Some(pr) = &worktree.chrome.pull_request {
-            match pr.state {
-                Some(WorktreePullRequestState::Merged) => "Merged pull request",
-                Some(WorktreePullRequestState::Closed) => "Closed pull request",
-                Some(WorktreePullRequestState::Draft) => "Draft pull request",
-                Some(WorktreePullRequestState::Open) => "Open pull request",
-                None => "Pull request status",
-            }
+            pr.state_words()
         } else {
-            "Worktree status"
+            "Worktree status".to_owned()
         },
     )
 }
@@ -16250,7 +16688,9 @@ mod row_interaction {
             enabled: bool,
         },
         Reorder {
-            ids: Vec<super::SelectionRow>,
+            /// One per row, in order. A row with none, an unavailable
+            /// project, is neither dragged nor dropped before.
+            ids: Vec<Option<super::SelectionRow>>,
             disabled: Vec<super::SelectionRow>,
             project: Option<ProjectId>,
             enabled: bool,
@@ -16396,14 +16836,17 @@ mod row_interaction {
 
         pub(super) fn projects(
             content: Element<'a, SidebarAction>,
-            ids: Vec<ProjectId>,
+            ids: Vec<Option<ProjectId>>,
             enabled: bool,
             viewport: StickyViewport,
         ) -> Element<'a, SidebarAction> {
             Element::new(Self {
                 children: vec![content],
                 kind: Kind::Reorder {
-                    ids: ids.into_iter().map(super::SelectionRow::Project).collect(),
+                    ids: ids
+                        .into_iter()
+                        .map(|id| id.map(super::SelectionRow::Project))
+                        .collect(),
                     disabled: Vec::new(),
                     project: None,
                     enabled,
@@ -16422,7 +16865,7 @@ mod row_interaction {
             Element::new(Self {
                 children: vec![content],
                 kind: Kind::Reorder {
-                    ids,
+                    ids: ids.into_iter().map(Some).collect(),
                     disabled,
                     project: Some(project),
                     enabled,
@@ -16523,6 +16966,7 @@ mod row_interaction {
             };
             ids.iter()
                 .zip(layout.children().next()?.children())
+                .filter_map(|(id, row)| Some((id.as_ref()?, row)))
                 .find_map(|(id, row)| {
                     let bounds = if project.is_some() {
                         row.bounds()
@@ -16550,7 +16994,11 @@ mod row_interaction {
             else {
                 unreachable!();
             };
-            for (id, row) in ids.iter().zip(layout.children().next().unwrap().children()) {
+            for (id, row) in ids
+                .iter()
+                .zip(layout.children().next().unwrap().children())
+                .filter_map(|(id, row)| Some((id.as_ref()?, row)))
+            {
                 let header = if project.is_some() {
                     row.bounds()
                 } else {
@@ -16643,7 +17091,7 @@ mod row_interaction {
                 if !enabled
                     || state
                         .origin
-                        .is_some_and(|(id, _)| !ids.contains(&id) || disabled.contains(&id))
+                        .is_some_and(|(id, _)| !ids.contains(&Some(id)) || disabled.contains(&id))
                 {
                     *state = State::default();
                 }

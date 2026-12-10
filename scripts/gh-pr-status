@@ -222,8 +222,13 @@ def build(common, revision, key, main):
                         command += ["-p", "cagents-cli"]
                     command += ["--bin", "cagents", "--message-format=json-render-diagnostics"]
                     artifacts = CargoArtifacts()
-                    with subprocess.Popen(command, cwd=source, stdout=subprocess.PIPE,
-                                          stderr=log, text=True, pass_fds=(build_flight,)) as child:
+                    # Every agent runs this executable. Build it without the
+                    # slot's incremental state, which the parallel frontend may
+                    # have left wrong in a way rustc doesn't detect.
+                    environment = {**os.environ, "CARGO_INCREMENTAL": "0"}
+                    with subprocess.Popen(command, cwd=source, env=environment,
+                                          stdout=subprocess.PIPE, stderr=log, text=True,
+                                          pass_fds=(build_flight,)) as child:
                         for line in child.stdout:
                             log.write(line.encode())
                             artifacts.read(line)

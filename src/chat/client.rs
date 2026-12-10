@@ -271,6 +271,9 @@ pub enum Wake {
     /// The daemon said how the provider addresses more of the conversation's
     /// subagents; read them with `agent_addresses`.
     AgentAddresses,
+    /// What the provider will run by itself changed; read it with
+    /// `schedule`. Hidden conversations are told too.
+    Schedule,
     /// The answer to a side question. Only the surface that asked knows its
     /// identifier; any other leaves it alone.
     SideAnswer(super::SideAnswer),
@@ -937,6 +940,7 @@ struct InnerPayload {
     account_usage: Arc<Mutex<AccountUsage>>,
     limit: Arc<Mutex<Option<crate::agent_execution::directory::UsageLimit>>>,
     agent_addresses: Arc<Mutex<AgentAddresses>>,
+    schedule: Arc<Mutex<ScheduleObservation>>,
     next: Arc<AtomicU64>,
     alive: Arc<AtomicBool>,
     visible: Arc<AtomicBool>,
@@ -1269,6 +1273,38 @@ impl AccountUsage {
         }
         self.reports.push_back((report, observed_at));
         self.reports.len() == 1
+    }
+}
+
+/// The latest outline of what the provider will run by itself, by the
+/// snapshot generation it was sampled at. Its generations are its own: an
+/// activity edge and a schedule edge are coalesced apart.
+#[derive(Default)]
+struct ScheduleObservation {
+    generation: u64,
+    schedule: super::Schedule,
+}
+
+impl ScheduleObservation {
+    fn new(generation: u64, schedule: super::Schedule) -> Self {
+        Self {
+            generation,
+            schedule,
+        }
+    }
+
+    /// Keeps `schedule` unless an observation from a later generation is
+    /// already held. Returns whether what is held changed.
+    fn observe(&mut self, generation: u64, schedule: super::Schedule) -> bool {
+        if generation < self.generation {
+            return false;
+        }
+        self.generation = generation;
+        if self.schedule == schedule {
+            return false;
+        }
+        self.schedule = schedule;
+        true
     }
 }
 
@@ -2660,6 +2696,7 @@ impl ClientHandle {
             .items
             .iter()
             .any(|item| item.role == super::Role::User);
+        let schedule = ScheduleObservation::new(snapshot.generation, snapshot.schedule.outline());
         let (stream, peer) = UnixStream::pair().expect("socket pair");
         let (cancel, cancel_peer) = UnixStream::pair().expect("socket pair");
         let (visibility_tx, visibility_rx) = crossbeam_channel::bounded(1);
@@ -2700,6 +2737,7 @@ impl ClientHandle {
                     account_usage: Arc::default(),
                     limit: Arc::default(),
                     agent_addresses: Arc::default(),
+                    schedule: Arc::new(Mutex::new(schedule)),
                     next: Arc::new(AtomicU64::new(1)),
                     alive: Arc::new(AtomicBool::new(true)),
                     visible: Arc::new(AtomicBool::new(true)),
@@ -2921,6 +2959,18 @@ impl ClientHandle {
                 .unwrap_or_else(|p| p.into_inner()),
             addresses,
         );
+    }
+
+    /// Records a schedule the daemon sent as the reader thread would on its
+    /// arrival, returning whether it woke the window.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn observe_schedule_for_test(&self, generation: u64, schedule: super::Schedule) -> bool {
+        self.inner
+            .schedule
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe(generation, schedule)
     }
 
     /// Records the daemon's judgement of a usage limit as the reader thread
@@ -3744,6 +3794,7 @@ impl ClientHandle {
         let mut early_limit = None;
         let mut early_addresses = AgentAddresses::default();
         let mut early_model = None;
+        let mut early_schedule = None;
         let mut ended_queues = VecDeque::new();
         let mut seen_queue_executions = [None; 2];
         let mut attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
@@ -3838,6 +3889,18 @@ impl ClientHandle {
                     if chat_id == id && envelope.request_id.is_none() =>
                 {
                     learn_addresses(&mut early_addresses, addresses);
+                }
+                ServerMessage::ChatSchedule {
+                    chat_id,
+                    generation,
+                    schedule,
+                } if chat_id == id && envelope.request_id.is_none() => {
+                    if early_schedule
+                        .as_ref()
+                        .is_none_or(|(known, _)| *known <= generation)
+                    {
+                        early_schedule = Some((generation, schedule));
+                    }
                 }
                 ServerMessage::Response {
                     response: ServerResponse::ChatAttached { session, snapshot },
@@ -3971,6 +4034,11 @@ impl ClientHandle {
         let account_usage = Arc::new(Mutex::new(early_usage));
         let limit = Arc::new(Mutex::new(early_limit));
         let agent_addresses = Arc::new(Mutex::new(early_addresses));
+        let mut schedule = ScheduleObservation::new(initial.generation, initial.schedule.outline());
+        if let Some((generation, early)) = early_schedule {
+            schedule.observe(generation, early);
+        }
+        let schedule = Arc::new(Mutex::new(schedule));
         // Attachment also serves non-UI callers that inspect the initial
         // publication directly. The UI immediately sets its actual visibility;
         // an unvisited hidden pane releases this body without preparing it.
@@ -4009,6 +4077,7 @@ impl ClientHandle {
                 account_usage: account_usage.clone(),
                 limit: limit.clone(),
                 agent_addresses: agent_addresses.clone(),
+                schedule: schedule.clone(),
                 next: next.clone(),
                 alive: alive.clone(),
                 wake: wake.clone(),
@@ -4260,6 +4329,11 @@ impl ClientHandle {
                             addresses,
                         );
                         if learned { wake(Wake::AgentAddresses); }
+                    },
+                    ServerMessage::ChatSchedule { chat_id, generation, schedule: outline } if chat_id == id => {
+                        let changed = schedule.lock().unwrap_or_else(|p| p.into_inner())
+                            .observe(generation, outline);
+                        if changed { wake(Wake::Schedule); }
                     },
                     ServerMessage::ChatSideAnswer { chat_id, answer } if chat_id == id => {
                         wake(Wake::SideAnswer(answer));
@@ -4533,6 +4607,17 @@ impl ClientHandle {
             .agent_addresses
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+    /// What the provider will run in this conversation by itself, as the
+    /// daemon last said: its outline, without what each job asks (see
+    /// [`super::Schedule::outline`]).
+    pub fn schedule(&self) -> super::Schedule {
+        self.inner
+            .schedule
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .schedule
             .clone()
     }
     /// The usage limit that stops this conversation, as the daemon last

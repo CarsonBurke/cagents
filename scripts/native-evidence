@@ -178,6 +178,9 @@ both use the same fixture data and selected providers.
                   and start a provider only when asked to in the pane.
   stop            End the session, its daemon and its processes; release its slot.
                   Also ends what remains of a session whose supervisor was killed.
+  stop --after SECONDS
+                  Leave the running session for at most SECONDS more (1-1800,
+                  never past its --limit), then end it as stop does.
   save-seed       Keep the stopped fixture as the data every later start restores.
   seed --profile NAME [--seed N] [--side SIDE]
                   Generate a workspace with scripts/fixture-workspace (see
@@ -372,6 +375,8 @@ built_executables() {
 # Whether the caller changed how Rust compiles, as a measurement at another
 # optimization level does with RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS or a
 # CARGO_PROFILE_* setting, which the build gate forwards to the build host.
+# Cargo's other flag settings and the terminal library's optimization and
+# linking change what is compiled too.
 # Main's prebuilt executables were built without them, so such a build
 # compiles its own.
 build_environment_changed() {
@@ -383,7 +388,9 @@ compiler_settings() {
     local name
     for name in $(compgen -e | LC_ALL=C sort); do
         case $name in
-            RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_PROFILE_*) printf 'env %s=%q\n' "$name" "${!name}" ;;
+            RUSTFLAGS | CARGO_ENCODED_RUSTFLAGS | CARGO_BUILD_RUSTFLAGS | CARGO_PROFILE_* | \
+                CARGO_TARGET_*_RUSTFLAGS | GHOSTTY_VT_OPTIMIZE | GHOSTTY_VT_SYSTEM)
+                printf 'env %s=%q\n' "$name" "${!name}" ;;
         esac
     done
 }
@@ -618,7 +625,10 @@ cmd_build() {
     # it holds for all three: on the build host, or with
     # CAGENTS_BUILD_REMOTE=local here. The hold is the checkout's, whose
     # builds alone can use it.
-    (cd -- "$checkout" && "$tool_root/scripts/cargo-gate" exec --hold "$self" --task "$task" \
+    # A shared build doesn't read the slot's incremental state, which the
+    # parallel frontend may have left wrong in a way rustc doesn't detect:
+    # other tasks run what it builds.
+    (cd -- "$checkout" && ${shared:+env CARGO_INCREMENTAL=0} "$tool_root/scripts/cargo-gate" exec --hold "$self" --task "$task" \
         __build "$side" "$checkout" "$zig" "${cargo_path%/*}" "$lane" 5>&-)
     if [ -n "$shared" ]; then
         # Keeping it is a courtesy to later tasks; this one is built either way.
@@ -667,19 +677,23 @@ take_main_build() {
 
 # The commit whose build CHECKOUT would make for every task, where a main
 # build sentinel keeps main's builds: a clean checkout of a commit on main,
-# as MAIN says or the checkout's origin/main shows, compiled through the same
-# gate and lane, from the same arguments, as the commit's own tool would, so
-# the sentinel and every task take it as their own.
+# as MAIN says or the checkout's origin/main shows, built from the same
+# arguments as the commit's own tool would, so the sentinel and every task
+# take it as their own.
+#
+# The checkout's gate and lane don't count. This tool's gate builds it, or
+# the newer one installed in its place, as the sentinel's builds of main
+# came from whichever gate was installed then; the lane only chooses how
+# Cargo reports. What the executables hold comes from the commit's source,
+# its toolchain pin and Cargo settings, the build arguments compared here,
+# and the compiler settings, with which nothing is kept.
 shareable_build() {
-    local checkout=$1 main=$2 script
+    local checkout=$1 main=$2
     [ -f "$main_builds/.lock" ] || return 1
     [ "$main" = true ] ||
         git -C "$checkout" merge-base --is-ancestor HEAD refs/remotes/origin/main 2>/dev/null || return 1
     [ -z "$(cd -- "$checkout" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
         git -c core.excludesFile=/dev/null status --porcelain=v1)" ] || return 1
-    for script in cargo-lane cargo-gate; do
-        cmp -s -- "$tool_root/scripts/$script" "$checkout/scripts/$script" || return 1
-    done
     [ "$(cd -- "$checkout" && scripts/native-evidence __build-arguments 2>/dev/null)" = \
         "$(build_arguments browserless "$checkout")" ] || return 1
     git -C "$checkout" rev-parse HEAD
@@ -1595,7 +1609,7 @@ run_session() {
     wait_for_native_lock "$wait_lock" "$starter" || return 1
     trap 'exit 143' TERM INT HUP
     # The limit runs from taking the slot, so preparing the session counts.
-    local deadline=$((SECONDS + limit)) stop_deadline=
+    local deadline=$((SECONDS + limit)) stop_deadline= stop_at
     if ! session_processes settle 9>&-; then
         printf 'could not settle the previous fixture processes; see %s\n' "$logs/session-$side.log" >"$state/failed"
         return 1
@@ -1692,6 +1706,12 @@ RULES
                 stop_deadline=$((SECONDS + 40))
             elif [ "$SECONDS" -ge "$deadline" ]; then
                 printf 'stopping: the session reached its %s second limit\n' "$limit"
+                request_session_stop
+                stop_deadline=$((SECONDS + 40))
+            elif [ -e "$state/stop-at" ] && read -r stop_at <"$state/stop-at" 2>/dev/null &&
+                [[ $stop_at =~ ^[0-9]+$ ]] && [ "$EPOCHSECONDS" -ge "$stop_at" ]; then
+                # As stop --after asked.
+                printf 'stopping: the time the session was left for is up\n'
                 request_session_stop
                 stop_deadline=$((SECONDS + 40))
             fi
@@ -2173,7 +2193,7 @@ cmd_start() {
     fi
     rm -f -- "$state/codex-executable-installed.json"
     rm -f -- "$state/ready" "$state/failed" "$state/stop" "$state/env" "$state/app-env" "$state/over-limit" "$state/notice" \
-        "$state/notifications-seen" "$state/app-exited"
+        "$state/notifications-seen" "$state/app-exited" "$state/stop-at"
     # Readiness belongs to one live session and one additional-window command.
     # A previous side must not satisfy a caller waiting for this side to map.
     rm -f -- "$state"/window-* "$state/replaying"
@@ -2485,6 +2505,19 @@ print(width)
 
 cmd_stop() {
     local pid attempt remaining
+    if [ "$#" -gt 0 ]; then
+        [ "$1" = --after ] && [ "$#" -eq 2 ] || die 'usage: stop [--after SECONDS]' 2
+        [[ $2 =~ ^[1-9][0-9]*$ ]] && [ "$2" -le "$maximum_limit" ] ||
+            die "stop --after takes 1 to $maximum_limit seconds" 2
+        # Under the lock a start takes, so this can't reach the next session.
+        lock_fixture_lifecycle
+        live_session || die 'no session is running'
+        # The session's supervisor ends it then, if its limit hasn't first.
+        printf '%s\n' "$((EPOCHSECONDS + $2))" >"$state/stop-at.new"
+        mv -- "$state/stop-at.new" "$state/stop-at"
+        printf 'the %s session ends by itself in at most %s s\n' "$(cat "$state/side")" "$2"
+        return
+    fi
     lock_fixture_lifecycle
     if live_session; then
         pid=$(cat "$state/pid")
@@ -2607,7 +2640,7 @@ case $command in
     nested) cmd_nested "$@" ;;
     notification) cmd_notification "$@" ;;
     shot) cmd_shot "$@" ;;
-    stop) cmd_stop ;;
+    stop) cmd_stop "$@" ;;
     save-seed)
         require_stopped_fixture
         [ -d "$fixture" ] || die 'there is no fixture to save yet'

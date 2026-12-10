@@ -223,6 +223,8 @@ impl Cagents {
         let id = ProjectId::new();
         checkout.loading = Some(id);
         state.loads.insert(id, repository.to_path_buf());
+        // A row already standing in for the checkout says it is trying again.
+        self.project_unavailable_checkout(repository);
         // Passive adoption only lists the project. A peer opening a checkout
         // must not start a terminal or switch this window's active workspace.
         Some(self.project_load_task(
@@ -260,6 +262,42 @@ impl Cagents {
                 self.start_shared_checkout(&repository, model.as_ref(), Some(now))
             }
         }))
+    }
+
+    /// Reads a waiting checkout again now, for the row's Try again: the
+    /// person has just fixed the mount, and its backoff could otherwise
+    /// leave the row stale for minutes.
+    pub(super) fn retry_shared_checkout(&mut self, repository: &Path) -> Task<Message> {
+        let now = Instant::now();
+        let Some(checkout) = self.shared_project_recovery.checkouts.get_mut(repository) else {
+            return Task::none();
+        };
+        let Some(retry) = checkout
+            .retry
+            .as_mut()
+            .filter(|_| checkout.loading.is_none())
+        else {
+            return Task::none();
+        };
+        // Reads stuck in the kernel hold every slot: another would be
+        // refused, and counted as a failure, putting the next retry further
+        // off. Say why nothing happens instead.
+        checkout.workers.retain(|worker| worker.strong_count() != 0);
+        if checkout.workers.len() >= WORKERS_PER_CHECKOUT {
+            self.status = Some(TransientNotice::warning(format!(
+                "Earlier reads of {} haven’t finished, so it can’t be read again yet.",
+                repository.display()
+            )));
+            return Task::none();
+        }
+        retry.due = retry.due.min(now);
+        let model = checkout.model.clone();
+        if self.project_for_repository(repository).is_some() {
+            self.forget_shared_checkout(repository);
+            return Task::none();
+        }
+        self.start_shared_checkout(repository, model.as_ref(), Some(now))
+            .unwrap_or_else(Task::none)
     }
 
     pub(super) fn forget_shared_checkout(&mut self, repository: &Path) {
@@ -341,6 +379,7 @@ impl Cagents {
                     ),
                     repository: repository.to_path_buf(),
                     reason: retry.reason.clone(),
+                    reloading: checkout.loading.is_some(),
                 })
             });
         let rows = &mut self.sidebar_model.unavailable_projects;
