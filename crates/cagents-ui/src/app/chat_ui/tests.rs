@@ -12596,6 +12596,13 @@ pub(super) fn assert_send_refusal(
     draft: &str,
     attempt: impl FnOnce(),
 ) {
+    let refusal = assert_send_recorded(target, draft, attempt);
+    assert!(refusal.contains(&format!("reason={reason:?}")), "{refusal}");
+}
+
+/// Asserts that `attempt` records exactly one refused Send for `target`,
+/// without `draft`'s text, and returns that record.
+pub(super) fn assert_send_recorded(target: Target, draft: &str, attempt: impl FnOnce()) -> String {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("send.log");
     let log = std::fs::File::create(&path).unwrap();
@@ -12612,7 +12619,6 @@ pub(super) fn assert_send_refusal(
         .collect();
     assert_eq!(refusals.len(), 1, "{log}");
     let refusal = refusals[0];
-    assert!(refusal.contains(&format!("reason={reason:?}")), "{refusal}");
     assert!(
         refusal.contains(&format!("card={}", target.card)),
         "{refusal}"
@@ -12622,6 +12628,47 @@ pub(super) fn assert_send_refusal(
         "{refusal}"
     );
     assert!(!refusal.contains(draft), "{refusal}");
+    refusal.to_owned()
+}
+
+/// A second press aimed at the composer a successful Send replaced, such as
+/// a double press handled together, is recorded but says nothing: its
+/// message went, and the new composer holds nothing to send.
+#[test]
+fn a_repeated_send_after_the_message_went_stays_quiet() {
+    for (control, started) in [(false, false), (true, false), (false, true)] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = draft_chat(&mut app);
+        write(&mut app, card, "first prompt");
+        let sent = chat_runtime(&app, card).target;
+        submit(&mut app, card);
+        let attempt = app
+            .chat_ui
+            .attempt(card)
+            .expect("the first message starts the conversation")
+            .target;
+        assert_ne!(attempt, sent, "the start replaced the draft's composer");
+        if started {
+            let handle = fixture_handle(&app, card, None);
+            answer_start(&mut app, attempt, Ok(handle));
+            assert!(!app.chat_start_pending(card));
+        }
+        app.notices.clear();
+        app.status = None;
+
+        assert_send_recorded(sent, "first prompt", || {
+            let action = if control {
+                Action::SubmitControl(sent, PromptMode::Send)
+            } else {
+                Action::Submit(sent, PromptMode::Send)
+            };
+            drop(app.update(Message::ChatUi(action)));
+        });
+
+        assert!(app.notices.recent().next().is_none());
+        assert!(app.status.is_none());
+        assert!(chat_runtime(&app, card).composer_note().is_none());
+    }
 }
 
 #[test]
