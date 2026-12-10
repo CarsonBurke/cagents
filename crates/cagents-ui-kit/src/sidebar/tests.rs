@@ -13469,6 +13469,129 @@ fn opening_entities_updates_only_the_selected_navigation_identity() {
 }
 
 #[test]
+fn folder_git_status_prioritizes_mixed_descendants_in_either_order() {
+    use ChangeArea::{Conflict, Staged, Unstaged, Untracked};
+    use FolderGitStatus::{Conflicted, Modified};
+
+    let entries = [
+        ("mixed/new/file", Untracked, ChangeKind::Untracked),
+        ("mixed/staged/new", Untracked, ChangeKind::Untracked),
+        ("mixed/unstaged/new", Untracked, ChangeKind::Untracked),
+        ("mixed/staged/file", Staged, ChangeKind::Added),
+        ("mixed/unstaged/file", Unstaged, ChangeKind::Modified),
+        ("mixed/nested/conflict/file", Conflict, ChangeKind::Unmerged),
+    ];
+    let mut snapshot = snapshot();
+    snapshot.status.entries = entries
+        .iter()
+        .map(|&(path, area, kind)| {
+            let mut entry = changed(repo_path(path), area, kind, None);
+            if area == Conflict {
+                entry.conflict = Some(ConflictKind::BothModified);
+            }
+            entry
+        })
+        .collect();
+    snapshot.files.paths = entries
+        .iter()
+        .map(|(path, _, _)| repo_path(path))
+        .chain([repo_path("mixed-clean/unchanged")])
+        .collect();
+    snapshot.files.paths.sort();
+
+    for _ in 0..2 {
+        let model = SourceControlModel::ready(main_key(), &snapshot);
+        let statuses: Vec<_> = model
+            .files
+            .iter()
+            .filter(|row| row.directory)
+            .map(|row| (row.path.as_path(), row.folder_git_status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                (Path::new("mixed"), Some(Conflicted)),
+                (Path::new("mixed/nested"), Some(Conflicted)),
+                (Path::new("mixed/nested/conflict"), Some(Conflicted)),
+                (Path::new("mixed/new"), Some(FolderGitStatus::Untracked)),
+                (Path::new("mixed/staged"), Some(Modified)),
+                (Path::new("mixed/unstaged"), Some(Modified)),
+                (Path::new("mixed-clean"), None),
+            ],
+        );
+        assert!(
+            model
+                .files
+                .iter()
+                .filter(|row| !row.directory)
+                .all(|row| row.folder_git_status.is_none())
+        );
+        snapshot.status.entries.reverse();
+    }
+}
+
+#[test]
+fn folder_git_status_counts_removed_paths_and_preserves_path_bytes() {
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![
+        changed(
+            RepoPath::from_bytes(b"old\xff/deleted").unwrap(),
+            ChangeArea::Staged,
+            ChangeKind::Deleted,
+            None,
+        ),
+        ChangedPath {
+            old_path: Some(repo_path("rename-source/moved")),
+            ..changed(
+                repo_path("dest/moved"),
+                ChangeArea::Staged,
+                ChangeKind::Renamed,
+                None,
+            )
+        },
+        ChangedPath {
+            old_path: Some(repo_path("copy-source/original")),
+            ..changed(
+                repo_path("dest/copied"),
+                ChangeArea::Staged,
+                ChangeKind::Copied,
+                None,
+            )
+        },
+    ];
+    snapshot.files.paths = [
+        b"copy-source/original".as_slice(),
+        b"dest/copied",
+        b"dest/moved",
+        b"old\xfe/kept",
+        b"old\xff/kept",
+        b"rename-source/kept",
+    ]
+    .into_iter()
+    .map(|path| RepoPath::from_bytes(path).unwrap())
+    .collect();
+
+    let model = SourceControlModel::ready(main_key(), &snapshot);
+    let statuses: Vec<_> = model
+        .files
+        .iter()
+        .filter(|row| row.directory)
+        .map(|row| (row.path.as_bytes(), row.folder_git_status))
+        .collect();
+    let modified = Some(FolderGitStatus::Modified);
+    assert_eq!(
+        statuses,
+        [
+            (b"copy-source".as_slice(), None),
+            (b"dest", modified),
+            (b"old\xfe", None),
+            (b"old\xff", modified),
+            (b"rename-source", modified),
+        ],
+    );
+}
+
+#[test]
 fn ignored_files_and_folders_are_muted_without_affecting_change_review() {
     let mut snapshot = snapshot();
     snapshot.files.ignored = vec![repo_path("build/nested/output.log"), repo_path("debug.log")];
