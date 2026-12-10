@@ -1491,6 +1491,9 @@ fn publish_with_mirror(
                 }
             }
             Err(error) => {
+                // A refusal is final: the registry rejected the edit itself, so
+                // resending it to a fresh connection would be refused
+                // identically and retrying would never stop.
                 if matches!(
                     &error,
                     ControlError::Remote {
