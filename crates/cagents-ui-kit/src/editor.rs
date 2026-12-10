@@ -270,6 +270,7 @@ pub enum ReadOrigin {
 #[derive(Debug, Clone)]
 pub struct FileRead {
     pub(crate) watch_revision: Option<u64>,
+    pub(crate) local_revision: Option<fs_safety::FileRevision>,
     worktree: PathBuf,
     origin: ReadOrigin,
     result: Result<LoadedFile, FileIoError>,
@@ -310,6 +311,7 @@ impl FileRead {
         };
         Self {
             watch_revision: None,
+            local_revision: None,
             worktree: worktree.to_owned(),
             origin: ReadOrigin::Device { revision },
             result,
@@ -327,14 +329,19 @@ pub(crate) fn read_file_at(
         Some(root) => root,
         None => std::sync::Arc::new(open_read_root(worktree)?),
     };
-    let result = validate_read_root_for_worktree(&root, worktree)
+    let read = validate_read_root_for_worktree(&root, worktree)
         .and_then(|()| load_file_at_original(&root, relative, tone))
-        .and_then(|loaded| {
+        .and_then(|read| {
             validate_read_root_for_worktree(&root, worktree)?;
-            Ok(loaded)
+            Ok(read)
         });
+    let (result, local_revision) = match read {
+        Ok((loaded, revision)) => (Ok(loaded), revision),
+        Err(error) => (Err(error), None),
+    };
     Ok(FileRead {
         watch_revision: None,
+        local_revision,
         worktree: worktree.to_owned(),
         origin: ReadOrigin::Local(root),
         result,
@@ -347,14 +354,14 @@ pub(crate) fn load_file_at(
     tone: PdfTone,
 ) -> Result<LoadedFile, FileIoError> {
     validate_read_root_named(root)?;
-    load_file_at_original(root, relative_path, tone)
+    load_file_at_original(root, relative_path, tone).map(|(loaded, _)| loaded)
 }
 
 fn load_file_at_original(
     root: &Root,
     relative_path: &Path,
     tone: PdfTone,
-) -> Result<LoadedFile, FileIoError> {
+) -> Result<(LoadedFile, Option<fs_safety::FileRevision>), FileIoError> {
     use crate::repository::editor_file::{EditorSource, resolve_editor_source};
     validate_repo_path(relative_path)?;
     match resolve_editor_source(root, relative_path).map_err(resolve_error)? {
@@ -362,14 +369,18 @@ fn load_file_at_original(
             link,
             target,
             refusal,
-        } => Ok(refused_link(link, target, refusal)),
-        EditorSource::WorktreeItself { source } => Ok(LoadedFile {
-            source,
-            content: FileContent::ReadOnly(ReadOnlyReason::NotRegularFile),
-        }),
+        } => Ok((refused_link(link, target, refusal), None)),
+        EditorSource::WorktreeItself { source } => Ok((
+            LoadedFile {
+                source,
+                content: FileContent::ReadOnly(ReadOnlyReason::NotRegularFile),
+            },
+            None,
+        )),
         EditorSource::Found { source, metadata } => {
-            let content = load_regular_file(root, root.path(), &source, metadata, tone)?;
-            Ok(LoadedFile { source, content })
+            let (content, revision) =
+                load_regular_file(root, root.path(), &source, metadata, tone)?;
+            Ok((LoadedFile { source, content }, revision))
         }
     }
 }
@@ -390,9 +401,9 @@ fn load_regular_file(
     relative_path: &Path,
     metadata: fs::Metadata,
     tone: PdfTone,
-) -> Result<FileContent, FileIoError> {
+) -> Result<(FileContent, Option<fs_safety::FileRevision>), FileIoError> {
     if !metadata.is_file() {
-        return Ok(FileContent::ReadOnly(ReadOnlyReason::NotRegularFile));
+        return Ok((FileContent::ReadOnly(ReadOnlyReason::NotRegularFile), None));
     }
 
     // Everything from here on describes the open descriptor, not the name:
@@ -404,7 +415,7 @@ fn load_regular_file(
         crate::file_read::Reader::open_beneath(root, relative_path).map_err(resolve_error)?;
     let info = file.info;
     if !info.regular {
-        return Ok(FileContent::ReadOnly(ReadOnlyReason::NotRegularFile));
+        return Ok((FileContent::ReadOnly(ReadOnlyReason::NotRegularFile), None));
     }
     // A document has its own larger limit. Probe the signature on the
     // same open descriptor without reading a whole document into the editor.
@@ -419,11 +430,14 @@ fn load_regular_file(
         OversizeKind::Editable => MAX_EDITABLE_FILE_BYTES,
     };
     if info.bytes > limit {
-        return Ok(FileContent::ReadOnly(ReadOnlyReason::Oversize {
-            bytes: info.bytes,
-            limit,
-            kind,
-        }));
+        return Ok((
+            FileContent::ReadOnly(ReadOnlyReason::Oversize {
+                bytes: info.bytes,
+                limit,
+                kind,
+            }),
+            None,
+        ));
     }
     if document {
         // The document's bytes deliberately never enter this process. The
@@ -438,7 +452,7 @@ fn load_regular_file(
         let path = worktree.join(relative_path);
         // Opening is always at the default zoom, because the reader has not
         // had a chance to ask for anything else yet.
-        return Ok(
+        return Ok((
             match render_document_page(&path, 0, tone, PdfZoom::default()) {
                 Ok(DocumentPage { pages, page, .. }) => FileContent::Pdf {
                     pages,
@@ -447,20 +461,24 @@ fn load_regular_file(
                 },
                 Err(reason) => FileContent::ReadOnly(ReadOnlyReason::Document(reason)),
             },
-        );
+            None,
+        ));
     }
 
     // A file can grow after metadata was read. Bound the read itself, not only
     // its result, so a concurrently growing file cannot exhaust memory.
-    let bytes = file.read_up_to(limit + 1).map_err(io_error)?;
+    let (bytes, revision) = file.read_at_versioned(0, limit + 1).map_err(io_error)?;
     if bytes.len() as u64 > limit {
-        return Ok(FileContent::ReadOnly(ReadOnlyReason::Oversize {
-            bytes: bytes.len() as u64,
-            limit,
-            kind,
-        }));
+        return Ok((
+            FileContent::ReadOnly(ReadOnlyReason::Oversize {
+                bytes: bytes.len() as u64,
+                limit,
+                kind,
+            }),
+            None,
+        ));
     }
-    Ok(classify_contents(relative_path, bytes))
+    Ok((classify_contents(relative_path, bytes), Some(revision)))
 }
 
 /// What the whole contents `bytes` of the file at `relative_path` are, as
