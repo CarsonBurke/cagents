@@ -25,6 +25,10 @@
 #      CronDelete and ScheduleWakeup's stop.
 #      Shots: loop-stopping (while it holds), loop-stopped (once both are gone).
 #
+# Between 2 and 3 a second conversation opens in a channel of its own, which
+# hides the looping one: loop-sidebar shows the looping channel's row, and
+# loop-sidebar-tooltip its mark's tooltip.
+#
 # A state that does not appear is logged and the scene goes on, so a missing
 # state is visible in the log and the shot.
 set -u
@@ -146,6 +150,40 @@ wait_for 'release build again' 30
 shot loop-several
 press 'Scheduled: ' && wait_for 'Stop all' 10
 shot loop-several-details
+"$ne" drive key Escape >/dev/null 2>&1
+sleep 1
+
+# A second conversation, in a channel of its own, hides the looping one: its
+# channel's row still says the chat runs again by itself.
+rm -f "$config/fixture-frames.jsonl"
+reply "The release notes are drafted."
+"$ne" cli --json agent spawn --provider claude --model haiku --surface chat \
+    --repository "$fixture/project" --prompt 'Draft the release notes.' \
+    >/dev/null || log "second spawn failed"
+for _ in $(seq 20); do
+    sleep 4
+    "$ne" drive hover 1,1 >/dev/null 2>&1
+    row=$(locate 'Open channel Draft the release')
+    [ -n "$row" ] || continue
+    "$ne" drive click "$row" >/dev/null 2>&1
+    sleep 3
+    "$ne" drive observe 2>/dev/null | grep -qE 'release notes are drafted' && break
+done
+shot loop-sidebar
+# The row's end, where its mark sits.
+loop_row=$("$ne" drive observe 2>/dev/null |
+    sed -nE 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+) +Open channel Check CI.*$/\1 \2 \3 \4/p' |
+    tail -1 | awk '{printf "%d,%d", $1 + $3 - 16, $2 + $4 / 2}')
+if [ -n "$loop_row" ]; then
+    "$ne" drive hover "$loop_row" >/dev/null 2>&1
+    sleep 2
+    "$ne" shot loop-sidebar-tooltip >/dev/null && log "shot loop-sidebar-tooltip"
+else
+    log "not found: the looping channel's row"
+fi
+press 'Open channel Check CI'
+wait_for 'release build again' 10
+press 'Scheduled: ' && wait_for 'Stop all' 10
 
 frames <<'EOF'
 {"_sleep":25}

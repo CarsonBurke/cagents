@@ -755,6 +755,10 @@ pub struct SidebarChannel {
     pub attention: AttentionSummary,
     /// Bounded derived context from the shared notification journal.
     pub notification_preview: Option<String>,
+    /// What the channel's idle chats will run by themselves, in the words
+    /// the row's loop mark says it, such as "Every 10 minutes · next 01:30".
+    /// `None` when none of them will.
+    pub scheduled: Option<String>,
     /// The live agents and plain terminals in the channel, which its glyph
     /// column draws as the lead's mark and a count. A fixed-size tally, so comparing rows stays
     /// as cheap as comparing their other fields.
@@ -809,6 +813,14 @@ impl SidebarChannel {
 
     pub fn with_notification_preview(mut self, preview: Option<String>) -> Self {
         self.notification_preview = preview;
+        self.describe();
+        self
+    }
+
+    /// What the channel's idle chats will run by themselves; see
+    /// [`Self::scheduled`].
+    pub fn with_scheduled(mut self, scheduled: Option<String>) -> Self {
+        self.scheduled = scheduled;
         self.describe();
         self
     }
@@ -910,9 +922,10 @@ impl SidebarChannel {
             ..AttentionSummary::default()
         };
         let attention = self.attention.without(described).description();
+        let scheduled = self.scheduled.as_deref().map(scheduled_line);
         for part in [Some(members.as_str()), Some(attention.as_str())]
             .into_iter()
-            .chain(std::iter::once(self.notification_preview.as_deref()))
+            .chain([scheduled.as_deref(), self.notification_preview.as_deref()])
             .flatten()
             .filter(|part| !part.is_empty())
         {
@@ -949,6 +962,7 @@ impl SidebarChannel {
             unread,
             attention: AttentionSummary::card(activity, unread, false),
             notification_preview: None,
+            scheduled: None,
             members: ChannelMembers::default(),
             chats,
             has_panes,
@@ -4071,6 +4085,12 @@ pub struct SidebarState {
     /// pointer stays; see [`ListHold`].
     list_hold: crate::interaction::hover_hold::Hold<ListHold>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
+    /// What each pane's provider will run by itself, as its outline; see
+    /// [`Self::set_card_schedule`]. Never holds an empty schedule.
+    card_schedules: BTreeMap<CardId, crate::chat::Schedule>,
+    /// Counts changes to [`Self::card_schedules`], so a caller can tell
+    /// whether any changed without comparing them.
+    schedules_revision: u64,
     /// Worktrees holding at least one open pane. Derived by the application
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
@@ -4734,6 +4754,9 @@ impl SidebarState {
             state.approval_requests.remove(&card);
             state.agent_activity.remove(&card);
         });
+        if self.card_schedules.remove(&card).is_some() {
+            self.schedules_revision += 1;
+        }
     }
 
     /// The caller has proved alias and canonical are the same conversation.
@@ -4922,6 +4945,40 @@ impl SidebarState {
                 entry.limited = limited;
             }
         });
+    }
+
+    /// Replaces what `card`'s provider will run by itself, as its outline.
+    /// It is no attention: it changes no count, and a row reads it with
+    /// [`Self::card_schedule`]. It is kept apart from the pane's activity,
+    /// which reports replace or clear while the schedule still holds.
+    /// Returns whether it changed.
+    pub fn set_card_schedule(&mut self, card: CardId, schedule: crate::chat::Schedule) -> bool {
+        let changed = if schedule.is_empty() {
+            self.card_schedules.remove(&card).is_some()
+        } else if self.card_schedules.get(&card) == Some(&schedule) {
+            false
+        } else {
+            self.card_schedules.insert(card, schedule);
+            true
+        };
+        self.schedules_revision += u64::from(changed);
+        changed
+    }
+
+    /// Changes each time any pane's schedule does.
+    pub fn schedules_revision(&self) -> u64 {
+        self.schedules_revision
+    }
+
+    /// What `card`'s idle agent will run by itself, if anything: an agent at
+    /// work or waiting on the user shows that instead, and one whose
+    /// provider has gone runs nothing.
+    pub fn card_schedule(&self, card: CardId) -> Option<&crate::chat::Schedule> {
+        self.agent_activity
+            .get(&card)
+            .is_some_and(|entry| entry.activity.state == crate::agent::ActivityState::Idle)
+            .then(|| self.card_schedules.get(&card))
+            .flatten()
     }
 
     /// Replaces explicit unacknowledged Failed journal news. This never
@@ -9858,17 +9915,44 @@ fn worktree_glyph_tone(pull_request: Option<PullRequestTone>, ink: RowInk) -> Gl
 ///
 /// Attention outranks the chat count: a channel whose agent is working or
 /// waiting is the reason to look at the sidebar at all, and the count stays in
-/// the row's accessible name and tooltip either way.
-fn channel_status(attention: AttentionSummary, chats: usize) -> Option<RowStatus<SidebarAction>> {
-    attention_status(attention).or_else(|| {
-        (chats > 1).then(|| {
-            let label = rail::count_label(chats);
-            RowStatus {
-                width_bound: crate::ui_controls::count_badge_width_bound(&label),
-                element: crate::ui_controls::count_badge(label, Default::default()),
-            }
+/// the row's accessible name and tooltip either way. A chat the provider will
+/// run again by itself is next: without its mark a looping chat reads as
+/// finished.
+fn channel_status(
+    attention: AttentionSummary,
+    chats: usize,
+    scheduled: Option<&str>,
+) -> Option<RowStatus<SidebarAction>> {
+    attention_status(attention)
+        .or_else(|| scheduled.map(scheduled_status))
+        .or_else(|| {
+            (chats > 1).then(|| {
+                let label = rail::count_label(chats);
+                RowStatus {
+                    width_bound: crate::ui_controls::count_badge_width_bound(&label),
+                    element: crate::ui_controls::count_badge(label, Default::default()),
+                }
+            })
         })
-    })
+}
+
+/// What a row's tooltip and accessible name say of its chats the provider
+/// will run again by themselves, as the chat's own footer mark names it.
+fn scheduled_line(scheduled: &str) -> String {
+    format!("Scheduled: {scheduled}")
+}
+
+/// The loop mark of a row whose idle chats the provider will run again by
+/// themselves. It is muted and asks nothing of the user, so it gives way to
+/// every attention state, and its tooltip says when the next run is.
+fn scheduled_status<Message: Clone + 'static>(scheduled: &str) -> RowStatus<Message> {
+    RowStatus {
+        element: crate::interaction::tooltip(
+            crate::ui_controls::passive_icon(Icon::Repeat.handle(), ROW_ICON_SIZE),
+            scheduled_line(scheduled),
+        ),
+        width_bound: ROW_STATUS_WIDTH,
+    }
 }
 
 /// A state's mark at `size`, in its tone: the one drawing of each state that
@@ -10174,8 +10258,15 @@ fn channel_view(
             Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
             // The mark and its badge show who is there, and the tooltip
             // lists them, so the row's end keeps to news.
-            _ if has_members => RowStatus::split(attention_status(attention)),
-            _ => RowStatus::split(channel_status(attention, channel.chats)),
+            _ if has_members => RowStatus::split(
+                attention_status(attention)
+                    .or_else(|| channel.scheduled.as_deref().map(scheduled_status)),
+            ),
+            _ => RowStatus::split(channel_status(
+                attention,
+                channel.chats,
+                channel.scheduled.as_deref(),
+            )),
         };
         indicator_width = width;
         grid.content(glyph, Some(label), indicator)

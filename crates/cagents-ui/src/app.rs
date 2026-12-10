@@ -3843,10 +3843,13 @@ fn changes_attention_scope(message: &Message) -> bool {
 }
 
 /// Timers that exist only to repaint elapsed time or a progress animation.
-/// Their handlers change nothing a workspace projection reads.
+/// Their handlers change nothing a workspace projection reads, except that
+/// a loop mark that came due projects the channel rows itself.
 fn repaint_tick(message: &Message) -> bool {
     match message {
-        Message::ChatUi(chat_ui::Action::Tick | chat_ui::Action::RelabelTimes) => true,
+        Message::ChatUi(
+            chat_ui::Action::Tick | chat_ui::Action::RelabelTimes | chat_ui::Action::SchedulesDue,
+        ) => true,
         #[cfg(feature = "integrated-browser")]
         Message::BrowserProgressTick => true,
         _ => false,
