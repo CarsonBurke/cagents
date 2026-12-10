@@ -654,7 +654,7 @@ pub enum Action {
     Command(Target, Command),
     /// Cancels the active turn, or, where that would also stop subagents
     /// running in the background, asks for the cancel to be pressed again.
-    Interrupt(Target),
+    Interrupt(Target, Option<uuid::Uuid>),
     /// Lets a cancel waiting for its second press lapse, if it is that one.
     DisarmInterrupt(Target, Instant),
     /// Takes back the message waiting for an automatic account switch to
@@ -1684,7 +1684,7 @@ impl Action {
             | Self::AppendProviderDraft(target)
             | Self::Command(target, _)
             | Self::RetryEarlierHistory(target)
-            | Self::Interrupt(target)
+            | Self::Interrupt(target, _)
             | Self::Attach(target)
             | Self::Paste(target)
             | Self::Dropped(target, _)
@@ -8949,7 +8949,10 @@ impl Runtime {
             }
         }
         // A cancel armed for one turn must not carry over to the next.
-        if !snapshot.busy || snapshot.turn_generation != self.snapshot.turn_generation {
+        if !snapshot.busy
+            || snapshot.stop_target != self.snapshot.stop_target
+            || snapshot.turn_generation != self.snapshot.turn_generation
+        {
             self.interrupt_armed = None;
         }
         // The turn may have rewritten an image the transcript shows.
@@ -22599,17 +22602,17 @@ impl Cagents {
             Action::DictationUpdate(update) => return self.dictation_update(update),
             Action::DictationIdle(uses) => self.dictation_idle(uses),
             Action::DictationOverdue(answers) => self.dictation_overdue(answers),
-            Action::Interrupt(target) => {
+            Action::Interrupt(target, observed) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if runtime.provider_stopped() {
+                if runtime.provider_stopped() || runtime.snapshot.stop_target != observed {
                     return Task::none();
                 }
                 // Stop pressed again, as with Escape, while the first is on
                 // its way: the control says so, and so does the composer
                 // until that stop has gone.
-                if runtime.commands.stopping() {
+                if runtime.commands.stopping(&runtime.snapshot) {
                     let provider = runtime.session.launch.provider.label();
                     runtime
                         .note_still_stopping(format!("{provider} is already stopping this turn."));
@@ -22628,7 +22631,10 @@ impl Cagents {
                 // lined up behind it. The provider is still told to stop, so
                 // the turn ends as it begins.
                 runtime.withdraw_before_turn();
-                return self.chat_send(target, Command::Interrupt, false);
+                let command = observed.map_or(Command::Interrupt, |target| {
+                    Command::InterruptObserved { target }
+                });
+                return self.chat_send(target, command, false);
             }
             Action::SendQueuedNow(target) => {
                 if !self

@@ -4936,6 +4936,13 @@ impl Server {
                 Ok(Value::Null)
             }
             "readiness" => value!(self.actor.check_update_readiness()?),
+            "matches_stop_target" => {
+                let (target,) = decode!((uuid::Uuid,));
+                value!(super::super::matches_stop_target(
+                    &self.actor.0.state,
+                    target
+                ))
+            }
             "commit" => {
                 // Installation publishes a real retained capability for the
                 // exact issued descriptor, even if it still has no thread ID.

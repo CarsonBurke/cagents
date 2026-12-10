@@ -2240,7 +2240,7 @@ mod tests {
         assert!(
             !messages
                 .iter()
-                .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(_)))),
+                .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(..)))),
             "{messages:?}"
         );
         for message in messages {
@@ -2256,7 +2256,10 @@ mod tests {
         drop(app.dictation_event(stopped(SESSION)));
         let messages = escape(&app);
         assert!(
-            matches!(messages.as_slice(), [Message::ChatUi(Action::Interrupt(_))]),
+            matches!(
+                messages.as_slice(),
+                [Message::ChatUi(Action::Interrupt(..))]
+            ),
             "{messages:?}"
         );
     }

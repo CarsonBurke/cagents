@@ -3904,6 +3904,7 @@ impl Adapter for Codex {
                         self.notification_revision = self.notification_revision.wrapping_add(1);
                         self.call(&mut step, "turn/start", params, Pending::Turn { revision: self.lifecycle_revision, notification_revision: self.notification_revision, model: self.selected.clone(), reasoning: self.reasoning.clone(), tier: self.service_tier.clone(), early: BTreeMap::new(), terminal_ids_overflowed: false })?;
                         self.activity.set_reserved(true);
+                        step.events.push(Event::TurnStopReservation(true));
                         self.turn_boundary.retire();
                         step.notification_preview = Some(Default::default());
                         self.suggestion_turn = None;
@@ -3922,6 +3923,7 @@ impl Adapter for Codex {
             }
             // Only the exact start reply names this request's turn, so a Stop
             // asked before a turn is known waits for that reply.
+            Command::InterruptObserved { .. } => return Err("A scoped Stop must be checked by the chat actor".into()),
             Command::Interrupt => match self.turn().map(str::to_owned) {
                 Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
                 None if self.starting_turn() => self.held_stop = HeldStop::Waiting,

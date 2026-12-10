@@ -85,7 +85,7 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
     ),
     (
         "cagents::chat::Snapshot",
-        &["unknown_turn_stopped_by_reader"],
+        &["unknown_turn_stopped_by_reader", "stop_target"],
         READER_STOP_ATTRIBUTION,
     ),
     (
@@ -218,7 +218,7 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
     ),
     (
         "cagents::chat::Snapshot",
-        &["unknown_turn_stopped_by_reader"],
+        &["unknown_turn_stopped_by_reader", "stop_target"],
         READER_STOP_ATTRIBUTION,
     ),
     (

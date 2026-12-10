@@ -2604,6 +2604,10 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub parent_turn_active: bool,
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub stop_target_reserved: bool,
     /// How the provider said the parent's last turn ended, until the next
     /// one starts. A conversation at rest says it in its `detail`, whatever
     /// the provider's own idle status reads; see [`TURN_OUTCOME_UNKNOWN`].
@@ -2618,11 +2622,11 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub turn_awaits_outcome: bool,
-    /// A reader Stop was dispatched for this parent turn.
+    /// The provider accepted a reader Stop for this parent turn.
     #[cfg(feature = "host")]
     #[serde(skip)]
     #[doc(hidden)]
-    pub reader_stop_requested: bool,
+    pub reader_stop_accepted: bool,
     /// The provider's own last status detail, which `detail` returns to
     /// once no outcome is said in its place. Absent until the provider has
     /// given one in this process.
@@ -2774,6 +2778,12 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_reader_stop_attribution"
     )]
     pub unknown_turn_stopped_by_reader: bool,
+    /// Identity of the work a Stop from this snapshot may interrupt.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_reader_stop_attribution"
+    )]
+    pub stop_target: Option<uuid::Uuid>,
 }
 
 impl Serialize for Snapshot {
@@ -2790,22 +2800,22 @@ impl<'de> Deserialize<'de> for Snapshot {
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 3));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 1));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 2));
         }
         Self::deserialize(deserializer)
     }
@@ -3429,6 +3439,10 @@ pub struct TextCopySources {
 }
 
 impl Command {
+    pub fn is_interrupt(&self) -> bool {
+        matches!(self, Self::Interrupt | Self::InterruptObserved { .. })
+    }
+
     /// A direct Oh My Pi submission waits for the provider's exact reply.
     pub fn awaits_prompt_receipt(&self, provider: crate::agent::Provider) -> bool {
         provider == crate::agent::Provider::Omp
@@ -3455,6 +3469,7 @@ impl Command {
             | Self::StartQueued { .. }
             | Self::Branch { .. } => true,
             Self::Interrupt
+            | Self::InterruptObserved { .. }
             | Self::StopSubagent { .. }
             | Self::SetModel { .. }
             | Self::SetFastMode { .. }
@@ -3496,6 +3511,7 @@ impl Command {
             | Self::StartQueued { .. }
             | Self::Branch { .. }
             | Self::Interrupt
+            | Self::InterruptObserved { .. }
             | Self::StopSubagent { .. }
             | Self::SetModel { .. }
             | Self::SetFastMode { .. }
@@ -3617,6 +3633,10 @@ pub enum Command {
     /// [`Capabilities::side_questions`] says so; the answer arrives as an
     /// [`Event::SideAnswer`] under the same `id`.
     SideQuestion(SideQuestion),
+    /// A reader Stop scoped to the work shown in the chat snapshot.
+    InterruptObserved {
+        target: uuid::Uuid,
+    },
 }
 
 /// A question asked beside a conversation, the way Claude Code's `/btw` asks
@@ -5637,10 +5657,14 @@ pub enum Event {
     #[cfg(feature = "host")]
     #[serde(skip)]
     TurnAdopted,
-    /// A reader's Stop reached the active parent turn (possibly just started).
+    /// A submitted prompt is waiting for its turn to start or has been withdrawn.
     #[cfg(feature = "host")]
     #[serde(skip)]
-    ReaderStopRequested,
+    TurnStopReservation(bool),
+    /// The provider accepted a reader's Stop for the active parent turn.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    ReaderStopAccepted,
     /// The provider's confirmed history matches a saved unknown outcome.
     #[cfg(feature = "host")]
     #[serde(skip)]

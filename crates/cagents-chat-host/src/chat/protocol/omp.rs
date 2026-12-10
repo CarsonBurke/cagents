@@ -162,7 +162,6 @@ struct Omp {
     started: bool,
     activity: ParentActivity,
     loop_end: Option<LoopEnd>,
-    stop_requested: bool,
     turn_error: TurnError,
     // An exact prompt failure survives later model loops in this parent turn.
     failed_prompt: Option<String>,
@@ -240,10 +239,10 @@ struct DirectPrompt {
     id: String,
     session: Option<String>,
     start: DirectStart,
-    abort_request: Option<DirectAbort>,
+    abort_requests: Vec<AbortRequest>,
 }
 
-struct DirectAbort {
+struct AbortRequest {
     request: String,
     reader: bool,
 }
@@ -283,10 +282,10 @@ impl LoopEnd {
         })
     }
 
-    fn outcome(self, stop_requested: bool) -> Option<crate::notifications::Kind> {
+    fn outcome(self, stop_accepted: bool) -> Option<crate::notifications::Kind> {
         match self {
             Self::Finished(outcome) => Some(outcome),
-            Self::ToolUse => stop_requested.then_some(crate::notifications::Kind::Cancelled),
+            Self::ToolUse => stop_accepted.then_some(crate::notifications::Kind::Cancelled),
         }
     }
 }
@@ -298,11 +297,22 @@ struct ChildRosterRequest {
     finished: Option<HashSet<String>>,
 }
 
+fn take_abort_request(pending: &mut Vec<AbortRequest>, id: &str) -> Option<AbortRequest> {
+    let index = pending.iter().position(|abort| abort.request == id)?;
+    Some(pending.remove(index))
+}
+
 enum ParentAbort {
     /// OMP can enter a legacy pause while the abort is draining a loop.
-    Requested(String),
+    Requested(Vec<AbortRequest>),
+    Accepted {
+        reader: bool,
+    },
     /// Old OMP can stop at that pause without emitting a terminal agent_end.
-    AwaitingIdle { run: Option<crate::model::RunId> },
+    AwaitingIdle {
+        run: Option<crate::model::RunId>,
+        reader: bool,
+    },
 }
 
 #[derive(Default)]
@@ -669,7 +679,7 @@ impl Omp {
         };
         match prompt.start {
             DirectStart::Submitted => prompt.start = DirectStart::Accepted,
-            DirectStart::Observed => self.release_direct_prompt(),
+            DirectStart::Observed => self.release_direct_prompt(step),
             DirectStart::EndedBeforeAcceptance => {
                 // The ended turn itself lacks request identity. The exact ACK
                 // can now ask whether this legacy conversation is idle.
@@ -680,7 +690,7 @@ impl Omp {
         }
     }
 
-    fn observe_direct_prompt(&mut self, evidence: DirectEvidence<'_>) -> bool {
+    fn observe_direct_prompt(&mut self, evidence: DirectEvidence<'_>, step: &mut Step) -> bool {
         let Some(prompt) = &mut self.direct_prompt else {
             return false;
         };
@@ -696,14 +706,60 @@ impl Omp {
             DirectEvidence::Resolved(id) => id == prompt.id,
         };
         if resolved {
-            self.release_direct_prompt();
+            self.release_direct_prompt(step);
         }
         resolved
     }
 
-    fn release_direct_prompt(&mut self) {
-        self.direct_prompt = None;
+    fn release_direct_prompt(&mut self, step: &mut Step) {
+        if self.direct_prompt.take().is_some_and(|prompt| {
+            matches!(prompt.start, DirectStart::Submitted | DirectStart::Accepted)
+        }) {
+            step.events.push(Event::TurnStopReservation(false));
+        }
         self.activity.set_reserved(false);
+    }
+
+    fn interrupt(&mut self, reader: bool) -> Step {
+        let request = self.request("abort");
+        let abort = AbortRequest {
+            request: text(&request, "id").into(),
+            reader: reader && (self.activity.turn_started() || !self.activity.is_compacting()),
+        };
+        let pending = if !self.activity.turn_is_busy()
+            && let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| {
+                matches!(
+                    prompt.start,
+                    DirectStart::Submitted
+                        | DirectStart::Accepted
+                        | DirectStart::AwaitingLegacyIdle
+                )
+            }) {
+            Some(&mut prompt.abort_requests)
+        } else if self.activity.turn_started() || self.legacy_pause {
+            match self
+                .parent_abort
+                .get_or_insert_with(|| ParentAbort::Requested(Vec::new()))
+            {
+                ParentAbort::Requested(pending) => Some(pending),
+                ParentAbort::Accepted { .. } | ParentAbort::AwaitingIdle { .. } => {
+                    return Step::default();
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(pending) = pending {
+            // Keep both requests correlated when two windows stop the turn.
+            if pending.len() == 2 {
+                return Step::default();
+            }
+            pending.push(abort);
+        }
+        Step {
+            writes: vec![request],
+            ..Step::default()
+        }
     }
 
     fn track_interactive_prompt(&mut self, request: &Value) {
@@ -740,7 +796,7 @@ impl Omp {
     }
 
     fn report_prompt_failure(&mut self, request: &str, reason: &str, step: &mut Step) {
-        let direct = self.observe_direct_prompt(DirectEvidence::Resolved(request));
+        let direct = self.observe_direct_prompt(DirectEvidence::Resolved(request), step);
         let interactive = self.take_interactive_prompt(request);
         let execution = self.execution.as_ref().filter(|run| run.request == request);
         if !direct && interactive.is_none() && execution.is_none() {
@@ -858,10 +914,15 @@ impl Omp {
 
     fn end_parent_turn(&mut self, messages: Option<&Value>, step: &mut Step) {
         use crate::notifications::Kind;
-        self.parent_abort = None;
+        let abort = self.parent_abort.take();
         self.legacy_pause = false;
         self.confirm_session_settled = false;
-        let stop_requested = std::mem::take(&mut self.stop_requested);
+        let (stop_accepted, reader_stop) = match abort {
+            Some(ParentAbort::Accepted { reader } | ParentAbort::AwaitingIdle { reader, .. }) => {
+                (true, reader)
+            }
+            _ => (false, false),
+        };
         if !self.retire_parent_turn() {
             return;
         }
@@ -869,7 +930,7 @@ impl Omp {
         let loop_outcome = self
             .loop_end
             .take()
-            .and_then(|end| end.outcome(stop_requested));
+            .and_then(|end| end.outcome(stop_accepted));
         // A failed assistant reply may be retried within a loop. Show the
         // current loop's reason only once its final outcome is known.
         let exact = self.execution.as_ref().and_then(Execution::observed_result);
@@ -913,6 +974,9 @@ impl Omp {
             Some(execution) => !execution.observing(),
             None => true,
         };
+        if reader_stop && outcome == Some(Kind::Interrupted) {
+            step.events.push(Event::ReaderStopAccepted);
+        }
         TurnBoundary::Settled.publish(&mut step.events);
         if report_parent && let Some(outcome) = outcome {
             TurnBoundary::Finished { key: None, outcome }.publish(&mut step.events);
@@ -1963,17 +2027,11 @@ impl Omp {
 
 impl Adapter for Omp {
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
-        let step = self.command(Command::Interrupt)?;
-        if !self.activity.is_compacting()
-            && let Some(abort) = self
-                .direct_prompt
-                .as_mut()
-                .and_then(|prompt| prompt.abort_request.as_mut())
-            && step.writes[0]["id"].as_str() == Some(abort.request.as_str())
-        {
-            abort.reader = true;
+        if self.ready {
+            Ok(self.interrupt(true))
+        } else {
+            self.command(Command::Interrupt)
         }
-        Ok(step)
     }
 
     fn maintain_turn_outcome(&mut self, unknown: Option<chat::UnknownTurnOutcome>) {
@@ -2183,34 +2241,18 @@ impl Adapter for Omp {
                         id: id.clone(),
                         session: self.session_id.clone(),
                         start: DirectStart::Submitted,
-                        abort_request: None,
+                        abort_requests: Vec::new(),
                     });
                     self.activity.set_reserved(true);
+                    step.events.push(Event::TurnStopReservation(true));
                     step.events.push(self.activity_status());
                     self.track_interactive_prompt(&request);
                     step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(id));
                 }
                 step.writes.push(request);
             }
-            Command::Interrupt => {
-                let request = self.request("abort");
-                self.stop_requested = self.activity.turn_started();
-                if !self.activity.turn_is_busy()
-                    && let Some(prompt) = self.direct_prompt.as_mut().filter(|prompt| {
-                        matches!(prompt.start, DirectStart::Accepted | DirectStart::AwaitingLegacyIdle)
-                    })
-                {
-                    // OMP answers abort after draining agent work. A receiptless
-                    // acceptance can hold admission even with no turn to abort.
-                    prompt.abort_request = Some(DirectAbort {
-                        request: text(&request, "id").into(),
-                        reader: prompt.abort_request.as_ref().is_some_and(|abort| abort.reader),
-                    });
-                } else if self.stop_requested || self.legacy_pause {
-                    self.parent_abort = Some(ParentAbort::Requested(text(&request, "id").into()));
-                }
-                step.writes.push(request);
-            }
+            Command::InterruptObserved { .. } => return Err("A scoped Stop must be checked by the chat actor".into()),
+            Command::Interrupt => return Ok(self.interrupt(false)),
             // OMP cancels one background job only through the model's own
             // `hub` tool; its RPC offers no command that stops one subagent.
             Command::StopSubagent { .. } => return Err("This OMP protocol cannot stop a single subagent".into()),
@@ -2395,21 +2437,29 @@ impl Adapter for Omp {
                 }
                 let tracked_compaction =
                     command == "compact" && std::mem::take(&mut self.track_compaction);
-                let parent_abort = command == "abort"
-                    && self
-                        .parent_abort
-                        .take_if(|abort| {
-                            matches!(abort, ParentAbort::Requested(id)
-                            if frame["id"].as_str() == Some(id.as_str()))
-                        })
-                        .is_some();
-                let direct_abort = command == "abort"
-                    && self.direct_prompt.as_mut().is_some_and(|prompt| {
-                        prompt
-                            .abort_request
-                            .take_if(|abort| frame["id"].as_str() == Some(abort.request.as_str()))
-                            .is_some()
+                let (parent_abort, direct_abort) = if command == "abort" {
+                    let id = text(&frame, "id");
+                    let parent =
+                        if let Some(ParentAbort::Requested(pending)) = &mut self.parent_abort {
+                            let found = take_abort_request(pending, id);
+                            if pending.is_empty() {
+                                self.parent_abort = None;
+                            }
+                            found
+                        } else {
+                            None
+                        };
+                    let direct = self.direct_prompt.as_mut().is_some_and(|prompt| {
+                        take_abort_request(&mut prompt.abort_requests, id).is_some()
+                            // An abort reply before the prompt ACK does not grant
+                            // admission while the prompt is still unacknowledged.
+                            && !matches!(prompt.start, DirectStart::Submitted)
+                            && !self.activity.is_compacting()
                     });
+                    (parent, direct)
+                } else {
+                    (None, false)
+                };
                 let success = frame["success"].as_bool();
                 if command == "prompt" {
                     let request = text(&frame, "id");
@@ -2516,10 +2566,15 @@ impl Adapter for Omp {
                                 &mut step.events,
                             );
                         }
-                        self.release_direct_prompt();
+                        self.release_direct_prompt(&mut step);
                         step.events.push(self.activity_status());
                     }
-                    "abort" if parent_abort && self.legacy_pause => {
+                    "abort" if parent_abort.is_some() => {
+                        let reader = parent_abort.unwrap().reader;
+                        if !self.legacy_pause {
+                            self.parent_abort = Some(ParentAbort::Accepted { reader });
+                            return Ok(step);
+                        }
                         let run = match &self.execution {
                             None => None,
                             // The exact prompt ACK can arrive after the loop
@@ -2541,7 +2596,7 @@ impl Adapter for Omp {
                             }
                             Some(_) => return Ok(step),
                         };
-                        self.parent_abort = Some(ParentAbort::AwaitingIdle { run });
+                        self.parent_abort = Some(ParentAbort::AwaitingIdle { run, reader });
                         step.writes.push(self.request("get_state"));
                     }
                     "follow_up" => {
@@ -2588,7 +2643,6 @@ impl Adapter for Omp {
                             }
                             self.messages = MessageKeys::default();
                             self.loop_end = None;
-                            self.stop_requested = false;
                             self.turn_error = TurnError::default();
                             self.failed_prompt = None;
                             self.confirm_session_settled = false;
@@ -2624,11 +2678,10 @@ impl Adapter for Omp {
                                 .observe_snapshot(requested_at, streaming, compacting);
                             if settled {
                                 self.end_parent_turn(None, &mut step);
-                            } else if let Some(ParentAbort::AwaitingIdle { run }) = stop
+                            } else if let Some(ParentAbort::AwaitingIdle { run, reader }) = stop
                                 && (run.is_none() || !self.supports_prompt_results)
                             {
                                 self.legacy_pause = false;
-                                self.stop_requested = false;
                                 self.failed_prompt = None;
                                 self.confirm_session_settled = false;
                                 if let Some(Execution {
@@ -2640,6 +2693,9 @@ impl Adapter for Omp {
                                 }
                                 let retired = self.retire_parent_turn();
                                 if retired {
+                                    if reader {
+                                        step.events.push(Event::ReaderStopAccepted);
+                                    }
                                     TurnBoundary::Settled.publish(&mut step.events);
                                 }
                                 // 18.2.9 can rewrite a terminal end as this
@@ -2674,7 +2730,7 @@ impl Adapter for Omp {
                             && let Some(prompt) = self.direct_prompt.as_ref().filter(|prompt| {
                                 prompt.session.as_deref() == Some(id)
                                     && matches!(prompt.start, DirectStart::AwaitingLegacyIdle)
-                                    && prompt.abort_request.is_none()
+                                    && prompt.abort_requests.is_empty()
                             })
                         {
                             // The exact prompt has an ACK and no remaining
@@ -2690,7 +2746,7 @@ impl Adapter for Omp {
                                     &mut step,
                                 );
                             }
-                            self.release_direct_prompt();
+                            self.release_direct_prompt(&mut step);
                         }
                         if self.activity.awaits_snapshot() {
                             step.writes.push(self.request("get_state"));
@@ -2951,7 +3007,8 @@ impl Adapter for Omp {
                     }
                     "prompt" if data["agentInvoked"].as_bool() == Some(false) => {
                         let id = text(&frame, "id");
-                        let resolved = self.observe_direct_prompt(DirectEvidence::Resolved(id));
+                        let resolved =
+                            self.observe_direct_prompt(DirectEvidence::Resolved(id), &mut step);
                         let refresh = self.refresh();
                         step.writes.extend(refresh.writes);
                         step.events.extend(refresh.events);
@@ -3107,7 +3164,6 @@ impl Adapter for Omp {
                 if started || resumed {
                     self.confirm_session_settled = false;
                     self.loop_end = None;
-                    self.stop_requested = false;
                     self.turn_error = TurnError::default();
                     self.history_error = None;
                 }
@@ -3115,21 +3171,22 @@ impl Adapter for Omp {
                     if let Some(saved) = &mut self.saved_outcome {
                         saved.start(self.session_id.as_deref());
                     }
-                    let reader_abort = self.direct_prompt.as_mut().and_then(|prompt| {
-                        // A prompt that already ended before its ACK can still
-                        // hold admission, but its abort never belongs to a new turn.
-                        if !matches!(prompt.start, DirectStart::Accepted) {
+                    let pending = self.direct_prompt.as_mut().and_then(|prompt| {
+                        // A prompt that ended before its ACK can still hold
+                        // admission. Its abort never belongs to a new turn.
+                        if !matches!(prompt.start, DirectStart::Submitted | DirectStart::Accepted) {
                             return None;
                         }
-                        prompt.abort_request.take_if(|abort| abort.reader)
+                        let (reader, other): (Vec<_>, _) =
+                            std::mem::take(&mut prompt.abort_requests)
+                                .into_iter()
+                                .partition(|abort| abort.reader);
+                        prompt.abort_requests = other;
+                        (!reader.is_empty()).then_some(reader)
                     });
-                    self.observe_direct_prompt(DirectEvidence::Started);
                     TurnBoundary::Started.publish(&mut step.events);
-                    if let Some(abort) = reader_abort {
-                        self.stop_requested = true;
-                        self.parent_abort = Some(ParentAbort::Requested(abort.request));
-                        step.events.push(Event::ReaderStopRequested);
-                    }
+                    self.observe_direct_prompt(DirectEvidence::Started, &mut step);
+                    self.parent_abort = pending.map(ParentAbort::Requested);
                     TurnBoundary::StartConfirmed.publish(&mut step.events);
                     if let Some(execution) = &mut self.execution {
                         execution.observe_start();
@@ -3140,12 +3197,25 @@ impl Adapter for Omp {
                 step.events.push(self.activity_status());
             }
             "auto_compaction_start" => {
+                if !self.activity.turn_started() {
+                    step.events.push(Event::TurnStopReservation(false));
+                    if let Some(prompt) = &mut self.direct_prompt {
+                        prompt.abort_requests.clear();
+                    }
+                }
                 self.activity.set_compacting(true);
                 step.events.push(self.activity_status());
             }
             "auto_compaction_end" => {
                 self.activity.set_compacting(false);
                 step = self.refresh();
+                if !self.activity.turn_started()
+                    && self.direct_prompt.as_ref().is_some_and(|prompt| {
+                        matches!(prompt.start, DirectStart::Submitted | DirectStart::Accepted)
+                    })
+                {
+                    step.events.push(Event::TurnStopReservation(true));
+                }
                 step.events.push(self.activity_status());
             }
             "agent_end" if agent_continues(&frame) => {
@@ -3218,7 +3288,8 @@ impl Adapter for Omp {
                     } else {
                         self.acknowledge_interactive_prompt(request, &mut step);
                         self.take_interactive_prompt(request);
-                        if self.observe_direct_prompt(DirectEvidence::Resolved(request)) {
+                        if self.observe_direct_prompt(DirectEvidence::Resolved(request), &mut step)
+                        {
                             step.events.push(self.activity_status());
                         }
                     }
@@ -6022,6 +6093,7 @@ mod tests {
             if stop {
                 let interrupt = adapter.command(Command::Interrupt).unwrap();
                 assert_eq!(interrupt.writes[0]["type"], "abort");
+                adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
             }
             let ended = adapter.receive(json!({"type":"agent_end"})).unwrap();
             assert!(ended.events.contains(&Event::TurnSettled));
@@ -9783,10 +9855,14 @@ mod tests {
     }
 
     fn stop_legacy_pause(adapter: &mut Omp) -> Step {
+        stop_legacy_pause_as(adapter, false)
+    }
+
+    fn stop_legacy_pause_as(adapter: &mut Omp, reader: bool) -> Step {
         adapter
             .receive(json!({"type":"agent_end","isTerminal":false}))
             .unwrap();
-        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let interrupt = adapter.interrupt(reader);
         let acknowledged = adapter.receive(abort_reply(&interrupt.writes[0])).unwrap();
         let session = adapter.session_id.clone().unwrap();
         adapter
@@ -9795,7 +9871,59 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_stop_follows_an_accepted_prompt_that_starts_during_abort() {
+    fn a_reader_stop_follows_a_submitted_prompt_that_starts_during_abort() {
+        use crate::chat::runtime::history_test::HistoryHarness;
+
+        for acknowledged in [false, true] {
+            let (mut adapter, _, prompt) = managed_test_prompt();
+            let mut live = HistoryHarness::default();
+            let request = prompt.writes[0]["id"].clone();
+            live.apply_step(prompt);
+            let ack = json!({"type":"response","command":"prompt", "id":request,"success":true});
+            if acknowledged {
+                live.apply_step(adapter.receive(ack.clone()).unwrap());
+            }
+            assert!(live.busy);
+            assert_eq!(live.turn_generation, 0);
+            assert!(!live.parent_turn_active);
+            let observed = live
+                .stop_target
+                .expect("submitted prompt has a Stop target");
+
+            let abort = adapter.interrupt_by_reader().unwrap();
+            let second_stop = adapter.interrupt_by_reader().unwrap();
+            live.apply_step(adapter.receive(json!({"type":"agent_start"})).unwrap());
+            assert_eq!(live.stop_target, Some(observed));
+            if !acknowledged {
+                live.apply_step(adapter.receive(ack).unwrap());
+            }
+            live.apply_step(
+                adapter
+                    .receive(json!({"type":"agent_end","isTerminal":false}))
+                    .unwrap(),
+            );
+            let acknowledged = adapter.receive(abort_reply(&abort.writes[0])).unwrap();
+            live.apply_step(
+                adapter
+                    .receive(json!({"type":"response","command":"abort",
+                        "id":second_stop.writes[0]["id"],"success":false,"error":"Already stopped"
+                    }))
+                    .unwrap(),
+            );
+            live.apply_step(
+                adapter
+                    .receive(state_reply(&acknowledged.writes[0], "original"))
+                    .unwrap(),
+            );
+            assert_eq!(live.turn_generation, 1);
+            assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
+            assert!(live.unknown_turn_stopped_by_reader);
+            assert_ne!(live.stop_target, Some(observed));
+        }
+    }
+
+    #[test]
+    fn a_refused_reader_stop_does_not_reclassify_the_omp_tool_use_ending() {
         use crate::chat::runtime::history_test::HistoryHarness;
 
         let (mut adapter, _, prompt) = managed_test_prompt();
@@ -9805,29 +9933,39 @@ mod tests {
         live.apply_step(
             adapter
                 .receive(json!({"type":"response","command":"prompt",
-                    "id":request,"success":true}))
+            "id":request,"success":true}))
                 .unwrap(),
         );
-        assert!(live.busy);
-        assert_eq!(live.turn_generation, 0);
-        assert!(!live.parent_turn_active);
 
-        let abort = adapter.interrupt_by_reader().unwrap();
+        let stop = adapter.interrupt_by_reader().unwrap();
+        let abort = &stop.writes[0];
         live.apply_step(adapter.receive(json!({"type":"agent_start"})).unwrap());
         live.apply_step(
             adapter
-                .receive(json!({"type":"agent_end","isTerminal":false}))
+                .receive(json!({"type":"response","command":"abort",
+            "id":abort["id"],"success":false,"error":"Abort rejected"}))
                 .unwrap(),
         );
-        let acknowledged = adapter.receive(abort_reply(&abort.writes[0])).unwrap();
         live.apply_step(
             adapter
-                .receive(state_reply(&acknowledged.writes[0], "original"))
+                .receive(json!({"type":"message_end","message":{
+                    "role":"assistant","timestamp":1,"stopReason":"toolUse","content":[]
+                }}))
                 .unwrap(),
         );
-        assert_eq!(live.turn_generation, 1);
+        let ended = adapter
+            .receive(json!({"type":"agent_end","isTerminal":true}))
+            .unwrap();
+        let probe = ended
+            .writes
+            .iter()
+            .find(|frame| frame["type"] == "get_state")
+            .unwrap()
+            .clone();
+        live.apply_step(ended);
+        live.apply_step(adapter.receive(state_reply(&probe, "original")).unwrap());
         assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
-        assert!(live.unknown_turn_stopped_by_reader);
+        assert!(!live.unknown_turn_stopped_by_reader);
     }
 
     #[test]
@@ -9846,7 +9984,7 @@ mod tests {
             .unwrap();
         let started = adapter.receive(json!({"type":"agent_start"})).unwrap();
         assert!(started.events.contains(&Event::TurnStarted));
-        assert!(!started.events.contains(&Event::ReaderStopRequested));
+        assert!(adapter.parent_abort.is_none());
     }
 
     #[test]
@@ -9874,8 +10012,7 @@ mod tests {
             old.receive(json!({"type":"message_end","message":reply}))
                 .unwrap(),
         );
-        live.apply(vec![Event::ReaderStopRequested]);
-        live.apply_step(stop_legacy_pause(&mut old));
+        live.apply_step(stop_legacy_pause_as(&mut old, true));
         assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
         assert!(live.unknown_turn_stopped_by_reader);
         old.receive(json!({"type":"message_start","message":{

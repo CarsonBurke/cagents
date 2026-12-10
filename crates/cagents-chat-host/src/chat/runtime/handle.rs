@@ -432,6 +432,17 @@ impl Handle {
             Owner::Remote(remote) => remote.submit(None, command),
         }
     }
+    /// Checks before the daemon takes ownership for a reader Stop. The actor
+    /// checks again when admitting the command and before writing it.
+    pub fn matches_stop_target(&self, target: uuid::Uuid) -> Result<bool, String> {
+        match &self.0 {
+            Owner::Local(local) => Ok(super::matches_stop_target(&local.0.state, target)),
+            Owner::Remote(remote) => {
+                remote.call("matches_stop_target", serde_json::json!([target]))
+            }
+        }
+    }
+
     /// Delivers work through the daemon's ledger, which outlives this owner.
     /// The callback starts only on a fresh attempt and reports whether the
     /// work was accepted or may already have reached the provider.

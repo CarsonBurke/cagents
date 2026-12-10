@@ -6082,6 +6082,13 @@ fn defer_interactive_claim(
             record.session.launch.provider,
         )
     };
+    if let crate::chat::Command::InterruptObserved { target } = command {
+        match handle.matches_stop_target(*target) {
+            Ok(true) => {}
+            Ok(false) => return true,
+            Err(_) => return false,
+        }
+    }
     if !super::agent_execution::claims_deferred_interaction(host, &handle, provider, command) {
         return true;
     }

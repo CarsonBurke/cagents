@@ -2431,10 +2431,10 @@ fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
     // Stop during idle compaction cannot relabel the preceding turn.
     apply_event(&mut state, &mut indices, status(true, "Compacting"));
     assert_eq!(state.detail, "Compacting");
-    apply_event(&mut state, &mut indices, Event::ReaderStopRequested);
+    apply_event(&mut state, &mut indices, Event::ReaderStopAccepted);
     apply_event(&mut state, &mut indices, status(false, "Ready"));
     assert_eq!(state.detail, crate::chat::TURN_OUTCOME_UNKNOWN);
-    assert!(!state.reader_stop_requested);
+    assert!(!state.reader_stop_accepted);
     assert!(!state.unknown_turn_stopped_by_reader);
 
     // The next turn starts afresh, back in the provider's own words.
@@ -2503,11 +2503,11 @@ fn a_settled_turn_without_an_outcome_says_so_until_the_next_turn() {
 }
 
 #[test]
-fn a_reader_stop_is_dispatched_against_the_actors_active_turn() {
+fn a_delayed_reader_stop_cannot_interrupt_the_actors_next_turn() {
     use crate::notifications::Kind;
 
-    struct UnknownAfterStop;
-    impl Adapter for UnknownAfterStop {
+    struct NextTurn;
+    impl Adapter for NextTurn {
         fn initialize(&mut self) -> Result<Step, String> {
             Ok(Step {
                 events: vec![
@@ -2523,9 +2523,16 @@ fn a_reader_stop_is_dispatched_against_the_actors_active_turn() {
         }
 
         fn command(&mut self, command: Command) -> Result<Step, String> {
-            assert_eq!(command, Command::Interrupt);
-            Ok(Step {
-                events: vec![
+            let events = match command {
+                Command::Refresh => vec![
+                    Event::TurnFinished {
+                        key: None,
+                        outcome: Kind::Succeeded,
+                    },
+                    Event::TurnStarted,
+                ],
+                Command::Interrupt => vec![
+                    Event::ReaderStopAccepted,
                     Event::TurnFinished {
                         key: None,
                         outcome: Kind::Interrupted,
@@ -2535,6 +2542,10 @@ fn a_reader_stop_is_dispatched_against_the_actors_active_turn() {
                         detail: "Ready".into(),
                     },
                 ],
+                unexpected => panic!("Unexpected command: {unexpected:?}"),
+            };
+            Ok(Step {
+                events,
                 ..Step::default()
             })
         }
@@ -2557,12 +2568,31 @@ fn a_reader_stop_is_dispatched_against_the_actors_active_turn() {
         working_directory: directory.path().into(),
         environment: BTreeMap::new(),
     };
-    let mut adapter = Box::new(UnknownAfterStop);
+    let mut adapter = Box::new(NextTurn);
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
-    until(&handle, |snapshot| snapshot.busy);
-    handle.command(Command::Interrupt).unwrap();
+    let first = until(&handle, |snapshot| snapshot.busy);
+    handle.command(Command::Refresh).unwrap();
+    let next = until(&handle, |snapshot| {
+        snapshot.turn_generation == first.turn_generation + 1
+    });
+
+    handle
+        .command(Command::InterruptObserved {
+            target: first.stop_target.unwrap(),
+        })
+        .unwrap();
+    let after_stale = handle.snapshot(None).unwrap();
+    assert!(after_stale.busy);
+    assert!(!after_stale.unknown_turn_stopped_by_reader);
+    assert_eq!(after_stale.stop_target, next.stop_target);
+
+    handle
+        .command(Command::InterruptObserved {
+            target: next.stop_target.unwrap(),
+        })
+        .unwrap();
     let stopped = until(&handle, |snapshot| {
         snapshot.detail == crate::chat::TURN_OUTCOME_UNKNOWN
     });

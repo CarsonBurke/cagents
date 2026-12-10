@@ -1085,6 +1085,7 @@ impl LocalHandle {
             .and_then(|scope| login_probe::Probe::new(&spec, scope, &wake).ok());
         let (commands, incoming) = crossbeam_channel::bounded(64);
         let state = Arc::new(Mutex::new(Snapshot {
+            stop_target: Some(uuid::Uuid::new_v4()),
             session_id,
             ..Snapshot::default()
         }));
@@ -3702,6 +3703,12 @@ struct QueuedWrite {
     /// See [`Adapter::expendable_write`].
     expendable: bool,
     queued_turn: Option<QueuedPromptWrite>,
+    scoped_stop: Option<QueuedStop>,
+}
+
+struct QueuedStop {
+    target: uuid::Uuid,
+    read_ready_output: bool,
 }
 
 struct QueuedPromptWrite {
@@ -4433,6 +4440,12 @@ impl Actor {
         self.output.clear();
         self.scanned = 0;
         self.pending.clear();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.stop_target_reserved = false;
+            rotate_stop_target(&mut state);
+            state.generation = state.generation.saturating_add(1);
+        }
         self.offset = 0;
         self.queued = 0;
         self.stderr.clear();
@@ -4819,6 +4832,7 @@ impl Actor {
                 (self.notify)(Update::Presentation);
             }
             self.publish_resident_metadata();
+            self.discard_stale_stop_writes();
             if idle_close_granted {
                 // Process the stop on the next pass without waiting for a wake.
                 continue;
@@ -4936,8 +4950,22 @@ impl Actor {
                 while self.wake.read(&mut buffer).is_ok_and(|n| n != 0) {}
             }
             self.report_command_stops();
+            // Before starting a scoped Stop, give ready output one read
+            // and drain buffered frames. Continuous output cannot keep
+            // deferring it once the parser catches up.
+            let defer_stop = self.offset == 0
+                && self
+                    .pending
+                    .front_mut()
+                    .and_then(|write| write.scoped_stop.as_mut())
+                    .is_some_and(|stop| {
+                        frames_ready
+                            || (fds[1].revents != 0
+                                && !std::mem::replace(&mut stop.read_ready_output, true))
+                    });
             if !provider_exited
                 && fds[3].revents != 0
+                && !defer_stop
                 && let Some(write) = self.pending.front()
             {
                 match stdin.write(&write.bytes[self.offset..]) {
@@ -5010,6 +5038,19 @@ impl Actor {
             metadata_changed |= fds[4..6].iter().any(|fd| fd.revents != 0);
         }
     }
+    fn discard_stale_stop_writes(&mut self) {
+        while self.offset == 0
+            && let Some(stop) = self
+                .pending
+                .front()
+                .and_then(|write| write.scoped_stop.as_ref())
+            && !self.matches_stop_target(stop.target)
+        {
+            self.queued -= self.pending.pop_front().unwrap().bytes.len();
+            self.write_started = (!self.pending.is_empty()).then(Instant::now);
+        }
+    }
+
     /// Forgets the queued writes the provider can no longer read and nobody
     /// waits on: see [`Adapter::expendable_write`].
     fn drop_expendable_writes(&mut self) {
@@ -5092,6 +5133,10 @@ impl Actor {
             return Err(guard.lasting);
         }
         Ok(())
+    }
+
+    fn matches_stop_target(&self, target: uuid::Uuid) -> bool {
+        matches_stop_target(&self.state, target)
     }
 
     /// Returns whether this batch granted an idle close.
@@ -5187,13 +5232,23 @@ impl Actor {
             );
             let scoped_interrupt = matches!(command, ActorCommand::InterruptTurn { .. });
             let reader_interrupt = matches!(
-                command,
-                ActorCommand::Provider {
-                    run: None,
-                    command: Command::Interrupt,
-                    ..
-                }
+                &command,
+                ActorCommand::Provider { run: None, command, .. } if command.is_interrupt()
             );
+            let stop_target = match &command {
+                ActorCommand::Provider {
+                    run,
+                    command: Command::InterruptObserved { target },
+                    ..
+                } => {
+                    if run.is_some() || !self.matches_stop_target(*target) {
+                        let _ = reply.send(Ok(()));
+                        continue;
+                    }
+                    Some(*target)
+                }
+                _ => None,
+            };
             let interrupted_run = match &command {
                 ActorCommand::Interrupt { run, .. } => *run,
                 _ => None,
@@ -5596,16 +5651,7 @@ impl Actor {
                 }
             };
             match prepared {
-                Ok(mut step) => {
-                    if reader_interrupt
-                        && self
-                            .state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .parent_turn_active
-                    {
-                        step.events.insert(0, Event::ReaderStopRequested);
-                    }
+                Ok(step) => {
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
@@ -5634,7 +5680,16 @@ impl Actor {
                     if let Some(request) = tracked_compaction {
                         self.tracked_compaction = Some(request);
                     }
+                    let before = self.pending.len();
                     let result = self.step(step);
+                    if let Some(target) = stop_target {
+                        for write in self.pending.iter_mut().skip(before) {
+                            write.scoped_stop = Some(QueuedStop {
+                                target,
+                                read_ready_output: false,
+                            });
+                        }
+                    }
                     // The note says who answered only once the answer went.
                     if result.is_ok()
                         && let Some(note) = review_note.take()
@@ -6262,6 +6317,7 @@ impl Actor {
                 bytes,
                 expendable,
                 queued_turn: None,
+                scoped_stop: None,
             });
             if self.write_started.is_none() {
                 self.write_started = Some(Instant::now());
@@ -6790,10 +6846,14 @@ impl Actor {
             let starting = matches!(event, Event::TurnStarted | Event::TurnAdopted);
             if !starting {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.parent_turn_active = false;
-                if let Event::TurnFinished { outcome, .. } = &event
-                    && record_turn_outcome(&mut state, *outcome)
-                {
+                let ended = settle_parent_turn(&mut state);
+                let outcome_changed = match &event {
+                    Event::TurnFinished { outcome, .. } => {
+                        record_turn_outcome(&mut state, *outcome)
+                    }
+                    _ => false,
+                };
+                if ended || outcome_changed {
                     // An outcome after the conversation came to rest changes
                     // what it says without any other event to publish it.
                     state.generation = state.generation.saturating_add(1);
@@ -7244,12 +7304,32 @@ pub(crate) fn project_events_for_test(state: &mut Snapshot, events: Vec<Event>) 
     }
 }
 
+fn matches_stop_target(state: &Mutex<Snapshot>, target: uuid::Uuid) -> bool {
+    let state = state.lock().unwrap_or_else(|p| p.into_inner());
+    !state.exited && state.stop_target == Some(target)
+}
+
+fn rotate_stop_target(state: &mut Snapshot) {
+    state.stop_target = Some(uuid::Uuid::new_v4());
+}
+
+fn settle_parent_turn(state: &mut Snapshot) -> bool {
+    let active = std::mem::take(&mut state.parent_turn_active);
+    if active {
+        rotate_stop_target(state);
+    }
+    active
+}
+
 fn begin_turn_outcome(state: &mut Snapshot) {
+    if !std::mem::take(&mut state.stop_target_reserved) {
+        rotate_stop_target(state);
+    }
     state.parent_turn_active = true;
     state.finished_at = None;
     state.turn_outcome = None;
     state.turn_awaits_outcome = true;
-    state.reader_stop_requested = false;
+    state.reader_stop_accepted = false;
     state.unknown_turn_stopped_by_reader = false;
     say_turn_outcome(state);
 }
@@ -7263,7 +7343,7 @@ fn record_turn_outcome(state: &mut Snapshot, outcome: crate::notifications::Kind
         return false;
     }
     state.turn_outcome = Some(outcome);
-    state.unknown_turn_stopped_by_reader = std::mem::take(&mut state.reader_stop_requested)
+    state.unknown_turn_stopped_by_reader = std::mem::take(&mut state.reader_stop_accepted)
         && outcome == crate::notifications::Kind::Interrupted;
     say_turn_outcome(state)
 }
@@ -7352,16 +7432,22 @@ fn apply_projected_event(
         Event::TurnAdopted => {
             begin_turn_outcome(state);
         }
+        Event::TurnStopReservation(reserved) => {
+            if state.stop_target_reserved != reserved {
+                state.stop_target_reserved = reserved;
+                rotate_stop_target(state);
+            }
+        }
         Event::TurnSettled => {
-            state.parent_turn_active = false;
+            settle_parent_turn(state);
         }
         Event::TurnFinished { outcome, .. } => {
-            state.parent_turn_active = false;
+            settle_parent_turn(state);
             record_turn_outcome(state, outcome);
         }
-        Event::ReaderStopRequested => {
+        Event::ReaderStopAccepted => {
             if state.parent_turn_active {
-                state.reader_stop_requested = true;
+                state.reader_stop_accepted = true;
             }
         }
         Event::UnknownTurnRestored(outcome) => {
@@ -7407,10 +7493,12 @@ fn apply_projected_event(
         Event::Forked(id) => state.forked = Some(id),
         Event::Reset { reason } => {
             state.parent_turn_active = false;
+            state.stop_target_reserved = false;
+            rotate_stop_target(state);
             state.finished_at = None;
             state.turn_outcome = None;
             state.turn_awaits_outcome = false;
-            state.reader_stop_requested = false;
+            state.reader_stop_accepted = false;
             state.unknown_turn_stopped_by_reader = false;
             state.provider_detail = Some(reason.clone());
             state.prompt_suggestion = None;
@@ -7812,6 +7900,13 @@ fn apply_projected_event(
         Event::BackgroundTasks(live) => state.background_tasks = live,
         Event::Schedule(schedule) => state.schedule = schedule,
         Event::Status { busy, detail } => {
+            if state.busy != busy
+                && !state.parent_turn_active
+                && (!busy || !state.stop_target_reserved)
+            {
+                state.stop_target_reserved = false;
+                rotate_stop_target(state);
+            }
             if busy {
                 state.prompt_suggestion = None;
             }

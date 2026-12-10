@@ -804,8 +804,8 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
-    /// A Stop requested through the chat surface. An adapter holding the
-    /// stop for a not-yet-started turn can attribute it when that turn starts.
+    /// A Stop requested through the chat surface. Adapters report reader
+    /// attribution only for an exact Stop they can confirm.
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         self.command(Command::Interrupt)
     }

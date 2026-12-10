@@ -12977,7 +12977,7 @@ fn busy_composer_escape_dismisses_actions_before_interrupting() {
             assert!(
                 messages.iter().any(|message| matches!(
                     message,
-                    Message::ChatUi(Action::Interrupt(actual)) if *actual == target
+                    Message::ChatUi(Action::Interrupt(actual, _)) if *actual == target
                 )),
                 "the focused busy composer otherwise handles Escape as interruption"
             );
@@ -15441,12 +15441,13 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
             .find(|(label, _)| label.starts_with("Cancel active turn") || label == "Stopping…")
     };
     assert_eq!(stop(&app), Some(("Cancel active turn".into(), false)));
-    drop(app.handle_chat_ui(Action::Interrupt(target)));
-    assert!(chat_runtime(&app, target.card).commands.stopping());
+    drop(app.handle_chat_ui(Action::Interrupt(target, None)));
+    let runtime = chat_runtime(&app, target.card);
+    assert!(runtime.commands.stopping(&runtime.snapshot));
     assert_eq!(stop(&app), Some(("Stopping…".into(), true)));
     // Escape, which still reaches the handler, says the same at the composer.
     let sent = chat_runtime(&app, target.card).commands.iter().count();
-    drop(app.handle_chat_ui(Action::Interrupt(target)));
+    drop(app.handle_chat_ui(Action::Interrupt(target, None)));
     let runtime = chat_runtime(&app, target.card);
     // No second stop is asked for.
     assert_eq!(runtime.commands.iter().count(), sent);
@@ -15461,9 +15462,9 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
     // Once that stop has gone, the note goes with it.
     drop(app.chat_runtime_mut(target).unwrap().commands.abandon());
     assert_eq!(chat_runtime(&app, target.card).composer_note(), None);
-    drop(app.handle_chat_ui(Action::Interrupt(target)));
+    drop(app.handle_chat_ui(Action::Interrupt(target, None)));
     let runtime = chat_runtime(&app, target.card);
-    assert!(runtime.commands.stopping());
+    assert!(runtime.commands.stopping(&runtime.snapshot));
     assert_eq!(
         runtime.composer_note(),
         None,
