@@ -3,6 +3,7 @@ package dev.cagents.mobile
 import dev.cagents.mobile.client.AgentAlert
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AlertKind
+import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.PostedAlert
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.Notice
@@ -12,6 +13,7 @@ import dev.cagents.mobile.protocol.RequestSummary
 import dev.cagents.mobile.protocol.Session
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AgentAlertsTest {
@@ -39,7 +41,7 @@ class AgentAlertsTest {
             listOf("asks" to AlertKind.NeedsYou, "broke" to AlertKind.Failed),
             alerts.map { it.session to it.kind },
         )
-        assertEquals("request/r1", alerts[0].key)
+        assertEquals(AgentAlerts.seenKey(sessions[0]), alerts[0].key)
         assertEquals("notice/n1", alerts[1].key)
         assertEquals("Bash: cargo test", alerts[0].entry.detail)
     }
@@ -64,29 +66,132 @@ class AgentAlertsTest {
         val alert = alertFor("s", "r1")
         val plan = AgentAlerts.plan(listOf(alert), posted = emptyList(), shown = emptySet())
         assertEquals(listOf(true), plan.post.map { it.alerting })
-        assertEquals(setOf("request/r1"), plan.shown)
+        assertEquals(setOf(alert.key), plan.shown)
     }
+
+    @Test
+    fun aWakePostsSeenAndUnseenRequestsButOnlyAlertsForTheUnseenOne() {
+        val seen = session("seen", Activity.Waiting, 3, approval("r1"))
+        val unseen = session("unseen", Activity.Waiting, 2, approval("r1"))
+        val sessions = listOf(seen, unseen)
+        val alerts = AgentAlerts.of(sessions, listOf(waiting("n1", "seen")))
+        val plan = AgentAlerts.plan(
+            alerts, posted = emptyList(), shown = emptySet(), seenInApp = setOfNotNull(AgentAlerts.seenKey(seen)),
+        )
+
+        assertEquals(mapOf("seen" to false, "unseen" to true), plan.post.associate { it.alert.session to it.alerting })
+    }
+
+    @Test
+    fun aNewRequestReplacingOneSeenInAttentionStillAlerts() {
+        val original = session("s", Activity.Waiting, 1, approval("r1"))
+        val notices = listOf(waiting("old-notice", "s"))
+        val card = AttentionInbox.of(listOf(original), notices).needsYou.single()
+        val seen = setOfNotNull(AgentAlerts.seenKey(card))
+        val replacement = original.copy(request = approval("r2"))
+
+        val same = AgentAlerts.plan(
+            AgentAlerts.of(listOf(original), emptyList()), posted = emptyList(), shown = emptySet(), seenInApp = seen,
+        )
+        val next = AgentAlerts.plan(
+            AgentAlerts.of(listOf(replacement), notices), posted = emptyList(), shown = emptySet(), seenInApp = seen,
+        )
+
+        assertEquals(listOf(false), same.post.map { it.alerting })
+        assertEquals(listOf(true), next.post.map { it.alerting })
+    }
+
+    @Test
+    fun aReplacementWithTheSameProviderIdAlertsAfterAQuietPost() {
+        val original = session("s", Activity.Waiting, 1, approval("r1"))
+        val seen = setOfNotNull(AgentAlerts.seenKey(original))
+        val first = AgentAlerts.plan(AgentAlerts.of(listOf(original), emptyList()), emptyList(), emptySet(), seen)
+        val posted = PostedAlert("s", first.post.single().alert.key)
+        val replacement = original.copy(request = approval("r1").copy(token = "new-token"))
+        val alerts = AgentAlerts.of(listOf(replacement), emptyList())
+
+        assertEquals(listOf(false), first.post.map { it.alerting })
+        assertEquals(listOf(true), AgentAlerts.plan(alerts, listOf(posted), first.shown, seen).post.map { it.alerting })
+        assertEquals(listOf(true), AgentAlerts.plan(alerts, emptyList(), first.shown, seen).post.map { it.alerting })
+    }
+
+    @Test
+    fun anUpgradeDoesNotAlertAgainForARequestAlreadyInTheShadeOrDismissed() {
+        val alert = alertFor("s", "r1")
+        val legacy = setOf("request/r1")
+        val posted = AgentAlerts.plan(listOf(alert), listOf(PostedAlert("s", "request/r1")), legacy)
+        val dismissed = AgentAlerts.plan(listOf(alert), emptyList(), legacy)
+
+        assertEquals(listOf(false), posted.post.map { it.alerting })
+        assertTrue(dismissed.post.isEmpty())
+        assertEquals(setOf(alert.key), dismissed.shown)
+        assertEquals(setOf(alert.key), AgentAlerts.retainShown(listOf(alert), legacy))
+    }
+
+    @Test
+    fun aSeenNoticeIsQuietAndItsReplacementAlerts() {
+        val sessions = listOf(session("s", Activity.Idle, 1))
+        val notices = listOf(failed("n1", "s"))
+        val card = AttentionInbox.of(sessions, notices).failed.single()
+        val seen = setOfNotNull(AgentAlerts.seenKey(card))
+
+        val same = AgentAlerts.plan(AgentAlerts.of(sessions, notices), emptyList(), emptySet(), seen)
+        val next = AgentAlerts.plan(AgentAlerts.of(sessions, listOf(failed("n2", "s"))), emptyList(), emptySet(), seen)
+
+        assertEquals(listOf(false), same.post.map { it.alerting })
+        assertEquals(listOf(true), next.post.map { it.alerting })
+    }
+
+    @Test
+    fun aNoticeCannotIdentifyAnUnnamedRequestWhenTheWatchesDisagree() {
+        val original = session("s", Activity.Waiting, 1, approval("r1"))
+        val notice = waiting("n1", "s")
+        val seenNotice = AttentionInbox.of(listOf(original.copy(request = null)), listOf(notice)).needsYou.single()
+        val unknown = original.copy(request = approval("r2").copy(id = null, token = null))
+        val card = AttentionInbox.of(listOf(unknown), listOf(notice)).needsYou.single()
+        val alerts = AgentAlerts.of(listOf(unknown), listOf(notice))
+        val seen = setOfNotNull(AgentAlerts.seenKey(seenNotice))
+
+        assertNull(AgentAlerts.seenKey(unknown))
+        assertNull(AgentAlerts.seenKey(card))
+        assertEquals(listOf(true), AgentAlerts.plan(alerts, emptyList(), emptySet(), seen).post.map { it.alerting })
+    }
+
+    @Test
+    fun aWaitingRowDoesNotSilenceAMessageFromTheSameSession() {
+        val session = session("s", Activity.Waiting, 1, approval("r1"))
+        val notice = Notice(id = "n1", kind = NoticeKind.MessageReceived, session = "s")
+        val seen = setOfNotNull(AgentAlerts.seenKey(session))
+        val plan = AgentAlerts.plan(AgentAlerts.of(listOf(session), listOf(notice)), emptyList(), emptySet(), seen)
+
+        assertEquals(listOf(true), plan.post.map { it.alerting })
+    }
+
+    private fun waiting(id: String, session: String) =
+        Notice(id = id, kind = NoticeKind.Waiting, session = session, request = RequestKind.Approval)
 
     @Test
     fun theSameRequestUpdatesQuietly() {
         val alert = alertFor("s", "r1")
-        val plan = AgentAlerts.plan(listOf(alert), listOf(PostedAlert("s", "request/r1")), setOf("request/r1"))
+        val plan = AgentAlerts.plan(listOf(alert), listOf(PostedAlert("s", alert.key)), setOf(alert.key))
         assertEquals(listOf(false), plan.post.map { it.alerting })
     }
 
     @Test
     fun aNewRequestInTheSameSessionAlertsAgain() {
+        val old = alertFor("s", "r1")
         val alert = alertFor("s", "r2")
-        val plan = AgentAlerts.plan(listOf(alert), listOf(PostedAlert("s", "request/r1")), setOf("request/r1"))
+        val plan = AgentAlerts.plan(listOf(alert), listOf(PostedAlert("s", old.key)), setOf(old.key))
         assertEquals(listOf(true), plan.post.map { it.alerting })
-        assertEquals(setOf("request/r2"), plan.shown)
+        assertEquals(setOf(alert.key), plan.shown)
     }
 
     @Test
     fun aSwipedAwayAlertStaysAwayUntilItsSessionAsksAgain() {
-        val swiped = AgentAlerts.plan(listOf(alertFor("s", "r1")), posted = emptyList(), shown = setOf("request/r1"))
+        val alert = alertFor("s", "r1")
+        val swiped = AgentAlerts.plan(listOf(alert), posted = emptyList(), shown = setOf(alert.key))
         assertTrue(swiped.post.isEmpty())
-        assertEquals(setOf("request/r1"), swiped.shown)
+        assertEquals(setOf(alert.key), swiped.shown)
 
         val asksAgain = AgentAlerts.plan(listOf(alertFor("s", "r2")), posted = emptyList(), shown = swiped.shown)
         assertEquals(listOf(true), asksAgain.post.map { it.alerting })

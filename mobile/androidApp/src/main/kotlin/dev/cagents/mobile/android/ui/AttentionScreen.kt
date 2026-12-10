@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
@@ -51,6 +53,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.Ask
 import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.protocol.Surface as SessionSurface
@@ -67,7 +70,8 @@ fun AttentionScreen(
     onOpen: (String) -> Unit,
     onSettings: () -> Unit,
 ) {
-    val inbox by vm.inbox.collectAsStateWithLifecycle()
+    val shown by vm.attention.collectAsStateWithLifecycle()
+    val inbox = shown.inbox
     val now = rememberNow()
     DestinationScaffold("Attention", vm, snackbar, onSettings) { remote, padding ->
         // Showing, the news in it is seen, and so is news that arrives while
@@ -86,19 +90,24 @@ fun AttentionScreen(
                 Modifier.padding(padding),
             )
         } else {
+            val list = rememberLazyListState()
             LazyColumn(
+                state = list,
                 contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
-                section("Needs you", inbox.needsYou, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = null)
-                section("Failed", inbox.failed, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = vm::clear)
-                section("Finished", inbox.finished, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = vm::clear)
+                section(list, shown.computerChanges, vm::alertSeen, "Needs you", inbox.needsYou, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = null)
+                section(list, shown.computerChanges, vm::alertSeen, "Failed", inbox.failed, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = vm::clear)
+                section(list, shown.computerChanges, vm::alertSeen, "Finished", inbox.finished, channels, selected, now, live = remote.live, onOpen, onClear = clearOne, onClearAll = vm::clear)
             }
         }
     }
 }
 
 private fun LazyListScope.section(
+    list: LazyListState,
+    changes: Int,
+    onSeen: (String, Int) -> Unit,
     title: String,
     entries: List<AttentionEntry>,
     channels: Map<String, String>,
@@ -141,6 +150,9 @@ private fun LazyListScope.section(
         }
     }
     items(entries, key = { it.key }, contentType = { "entry" }) { entry ->
+        if (entry.ask.needsAnswer || entry.ask == Ask.Failed) {
+            MarkAlertSeen(list, entry.key, AgentAlerts.seenKey(entry), changes, onSeen)
+        }
         AttentionCard(entry, channels, selected == entry.session?.id, now, live, onOpen, onClear)
     }
 }

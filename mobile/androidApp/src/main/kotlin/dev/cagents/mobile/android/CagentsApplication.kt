@@ -13,6 +13,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.cagents.mobile.android.data.DraftStore
 import dev.cagents.mobile.android.data.Drafts
+import dev.cagents.mobile.android.data.PreferencesSetStore
 import dev.cagents.mobile.android.data.SettingsStore
 import dev.cagents.mobile.android.lock.AppLock
 import dev.cagents.mobile.android.lock.StoredLockPreferences
@@ -81,6 +82,7 @@ class AppGraph(private val app: Application) {
     )
     /** Conversations the app's own notifications ask to open, on the paired computer. */
     val conversationLinks = ConversationLinks { settings.settings.value.computerId }
+    val attentionPrefs = PreferencesSetStore(app.getSharedPreferences("attention", Context.MODE_PRIVATE))
     val pushStore = PushStore(app)
     val agentNotifications = AgentNotifications(app, pushStore) { LockScreenContent.of(lock.enabled.value) }
     /** Notifications' registration with the push distributor and the computer. */

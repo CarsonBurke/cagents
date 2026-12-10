@@ -84,6 +84,16 @@ class CollapsedGroups(store: SetStore, computer: String, changes: Int) : Compute
  */
 class SeenNotices(store: SetStore, computer: String, changes: Int) : ComputerSet(store, "seen/", computer, changes)
 
+/** Requests and notices actually shown in the lists, for quiet notification posts. */
+class SeenAlerts(store: SetStore, computer: String, changes: Int) : ComputerSet(store, PREFIX, computer, changes) {
+    companion object {
+        private const val PREFIX = "seen-alerts/"
+
+        /** Read at post time, including when a wake starts a fresh app process. */
+        fun read(store: SetStore, computerId: String): Set<String> = store.read(PREFIX + computerId)
+    }
+}
+
 /**
  * The problems sessions still report that the person cleared from
  * Attention, for each computer, as

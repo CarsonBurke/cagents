@@ -66,9 +66,9 @@ class AgentNotifications(
      * its [sessions] and [notices], and takes down any other computer's.
      */
     @Synchronized
-    fun show(computer: String, sessions: List<Session>, notices: List<Notice>) {
+    fun show(computer: String, sessions: List<Session>, notices: List<Notice>, seenInApp: Set<String>) {
         val posted = posted(computer)
-        val plan = AgentAlerts.plan(AgentAlerts.of(sessions, notices), posted, store.shown)
+        val plan = AgentAlerts.plan(AgentAlerts.of(sessions, notices), posted, store.shown, seenInApp)
         var content = lockScreen()
         var quiet = false
         while (true) {
@@ -98,10 +98,10 @@ class AgentNotifications(
         val cancelled = if (posted.isEmpty() && shown.isEmpty()) {
             emptySet()
         } else {
-            val plan = AgentAlerts.plan(AgentAlerts.of(sessions, notices), posted, shown)
+            val alerts = AgentAlerts.of(sessions, notices)
+            val plan = AgentAlerts.plan(alerts, posted, shown)
             plan.cancel.forEach { cancelAgent(computer, it) }
-            // Only what showed stays shown; what the app showed instead may still alert later.
-            store.shown = shown intersect plan.shown
+            store.shown = AgentAlerts.retainShown(alerts, shown)
             plan.cancel.toSet()
         }
         reconcile(computer, posted.mapTo(HashSet()) { it.session } - cancelled, lockScreen())

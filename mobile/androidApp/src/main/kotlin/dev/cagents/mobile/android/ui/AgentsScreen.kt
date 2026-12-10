@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.CallSplit
@@ -49,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.cagents.mobile.android.data.CollapsedGroups
+import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.ChannelGroup
 import dev.cagents.mobile.client.ProjectGroup
 import dev.cagents.mobile.client.SessionEntry
@@ -71,85 +74,90 @@ fun AgentsScreen(
     onOpen: (String) -> Unit,
     onSettings: () -> Unit,
 ) {
-    val tree by vm.tree.collectAsStateWithLifecycle()
+    val agents by vm.agents.collectAsStateWithLifecycle()
     val collapsed by vm.collapsed.collectAsStateWithLifecycle()
     val now = rememberNow()
     val settings by vm.settings.collectAsStateWithLifecycle()
     // Projects whose empty channels are listed; folded by default.
     var emptyShown by rememberSaveable { mutableStateOf(emptySet<String>()) }
     DestinationScaffold("Agents", vm, snackbar, onSettings) { link, padding ->
-        val agents = tree
+        val shown = agents
         when {
-            agents == null -> Unit
-            agents.isEmpty -> EmptyState(
+            shown == null -> Unit
+            shown.tree.isEmpty -> EmptyState(
                 Icons.Outlined.SmartToy,
                 "No agents yet",
                 "Agents you start in cagents on the computer appear here, under their projects and channels.",
                 Modifier.padding(padding),
             )
-            else -> LazyColumn(
-                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                if (!link.sidebar) {
-                    item(key = "update", contentType = "notice") {
-                        Notice(
-                            "Channels and worktrees show here once cagents on " +
-                                "${computerName(settings.name, link.host, settings.host).ifBlank { "the computer" }} is updated. " +
-                                "Until then agents are listed by project.",
-                        )
-                    }
-                }
-                agents.projects.forEach { project ->
-                    val projectKey = CollapsedGroups.projectKey(project.id)
-                    val open = projectKey !in collapsed
-                    projectHeader(project, open, onToggle = { vm.toggleCollapsed(projectKey) })
-                    if (open) {
-                        // Channels with agents keep the desktop's order; empty
-                        // ones fold into one row after them, so that the agents
-                        // aren't pushed below the fold.
-                        val (busy, empty) = project.channels.partition { it.entries.isNotEmpty() }
-                        busy.forEach { channel ->
-                            val channelKey = CollapsedGroups.channelKey(channel.id)
-                            val channelOpen = channelKey !in collapsed
-                            channelHeader(project, channel, channelOpen, onToggle = { vm.toggleCollapsed(channelKey) })
-                            if (channelOpen) sessionRows("${project.id}/${channel.id}", channel.entries, channel.worktree, selected, now, onOpen)
+            else -> {
+                val tree = shown.tree
+                val list = rememberLazyListState()
+                LazyColumn(
+                    state = list,
+                    contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    if (!link.sidebar) {
+                        item(key = "update", contentType = "notice") {
+                            Notice(
+                                "Channels and worktrees show here once cagents on " +
+                                    "${computerName(settings.name, link.host, settings.host).ifBlank { "the computer" }} is updated. " +
+                                    "Until then agents are listed by project.",
+                            )
                         }
-                        if (empty.isNotEmpty()) {
-                            val showEmpty = project.id in emptyShown
-                            item(key = "empty/${project.id}", contentType = "channel") {
-                                GroupHeader(
-                                    icon = Icons.Outlined.Forum,
-                                    title = if (empty.size == 1) "1 channel without agents" else "${empty.size} channels without agents",
-                                    open = showEmpty,
-                                    summary = null,
-                                    tally = null,
-                                    onToggle = { emptyShown = if (showEmpty) emptyShown - project.id else emptyShown + project.id },
-                                    level = 1,
-                                    quiet = true,
-                                )
+                    }
+                    tree.projects.forEach { project ->
+                        val projectKey = CollapsedGroups.projectKey(project.id)
+                        val open = projectKey !in collapsed
+                        projectHeader(project, open, onToggle = { vm.toggleCollapsed(projectKey) })
+                        if (open) {
+                            // Channels with agents keep the desktop's order; empty
+                            // ones fold into one row after them, so that the agents
+                            // aren't pushed below the fold.
+                            val (busy, empty) = project.channels.partition { it.entries.isNotEmpty() }
+                            busy.forEach { channel ->
+                                val channelKey = CollapsedGroups.channelKey(channel.id)
+                                val channelOpen = channelKey !in collapsed
+                                channelHeader(project, channel, channelOpen, onToggle = { vm.toggleCollapsed(channelKey) })
+                                if (channelOpen) sessionRows("${project.id}/${channel.id}", channel.entries, channel.worktree, selected, now, onOpen, list, shown.computerChanges, vm::alertSeen)
                             }
-                            if (showEmpty) empty.forEach { channel -> channelHeader(project, channel, open = false, onToggle = {}) }
-                        }
-                        if (project.loose.isNotEmpty()) {
-                            subheader("loose/${project.id}", if (project.channels.isEmpty()) null else "Not in a channel")
-                            sessionRows("${project.id}/loose", project.loose, null, selected, now, onOpen)
+                            if (empty.isNotEmpty()) {
+                                val showEmpty = project.id in emptyShown
+                                item(key = "empty/${project.id}", contentType = "channel") {
+                                    GroupHeader(
+                                        icon = Icons.Outlined.Forum,
+                                        title = if (empty.size == 1) "1 channel without agents" else "${empty.size} channels without agents",
+                                        open = showEmpty,
+                                        summary = null,
+                                        tally = null,
+                                        onToggle = { emptyShown = if (showEmpty) emptyShown - project.id else emptyShown + project.id },
+                                        level = 1,
+                                        quiet = true,
+                                    )
+                                }
+                                if (showEmpty) empty.forEach { channel -> channelHeader(project, channel, open = false, onToggle = {}) }
+                            }
+                            if (project.loose.isNotEmpty()) {
+                                subheader("loose/${project.id}", if (project.channels.isEmpty()) null else "Not in a channel")
+                                sessionRows("${project.id}/loose", project.loose, null, selected, now, onOpen, list, shown.computerChanges, vm::alertSeen)
+                            }
                         }
                     }
-                }
-                if (agents.elsewhere.isNotEmpty()) {
-                    item(key = "elsewhere", contentType = "project") {
-                        GroupHeader(
-                            icon = Icons.Outlined.Folder,
-                            title = "Outside projects",
-                            open = null,
-                            summary = null,
-                            tally = null,
-                            onToggle = null,
-                            level = 0,
-                        )
+                    if (tree.elsewhere.isNotEmpty()) {
+                        item(key = "elsewhere", contentType = "project") {
+                            GroupHeader(
+                                icon = Icons.Outlined.Folder,
+                                title = "Outside projects",
+                                open = null,
+                                summary = null,
+                                tally = null,
+                                onToggle = null,
+                                level = 0,
+                            )
+                        }
+                        sessionRows("elsewhere", tree.elsewhere, null, selected, now, onOpen, list, shown.computerChanges, vm::alertSeen)
                     }
-                    sessionRows("elsewhere", agents.elsewhere, null, selected, now, onOpen)
                 }
             }
         }
@@ -331,13 +339,21 @@ private fun LazyListScope.sessionRows(
     selected: String?,
     now: Long,
     onOpen: (String) -> Unit,
+    list: LazyListState,
+    changes: Int,
+    onSeen: (String, Int) -> Unit,
 ) {
     entries.forEach { entry ->
-        item(key = "session/$group/${entry.session.id}", contentType = "session") {
-            SessionRow(entry.session, groupWorktree, selected == entry.session.id, now, onOpen)
+        val session = entry.session
+        val sessionKey = "session/$group/${session.id}"
+        item(key = sessionKey, contentType = "session") {
+            MarkAlertSeen(list, sessionKey, AgentAlerts.seenKey(session), changes, onSeen)
+            SessionRow(session, groupWorktree, selected == session.id, now, onOpen)
         }
         entry.agents.forEach { agent ->
-            item(key = "agent/$group/${entry.session.id}/${agent.id}", contentType = "agent") {
+            val agentKey = "agent/$group/${session.id}/${agent.id}"
+            item(key = agentKey, contentType = "agent") {
+                MarkAlertSeen(list, agentKey, AgentAlerts.seenKey(agent), changes, onSeen)
                 SessionRow(agent, groupWorktree, selected == agent.id, now, onOpen, nested = true)
             }
         }
