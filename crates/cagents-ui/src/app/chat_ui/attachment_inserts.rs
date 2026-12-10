@@ -917,7 +917,7 @@ impl Runtime {
         }
     }
 
-    fn keep_draft_after_attachment_failure(&mut self, note: &'static str) -> bool {
+    fn keep_draft_after_attachment_failure(&mut self, note: impl Into<String>) -> bool {
         let admission = &mut self.attachment_inserts.admission;
         if !admission.has_pending_send() {
             return false;
@@ -1123,9 +1123,14 @@ impl Cagents {
                 (Vec::new(), Some(error))
             }
         };
-        let note = drop_note(insertion, images_refused, None);
-        if let Some(note) = note {
-            runtime.note_inserting_attempt(note, id);
+        if let Some(note) = drop_note(insertion, images_refused, None) {
+            if images_refused
+                && runtime.keep_draft_after_attachment_failure(format!("{note} {SEND_AGAIN}"))
+            {
+                runtime.drop_attempt_note();
+            } else {
+                runtime.note_inserting_attempt(note, id);
+            }
         }
         let ready = runtime.settle_attachment_insert(
             receipt,
@@ -1303,6 +1308,7 @@ impl Cagents {
         mut job: Work<draft_input::Files>,
         paths: Vec<PathBuf>,
         provider: Provider,
+        images_refused: bool,
     ) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(job.target()) else {
             return Task::none();
@@ -1353,7 +1359,7 @@ impl Cagents {
                 },
             )
             .await;
-            Message::ChatUi(Action::AttachmentsPrepared(job, result))
+            Message::ChatUi(Action::AttachmentsPrepared(job, images_refused, result))
         })
     }
 
@@ -1656,7 +1662,7 @@ impl Cagents {
                     runtime.attachment_inserts.report(id, received, total);
                 }
             }
-            Action::AttachmentsPrepared(job, result) => {
+            Action::AttachmentsPrepared(job, images_refused, result) => {
                 let target = job.target();
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -1679,6 +1685,17 @@ impl Cagents {
                             );
                             None
                         } else {
+                            if images_refused
+                                && runtime
+                                    .attachment_inserts
+                                    .admission
+                                    .staging_contains(receipt.id())
+                                && runtime.keep_draft_after_attachment_failure(format!(
+                                    "{CHOSEN_WITHOUT_IMAGES} {SEND_AGAIN}"
+                                ))
+                            {
+                                runtime.drop_attempt_note();
+                            }
                             runtime.settle_attachment_insert(
                                 receipt,
                                 "",
@@ -1801,7 +1818,10 @@ impl Cagents {
                                     files.input.id(),
                                 );
                             }
-                            (self.stage_chat_attachments(files, paths, provider), None)
+                            (
+                                self.stage_chat_attachments(files, paths, provider, images_refused),
+                                None,
+                            )
                         }
                     }
                     (draft_input::Choice::Cancelled, Err(error)) => (
@@ -1976,17 +1996,102 @@ mod tests {
         assert_ne!(runtime.composer_note(), Some(ATTACHMENT_WORKERS_BUSY));
     }
 
-    async fn drop_answer(task: Task<Message>) -> Message {
+    async fn file_answer(task: Task<Message>) -> Message {
         let mut output = iced::runtime::task::into_stream(task).unwrap();
         while let Some(event) = output.next().await {
             if let iced::runtime::Action::Output(cosmic::Action::App(
-                message @ Message::ChatUi(Action::DropPrepared(..)),
+                message @ Message::ChatUi(
+                    Action::DropPrepared(..) | Action::AttachmentsPrepared(..),
+                ),
             )) = event
             {
                 return message;
             }
         }
-        panic!("the drop worker did not answer");
+        panic!("the file worker did not answer");
+    }
+
+    fn refused_image_keeps_mixed_file_input_for_an_explicit_send(use_chooser: bool) {
+        let _admission = attachment_draft::test_admission();
+        let (mut app, card, target) = super::super::tests::image_refusing_app();
+        let directory = tempfile::tempdir().unwrap();
+        let image = directory.path().join("chart.png");
+        let notes = directory.path().join("notes.txt");
+        std::fs::write(&notes, "Meeting notes").unwrap();
+        write(&mut app, card, "Read these notes ");
+
+        let (task, expected_text) = if use_chooser {
+            let chooser = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_choice()
+                .unwrap();
+            (
+                app.update(Message::ChatUi(Action::Attached(
+                    chooser,
+                    Ok(Some(vec![image, notes.clone()])),
+                ))),
+                "Read these notes ".to_owned(),
+            )
+        } else {
+            let paths = format!(
+                "{}\n{}\n",
+                Url::from_file_path(&image).unwrap(),
+                Url::from_file_path(&notes).unwrap(),
+            );
+            (
+                app.update(Message::ChatUi(Action::Dropped(
+                    target,
+                    file_drop::Payload::new("text/uri-list".into(), paths.into_bytes()),
+                ))),
+                format!("Read these notes {} ", image.display()),
+            )
+        };
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle());
+
+        let receipt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(file_answer(task));
+        drop(app.update(receipt));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.attachment_inserts.count(), 0);
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+        assert!(runtime.commands.is_idle(), "the deferred Send ran");
+        assert_eq!(runtime.composer.text(), expected_text);
+        let expected_files = [Attachment::file(&notes)];
+        assert_eq!(runtime.attachments, expected_files);
+        let note = runtime
+            .composer_note()
+            .expect("the stopped Send is explained");
+        assert!(
+            note.contains("this provider does not accept images")
+                || note.contains(PROVIDER_REFUSES_IMAGES)
+        );
+        assert!(note.ends_with(SEND_AGAIN));
+
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let pending = chat_runtime(&app, card)
+            .commands
+            .in_flight()
+            .expect("an explicit retry sends the kept draft");
+        let prompt = &pending.outgoing.as_ref().unwrap().prompt;
+        assert_eq!(prompt.text(), expected_text.trim_end());
+        assert_eq!(prompt.attachments, expected_files);
+    }
+
+    #[test]
+    fn refused_image_in_mixed_chooser_selection_cancels_deferred_send() {
+        refused_image_keeps_mixed_file_input_for_an_explicit_send(true);
+    }
+
+    #[test]
+    fn refused_image_in_mixed_drop_cancels_deferred_send() {
+        refused_image_keeps_mixed_file_input_for_an_explicit_send(false);
     }
 
     #[tokio::test]
@@ -2133,7 +2238,7 @@ mod tests {
                     },
                 )
                 .await;
-                Message::ChatUi(Action::AttachmentsPrepared(job, result))
+                Message::ChatUi(Action::AttachmentsPrepared(job, false, result))
             });
             let executor = tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -2403,7 +2508,7 @@ mod tests {
                 .enable_time()
                 .build()
                 .unwrap()
-                .block_on(drop_answer(task));
+                .block_on(file_answer(task));
             drop(app.update(message));
             let runtime = chat_runtime(&app, card);
             assert_eq!(
@@ -2459,7 +2564,7 @@ mod tests {
             .build()
             .unwrap()
             .block_on(async {
-                let completion = drop_answer(task);
+                let completion = file_answer(task);
                 tokio::pin!(completion);
                 tokio::select! {
                     biased;
@@ -2592,7 +2697,7 @@ mod tests {
             assert_eq!(chat_runtime(&app, card).attachment_inserts.count(), 1);
 
             executor.block_on(async {
-                let prepared = drop_answer(task);
+                let prepared = file_answer(task);
                 tokio::pin!(prepared);
                 tokio::select! {
                     result = tokio::time::timeout(Duration::from_secs(5), metadata_entered) => {
@@ -2678,8 +2783,8 @@ mod tests {
             .unwrap()
             .block_on(async {
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    let first = drop_answer(first);
-                    let second = drop_answer(second);
+                    let first = file_answer(first);
+                    let second = file_answer(second);
                     tokio::pin!(first, second);
                     tokio::select! {
                         _ = async { first_started.await.unwrap(); second_started.await.unwrap(); } => {}
@@ -2706,7 +2811,7 @@ mod tests {
                         |_, _| panic!("a third file check exceeded the worker limit"),
                     );
                     drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-                    drop(app.update(drop_answer(next).await));
+                    drop(app.update(file_answer(next).await));
                     assert_eq!(
                         chat_runtime(&app, card).composer_note(),
                         Some("Earlier file checks are still running. Inserted the dropped paths as text. Send it again when ready.")

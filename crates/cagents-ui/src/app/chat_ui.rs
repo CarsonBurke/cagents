@@ -633,12 +633,14 @@ pub enum Action {
         attachment_inserts::Work<draft_input::Image>,
         Result<Attachment, clipboard_image::StagingError>,
     ),
+    /// Chosen files staged, with whether the provider refused any images.
     AttachmentsPrepared(
         attachment_inserts::Work<draft_input::Files>,
+        bool,
         Result<Vec<Attachment>, clipboard_image::StagingError>,
     ),
-    /// Dropped files staged, with the text the rest of the drop inserts and
-    /// whether that text holds images the provider refused.
+    /// Dropped files staged, with the text to insert and whether the
+    /// provider refused any images.
     DropPrepared(
         attachment_inserts::Work<draft_input::Files>,
         Provider,

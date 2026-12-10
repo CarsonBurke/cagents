@@ -13302,6 +13302,7 @@ fn the_next_successfully_staged_attachment_clears_an_attachment_refusal() {
             } else {
                 Action::AttachmentsPrepared(
                     runtime.begin_attachment_insert(),
+                    false,
                     Ok(vec![image.clone()]),
                 )
             };
@@ -13388,7 +13389,7 @@ fn attachment_staging_refusals_are_not_reported_as_io_failures() {
             let action = if image_saved {
                 Action::ImageSaved(runtime.begin_image_paste(), Err(error))
             } else {
-                Action::AttachmentsPrepared(runtime.begin_attachment_insert(), Err(error))
+                Action::AttachmentsPrepared(runtime.begin_attachment_insert(), false, Err(error))
             };
             // An earlier refusal gives way to whatever this attempt says.
             app.chat_runtime_mut(target)
@@ -13426,7 +13427,7 @@ fn attachment_completion_refuses_a_model_change_without_marking_the_chat_failed(
         let action = if image_saved {
             Action::ImageSaved(runtime.begin_image_paste(), Ok(image))
         } else {
-            Action::AttachmentsPrepared(runtime.begin_attachment_insert(), Ok(vec![image]))
+            Action::AttachmentsPrepared(runtime.begin_attachment_insert(), false, Ok(vec![image]))
         };
         drop(app.handle_chat_ui(action));
         let runtime = chat_runtime(&app, card);
@@ -14425,7 +14426,7 @@ fn an_image_the_chat_cannot_take_falls_back_to_clipboard_text() {
 
 /// A Muse chat whose agent takes files but refuses images, as an ACP agent
 /// that doesn't advertise inline images reports.
-fn image_refusing_app() -> (Cagents, CardId, Target) {
+pub(super) fn image_refusing_app() -> (Cagents, CardId, Target) {
     let (mut app, card, target) = live_app_for(Provider::Muse, Some(KNOWN_THREAD));
     let runtime = app.chat_runtime_mut(target).unwrap();
     let capabilities = &mut Arc::make_mut(&mut runtime.snapshot).capabilities;
@@ -14514,7 +14515,11 @@ fn a_provider_that_refuses_images_keeps_the_pasted_text_at_the_caret() {
         chat_runtime(&app, card).composer.text(),
         "Now: Look at the chart"
     );
-    assert_eq!(note.as_deref(), Some(PROVIDER_REFUSES));
+    // The image-only refusal updates the reason while the draft still needs a retry.
+    assert_eq!(
+        note.as_deref(),
+        Some("This provider does not accept images. Send it again when ready.")
+    );
 }
 
 /// The provider's refusal can arrive while an image is still loading.
@@ -14529,7 +14534,11 @@ fn an_image_loaded_after_the_provider_refuses_images_is_not_attached() {
             Action::ImageSaved(runtime.begin_image_paste(), Ok(image))
         } else {
             let notes = Attachment::file("/fixture/notes.txt");
-            Action::AttachmentsPrepared(runtime.begin_attachment_insert(), Ok(vec![notes, image]))
+            Action::AttachmentsPrepared(
+                runtime.begin_attachment_insert(),
+                false,
+                Ok(vec![notes, image]),
+            )
         };
         drop(app.handle_chat_ui(action));
         let runtime = chat_runtime(&app, card);
@@ -14552,7 +14561,11 @@ fn an_image_loaded_after_the_provider_refuses_images_is_not_attached() {
         .unwrap()
         .begin_attachment_insert();
     let notes = Attachment::file("/fixture/notes.txt");
-    drop(app.handle_chat_ui(Action::AttachmentsPrepared(insert, Ok(vec![notes.clone()]))));
+    drop(app.handle_chat_ui(Action::AttachmentsPrepared(
+        insert,
+        false,
+        Ok(vec![notes.clone()]),
+    )));
     assert_eq!(chat_runtime(&app, card).attachments, [notes]);
 }
 
@@ -17335,7 +17348,11 @@ fn saved_history_admits_attachment_chooser_and_completion_without_starting_or_se
                 .unwrap(),
         );
         assert!(ticket.active());
-        drop(app.handle_chat_ui(Action::AttachmentsPrepared(ticket, Ok(vec![image.clone()]))));
+        drop(app.handle_chat_ui(Action::AttachmentsPrepared(
+            ticket,
+            false,
+            Ok(vec![image.clone()]),
+        )));
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachments, [image]);
         assert!(runtime.composer.text().contains("Keep this draft unsent"));
