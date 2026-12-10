@@ -188,6 +188,97 @@ fn legacy_omp_model_invocations_keep_the_terminal_and_idle_fallback() {
 }
 
 #[test]
+fn legacy_omp_stop_interrupts_a_yielded_run_and_admits_the_next_prompt() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut live = Replay::new(Provider::Omp, directory.path(), None);
+    let first_page = open(&mut live);
+    assert!(live.receive(page(&first_page, &[], None)).is_empty());
+
+    let run = RunId::new();
+    let writes = live.start_run(run, FIRST_PROMPT);
+    let prompt = request(&writes, "type", "prompt");
+    let key = format!("omp-request:{}", prompt["id"].as_str().unwrap());
+    assert!(live.receive(reply(prompt, json!({}))).is_empty());
+    assert!(live.receive(json!({"type": "agent_start"})).is_empty());
+    assert!(
+        live.receive(json!({"type": "agent_end", "isTerminal": false, "messages": []}))
+            .is_empty()
+    );
+
+    let refresh = live.adapter.command(Command::Refresh).unwrap();
+    let reads = live.apply(refresh);
+    let earlier_state = request(&reads, "type", "get_state");
+    let interrupt = live.adapter.command(Command::Interrupt).unwrap();
+    let writes = live.apply(interrupt);
+    let abort = request(&writes, "type", "abort");
+    let ack = reply(abort, json!({}));
+    let checks = live.receive(ack.clone());
+    let probe = request(&checks, "type", "get_state");
+    assert!(live.receive(idle(earlier_state)).is_empty());
+    assert!(live.stored.busy);
+    assert!(live.stored.completions.is_empty());
+
+    assert!(live.receive(idle(probe)).is_empty());
+    assert!(!live.stored.busy);
+    assert_eq!(
+        live.execution.as_slice(),
+        [
+            (run, ProviderEvent::Started { key }),
+            (
+                run,
+                ProviderEvent::Finished {
+                    outcome: Kind::Interrupted
+                }
+            ),
+        ]
+    );
+    // The paused prompt may have finished before OMP rewrote its end, so
+    // its turn reports no outcome of its own.
+    assert!(
+        !live
+            .stored
+            .completions
+            .iter()
+            .any(|event| matches!(event, Event::TurnFinished { key: Some(_), .. }))
+    );
+    let completions = live.stored.completions.len();
+
+    let next = RunId::new();
+    let writes = live.start_run(next, "Follow up after Stop");
+    let next_prompt = request(&writes, "type", "prompt");
+    assert!(live.receive(reply(next_prompt, json!({}))).is_empty());
+    assert!(live.receive(json!({"type": "agent_start"})).is_empty());
+    assert!(live.receive(ack).is_empty());
+    assert!(live.receive(idle(probe)).is_empty());
+    assert!(live.stored.busy);
+    assert_eq!(live.execution.len(), 3);
+    assert_eq!(live.stored.completions.len(), completions);
+
+    let next_id = &next_prompt["id"];
+    assert!(
+        live.receive(json!({"type": "agent_end", "isTerminal": true}))
+            .iter()
+            .any(|frame| frame["type"] == "get_state")
+    );
+    assert!(
+        live.receive(json!({"type": "prompt_result", "id": next_id, "status": "completed"}))
+            .is_empty()
+    );
+    assert_eq!(
+        &live.execution[3..],
+        [
+            (next, ProviderEvent::Settled),
+            (
+                next,
+                ProviderEvent::Finished {
+                    outcome: Kind::Succeeded
+                }
+            )
+        ]
+    );
+}
+
+#[test]
 fn legacy_omp_tracked_turn_and_paged_history_match_after_exact_idle_proof() {
     let directory = tempfile::tempdir().unwrap();
     let mut live = Replay::new(Provider::Omp, directory.path(), None);

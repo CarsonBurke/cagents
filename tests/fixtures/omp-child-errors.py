@@ -17,6 +17,8 @@ leaves out; a copy holding that line holds the whole original. The prompt
 `full-child-history` fills its live buffer before sending the saved transcript.
 `late-child-end` sends a saved reply before the live end of that same reply.
 `hold-for-update` keeps a turn active until the client aborts it.
+`yield-until-stop` emits a legacy nonterminal agent end, then acknowledges Stop
+without emitting a terminal event or prompt result.
 `refuse-while-working` starts an extension turn before refusing the prompt.
 `/legacy-reservation` acknowledges an extension command without starting a turn.
 `yield-before-result` emits a background reply before the original prompt result.
@@ -134,6 +136,7 @@ class Peer:
         self.retry_status = None
         self.delay_child_history = False
         self.held_turn = None
+        self.yielded = False
         self.modern = False
         self.prompt_id = None
         self.switched_prompt = None
@@ -244,7 +247,7 @@ class Peer:
         self.answer(request, {"messages": messages, "nextCursor": next_cursor, "totalMessages": 4})
 
     def prompt(self, request):
-        if self.held_turn is not None:
+        if self.held_turn is not None or self.yielded:
             self.answer(request, error="A fixture turn is already active.")
             return
         prompt = str(request.get("message", ""))
@@ -288,6 +291,13 @@ class Peer:
                 self.answer(request)
                 self.send({"type": "prompt_result", "id": request["id"], "status": "error",
                            "agentInvoked": False, "error": {"message": reason}})
+            return
+        if prompt == "yield-until-stop":
+            self.yielded = True
+            reply = message("assistant", self.clock, "Paused before the next step.")
+            self.history.append(reply)
+            self.send({"type": "message_end", "message": reply})
+            self.send({"type": "agent_end", "isTerminal": False, "messages": [user, reply]})
             return
         if prompt in {"yield-before-result", "late-failed-result", "late-failed-result-after-switch"}:
             self.yield_before_result(request, user, prompt)
@@ -401,6 +411,7 @@ class Peer:
                        "status": status, "agentInvoked": True, "sessionSettled": True})
 
     def abort(self, request):
+        self.yielded = False
         self.answer(request)
         if self.held_turn is None:
             return
