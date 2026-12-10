@@ -358,26 +358,42 @@ fn patch_label(patch: &chat::FileChangePatch, index: usize) -> String {
 }
 
 impl Runtime {
-    /// The absolute paths this conversation edited successfully, as its
-    /// provider reported them, or `None` while the list it has is not the
-    /// whole of them: a path missing from a partial list is not one the
-    /// conversation left alone.
-    pub(in crate::app) fn edited_paths(&self) -> Option<impl Iterator<Item = &str>> {
+    /// The paths this conversation itself edited successfully, as its
+    /// provider reported them, or `None` while that is not known in full: a
+    /// list that is partial, leaves edits unresolved or uncached, or reports
+    /// a path relative to a directory it didn't name. A path missing from a
+    /// partial list is not one the conversation left alone. Edits replayed
+    /// from a conversation this one was forked from are not its own.
+    pub(in crate::app) fn edited_paths(&self) -> Option<Vec<&Path>> {
+        let snapshot = self.snapshot.file_changes.as_ref();
+        // A page the changes view read is the fuller list while it is as
+        // new as the conversation's own summary.
         let summary = self
             .changes
             .list
             .as_ref()
-            .unwrap_or(self.snapshot.file_changes.as_ref());
-        let whole = !summary.has_more
-            && summary.files.len() >= summary.total_files
-            && !summary.coverage.has_unloaded_history;
-        whole.then(|| {
-            summary
-                .files
-                .iter()
-                .filter(|file| file.succeeded > 0)
-                .filter_map(|file| file.resolved_path.as_deref())
-        })
+            .filter(|list| list.revision >= snapshot.revision)
+            .unwrap_or(snapshot);
+        let coverage = &summary.coverage;
+        if summary.has_more
+            || summary.files.len() < summary.total_files
+            || coverage.has_unloaded_history
+            || coverage.has_incomplete_delegated_history
+            || coverage.has_uncached_changes
+        {
+            return None;
+        }
+        summary
+            .files
+            .iter()
+            .filter(|file| file.succeeded > file.imported)
+            .map(|file| {
+                file.resolved_path
+                    .as_deref()
+                    .map(Path::new)
+                    .filter(|path| path.is_absolute())
+            })
+            .collect()
     }
 
     fn change_source(&self, key: &FileChangeKey) -> String {

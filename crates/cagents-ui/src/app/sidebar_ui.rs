@@ -883,7 +883,12 @@ impl Cagents {
                     (push_report(reply.and_then(RepositoryReply::into_push)), false)
                 })
             }
-            SidebarAction::OpenPublish { .. } => Task::none(),
+            // The publish form opens in the changes list; a chat's summary
+            // shows the list so the form it asked for is in view.
+            SidebarAction::OpenPublish { .. } => {
+                self.context_sections.changes_shown = true;
+                Task::none()
+            }
             SidebarAction::LoadMoreHistory { key, page } => {
                 if !self.source_control_is_bound(&key) {
                     return ControlFlow::Break(Task::none());

@@ -16551,8 +16551,15 @@ fn inspector_panels_split_out_their_title_and_controls() {
         !names.iter().any(|name| name.starts_with("Push")),
         "{names:?}"
     );
+    // Copy branch belongs to the branch the title names, so it stays in
+    // the header whether or not the list is shown.
+    let copy_branch = git.copy_branch.expect("a branch can be copied");
+    assert_eq!(
+        accessible_names(&renderer, copy_branch),
+        ["Copy branch main"]
+    );
     assert!(
-        names.iter().any(|name| name == "Copy branch main"),
+        !names.iter().any(|name| name == "Copy branch main"),
         "{names:?}"
     );
     assert!(names.iter().any(|name| name == "View as tree"), "{names:?}");

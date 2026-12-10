@@ -3278,7 +3278,7 @@ impl SourceControlModel {
             .collect::<BTreeSet<_>>()
             .len();
         let change_count_label = (changed_paths > 0).then(|| tab_count_label(changed_paths));
-        let totals = digest::Totals::of(&groups);
+        let totals = digest::Totals::of(&groups, snapshot.status.untracked_omitted);
         let files = match tree {
             FileTree::Built => snapshot_file_rows(snapshot),
             FileTree::Deferred => Vec::new(),
@@ -12627,6 +12627,8 @@ struct HeaderParts<'a> {
     tooltip: &'a str,
     /// Push or publish, which leads the controls where the header draws it.
     upload: Option<Element<'a, SidebarAction>>,
+    /// Copy branch, which follows it.
+    copy_branch: Option<Element<'a, SidebarAction>>,
     controls: Vec<Element<'a, SidebarAction>>,
 }
 
@@ -12670,7 +12672,7 @@ fn source_control_header_parts<'a>(
     let scale = |button: crate::ui_controls::IconButton<'a, SidebarAction>| {
         if compact { button.compact() } else { button }
     };
-    let mut controls = Vec::with_capacity(2);
+    let mut controls = Vec::with_capacity(1);
     // Pushing belongs to the branch the header names, not to the commit box:
     // committed work is pushed from whichever Git view is open, and the
     // commit box is gone while there is nothing to commit. Files and Pull
@@ -12679,11 +12681,10 @@ fn source_control_header_parts<'a>(
         && matches!(source.data_state, SidebarDataState::Ready))
     .then(|| upload_control(source, modal_open, compact))
     .flatten();
-    if let Some(branch) = worktree
+    let copy_branch = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
-    {
-        controls.push(
+        .map(|branch| {
             scale(crate::ui_controls::icon_button(
                 Icon::CopyPath,
                 format!("Copy branch {branch}"),
@@ -12697,9 +12698,8 @@ fn source_control_header_parts<'a>(
                 modal_open,
             ))
             .id(entity_id("source.copy-branch", key.worktree_id))
-            .into(),
-        );
-    }
+            .into()
+        });
     match view {
         PanelView::Files => {
             controls.push(
@@ -12747,6 +12747,7 @@ fn source_control_header_parts<'a>(
         title,
         tooltip,
         upload,
+        copy_branch,
         controls,
     }
 }
@@ -12783,7 +12784,12 @@ fn source_control_header<'a>(
         .width(Length::Fill)
         .into(),
     ]);
-    for control in parts.upload.into_iter().chain(parts.controls) {
+    for control in parts
+        .upload
+        .into_iter()
+        .chain(parts.copy_branch)
+        .chain(parts.controls)
+    {
         header = header.push(control);
     }
     header
@@ -13004,11 +13010,16 @@ pub struct InspectorPanel<'a> {
     /// Push or publish, which leads the header's controls unless a summary
     /// beside them offers the branch's next step itself.
     pub upload: Option<Element<'a, SidebarAction>>,
-    /// The rest of the controls the section's header row ends with, in
-    /// order: copy branch, then the files filter or the tree/flat switch.
-    /// Compact icon buttons, sized for a dense header row.
+    /// Copy branch, which follows it.
+    pub copy_branch: Option<Element<'a, SidebarAction>>,
+    /// The controls that arrange the body, which end the header's row: the
+    /// files filter or the tree/flat switch. Compact icon buttons, sized for
+    /// a dense header row.
     pub controls: Vec<Element<'a, SidebarAction>>,
-    /// Notices, then for Git the Uncommitted / Branch / History pills, the
+    /// What went wrong or needs an answer, such as a failed push, for the
+    /// app to draw above the body; `None` while there is nothing to say.
+    pub notices: Option<Element<'a, SidebarAction>>,
+    /// For Git the Uncommitted / Branch / History pills, the
     /// commit box while the Uncommitted view has something to commit, and the
     /// view's rows (and the publish form when open); for Files the filter,
     /// the file rows and their pager. Arrow keys move between its rows; a
@@ -13054,7 +13065,9 @@ fn inspector_panel<'a>(
                 "Loading worktree…"
             }),
             upload: None,
+            copy_branch: None,
             controls: Vec::new(),
+            notices: None,
             // The spinner says a read is running; a caption would flash.
             body: if loading {
                 widget::Space::new().into()
@@ -13067,16 +13080,15 @@ fn inspector_panel<'a>(
     let view = PanelView::new(panel, PanelNavigation::GitViews, state).shown(source);
     let header = source_control_header_parts(state, source, worktree, modal_open, view, true);
     let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view);
-    // Natural height, so nothing absent may leave a gap: the notices take
-    // room only when they say something. Each child stays in its slot, so
-    // the rows' state survives a notice coming and going.
-    let notices = parts.notices;
-    let mut body = widget::column::with_capacity(4).push(slot(parts.has_notices.then(|| {
-        widget::container(notices)
+    // The notices stand apart from the body, so a summary that folds the
+    // body away still shows a failed push or a refused read.
+    let notices = parts.has_notices.then(|| {
+        widget::container(parts.notices)
             .padding([0.0, 0.0, space::XS, 0.0])
             .width(Length::Fill)
             .into()
-    })));
+    });
+    let mut body = widget::column::with_capacity(3);
     if let PanelView::Git(_) = view {
         body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
             source, modal_open, view,
@@ -13103,7 +13115,9 @@ fn inspector_panel<'a>(
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
         busy: header.activity,
         upload: header.upload,
+        copy_branch: header.copy_branch,
         controls: header.controls,
+        notices,
         body: crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open),
     }
 }

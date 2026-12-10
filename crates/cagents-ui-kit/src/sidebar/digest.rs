@@ -15,17 +15,24 @@ pub(super) struct Totals {
     pub files: usize,
     pub added: u64,
     pub removed: u64,
-    /// Tracked paths Git gave no line counts for, such as binary files, so
-    /// the totals are at least what they say.
+    /// Paths with a change Git gave no line counts for, such as a binary
+    /// file, so the totals are at least what they say. Conflicts are said as
+    /// such instead.
     pub unmeasured: usize,
     pub untracked: usize,
     pub conflicts: usize,
+    /// The read skipped untracked files, so none are counted.
+    pub untracked_omitted: bool,
 }
 
 impl Totals {
-    pub(super) fn of(groups: &[ChangeGroup]) -> Self {
+    pub(super) fn of(groups: &[ChangeGroup], untracked_omitted: bool) -> Self {
         let mut paths = BTreeSet::new();
-        let mut totals = Self::default();
+        let mut unmeasured = BTreeSet::new();
+        let mut totals = Self {
+            untracked_omitted,
+            ..Self::default()
+        };
         for group in groups {
             for row in &group.rows {
                 // A path staged and unstaged has two diffs, HEAD to index
@@ -33,24 +40,23 @@ impl Totals {
                 // always exactly, its diff from HEAD.
                 totals.added += row.entry.added_lines.unwrap_or(0);
                 totals.removed += row.entry.removed_lines.unwrap_or(0);
+                if group.area != ChangeArea::Conflict
+                    && row.entry.added_lines.is_none()
+                    && row.entry.removed_lines.is_none()
+                {
+                    unmeasured.insert(&row.entry.path);
+                }
                 if paths.insert(&row.entry.path) {
                     match group.area {
                         ChangeArea::Untracked => totals.untracked += 1,
                         ChangeArea::Conflict => totals.conflicts += 1,
-                        // New files and conflicts are said as such; a
-                        // tracked change Git could not count, such as a
-                        // binary file, is what leaves the totals short.
-                        ChangeArea::Staged | ChangeArea::Unstaged => {
-                            if row.entry.added_lines.is_none() && row.entry.removed_lines.is_none()
-                            {
-                                totals.unmeasured += 1;
-                            }
-                        }
+                        ChangeArea::Staged | ChangeArea::Unstaged => {}
                     }
                 }
             }
         }
         totals.files = paths.len();
+        totals.unmeasured = unmeasured.len();
         totals
     }
 }
@@ -80,6 +86,9 @@ pub enum NextStep {
     Publish,
     /// Nothing waits: the branch matches `destination`.
     UpToDate { destination: String },
+    /// The branch has an upstream that Git could not compare it with, such
+    /// as one deleted from the remote.
+    Uncompared { destination: String },
     /// A detached head, a folder, or a branch this cannot push.
     Nothing,
 }
@@ -93,6 +102,7 @@ pub struct ChangesDigest {
     pub removed: u64,
     pub unmeasured: usize,
     pub untracked: usize,
+    pub untracked_omitted: bool,
     /// `None` when no conversation's edits were given to compare with.
     pub chat: Option<ChatShare>,
     /// The change a review opens on: the first this conversation made, else
@@ -105,12 +115,19 @@ pub struct ChangesDigest {
 }
 
 impl ChangesDigest {
-    /// "13 files changed", or "No uncommitted changes".
+    /// "13 files changed", or "No uncommitted changes". A read that skipped
+    /// untracked files counts tracked ones only, and says so.
     pub fn headline(&self) -> String {
+        let tracked = if self.untracked_omitted {
+            "tracked "
+        } else {
+            ""
+        };
         match self.files {
+            0 if self.untracked_omitted => "No tracked changes".to_owned(),
             0 => "No uncommitted changes".to_owned(),
-            1 => "1 file changed".to_owned(),
-            files => format!("{} files changed", grouped_count(files as u64)),
+            1 => format!("1 {tracked}file changed"),
+            files => format!("{} {tracked}files changed", grouped_count(files as u64)),
         }
     }
 
@@ -119,29 +136,33 @@ impl ChangesDigest {
         lines_label(self.added, self.removed)
     }
 
-    /// "2 without line counts" for changed files Git measured no lines in,
-    /// such as binary files, so the line totals are read as a lower bound.
+    /// "2 files without line counts" for changed files Git measured no
+    /// lines in, such as binary files, so the line totals read as a lower
+    /// bound.
     pub fn unmeasured_note(&self) -> Option<String> {
-        (self.unmeasured > 0).then(|| {
-            format!(
-                "{} without line counts",
-                grouped_count(self.unmeasured as u64)
-            )
-        })
+        match self.unmeasured {
+            0 => None,
+            1 => Some("1 file without line counts".to_owned()),
+            files => Some(format!(
+                "{} files without line counts",
+                grouped_count(files as u64)
+            )),
+        }
     }
 
-    /// Who made the changes: "3 made in this chat · 10 before", or `None`
-    /// without a conversation to compare with or when it made all of them.
+    /// Which changes this chat edited: "3 edited in this chat", "All edited
+    /// in this chat", or `None` when it edited none of them or its edits are
+    /// not known in full. A change the chat's edits don't name may still be
+    /// one it made some other way, as by a command, so none is said to be
+    /// older.
     pub fn provenance(&self) -> Option<String> {
         let chat = self.chat?;
-        let earlier = self.files.saturating_sub(chat.files);
-        match (chat.files, earlier) {
-            (_, 0) if chat.files > 0 => Some("Made in this chat".to_owned()),
-            (0, _) => Some("Made before this chat".to_owned()),
-            (chat, earlier) => Some(format!(
-                "{} made in this chat · {} before",
-                grouped_count(chat as u64),
-                grouped_count(earlier as u64)
+        match chat.files {
+            0 => None,
+            files if files >= self.files => Some("All edited in this chat".to_owned()),
+            files => Some(format!(
+                "{} edited in this chat",
+                grouped_count(files as u64)
             )),
         }
     }
@@ -182,6 +203,9 @@ impl ChangesDigest {
                 format!("{} not pushed to {destination}", commits(*ahead))
             }),
             NextStep::UpToDate { destination } => Some(format!("Up to date with {destination}")),
+            NextStep::Uncompared { destination } => {
+                Some(format!("Can't compare with {destination}"))
+            }
             NextStep::Publish => Some("Not published".to_owned()),
             NextStep::Resolve(_) | NextStep::Commit | NextStep::Nothing => None,
         }
@@ -294,6 +318,7 @@ fn digest_of(
         removed: totals.removed,
         unmeasured: totals.unmeasured,
         untracked: totals.untracked,
+        untracked_omitted: totals.untracked_omitted,
         chat,
         first,
         next: next_step(source, totals),
@@ -329,7 +354,7 @@ fn branch_step(source: &SourceControlModel) -> NextStep {
                 NextStep::UpToDate { destination }
             }
         }
-        (Some(target), _) => NextStep::UpToDate {
+        (Some(target), _) => NextStep::Uncompared {
             destination: destination(target),
         },
         (None, _) if source.remotes.is_empty() => NextStep::Nothing,
@@ -468,6 +493,9 @@ pub fn changes_summary<'a, M: Clone + 'a>(
     let mut head: Vec<Element<'a, M>> = Vec::with_capacity(3);
     match actions.disclosure {
         Some((shown, message)) => {
+            // With nothing uncommitted the list is the branch's history and
+            // the commit box a merge may still need, so it stays reachable.
+            let what = if digest.files > 0 { "files" } else { "details" };
             let chevron = crate::ui_controls::passive_icon(
                 if shown {
                     Icon::ChevronDown
@@ -481,7 +509,7 @@ pub fn changes_summary<'a, M: Clone + 'a>(
                 widget::button::custom(
                     widget::row::with_children(vec![
                         text.into(),
-                        design::caption(if shown { "Hide files" } else { "Show files" })
+                        design::caption(format!("{} {what}", if shown { "Hide" } else { "Show" }))
                             .class(theme::Text::Custom(design::muted_text))
                             .wrapping(cosmic::iced::widget::text::Wrapping::None)
                             .into(),
@@ -491,13 +519,13 @@ pub fn changes_summary<'a, M: Clone + 'a>(
                     .align_y(Alignment::Center),
                 )
                 .name(format!(
-                    "{spoken}, {}",
-                    if shown { "files shown" } else { "files hidden" }
+                    "{spoken}, {what} {}",
+                    if shown { "shown" } else { "hidden" }
                 ))
                 .class(crate::ui_controls::control_style(false, None))
                 .padding([space::XS, design::list::INSET])
                 .width(Length::Fill)
-                .on_press_maybe((enabled && digest.files > 0).then_some(message))
+                .on_press_maybe(enabled.then_some(message))
                 .into(),
             );
         }
@@ -550,8 +578,8 @@ mod tests {
     use super::*;
 
     /// The fixture has four changed paths: a new file, a conflict and a
-    /// binary file among them. Only the binary file leaves the line totals
-    /// short, and the summary says so.
+    /// binary file among them. The binary file and the untracked file leave
+    /// the line totals short, and the summary says so.
     #[test]
     fn the_summary_counts_files_and_lines_once() {
         let source = source_control();
@@ -561,12 +589,12 @@ mod tests {
         assert_eq!(digest.lines(), "+12 −3");
         assert_eq!(
             digest.unmeasured_note().as_deref(),
-            Some("1 without line counts"),
-            "the binary file's lines are not counted, and the summary says so"
+            Some("2 files without line counts"),
+            "the binary and untracked files' lines are not counted, and the summary says so"
         );
         assert_eq!(
             digest.spoken(),
-            "4 files changed, 12 lines added, 3 removed, 1 without line counts"
+            "4 files changed, 12 lines added, 3 removed, 2 files without line counts"
         );
         assert_eq!(digest.untracked, 1);
         assert_eq!(digest.provenance(), None, "no conversation, no share");
@@ -593,13 +621,56 @@ mod tests {
         );
         assert_eq!(
             digest.provenance().as_deref(),
-            Some("1 made in this chat · 3 before")
+            Some("1 edited in this chat")
         );
         let none = |_: &Path| false;
         let digest = digest_of(&source, Some(&none)).expect("digest");
         assert_eq!(
+            digest.provenance(),
+            None,
+            "a change the chat's edits don't name may still be its own, so nothing is claimed"
+        );
+        let all = |_: &Path| true;
+        let digest = digest_of(&source, Some(&all)).expect("digest");
+        assert_eq!(
             digest.provenance().as_deref(),
-            Some("Made before this chat")
+            Some("All edited in this chat")
+        );
+    }
+
+    /// Where untracked files were left out of the status, the counts are
+    /// said to be of tracked files only.
+    #[test]
+    fn omitted_untracked_files_qualify_the_counts() {
+        let mut snapshot = snapshot();
+        snapshot.status.untracked_omitted = true;
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        let digest = digest_of(&source, None).expect("digest");
+        assert!(
+            digest.headline().contains("tracked files changed"),
+            "{}",
+            digest.headline()
+        );
+        snapshot.status.entries.clear();
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        let digest = digest_of(&source, None).expect("digest");
+        assert_eq!(digest.headline(), "No tracked changes");
+    }
+
+    /// An upstream that can't be compared, as one deleted on the remote, is
+    /// not said to be up to date.
+    #[test]
+    fn an_upstream_that_cannot_be_compared_is_not_up_to_date() {
+        let mut snapshot = snapshot();
+        snapshot.status.entries.clear();
+        snapshot.status.tracking = TrackingState::Unknown {
+            upstream: Some("refs/remotes/origin/main".into()),
+        };
+        let source = SourceControlModel::ready(main_key(), &snapshot);
+        let digest = digest_of(&source, None).expect("digest");
+        assert_eq!(
+            digest.branch_state().as_deref(),
+            Some("Can't compare with origin/main")
         );
     }
 

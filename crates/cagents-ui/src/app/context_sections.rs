@@ -73,11 +73,15 @@ pub struct Sections {
     #[serde(alias = "pull_requests")]
     work: bool,
     mentioned: bool,
-    /// Saved under a new name since the section opened by default: an
-    /// inspector that closed it while it held a tall tree reopens with the
-    /// summary that replaced the tree.
+    /// Whether the workspace section is open, saved under a new name since a
+    /// chat's Git view opens on a summary rather than a tall list; `None`
+    /// until it is chosen under that name.
     #[serde(rename = "workspace_summary")]
-    workspace: bool,
+    workspace: Option<bool>,
+    /// The section's choice saved before the summary, which still decides
+    /// for the Files view: its tree is as tall as it was.
+    #[serde(rename = "workspace", skip_serializing)]
+    legacy_workspace: Option<bool>,
     problems: bool,
     locations: bool,
     pub workspace_view: WorkspaceView,
@@ -94,7 +98,8 @@ impl Default for Sections {
         Self {
             work: true,
             mentioned: false,
-            workspace: true,
+            workspace: None,
+            legacy_workspace: None,
             problems: true,
             locations: true,
             workspace_view: WorkspaceView::default(),
@@ -108,7 +113,12 @@ impl Sections {
         match section {
             Section::Work => self.work,
             Section::Mentioned => self.mentioned,
-            Section::Workspace => self.workspace,
+            // A choice saved before the summary still holds for the Files
+            // tree; the chat's Git view opens on its summary.
+            Section::Workspace => self.workspace.unwrap_or(
+                self.workspace_view == WorkspaceView::SourceControl
+                    || self.legacy_workspace.unwrap_or(true),
+            ),
             Section::Problems => self.problems,
             Section::Locations => self.locations,
         }
@@ -118,7 +128,10 @@ impl Sections {
         *match section {
             Section::Work => &mut self.work,
             Section::Mentioned => &mut self.mentioned,
-            Section::Workspace => &mut self.workspace,
+            Section::Workspace => {
+                self.workspace = Some(open);
+                return;
+            }
             Section::Problems => &mut self.problems,
             Section::Locations => &mut self.locations,
         } = open;
@@ -628,14 +641,20 @@ impl Cagents {
             }
             // Where the summary offers the push or publish in words, the
             // header's glyph for it would repeat it; otherwise the glyph
-            // stays, with why a branch can't be pushed. The header's other
-            // controls arrange the list and wait for it to be shown.
+            // stays, with why a branch can't be pushed. Copy branch belongs to
+            // the branch the header names. The header's other controls
+            // arrange the list and wait for it to be shown.
             let listed = digest.is_none() || self.context_sections.changes_shown;
             let summary_uploads = digest.is_some()
                 && sidebar::next_step_control(&self.sidebar_model, &self.sidebar_state, false)
                     .is_some();
             let upload = panel.upload.filter(|_| !summary_uploads);
-            leading.extend(upload.map(|control| control.map(Message::Sidebar)));
+            leading.extend(
+                upload
+                    .into_iter()
+                    .chain(panel.copy_branch)
+                    .map(|control| control.map(Message::Sidebar)),
+            );
             if listed {
                 leading.extend(
                     panel
@@ -646,15 +665,31 @@ impl Cagents {
             }
             leading.append(&mut controls);
             controls = leading;
-            let list = listed.then(|| panel.body.map(Message::Sidebar));
+            // A failed push or a refused read is said even while the list
+            // is folded away. Each part keeps its place in the column, so the
+            // list's state survives a notice coming and going.
+            let notices = panel.notices.map_or_else(
+                || iced::widget::Space::new().into(),
+                |notices| notices.map(Message::Sidebar),
+            );
+            let list = if listed {
+                panel.body.map(Message::Sidebar)
+            } else {
+                iced::widget::Space::new().into()
+            };
             let inner: Element<'_, Message> = match &digest {
-                Some(digest) => widget::column::with_capacity(2)
+                Some(digest) => widget::column::with_capacity(3)
                     .spacing(space::XS)
                     .push(self.changes_summary(digest))
-                    .push_maybe(list)
+                    .push(notices)
+                    .push(list)
                     .width(Length::Fill)
                     .into(),
-                None => list.unwrap_or_else(|| iced::widget::Space::new().into()),
+                None => widget::column::with_capacity(2)
+                    .push(notices)
+                    .push(list)
+                    .width(Length::Fill)
+                    .into(),
             };
             // Inset by the gutter the card's own rows keep, so its rows' icons
             // and highlights line up with them.
@@ -712,7 +747,8 @@ impl Cagents {
         let edited = match self.cards.get(&card) {
             Some(CardRuntime::Chat(runtime)) => runtime.edited_paths().map(|paths| {
                 paths
-                    .map(|path| lexical_normal(Path::new(path)))
+                    .into_iter()
+                    .filter_map(lexical_normal)
                     .collect::<HashSet<PathBuf>>()
             }),
             _ => None,
@@ -1015,20 +1051,20 @@ impl Cagents {
     }
 }
 
-/// `path` with `.` and `..` folded away, as a conversation reports an edit
-/// relative to where it ran; links are left alone.
-fn lexical_normal(path: &Path) -> PathBuf {
+/// `path` with `.` folded away, as a conversation may report an edit
+/// relative to where it ran, or `None` when it climbs with `..`: through a
+/// link that names a different directory than folding it would, so such an
+/// edit is left unattributed rather than credited to the wrong file.
+fn lexical_normal(path: &Path) -> Option<PathBuf> {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normal.pop();
-            }
+            std::path::Component::ParentDir => return None,
             other => normal.push(other),
         }
     }
-    normal
+    Some(normal)
 }
 
 #[cfg(test)]
@@ -1057,15 +1093,31 @@ mod tests {
         assert_eq!(sections.workspace_view, WorkspaceView::SourceControl);
     }
 
-    /// The workspace section held a tall tree when it was saved closed;
-    /// it holds a summary now, so the old choice does not hide it.
+    /// The chat's Git view held a tall list when it was saved closed; it
+    /// opens on a summary now, so the old choice does not hide it. The Files
+    /// tree is as tall as it was, so it stays closed.
     #[test]
-    fn a_workspace_section_saved_closed_before_the_summary_reopens() {
-        let saved: Sections =
-            serde_json::from_str(r#"{"work":true,"workspace":false,"problems":false}"#)
-                .expect("saved sections read");
+    fn a_workspace_section_saved_closed_before_the_summary_reopens_only_on_git() {
+        let saved: Sections = serde_json::from_str(
+            r#"{"work":true,"workspace":false,"problems":false,"workspace_view":"SourceControl"}"#,
+        )
+        .expect("saved sections read");
+        assert_eq!(saved.workspace_view, WorkspaceView::SourceControl);
         assert!(saved.is_open(Section::Workspace));
         assert!(!saved.is_open(Section::Problems), "other choices are kept");
+        let files = Sections {
+            workspace_view: WorkspaceView::Files,
+            ..saved
+        };
+        assert!(
+            !files.is_open(Section::Workspace),
+            "the Files tree stays closed"
+        );
+        let written = serde_json::to_string(&saved).expect("sections write");
+        assert!(
+            !written.contains(r#""workspace":"#),
+            "the old key is read, never written: {written}"
+        );
         let mut closed = Sections::default();
         closed.set_open(Section::Workspace, false);
         let round: Sections =
@@ -1091,10 +1143,19 @@ mod tests {
             sections.set_open(section, !before.is_open(section));
             assert_ne!(sections.is_open(section), before.is_open(section));
             sections.set_open(section, before.is_open(section));
-            assert_eq!(
-                sections, before,
-                "toggling {section:?} touched another section"
-            );
+            for other in [
+                Section::Work,
+                Section::Mentioned,
+                Section::Workspace,
+                Section::Problems,
+                Section::Locations,
+            ] {
+                assert_eq!(
+                    sections.is_open(other),
+                    before.is_open(other),
+                    "toggling {section:?} touched {other:?}"
+                );
+            }
         }
     }
 
