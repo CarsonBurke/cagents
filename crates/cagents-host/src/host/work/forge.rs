@@ -4,7 +4,7 @@
 //! only when a free conditional probe says it may have changed; a checked-out
 //! branch whose pull request someone else opened costs one cached lookup.
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -15,8 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::scan::ForgeHints;
 use crate::{
     github::{
-        GitHubError, GitHubRepoKey, GitHubService, PullRequest, Revalidation, checks_settling,
-        remote_repository_key,
+        GitHubError, GitHubRepoKey, GitHubService, PullRequest, Revalidation, remote_repository_key,
     },
     repository::{CancellationToken, RemoteRecord, RepositoryService},
     work::Read,
@@ -343,6 +342,8 @@ struct Listing {
     /// When it was read by this clock, to compare with GitHub's dates.
     read_at: jiff::Timestamp,
     pull_requests: Vec<PullRequest>,
+    /// Page failures inform refresh cadence only and are never persisted.
+    failed_check_pages: HashSet<u64>,
     /// Who `@me` was, whose pull requests the probe asks about.
     viewer: String,
     probe: Probe,
@@ -359,6 +360,12 @@ impl Listing {
     fn read(&self, key: &ListingKey) -> Read {
         let at = u64::try_from(self.read_at.as_millisecond()).unwrap_or(0);
         Read::new(&key.credential, at)
+    }
+
+    fn checks_settling(&self) -> bool {
+        self.pull_requests.iter().any(|pull_request| {
+            pull_request.checks_settling(!self.failed_check_pages.contains(&pull_request.number))
+        })
     }
 }
 
@@ -762,7 +769,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     if let Answer::Current(probe) = &answer
         && freshness != Freshness::Fresh
         && previous.at.elapsed() < relist_after(freshness)
-        && !checks_settling(&previous.pull_requests)
+        && !previous.checks_settling()
     {
         previous.probe = probe.clone();
         let pull_requests = previous.pull_requests.clone();
@@ -874,6 +881,7 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
         at: Instant::now(),
         read_at,
         pull_requests: merge(read.all, read.open),
+        failed_check_pages: read.failed_check_pages,
         viewer: read.viewer,
         probe,
         probed_at: Instant::now(),
@@ -1188,6 +1196,7 @@ mod tests {
         probe_fails: std::sync::Mutex<Option<&'static str>>,
         listing_fails: std::sync::atomic::AtomicBool,
         cancel_after_listing: std::sync::atomic::AtomicBool,
+        check_page_fails: std::sync::atomic::AtomicBool,
         listing_failed_at: std::sync::Mutex<Option<Instant>>,
         /// When the listing's GraphQL quota resets, while it is spent.
         graphql_exhausted_until: std::sync::Mutex<Option<u64>>,
@@ -1209,6 +1218,7 @@ mod tests {
                 probe_fails: Default::default(),
                 listing_fails: false.into(),
                 cancel_after_listing: false.into(),
+                check_page_fails: false.into(),
                 listing_failed_at: Default::default(),
                 graphql_exhausted_until: Default::default(),
                 listed: std::sync::Mutex::new(FIRST.into()),
@@ -1248,6 +1258,13 @@ mod tests {
                     stderr: vec![],
                 })
             };
+            if arguments
+                .iter()
+                .any(|argument| argument.starts_with("query=query CagentsPullRequestChecks("))
+            {
+                self.calls.lock().unwrap().push("check page");
+                return output(false, "HTTP/2.0 502 Bad Gateway\r\n\r\n".into());
+            }
             if arguments.iter().any(|argument| argument == "graphql") {
                 self.calls.lock().unwrap().push("listing");
                 if self.listing_fails.load(Ordering::SeqCst) {
@@ -1281,14 +1298,22 @@ mod tests {
                 let mut contexts = serde_json::json!({"nodes": [
                     {"__typename": "CheckRun", "name": "ci", "status": checks, "conclusion": "SUCCESS"}
                 ]});
-                if self.cancel_after_listing.load(Ordering::SeqCst) {
-                    contexts["totalCount"] = 2.into();
+                let cancel = self.cancel_after_listing.load(Ordering::SeqCst);
+                let page_fails = self.check_page_fails.load(Ordering::SeqCst);
+                if cancel || page_fails {
+                    contexts["totalCount"] = 101.into();
                     contexts["pageInfo"] =
                         serde_json::json!({"hasNextPage": true, "endCursor": "remaining-checks"});
+                }
+                if cancel {
                     cancellation.cancel();
                 }
+                let mut rollup = serde_json::json!({"contexts": contexts});
+                if page_fails {
+                    rollup["state"] = "PENDING".into();
+                }
                 open["commits"] = serde_json::json!({"nodes": [
-                    {"commit": {"statusCheckRollup": {"contexts": contexts}}}
+                    {"commit": {"statusCheckRollup": rollup}}
                 ]});
                 let body = serde_json::json!({"data": {
                     "viewer": {"login": "me"},
@@ -1337,6 +1362,63 @@ mod tests {
         assert!(cancellation.is_cancelled());
         assert_eq!(forge.take(), ["listing"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_failed_check_page_does_not_keep_an_unchanged_listing_on_the_fast_cadence() {
+        crate::github::polling::with_scope("forge-check-page-failure", || {
+            use std::sync::atomic::Ordering;
+            let forge = Forge::new();
+            forge.check_page_fails.store(true, Ordering::SeqCst);
+            let gh = GitHubService::new("gh", forge.clone());
+            let repository = key("me");
+            let cancellation = CancellationToken::new();
+            let mut memory = Memory::default();
+            let key = ListingKey {
+                repository: repository.clone(),
+                credential: crate::github_status::credential_fingerprint().unwrap(),
+            };
+            let mut poll = |age, freshness| {
+                memory.listings.listing_mut(&key, |listing| {
+                    listing.at -= age;
+                    listing.probed_at -= PROBE_FOR;
+                });
+                let (pull_requests, _) =
+                    listing(&gh, &repository, &mut memory, freshness, &cancellation).unwrap();
+                assert_eq!(
+                    pull_requests[0].status_check_state,
+                    Some(RemoteValue("PENDING".into())),
+                    "GitHub still reports its aggregate verdict",
+                );
+                assert!(pull_requests[0].has_unlisted_checks());
+                forge.take()
+            };
+
+            assert_eq!(
+                poll(Duration::ZERO, Freshness::Watched),
+                ["listing", "check page"]
+            );
+            assert_eq!(poll(Duration::ZERO, Freshness::Watched), ["probe"]);
+            assert_eq!(poll(Duration::ZERO, Freshness::Watched), ["probe"]);
+            assert_eq!(
+                poll(RELIST_WATCHED, Freshness::Watched),
+                ["probe", "listing", "check page"],
+            );
+            assert_eq!(
+                poll(Duration::ZERO, Freshness::Fresh),
+                ["probe", "listing", "check page"],
+            );
+            forge.pending.store(true, Ordering::SeqCst);
+            assert_eq!(
+                poll(Duration::ZERO, Freshness::Fresh),
+                ["probe", "listing", "check page"],
+            );
+            assert_eq!(
+                poll(Duration::ZERO, Freshness::Watched),
+                ["probe", "listing", "check page"],
+                "a check seen running still calls for a fast refresh",
+            );
+        });
     }
 
     #[test]
@@ -1797,6 +1879,7 @@ mod tests {
                 .iter()
                 .map(|&(number, updated)| pull_request(number, "a", "a", "OPEN", updated))
                 .collect(),
+            failed_check_pages: HashSet::new(),
             viewer: "me".into(),
             probed_at: Instant::now(),
             failed: None,

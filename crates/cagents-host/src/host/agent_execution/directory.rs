@@ -417,7 +417,8 @@ pub(super) fn list(
             // Channel metadata supplies a fallback when the provider has no
             // title, except where it would name the caller's own channel, or
             // every member of one alike. A terminal agent's own title comes
-            // last, as the desktop names a pane by its agent's channel first.
+            // last. The terminal pane prefers a meaningful title set by the
+            // terminal itself.
             title: live
                 .title
                 .or_else(|| {

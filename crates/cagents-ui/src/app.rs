@@ -1134,6 +1134,17 @@ fn notice_detail_text<'a>(
 /// invisible — a pink label on a pink error surface. Every colour here comes
 /// from the surface's own component instead.
 fn notice_surface_button(severity: NoticeSeverity) -> cosmic::theme::Button {
+    notice_surface_button_class(severity, true)
+}
+
+/// Button styling for a notice's lesser action: the surface's own colours
+/// as `notice_surface_button`, without the resting outline, so it reads as
+/// the quieter choice. Focus still draws the outline.
+fn notice_surface_quiet_button(severity: NoticeSeverity) -> cosmic::theme::Button {
+    notice_surface_button_class(severity, false)
+}
+
+fn notice_surface_button_class(severity: NoticeSeverity, outlined: bool) -> cosmic::theme::Button {
     // Keyboard focus draws the outline at full strength and wider: the
     // shell's accent focus ring would vanish against a severity fill.
     let appearance = move |focused: bool, theme: &cosmic::Theme| {
@@ -1144,7 +1155,11 @@ fn notice_surface_button(severity: NoticeSeverity) -> cosmic::theme::Button {
             text_color: Some(on),
             icon_color: Some(on),
             border_radius: theme.cosmic().corner_radii.radius_s.into(),
-            border_width: if focused { 2.0 } else { 1.0 },
+            border_width: match (focused, outlined) {
+                (true, _) => 2.0,
+                (false, true) => 1.0,
+                (false, false) => 0.0,
+            },
             border_color: if focused { on } else { on.scale_alpha(0.4) },
             ..widget::button::Style::new()
         }
@@ -1184,6 +1199,22 @@ fn notice_surface_action<'a>(
         .id(id)
         .name(accessible_name)
         .class(notice_surface_button(severity))
+        .on_press(message)
+        .into()
+}
+
+/// A notice's lesser action, as `notice_surface_action` without its outline.
+fn notice_surface_quiet_action<'a>(
+    severity: NoticeSeverity,
+    label: impl Into<std::borrow::Cow<'a, str>>,
+    accessible_name: impl Into<std::borrow::Cow<'a, str>>,
+    id: widget::Id,
+    message: Message,
+) -> Element<'a, Message> {
+    widget::button::text(label)
+        .id(id)
+        .name(accessible_name)
+        .class(notice_surface_quiet_button(severity))
         .on_press(message)
         .into()
 }

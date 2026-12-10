@@ -1,3 +1,4 @@
+use super::CommandBuilder;
 use std::{
     fs::{self, File},
     io,
@@ -121,7 +122,7 @@ impl RootIdentity {
     /// holding the file prevents recycling its identity for a different image.
     /// Do not capture /proc immediately after spawn: the exec-error pipe can
     /// close before the kernel exposes the child's new executable image.
-    pub(super) fn launch_executable(command: &portable_pty::CommandBuilder) -> Option<File> {
+    pub(super) fn launch_executable(command: &CommandBuilder) -> Option<File> {
         let program = Path::new(command.get_argv().first()?);
         let cwd = Path::new(command.get_cwd()?);
         if !cwd.is_dir() {
@@ -2302,7 +2303,7 @@ mod tests {
     )]
     #[test]
     fn launch_identity_is_not_the_transient_pre_exec_image() {
-        let mut command = portable_pty::CommandBuilder::new("/bin/sleep");
+        let mut command = CommandBuilder::new("/bin/sleep");
         command.cwd("/");
         let expected = RootIdentity::launch_executable(&command).unwrap();
         let child = isolated_child("kill -STOP $$; exec /bin/sleep 60");

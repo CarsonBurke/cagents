@@ -18,11 +18,12 @@ const BATCH: usize = 1_000;
 
 // Recheck the durable guards at deletion: an agent or automation can claim
 // the view without changing its revision. Disabled definitions still name it.
-pub(super) const UNUSED_WORKTREE: &str = "s.worktree IS NOT NULL
+// Scope deletion retains operation UUIDs, so receipts need no admission guard.
+const UNUSED_WORKTREE: &str = "s.worktree IS NOT NULL
     AND NOT EXISTS (SELECT 1 FROM panes WHERE scope = s.id)
     AND NOT EXISTS (SELECT 1 FROM retired_panes WHERE scope = s.id)
-    AND s.id NOT IN (SELECT scope FROM view_operations)
-    AND NOT EXISTS (SELECT 1 FROM live_agents a WHERE json_extract(a.record, '$.placement.Worktree.repository') = s.repository
+    AND NOT EXISTS (SELECT 1 FROM live_agents a
+        WHERE json_extract(a.record, '$.placement.Worktree.repository') = s.repository
         AND json_extract(a.record, '$.placement.Worktree.path') = s.worktree)
     AND NOT EXISTS (SELECT 1 FROM automations a
         WHERE a.deleted_ms IS NULL AND a.repository = s.repository

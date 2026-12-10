@@ -399,6 +399,7 @@ pub fn is_session_variable(name: &str) -> bool {
         "CAGENTS_CONVERSATION_REPORTER"
             | "CAGENTS_CONVERSATION_SOCKET"
             | "CAGENTS_CONVERSATION_TOKEN"
+            | claude::REPORT_PLUGIN_ENV
     ) || ADAPTERS
         .iter()
         .any(|adapter| (adapter.session_environment)(name))
@@ -414,6 +415,18 @@ pub fn is_session_variable(name: &str) -> bool {
 /// Must be called before the process starts a second thread: it changes the
 /// process environment, which another thread may be reading.
 pub unsafe fn detach_session_environment() {
+    if let Some(plugins) = std::env::var_os(claude::PLUGIN_DIRS_ENV)
+        && let Some(marker) = std::env::var_os(claude::REPORT_PLUGIN_ENV)
+    {
+        match claude::without_report_plugin(&plugins, &marker) {
+            // SAFETY: the caller guarantees the process is still single-threaded.
+            Some(std::borrow::Cow::Owned(original)) => unsafe {
+                std::env::set_var(claude::PLUGIN_DIRS_ENV, original)
+            },
+            None => unsafe { std::env::remove_var(claude::PLUGIN_DIRS_ENV) },
+            Some(_) => {}
+        }
+    }
     let inherited = std::env::vars_os()
         .map(|(name, _)| name)
         .filter(|name| name.to_str().is_some_and(is_session_variable))
@@ -854,7 +867,7 @@ impl Provider {
         if matches!(self, Self::Omp | Self::Codex) {
             return self.conversation_title(title, cwd);
         }
-        let label = without_activity_glyph(title);
+        let label = self.without_activity_glyph(title);
         let command = label
             .split_whitespace()
             .next()
@@ -864,6 +877,22 @@ impl Provider {
             && !command
             && crate::names::process_title_command(label, cwd).is_none())
         .then_some(label)
+    }
+
+    /// Strip the activity glyph at the start of a title and trim its spacing.
+    /// Claude Code also uses half-filled circles in place of Braille frames.
+    pub fn without_activity_glyph(self, title: &str) -> &str {
+        let title = title.trim_start();
+        match title.chars().next() {
+            Some(glyph)
+                if matches!(glyph, '\u{2800}'..='\u{28ff}' | '✳')
+                    || (self == Self::Claude && matches!(glyph, '◐' | '◑')) =>
+            {
+                &title[glyph.len_utf8()..]
+            }
+            _ => title,
+        }
+        .trim()
     }
 }
 
@@ -884,24 +913,6 @@ fn placeholder_title(label: &str, cwd: &std::path::Path) -> bool {
         ]
         .iter()
         .any(|default| label.eq_ignore_ascii_case(default))
-}
-
-/// A spinner frame (a Braille pattern) or Claude Code's idle star, which
-/// agents put before their terminal title to show whether they are working.
-fn is_activity_glyph(glyph: char) -> bool {
-    matches!(glyph, '\u{2800}'..='\u{28ff}' | '✳')
-}
-
-/// `title` without the glyph an agent leads it with to animate its activity,
-/// which a pane shows with its status icon instead, and without the spacing
-/// around what remains. A glyph is stripped only as the first character.
-pub fn without_activity_glyph(title: &str) -> &str {
-    let title = title.trim_start();
-    match title.chars().next() {
-        Some(glyph) if is_activity_glyph(glyph) => &title[glyph.len_utf8()..],
-        _ => title,
-    }
-    .trim()
 }
 
 /// Strip Codex's activity decoration from the conversation name. The app
@@ -974,6 +985,7 @@ mod tests {
         ("CLAUDE_CONFIG_DIR", "/home/a/.claude"),
         ("CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION", "10"),
         ("CLAUDE_CODE_USE_BEDROCK", "1"),
+        (claude::PLUGIN_DIRS_ENV, "/before:/after"),
         ("CLAUDE_CODE_TMPDIR", "/home/a/tmp"),
         ("ANTHROPIC_MODEL", "claude-sonnet-4-5"),
         ("CODEX_HOME", "/home/a/.codex"),
@@ -1011,6 +1023,14 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .envs(PARENT_SESSION.iter().chain(USER_CONFIGURATION).copied())
+                .env(
+                    claude::REPORT_PLUGIN_ENV,
+                    "/private/terminal-conversation-reports",
+                )
+                .env(
+                    claude::PLUGIN_DIRS_ENV,
+                    "/before:/private/terminal-conversation-reports:/after",
+                )
                 .output()
                 .unwrap();
             assert!(
@@ -1034,6 +1054,7 @@ mod tests {
         for (name, _) in PARENT_SESSION {
             assert_eq!(inherited.get(name), None, "{name} reached the child");
         }
+        assert_eq!(inherited.get(claude::REPORT_PLUGIN_ENV), None);
         for (name, value) in USER_CONFIGURATION {
             assert_eq!(inherited.get(name), Some(value), "{name} was lost");
         }
@@ -1090,6 +1111,9 @@ mod tests {
             "✳ Offline-mode cleanup",
             "⠂ Offline-mode cleanup",
             "⠐ Offline-mode cleanup",
+            // Claude Code 2.1.325's working frames, alternating.
+            "◐ Offline-mode cleanup",
+            "◑ Offline-mode cleanup",
         ] {
             assert_eq!(
                 Provider::Claude.terminal_title(title, cwd),
@@ -1102,6 +1126,7 @@ mod tests {
         );
         for placeholder in [
             "✳ Claude Code",
+            "◐ Claude Code",
             "⠂ project",
             "/repo/project",
             "✳",
@@ -1119,6 +1144,10 @@ mod tests {
         assert_eq!(
             Provider::Claude.terminal_title("Fix ✳ rendering", cwd),
             Some("Fix ✳ rendering")
+        );
+        assert_eq!(
+            Provider::Antigravity.terminal_title("◐ Color palette", cwd),
+            Some("◐ Color palette")
         );
         // Codex's and OMP's grammar decides, so a title it refuses stays
         // unnamed rather than showing its status markers.

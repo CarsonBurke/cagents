@@ -340,6 +340,31 @@ pub fn reference_state_glyph<'a, Message: 'a>(
         .into()
 }
 
+/// What a reference's glyph says, in words, for its tip and for assistive
+/// technology: its state and what it is of, or only what it is of while its
+/// state is not known.
+pub fn reference_state_words(kind: ReferenceKind, state: Option<ReferenceState>) -> String {
+    match state {
+        Some(ReferenceState::PullRequest(state)) => format!("{} pull request", state.label()),
+        Some(state) => state.description().to_owned(),
+        None => kind.label().to_owned(),
+    }
+}
+
+/// [`reference_state_glyph`] that says its state on hover and to assistive
+/// technology, for where nothing beside the glyph says it in words.
+pub fn named_reference_state_glyph<'a, Message: 'a>(
+    kind: ReferenceKind,
+    state: Option<ReferenceState>,
+    size: u16,
+) -> Element<'a, Message> {
+    let words = reference_state_words(kind, state);
+    crate::interaction::tooltip(
+        super::labelled(reference_state_glyph(kind, state, size), words.clone()),
+        words,
+    )
+}
+
 /// A pull request's state as a tinted glyph of `size`; `None` when its state
 /// is not known yet, which draws the open glyph without a tone.
 pub fn pull_request_state_glyph<'a, Message: 'a>(
@@ -594,6 +619,30 @@ impl HeadMark {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A glyph's words name the state and what it is of, since nothing
+    /// beside a lone glyph does.
+    #[test]
+    fn a_reference_glyph_says_its_state_and_what_it_is_of() {
+        let words = |kind, state| reference_state_words(kind, state);
+        assert_eq!(
+            words(
+                ReferenceKind::PullRequest,
+                Some(ReferenceState::PullRequest(
+                    WorktreePullRequestState::Merged
+                ))
+            ),
+            "Merged pull request"
+        );
+        assert_eq!(
+            words(
+                ReferenceKind::Issue,
+                Some(ReferenceState::Issue(IssueState::NotPlanned))
+            ),
+            "Closed as not planned"
+        );
+        assert_eq!(words(ReferenceKind::Issue, None), "Issue");
+    }
 
     /// Which pixels a bundled glyph covers when drawn at `size`.
     fn silhouette(svg: &[u8], size: u32) -> Vec<bool> {

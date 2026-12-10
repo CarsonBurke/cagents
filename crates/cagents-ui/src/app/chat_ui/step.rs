@@ -682,6 +682,17 @@ impl Runtime {
         self.step_row(item, cached, settings, status)
     }
 
+    pub(super) fn stopped_turn_caption(&self, item: &chat::Item) -> Option<&'static str> {
+        chat::is_stopped_notice(&item.content).then(|| {
+            // Compaction can start a new turn before it has a transcript row.
+            if self.selected_subagent.is_none() && self.provider_compacting() {
+                "You stopped an earlier turn"
+            } else {
+                chat::STOPPED_NOTICE
+            }
+        })
+    }
+
     fn step_row(
         &self,
         item: &chat::Item,
@@ -691,10 +702,10 @@ impl Runtime {
     ) -> Element<'static, Message> {
         // Where the turn was stopped: a marker with nothing to disclose and
         // no time of its own.
-        if chat::is_stopped_notice(&item.content) {
+        if let Some(label) = self.stopped_turn_caption(item) {
             return disclosure::row(
-                chat::STOPPED_NOTICE.to_string(),
-                chat::STOPPED_NOTICE.to_string(),
+                label.to_owned(),
+                label.to_owned(),
                 Icon::Ended,
                 None,
                 None,

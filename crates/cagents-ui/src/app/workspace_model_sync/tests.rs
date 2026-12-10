@@ -321,6 +321,245 @@ fn an_empty_presentation_receipt_reads_the_new_owner_only_if_the_source_lost_the
 }
 
 #[test]
+fn pane_reorder_at_the_retry_limit_settles_or_survives_disconnect() {
+    use crate::workspace_model::{
+        delta::ViewRevision,
+        views::{Change, Pane, Scope, View},
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LastWrite {
+        Refused,
+        Committed,
+        Disconnected,
+    }
+    for last_write in [
+        LastWrite::Refused,
+        LastWrite::Committed,
+        LastWrite::Disconnected,
+    ] {
+        let (mut app, project, repository) = app_with_project();
+        let first = app.workspace.focused().unwrap();
+        let second = super::super::tests::terminal_card_state();
+        let second_id = second.id;
+        let channel = ChannelId::new();
+        let scope = Scope::Channel(channel);
+        let mut local_channel = local(channel, project, "Work", 1);
+        local_channel.shared = true;
+        local_channel.cards = vec![first, second_id];
+        let first_pane = Pane::from_card(app.card_state(first).unwrap(), None).unwrap();
+        let second_pane = Pane::from_card(&second, None).unwrap();
+        let view = View {
+            revision: 1,
+            panes: vec![first_pane, second_pane],
+            ..View::empty(scope.clone())
+        };
+        let mut model = registry(vec![shared(channel, &repository, "Work", 1)]);
+        model.views.push(view.clone());
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(second);
+        durable.channels.push(local_channel);
+        durable.active_channel = Some(channel);
+        durable.workspace_model_identity = Some(model.identity);
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.cards.insert(second_id, CardRuntime::Loading);
+        app.workspace_model = model.clone().into();
+        app.shared_views
+            .initialize(scope.clone(), view.panes.clone());
+
+        let requests = intercept_publishes(&mut app);
+        drop(app.reorder_pane(second_id, Some(first)));
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            [second_id, first]
+        );
+        rename_channel(&mut app, channel, "Release work");
+        let reorder = requests.try_recv_request().unwrap();
+        let rename = requests.try_recv_request().unwrap();
+        let ModelEdit::ChangeView { operation, .. } = reorder.edit else {
+            panic!("moving a pane must publish a view edit")
+        };
+        assert_eq!(
+            reorder.edit,
+            ModelEdit::ChangeView {
+                scope: scope.clone(),
+                expected_revision: 1,
+                operation,
+                change: Change::Move {
+                    id: second_id,
+                    before: Some(first)
+                },
+            }
+        );
+        assert!(
+            matches!(&rename.edit, ModelEdit::RetitleChannel { id, title }
+            if *id == channel && title == "Release work")
+        );
+        assert!(requests.try_recv().is_err());
+
+        let mut mirror = Mirror::for_model(&model);
+        let identity = model.identity;
+        let mut renamed_channel = model.channels[0].clone();
+        renamed_channel.title = "Release work".into();
+        let expected_rename = rename.edit.clone();
+        let mut view = view;
+        let (mut client, server) = publisher_connection(move |peer, proof| {
+            for attempt in 0..=VIEW_CONFLICT_RETRIES {
+                let write: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+                assert_eq!(
+                    write.request,
+                    ClientRequest::ApplyWorkspaceEdit {
+                        edit: ModelEdit::ChangeView {
+                            scope: view.scope.clone(),
+                            expected_revision: view.revision,
+                            operation,
+                            change: Change::Move {
+                                id: second_id,
+                                before: Some(first)
+                            },
+                        },
+                    }
+                );
+                let last = attempt == VIEW_CONFLICT_RETRIES;
+                if last && last_write == LastWrite::Disconnected {
+                    peer.shutdown(std::net::Shutdown::Both).unwrap();
+                    return;
+                }
+                let reply = if last && last_write == LastWrite::Committed {
+                    ServerMessage::Response {
+                        response: ServerResponse::WorkspaceEdit(EditReceipt {
+                            identity,
+                            sequence: view.revision + 1,
+                            effects: EditEffects {
+                                views: vec![ViewRevision {
+                                    scope: view.scope.clone(),
+                                    before: Some(view.revision),
+                                    after: Some(view.revision + 1),
+                                }],
+                                ..Default::default()
+                            },
+                        }),
+                    }
+                } else {
+                    ServerMessage::Error(ProtocolError::new(
+                        ProtocolErrorCode::ViewConflict,
+                        "Changed view",
+                        true,
+                    ))
+                };
+                publisher_reply(peer, proof, write.request_id, reply);
+                if last {
+                    break;
+                }
+                let read: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+                assert_eq!(
+                    read.request,
+                    ClientRequest::ReadWorkspaceView {
+                        scope: view.scope.clone()
+                    }
+                );
+                view.revision += 1;
+                view.panes[0].title = format!("Peer title {}", view.revision);
+                publisher_reply(
+                    peer,
+                    proof,
+                    read.request_id,
+                    ServerMessage::Response {
+                        response: ServerResponse::WorkspaceView {
+                            view: Some(view.clone()),
+                            sequence: view.revision,
+                        },
+                    },
+                );
+            }
+            let Some(write): Option<ClientEnvelope> = read_frame(peer).unwrap() else {
+                return;
+            };
+            assert_eq!(
+                write.request,
+                ClientRequest::ApplyWorkspaceEdit {
+                    edit: expected_rename
+                }
+            );
+            publisher_reply(
+                peer,
+                proof,
+                write.request_id,
+                ServerMessage::Response {
+                    response: ServerResponse::WorkspaceEdit(EditReceipt {
+                        identity,
+                        sequence: view.revision + 2,
+                        effects: channel_effect(renamed_channel),
+                    }),
+                },
+            );
+        });
+        let original_reorder = reorder.edit.clone();
+        let original_rename = rename.edit.clone();
+        let (queued, requests) = async_channel::unbounded();
+        queued.try_send(reorder).unwrap();
+        queued.try_send(rename).unwrap();
+        drop(queued);
+        let (out, updates) = async_channel::unbounded();
+        let mut pending = None;
+        let result = publish_with_mirror(&out, &requests, &mut pending, &mut client, &mut mirror);
+        drop(client);
+        server.join().unwrap();
+        if last_write == LastWrite::Disconnected {
+            assert_eq!(
+                result.unwrap_err(),
+                ControlError::ConnectionClosed.to_string()
+            );
+            let (unsent, _) = pending.unwrap();
+            assert_eq!(unsent.edit, original_reorder);
+            assert!(unsent.may_have_been_sent);
+            assert_eq!(requests.try_recv().unwrap().edit, original_rename);
+            assert!(updates.is_empty());
+            assert_eq!(app.shared_views.pending.len(), 1);
+            continue;
+        }
+        assert_eq!(result.unwrap_err(), "the window stopped publishing");
+        assert!(pending.is_none());
+
+        let settled = updates.try_recv().unwrap();
+        let exhausts = last_write == LastWrite::Refused;
+        if exhausts {
+            assert!(
+                matches!(&settled, ModelUpdate::ViewRefused { scope: refused_scope, operation: refused, error }
+                if *refused_scope == scope && *refused == operation && error == "Changed view")
+            );
+        } else {
+            assert!(
+                matches!(&settled, ModelUpdate::Committed { edit: ModelEdit::ChangeView { operation: committed, .. }, .. }
+                if *committed == operation)
+            );
+        }
+        drop(app.apply_workspace_model_update(settled));
+        let order = if exhausts {
+            [first, second_id]
+        } else {
+            [second_id, first]
+        };
+        assert_eq!(app.workspace.order().collect::<Vec<_>>(), order);
+        assert!(app.shared_views.pending.is_empty());
+        if exhausts {
+            assert_eq!(
+                app.status,
+                Some(TransientNotice::warning(
+                    super::super::shared_views::PANE_CHANGE_NOT_SAVED
+                ))
+            );
+        }
+        drop(app.apply_workspace_model_update(updates.try_recv().unwrap()));
+        assert_eq!(
+            app.workspace_model.channel(channel).unwrap().title,
+            "Release work"
+        );
+        assert!(updates.try_recv().is_err());
+    }
+}
+
+#[test]
 fn successful_seed_publishes_its_attempt_with_the_scoped_delta_receipt() {
     use crate::workspace_model::{
         delta::ViewRevision,

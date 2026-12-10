@@ -350,6 +350,13 @@ fn a_question_is_its_first_question_wherever_the_provider_puts_it() {
         summary(&claude).as_deref(),
         Some("Which database should the tests use? (+2 more)")
     );
+    for header in ["", "Database?"] {
+        claude.fields = vec![Field {
+            id: "Pick one".into(),
+            ..field(header, "Pick one")
+        }];
+        assert_eq!(summary(&claude).as_deref(), Some("Pick one"));
+    }
 
     let mut codex = request(
         RequestKind::Question,

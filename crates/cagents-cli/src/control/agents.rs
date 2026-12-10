@@ -2347,16 +2347,16 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             lines.push(line);
         }
         for field in &request.fields {
-            // A field with no header is named by its question; one with a
-            // header is explained by it.
-            let label = if field.label.is_empty() {
-                field.description.trim().to_owned()
-            } else if field.description.trim().is_empty() {
-                field.label.trim().to_owned()
-            } else {
-                format!("{} {}", field.label.trim(), field.description.trim())
-            };
-            let mut line = format!("  --field {}=…  {label}", field.id);
+            let mut line = format!("  --field {}=…", field.id);
+            let id = field.id.trim();
+            let mut separator = "  ";
+            for text in [field.label.trim(), field.description.trim()] {
+                if !text.is_empty() && text != id {
+                    line.push_str(separator);
+                    line.push_str(text);
+                    separator = " ";
+                }
+            }
             if !field.choices.is_empty() {
                 let choices: Vec<_> = field.choices.iter().map(|c| c.id.as_str()).collect();
                 line.push_str(&format!(" (one of {}", choices.join(", ")));
@@ -3733,11 +3733,28 @@ mod tests {
             ],
         };
         let agent = AgentId::new();
+        let claude = Request {
+            kind: RequestKind::Question,
+            title: "Claude questions".into(),
+            description: cagents::chat::CLAUDE_QUESTION_WAITING.into(),
+            fields: vec![Field {
+                id: "Which crash report?".into(),
+                label: "Report".into(),
+                description: "Which crash report?".into(),
+                ..request.fields[0].clone()
+            }],
+            ..request.clone()
+        };
         let text = requests_lines(agent, &[request], Handles::default());
         assert!(
             text.starts_with(
                 "request plan-1: Claude proposed a plan\n  # Plan\n\n  1. Edit\n  actions:\n    approve:manual  Approve and review edits: Asks first.\n    deny\n  --field feedback=…  What should change? Optional.\n"
             ),
+            "{text}"
+        );
+        let text = requests_lines(agent, &[claude], Handles::default());
+        assert!(
+            text.contains("  --field Which crash report?=…  Report\n"),
             "{text}"
         );
     }

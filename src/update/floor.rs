@@ -2,6 +2,7 @@
 use super::floor_display::{StopList, chat_item_with_state, terminal_item};
 use super::in_flight::{Fate, InFlight, Outcome, ResumePoint};
 use super::*;
+use crate::control::ChatCloseError;
 use crate::model::TerminalId;
 use crate::terminal_ipc::{ShutdownCapability, ShutdownOutcome, TerminalDescriptor};
 use crate::upgrade::handoff::{UnattachedDisposition, UnattachedSummary};
@@ -311,6 +312,7 @@ trait FloorSource {
     ) -> Result<(), UpdateError> {
         Ok(())
     }
+    fn captured_chats(&self) -> &[crate::chat::Session];
     fn begin_preparation(
         &mut self,
         _state: &Path,
@@ -341,7 +343,7 @@ trait FloorSource {
         &mut self,
         daemon: &impact::DaemonImpact,
         chat: crate::chat::Session,
-    ) -> Result<crate::chat::Snapshot, UpdateError>;
+    ) -> Result<crate::chat::Snapshot, ChatCloseError<UpdateError>>;
     fn retain_closed_queue(
         &mut self,
         _chat: &crate::chat::Session,
@@ -539,6 +541,11 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         self.resume_census = resume_census;
         Ok(())
     }
+    fn captured_chats(&self) -> &[crate::chat::Session] {
+        self.original_census
+            .as_ref()
+            .map_or(&[], |census| census.chats.as_slice())
+    }
     fn begin_preparation(
         &mut self,
         state: &Path,
@@ -669,8 +676,8 @@ impl<O: FnMut(impact::Policy) -> Result<impact::Preview, UpdateError>> FloorSour
         &mut self,
         daemon: &impact::DaemonImpact,
         chat: crate::chat::Session,
-    ) -> Result<crate::chat::Snapshot, UpdateError> {
-        let mut client = source_client_for(daemon)?;
+    ) -> Result<crate::chat::Snapshot, ChatCloseError<UpdateError>> {
+        let mut client = source_client_for(daemon).map_err(ChatCloseError::not_sent)?;
         let snapshot = client.close_chat(chat.clone())?;
         // Review can stay open across new turns. Use the transcript the
         // actual close acknowledged for this conversation.
@@ -1279,8 +1286,9 @@ fn quiesce_inner(
             Err(error) => return Err(error.into()),
         }
     }
+    let mut confirmed_stop_list = false;
     'review: loop {
-        let (reviewed, listed) = confirmation::wait_stop(state, job, terminal, || {
+        let approved_stop = confirmation::wait_stop(state, job, terminal, || {
             let current = source.observe()?;
             if current
                 .daemon
@@ -1312,9 +1320,15 @@ fn quiesce_inner(
             }
             Ok((current, Some(list)))
         })?;
-        let Some(listed) = listed else {
+        let Some(confirmation::ApprovedStop {
+            preview: reviewed,
+            list: listed,
+            renewed,
+        }) = approved_stop
+        else {
             return Ok(FloorProgress::ReviewAgain(Box::new(preview)));
         };
+        let renewed = std::mem::replace(&mut confirmed_stop_list, true) || renewed;
         let current = source.observe()?;
         let (latest, latest_list, inventory) =
             reviewed_inventory(source, current, |_, _, _| Ok(service))?;
@@ -1368,6 +1382,19 @@ fn quiesce_inner(
             .filter(|item| item.kind == impact::SessionKind::Terminal)
             .map(|item| item.id)
             .collect();
+        if !service {
+            let covers_ending = |captured: &[crate::chat::Session]| {
+                ending.iter().all(|chat| captured.contains(chat))
+            };
+            // The accepted stop list can include a new owner or queue since the
+            // original capture. Refresh the queue text and its census IDs together.
+            if renewed || !covers_ending(source.captured_chats()) {
+                source.capture_before_floor(state, job, daemon)?;
+                if !covers_ending(source.captured_chats()) {
+                    continue 'review;
+                }
+            }
+        }
         let record = source.capture_record(daemon, ending.clone(), terminal_ids, service)?;
         if service {
             source.capture_service(daemon, &listed)?;
@@ -1446,7 +1473,7 @@ fn quiesce_inner(
             }
             let snapshot = match source.close_chat(daemon, chat.clone()) {
                 Ok(snapshot) => snapshot,
-                Err(error) if completed.is_empty() => {
+                Err(ChatCloseError { error, sent: false }) if completed.is_empty() => {
                     // Attachment can reveal a descriptor change after our last
                     // inventory read. It has not authorized any close: renew the
                     // same confirmation flow when its exact list changed.
@@ -1461,7 +1488,7 @@ fn quiesce_inner(
                     }
                     return Err(error);
                 }
-                Err(error) => return Err(error),
+                Err(failure) => return Err(failure.error),
             };
             completed.extend(
                 listed

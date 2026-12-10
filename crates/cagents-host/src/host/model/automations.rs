@@ -4260,6 +4260,55 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_run_stays_archived_through_downgrade_and_reupgrade() {
+        let (mut registry, directory, mut definition) = fixture();
+        definition.session_mode = SessionMode::Fresh;
+        definition.visibility = Some(Visibility::Headless);
+        let (_, firing, agent) = completed_run(&mut registry, definition);
+        let source = agent.session.as_ref().unwrap();
+        registry.stop_agent_process(source, 225).unwrap();
+        registry
+            .finish_automation_release(firing.id, &agent, 230)
+            .unwrap();
+        let history = registry.automation_run_detail(firing.id).unwrap();
+        assert_eq!(history.agent.as_ref(), Some(&agent));
+        assert!(registry.agents(None).unwrap().is_empty());
+
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        let older_version = super::super::AUTOMATION_PANES_SCHEMA - 1;
+        assert_eq!(
+            Registry::downgrade_at(&path, older_version).unwrap(),
+            Some(super::super::SCHEMA_VERSION)
+        );
+        let older = super::super::schema::open_readonly(&path).unwrap();
+        let record: String = older
+            .query_row(
+                "SELECT record FROM agents WHERE id=?1 AND closed=1",
+                [agent.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let closed: crate::agent_execution::Agent = decode(&record).unwrap();
+        assert_eq!(
+            closed,
+            crate::agent_execution::Agent {
+                closed: true,
+                ..agent.clone()
+            }
+        );
+        drop(older);
+
+        let mut registry = Registry::at(&path).unwrap();
+        assert!(registry.agents(None).unwrap().is_empty());
+        assert!(registry.archived_automation_session(source.id()).unwrap());
+        assert!(registry.agent_process_ended(agent.id).unwrap());
+        assert_eq!(registry.automation_run_detail(firing.id).unwrap(), history);
+        let pane = registry.open_automation_pane(agent.id, source).unwrap();
+        assert!(registry.pane_view(pane.id).unwrap().is_some());
+    }
+
+    #[test]
     fn a_saved_workspace_transcript_survives_firing_release() {
         use crate::agent_execution::HostedSession;
 

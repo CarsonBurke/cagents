@@ -1058,6 +1058,9 @@ const QUEUE_PREVIEW_BYTES: usize = prompt::QUEUE_PREVIEW_BYTES;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueueTiming {
     NextStep,
+    /// At the turn's next step, which waits for the provider to finish
+    /// compacting the conversation.
+    AfterCompaction,
     /// Sent into the running turn, which the agent reads at its next step;
     /// it can no longer be taken back.
     WithAgent,
@@ -1076,20 +1079,24 @@ impl QueueTiming {
     /// is on its way back, held for the reader, or a Send now under way
     /// says otherwise. That one says it as the queue's heading does: the
     /// message goes at the turn's next step, or is on its way while the
-    /// provider has yet to answer or cut the turn short for it.
+    /// provider has yet to answer or cut the turn short for it. A confirmed
+    /// compaction explains why it is still waiting.
     fn of_provider_message(
         delivery: chat::QueueDelivery,
         recalling: bool,
         held: bool,
         send_now: Option<chat::SendNow>,
+        compacting: bool,
     ) -> Self {
         match (delivery, send_now) {
             // Already sent, it goes nowhere else, whatever else is asked.
             (chat::QueueDelivery::WithAgent, _) => Self::WithAgent,
             _ if recalling => Self::Leaving,
+            (_, Some(send_now)) if send_now.in_flight() && compacting => Self::AfterCompaction,
             (_, Some(chat::SendNow::Delivering)) => Self::NextStep,
             (_, Some(chat::SendNow::Requested | chat::SendNow::Stopped)) => Self::Leaving,
             _ if held => Self::Held,
+            (chat::QueueDelivery::NextStep, _) if compacting => Self::AfterCompaction,
             (chat::QueueDelivery::NextStep, _) => Self::NextStep,
             (chat::QueueDelivery::NextTurn, _) => Self::NextTurn,
         }
@@ -1101,6 +1108,10 @@ impl QueueTiming {
     fn mark(self) -> Option<(Icon, &'static str)> {
         Some(match self {
             Self::NextStep => (Icon::Send, "Goes in at the agent's next step"),
+            Self::AfterCompaction => (
+                Icon::Send,
+                "Waiting for the agent to finish compacting the conversation",
+            ),
             Self::WithAgent => (
                 Icon::Send,
                 "With the agent, which reads it at its next step; it can't be taken back",
@@ -3648,6 +3659,14 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
     }
 
+    pub(super) fn provider_compacting(&self) -> bool {
+        self.snapshot.compacting && self.connected() && !self.provider_stopped()
+    }
+
+    fn waiting_for_compaction(&self) -> bool {
+        self.provider_compacting() && !self.snapshot.stopping()
+    }
+
     /// How a Send now asked for stands, while something is left for it to
     /// send.
     fn send_now_standing(&self) -> Option<chat::SendNow> {
@@ -3660,14 +3679,19 @@ impl Runtime {
     /// the messages go. Once the provider has said that the turn takes them
     /// in without being stopped, they go at its next step, which may be a
     /// while: a turn compacting the conversation takes nothing until it has
-    /// finished. A stop under way comes first, since it decides what happens
-    /// to them.
+    /// finished, which the heading says when the provider reports it. A stop
+    /// under way comes first, since it decides what happens to them.
     pub(super) fn queue_title(&self, count: usize) -> String {
         let send_now = self.send_now_count();
         let provider = self.session.launch.provider.label();
         match self.snapshot.send_now {
             _ if self.snapshot.stopping() && send_now > 0 => {
                 format!("Queued · {count} · waiting for the turn to stop")
+            }
+            Some(standing)
+                if standing.in_flight() && self.waiting_for_compaction() && send_now > 0 =>
+            {
+                format!("Queued · {count} · waiting for compaction")
             }
             Some(chat::SendNow::Requested) if send_now > 0 => {
                 format!("Queued · {count} · sending now…")
@@ -3741,6 +3765,11 @@ impl Runtime {
             _ if self.snapshot.stopping() => {
                 format!("{provider} is stopping this turn; send {it} once it has stopped.").into()
             }
+            Some(standing) if standing.in_flight() && self.waiting_for_compaction() => format!(
+                "{} for {provider} to finish compacting the conversation.",
+                if count == 1 { "It waits" } else { "They wait" }
+            )
+            .into(),
             Some(chat::SendNow::Declined) => format!(
                 "{provider} couldn't take {it} early, so {they} in the queue. You can try again \
                  once the queue changes."
@@ -3891,12 +3920,63 @@ impl Runtime {
         if self.finished_outcome() != TurnOutcome::Unknown {
             return None;
         }
-        let (caption, full) = self.closing_caption()?;
+        let (_, full) = self.closing_caption()?;
         let when = &self.finished_stamp.as_ref()?.when;
         let severity = crate::app::NoticeSeverity::Warning;
-        let mut text = format!(
-            "This turn ended {when} without reporting whether its work finished. Check what it did before relying on it."
+        let own_stop = self.snapshot.unknown_turn_stopped_by_reader;
+        let body = widget::tooltip(
+            crate::app::notice_body(self.unknown_outcome_text(when)),
+            design::caption(full),
+            widget::tooltip::Position::Top,
         );
+        let check = self.composer_is_untouched().then(|| {
+            let id = card_control_id(self.target.card, "check-and-continue");
+            let message = action(Action::CheckAndContinue(self.target));
+            let name = "Ask the agent to check its work, then carry on";
+            // After the reader's own Stop, carrying on is the lesser choice.
+            if own_stop {
+                crate::app::notice_surface_quiet_action(
+                    severity,
+                    CHECK_AND_CONTINUE_LABEL,
+                    name,
+                    id,
+                    message,
+                )
+            } else {
+                crate::app::notice_surface_action(
+                    severity,
+                    CHECK_AND_CONTINUE_LABEL,
+                    name,
+                    id,
+                    message,
+                )
+            }
+        });
+        Some(
+            widget::container(crate::app::notice_surface(
+                severity,
+                body.into(),
+                check,
+                false,
+            ))
+            .max_width(super::layout::READING_COLUMN)
+            .into(),
+        )
+    }
+
+    /// What the unknown-outcome notice says. After the reader's own Stop it
+    /// says so first, and the way on is offered as the lesser choice, so it
+    /// doesn't read as a push to resume what they just stopped.
+    pub(super) fn unknown_outcome_text(&self, when: &str) -> String {
+        let mut text = if self.snapshot.unknown_turn_stopped_by_reader {
+            format!(
+                "Stopped {when}. Some of its work may have finished first, so check what it did before relying on it."
+            )
+        } else {
+            format!(
+                "This turn ended {when} without reporting whether its work finished. Check what it did before relying on it."
+            )
+        };
         // A chat the provider will run again by itself is not done, and may
         // find out for itself.
         if let Some(again) =
@@ -3904,30 +3984,7 @@ impl Runtime {
         {
             text = format!("{text} This chat {again}.");
         }
-        let body = widget::tooltip(
-            crate::app::notice_body(text),
-            design::caption(full),
-            widget::tooltip::Position::Top,
-        );
-        let check = self.composer_is_untouched().then(|| {
-            crate::app::notice_surface_action(
-                severity,
-                CHECK_AND_CONTINUE_LABEL,
-                "Ask the agent to check its work, then carry on",
-                card_control_id(self.target.card, "check-and-continue"),
-                action(Action::CheckAndContinue(self.target)),
-            )
-        });
-        Some(crate::ui_controls::labelled(
-            widget::container(crate::app::notice_surface(
-                severity,
-                body.into(),
-                check,
-                false,
-            ))
-            .max_width(super::layout::READING_COLUMN),
-            caption,
-        ))
+        text
     }
 
     /// The closing caption, when it stands in `item`'s footer. A turn whose
@@ -8417,6 +8474,9 @@ impl Runtime {
             self.row_expanded(item),
         )
             .hash(hasher);
+        if let Some(caption) = self.stopped_turn_caption(item) {
+            caption.hash(hasher);
+        }
         if item.content.is_step() {
             disclosure::item_duration_ms(item, now)
                 .map(|millis| millis / 1_000)
@@ -8643,6 +8703,7 @@ impl Runtime {
                                 cached.revision,
                                 self.row_owners.identity(item),
                                 self.row_expanded(item),
+                                self.stopped_turn_caption(item),
                             )
                                 .hash(&mut revision);
                             revision.finish()
@@ -8950,6 +9011,7 @@ impl Runtime {
         let mut rows = Vec::new();
         let held = self.queue_held();
         let send_now = self.send_now_standing();
+        let compacting = self.waiting_for_compaction();
         for queued in &self.snapshot.queued_messages {
             if self.queue_taken_back(&queued.id) {
                 continue;
@@ -9018,7 +9080,13 @@ impl Runtime {
                 ));
             }
             rows.push(queue_row(
-                QueueTiming::of_provider_message(queued.delivery, recalling, held, send_now),
+                QueueTiming::of_provider_message(
+                    queued.delivery,
+                    recalling,
+                    held,
+                    send_now,
+                    compacting,
+                ),
                 preview.as_ref().map_or_else(
                     || Cow::Borrowed("Message…"),
                     |preview| Cow::Owned(preview.preview.to_string()),
@@ -9062,6 +9130,7 @@ impl Runtime {
             rows.push(queue_row(
                 match outgoing.mode {
                     _ if !taken => QueueTiming::Leaving,
+                    PromptMode::Steer if compacting => QueueTiming::AfterCompaction,
                     PromptMode::Steer => QueueTiming::NextStep,
                     _ => QueueTiming::NextTurn,
                 },
@@ -9779,10 +9848,15 @@ impl Runtime {
         } else {
             None
         };
-        let heading = notice.map_or_else(
-            || self.delivery_heading(*kind, from, sender, summary, body),
-            |notice| notice.summary.plain().to_string(),
-        );
+        let stopped = self.stopped_turn_caption(item);
+        let heading = if let Some(caption) = stopped {
+            caption.to_owned()
+        } else {
+            notice.map_or_else(
+                || self.delivery_heading(*kind, from, sender, summary, body),
+                |notice| notice.summary.plain().to_string(),
+            )
+        };
         let (first, remainder) = heading
             .split_once(['\r', '\n'])
             .map_or((heading.as_str(), ""), |(first, rest)| {
@@ -9802,7 +9876,7 @@ impl Runtime {
         } = self.delivery_outcome(
             *kind,
             monitor,
-            chat::is_stopped_notice(&item.content),
+            stopped.is_some(),
             from,
             sender,
             first,
@@ -10658,8 +10732,11 @@ fn field_view<'a>(
             .unwrap_or("");
         let request_id = request.id.clone();
         let field_id = field.id.clone();
-        // A field with only its question, as Antigravity's are, is named by it.
-        let name = if field.label.is_empty() {
+        // Claude uses the whole question as the field ID and the label as a
+        // short heading. Name its answer box after the question.
+        let claude_prompt =
+            request.description == chat::CLAUDE_QUESTION_WAITING && field.description == field.id;
+        let name = if field.label.is_empty() || claude_prompt {
             field.description.as_str()
         } else {
             field.label.as_str()

@@ -1197,7 +1197,7 @@ struct Claude {
     /// The turn in which Claude Code refused a courier steer. That turn takes
     /// no further one, which the courier delivers after it instead.
     courier_refused_turn: Option<u64>,
-    interruption: Option<bool>,
+    interruption: Option<StopProgress>,
     /// Unanswered Stops, including recent controls already retired by a
     /// result or the other attempt's answer.
     stop_requests: VecDeque<StopRequest>,
@@ -1966,6 +1966,9 @@ impl Claude {
             ));
         }
         self.streams.stop("");
+        if self.interruption == Some(StopProgress::Accepted { reader: true }) {
+            step.events.push(Event::ReaderStopAccepted);
+        }
         self.finish_without_result(
             &id,
             crate::notifications::Kind::Interrupted,
@@ -2238,7 +2241,8 @@ impl Claude {
     fn stopping(&self) -> bool {
         self.activity.is_busy()
             && match self.interruption {
-                Some(accepted) => accepted || self.turn_start.is_started(),
+                Some(StopProgress::Accepted { .. }) => true,
+                Some(StopProgress::Pending) => self.turn_start.is_started(),
                 None => false,
             }
     }
@@ -2368,6 +2372,58 @@ impl Claude {
             self.retired.pop_front();
         }
     }
+    fn interrupt(&mut self, reader: bool) -> Result<Step, String> {
+        let generation = self.attention_generation;
+        // Either of two attempts can confirm Stop. Further presses
+        // leave room for other controls if Claude never answers.
+        if matches!(self.interruption, Some(StopProgress::Accepted { .. }))
+            || self
+                .controls
+                .values()
+                .filter(|request| interrupt_generation(request) == Some(generation))
+                .nth(1)
+                .is_some()
+        {
+            return Ok(Step::default());
+        }
+        let mut step = self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
+        let in_courier_gap = self.awaiting_courier && !self.turn_start.is_started();
+        if in_courier_gap || !self.activity.is_busy() {
+            self.between_turn_stop_generation = Some(generation);
+        }
+        let held_message = self
+            .submissions
+            .iter()
+            .find(|(_, submission)| submission.courier && !submission.released)
+            .map(|(id, _)| id.clone());
+        self.stop_requests.push_back(StopRequest {
+            request_id: string(&step.writes[0], "request_id").to_owned(),
+            generation,
+            reader,
+            in_courier_gap,
+            held_message,
+        });
+        // Make room for MAX_PENDING recent retired Stops even when
+        // every control slot is occupied. Pending Stops keep their scope.
+        if self.stop_requests.len() > 2 * MAX_PENDING
+            && let Some(oldest_retired) = self
+                .stop_requests
+                .iter()
+                .position(|stop| !self.controls.contains_key(&stop.request_id))
+        {
+            self.stop_requests.remove(oldest_retired);
+        }
+        self.interruption = self.activity.is_busy().then_some(StopProgress::Pending);
+        // Until the turn ends it takes nothing more: what is written
+        // meanwhile waits rather than steer into a turn being stopped.
+        // What the turn last reported is over: should Claude Code
+        // refuse the Stop, the turn goes on at work.
+        if self.stopping() {
+            self.status(true, WORKING, &mut step);
+        }
+        Ok(step)
+    }
+
     fn clear_stop(&mut self) {
         self.interruption = None;
         if matches!(self.idle_result, Some(IdleResult::AwaitingStop)) {
@@ -2390,11 +2446,11 @@ impl Claude {
         }
     }
 
-    fn interrupt_accepted(&mut self, generation: u64, step: &mut Step) {
+    fn interrupt_accepted(&mut self, generation: u64, reader: bool, step: &mut Step) {
         if let Some(ended) = self.deferred_attention.remove(&generation) {
             self.finish_deferred(generation, ended, true, step);
         } else if generation == self.attention_generation && self.interruption.is_some() {
-            self.interruption = Some(true);
+            self.interruption = Some(StopProgress::Accepted { reader });
             if matches!(self.idle_result, Some(IdleResult::AwaitingStop)) {
                 self.idle_result = None;
                 if self.can_recover_idle_prompt() {
@@ -2918,14 +2974,14 @@ impl Claude {
                         let matching: Vec<_> =
                             answers.iter().filter(|a| a.field == field.id).collect();
                         if matching.len() != 1 {
-                            return Err(format!("Missing or duplicate answer for {}", field.label));
+                            return Err(format!("Missing or duplicate answer for “{}”", field.id));
                         }
                         let values = &matching[0].values;
                         if values.is_empty()
                             || (!field.multiple && values.len() != 1)
                             || values.iter().any(|s| s.trim().is_empty())
                         {
-                            return Err(format!("Invalid answer for {}", field.label));
+                            return Err(format!("Invalid answer for “{}”", field.id));
                         }
                         result.insert(field.id, Value::String(values.join(", ")));
                     }
@@ -5977,6 +6033,14 @@ impl Adapter for Claude {
         }
         Ok(step)
     }
+    fn interrupt_by_reader(&mut self) -> Result<Step, String> {
+        if self.history_only {
+            self.command(Command::Interrupt)
+        } else {
+            self.interrupt(true)
+        }
+    }
+
     fn command(&mut self, command: Command) -> Result<Step, String> {
         if self.history_only {
             match command {
@@ -6033,57 +6097,7 @@ impl Adapter for Claude {
                     .ok_or("Claude has not reported a task for this subagent yet")?;
                 self.control(json!({"subtype":"stop_task", "task_id":task}))
             }
-            Command::Interrupt => {
-                let generation = self.attention_generation;
-                // Either of two attempts can confirm Stop. Further presses
-                // leave room for other controls if Claude never answers.
-                if self.interruption == Some(true)
-                    || self
-                        .controls
-                        .values()
-                        .filter(|request| interrupt_generation(request) == Some(generation))
-                        .nth(1)
-                        .is_some()
-                {
-                    return Ok(Step::default());
-                }
-                let mut step =
-                    self.control(json!({"subtype":"interrupt", "_cagents_turn": generation}))?;
-                let in_courier_gap = self.awaiting_courier && !self.turn_start.is_started();
-                if in_courier_gap || !self.activity.is_busy() {
-                    self.between_turn_stop_generation = Some(generation);
-                }
-                let held_message = self
-                    .submissions
-                    .iter()
-                    .find(|(_, submission)| submission.courier && !submission.released)
-                    .map(|(id, _)| id.clone());
-                self.stop_requests.push_back(StopRequest {
-                    request_id: string(&step.writes[0], "request_id").to_owned(),
-                    generation,
-                    in_courier_gap,
-                    held_message,
-                });
-                // Make room for MAX_PENDING recent retired Stops even when
-                // every control slot is occupied. Pending Stops keep their scope.
-                if self.stop_requests.len() > 2 * MAX_PENDING
-                    && let Some(oldest_retired) = self
-                        .stop_requests
-                        .iter()
-                        .position(|stop| !self.controls.contains_key(&stop.request_id))
-                {
-                    self.stop_requests.remove(oldest_retired);
-                }
-                self.interruption = self.activity.is_busy().then_some(false);
-                // Until the turn ends it takes nothing more: what is written
-                // meanwhile waits rather than steer into a turn being stopped.
-                // What the turn last reported is over: should Claude Code
-                // refuse the Stop, the turn goes on at work.
-                if self.stopping() {
-                    self.status(true, WORKING, &mut step);
-                }
-                Ok(step)
-            }
+            Command::Interrupt => self.interrupt(false),
             Command::SetModel { model, reasoning } => {
                 if !self.ready {
                     return Err("Claude is still initializing".into());
@@ -6264,6 +6278,13 @@ impl Adapter for Claude {
 
     fn compaction_pending(&self) -> bool {
         self.tracked_compaction.is_some()
+    }
+
+    /// Claude Code reports a compaction, its own or `/compact`'s, by its
+    /// `compacting` status until it clears it, writes the boundary, says it
+    /// failed or ends the turn.
+    fn compacting(&self) -> bool {
+        self.activity.is_compacting()
     }
 
     /// Claude Code takes a "next" message into the running turn at its next
@@ -6700,7 +6721,7 @@ impl Claude {
                                 self.controls.retain(|_, other| {
                                     interrupt_generation(other) != Some(generation)
                                 });
-                                self.interrupt_accepted(generation, &mut step);
+                                self.interrupt_accepted(generation, stop.reader, &mut step);
                             }
                             self.settle_awaiting_courier(&mut step);
                             return Ok(step);
@@ -7155,7 +7176,9 @@ impl Claude {
                 // is still at work on them.
                 let handing_over = made_way && !self.queued.is_empty();
                 self.send_now_request = None;
-                self.set_send_now(None, &mut step);
+                // The control request is over, but the queue is still on its
+                // way. Its next turn can compact before starting any message.
+                self.set_send_now(handing_over.then_some(chat::SendNow::Stopped), &mut step);
                 if made_way {
                     // Its stop record has already been drawn where it was.
                     self.stop_marked = false;
@@ -7175,7 +7198,8 @@ impl Claude {
                 // acknowledgement when the result gives no explicit verdict.
                 let stopped = !made_way
                     && (native_stop
-                        || (interruption == Some(true) && frame["terminal_reason"] != "completed"));
+                        || (matches!(interruption, Some(StopProgress::Accepted { .. }))
+                            && frame["terminal_reason"] != "completed"));
                 let result_id = frame["uuid"]
                     .as_str()
                     .map(str::to_owned)
@@ -7240,9 +7264,8 @@ impl Claude {
                 if had_turn || frame["uuid"].as_str().is_some() {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
-                if handing_over {
-                    self.hand_over = Some(format!("claude:{result_id}"));
-                } else if had_turn || frame["uuid"].as_str().is_some() {
+                self.hand_over = handing_over.then(|| format!("claude:{result_id}"));
+                if !handing_over && (had_turn || frame["uuid"].as_str().is_some()) {
                     use crate::notifications::Kind;
                     let key = Some(format!("claude:{result_id}"));
                     let outcome = if stopped {
@@ -7258,7 +7281,7 @@ impl Claude {
                     }
                     // A late acknowledgement can only change the outcome
                     // of an abort-shaped error or a named abort.
-                    let awaiting_stop = interruption == Some(false) && !stopped;
+                    let awaiting_stop = interruption == Some(StopProgress::Pending) && !stopped;
                     if awaiting_stop
                         && cut_short(&frame)
                         && (frame["is_error"] == true || frame["terminal_reason"].is_string())
@@ -7473,7 +7496,9 @@ impl Claude {
                             {
                                 self.turn_prompt = Some(id.into());
                             }
-                            self.hand_over = None;
+                            if self.hand_over.take().is_some() {
+                                self.set_send_now(None, &mut step);
+                            }
                             if self
                                 .turn_prompt
                                 .as_deref()
@@ -9763,9 +9788,16 @@ enum IdleResult {
     WaitingForResult(Instant),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopProgress {
+    Pending,
+    Accepted { reader: bool },
+}
+
 struct StopRequest {
     request_id: String,
     generation: u64,
+    reader: bool,
     in_courier_gap: bool,
     held_message: Option<String>,
 }
@@ -10002,8 +10034,10 @@ fn question_fields(input: &Value) -> Result<Vec<Field>, String> {
         }
         fields.push(Field {
             id: text.into(),
-            label: text.into(),
-            description: string(question, "header").into(),
+            // The chip-sized header ("Report") names the question as Codex's
+            // does; the question itself is what the reader answers.
+            label: string(question, "header").into(),
+            description: text.into(),
             choices,
             multiple: question["multiSelect"].as_bool().unwrap_or(false),
             secret: false,
@@ -10271,7 +10305,7 @@ impl Claude {
                     if self.can_recover_idle_prompt() {
                         if exact_command
                             || self.turn_start.is_confirmed()
-                            || self.interruption == Some(true)
+                            || matches!(self.interruption, Some(StopProgress::Accepted { .. }))
                             || self.turn_prompt_received
                             || self
                                 .turn_prompt

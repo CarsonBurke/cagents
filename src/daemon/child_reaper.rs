@@ -241,21 +241,31 @@ impl Reservation {
     /// Failure returns every ownership object intact. Insertion and wakeup are
     /// atomic to the worker: it cannot observe a transfer that is rolled back.
     pub fn retain(self, child: Child, pin: PinnedChild) -> Result<(), RetainError> {
-        self.retain_with_recovery(child, pin, false)
+        self.retain_with_exit_policy(child, pin, ExitPolicy::Required)
     }
 
     /// Only a registered terminal holder retained after unconfirmed ordinary
     /// shutdown may outlive this daemon without blocking its exit. Its recovery
     /// record remains authoritative; the reaper still owns the exact child.
     pub fn retain_recoverable(self, child: Child, pin: PinnedChild) -> Result<(), RetainError> {
-        self.retain_with_recovery(child, pin, true)
+        self.retain_with_exit_policy(child, pin, ExitPolicy::Recoverable)
     }
 
-    fn retain_with_recovery(
+    /// Keep reaping a cancelled holder while the daemon runs. The caller must
+    /// have closed its launch gate without ever granting it publication.
+    pub fn retain_cancelled_before_grant(
+        self,
+        child: Child,
+        pin: PinnedChild,
+    ) -> Result<(), RetainError> {
+        self.retain_with_exit_policy(child, pin, ExitPolicy::CancelledBeforeGrant)
+    }
+
+    fn retain_with_exit_policy(
         mut self,
         child: Child,
         pin: PinnedChild,
-        recoverable: bool,
+        exit_policy: ExitPolicy,
     ) -> Result<(), RetainError> {
         if let Err(error) = validate(&child, &pin) {
             return Err((error, child, pin, self));
@@ -283,7 +293,7 @@ impl Reservation {
             pin: Some(pin),
             ticket: self.ticket,
             suspended: false,
-            recoverable,
+            exit_policy,
             exit_announced: None,
         });
         if let Err(error) = service.wake() {
@@ -298,7 +308,7 @@ impl Reservation {
                 self,
             ));
         }
-        if recoverable && state.quarantined[slot] == Some(self.ticket) {
+        if exit_policy == ExitPolicy::Recoverable && state.quarantined[slot] == Some(self.ticket) {
             // Only successful transfer into recoverable custody clears this
             // handoff quarantine. Every failed transfer returns it unchanged.
             state.quarantined[slot] = None;
@@ -306,7 +316,7 @@ impl Reservation {
         self.slot = None;
         service.progress(&mut state);
         drop(state);
-        if recoverable {
+        if exit_policy != ExitPolicy::Required {
             crate::daemon::wake();
         }
         Ok(())
@@ -331,7 +341,7 @@ impl Reservation {
             pin,
             ticket: self.ticket,
             suspended: true,
-            recoverable: false,
+            exit_policy: ExitPolicy::Required,
             exit_announced: None,
         });
         if state.failure.is_none() {
@@ -364,12 +374,19 @@ impl Drop for Reservation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExitPolicy {
+    Required,
+    Recoverable,
+    CancelledBeforeGrant,
+}
+
 struct Entry {
     child: Child,
     pin: Option<PinnedChild>,
     ticket: u64,
     suspended: bool,
-    recoverable: bool,
+    exit_policy: ExitPolicy,
     /// When its pin first reported an exit that the child could not yet be
     /// reaped for; see [`EXIT_SETTLE`].
     exit_announced: Option<std::time::Instant>,
@@ -395,24 +412,46 @@ struct State {
     progress_epoch: u64,
 }
 impl State {
+    fn has_retained_ownership(&self) -> bool {
+        self.entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.exit_policy != ExitPolicy::CancelledBeforeGrant)
+            || self.quarantined.iter().any(Option::is_some)
+    }
+
     fn can_seal_exit(&self) -> bool {
         if !self.admission_closed {
             return false;
         }
+        let cancelled = self
+            .entries
+            .iter()
+            .flatten()
+            .filter(|entry| entry.exit_policy == ExitPolicy::CancelledBeforeGrant)
+            .count();
         ExitReadiness {
             capacity: self.entries.len(),
-            free: self.free.len(),
+            // These entries own only a pending wait. Keep their slots occupied
+            // while serving, but ignore them when deciding to exit.
+            free: self.free.len() + cancelled,
             failure: self.failure.is_some(),
             fatal: self.fatal,
             worker_alive: self.worker_alive,
             stopping: self.stopping,
             quarantined: self.quarantined.iter().any(Option::is_some),
         }
-        .can_seal_exit(self.entries.iter().flatten().map(|entry| ExitCustody {
-            recoverable: entry.recoverable,
-            suspended: entry.suspended,
-            has_pin: entry.pin.is_some(),
-        }))
+        .can_seal_exit(
+            self.entries
+                .iter()
+                .flatten()
+                .filter(|entry| entry.exit_policy != ExitPolicy::CancelledBeforeGrant)
+                .map(|entry| ExitCustody {
+                    recoverable: entry.exit_policy == ExitPolicy::Recoverable,
+                    suspended: entry.suspended,
+                    has_pin: entry.pin.is_some(),
+                }),
+        )
     }
 }
 
@@ -483,14 +522,12 @@ impl Service {
 
     fn has_retained_ownership(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.entries.iter().any(Option::is_some) || state.quarantined.iter().any(Option::is_some)
+        state.has_retained_ownership()
     }
 
     fn retained_custody_error(&self) -> Option<String> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let owns_children = state.entries.iter().any(Option::is_some)
-            || state.quarantined.iter().any(Option::is_some);
-        if !owns_children {
+        if !state.has_retained_ownership() {
             return None;
         }
         let suspended = state.entries.iter().flatten().any(|entry| entry.suspended);
@@ -821,6 +858,16 @@ impl Service {
                     {
                         settling = true;
                         continue;
+                    }
+                    result if entry.exit_policy == ExitPolicy::CancelledBeforeGrant => {
+                        tracing::warn!(
+                            pid = entry.child.id(),
+                            ?result,
+                            "could not reap a cancelled unpublished holder after exit readiness"
+                        );
+                        state.entries[*slot].take();
+                        state.free.push(*slot);
+                        true
                     }
                     result => {
                         entry.suspended = true;
@@ -1161,6 +1208,29 @@ mod tests {
         let mut state = recoverable_exit_readiness(2);
         state.quarantined = true;
         assert!(!state.can_seal_exit([RECOVERABLE_CUSTODY; 2].into_iter()));
+    }
+
+    #[test]
+    fn exit_drain_does_not_wait_for_a_holder_cancelled_before_grant() {
+        let reaper = TestService::new(1);
+        let reservation = reaper.reserve().unwrap();
+        let mut holder = DrainChild::spawn();
+        let drain = reaper.begin_exit_drain();
+        assert!(!drain.try_seal_absence());
+
+        reservation
+            .retain_cancelled_before_grant(
+                holder.child.take().unwrap(),
+                holder.pin.try_clone().unwrap(),
+            )
+            .unwrap();
+        assert!(!reaper.service.has_retained_ownership());
+        assert!(drain.try_seal_absence());
+        assert!(!holder.pin.exited().unwrap());
+
+        drop(holder.stdin.take());
+        reaper.await_free(1);
+        holder.assert_original_reaped();
     }
 
     #[test]

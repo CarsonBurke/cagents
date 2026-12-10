@@ -234,6 +234,16 @@ fn console_requests_read_as_questions_with_the_ids_to_answer_them() {
     );
     assert!(text.contains("Field base: Where it lands"), "{text}");
     assert!(text.contains("\nCurrently: main."), "{text}");
+    let mut claude = request.clone();
+    claude.fields[0].id = "Which crash report?".into();
+    claude.fields[0].label = "Report".into();
+    claude.fields[0].description = "Which crash report?".into();
+    let text = console_request(&claude);
+    assert!(
+        text.contains("Field Which crash report? (Report)\n"),
+        "{text}"
+    );
+    assert!(text.ends_with(r#"[{"field":"Which crash report?","values":["VALUE"]}]"#));
     request.fields[0].choices_only = true;
     let text = console_request(&request);
     assert!(

@@ -1049,6 +1049,7 @@ fn recorded_message_timestamp_reads_relative_to_now_and_says_when_it_changes() {
 #[test]
 fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     use iced::advanced::widget::{Operation, operation::TextInput};
+    use iced::advanced::{Layout, mouse};
     #[derive(Default)]
     struct Inputs(Vec<String>);
     impl Operation for Inputs {
@@ -1079,14 +1080,19 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
         initial: String::new(),
         choices_only,
     };
+    let question = "Which color should I use?";
     let request = chat::Request {
         kind: chat::RequestKind::Question,
         id: "ask".into(),
         title: "Questions".into(),
-        description: String::new(),
+        description: chat::CLAUDE_QUESTION_WAITING.into(),
         fields: vec![
             field("closed", vec![choice("warm"), choice("dry")], true),
-            field("open", vec![choice("green"), choice("red")], false),
+            chat::Field {
+                label: "Color".into(),
+                description: question.into(),
+                ..field(question, vec![choice("green"), choice("red")], false)
+            },
             // A field with nothing to choose takes text whatever it says.
             field("plain", vec![], true),
         ],
@@ -1109,7 +1115,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     let renderer = crate::app::tests::headless_renderer();
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
     let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
-    let typed_into: Vec<&str> = ["closed", "open", "plain"]
+    let typed_into: Vec<&str> = ["closed", question, "plain"]
         .into_iter()
         .filter(|field| {
             inputs
@@ -1118,7 +1124,16 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
                 .any(|id| id.contains(&format!(".ask.{field}")))
         })
         .collect();
-    assert_eq!(typed_into, ["open", "plain"], "{:?}", inputs.0);
+    assert_eq!(typed_into, [question, "plain"], "{:?}", inputs.0);
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let names: Vec<_> = a11y_nodes(&nodes)
+        .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::TextInput)
+        .filter_map(|node| node.node().label())
+        .collect();
+    assert_eq!(names, [question, "plain"]);
 
     // This view denies without a note, so it offers no box for one.
     let approval = chat::Request {
@@ -2000,7 +2015,11 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     let answer = runtime.snapshot.items[1].clone();
     assert_eq!(runtime.closing_footer(&answer), None);
     assert!(runtime.unknown_outcome_notice().is_some());
-
+    assert!(
+        runtime
+            .unknown_outcome_text("5 min ago")
+            .starts_with("This turn ended 5 min ago without reporting")
+    );
     // An outcome said after the turn came to rest moves an ordinary finish
     // of the same turn, though a later detail of any other kind does not.
     runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
@@ -2021,6 +2040,113 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
     assert!(runtime.closing_footer(&answer).is_some());
     assert!(runtime.unknown_outcome_notice().is_none());
+}
+
+fn unknown_turn_snapshot(stopped_by_reader: bool) -> chat::Snapshot {
+    chat::Snapshot {
+        ready: true,
+        generation: 2,
+        turn_generation: 1,
+        finished_at: Some(42),
+        detail: chat::TURN_OUTCOME_UNKNOWN.into(),
+        unknown_turn_stopped_by_reader: stopped_by_reader,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_stop_while_the_turn_is_starting_uses_the_hosts_attribution() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.install_snapshot(
+        Arc::new(chat::Snapshot {
+            busy: true,
+            generation: 1,
+            ..Default::default()
+        }),
+        None,
+    );
+    runtime.install_snapshot(Arc::new(unknown_turn_snapshot(true)), None);
+    assert!(
+        runtime
+            .unknown_outcome_text("just now")
+            .starts_with("Stopped just now.")
+    );
+}
+
+#[test]
+fn idle_compaction_keeps_the_unknown_outcome_generic() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let mut snapshot = unknown_turn_snapshot(false);
+    runtime.install_snapshot(Arc::new(snapshot.clone()), None);
+    runtime.install_snapshot(
+        Arc::new(chat::Snapshot {
+            generation: 3,
+            busy: true,
+            detail: "Compacting".into(),
+            ..snapshot.clone()
+        }),
+        None,
+    );
+    snapshot.generation = 4;
+    runtime.install_snapshot(Arc::new(snapshot), None);
+    assert!(
+        runtime
+            .unknown_outcome_text("just now")
+            .starts_with("This turn ended just now")
+    );
+}
+
+#[test]
+fn a_repeated_turn_generation_carries_no_stop_attribution() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.install_snapshot(Arc::new(unknown_turn_snapshot(true)), None);
+    assert!(
+        runtime
+            .unknown_outcome_text("just now")
+            .starts_with("Stopped just now.")
+    );
+    runtime.install_snapshot(
+        Arc::new(chat::Snapshot {
+            generation: 3,
+            ..unknown_turn_snapshot(false)
+        }),
+        None,
+    );
+    assert!(
+        runtime
+            .unknown_outcome_text("just now")
+            .starts_with("This turn ended just now")
+    );
+}
+
+#[test]
+fn a_reopened_stop_notice_exposes_its_wording_and_button_separately() {
+    use super::super::test_support::{a11y_nodes, button_bounds, laid_out};
+    use cosmic::iced::{Size, advanced::Layout, mouse};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.install_snapshot(Arc::new(unknown_turn_snapshot(true)), None);
+    let when = &runtime
+        .finished_stamp
+        .as_ref()
+        .expect("the restored finish time")
+        .when;
+    let wording = runtime.unknown_outcome_text(when);
+    assert!(wording.starts_with("Stopped "));
+    let mut notice = runtime
+        .unknown_outcome_notice()
+        .expect("the restored notice");
+    let renderer = crate::app::tests::headless_renderer();
+    let (tree, layout) = laid_out(&mut notice, &renderer, Size::new(640.0, 400.0));
+    let nodes =
+        notice
+            .as_widget()
+            .a11y_nodes(Layout::new(&layout), &tree, mouse::Cursor::Unavailable);
+    assert!(a11y_nodes(&nodes).any(|node| {
+        node.node().role() == iced_accessibility::accesskit::Role::Paragraph
+            && node.node().label() == Some(wording.as_str())
+    }));
+    assert!(button_bounds(&nodes, CHECK_AND_CONTINUE_LABEL).is_some());
 }
 
 #[test]
@@ -5959,33 +6085,50 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
         at: Some(10),
         ..chat::stopped_notice("turn:stopped".into())
     };
-    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
-    let mut element = runtime.step_view(
-        &item,
-        &runtime.cache[&item.id],
-        design::markdown_settings(&cosmic::theme::active(), design::TEXT_PROSE),
-    );
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
     let renderer = crate::app::tests::headless_renderer();
-    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
-    let accessible =
-        element
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let labels: Vec<_> = a11y_nodes(&accessible)
-        .filter_map(|node| node.node().label().map(|label| (node.node().role(), label)))
-        .collect();
-    assert!(
-        labels
-            .iter()
-            .any(|(_, label)| *label == "You stopped this turn"),
-        "the marker says the turn stopped: {labels:?}"
-    );
-    assert!(
-        labels
-            .iter()
-            .all(|(role, label)| *role != Role::Button && !label.contains("0s")),
-        "a stop has nothing to disclose and no time of its own: {labels:?}"
-    );
+    let revision = |runtime: &Runtime| {
+        use std::hash::Hasher;
+        let mut hash = crate::fingerprint::hasher();
+        runtime.hash_turn_item(0, runtime.cache.get(&item.id), None, None, &mut hash);
+        hash.finish()
+    };
+    let idle_revision = revision(&runtime);
+    for (compacting, detail, caption) in [
+        (false, "", "You stopped this turn"),
+        (true, "Claude is compacting", "You stopped an earlier turn"),
+        (true, chat::TURN_STOPPING, "You stopped an earlier turn"),
+    ] {
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = compacting;
+        snapshot.compacting = compacting;
+        snapshot.detail = detail.into();
+        assert_eq!(revision(&runtime) != idle_revision, compacting);
+        let mut element = runtime.step_view(
+            &item,
+            &runtime.cache[&item.id],
+            design::markdown_settings(&cosmic::theme::active(), design::TEXT_PROSE),
+        );
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 1000.0));
+        let accessible = element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        let labels: Vec<_> = a11y_nodes(&accessible)
+            .filter_map(|node| node.node().label().map(|label| (node.node().role(), label)))
+            .collect();
+        assert!(
+            labels.iter().any(|(_, label)| *label == caption),
+            "the marker says which turn stopped: {labels:?}"
+        );
+        assert!(
+            labels
+                .iter()
+                .all(|(role, label)| *role != Role::Button && !label.contains("0s")),
+            "a stop has nothing to disclose and no time of its own: {labels:?}"
+        );
+    }
 }
 
 #[test]
@@ -13928,41 +14071,65 @@ fn a_held_queue_row_has_its_own_glyph() {
 }
 
 /// While a Send now is under way, each queued row says when its message
-/// goes as the heading does, rather than at the turn's end.
+/// goes as the heading does, including waits on provider-reported compaction.
 #[test]
 fn queued_rows_follow_a_send_now_under_way() {
-    use chat::QueueDelivery::{NextStep, NextTurn};
+    use chat::QueueDelivery::{NextStep, NextTurn, WithAgent};
     use chat::SendNow::{Declined, Delivering, Requested, Stopped};
     let timing = QueueTiming::of_provider_message;
     for delivery in [NextStep, NextTurn] {
         assert_eq!(
-            timing(delivery, false, false, Some(Delivering)),
+            timing(delivery, false, false, Some(Delivering), false),
             QueueTiming::NextStep
         );
         for state in [Requested, Stopped] {
             assert_eq!(
-                timing(delivery, false, false, Some(state)),
+                timing(delivery, false, false, Some(state), false),
                 QueueTiming::Leaving
+            );
+        }
+        // Whatever Send now got to, the compacting turn takes nothing yet.
+        for state in [Requested, Delivering, Stopped] {
+            assert_eq!(
+                timing(delivery, false, false, Some(state), true),
+                QueueTiming::AfterCompaction
             );
         }
         // One on its way back is leaving whatever Send now does.
         assert_eq!(
-            timing(delivery, true, false, Some(Delivering)),
+            timing(delivery, true, false, Some(Delivering), true),
             QueueTiming::Leaving
         );
     }
-    // Declined, or none asked for, leaves each as it was queued.
+    // Declined, or none asked for, leaves each as it was queued, except
+    // that the next step waits for a compaction.
     for send_now in [None, Some(Declined)] {
         assert_eq!(
-            timing(NextTurn, false, false, send_now),
+            timing(NextTurn, false, false, send_now, false),
             QueueTiming::NextTurn
         );
         assert_eq!(
-            timing(NextStep, false, false, send_now),
+            timing(NextTurn, false, false, send_now, true),
+            QueueTiming::NextTurn
+        );
+        assert_eq!(
+            timing(NextStep, false, false, send_now, false),
             QueueTiming::NextStep
         );
-        assert_eq!(timing(NextTurn, false, true, send_now), QueueTiming::Held);
+        assert_eq!(
+            timing(NextStep, false, false, send_now, true),
+            QueueTiming::AfterCompaction
+        );
+        assert_eq!(
+            timing(NextTurn, false, true, send_now, false),
+            QueueTiming::Held
+        );
     }
+    // What the agent already has stays with it.
+    assert_eq!(
+        timing(WithAgent, false, false, Some(Delivering), true),
+        QueueTiming::WithAgent
+    );
 }
 
 /// Send now is disabled while one is under way, which a compaction can make
@@ -13971,35 +14138,26 @@ fn queued_rows_follow_a_send_now_under_way() {
 /// the same.
 #[test]
 fn a_disabled_send_now_says_why_on_hover() {
+    use crate::terminal_ipc::{COMPACTION_STATUS, decoding_from, encoding_for};
     use iced::advanced::{Layout, Shell, clipboard, mouse};
-    let mut runtime = Runtime::draft(
-        Target {
-            card: CardId::new(),
-            generation: 0,
+
+    let snapshot = Snapshot {
+        capabilities: chat::Capabilities {
+            send_queued_now: true,
+            ..chat::Capabilities::default()
         },
-        chat::Session {
-            id: crate::model::TerminalId::new(),
-            launch: chat::Launch {
-                provider: Provider::Claude,
-                recipe: crate::model::LaunchRecipe::shell(PathBuf::from("/unused")).unwrap(),
-                session_id: None,
-                draft_model: None,
-            },
-            proof: None,
-            terminal: None,
-            owned_codex_listener: None,
-            native_continuity: chat::NativeContinuity::ReconnectOnly,
-        },
-        Snapshot::default(),
-        true,
-        crate::settings::EditorSyntaxTheme::default(),
-    );
-    let snapshot = Arc::make_mut(&mut runtime.snapshot);
-    snapshot.capabilities.send_queued_now = true;
-    snapshot.queued_messages = vec![chat::QueuedMessage::new("a".into(), "First".into())];
-    snapshot.busy = true;
-    snapshot.detail = "Claude is compacting the conversation".into();
-    snapshot.send_now = Some(chat::SendNow::Delivering);
+        queued_messages: vec![chat::QueuedMessage::new("a".into(), "First".into())],
+        busy: true,
+        detail: "Claude is compacting the conversation".into(),
+        send_now: Some(chat::SendNow::Delivering),
+        compacting: true,
+        ..Snapshot::default()
+    };
+    let older = COMPACTION_STATUS - 1;
+    let wire = encoding_for(older, || postcard::to_stdvec(&snapshot)).unwrap();
+    let fallback = decoding_from(older, || postcard::from_bytes(&wire)).unwrap();
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.snapshot = Arc::new(fallback);
     let reason = "It goes in at Claude Code's next step, which can wait for work already under \
                   way, such as compacting the conversation.";
     let renderer = crate::app::tests::headless_renderer();
@@ -14075,6 +14233,62 @@ fn a_disabled_send_now_says_why_on_hover() {
         )
         .iter()
         .any(|text| text == "Queued · 1 · goes in at Claude Code's next step")
+    );
+    drop(element);
+
+    // The text above alone (as from an older daemon) keeps the existing
+    // queue wording. A typed compaction lets the queue explain the wait.
+    runtime.snapshot = Arc::new(snapshot);
+    for state in [
+        chat::SendNow::Requested,
+        chat::SendNow::Delivering,
+        chat::SendNow::Stopped,
+    ] {
+        Arc::make_mut(&mut runtime.snapshot).send_now = Some(state);
+        assert_eq!(
+            runtime.queue_title(1),
+            "Queued · 1 · waiting for compaction"
+        );
+    }
+    let mut element = runtime.queue_view(false).unwrap();
+    let (tree, node) = laid_out(&mut element, &renderer, size);
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let send_now = a11y_nodes(&accessible)
+        .find(|node| node.node().label() == Some("Send the queued message now"))
+        .unwrap();
+    assert!(send_now.node().is_disabled());
+    assert_eq!(
+        send_now.node().description(),
+        Some("It waits for Claude Code to finish compacting the conversation.")
+    );
+    drop(element);
+
+    Arc::make_mut(&mut runtime.snapshot).send_now = Some(chat::SendNow::Delivering);
+    runtime.disconnected = true;
+    assert_eq!(
+        runtime.queue_title(1),
+        "Queued · 1 · goes in at Claude Code's next step"
+    );
+    runtime.disconnected = false;
+
+    // A stop under way says that instead: the turn takes nothing more.
+    Arc::make_mut(&mut runtime.snapshot).detail = chat::TURN_STOPPING.into();
+    assert_eq!(
+        runtime.queue_title(1),
+        "Queued · 1 · waiting for the turn to stop"
+    );
+
+    // Once the compaction is over, the heading is as before.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.detail = "Claude is working".into();
+    snapshot.compacting = false;
+    snapshot.send_now = Some(chat::SendNow::Delivering);
+    assert_eq!(
+        runtime.queue_title(1),
+        "Queued · 1 · goes in at Claude Code's next step"
     );
 }
 

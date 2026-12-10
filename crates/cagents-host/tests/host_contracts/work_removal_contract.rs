@@ -7,6 +7,7 @@ use cagents::{
     worktree_content::Verdict,
 };
 use std::{
+    os::unix::fs::symlink,
     path::Path,
     time::{Duration, Instant},
 };
@@ -51,6 +52,19 @@ fn work_rm_with_an_empty_linked_checkout() {
         ".worktrees/empty",
     ]);
 
+    run_git(&[
+        "worktree",
+        "add",
+        "--quiet",
+        "-b",
+        "branch-alias",
+        ".worktrees/other",
+    ]);
+
+    let alias = project.join("checkout-alias");
+    symlink(".worktrees/empty", &alias).unwrap();
+    symlink(".worktrees/empty", project.join("branch-alias")).unwrap();
+
     fixture.start_daemon();
     let project_arg = project.to_str().unwrap();
     fixture.cli(&["project", "open", project_arg]);
@@ -63,6 +77,36 @@ fn work_rm_with_an_empty_linked_checkout() {
     assert!(plan.permits(Keep::Nothing, false).is_ok());
     assert!(preview["removed"].is_null());
     assert!(checkout.join(".git").is_file());
+
+    for name in [
+        alias.to_str().unwrap(),
+        "checkout-alias",
+        ".worktrees/../.worktrees/empty",
+    ] {
+        let preview = fixture.cli(&["work", "rm", name, "--project", project_arg, "--dry-run"]);
+        let alias_plan: RemovalPlan = serde_json::from_value(preview["plan"].clone()).unwrap();
+        assert_eq!(alias_plan.inspection.path, checkout, "{name}");
+        assert_eq!(
+            alias_plan.inspection.token.as_deref(),
+            Some(token),
+            "{name}"
+        );
+        assert!(preview["removed"].is_null());
+        assert!(checkout.join(".git").is_file());
+    }
+
+    let ambiguous = fixture.output(&[
+        "work",
+        "rm",
+        "branch-alias",
+        "--project",
+        project_arg,
+        "--dry-run",
+    ]);
+    assert!(!ambiguous.status.success(), "{ambiguous:?}");
+    let response: serde_json::Value = serde_json::from_slice(&ambiguous.stderr).unwrap();
+    let error = response["error"]["message"].as_str().unwrap();
+    assert!(error.contains("2 cards are named branch-alias"), "{error}");
 
     // Confirmed removal requires the live worktree process census on Linux.
     #[cfg(target_os = "linux")]

@@ -91,11 +91,7 @@ mod views;
 mod workspace_snapshot_tests;
 mod worktree_repair;
 
-const SCHEMA_VERSION: u32 = 55;
-const AUTOMATION_PANES_SCHEMA: u32 = 53;
-const WORKSPACE_AGENT_VISIBILITY_SCHEMA: u32 = 54;
-const LIVE_AGENTS_SCHEMA: u32 = 55;
-pub(in crate::host) use execution::live_agent_source;
+const SCHEMA_VERSION: u32 = 57;
 #[cfg(test)]
 const COMMAND_RUNTIME_TABLES: &[&str] = &[
     "command_project_defaults",
@@ -105,6 +101,11 @@ const COMMAND_RUNTIME_TABLES: &[&str] = &[
 ];
 const BROWSER_OWNERS_SCHEMA: u32 = 39;
 const INTERNAL_CHANNELS_SCHEMA: u32 = 51;
+const SCOPE_RETIREMENTS_SCHEMA: u32 = 53;
+const AUTOMATION_PANES_SCHEMA: u32 = 55;
+const WORKSPACE_AGENT_VISIBILITY_SCHEMA: u32 = 56;
+const LIVE_AGENTS_SCHEMA: u32 = 57;
+pub(in crate::host) use execution::live_agent_source;
 
 /// Wait for another connection's writer rather than failing at admission.
 /// Read-then-write transactions must start immediate so SQLite can use this
@@ -1846,6 +1847,14 @@ fn migrate_through(
     if version < 52 && target >= 52 {
         pane_chat_starts::migrate_local_replacements(tx)?;
         schema::migration_checkpoint(52)?;
+    }
+    if version < SCOPE_RETIREMENTS_SCHEMA && target >= SCOPE_RETIREMENTS_SCHEMA {
+        views::store::migrate_scope_retirements(tx)?;
+        schema::migration_checkpoint(SCOPE_RETIREMENTS_SCHEMA)?;
+    }
+    if version < 54 && target >= 54 {
+        views::store::migrate_operation_tombstones(tx)?;
+        schema::migration_checkpoint(54)?;
     }
     if version < AUTOMATION_PANES_SCHEMA && target >= AUTOMATION_PANES_SCHEMA {
         tx.execute_batch(

@@ -95,6 +95,9 @@ impl Registry {
                 continue;
             }
             let id = saved.pane.id;
+            if super::views::store::retired_by_scope_removal(&transaction, id)? {
+                continue;
+            }
             let mut view = super::views::read(&transaction, &saved.scope)?;
             if !view.retired.contains(&id) || view.panes.iter().any(|pane| pane.id == id) {
                 continue;
@@ -360,6 +363,7 @@ mod tests {
             .unwrap();
         tx.commit().unwrap();
         db.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
+        super::super::execution_deltas::install(&db).unwrap();
         let proof = HostSessionProof {
             host_session_id: HostSessionId::new("host"),
             boot_id: BootId::new("boot"),
@@ -434,6 +438,8 @@ mod tests {
             [channel.to_string()],
         )
         .unwrap();
+        db.execute("UPDATE metadata SET next_channel_ordinal=2", [])
+            .unwrap();
         super::super::views::store::register(&db, &view.scope).unwrap();
         db.execute("UPDATE view_revision_clock SET last=1", [])
             .unwrap();
@@ -1108,5 +1114,62 @@ mod tests {
             .query_row("SELECT closed FROM agents", [], |row| row.get(0))
             .unwrap();
         assert!(closed, "later actual closes must not be undone");
+    }
+
+    #[test]
+    fn an_old_update_floor_cannot_restore_into_a_recreated_scope() {
+        use crate::workspace_model::{ChannelIncarnation, ModelEdit};
+
+        let (mut registry, mut record, agent) = fixture();
+        registry.capture_update_floor(&mut record).unwrap();
+        let id = record.presentations[0].pane.id;
+        close_presentation(&registry, &agent);
+        let Scope::Channel(channel) = agent.placement else {
+            panic!("fixture owns a channel");
+        };
+        let scope = Scope::Channel(channel);
+        let model = registry.model().unwrap();
+        let seen = registry.view_revision(&scope).unwrap();
+        let retired = registry
+            .apply_delta(&ModelEdit::RetireEmptyChannel {
+                home: ChannelIncarnation {
+                    registry: model.identity,
+                    channel,
+                    creation_ordinal: model.channel(channel).unwrap().ordinal,
+                },
+                expected_view_revision: seen,
+            })
+            .unwrap();
+        assert!(retired.changed);
+        registry
+            .apply_delta(&ModelEdit::CreateChannel {
+                id: channel,
+                repository: "/work".into(),
+                title: "Recreated channel".into(),
+                title_source: Default::default(),
+                checkout: None,
+            })
+            .unwrap();
+        assert!(
+            registry.model().unwrap().channel(channel).unwrap().ordinal
+                > model.channel(channel).unwrap().ordinal
+        );
+        // The legacy seed can recreate a scoped tombstone, but it cannot
+        // restore the original scope's authority to reopen this pane.
+        registry
+            .apply_delta(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: vec![],
+                closed: vec![id],
+            })
+            .unwrap();
+        let before = super::super::views::read(&registry.db, &scope).unwrap();
+        assert_eq!(before.retired, vec![id]);
+        registry.restore_update_floor_inner(&mut record).unwrap();
+        assert_eq!(
+            super::super::views::read(&registry.db, &scope).unwrap(),
+            before
+        );
+        assert!(registry.agent(agent.id).unwrap().closed);
     }
 }

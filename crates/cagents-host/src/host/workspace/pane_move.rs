@@ -13,7 +13,7 @@
 //! gives it a new pane in the destination instead: the same conversation,
 //! with no provider started or replayed.
 use super::{
-    super::agent_execution::terminals, Registry, edit_then_guarded, snapshot, unavailable,
+    super::agent_execution::terminals, Registry, edit_then_guarded, snapshot, unavailable, writer,
 };
 use crate::{
     host::state::{ClientId, SharedHost},
@@ -61,6 +61,14 @@ pub(in crate::host) fn move_pane(
     operation: uuid::Uuid,
 ) -> Result<PaneMove, ProtocolError> {
     let mover = terminals::mover(host, origin)?;
+    writer(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .reject_detached_view_operation(operation)
+        .map_err(|error| match error {
+            super::EditError::ChangeRefused(reason) => refused(reason),
+            error => unavailable(error.to_string()),
+        })?;
     let mut made = None;
     let moved = attempt(
         host,
@@ -158,7 +166,7 @@ fn attempt(
                         "This pane shows its project's files, so it stays in that project's channels",
                     ));
                 }
-                *made = make_channel(host, origin, *id, title, project)?;
+                *made = make_channel(host, origin, *id, title, project, operation)?;
                 tried_creation = true;
                 // Read again, so the new channel is checked as any other is.
                 continue;
@@ -252,6 +260,7 @@ fn attempt(
                 .map(|(pane, source)| (*pane, source.as_ref())),
             |seen, db| {
                 if seen {
+                    Registry::guard_detached_view_operation(db, operation)?;
                     return Ok(None);
                 }
                 if let Some(session) = opening {
@@ -353,6 +362,7 @@ fn make_channel(
     id: ChannelId,
     title: &str,
     repository: &Path,
+    operation: uuid::Uuid,
 ) -> Result<Option<Made>, ProtocolError> {
     let title = crate::workspace_model::channel_title(title)
         .ok_or_else(|| refused("Name the new channel: `--new TITLE` with a visible title"))?;
@@ -368,7 +378,7 @@ fn make_channel(
         origin,
         edit,
         None,
-        |_, _| Ok(()),
+        |_, db| Registry::guard_detached_view_operation(db, operation),
         |registry, applied| {
             Ok(applied
                 .changed

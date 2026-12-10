@@ -732,9 +732,15 @@ fn a_recognized_agent_replaces_the_shells_title() {
 
     worker.process_output("\x1b]2;⠂ Offline-mode cleanup\x07".as_bytes().to_vec());
     assert_eq!(titles(&events), ["Offline-mode cleanup"]);
-    // Its spinner's next frame renames nothing.
-    worker.process_output("\x1b]2;⠐ Offline-mode cleanup\x07".as_bytes().to_vec());
-    assert_eq!(titles(&events), Vec::<String>::new());
+    // Its spinner's next frames rename nothing, whether Braille, as earlier
+    // Claude Code drew them, or the circles Claude Code 2.1.325 alternates, nor
+    // does its idle star.
+    for frame in ["⠐", "◐", "◑", "✳"] {
+        worker.process_output(format!("\x1b]2;{frame} Offline-mode cleanup\x07").into_bytes());
+        assert_eq!(titles(&events), Vec::<String>::new(), "{frame}");
+        assert_eq!(worker.reported_title, "Offline-mode cleanup");
+        assert_eq!(worker.display_title, "Offline-mode cleanup");
+    }
     // A placeholder of its own gives way to its provider's name for it,
     // until the provider reports a conversation with none, as after /clear.
     worker.process_output("\x1b]2;✳ Claude Code\x07".as_bytes().to_vec());
@@ -1368,6 +1374,357 @@ fn shell_session(script: &str) -> TerminalSession {
     }
 }
 
+#[test]
+fn failed_fresh_worker_start_closes_or_preserves_its_exact_family() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let holders = paths.directory.join("holders");
+
+    // Even the unfixed worker can leave these fixtures alive on failure.
+    struct Cleanup(Vec<PinnedProcess>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for process in &self.0 {
+                let _ = process.signal(libc::SIGKILL);
+            }
+        }
+    }
+
+    for panic_during_preparation in [false, true] {
+        let fixture = tempdir().unwrap();
+        let ready = fixture.path().join("ready");
+        let transcript = fixture.path().join("transcript");
+        fs::create_dir(&transcript).unwrap();
+        let mut source = shell_session(
+            "trap '' HUP; sleep 60 & printf '%s\\n' \"$!\" > \"$READY.tmp\"; mv \"$READY.tmp\" \"$READY\"; wait",
+        );
+        source
+            .launch
+            .environment
+            .insert("READY".into(), ready.to_str().unwrap().into());
+        if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
+            source
+                .launch
+                .environment
+                .insert("XDG_RUNTIME_DIR".into(), runtime);
+        }
+        source.transcript_path = Some(transcript.clone());
+        source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+            host_session_id: proof.host_session_id.clone(),
+            boot_id: proof.boot_id.clone(),
+            host_incarnation: proof.host_incarnation.clone(),
+        };
+        let socket = crate::terminal::holder::socket(&holders, source.id);
+        let config = || TerminalConfig {
+            holder_recovery: Some(crate::terminal::holder::Recovery {
+                source: source.clone(),
+                previous_sources: Vec::new(),
+                relaunches: Vec::new(),
+                options: Default::default(),
+                execution_environment: None,
+                execution_recipe: None,
+                archived_history: None,
+            }),
+            ..TerminalConfig::default()
+        };
+        let (resume, parked) = crossbeam_channel::bounded(1);
+        let (entered, ready_for_failure) = crossbeam_channel::bounded(1);
+        let worker_source = source.clone();
+        let worker_config = config();
+        let attempt = thread::spawn(move || {
+            TerminalHandle::spawn_with_execution_installed(
+                worker_source,
+                worker_config,
+                None,
+                |_| {},
+                |handle| {
+                    *handle
+                        .inner
+                        .published
+                        .test_before_transcript
+                        .lock()
+                        .unwrap() = Some(Box::new(move || {
+                        entered.send(()).unwrap();
+                        parked.recv_timeout(crate::test_timing::EVENTUALLY).unwrap();
+                        assert!(!panic_during_preparation, "injected preparation panic");
+                    }));
+                    Ok(())
+                },
+            )
+        });
+        ready_for_failure
+            .recv_timeout(crate::test_timing::EVENTUALLY)
+            .unwrap();
+        let record = crate::terminal::holder::discover(&holders, &proof.boot_id)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.terminal == source.id)
+            .unwrap();
+        let mut processes = Cleanup(vec![
+            PinnedProcess::open(record.holder.pid as u32).unwrap(),
+            PinnedProcess::open(record.root.pid as u32).unwrap(),
+        ]);
+        crate::test_timing::eventually("the terminal fixture's HUP-resistant job", || {
+            ready.exists()
+        });
+        let job = fs::read_to_string(&ready).unwrap().trim().parse().unwrap();
+        processes.0.push(PinnedProcess::open(job).unwrap());
+        resume.send(()).unwrap();
+        let error = attempt.join().unwrap().err().unwrap().to_string();
+        if panic_during_preparation {
+            assert!(error.contains("preparation panicked"), "{error}");
+            assert!(processes.0.iter().all(|process| !process.exited().unwrap()));
+            let (recovery, _) = holder::inspect(&socket, &record, &proof).unwrap();
+            assert_eq!(recovery.source.id, source.id);
+            let retry = TerminalHandle::spawn(source.clone(), config(), |_| {})
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(retry.contains("already owns this endpoint"), "{retry}");
+            assert_eq!(fs::read_to_string(&ready).unwrap().trim(), job.to_string());
+
+            fs::remove_dir(&transcript).unwrap();
+            let restored = TerminalHandle::spawn(
+                source.clone(),
+                TerminalConfig {
+                    adoption: Some(socket.clone()),
+                    ..config()
+                },
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(restored.holder_identity(), Some(&record));
+            restored.shutdown().unwrap();
+        } else {
+            assert!(error.contains("open transcript"), "{error}");
+        }
+        let deadline = Instant::now() + WORKER_JOIN_TIMEOUT;
+        for process in &processes.0 {
+            assert!(process.wait_for_exit_until(deadline).unwrap());
+        }
+        assert!(!socket.exists());
+    }
+}
+
+#[test]
+fn unpublished_holder_timeout_leaves_the_id_available() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let fixture = tempdir().unwrap();
+    let stopped = fixture.path().join("stopped");
+    let ran = fixture.path().join("ran");
+    let mut source = shell_session(r#"printf ran > "$LAUNCH_MARKER"; exec /bin/cat"#);
+    source
+        .launch
+        .environment
+        .insert("LAUNCH_MARKER".into(), ran.to_str().unwrap().into());
+    source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let config = || TerminalConfig {
+        holder_recovery: Some(crate::terminal::holder::Recovery {
+            source: source.clone(),
+            previous_sources: Vec::new(),
+            relaunches: Vec::new(),
+            options: Default::default(),
+            execution_environment: None,
+            execution_recipe: None,
+            archived_history: None,
+        }),
+        ..TerminalConfig::default()
+    };
+    let mut stalled = source.clone();
+    stalled.launch.environment.insert(
+        "CAGENTS_TEST_STALL_TERMINAL_PREPARATION".into(),
+        stopped.to_str().unwrap().into(),
+    );
+    let stalled_config = config();
+    let attempt = thread::spawn(move || TerminalHandle::spawn(stalled, stalled_config, |_| {}));
+    let (holder, root) =
+        crate::test_timing::wait_for("the unpublished holder and its parked root", || {
+            let pids = fs::read_to_string(&stopped).ok()?;
+            let (holder, root) = pids.split_once(' ').unwrap();
+            Some((
+                PinnedProcess::open(holder.parse().unwrap()).unwrap(),
+                PinnedProcess::open(root.parse().unwrap()).unwrap(),
+            ))
+        });
+    let Err(error) = attempt.join().unwrap() else {
+        panic!("the stopped holder must time out");
+    };
+    let error = error.to_string();
+    assert!(error.contains("start terminal holder"), "{error}");
+    assert!(holder.exited().unwrap(), "the original holder survived");
+    assert!(
+        root.wait_for_exit(crate::test_timing::EVENTUALLY).unwrap(),
+        "the parked root survived"
+    );
+    assert!(!crate::daemon::child_reaper::has_outstanding_ownership());
+    let holders = paths.directory.join("holders");
+    assert!(!crate::terminal::holder::socket(&holders, source.id).exists());
+
+    assert!(!ran.exists());
+
+    let retry = TerminalHandle::spawn(source.clone(), config(), |_| {}).unwrap();
+    crate::test_timing::eventually("the retried recipe to run", || ran.exists());
+    assert_eq!(retry.holder_identity().unwrap().terminal, source.id);
+    retry.shutdown().unwrap();
+}
+
+#[test]
+fn transcript_failure_after_the_root_is_reaped_leaves_the_id_available() {
+    if !isolated_retirement_worker_case() {
+        fail_transcript_after_root_reap(false);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn transcript_failure_retains_a_job_that_left_the_reaped_roots_session() {
+    if !isolated_retirement_worker_case() {
+        fail_transcript_after_root_reap(true);
+    }
+}
+
+fn fail_transcript_after_root_reap(detached_job: bool) {
+    struct Job(PinnedProcess);
+    impl Drop for Job {
+        fn drop(&mut self) {
+            let _ = self.0.signal(libc::SIGKILL);
+        }
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let fixture = tempdir().unwrap();
+    let release = fixture.path().join("exit");
+    let job_pid = fixture.path().join("job");
+    let transcript = fixture.path().join("transcript");
+    fs::create_dir(&transcript).unwrap();
+    let mut source = shell_session(if detached_job {
+        r#"setsid /bin/sh -c 'echo "$$" > "$JOB_PID.tmp"; mv "$JOB_PID.tmp" "$JOB_PID"; exec sleep 60' </dev/null >/dev/null 2>&1 &
+           until test -e "$EXIT_ROOT"; do sleep .02; done"#
+    } else {
+        r#"until test -e "$EXIT_ROOT"; do sleep .02; done"#
+    });
+    source
+        .launch
+        .environment
+        .insert("JOB_PID".into(), job_pid.to_str().unwrap().into());
+    source
+        .launch
+        .environment
+        .insert("EXIT_ROOT".into(), release.to_str().unwrap().into());
+    source.transcript_path = Some(transcript.clone());
+    source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let config = || TerminalConfig {
+        holder_recovery: Some(crate::terminal::holder::Recovery {
+            source: source.clone(),
+            previous_sources: Vec::new(),
+            relaunches: Vec::new(),
+            options: Default::default(),
+            execution_environment: None,
+            execution_recipe: None,
+            archived_history: None,
+        }),
+        ..TerminalConfig::default()
+    };
+
+    let socket = crate::terminal::holder::socket(&paths.directory.join("holders"), source.id);
+    let record_path = socket.clone();
+    let (custody, observed_custody) = crossbeam_channel::bounded(1);
+    let Err(error) = TerminalHandle::spawn_with_execution_installed(
+        source.clone(),
+        config(),
+        None,
+        |_| {},
+        |handle| {
+            *handle
+                .inner
+                .published
+                .test_before_transcript
+                .lock()
+                .unwrap() = Some(Box::new(move || {
+                let record = crate::terminal::holder::evidence(&record_path)
+                    .unwrap()
+                    .unwrap();
+                let root = PinnedProcess::open(record.root.pid as u32).unwrap();
+                let holder = PinnedProcess::open(record.holder.pid as u32).unwrap();
+                let job = detached_job.then(|| {
+                    crate::test_timing::wait_for("the detached job's PID", || {
+                        let pid: u32 = fs::read_to_string(&job_pid).ok()?.trim().parse().unwrap();
+                        Some(Job(PinnedProcess::open(pid).unwrap()))
+                    })
+                });
+                assert!(custody.send((holder, job)).is_ok());
+                fs::write(release, "").unwrap();
+                crate::test_timing::eventually("the exact startup root to be reaped", || {
+                    root.reaped().unwrap()
+                });
+            }));
+            Ok(())
+        },
+    ) else {
+        panic!("the transcript directory must prevent startup");
+    };
+    let error = error.to_string();
+    assert!(error.contains("open transcript"), "{error}");
+    let (holder, job) = observed_custody.try_recv().unwrap();
+    if let Some(job) = job
+        && !job.0.exited().unwrap()
+    {
+        assert!(
+            !holder.exited().unwrap(),
+            "the holder left a live detached job"
+        );
+        let record = crate::terminal::holder::evidence(&socket).unwrap().unwrap();
+        let (recovery, _) = holder::inspect(&socket, &record, &proof).unwrap();
+        assert_eq!(recovery.source.id, source.id);
+        assert!(job.0.signal(libc::SIGKILL).unwrap());
+        crate::test_timing::eventually("the holder to reap the detached job", || {
+            job.0.reaped().unwrap()
+        });
+        fs::remove_dir(&transcript).unwrap();
+        TerminalHandle::spawn(
+            source.clone(),
+            TerminalConfig {
+                adoption: Some(socket.clone()),
+                ..config()
+            },
+            |_| {},
+        )
+        .unwrap()
+        .shutdown()
+        .unwrap();
+        assert!(!socket.exists());
+        assert!(!socket.with_extension("json").exists());
+        return;
+    }
+    assert!(holder.exited().unwrap());
+    assert!(!socket.exists());
+    assert!(!socket.with_extension("json").exists());
+    assert!(!crate::daemon::child_reaper::has_outstanding_ownership());
+
+    fs::remove_dir(transcript).unwrap();
+    let retry = TerminalHandle::spawn(source.clone(), config(), |_| {}).unwrap();
+    assert_eq!(retry.holder_identity().unwrap().terminal, source.id);
+    retry.shutdown().unwrap();
+}
+
 /// The handle's screen as text, once it shows `needle`.
 fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1632,6 +1989,91 @@ fn a_carried_terminal_keeps_its_process_and_screen_for_a_successor() {
     );
     assert!(!socket.exists());
     second.shutdown().unwrap();
+}
+
+#[test]
+fn a_carried_terminal_keeps_receiving_conversation_reports_from_its_original_process() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let runtime = crate::daemon::RuntimePaths::discover().unwrap().directory;
+    crate::secure_file::prepare_private_directory(&runtime).unwrap();
+    let terminal_env = runtime.join("terminal-env");
+    let holder_socket = runtime.join("carried-holder");
+    let mut session = shell_session(
+        "printf '%s\\n' \"$CAGENTS_CONVERSATION_SOCKET\" \"$CAGENTS_CONVERSATION_TOKEN\" \
+         > \"$REPORT_TEST_ENV\"; read line",
+    );
+    session.launch.environment.insert(
+        "REPORT_TEST_ENV".into(),
+        terminal_env.to_str().unwrap().into(),
+    );
+    let start = |config| {
+        let (_commands, receiver) = command_channel(1);
+        let (events, _receiver) = crossbeam_channel::unbounded();
+        let published = Arc::new(PublishedState::new(true, Arc::new(|_| {})));
+        Worker::start(session.clone(), config, None, receiver, events, published)
+            .unwrap()
+            .0
+    };
+    let mut first = start(TerminalConfig::default());
+    let process = crate::terminal::holder::Process::read(first.child.pid()).unwrap();
+    crate::test_timing::eventually("the original terminal's report environment", || {
+        fs::read_to_string(&terminal_env).is_ok_and(|value| value.lines().count() == 2)
+    });
+    let environment = fs::read_to_string(terminal_env).unwrap();
+    let mut lines = environment.lines();
+    let report_socket = std::path::Path::new(lines.next().unwrap());
+    let token = lines.next().unwrap();
+    assert!(!token.is_empty());
+    let sender = std::os::unix::net::UnixDatagram::unbound().unwrap();
+    let send = |source, session_id| {
+        let report = serde_json::json!({
+            "token": token,
+            "pid": process.pid,
+            "start": process.start,
+            "provider": crate::agent::Provider::Claude,
+            "account": runtime.join("claude"),
+            "sent_at": std::time::SystemTime::now(),
+            "hook": {
+                "hook_event_name": "SessionStart",
+                "source": source,
+                "session_id": session_id,
+            },
+        });
+        let bytes = serde_json::to_vec(&report).unwrap();
+        crate::descriptor::with_socket_address(report_socket, |address| {
+            sender.send_to(&bytes, address)
+        })
+        .map(|_| reports::Report::decode(&bytes, uuid::Uuid::parse_str(token).unwrap()).unwrap())
+    };
+    assert!(first.carry(&runtime.join("missing/holder")).is_err());
+    let started = send("startup", "a1b2c3d4-2222-4111-8111-123456789aaa").unwrap();
+    assert_eq!(
+        first.conversation_reports.as_ref().unwrap().latest(),
+        [started]
+    );
+
+    first.carry(&holder_socket).unwrap();
+    drop(first);
+
+    let cleared = send("clear", "a1b2c3d4-2222-4111-8111-123456789abc");
+    let second = start(TerminalConfig {
+        adoption: Some(holder_socket),
+        ..TerminalConfig::default()
+    });
+    assert_eq!(
+        crate::terminal::holder::Process::read(second.child.pid()).unwrap(),
+        process
+    );
+    let cleared = cleared.expect("the original report socket must survive carry");
+    let inbox = second.conversation_reports.as_ref().unwrap();
+    assert_eq!(inbox.latest(), [cleared]);
+
+    let resumed = send("resume", "a1b2c3d4-2222-4111-8111-123456789def").unwrap();
+    assert_eq!(inbox.latest(), [resumed]);
+    drop(second);
+    assert!(!report_socket.exists());
 }
 
 #[test]
@@ -3973,7 +4415,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             ShutdownBudget::PATIENT,
         ),
     ] {
-        let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+        let mut command = CommandBuilder::new("/bin/sh");
         command.args(["-c", script]);
         let (sender, exits) = crossbeam_channel::bounded(1);
         let held = holder::spawn(
@@ -4088,7 +4530,7 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
 
 #[test]
 fn shutdown_does_not_fabricate_completion_when_holder_reporting_fails() {
-    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    let mut command = CommandBuilder::new("/bin/sh");
     command.args(["-c", "exit 0"]);
     let (sender, exits) = crossbeam_channel::bounded(1);
     let held = holder::spawn(
@@ -4143,7 +4585,7 @@ fn a_holder_adopts_and_reaps_its_terminals_orphans() {
     let fifo = std::ffi::CString::new(release.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: the path is NUL-terminated.
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-    let mut command = portable_pty::CommandBuilder::new("/bin/sh");
+    let mut command = CommandBuilder::new("/bin/sh");
     // The orphan waits on the fifo, so it outlives its parent for as long as
     // the test needs.
     command.args([
@@ -5687,6 +6129,132 @@ fn env_recipe(environment: BTreeMap<String, String>) -> LaunchRecipe {
         arguments: Vec::new(),
         working_directory: PathBuf::from("/"),
         environment,
+    }
+}
+
+#[test]
+fn managed_claude_terminal_reports_preserve_existing_settings() {
+    const FIXTURE: &str = "CAGENTS_MANAGED_CLAUDE_REPORT_FIXTURE";
+    let Some(fixture) = std::env::var_os(FIXTURE).map(PathBuf::from) else {
+        let parent = std::env::temp_dir().canonicalize().unwrap();
+        let directory = tempfile::tempdir_in(parent).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "terminal::worker::tests::managed_claude_terminal_reports_preserve_existing_settings",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", directory.path())
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_RUNTIME_DIR", directory.path())
+            .env(FIXTURE, directory.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    };
+
+    let homes = crate::account::home::Homes::installation().unwrap();
+    let store = crate::account::registry::Store::installation().unwrap();
+    let provider = crate::agent::Provider::Claude;
+    let (_, account) = store
+        .create_pending(&homes, provider, 1, || homes.create(provider, None))
+        .unwrap();
+    let foreign = fixture.join("linked-home");
+    fs::create_dir(&foreign).unwrap();
+    let original = r#"{"theme":"dark","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"user-hook"}]}]}}"#;
+    let saved = r#"{"theme":"light","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"saved-hook"}]}]}}"#;
+    let explicit =
+        r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"explicit-hook"}]}]}}"#;
+    fs::write(fixture.join("explicit.json"), explicit).unwrap();
+    let program = fixture.join("claude");
+    fs::write(
+        &program,
+        r#"#!/bin/sh
+set -eu
+cp "$CLAUDE_CONFIG_DIR/settings.json" settings-at-start
+mv settings-save "$CLAUDE_CONFIG_DIR/settings.json"
+printf '%s\n' "$CLAUDE_CODE_PLUGIN_DIRS" "$@" > received.part
+mv received.part received
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let settings_args = ["--settings", "explicit.json", "--setting-sources=project"];
+    let provisioned = fs::read_to_string(account.join("settings.json")).unwrap();
+    for (home, through_shell, original) in [
+        (&account, false, original),
+        (&account, true, original),
+        (&account, false, provisioned.as_str()),
+        (&foreign, false, original),
+    ] {
+        let settings = home.join("settings.json");
+        fs::write(&settings, original).unwrap();
+        fs::write(fixture.join("settings-save"), saved).unwrap();
+        let mut recipe = env_recipe(BTreeMap::from([
+            ("CLAUDE_CONFIG_DIR".into(), home.to_str().unwrap().into()),
+            ("CLAUDE_CODE_PLUGIN_DIRS".into(), "~/user-plugin".into()),
+        ]));
+        recipe.working_directory = fixture.clone();
+        if !through_shell {
+            recipe.program = program.to_str().unwrap().into();
+            recipe.arguments = settings_args.map(str::to_owned).to_vec();
+        }
+        let (worker, _) = capture_worker_with(recipe, TerminalConfig::default());
+        if through_shell {
+            std::io::Write::write_all(
+                &mut File::from(worker.master.duplicate().unwrap()),
+                b"exec ./claude --settings explicit.json --setting-sources=project\n",
+            )
+            .unwrap();
+        }
+        let received = fixture.join("received");
+        crate::test_timing::eventually("the Claude fixture's launch settings", || {
+            received.is_file()
+        });
+        worker.run();
+        assert_eq!(
+            fs::read_to_string(fixture.join("settings-at-start")).unwrap(),
+            original
+        );
+        assert_eq!(fs::read_to_string(settings).unwrap(), saved);
+        assert_eq!(
+            fs::read_to_string(fixture.join("explicit.json")).unwrap(),
+            explicit
+        );
+        let output = fs::read_to_string(&received).unwrap();
+        fs::remove_file(received).unwrap();
+        let mut lines = output.lines();
+        let plugins = std::env::split_paths(lines.next().unwrap()).collect::<Vec<_>>();
+        assert!(lines.eq(settings_args));
+        assert_eq!(
+            plugins.first().unwrap(),
+            std::path::Path::new("~/user-plugin")
+        );
+        if home == &account {
+            assert_eq!(plugins.len(), 2, "the managed launch needs a report plugin");
+            let hooks = fs::read_to_string(plugins[1].join("hooks/hooks.json")).unwrap();
+            let hooks: serde_json::Value = serde_json::from_str(&hooks).unwrap();
+            for event in ["SessionStart", "SessionEnd"] {
+                assert!(
+                    hooks["hooks"][event][0]["hooks"][0]["command"]
+                        .as_str()
+                        .unwrap()
+                        .contains("--terminal-conversation-report claude")
+                );
+            }
+        } else {
+            assert_eq!(plugins.len(), 1);
+        }
     }
 }
 

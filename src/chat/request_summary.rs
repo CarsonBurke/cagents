@@ -3,11 +3,11 @@
 //! on, or the plan's first line.
 //!
 //! Providers describe a request in their own shapes, so this reads the
-//! request as the conversation shows it: Claude puts a question in its
-//! field's label and Codex in the field's description; Claude ends an
-//! approval's description with its command or its arguments in a fenced
-//! block, after the paths an edit touches. Only the start of a long
-//! description is read.
+//! request as the conversation shows it. A question can live in the field's
+//! description, an older field's label, or the request's own message.
+//! Claude ends an approval's description with its command or its arguments
+//! in a fenced block, after the paths an edit touches. Only the start of a
+//! long description is read.
 //!
 //! What an approval does is never read back from that text, which holds
 //! whatever the model wrote, fences included. The provider's adapter states
@@ -284,7 +284,9 @@ fn question(request: &Request) -> Read {
         .fields
         .iter()
         .all(|field| field.label.is_empty() || field.label == request.title);
-    if message_first {
+    if message_first
+        && (!QUESTION_WAITING.contains(&request.description.as_str()) || request.fields.is_empty())
+    {
         let message = prose(scanned(&request.description));
         // A form whose fields have only titles keeps its question there,
         // and some providers send no message beside it.
@@ -298,9 +300,12 @@ fn question(request: &Request) -> Read {
     }
     let asked = request.fields.iter().find_map(|field| {
         let [label, description] = [field.label.trim(), field.description.trim()];
-        // Claude asks in the label under a short header in the description;
-        // Codex the other way round.
-        let question = if description.ends_with('?') && !label.ends_with('?') {
+        // Claude uses the full question as its field ID. Older requests
+        // put that text in the label and the header in the description.
+        let claude_prompt = request.description == CLAUDE_QUESTION_WAITING
+            && field.description == field.id
+            && !description.is_empty();
+        let question = if claude_prompt || (description.ends_with('?') && !label.ends_with('?')) {
             description
         } else if label.ends_with('?') || label.len() >= description.len() {
             label

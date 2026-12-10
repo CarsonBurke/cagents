@@ -40,13 +40,31 @@ pub(in crate::host) fn live_agent_source(version: u32) -> std::borrow::Cow<'stat
     }
 }
 
-pub(super) const DROP_WORKSPACE_AGENT_VISIBILITY: &str =
-    "DROP INDEX agents_in_workspace; ALTER TABLE agents DROP COLUMN workspace_visible;";
+// Older daemons only recognize closed rows as history. Keep the reason for
+// this close in the saved record so a new daemon can offer the Run history
+// action again without admitting a live session.
+pub(super) fn downgrade_workspace_agent_visibility(tx: &Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "UPDATE agents SET closed=1,
+             record=json_set(record,'$.closed',json('true'),'$.archived_on_downgrade',json('true'))
+         WHERE closed=0 AND workspace_visible=0;
+         DROP INDEX agents_in_workspace;
+         ALTER TABLE agents DROP COLUMN workspace_visible;",
+    )
+    .map_err(|error| error.to_string())
+}
 
 pub(super) fn migrate_workspace_agent_visibility(tx: &Transaction<'_>) -> Result<(), String> {
     tx.execute_batch(
         "ALTER TABLE agents ADD COLUMN workspace_visible INTEGER NOT NULL DEFAULT 1
              CHECK(workspace_visible IN (0,1));
+         UPDATE agents SET closed=0, workspace_visible=0,
+             record=json_remove(json_set(record,'$.closed',json('false')),'$.archived_on_downgrade')
+         WHERE closed=1 AND CASE WHEN json_valid(record) AND json_valid(origin) THEN
+             json_type(record,'$.archived_on_downgrade')='true'
+             AND json_extract(record,'$.process_end')=session_id
+             AND json_type(origin,'$.Automation')='object'
+         END;
          UPDATE agents AS a SET workspace_visible=0
          WHERE a.id IN (SELECT agent FROM automation_auto_panes WHERE hidden=1)
            AND json_extract(a.record,'$.process_end')=a.session_id

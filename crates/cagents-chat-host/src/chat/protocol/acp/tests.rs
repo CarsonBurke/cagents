@@ -1481,9 +1481,14 @@ fn an_approval_asked_after_stopping_is_cancelled_without_being_shown() {
 #[test]
 fn a_prompt_cancelled_as_a_request_is_still_the_stop_the_reader_asked_for() {
     let mut acp = adapter(&[], None);
-    ready(&mut acp);
+    let session = ready(&mut acp);
     let request = prompt(&mut acp, "hold");
-    acp.command(Command::Interrupt).unwrap();
+    let stop = acp.interrupt_by_reader().unwrap();
+    assert_eq!(
+        only_write(&stop),
+        &json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}})
+    );
+    assert!(acp.interrupt_by_reader().unwrap().writes.is_empty());
     let step = acp
         .receive(refusal(&request, -32800, "Request cancelled"))
         .unwrap();
@@ -6504,6 +6509,10 @@ fn tracked_compaction_distinguishes_acp_prompt_completion_from_compaction() {
     ))
     .unwrap();
     let compact = only_write(&acp.tracked_compaction().unwrap()).clone();
+    assert!(
+        !acp.compacting(),
+        "ACP advertises /compact without reporting its activity"
+    );
     let step = acp
         .receive(reply(&compact, json!({"stopReason":"end_turn"})))
         .unwrap();

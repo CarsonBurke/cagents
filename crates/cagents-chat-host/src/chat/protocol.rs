@@ -775,7 +775,7 @@ pub trait Adapter: Send {
 
     /// Maintain the saved receipt for a turn whose outcome the provider
     /// could not confirm. An idle unknown outcome supplies its finish time.
-    fn maintain_turn_outcome(&mut self, _unknown: Option<u64>) {}
+    fn maintain_turn_outcome(&mut self, _unknown: Option<super::UnknownTurnOutcome>) {}
 
     /// Private launch selection, distinct from a provider-confirmed session.
     /// Only a provider with a retained bootstrap contract supplies this value.
@@ -834,6 +834,12 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// A Stop requested through the chat surface. Adapters report reader
+    /// attribution only for an exact Stop they can confirm.
+    fn interrupt_by_reader(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
     /// Called after the actor checks the observed parent turn. A provider
     /// that can start independent turns needs a turn-addressed stop on the
     /// wire, since it may have advanced before the actor sees that event.
@@ -862,6 +868,14 @@ pub trait Adapter: Send {
     /// A compaction request can be in flight before the provider reports
     /// itself busy. The actor must not admit courier work in that gap.
     fn compaction_pending(&self) -> bool {
+        false
+    }
+    /// Whether the provider says it is compacting the conversation now, by
+    /// itself or when asked to: the snapshot's `compacting`, which tells the
+    /// reader why what the turn is to take in waits. Read after each step,
+    /// so it ends whenever the adapter's state does, however the compaction
+    /// ended.
+    fn compacting(&self) -> bool {
         false
     }
     /// Whether the courier may steer a message into the running turn now: the

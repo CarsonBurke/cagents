@@ -246,7 +246,8 @@ fn a_turn_cut_short_to_deliver_is_not_a_failure_or_a_stop() {
         )
         .unwrap();
     assert!(errors(&ended).is_empty(), "{:?}", errors(&ended));
-    assert_eq!(states(&ended), [None]);
+    assert!(states(&ended).is_empty());
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Stopped));
     // The turn it made way for carries the run on and reports for it.
     assert!(!ended.events.iter().any(|event| matches!(
         event,
@@ -311,6 +312,7 @@ fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
             .any(|event| matches!(event, Event::TurnStarted))
     );
     assert!(!finished(&started));
+    assert_eq!(states(&started), [None]);
     assert!(adapter.hand_over.is_none());
     assert!(adapter.execution.is_some(), "the new turn carries the run");
 }
@@ -835,6 +837,8 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
         true,
     );
     let started = adapter.receive(compacting(0)).unwrap();
+    // The snapshot carries it as a fact beside the status's words.
+    assert!(Adapter::compacting(&adapter));
     assert_eq!(shown(&started), Some((true, COMPACTING)));
 
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
@@ -859,8 +863,21 @@ fn delivering_during_an_automatic_compaction_holds_until_it_ends() {
     // It ends with the status cleared; the turn goes back to its work, and
     // the request holds until the messages start.
     let ended = adapter.receive(compacted("success")).unwrap();
+    assert!(!Adapter::compacting(&adapter));
     assert_eq!(shown(&ended), Some((true, "Claude command queued")));
     assert!(states(&ended).is_empty());
+    assert!(
+        requests(&ended).is_empty(),
+        "ending compaction must not resend"
+    );
+    assert_eq!(
+        adapter
+            .queued
+            .iter()
+            .map(|message| &message.id)
+            .collect::<Vec<_>>(),
+        [&id, &more]
+    );
     for message in [&id, &more] {
         adapter
             .receive(json!({"type":"command_lifecycle","command_uuid":message,"state":"started"}))
@@ -899,6 +916,33 @@ fn send_now_asked_before_a_compaction_starts_is_answered_during_it() {
     assert_eq!(adapter.send_now, Some(chat::SendNow::Delivering));
 }
 
+#[test]
+fn manual_compaction_needs_parent_status_and_ends_at_the_boundary() {
+    let mut adapter = working();
+    adapter.activity.set_reserved(false);
+    adapter.commands.push(chat::SlashCommand {
+        name: "compact".into(),
+        description: "Compact the conversation".into(),
+    });
+    adapter.command(Command::Compact).unwrap();
+    assert!(!adapter.compacting());
+
+    let mut child_status = compacting(0);
+    child_status["parent_tool_use_id"] = json!("child");
+    adapter.receive(child_status).unwrap();
+    assert!(!adapter.compacting());
+
+    adapter.receive(compacting(0)).unwrap();
+    assert!(adapter.compacting());
+    adapter
+        .receive(
+            json!({"type":"system","subtype":"compact_boundary","uuid":"manual",
+            "compact_metadata":{"trigger":"manual"}}),
+        )
+        .unwrap();
+    assert!(!adapter.compacting());
+}
+
 /// A compaction that fails says so until the turn goes on; one the turn
 /// ends with, by a Stop, leaves no status behind it.
 #[test]
@@ -906,6 +950,7 @@ fn a_compaction_that_fails_or_is_stopped_ends_its_status() {
     let mut adapter = working();
     adapter.receive(compacting(0)).unwrap();
     let failed = adapter.receive(compacted("failed")).unwrap();
+    assert!(!adapter.compacting());
     assert_eq!(shown(&failed), Some((true, COMPACTION_FAILED)));
     let request = adapter
         .receive(json!({"type":"system","subtype":"status","status":"requesting"}))
@@ -971,7 +1016,21 @@ fn a_stop_during_the_compaction_a_send_now_waits_on_reads_as_stopping() {
     let started = adapter.receive(compacting(0)).unwrap();
     assert!(started.events.contains(&Event::TurnStartConfirmed));
     assert_eq!(shown(&started), Some((true, COMPACTING)));
+    assert_eq!(adapter.send_now, Some(chat::SendNow::Stopped));
+    assert!(
+        requests(&adapter.command(Command::SendQueuedNow).unwrap()).is_empty(),
+        "the first request is still delivering the queue"
+    );
     let stop = adapter.command(Command::Interrupt).unwrap();
     assert_eq!(shown(&stop), Some((true, chat::TURN_STOPPING)));
     assert!(adapter.receive(compacting(300)).unwrap().events.is_empty());
+    let settled = adapter
+        .receive(
+            json!({"type":"result","uuid":"successor","subtype":"error_during_execution",
+            "is_error":true,"errors":["API Error: 529 overloaded"]}),
+        )
+        .unwrap();
+    assert_eq!(states(&settled), [None]);
+    assert!(!adapter.compacting());
+    assert!(adapter.hand_over.is_none());
 }

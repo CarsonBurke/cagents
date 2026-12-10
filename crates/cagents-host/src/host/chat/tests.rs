@@ -3498,42 +3498,27 @@ fn legacy_codex_upgrade_publishes_issued_arguments_and_hydrates_the_exact_thread
         .expect("named owning contract")
         .to_owned();
     if std::env::var(CHILD).as_deref() != Ok(exact.as_str()) {
-        use crate::repository::{
-            CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor,
-        };
-        // Keep private evidence on success AND failure; a child result does
-        // not establish that every descendant has positively retired.
-        let root = tempfile::Builder::new()
-            .prefix("cagents-legacy-upgrade-")
-            .tempdir_in("/var/tmp")
-            .unwrap()
-            .keep();
-        for name in ["home", "run", "data", "config", "cache"] {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::create_dir(root.join(name)).unwrap();
-            std::fs::set_permissions(root.join(name), std::fs::Permissions::from_mode(0o700))
-                .unwrap();
-        }
-        eprintln!(
-            "legacy upgrade owning evidence retained at {}",
-            root.display()
-        );
-        let command = CommandSpec::new(std::env::current_exe().unwrap())
-            .args(["--exact", exact.as_str(), "--nocapture", "--test-threads=1"])
+        use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
+        // Keep the namespace available if the child fails or times out.
+        let root =
+            fixture_test::root("cagents-legacy-upgrade-", std::path::Path::new("/var/tmp")).keep();
+        eprintln!("legacy upgrade fixture evidence at {}", root.display());
+        let command =
+            fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), &exact);
+        let command = fixture_test::private_paths(command, &root, &root.join("run"))
             .env(CHILD, &exact)
-            .env("HOME", root.join("home"))
-            .env("XDG_RUNTIME_DIR", root.join("run"))
-            .env("XDG_DATA_HOME", root.join("data"))
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
             .timeout(Duration::from_secs(35))
             .output_limits(128 * 1024, 128 * 1024);
-        let output = SystemProcessExecutor
-            .execute(&command, &CancellationToken::new())
+        let result = SystemProcessExecutor.execute(&command, &CancellationToken::new());
+        let (stdout, stderr) = match &result {
+            Ok(output) => (&output.stdout, &output.stderr),
+            Err(failure) => (&failure.stdout, &failure.stderr),
+        };
+        std::fs::write(root.join("stdout.log"), stdout).unwrap();
+        std::fs::write(root.join("stderr.log"), stderr).unwrap();
+        let output = result
+            .and_then(|output| output.require_success(&command.program))
             .unwrap();
-        std::fs::write(root.join("stdout.log"), &output.stdout).unwrap();
-        std::fs::write(root.join("stderr.log"), &output.stderr).unwrap();
-        let output = output.require_success(&command.program).unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
             stdout.lines().any(|line| line == "running 1 test")
@@ -3544,6 +3529,19 @@ fn legacy_codex_upgrade_publishes_issued_arguments_and_hydrates_the_exact_thread
                     .lines()
                     .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed;")),
             "exact owning contract did not execute; retained evidence {}",
+            root.display()
+        );
+        // This case connects to its in-process Codex peer over a named socket.
+        // The exact child only passes after joining both the chat actor and peer.
+        std::fs::remove_dir_all(&root).unwrap_or_else(|error| {
+            panic!(
+                "could not remove legacy upgrade fixture {}: {error}",
+                root.display()
+            );
+        });
+        assert!(
+            !root.try_exists().unwrap(),
+            "passing legacy upgrade fixture left evidence at {}",
             root.display()
         );
         return;

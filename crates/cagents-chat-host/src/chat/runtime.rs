@@ -5188,6 +5188,14 @@ impl Actor {
                 }
             );
             let scoped_interrupt = matches!(command, ActorCommand::InterruptTurn { .. });
+            let reader_interrupt = matches!(
+                command,
+                ActorCommand::Provider {
+                    run: None,
+                    command: Command::Interrupt,
+                    ..
+                }
+            );
             let interrupted_run = match &command {
                 ActorCommand::Interrupt { run, .. } => *run,
                 _ => None,
@@ -5577,6 +5585,8 @@ impl Actor {
                 self.adapter.interrupt_interactive_turn()
             } else if let Some(run) = interrupted_run {
                 self.adapter.interrupt_run(run)
+            } else if reader_interrupt {
+                self.adapter.interrupt_by_reader()
             } else if tracked_compaction.is_some() {
                 self.adapter.tracked_compaction()
             } else if courier_steer {
@@ -6959,10 +6969,26 @@ impl Actor {
             state.generation = state.generation.saturating_add(1);
             self.dirty = true;
         }
+        // The adapter's own account of a compaction, read after the whole
+        // frame or command, so the snapshot drops it however it ended. A
+        // provider that has exited compacts nothing.
+        let compacting = !state.exited && self.adapter.compacting();
+        if state.compacting != compacting {
+            state.compacting = compacting;
+            state.generation = state.generation.saturating_add(1);
+            self.dirty = true;
+        }
         let activity = state.activity();
         let unknown = (activity == ActivityState::Idle
             && state.turn_outcome == Some(crate::notifications::Kind::Interrupted))
-        .then_some(state.finished_at)
+        .then_some(
+            state
+                .finished_at
+                .map(|finished_at| super::UnknownTurnOutcome {
+                    finished_at,
+                    stopped_by_reader: state.unknown_turn_stopped_by_reader,
+                }),
+        )
         .flatten();
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
@@ -7225,6 +7251,8 @@ fn begin_turn_outcome(state: &mut Snapshot) {
     state.finished_at = None;
     state.turn_outcome = None;
     state.turn_awaits_outcome = true;
+    state.reader_stop_accepted = false;
+    state.unknown_turn_stopped_by_reader = false;
     say_turn_outcome(state);
 }
 
@@ -7237,6 +7265,8 @@ fn record_turn_outcome(state: &mut Snapshot, outcome: crate::notifications::Kind
         return false;
     }
     state.turn_outcome = Some(outcome);
+    state.unknown_turn_stopped_by_reader = std::mem::take(&mut state.reader_stop_accepted)
+        && outcome == crate::notifications::Kind::Interrupted;
     say_turn_outcome(state)
 }
 
@@ -7331,13 +7361,19 @@ fn apply_projected_event(
             state.parent_turn_active = false;
             record_turn_outcome(state, outcome);
         }
-        Event::UnknownTurnRestored { finished_at } => {
+        Event::ReaderStopAccepted => {
+            if state.turn_awaits_outcome {
+                state.reader_stop_accepted = true;
+            }
+        }
+        Event::UnknownTurnRestored(outcome) => {
             if !state.turn_awaits_outcome
                 && state.turn_outcome.is_none()
                 && state.finished_at.is_none()
             {
                 state.turn_outcome = Some(crate::notifications::Kind::Interrupted);
-                state.finished_at = Some(finished_at);
+                state.finished_at = Some(outcome.finished_at);
+                state.unknown_turn_stopped_by_reader = outcome.stopped_by_reader;
                 say_turn_outcome(state);
             }
         }
@@ -7376,6 +7412,8 @@ fn apply_projected_event(
             state.finished_at = None;
             state.turn_outcome = None;
             state.turn_awaits_outcome = false;
+            state.reader_stop_accepted = false;
+            state.unknown_turn_stopped_by_reader = false;
             state.provider_detail = Some(reason.clone());
             state.prompt_suggestion = None;
             state.branch_points.clear();
@@ -7842,8 +7880,10 @@ fn apply_projected_event(
         Event::Exited { .. } => {
             state.prompt_suggestion = None;
             state.exited = true;
-            // No turn is left to take what is queued.
+            // No turn is left to take what is queued, nor compaction to
+            // wait for.
             state.send_now = None;
+            state.compacting = false;
             for agent in &mut state.subagents {
                 if agent.status == ToolStatus::Waiting {
                     agent.status = ToolStatus::Stopped;

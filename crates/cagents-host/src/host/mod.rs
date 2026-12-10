@@ -839,11 +839,6 @@ fn collect_runtime_directory(
             Ok(rows) => tracing::info!(rows, "forgot ended actors no saved pane names"),
             Err(error) => tracing::warn!(%error, "ended actors were not collected"),
         }
-        match service::attempt("pane change collection", || model.collect_view_operations()) {
-            Ok(0) => {}
-            Ok(rows) => tracing::info!(rows, "forgot pane changes applied over a week ago"),
-            Err(error) => tracing::warn!(%error, "applied pane changes were not collected"),
-        }
         match service::attempt("worktree view compaction", || {
             model.compact_worktree_views()
         }) {

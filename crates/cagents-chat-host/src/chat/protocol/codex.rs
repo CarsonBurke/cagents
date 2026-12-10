@@ -666,6 +666,7 @@ fn create_inner(
             notification_revision: 0,
             activity: ParentActivity::default(),
             compaction_starting: false,
+            compaction_item: None,
             tracked_compaction: None,
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
@@ -1121,6 +1122,10 @@ struct Codex {
     /// The server acknowledges submission before its turn starts. Keep
     /// admission closed until the turn is visible or the request is refused.
     compaction_starting: bool,
+    /// The turn and item of the context compaction Codex last started in
+    /// this conversation, by itself or for a compact request, until it
+    /// completes the item. It counts only while that turn runs.
+    compaction_item: Option<(String, String)>,
     tracked_compaction: Option<TrackedCompaction>,
     /// Separate starts with empty RPC replies cannot be re-associated after
     /// an ambiguous retry. The thread remains writable without attribution.
@@ -1404,6 +1409,7 @@ impl Codex {
     }
 
     fn stop_active_items(&mut self, step: &mut Step) {
+        self.compaction_item = None;
         for mut item in std::mem::take(&mut self.active_items).into_values() {
             if let Some(status @ ToolStatus::Running) = item.content.status_mut() {
                 *status = ToolStatus::Stopped;
@@ -3797,6 +3803,12 @@ impl Adapter for Codex {
                 .any(|pending| matches!(pending, Pending::Compact))
     }
 
+    fn compacting(&self) -> bool {
+        self.compaction_item.as_ref().is_some_and(|(turn, _)| {
+            self.activity.is_busy() && self.turn_boundary.current() == Some(turn)
+        })
+    }
+
     fn courier_steers(&self) -> bool {
         // A turn Codex has named, with nothing about to start or compact
         // ahead of the message. Once it answers `turn/steer`, it records
@@ -5848,6 +5860,22 @@ impl Codex {
             }
             "item/started" | "item/completed" => {
                 let done = method == "item/completed";
+                if thread.is_some()
+                    && !step.suppress_current_notification
+                    && params["item"]["type"] == "contextCompaction"
+                    && let (Some(turn), Some(item)) =
+                        (params["turnId"].as_str(), params["item"]["id"].as_str())
+                {
+                    if !done {
+                        self.compaction_item = Some((turn.into(), item.into()));
+                    } else if self
+                        .compaction_item
+                        .as_ref()
+                        .is_some_and(|(owner, started)| owner == turn && started == item)
+                    {
+                        self.compaction_item = None;
+                    }
+                }
                 if thread.is_some()
                     && let Some(compaction) = &mut self.tracked_compaction
                     && compaction

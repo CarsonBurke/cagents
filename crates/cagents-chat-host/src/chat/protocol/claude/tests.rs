@@ -661,7 +661,7 @@ fn child_result_settles_only_its_exact_task_without_settling_parent_or_siblings(
     let mut adapter = Claude {
         activity: busy_activity(),
         execution: Some(run),
-        interruption: Some(false),
+        interruption: Some(StopProgress::Pending),
         ..Default::default()
     };
     for (tool, task) in [("failed-child", "task-failed"), ("live-child", "task-live")] {
@@ -693,7 +693,7 @@ fn child_result_settles_only_its_exact_task_without_settling_parent_or_siblings(
     let step = adapter.receive(json!({"type":"result","uuid":"child-result","parent_tool_use_id":"failed-child","is_error":true,"errors":[failure],"usage":{"input_tokens":999},"permission_denials":[{"tool_use_id":"colliding-edit","tool_name":"Edit","decision_reason":"Child edit was refused"}]})).unwrap();
     assert!(adapter.activity.is_busy());
     assert_eq!(adapter.execution, Some(run));
-    assert_eq!(adapter.interruption, Some(false));
+    assert_eq!(adapter.interruption, Some(StopProgress::Pending));
     assert_eq!(adapter.attention_generation, generation);
     assert_eq!(adapter.usage.input_tokens, 0);
     assert!(!adapter.background_agents.contains("failed-child"));
@@ -1058,7 +1058,7 @@ fn child_result_failures_keep_exact_history_across_terminal_notifications_withou
 
     let mut adapter = Claude {
         activity: busy_activity(),
-        interruption: Some(false),
+        interruption: Some(StopProgress::Pending),
         ..Default::default()
     };
     let generation = adapter.attention_generation;
@@ -1084,7 +1084,7 @@ fn child_result_failures_keep_exact_history_across_terminal_notifications_withou
         assert_ne!(id(&a), id(&b));
     }
     assert!(adapter.activity.is_busy());
-    assert_eq!(adapter.interruption, Some(false));
+    assert_eq!(adapter.interruption, Some(StopProgress::Pending));
     assert_eq!(adapter.attention_generation, generation);
     assert_eq!(adapter.usage.input_tokens, 0);
     assert!(a.events.iter().chain(&b.events).all(|event| !matches!(
@@ -2998,7 +2998,7 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     // only a prompt is steered.
     next_turn(&mut adapter);
     assert!(adapter.courier_steers());
-    adapter.interruption = Some(false);
+    adapter.interruption = Some(StopProgress::Pending);
     assert!(!adapter.courier_steers());
     adapter.interruption = None;
     adapter.execution = Some(crate::model::RunId::new());
@@ -4764,7 +4764,10 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
     assert_eq!(request.kind, chat::RequestKind::Question);
     assert_eq!(request.title, "Claude questions");
     assert!(!request.description.contains("```"));
-    assert_eq!(request.fields[0].label, "Which sections?");
+    // The header is the field's short label and the question its body, as
+    // Codex's fields have them, so the question reads as what is asked.
+    assert_eq!(request.fields[0].label, "Sections");
+    assert_eq!(request.fields[0].description, "Which sections?");
     assert!(
         !request.fields[0].choices_only,
         "Claude takes an answer of the reader's own beside the options"
@@ -4834,7 +4837,7 @@ fn question_artifact_shorthand_remains_text_and_round_trips_exactly() {
         panic!("question request");
     };
     assert_eq!(request.fields[0].id, question);
-    assert_eq!(request.fields[0].label, question);
+    assert_eq!(request.fields[0].description, question);
     assert_eq!(request.fields[0].choices[0].description, description);
     assert_eq!(request.fields[0].choices[1].id, "Use tree-real-*.png");
 
@@ -11930,7 +11933,7 @@ fn an_expired_stop_reply_cannot_settle_the_next_run() {
             .receive(reply(id, json!({"still_queued":[]})))
             .unwrap();
         assert!(late.events.is_empty());
-        assert_eq!(adapter.interruption, Some(false));
+        assert_eq!(adapter.interruption, Some(StopProgress::Pending));
     }
     let id = second_stop.writes[0]["request_id"].as_str().unwrap();
     adapter.receive(reply(id, json!({}))).unwrap();
@@ -11987,23 +11990,27 @@ fn an_expired_stop_reply_cannot_release_a_later_courier_message() {
 
 #[test]
 fn notification_questions_use_real_claude_prompts_across_pending_requests() {
-    let question = |id: &str, text: &str| {
+    let question = |id: &str, text: &str, header: &str| {
         json!({
             "type":"control_request", "request_id":id,
             "request":{"subtype":"can_use_tool", "tool_name":"AskUserQuestion",
-                "input":{"questions":[{"question":text,"header":"Migration",
+                "input":{"questions":[{"question":text,"header":header,
                     "options":[{"label":"Keep","description":"Keep existing"},
                         {"label":"Replace","description":"Use replacement"}],
                     "multiSelect":false}]}}
         })
     };
     let frames = vec![
-        question("question-a", "Which config_file.rs strategy should A use?"),
-        question("question-b", "Which migration should B use?"),
+        question(
+            "question-a",
+            "Which config_file.rs strategy should A use?",
+            "Migration",
+        ),
+        question("question-b", "Which migration should B use?", ""),
         json!({"type":"control_cancel_request","request_id":"question-a"}),
         // Claude rejects duplicate pending IDs, so this must not invent a
         // provider-supported same-ID question edit or a third notice.
-        question("question-b", "Unsupported duplicate wording"),
+        question("question-b", "Unsupported duplicate wording", "Migration"),
     ];
     let receipts = crate::chat::runtime::notification_frames_for_test(
         Box::new(Claude {
@@ -16670,7 +16677,7 @@ fn an_acknowledged_stop_allows_idle_recovery_before_claude_confirms_start() {
             adapter.receive(idle.clone()).unwrap();
             assert_eq!(adapter.outcome_deadline(), None);
         }
-        let interrupt = adapter.command(Command::Interrupt).unwrap();
+        let interrupt = adapter.interrupt_by_reader().unwrap();
         if idle_at == IdleAt::BeforeAcknowledgement {
             adapter.receive(idle.clone()).unwrap();
         }
@@ -16729,7 +16736,7 @@ fn idle_and_an_old_stop_reply_cannot_settle_the_next_claude_prompt() {
             ))
             .unwrap();
         assert_eq!(adapter.outcome_deadline(), None);
-        assert_eq!(adapter.interruption, Some(false));
+        assert_eq!(adapter.interruption, Some(StopProgress::Pending));
 
         adapter
             .receive(json!({
@@ -16827,6 +16834,59 @@ fn exact_activity_allows_idle_recovery_before_claude_confirms_start() {
             .unwrap();
         assert!(recovered.events.contains(&Event::TurnSettled));
         assert_eq!(last_status(&recovered), Some((false, "Claude is idle")));
+    }
+}
+
+#[test]
+fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
+    use crate::chat::runtime::history_test::HistoryHarness;
+
+    for accepted in [false, true] {
+        let mut adapter = Claude {
+            ready: true,
+            async_input: true,
+            ..Default::default()
+        };
+        let mut live = HistoryHarness::default();
+        let sent = adapter
+            .send_prompt("Check the report".into(), Vec::new(), PromptMode::Send)
+            .unwrap();
+        let id = sent.writes[0]["uuid"].clone();
+        live.apply_step(sent);
+        live.apply_step(
+            adapter
+                .receive(json!({
+                    "type":"command_lifecycle","command_uuid":id,"state":"started"
+                }))
+                .unwrap(),
+        );
+
+        let stop = adapter.interrupt_by_reader().unwrap();
+        let request = stop.writes[0]["request_id"].as_str().unwrap().to_owned();
+        live.apply_step(stop);
+        let response = if accepted {
+            reply(&request, json!({"still_queued":[]}))
+        } else {
+            json!({"type":"control_response","response":{
+                "request_id":request,"subtype":"error","error":"Stop refused"
+            }})
+        };
+        live.apply_step(adapter.receive(response).unwrap());
+        live.apply_step(
+            adapter
+                .receive(json!({
+                    "type":"system","subtype":"session_state_changed","state":"idle"
+                }))
+                .unwrap(),
+        );
+        live.apply_step(
+            adapter
+                .expire_outcome(adapter.outcome_deadline().unwrap())
+                .unwrap(),
+        );
+
+        assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
+        assert_eq!(live.unknown_turn_stopped_by_reader, accepted);
     }
 }
 
@@ -17016,7 +17076,13 @@ fn a_claude_send_now_handover_waits_for_the_replacement_commands_result() {
         .unwrap();
     assert_eq!(adapter.outcome_deadline(), None);
 
+    for _ in 0..2 {
+        let stop = adapter.interrupt_by_reader().unwrap();
+        assert_eq!(stop.writes.len(), 1);
+        assert_eq!(stop.writes[0]["request"]["subtype"], "interrupt");
+    }
     adapter.receive(lifecycle(replacement, "started")).unwrap();
+    assert!(adapter.interrupt_by_reader().unwrap().writes.is_empty());
     let old = adapter
         .receive(json!({"type":"result","uuid":"older","command_uuid":first,"is_error":false}))
         .unwrap();
