@@ -5179,8 +5179,8 @@ pub struct Capabilities {
     )]
     pub side_questions: bool,
     /// Whether the provider takes files but refuses images in a prompt, as
-    /// an ACP agent that doesn't advertise inline images does. False until
-    /// the provider says so and from a source before
+    /// an ACP agent that explicitly reports it cannot take inline images does.
+    /// False until the provider says so and from a source before
     /// [`crate::terminal_ipc::IMAGE_REFUSAL`], which leaves the refusal to
     /// the adapter at Send.
     #[serde(

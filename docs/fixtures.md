@@ -2100,8 +2100,8 @@ evidence env touch '{fixture}/acp/muse/no-allowance'
 evidence env touch '{fixture}/acp/muse/no-images'
 ```
 
-Create `no-images` before opening the chat: the composer then refuses images
-and still attaches other files.
+Create `no-images` before opening the chat. Once the agent initializes, the
+composer refuses images and still attaches other files.
 
 Cagents keeps Antigravity's sign-in in a file, so `acp/agy/keyring-locked`
 changes nothing on its own. It shows a locked keyring only to an older

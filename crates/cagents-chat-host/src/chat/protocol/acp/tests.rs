@@ -128,12 +128,11 @@ fn ready(acp: &mut Acp) -> String {
 }
 
 /// An agent that takes files but not inline images says so in its
-/// capabilities, so the composer can refuse images before Send. One that
-/// doesn't advertise images at all is treated the same, as `prompt::build`
-/// treats it.
+/// capabilities, so the composer can refuse images before Send. An omitted
+/// flag leaves the decision to the adapter at Send.
 #[test]
 fn capabilities_report_an_agent_that_refuses_inline_images() {
-    for (advertised, refuses) in [(Some(true), false), (Some(false), true), (None, true)] {
+    for (advertised, refuses) in [(Some(true), false), (Some(false), true), (None, false)] {
         let mut acp = adapter(&[], None);
         let initialize = acp.initialize().unwrap();
         let mut capabilities = agy_initialize();
@@ -4489,15 +4488,17 @@ fn an_image_is_sent_inline_only_to_an_agent_that_reads_them() {
             ItemContent::Image { reference: Some(reference), .. } if Some(reference) == attachment.reference.as_ref())));
         let mut acp = adapter(&[], None);
         ready(&mut acp);
-        acp.images = false;
-        let refused = acp
-            .command(Command::Prompt {
-                text,
-                attachments: vec![attachment],
-                mode: PromptMode::Send,
-            })
-            .unwrap_err();
-        assert!(refused.contains("does not accept images"), "{refused}");
+        for advertised in [Some(false), None] {
+            acp.images = advertised;
+            let refused = acp
+                .command(Command::Prompt {
+                    text: text.clone(),
+                    attachments: vec![attachment.clone()],
+                    mode: PromptMode::Send,
+                })
+                .unwrap_err();
+            assert!(refused.contains("does not accept images"), "{refused}");
+        }
     });
 }
 
