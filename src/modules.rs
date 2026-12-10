@@ -53,6 +53,7 @@ pub mod descriptor_limit;
 #[cfg(feature = "ui")]
 pub mod design;
 pub mod device;
+mod device_selection;
 pub mod device_service;
 pub mod device_stats;
 pub mod device_trust;
@@ -150,9 +151,11 @@ pub mod tray;
 pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
+mod user_runtime;
 pub mod work;
 pub mod worktree_cleanup;
 pub mod worktree_content;
+mod worktree_protection;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod worktree_setup;
 pub use terminal::ipc as terminal_ipc;

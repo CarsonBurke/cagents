@@ -64,6 +64,7 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::model::{BootId, HostSessionProof};
+pub use crate::user_runtime::current_uid;
 use crate::{instance, terminal_ipc::SOCKET_FILE_NAME};
 
 #[cfg(any(feature = "host", feature = "test-support"))]
@@ -1376,11 +1377,6 @@ fn recover_stale_socket(path: &Path) -> Result<(), PlatformError> {
     }
     fs::remove_file(path)?;
     Ok(())
-}
-
-pub fn current_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and no failure state.
-    unsafe { libc::geteuid() }
 }
 
 /// Called only in a child's pre-exec hook. Long-lived sibling processes must
