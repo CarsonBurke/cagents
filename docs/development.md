@@ -3378,6 +3378,15 @@ session too. With `--keep-state`,
 which carries the fixture's state from one session to the next, the before
 side runs first.
 
+To fix a failed step against the app as the steps left it, add
+`--keep-on-failure SECONDS`: the side whose steps failed keeps its session,
+and its native slot, for up to that long, never past its `--limit`. The
+failure says how to reach it. Use `drive observe` and `drive` to find the
+step that works, and `shot`, then `stop`. The next `pair` or `build` of the
+task ends a session left this way before it builds. Keep the time short:
+other agents wait for the slot. `stop --after SECONDS` ends any running
+session after that long.
+
 `drive` passes its arguments to the host's `niri-harness`, so a steps file
 uses that harness's commands: `drive hover X,Y` moves the pointer (there is no
 `move`). Focus follows the mouse by default, and the harness moves the pointer
