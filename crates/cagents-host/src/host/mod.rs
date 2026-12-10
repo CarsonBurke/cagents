@@ -810,6 +810,16 @@ fn collect_runtime_directory(
         Ok(bytes) => tracing::info!(bytes, "released retired actors' final transcripts"),
         Err(error) => tracing::warn!(%error, "retired actor receipts were not compacted"),
     }
+    let proof = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .proof()
+        .clone();
+    if let Err(error) = service::attempt("final retained snapshot storage collection", || {
+        crate::chat::runtime::collect_final_snapshot_storage(&proof)
+    }) {
+        tracing::warn!(%error, "final retained snapshot storage collection did not finish");
+    }
     // Inventory reads use their own connection. Only final admission takes
     // the workspace writer and host locks.
     if let Some(model) = model {
@@ -968,6 +978,7 @@ pub fn downgrade_store(target: u32) -> Result<Option<u32>, String> {
             format!("Cannot protect captured chat history before downgrade: {error}")
         })?;
         crate::chat::native_holder::export_close_receipts_for_downgrade()?;
+        crate::chat::runtime::export_final_snapshots_for_downgrade()?;
         model::Registry::downgrade(target)
     })
 }
@@ -1821,6 +1832,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
     if !recovery_only {
+        if let Err(error) = crate::chat::runtime::start_final_snapshot_storage(&receipt_proof) {
+            tracing::warn!(%error, "could not enable disk storage for final retained snapshots");
+        }
         if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
             tracing::warn!(%error, "saved transcript cleanup service could not start");
         }

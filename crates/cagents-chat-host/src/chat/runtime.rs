@@ -65,6 +65,10 @@ mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
 #[cfg(any(test, feature = "test-support"))]
 pub use retained_actor::receipt_fixture as retained_receipt_fixture;
+pub use retained_actor::{
+    collect_final_snapshot_storage, export_final_snapshots_for_downgrade,
+    start_final_snapshot_storage,
+};
 mod store;
 pub use store::Unread;
 mod websocket;

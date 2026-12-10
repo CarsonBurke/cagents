@@ -108,7 +108,8 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Retained chat copies (`local_only_cards`) | window | no | window store |
 | Worktree operations journal (`pending_operations`) | window host | no | window store |
 | Review cache | window host | no | review cache store |
-| Retained actor receipts and journals, bounded child diagnostic caches | runtime | n/a | `$XDG_RUNTIME_DIR/cagents` |
+| Retained actor proof, queues, journals, and bounded child diagnostic caches | runtime | n/a | `$XDG_RUNTIME_DIR/cagents` |
+| Retained actor final snapshots | cache, boot-scoped | n/a | `${XDG_CACHE_HOME:-$HOME/.cache}/cagents/retained-final-snapshots/` |
 | Live transcript databases and inline images | chat Store | n/a | `transcript-caches/` in the instance's per-user cache directory |
 | What a Claude transcript omits: confirmed stops, calls the permission check blocked | chat adapter | n/a | local data directory, `claude-stop-markers/` and `claude-blocked-calls/` by session |
 
@@ -456,6 +457,14 @@ runtime sweep continues to clean up old tmpfs databases after their leases
 end, subject to the existing journal retention. Live helpers from an older
 version keep their existing files until they exit.
 
+Final retained transcripts use private files in a boot-scoped cache beside
+the live transcript cache. If that cache is unavailable, helpers can publish
+to the runtime directory. Collection moves older full runtime receipts once
+their helper has exited and removes partial writes that never published.
+The stopped-store downgrade command restores the old runtime filenames before
+an older daemon can read them. Helpers use those filenames until a newer
+daemon takes ownership again.
+
 | Data | Kept while | Then |
 | --- | --- | --- |
 | `closed_panes` chat rows with a provider session or a stopped capture (planned stage 5 store) | retained without an age or count limit | see [Conversation history retention](#conversation-history-retention) |
@@ -464,7 +473,7 @@ version keep their existing files until they exit.
 | `view_operations` | 7 days after `applied_at_unix_ms` (`OPERATION_RETENTION`); conversion from schema 22 starts every existing row's age at the conversion | deleted by the daemon's runtime collector, at most 5000 rows every 10 minutes. `operation_seen` is the only replay guard, and a replay it misses fails the revision check as a *retryable* conflict, so a rebasing client could apply it twice. A window's publisher therefore never resends a pane change more than 24 hours (`REPLAY_LIMIT`) after first sending it, and a test holds the retention at six times that. A pending terminal's insert, whose operation is the pane's id, is sent again by a restarted window regardless of age; that is safe because an insert of a pane the view holds or retired changes nothing |
 | Worktree scopes whose project is closed | cascade, after their panes become `closed_panes` rows | deleted with the project |
 | `.final` receipt snapshot | until the daemon commits the actor's retirement | rewritten without the transcript and marked `compacted`; the proof fields stay so same-boot readers keep validating, and reading it as a transcript is an error |
-| `.final` of an actor that ended without retiring | until reboot | kept whole: a close whose reply was lost publishes its transcript from it |
+| `.final` of an actor that ended without retiring | while same-boot recovery can still need it | kept whole on disk for recovery of a lost Close reply. The next boot sweeps the obsolete disk copies |
 | `.final` and `.retired` receipts | until their ownership row is collected | deleted, `.retired` first; ownership rows need their own lifecycle (below) |
 | Live transcript database and inline images | until its Store drops | deleted on close, or swept when unleased after a crash |
 | Runtime chat cache with a drained journal or no journal | until its owner drops | deleted on close, or swept when unleased |

@@ -432,3 +432,84 @@ fn ended_actor_collection_removes_only_unnamed_verified_retirements() {
         0
     );
 }
+
+#[test]
+fn final_snapshot_survives_replacement_rolls_back_and_reclaims_abandoned_bytes() {
+    let Some(root) = isolated_root() else {
+        return;
+    };
+    let proof = HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("final-storage"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+        host_incarnation: crate::model::HostIncarnation::new("original"),
+    };
+    let ended = reaped_process();
+    let legacy = fixture::publish(uuid::Uuid::new_v4(), &proof, &ended, Stage::Verified);
+    let runtime = legacy.final_receipt.parent().unwrap();
+
+    chat::runtime::start_final_snapshot_storage(&proof).unwrap();
+    let instance = uuid::Uuid::new_v4();
+    let closed = fixture::publish(instance, &proof, &ended, Stage::Verified);
+    // There is no retirement to reconstruct when the Close reply was lost.
+    fs::remove_file(&closed.retirement_receipt).unwrap();
+    let filename = closed.final_receipt.file_name().unwrap();
+    let old_path = runtime.join(filename);
+    assert!(!old_path.exists());
+    assert!(closed.final_receipt.starts_with(root.join("cache")));
+    let disk = closed.final_receipt.parent().unwrap();
+    let expected = fixture::recover_lost_close(instance, &closed, &proof).unwrap();
+    let original_bytes = fs::read(&closed.final_receipt).unwrap();
+    assert!(!expected.items.is_empty());
+
+    // A daemon replacement in the same boot can still read a Close with the
+    // attachment proof under which it was issued.
+    let replacement = HostSessionProof {
+        host_incarnation: crate::model::HostIncarnation::new("replacement"),
+        ..proof.clone()
+    };
+    chat::runtime::start_final_snapshot_storage(&replacement).unwrap();
+    assert!(fixture::recover_lost_close(instance, &closed, &replacement).is_err());
+    assert_eq!(
+        fixture::recover_lost_close(instance, &closed, &proof).unwrap(),
+        expected
+    );
+
+    let interrupted = disk.join(format!(".actor-final-payload-{}", uuid::Uuid::new_v4()));
+    fs::write(&interrupted, b"incomplete publication").unwrap();
+    let previous_boot = disk.with_file_name(format!("{}-{}", "1".repeat(64), "2".repeat(64)));
+    crate::secure_file::prepare_private_directory(&previous_boot).unwrap();
+    fs::write(previous_boot.join(filename), &original_bytes).unwrap();
+    chat::runtime::collect_final_snapshot_storage(&replacement).unwrap();
+    assert!(!interrupted.exists());
+    assert!(!previous_boot.exists());
+    assert!(!legacy.final_receipt.exists());
+    assert!(
+        disk.join(legacy.final_receipt.file_name().unwrap())
+            .exists()
+    );
+    assert_eq!(fs::read(&closed.final_receipt).unwrap(), original_bytes);
+
+    // Model a rollback stopped after rename and before unlink. The retry
+    // preserves the complete legacy copy and relinquishes the disk copy.
+    fs::write(&old_path, &original_bytes).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&old_path, fs::Permissions::from_mode(0o600)).unwrap();
+    chat::runtime::export_final_snapshots_for_downgrade().unwrap();
+    assert!(!closed.final_receipt.exists());
+    assert_eq!(
+        serde_json::from_reader::<_, serde_json::Value>(
+            crate::secure_file::open_existing_private_file_readonly(&old_path).unwrap()
+        )
+        .unwrap()["snapshot"],
+        serde_json::to_value(expected).unwrap()
+    );
+
+    // Helpers can finish after the export while the old daemon is starting.
+    let after_export =
+        fixture::publish(uuid::Uuid::new_v4(), &replacement, &ended, Stage::Verified);
+    assert_eq!(after_export.final_receipt.parent(), Some(runtime));
+
+    fs::remove_file(&old_path).unwrap();
+    chat::runtime::start_final_snapshot_storage(&replacement).unwrap();
+    assert!(fixture::recover_lost_close(instance, &closed, &proof).is_err());
+}
