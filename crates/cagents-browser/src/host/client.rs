@@ -45,7 +45,9 @@ wrap_app! {
             let Some(command_line) = command_line else { return };
             // Only the browser process, whose type is empty, serves DevTools.
             let browser = process_type.is_none_or(|kind| kind.to_string().is_empty());
-            if browser && crate::devtools::take_pipe() {
+            // A snapshot host never serves DevTools: its pages are no
+            // agent's to drive.
+            if browser && !crate::snapshot::role() && crate::devtools::take_pipe() {
                 command_line.append_switch(Some(&CefString::from(crate::devtools::SWITCH)));
             }
             let switches = if crate::snapshot::role() { crate::snapshot::SWITCHES } else { SWITCHES };

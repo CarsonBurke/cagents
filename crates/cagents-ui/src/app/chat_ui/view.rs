@@ -11439,6 +11439,9 @@ mod image_viewer_tests;
 mod figure_tests;
 
 #[cfg(test)]
+mod page_preview_tests;
+
+#[cfg(test)]
 mod hidden_thinking_tests;
 
 #[cfg(test)]

@@ -2017,12 +2017,19 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let title = design::transcript_name(shown.title.clone())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
+        let (preview, mark) = self.page_preview(shown);
+        // The room held for a preview says what will fill it.
+        let drawing = matches!(preview, page_previews::Shown::Pending(_, true));
         let kind = design::caption(format!(
-            "Web page · {}",
-            crate::artifact::size_label(shown.bytes)
+            "Web page · {}{}",
+            crate::artifact::size_label(shown.bytes),
+            if drawing {
+                " · Drawing a preview…"
+            } else {
+                ""
+            }
         ))
         .class(cosmic::theme::Text::Custom(design::muted_text));
-        let (preview, mark) = self.page_preview(shown);
         let mut labels = vec![title.into(), kind.into()];
         // A page that couldn't be drawn says why, where its preview would be
         // missed; it still opens.
@@ -2053,6 +2060,23 @@ impl Runtime {
         .spacing(step::GAP_M)
         .align_y(Alignment::Center)
         .width(Length::Fill);
+        // The top of the page sits above its name, inside the one control
+        // that opens it. It is a picture of the page, never the page.
+        let picture = match preview {
+            page_previews::Shown::Ready(handle) => Some(page_previews::image(handle)),
+            page_previews::Shown::Pending(size, _) => Some(page_previews::room(size)),
+            page_previews::Shown::Unpromised
+            | page_previews::Shown::Failed(_)
+            | page_previews::Shown::Nothing => None,
+        };
+        let pictured = picture.is_some();
+        let content: Element<'static, Message> = match picture {
+            Some(picture) => widget::column::with_children(vec![picture, content.into()])
+                .spacing(step::GAP_M)
+                .width(Length::Fill)
+                .into(),
+            None => content.into(),
+        };
         let body = crate::interaction::a11y_target(
             widget::button::custom(content)
                 .name(format!("Open page {}", shown.title))
@@ -2080,40 +2104,31 @@ impl Runtime {
             },
         )
         .on_press(action(Action::Toggle(self.target, owner.clone())));
-        let row = widget::row::with_children(vec![body, details.into()])
+        // Beside a picture, the details button stays level with the page's
+        // name, under the picture.
+        let details: Element<'static, Message> = if pictured {
+            widget::container(details)
+                .padding(iced::Padding {
+                    bottom: step::GAP_M,
+                    ..iced::Padding::ZERO
+                })
+                .into()
+        } else {
+            details.into()
+        };
+        let row = widget::row::with_children(vec![body, details])
             .spacing(step::GAP_XS)
             .padding(iced::Padding {
                 right: step::GAP_S,
                 ..iced::Padding::ZERO
             })
-            .align_y(Alignment::Center)
+            .align_y(if pictured {
+                Alignment::End
+            } else {
+                Alignment::Center
+            })
             .width(Length::Fill);
-        // The top of the page sits above its name, and opens it as the rest
-        // of the card does. It is a picture of the page, never the page.
-        let picture = match preview {
-            page_previews::Shown::Ready(handle) => Some(crate::interaction::tooltip(
-                widget::button::custom(page_previews::image(handle))
-                    .name(format!("Preview of page {}", shown.title))
-                    .description("Opens the page in a browser")
-                    .class(crate::ui_controls::control_style(false, None))
-                    .padding(0)
-                    .on_press(action(Action::OpenArtifact(self.target, shown.clone()))),
-                "Opens the page in a browser".to_owned(),
-            )),
-            page_previews::Shown::Pending(size) => Some(page_previews::room(size)),
-            page_previews::Shown::Unpromised
-            | page_previews::Shown::Failed(_)
-            | page_previews::Shown::Nothing => None,
-        };
-        let mut layers: Vec<Element<'static, Message>> = Vec::new();
-        if let Some(picture) = picture {
-            layers.push(
-                widget::container(picture)
-                    .padding(iced::Padding::from([step::GAP_M, step::GAP_M]).bottom(0.0))
-                    .into(),
-            );
-        }
-        layers.push(row.into());
+        let mut layers: Vec<Element<'static, Message>> = vec![row.into()];
         layers.extend(mark);
         let card = widget::container(widget::column::with_children(layers).width(Length::Fill))
             .class(design::surface(

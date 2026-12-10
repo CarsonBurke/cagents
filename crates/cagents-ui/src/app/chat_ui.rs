@@ -765,6 +765,9 @@ pub enum Action {
     /// given may need drawing.
     LoadPagePreview(Target, uuid::Uuid, bool),
     PagePreviewLoaded(Target, uuid::Uuid, bool, page_previews::Outcome),
+    /// A while after a page's preview couldn't be drawn just now: it is
+    /// asked for again if its card is still near the viewport.
+    RecheckPagePreview(Target, uuid::Uuid, bool),
     /// A click or context menu entry acting on a Markdown image.
     Figure(Target, u64, images::figure::Command),
     ThumbnailLoaded(Target, Arc<PathBuf>, images::Loaded),
@@ -1391,6 +1394,7 @@ impl Action {
             Self::FigureLoaded(..) => "FigureLoaded",
             Self::LoadPagePreview(..) => "LoadPagePreview",
             Self::PagePreviewLoaded(..) => "PagePreviewLoaded",
+            Self::RecheckPagePreview(..) => "RecheckPagePreview",
             Self::ProbeFigures(..) => "ProbeFigures",
             Self::FiguresProbed(..) => "FiguresProbed",
             Self::RecheckFigure(..) => "RecheckFigure",
@@ -1573,6 +1577,7 @@ impl Action {
                 | Self::FigureLoaded(..)
                 | Self::LoadPagePreview(..)
                 | Self::PagePreviewLoaded(..)
+                | Self::RecheckPagePreview(..)
                 | Self::ProbeFigures(..)
                 | Self::FiguresProbed(..)
                 | Self::RecheckFigure(..)
@@ -23626,7 +23631,12 @@ impl Cagents {
             }
             Action::PagePreviewLoaded(target, id, dark, outcome) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    page_previews::complete(runtime, id, dark, outcome);
+                    return page_previews::complete(runtime, id, dark, outcome);
+                }
+            }
+            Action::RecheckPagePreview(target, id, dark) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    page_previews::recheck(runtime, id, dark);
                 }
             }
             Action::Figure(target, id, command) => {

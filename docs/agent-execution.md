@@ -480,7 +480,8 @@ keeps the same copy; its terminal shows the confirmation and the copy's path.
 
 Above its title, the card shows the top of the page: a snapshot, laid out
 720 pixels wide and cut at 405 high, in the theme's color scheme, drawn once
-the card comes near the view and kept in the instance's cache. The page runs
+the card comes near the view, which the card says while it waits, and kept
+in the instance's cache. The page runs
 only in the CEF host's sandboxed snapshot role (see
 [CEF browser panes](browser-cef.md#page-snapshots)), never in the
 application, and only once its kept copy still matches the record. Where that

@@ -40,6 +40,12 @@ fn largest() -> (u32, u32) {
 /// A page's preview in one color scheme.
 type Key = (Uuid, bool);
 
+/// How often a preview the snapshot host couldn't draw just now is asked
+/// for, in all, before its card stops showing room for one.
+const TRIES: u8 = 3;
+/// How long such a preview waits before it is asked for again.
+const RECHECK: Duration = Duration::from_secs(30);
+
 /// What became of a preview asked for.
 #[derive(Clone)]
 pub enum Outcome {
@@ -47,10 +53,11 @@ pub enum Outcome {
         handle: iced::widget::image::Handle,
         size: (u32, u32),
     },
-    /// The image memory is spoken for: it is asked for again when its card
-    /// is next seen.
-    Deferred,
+    /// It couldn't be drawn or decoded just now, for want of the snapshot
+    /// host or of image memory: it is asked for again a while later.
+    Later,
     Unavailable,
+    /// The page couldn't be drawn, which its card says.
     Failed(String),
 }
 
@@ -58,7 +65,7 @@ impl std::fmt::Debug for Outcome {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Ready { size, .. } => write!(formatter, "Ready({}x{})", size.0, size.1),
-            Self::Deferred => formatter.write_str("Deferred"),
+            Self::Later => formatter.write_str("Later"),
             Self::Unavailable => formatter.write_str("Unavailable"),
             Self::Failed(reason) => write!(formatter, "Failed({reason})"),
         }
@@ -74,6 +81,10 @@ enum State {
     Loading {
         size: Option<(u32, u32)>,
     },
+    /// Waiting to be asked for again after [`Outcome::Later`].
+    Waiting {
+        size: Option<(u32, u32)>,
+    },
     Ready {
         handle: iced::widget::image::Handle,
         size: (u32, u32),
@@ -83,11 +94,23 @@ enum State {
     Failed(String),
 }
 
+impl State {
+    fn size(&self) -> Option<(u32, u32)> {
+        match *self {
+            Self::Unseen { size } | Self::Loading { size } | Self::Waiting { size } => size,
+            Self::Ready { size, .. } => Some(size),
+            Self::Unavailable | Self::Failed(_) => None,
+        }
+    }
+}
+
 struct Entry {
     state: State,
     /// Changes when the preview must be asked for again wherever it is
     /// drawn, so a card already near the viewport asks once more.
     sight: u64,
+    /// How often it came back [`Outcome::Later`].
+    later: u8,
 }
 
 impl Default for Entry {
@@ -95,6 +118,7 @@ impl Default for Entry {
         Self {
             state: State::Unseen { size: None },
             sight: 0,
+            later: 0,
         }
     }
 }
@@ -111,10 +135,13 @@ pub(super) struct PagePreviews {
 /// What a card draws of its preview.
 pub(super) enum Shown {
     Ready(iced::widget::image::Handle),
-    /// Room for a preview on its way, as large as the one it will be.
-    Pending((u32, u32)),
-    /// Only the mark that asks for it: a preview may yet be found here, but
-    /// this computer can't draw one, so none is promised.
+    /// Room for a preview on its way, as large as the one it will be, and
+    /// whether it is being drawn, rather than read again after it was given
+    /// back.
+    Pending((u32, u32), bool),
+    /// Only the mark that asks for it: a preview may yet be found, but none
+    /// is promised, because this computer can't draw one or couldn't just
+    /// now.
     Unpromised,
     Failed(String),
     Nothing,
@@ -123,6 +150,12 @@ pub(super) enum Shown {
 impl PagePreviews {
     pub(super) fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Marks page `id`'s preview as asked for, as its card's sensor would.
+    #[cfg(test)]
+    pub(super) fn begin_for_test(&mut self, id: Uuid, dark: bool) -> bool {
+        self.begin((id, dark))
     }
 
     /// Marks `key` as asked for, if it needs asking for, or as seen now.
@@ -138,30 +171,57 @@ impl PagePreviews {
                 *used = self.clock;
                 false
             }
-            State::Loading { .. } | State::Unavailable | State::Failed(_) => false,
+            State::Loading { .. }
+            | State::Waiting { .. }
+            | State::Unavailable
+            | State::Failed(_) => false,
         }
     }
 
-    fn complete(&mut self, key: Key, outcome: Outcome) {
+    /// Records what became of `key`, saying whether to ask for it again
+    /// after [`RECHECK`].
+    fn complete(&mut self, key: Key, outcome: Outcome) -> bool {
         let Some(entry) = self.entries.get_mut(&key) else {
-            return;
+            return false;
         };
         let State::Loading { size } = entry.state else {
-            return;
+            return false;
         };
         self.clock += 1;
+        let mut again = false;
         entry.state = match outcome {
             Outcome::Ready { handle, size } => State::Ready {
                 handle,
                 size,
                 used: self.clock,
             },
-            Outcome::Deferred => State::Unseen { size },
+            Outcome::Later => {
+                entry.later += 1;
+                again = entry.later < TRIES;
+                if again {
+                    State::Waiting { size }
+                } else {
+                    State::Unavailable
+                }
+            }
             Outcome::Unavailable => State::Unavailable,
             Outcome::Failed(reason) => State::Failed(reason),
         };
         self.version += 1;
         self.trim();
+        again
+    }
+
+    /// Lets `key`, which waited after [`Outcome::Later`], be asked for again
+    /// wherever its card is drawn.
+    fn recheck(&mut self, key: Key) {
+        if let Some(entry) = self.entries.get_mut(&key)
+            && let State::Waiting { size } = entry.state
+        {
+            entry.state = State::Unseen { size };
+            entry.sight += 1;
+            self.version += 1;
+        }
     }
 
     /// Gives back the pixels of the least recently seen previews beyond
@@ -190,12 +250,21 @@ impl PagePreviews {
     }
 
     fn shown(&self, key: Key) -> (Shown, u64) {
+        // A preview in the theme's other scheme is as large, as near as can
+        // be told, so a theme change keeps the card's room.
+        let other = || {
+            self.entries
+                .get(&(key.0, !key.1))
+                .and_then(|entry| entry.state.size())
+        };
         let Some(entry) = self.entries.get(&key) else {
-            return (unseen(None), 0);
+            return (unseen(None, other(), 0), 0);
         };
         let shown = match &entry.state {
             State::Ready { handle, .. } => Shown::Ready(handle.clone()),
-            State::Unseen { size } | State::Loading { size } => unseen(*size),
+            State::Unseen { size } | State::Loading { size } | State::Waiting { size } => {
+                unseen(*size, other(), entry.later)
+            }
             State::Unavailable => Shown::Nothing,
             State::Failed(reason) => Shown::Failed(reason.clone()),
         };
@@ -203,11 +272,15 @@ impl PagePreviews {
     }
 }
 
-fn unseen(size: Option<(u32, u32)>) -> Shown {
-    match size {
-        Some(size) => Shown::Pending(size),
-        None if page_snapshot::installed() => Shown::Pending(largest()),
-        None => Shown::Unpromised,
+/// What a card draws of a preview it isn't showing: one given back `size`
+/// pixels, else one not drawn yet, perhaps as large as the theme's other
+/// scheme's, `other`, which came back [`Outcome::Later`] `later` times.
+fn unseen(size: Option<(u32, u32)>, other: Option<(u32, u32)>, later: u8) -> Shown {
+    match (size, other) {
+        (Some(size), _) => Shown::Pending(size, false),
+        (None, Some(other)) => Shown::Pending(other, true),
+        (None, None) if later == 0 && page_snapshot::installed() => Shown::Pending(largest(), true),
+        (None, None) => Shown::Unpromised,
     }
 }
 
@@ -224,23 +297,35 @@ pub(super) fn load(runtime: &mut Runtime, id: Uuid, dark: bool) -> Task<Message>
     })
 }
 
-pub(super) fn complete(runtime: &mut Runtime, id: Uuid, dark: bool, outcome: Outcome) {
-    runtime.page_previews.complete((id, dark), outcome);
+pub(super) fn complete(
+    runtime: &mut Runtime,
+    id: Uuid,
+    dark: bool,
+    outcome: Outcome,
+) -> Task<Message> {
+    if !runtime.page_previews.complete((id, dark), outcome) {
+        return Task::none();
+    }
+    let target = runtime.target;
+    cosmic::task::future(async move {
+        tokio::time::sleep(RECHECK).await;
+        action(Action::RecheckPagePreview(target, id, dark))
+    })
+}
+
+pub(super) fn recheck(runtime: &mut Runtime, id: Uuid, dark: bool) {
+    runtime.page_previews.recheck((id, dark));
 }
 
 async fn draw(id: Uuid, dark: bool) -> Outcome {
-    // Drawing a page waits on the snapshot host for seconds, so it doesn't
-    // hold an image worker; only decoding its image does.
-    let preview = tokio::task::spawn_blocking(move || page_snapshot::preview(id, dark))
-        .await
-        .unwrap_or_else(|_| Preview::Failed("Drawing the preview stopped".into()));
-    let image = match preview {
+    let image = match page_snapshot::preview(id, dark).await {
         Preview::Image(image) => image,
+        Preview::Later => return Outcome::Later,
         Preview::Unavailable => return Outcome::Unavailable,
         Preview::Failed(reason) => return Outcome::Failed(reason),
     };
     let Some(drawn) = cagents_browser::snapshot::png_size(&image) else {
-        return Outcome::Failed("The preview isn't an image".into());
+        return Outcome::Later;
     };
     let bound = largest();
     let decoded = images::run_worker(move || {
@@ -258,9 +343,12 @@ async fn draw(id: Uuid, dark: bool) -> Outcome {
             handle,
             size: drawn,
         },
-        Ok(images::Loaded::Deferred(_)) => Outcome::Deferred,
-        Ok(images::Loaded::Unavailable) => Outcome::Failed("The preview couldn't be read".into()),
-        Ok(images::Loaded::Failed(reason)) | Err(reason) => Outcome::Failed(reason),
+        Ok(images::Loaded::Deferred(_)) | Err(_) => Outcome::Later,
+        // A kept image that doesn't decode is drawn again.
+        Ok(images::Loaded::Unavailable | images::Loaded::Failed(_)) => {
+            let _ = tokio::task::spawn_blocking(move || page_snapshot::forget(id, dark)).await;
+            Outcome::Later
+        }
     }
 }
 
@@ -363,7 +451,7 @@ mod tests {
             previews.complete(*key, ready());
         }
         let (oldest, sight) = previews.shown(keys[0]);
-        assert!(matches!(oldest, Shown::Pending((1440, 600))));
+        assert!(matches!(oldest, Shown::Pending((1440, 600), false)));
         assert_eq!(sight, 1, "its card asks for it again where it is drawn");
         assert!(
             keys[1..]
@@ -374,11 +462,35 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_without_memory_is_asked_for_when_next_seen() {
+    fn a_preview_not_drawn_just_now_is_asked_for_later_a_few_times() {
         let mut previews = PagePreviews::default();
         let key = (Uuid::from_u128(1), false);
-        previews.begin(key);
-        previews.complete(key, Outcome::Deferred);
+        for _ in 1..TRIES {
+            assert!(previews.begin(key));
+            assert!(previews.complete(key, Outcome::Later), "asked for again");
+            assert!(!previews.begin(key), "not before it is time");
+            assert!(
+                matches!(previews.shown(key).0, Shown::Unpromised),
+                "no room is held for it meanwhile"
+            );
+            let sight = previews.shown(key).1;
+            previews.recheck(key);
+            assert_eq!(previews.shown(key).1, sight + 1, "its card asks again");
+        }
         assert!(previews.begin(key));
+        assert!(!previews.complete(key, Outcome::Later));
+        assert!(matches!(previews.shown(key).0, Shown::Nothing));
+    }
+
+    #[test]
+    fn a_theme_change_keeps_the_room_of_the_preview_in_the_other_scheme() {
+        let mut previews = PagePreviews::default();
+        let light = (Uuid::from_u128(1), false);
+        previews.begin(light);
+        previews.complete(light, ready());
+        assert!(matches!(
+            previews.shown((light.0, true)).0,
+            Shown::Pending((1440, 600), true)
+        ));
     }
 }

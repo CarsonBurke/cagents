@@ -454,8 +454,14 @@ impl SnapshotView {
 pub enum SnapshotOutcome {
     /// The PNG image of the page is attached, `size` image pixels.
     Drawn { size: Size },
-    /// Nothing was drawn; `reason` is for the person using the app.
-    Failed { reason: String },
+    /// Nothing was drawn; `reason` is for the person using the app. `page`
+    /// says the page itself is why, so drawing it again would fail again;
+    /// otherwise the host was, and another try may draw it.
+    Failed {
+        reason: String,
+        #[serde(default)]
+        page: bool,
+    },
 }
 
 /// What the person chose from a page's context menu that the page itself
@@ -763,7 +769,7 @@ impl Event {
             | Self::Terminated { reason: text, .. }
             | Self::Failed { message: text, .. }
             | Self::Snapshot {
-                outcome: SnapshotOutcome::Failed { reason: text },
+                outcome: SnapshotOutcome::Failed { reason: text, .. },
                 ..
             } => clip(text, MAX_TEXT),
             Self::Address { url, .. } | Self::Popup { url: Some(url), .. } => clip(url, MAX_URL),
@@ -1280,16 +1286,29 @@ mod tests {
             job: 5,
             outcome: SnapshotOutcome::Failed {
                 reason: "x".repeat(MAX_TEXT * 2),
+                page: true,
             },
         }
         .bounded();
         let Event::Snapshot {
-            outcome: SnapshotOutcome::Failed { reason },
+            outcome: SnapshotOutcome::Failed { reason, page },
             ..
         } = failed
         else {
             unreachable!()
         };
         assert!(reason.len() <= MAX_TEXT);
+        assert!(page);
+        // A failure that doesn't say is the host's, which another try may
+        // get past.
+        let unsaid: SnapshotOutcome =
+            serde_json::from_str(r#"{"result":"failed","reason":"x"}"#).unwrap();
+        assert_eq!(
+            unsaid,
+            SnapshotOutcome::Failed {
+                reason: "x".into(),
+                page: false
+            }
+        );
     }
 }

@@ -11,6 +11,10 @@
 //! none has for a minute. Every lane uses it where it is installed beside
 //! this executable; where it isn't, a card shows a preview drawn before, if
 //! there is one, and otherwise none.
+//!
+//! Pages are drawn newest request first, since that is the card the person
+//! just reached, and a request whose preview was drawn while it waited is
+//! answered from the cache.
 
 use std::{
     collections::HashMap,
@@ -18,10 +22,14 @@ use std::{
         fd::{AsFd, AsRawFd, OwnedFd},
         unix::process::CommandExt,
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, OnceLock, mpsc},
-    time::{Duration, Instant},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime},
 };
 
 use cagents::companion::Product;
@@ -54,6 +62,9 @@ pub fn view(dark: bool) -> SnapshotView {
 
 /// Bumped when previews already drawn should be drawn again.
 const VERSION: u32 = 1;
+/// The most previews the cache keeps; the least recently shown beyond these
+/// are removed, and drawn again if they are needed.
+const KEPT: usize = 400;
 
 /// How long the snapshot host is kept with nothing to draw.
 const IDLE: Duration = Duration::from_secs(60);
@@ -73,50 +84,40 @@ pub enum Preview {
     /// No preview can be drawn here, and none was drawn before: the card
     /// shows none and says nothing of it.
     Unavailable,
-    /// Drawing it failed, for the reason given, which the card says.
+    /// The page couldn't be drawn, for the reason given, which the card
+    /// says. It isn't drawn again until the app restarts.
     Failed(String),
+    /// The snapshot host couldn't draw it just now; asking later may.
+    Later,
 }
 
-/// The page kept for `id`'s preview in the color scheme `dark` says: the
-/// image drawn before, or one drawn now. Blocks until it is drawn, so call
-/// it off the UI's thread. A page that failed to draw once is not drawn
-/// again until the app restarts.
-pub fn preview(id: Uuid, dark: bool) -> Preview {
+/// Page `id`'s preview in the color scheme `dark` says: the image drawn
+/// before, or one drawn now.
+pub async fn preview(id: Uuid, dark: bool) -> Preview {
     let view = view(dark);
-    let cached = cache_path(id, view);
-    if let Some(bytes) = cached.as_ref().and_then(|path| std::fs::read(path).ok())
-        && cagents_browser::snapshot::png_size(&bytes).is_some()
+    let known = tokio::task::spawn_blocking(move || known(id, view))
+        .await
+        .unwrap_or(Some(Preview::Later));
+    if let Some(known) = known {
+        return known;
+    }
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    if jobs()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .send(Job { id, view, reply })
+        .is_err()
     {
-        return Preview::Image(bytes);
+        return Preview::Later;
     }
-    if let Some(reason) = failures().get(&(id, dark)) {
-        return Preview::Failed(reason.clone());
-    }
-    if !installed() {
-        return Preview::Unavailable;
-    }
-    let Some(store) = cagents::artifact::store_directory() else {
-        return Preview::Unavailable;
-    };
-    let outcome = cagents::artifact::kept::page(&store, id)
-        .map_err(Failure::Page)
-        .and_then(|kept| draw(kept.bytes, view));
-    match outcome {
-        Ok(drawn) => {
-            if let Some(path) = cached
-                && let Err(error) = keep(&path, &drawn)
-            {
-                tracing::warn!(%error, "could not keep a page's preview");
-            }
-            Preview::Image(drawn)
-        }
-        Err(Failure::Page(reason)) => {
-            failures().insert((id, dark), reason.clone());
-            Preview::Failed(reason)
-        }
-        // The host, not the page: another page may fare no better now, but
-        // this one is tried again with the next host.
-        Err(Failure::Host(reason)) => Preview::Failed(reason),
+    answer.await.unwrap_or(Preview::Later)
+}
+
+/// Removes page `id`'s kept preview in the scheme `dark` says, as one that
+/// couldn't be read, so it is drawn again.
+pub fn forget(id: Uuid, dark: bool) {
+    if let Some(path) = cache_path(id, view(dark)) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -130,6 +131,31 @@ pub fn installed() -> bool {
     })
 }
 
+/// What is known of page `id`'s preview with `view` without drawing it: the
+/// image kept before, why it couldn't be drawn, or that it can't be drawn
+/// here. Nothing when it is to be drawn.
+fn known(id: Uuid, view: SnapshotView) -> Option<Preview> {
+    if let Some(image) = cache_path(id, view).as_deref().and_then(cached) {
+        return Some(Preview::Image(image));
+    }
+    if let Some(reason) = failures().get(&(id, view.dark)) {
+        return Some(Preview::Failed(reason.clone()));
+    }
+    (!installed()).then_some(Preview::Unavailable)
+}
+
+/// The preview kept at `path`, marked as shown now so the cache keeps it
+/// longest.
+fn cached(path: &Path) -> Option<Vec<u8>> {
+    let image = std::fs::read(path).ok()?;
+    cagents_browser::snapshot::png_size(&image)?;
+    if let Ok(file) = std::fs::File::options().write(true).open(path) {
+        let _ = file.set_modified(SystemTime::now());
+    }
+    Some(image)
+}
+
+/// The pages that couldn't be drawn this run, by page and scheme.
 fn failures() -> std::sync::MutexGuard<'static, HashMap<(Uuid, bool), String>> {
     static FAILURES: OnceLock<Mutex<HashMap<(Uuid, bool), String>>> = OnceLock::new();
     FAILURES
@@ -138,12 +164,17 @@ fn failures() -> std::sync::MutexGuard<'static, HashMap<(Uuid, bool), String>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn cache_directory() -> Option<PathBuf> {
+    Some(
+        cagents::instance::project_dirs()?
+            .cache_dir()
+            .join("artifact-previews"),
+    )
+}
+
 /// Where page `id`'s preview drawn with `view` is kept.
 fn cache_path(id: Uuid, view: SnapshotView) -> Option<PathBuf> {
-    let directory = cagents::instance::project_dirs()?
-        .cache_dir()
-        .join("artifact-previews");
-    Some(directory.join(cache_name(id, view)))
+    Some(cache_directory()?.join(cache_name(id, view)))
 }
 
 fn cache_name(id: Uuid, view: SnapshotView) -> String {
@@ -158,16 +189,46 @@ fn cache_name(id: Uuid, view: SnapshotView) -> String {
 }
 
 /// Writes `image` to `path` whole or not at all.
-fn keep(path: &std::path::Path, image: &[u8]) -> std::io::Result<()> {
+fn keep(path: &Path, image: &[u8]) -> std::io::Result<()> {
+    static PARTIAL: AtomicU64 = AtomicU64::new(0);
     let directory = path
         .parent()
         .ok_or_else(|| std::io::Error::other("no directory"))?;
     std::fs::create_dir_all(directory)?;
-    let partial = path.with_extension(format!("part-{}", std::process::id()));
+    let partial = path.with_extension(format!(
+        "part-{}-{}",
+        std::process::id(),
+        PARTIAL.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&partial, image)?;
     std::fs::rename(&partial, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&partial);
     })
+}
+
+/// Removes the least recently shown previews in `directory` beyond `kept`.
+fn prune(directory: &Path, kept: usize) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut previews: Vec<(SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "png")
+        })
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    if previews.len() <= kept {
+        return;
+    }
+    previews.sort_unstable();
+    let excess = previews.len() - kept;
+    for (_, path) in previews.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Why a page wasn't drawn.
@@ -181,86 +242,128 @@ enum Failure {
 }
 
 struct Job {
-    page: Vec<u8>,
+    id: Uuid,
     view: SnapshotView,
-    reply: mpsc::SyncSender<Result<Vec<u8>, Failure>>,
+    reply: tokio::sync::oneshot::Sender<Preview>,
 }
 
-/// Draws `page` with `view` in the snapshot host, waiting for its image.
-fn draw(page: Vec<u8>, view: SnapshotView) -> Result<Vec<u8>, Failure> {
+fn jobs() -> &'static Mutex<mpsc::Sender<Job>> {
     static JOBS: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
-    let jobs = JOBS.get_or_init(|| {
+    JOBS.get_or_init(|| {
         let (sender, receiver) = mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("cagents-page-snapshots".into())
-            .spawn(move || serve(&receiver));
+            .spawn(move || Service::default().serve(&receiver));
         if let Err(error) = spawned {
             tracing::warn!(%error, "could not start the page preview thread");
         }
         Mutex::new(sender)
-    });
-    let (reply, answer) = mpsc::sync_channel(1);
-    jobs.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .send(Job { page, view, reply })
-        .map_err(|_| Failure::Host("Page previews stopped".into()))?;
-    answer
-        .recv()
-        .map_err(|_| Failure::Host("Page previews stopped".into()))?
+    })
 }
 
-/// Draws each job in turn, starting the host for the first and stopping it
-/// once none has come for [`IDLE`].
-fn serve(jobs: &mpsc::Receiver<Job>) {
-    let mut host: Option<Host> = None;
-    let mut broken: Option<(Instant, String)> = None;
-    let mut serial = 0;
-    loop {
-        let job = match jobs.recv_timeout(IDLE) {
-            Ok(job) => job,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if let Some(host) = host.take() {
-                    host.stop();
+/// The thread that draws pages, and the host it draws them in.
+#[derive(Default)]
+struct Service {
+    host: Option<Host>,
+    /// When the host last couldn't start, and why.
+    broken: Option<Instant>,
+    serial: u64,
+}
+
+impl Service {
+    /// Draws the newest job waiting, again and again, starting the host for
+    /// the first and stopping it once none has come for [`IDLE`].
+    fn serve(mut self, jobs: &mpsc::Receiver<Job>) {
+        let mut waiting: Vec<Job> = Vec::new();
+        loop {
+            if waiting.is_empty() {
+                match jobs.recv_timeout(IDLE) {
+                    Ok(job) => waiting.push(job),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(host) = self.host.take() {
+                            host.stop();
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                continue;
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-        if let Some((since, reason)) = &broken
-            && since.elapsed() < RETRY
-        {
-            let _ = job.reply.send(Err(Failure::Host(reason.clone())));
-            continue;
+            waiting.extend(jobs.try_iter());
+            // A card no longer waiting for its preview needs nothing drawn.
+            waiting.retain(|job| !job.reply.is_closed());
+            let Some(job) = waiting.pop() else { continue };
+            let preview = self.answer(job.id, job.view);
+            let _ = job.reply.send(preview);
         }
-        if host.is_none() {
-            match Host::start() {
+        if let Some(host) = self.host.take() {
+            host.stop();
+        }
+    }
+
+    fn answer(&mut self, id: Uuid, view: SnapshotView) -> Preview {
+        // Drawn, or given up on, while it waited.
+        if let Some(known) = known(id, view) {
+            return known;
+        }
+        let page = cagents::artifact::store_directory()
+            .ok_or_else(|| "This account has no data directory".to_owned())
+            .and_then(|store| cagents::artifact::kept::page(&store, id));
+        let outcome = match page {
+            Ok(kept) => self.draw(&kept.bytes, view),
+            Err(reason) => Err(Failure::Page(reason)),
+        };
+        match outcome {
+            Ok(image) => {
+                if let Some(path) = cache_path(id, view) {
+                    match keep(&path, &image) {
+                        Ok(()) => {
+                            if let Some(directory) = path.parent() {
+                                prune(directory, KEPT);
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "could not keep a page's preview"),
+                    }
+                }
+                Preview::Image(image)
+            }
+            Err(Failure::Page(reason)) => {
+                failures().insert((id, view.dark), reason.clone());
+                Preview::Failed(reason)
+            }
+            Err(Failure::Host(reason)) => {
+                tracing::warn!(reason, "the page preview browser couldn't draw a page");
+                Preview::Later
+            }
+        }
+    }
+
+    fn draw(&mut self, page: &[u8], view: SnapshotView) -> Result<Vec<u8>, Failure> {
+        if self.broken.is_some_and(|since| since.elapsed() < RETRY) {
+            return Err(Failure::Host(
+                "The page preview browser couldn't start".into(),
+            ));
+        }
+        let host = match &mut self.host {
+            Some(host) => host,
+            empty => match Host::start() {
                 Ok(started) => {
-                    broken = None;
-                    host = Some(started);
+                    self.broken = None;
+                    empty.insert(started)
                 }
                 Err(reason) => {
-                    tracing::warn!(reason, "the page preview browser could not start");
-                    broken = Some((Instant::now(), reason.clone()));
-                    let _ = job.reply.send(Err(Failure::Host(reason)));
-                    continue;
+                    self.broken = Some(Instant::now());
+                    return Err(Failure::Host(reason));
                 }
-            }
-        }
-        serial += 1;
-        let Some(running) = host.as_mut() else {
-            continue;
+            },
         };
-        let outcome = running.draw(serial, &job.page, job.view);
-        if let Err(Failure::Host(reason)) = &outcome {
-            tracing::warn!(reason, "the page preview browser stopped");
-            if let Some(host) = host.take() {
-                host.stop();
-            }
+        self.serial += 1;
+        let outcome = host.draw(self.serial, page, view);
+        if let Err(Failure::Host(_)) = &outcome
+            && let Some(host) = self.host.take()
+        {
+            host.stop();
         }
-        let _ = job.reply.send(outcome);
-    }
-    if let Some(host) = host.take() {
-        host.stop();
+        outcome
     }
 }
 
@@ -370,7 +473,7 @@ impl Host {
 
     fn draw(&mut self, job: u64, page: &[u8], view: SnapshotView) -> Result<Vec<u8>, Failure> {
         let attached = transport::sealed_bytes("cagents-page", page)
-            .map_err(|error| Failure::Page(format!("Couldn't hand the page over: {error}")))?;
+            .map_err(|error| Failure::Host(format!("Couldn't hand the page over: {error}")))?;
         self.channel
             .send(&Request::Snapshot { job, view }, &[attached.as_fd()])
             .map_err(|error| Failure::Host(error.to_string()))?;
@@ -396,7 +499,11 @@ impl Host {
                             .map_err(|error| error.to_string())
                     })
                     .map_err(Failure::Host),
-                SnapshotOutcome::Failed { reason } => Err(Failure::Page(reason)),
+                SnapshotOutcome::Failed { reason, page: true } => Err(Failure::Page(reason)),
+                SnapshotOutcome::Failed {
+                    reason,
+                    page: false,
+                } => Err(Failure::Host(reason)),
             };
         }
     }
@@ -457,10 +564,13 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        // A host stopped already has been waited for; this only reaps one
-        // left by a panic.
+        // A host stopped already has been waited for; this only ends one
+        // left by a panic, with every process it started.
         if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+            if let Ok(group) = i32::try_from(self.child.id()) {
+                // SAFETY: signalling the process group this host leads.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
             let _ = self.child.wait();
         }
     }
@@ -498,5 +608,25 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, ["page.png"], "no partial file is left");
+    }
+
+    #[test]
+    fn the_cache_keeps_the_previews_shown_most_recently() {
+        let directory = tempfile::tempdir().unwrap();
+        let at = |seconds| SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        for (name, shown) in [("old.png", 1), ("newer.png", 2), ("newest.png", 3)] {
+            let path = directory.path().join(name);
+            std::fs::write(&path, b"image").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(at(shown)).unwrap();
+        }
+        std::fs::write(directory.path().join("page.html"), b"not a preview").unwrap();
+        prune(directory.path(), 2);
+        let mut names: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["newer.png", "newest.png", "page.html"]);
     }
 }

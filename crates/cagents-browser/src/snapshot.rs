@@ -38,13 +38,24 @@ pub const SETTLE_MS: i64 = 1500;
 pub const DEADLINE_MS: i64 = 10_000;
 
 /// The charset a page is served with: UTF-8, as an agent writes it, unless
-/// the page names its own where a browser looks for one, in its first 1024
-/// bytes. A served charset would override the page's own.
+/// the page names its own where a browser looks for one, in a `<meta>` tag
+/// in its first 1024 bytes, or with a byte order mark. A served charset
+/// would override the page's own.
 pub fn charset(page: &[u8]) -> Option<&'static str> {
-    let head = &page[..page.len().min(1024)];
+    let head = page[..page.len().min(1024)].to_ascii_lowercase();
     let names_one = head
-        .windows(b"charset".len())
-        .any(|window| window.eq_ignore_ascii_case(b"charset"));
+        .windows(b"<meta".len())
+        .enumerate()
+        .filter(|(_, window)| window == b"<meta")
+        .any(|(at, _)| {
+            let tag = &head[at..];
+            let tag = &tag[..tag
+                .iter()
+                .position(|&byte| byte == b'>')
+                .unwrap_or(tag.len())];
+            tag.windows(b"charset".len())
+                .any(|window| window == b"charset")
+        });
     let marked = head.starts_with(b"\xef\xbb\xbf")
         || head.starts_with(b"\xfe\xff")
         || head.starts_with(b"\xff\xfe");
@@ -174,6 +185,11 @@ mod tests {
             None
         );
         assert_eq!(charset(b"\xef\xbb\xbf<p>x"), None);
+        // Prose about charsets names none.
+        assert_eq!(
+            charset(b"<p>Set the charset to UTF-8 \xe2\x9c\x93</p>"),
+            Some("utf-8")
+        );
         let late = format!("{}<meta charset=latin1>", " ".repeat(2000));
         assert_eq!(charset(late.as_bytes()), Some("utf-8"));
     }

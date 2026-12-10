@@ -21,7 +21,7 @@ pub(super) fn view(runtime: &Runtime) -> Element<'_, Message> {
 }
 
 /// What the transcript asks for when it is drawn once.
-fn redraw(runtime: &Runtime) -> Vec<Message> {
+pub(super) fn redraw(runtime: &Runtime) -> Vec<Message> {
     let renderer = crate::app::tests::headless_renderer();
     let mut element = view(runtime);
     let mut tree = Tree::new(&element);

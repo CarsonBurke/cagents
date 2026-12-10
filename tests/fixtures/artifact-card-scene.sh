@@ -89,14 +89,14 @@ if [ -z "$opened" ]; then
     log "the conversation did not open"
     exit 1
 fi
-# The card draws the top of the page once the snapshot host has drawn it,
-# which a build without that host never does.
-previewed=
-for _ in $(seq 20); do
-    "$ne" drive observe 2>/dev/null | grep -q 'Preview of page Bundle size' && previewed=1 && break
+# A card whose page is being drawn says so beneath its title until the top of
+# the page shows above it; a build without the snapshot host never says it.
+drawn=
+for _ in $(seq 30); do
+    "$ne" drive observe 2>/dev/null | grep -q 'Drawing a preview' || { drawn=1; break; }
     sleep 1
 done
-[ -n "$previewed" ] && log "the page's preview is drawn" || log "no preview of the page"
+[ -n "$drawn" ] || log "the preview was still being drawn after 30 seconds"
 # The turn's steps fold into its activity group; the card stands apart.
 shot artifact-card
 open=$(locate 'Open page Bundle size')

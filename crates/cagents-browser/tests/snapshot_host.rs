@@ -123,7 +123,7 @@ impl Host {
                             assert_eq!(read, (size.width, size.height));
                             Ok(read)
                         }
-                        SnapshotOutcome::Failed { reason } => Err(reason),
+                        SnapshotOutcome::Failed { reason, .. } => Err(reason),
                     };
                 }
                 _ => {}

@@ -182,16 +182,17 @@ pub fn handle(request: Option<Request>, page: Option<Vec<u8>>) {
         Some(Request::Ping { serial }) => crate::host::send(Event::Pong { serial }, Vec::new()),
         Some(Request::Snapshot { job, view }) => match page.filter(|page| !page.is_empty()) {
             Some(page) => enqueue(job, page, view),
-            None => answer(job, failed("The page couldn't be read")),
+            None => answer(job, failed("The page couldn't be read", true)),
         },
         // Panes are the other host's.
         Some(_) => {}
     }
 }
 
-fn failed(reason: &str) -> SnapshotOutcome {
+fn failed(reason: &str, page: bool) -> SnapshotOutcome {
     SnapshotOutcome::Failed {
         reason: reason.to_owned(),
+        page,
     }
 }
 
@@ -211,7 +212,7 @@ fn enqueue(job: u64, page: Vec<u8>, view: SnapshotView) {
         snapshots.quitting
     });
     if quitting {
-        answer(job, failed("The browser is closing"));
+        answer(job, failed("The browser is closing", false));
     } else {
         next();
     }
@@ -283,9 +284,16 @@ fn begin(job: Job, serial: u64) -> bool {
     true
 }
 
-/// Ends page `serial`'s drawing, failing it for `reason`.
+/// Ends page `serial`'s drawing, failing it for `reason`, which is the
+/// host's, so another try may draw it.
 fn fail(serial: u64, reason: &str) {
-    finish(serial, Some(failed(reason)));
+    finish(serial, Some(failed(reason, false)));
+}
+
+/// Ends page `serial`'s drawing, failing it for `reason`, which is the
+/// page's own, so another try would fail again.
+fn refuse(serial: u64, reason: &str) {
+    finish(serial, Some(failed(reason, true)));
 }
 
 /// Ends page `serial`'s drawing, answering with `outcome` unless it was
@@ -454,7 +462,7 @@ fn settled(serial: u64) {
         "Runtime.evaluate",
         policy::measure_parameters(),
     ) {
-        fail(serial, "The page couldn't be measured");
+        refuse(serial, "The page couldn't be measured");
     }
 }
 
@@ -498,7 +506,7 @@ fn answered(serial: u64, id: i32, success: bool, result: &[u8]) {
                     )
                 });
             if !sent {
-                fail(serial, "The page couldn't be captured");
+                refuse(serial, "The page couldn't be captured");
             }
         }
         (CAPTURE, Stage::Capturing) => {
@@ -510,7 +518,7 @@ fn answered(serial: u64, id: i32, success: bool, result: &[u8]) {
             let Some((image, (width, height))) =
                 image.and_then(|image| policy::png_size(&image).map(|size| (image, size)))
             else {
-                return fail(serial, "The page couldn't be captured");
+                return refuse(serial, "The page couldn't be captured");
             };
             match transport::sealed_bytes("cagents-page-snapshot", &image) {
                 Ok(fd) => {
@@ -535,7 +543,7 @@ fn answered(serial: u64, id: i32, success: bool, result: &[u8]) {
 }
 
 fn timed_out(serial: u64) {
-    fail(
+    refuse(
         serial,
         &format!(
             "The page took longer than {} seconds to draw",
@@ -566,7 +574,7 @@ fn quit() {
         )
     });
     for job in queued {
-        answer(job, failed("The browser is closing"));
+        answer(job, failed("The browser is closing", false));
     }
     if let Some(serial) = current {
         fail(serial, "The browser is closing");
@@ -783,7 +791,7 @@ wrap_load_handler! {
             // page itself failing to load ends the snapshot.
             let main = frame.is_some_and(|frame| frame.is_main() == 1);
             if main && error_code != Errorcode::ABORTED {
-                fail(self.serial.0, "The page couldn't be loaded");
+                refuse(self.serial.0, "The page couldn't be loaded");
             }
         }
     }

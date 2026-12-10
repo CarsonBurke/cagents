@@ -690,6 +690,7 @@ pub fn handle(request: Option<Request>) {
                 job,
                 outcome: wire::SnapshotOutcome::Failed {
                     reason: "This browser host draws no snapshots".into(),
+                    page: false,
                 },
             },
             Vec::new(),
