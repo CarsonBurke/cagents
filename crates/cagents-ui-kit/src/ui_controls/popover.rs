@@ -255,9 +255,9 @@ pub fn menu_frame<'a, Message: 'static>(
         .collect();
     let column = menu_column(items, width);
     let column = if steered {
-        super::listbox::held_menu(column, MENU.clone(), active)
+        super::listbox::held_menu(column, MENU.clone(), "Context menu", active)
     } else {
-        column
+        super::listbox::menu(column, MENU.clone(), "Context menu")
     };
     cosmic::widget::autosize::autosize(
         widget::container(column)

@@ -110,13 +110,30 @@ pub fn held_listbox<'a, Message: 'a>(
     })
 }
 
-/// `content`, a column of [`menu_item`]s, as a menu that, like a
-/// [`held_listbox`], holds the reader's focus while widget focus stays where
-/// the menu was opened from, and names `active`, the highlighted item's ID
-/// from [`option_id`], as its active descendant.
+/// `content`, a column of [`menu_item`]s, as a menu named `label`.
+pub fn menu<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    id: Id,
+    label: impl Into<Cow<'a, str>>,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::List {
+            role: Role::Menu,
+            id,
+            label: Some(label.into()),
+            held: None,
+        },
+    })
+}
+
+/// A [`menu`] that, like a [`held_listbox`], holds the reader's focus while
+/// widget focus stays where the menu was opened from, and names `active`,
+/// the highlighted item's ID from [`option_id`], as its active descendant.
 pub fn held_menu<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     id: Id,
+    label: impl Into<Cow<'a, str>>,
     active: Option<Id>,
 ) -> Element<'a, Message> {
     Element::new(Semantics {
@@ -124,7 +141,7 @@ pub fn held_menu<'a, Message: 'a>(
         role: Kind::List {
             role: Role::Menu,
             id,
-            label: None,
+            label: Some(label.into()),
             held: Some(active),
         },
     })
@@ -561,10 +578,12 @@ mod tests {
                     .collect::<Vec<_>>(),
             ),
             menu.clone(),
+            "Context menu",
             Some(ids[0].clone()),
         ));
         let node_of = |id: &Id| node(&tree, id);
         assert_eq!(node_of(&menu).role(), Role::Menu);
+        assert_eq!(node_of(&menu).label(), Some("Context menu"));
         assert!(node_of(&menu).is_modal());
         assert_eq!(
             node_of(&menu).active_descendant(),

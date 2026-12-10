@@ -160,7 +160,6 @@ fn the_keyboard_walks_the_rows_opens_one_and_comes_back_to_it() {
     assert_eq!(state.cursor(), Some(uuid::Uuid::from_u128(2)));
 }
 
-/// A page on `candidate`, read once.
 /// The rows a screen reader finds in the list as `state` draws it.
 fn accessible_rows(state: &State) -> Vec<iced_accessibility::A11yNode> {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
@@ -237,6 +236,7 @@ fn the_rows_are_options_the_keyboard_selects_and_keep_their_node() {
     }));
 }
 
+/// A page on `candidate`, read once.
 fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
     let id = candidate.id;
     let mut state = listed(vec![candidate.clone()]);

@@ -173,8 +173,8 @@ pub(crate) fn tree_update(
 /// that focus returns there unchanged when the modal goes. Its reader must
 /// still be in the modal, as ARIA asks of a modal's author, so the modal
 /// node itself is published as focused; it names its highlighted item as
-/// its active descendant. With several, the last in the tree's order, which
-/// is drawn over the others, holds it.
+/// its active descendant. A window shows at most one such modal at a time;
+/// were there several, the last found would hold it.
 fn modal_focus(widgets: &iced_accessibility::A11yTree, focus: NodeId) -> Option<NodeId> {
     let nodes = || widgets.root().iter().chain(widgets.children());
     let modal = nodes()
@@ -220,6 +220,8 @@ pub(crate) struct HostFocus {
 impl HostFocus {
     /// A surface with an adapter, a popup of window `owner` if it has one.
     pub(crate) fn add(&mut self, id: core::window::Id, owner: Option<core::window::Id>) {
+        // A new adapter starts unfocused, whatever an earlier one was told.
+        self.remove(id);
         if let Some(owner) = owner {
             let _ = self.owners.insert(id, owner);
         }
