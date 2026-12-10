@@ -64,6 +64,7 @@ fn definition(agent: Spec) -> Definition {
             pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
             timezone: "America/Vancouver".into(),
         },
+        visibility: None,
         session_mode: SessionMode::Fresh,
         precheck: None,
     }

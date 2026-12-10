@@ -101,6 +101,15 @@ pub enum Request {
 }
 
 impl Request {
+    pub fn definition_mut(&mut self) -> Option<&mut Definition> {
+        match self {
+            Self::Create { definition }
+            | Self::Edit { definition, .. }
+            | Self::Propose { definition, .. } => Some(definition),
+            _ => None,
+        }
+    }
+
     pub fn allowed_from_hosted_conversation(&self) -> bool {
         matches!(
             self,
@@ -368,7 +377,17 @@ pub struct Precheck {
     pub timeout_seconds: u32,
 }
 
+/// Whether the automation's agent should appear automatically at its destination.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Visibility {
+    #[default]
+    Headless,
+    Headfull,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Definition {
     pub name: String,
     pub prompt: String,
@@ -376,9 +395,25 @@ pub struct Definition {
     pub schedule: Schedule,
     pub session_mode: SessionMode,
     pub precheck: Option<Precheck>,
+    /// None on a write from a client that did not specify a mode.
+    /// Saved definitions without a mode have the historical headless behavior.
+    #[serde(
+        default = "visibility_wire::saved_default",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub visibility: Option<Visibility>,
 }
 
 impl Definition {
+    /// Name and visibility are presentation settings.
+    pub fn same_execution_as(&self, other: &Self) -> bool {
+        self.prompt == other.prompt
+            && self.agent == other.agent
+            && self.schedule == other.schedule
+            && self.session_mode == other.session_mode
+            && self.precheck == other.precheck
+    }
+
     /// Refuses a saved definition that can no longer start, saying how to
     /// recover: one saved before each provider's permission modes were
     /// checked may name another provider's mode.
@@ -700,6 +735,7 @@ mod tests {
 /// List rows intentionally omit prompts and shell commands. Listing hundreds
 /// of automations must not deserialize every full execution definition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct Summary {
     pub id: Uuid,
     pub revision: u64,
@@ -711,6 +747,8 @@ pub struct Summary {
     pub active_firing: Option<Uuid>,
     pub last_state: Option<FiringState>,
     pub blocked: Option<String>,
+    #[serde(default)]
+    pub visibility: Visibility,
 }
 
 impl Automation {
@@ -726,6 +764,7 @@ impl Automation {
             active_firing: self.active_firing,
             last_state,
             blocked: self.blocked.clone(),
+            visibility: self.definition.visibility.unwrap_or_default(),
         }
     }
 }
@@ -745,3 +784,5 @@ pub struct HistoryPage {
 #[cfg(test)]
 #[path = "automations/history_wire_tests.rs"]
 mod history_wire_tests;
+
+mod visibility_wire;

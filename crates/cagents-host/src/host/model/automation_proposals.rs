@@ -96,8 +96,8 @@ impl Registry {
         &mut self,
         id: Uuid,
         owner: Origin,
-        requested: Definition,
-        definition: Definition,
+        mut requested: Definition,
+        mut definition: Definition,
         identity: DirectoryIdentity,
         channel_title: Option<String>,
         now_ms: u64,
@@ -107,6 +107,7 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         if let Some(previous) = read(&tx, id, Some(&owner))? {
+            requested.visibility = requested.visibility.or(previous.requested.visibility);
             if previous.requested != requested {
                 return Err(
                     "This request ID belongs to another saved definition; use a new request ID"
@@ -129,6 +130,10 @@ impl Registry {
             );
         }
         super::automations::require_project(&tx, &definition)?;
+        requested
+            .visibility
+            .get_or_insert(crate::automations::Visibility::Headfull);
+        definition.visibility = requested.visibility;
         let proposal = Proposal {
             id,
             revision: 1,
@@ -392,6 +397,7 @@ mod tests {
                     expression: "30 9 * * 1,3,5".into(),
                 },
             },
+            visibility: None,
             session_mode: SessionMode::Fresh,
             precheck: None,
         };

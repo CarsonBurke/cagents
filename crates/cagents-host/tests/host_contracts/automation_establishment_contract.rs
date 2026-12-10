@@ -386,6 +386,7 @@ impl Fixture {
                     pattern: SchedulePattern::Daily { hour, minute: 0 },
                     timezone: "UTC".into(),
                 },
+                visibility: None,
                 session_mode: SessionMode::Reuse,
                 precheck: None,
             },

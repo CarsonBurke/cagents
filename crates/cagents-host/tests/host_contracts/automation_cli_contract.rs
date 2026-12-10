@@ -960,3 +960,102 @@ fn automation_cli_lifecycle_audit_pages_durable_receipts_without_running_a_provi
     );
     assert!(!fixture.root.path().join("unexpected-provider").exists());
 }
+
+#[test]
+fn automation_cli_visibility_survives_restart_and_legacy_edits() {
+    use cagents::{
+        agent_execution::Authority,
+        automations::{Definition, Request, Response},
+        control::ControlClient,
+    };
+
+    let mut fixture = Fixture::with_inherited_file_limit();
+    let project = fixture.root.path().join("project");
+    fixture.cli(&["project", "open", project.to_str().unwrap()]);
+    let mut definition = json!({
+        "name": "Scheduled review", "prompt": "Review the project",
+        "agent": {"provider": "Omp", "account": null,
+            "target": {"repository": project, "directory": project, "channel": null},
+            "surface": "Chat", "model": null, "permission_mode": null},
+        "schedule": {"pattern": {"daily": {"hour": 3, "minute": 0}}, "timezone": "UTC"},
+        "session_mode": "fresh", "precheck": null
+    });
+    let path = fixture.root.path().join("definition.json");
+    let path = path.to_str().unwrap();
+    let create = |fixture: &Fixture, definition: &serde_json::Value| {
+        fs::write(path, serde_json::to_vec(definition).unwrap()).unwrap();
+        fixture.cli(&["automation", "create", "--definition", path])
+    };
+    let headfull = create(&fixture, &definition);
+    let headfull_id = headfull["automation"]["id"].as_str().unwrap();
+    assert_eq!(
+        headfull["automation"]["definition"]["visibility"],
+        "headfull"
+    );
+
+    definition["visibility"] = json!("headless");
+    let headless = create(&fixture, &definition);
+    let headless_id = headless["automation"]["id"].as_str().unwrap();
+    assert_eq!(
+        headless["automation"]["definition"]["visibility"],
+        "headless"
+    );
+
+    // Use the baseline request and reply layout used by clients predating visibility.
+    let mut baseline = ControlClient::connect(&fixture.socket_path()).unwrap();
+    let mut legacy_edit: Definition = serde_json::from_value(definition.clone()).unwrap();
+    legacy_edit.name = "Renamed from a legacy client".into();
+    let response = baseline
+        .automation(
+            Authority::default(),
+            Request::Edit {
+                id: headfull_id.parse().unwrap(),
+                revision: 1,
+                definition: legacy_edit,
+            },
+        )
+        .unwrap();
+    let Response::Automation(edited) = response else {
+        panic!("expected saved automation, got {response:?}");
+    };
+    assert_eq!(edited.revision, 2);
+    assert_eq!(edited.execution_revision, 1);
+    drop(baseline);
+
+    // Explicit input must also travel with a revision-fenced edit.
+    definition["visibility"] = json!("headfull");
+    fs::write(path, serde_json::to_vec(&definition).unwrap()).unwrap();
+    let edit = fixture.cli(&[
+        "automation",
+        "edit",
+        headless_id,
+        "--revision",
+        "1",
+        "--definition",
+        path,
+    ]);
+    assert_eq!(edit["automation"]["definition"]["visibility"], "headfull");
+    assert_eq!(edit["automation"]["execution_revision"], 1);
+    definition["visibility"] = json!("headless");
+    fs::write(path, serde_json::to_vec(&definition).unwrap()).unwrap();
+    fixture.cli(&[
+        "automation",
+        "edit",
+        headless_id,
+        "--revision",
+        "2",
+        "--definition",
+        path,
+    ]);
+
+    fixture.restart();
+    let listed = fixture.cli(&["automation", "list"]);
+    let rows = listed["automations"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, mode) in [(headfull_id, "headfull"), (headless_id, "headless")] {
+        let shown = fixture.cli(&["automation", "show", id]);
+        assert_eq!(shown["automation"]["definition"]["visibility"], mode);
+        let row = rows.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(row["visibility"], mode);
+    }
+}

@@ -1,0 +1,77 @@
+use super::*;
+
+/// Postcard's structs are positional. Older peers use these exact layouts,
+/// including when a definition is followed by more fields or list entries.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Definition", rename = "Definition")]
+struct BaselineDefinition {
+    name: String,
+    prompt: String,
+    agent: agent_execution::Spec,
+    schedule: Schedule,
+    session_mode: SessionMode,
+    precheck: Option<Precheck>,
+    #[serde(skip)]
+    visibility: Option<Visibility>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Summary", rename = "Summary")]
+struct BaselineSummary {
+    id: Uuid,
+    revision: u64,
+    name: String,
+    provider: crate::agent::Provider,
+    directory: std::path::PathBuf,
+    enabled: bool,
+    next: Option<Occurrence>,
+    active_firing: Option<Uuid>,
+    last_state: Option<FiringState>,
+    blocked: Option<String>,
+    #[serde(skip)]
+    visibility: Visibility,
+}
+
+impl Serialize for Definition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Definition::serialize(self, serializer)
+        } else {
+            BaselineDefinition::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Definition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Definition::deserialize(deserializer)
+        } else {
+            BaselineDefinition::deserialize(deserializer)
+        }
+    }
+}
+
+impl Serialize for Summary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            Summary::serialize(self, serializer)
+        } else {
+            BaselineSummary::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Summary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            Summary::deserialize(deserializer)
+        } else {
+            BaselineSummary::deserialize(deserializer)
+        }
+    }
+}
+
+pub(super) fn saved_default() -> Option<Visibility> {
+    Some(Visibility::Headless)
+}

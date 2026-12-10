@@ -62,6 +62,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
                 pattern: crate::automations::SchedulePattern::Daily { hour: 9, minute: 0 },
                 timezone: "UTC".into(),
             },
+            visibility: None,
             session_mode: SessionMode::Fresh,
             precheck: Some(crate::automations::Precheck {
                 command: "exit 7".into(),

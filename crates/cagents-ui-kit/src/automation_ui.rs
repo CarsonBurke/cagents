@@ -638,6 +638,7 @@ impl Draft {
                 reasoning_effort: self.launch.effort.clone(),
             },
             schedule,
+            visibility: None,
             session_mode: if self.reuse {
                 SessionMode::Reuse
             } else {
@@ -3766,6 +3767,7 @@ pub mod test_support {
                     pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
                     timezone: "UTC".into(),
                 },
+                visibility: None,
                 session_mode: SessionMode::Fresh,
                 precheck: None,
             },

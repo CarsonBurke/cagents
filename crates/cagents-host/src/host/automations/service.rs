@@ -262,7 +262,7 @@ fn process_user(
 fn process_hosted(
     host: &SharedHost,
     authority: &crate::agent_execution::Authority,
-    request: crate::automations::Request,
+    mut request: crate::automations::Request,
 ) -> Result<crate::automations::Response, Error> {
     use crate::automations::{Request, Response};
     let (owner, source) = agent_execution::checked_caller(host, authority)?;
@@ -272,7 +272,7 @@ fn process_hosted(
     // Waiters need only their lineage's immutable receipt. Avoid loading the
     // project model on every poll, and let a retry recover its saved decision
     // without depending on later project or account defaults.
-    match &request {
+    match &mut request {
         Request::Proposal { id } => {
             let proposal = registry
                 .lock()
@@ -294,6 +294,7 @@ fn process_hosted(
                 .unwrap_or_else(|p| p.into_inner())
                 .automation_proposal(*request, Some(&owner))?
             {
+                definition.visibility = definition.visibility.or(previous.requested.visibility);
                 if previous.requested != *definition {
                     return Err(
                         "This request ID belongs to another saved definition; use a new request ID"
@@ -404,16 +405,15 @@ pub(super) fn edit(
     revision: u64,
     definition: Definition,
 ) -> Result<Automation, String> {
-    let (definition, identity) = prepare(host, definition)?;
+    let (mut definition, identity) = prepare(host, definition)?;
     let registry = agent_execution::registry(host)?;
     let (previous, previous_target) = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .automation_for_start(id)?;
     let target_changed = !previous_target.matches(&identity);
-    let mut without_name = definition.clone();
-    without_name.name = previous.definition.name.clone();
-    let material = without_name != previous.definition
+    definition.visibility = definition.visibility.or(previous.definition.visibility);
+    let material = !definition.same_execution_as(&previous.definition)
         || (definition == previous.definition && target_changed);
     let new_agent = definition.agent != previous.definition.agent
         || definition.session_mode != previous.definition.session_mode
@@ -739,6 +739,7 @@ mod tests {
                     pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                     timezone: "UTC".into(),
                 },
+                visibility: None,
                 session_mode: SessionMode::Fresh,
                 precheck: None,
             };
@@ -931,6 +932,7 @@ mod tests {
                     pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                     timezone: "UTC".into(),
                 },
+                visibility: None,
                 session_mode: SessionMode::Fresh,
                 precheck: Some(Precheck {
                     command: "exit 1".into(),
@@ -1114,6 +1116,7 @@ mod tests {
                         pattern: SchedulePattern::Daily { hour: 0, minute: 0 },
                         timezone: "UTC".into(),
                     },
+                    visibility: None,
                     session_mode: SessionMode::Fresh,
                     precheck: None,
                 },
