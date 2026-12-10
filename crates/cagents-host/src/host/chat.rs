@@ -3083,6 +3083,16 @@ fn start_publishing(
     // history. Codex also supports a live socket attachment, whose account is
     // deliberately not reauthorized; its transport is checked below instead.
     let saved_history_only = session.launch.needs_read_only_history();
+    let parked_codex = if !saved_history_only
+        && source.is_none()
+        && session.launch.provider == Provider::Codex
+        && session.proof.is_none()
+        && session.launch.session_id.is_some()
+    {
+        parked_codex_predecessor(host, &session)?
+    } else {
+        None
+    };
     if session.launch.provider != Provider::Codex && !saved_history_only {
         check_launch_account(&session.launch)?;
     }
@@ -3174,7 +3184,9 @@ fn start_publishing(
         (!saved_history_only && source.is_none() && resume_environment.is_none()).then(|| {
             crate::model::agent_recovery::fresh_native_environment(session.launch.provider, false)
         }),
-        if saved_history_only {
+        // A parked Codex chat was eligible only under this saved recipe and
+        // daemon defaults. The window can belong to a different account.
+        if saved_history_only || parked_codex.is_some() {
             &empty_execution_environment
         } else {
             &execution_environment.0
@@ -3212,7 +3224,11 @@ fn start_publishing(
         // Use the request's user-scoped launcher settings here. A saved or
         // project recipe can set provider environment, but cannot select the
         // profile the daemon's discovery shell runs.
-        let caller = &execution_environment.0;
+        let caller = if parked_codex.is_some() {
+            &empty_execution_environment
+        } else {
+            &execution_environment.0
+        };
         daemon_shell_search_path(Some(caller), restart_launch.is_none()).and_then(|shell_path| {
             let selected = recorded_process_launch
                 .recipe
@@ -3723,6 +3739,9 @@ fn start_publishing(
             }
             environment
         };
+        if let Some(original) = &parked_codex {
+            require_codex_resume_environment(original, &spec, &recovery_environment)?;
+        }
         if let Some(reconnect) = reconnect {
             // The owned-listener admission above proved the old execution
             // ended while this start held its reservation. Never replay its work.
@@ -5547,7 +5566,6 @@ pub(super) fn require_reproducible_codex_account(
     session: &Session,
     handle: &Handle,
 ) -> Result<(), ProtocolError> {
-    let captured = direct_resume_account(handle)?;
     let launch = prepare_native_process_launch(
         &session.launch,
         Some(crate::model::agent_recovery::fresh_native_environment(
@@ -5557,29 +5575,56 @@ pub(super) fn require_reproducible_codex_account(
         &BTreeMap::new(),
         None,
     )?;
-    let original = handle.recovery_environment();
-    if crate::account::credential_overrides(Provider::Codex)
-        .iter()
-        .any(|name| original.get(*name) != launch.recipe.environment.get(*name))
-    {
+    let mut spec = chat::protocol::ProcessSpec::from(&launch.recipe);
+    spec.withhold_environment();
+    require_codex_resume_environment(handle, &spec, &spec.environment)
+}
+
+fn require_codex_resume_environment(
+    original: &Handle,
+    spec: &chat::protocol::ProcessSpec,
+    recovery_environment: &BTreeMap<String, String>,
+) -> Result<(), ProtocolError> {
+    if !crate::account::same_execution_settings(
+        &original.recovery_environment(),
+        recovery_environment,
+    ) {
         return Err(retryable_unavailable(
-            "The original Codex credentials cannot be recovered from the saved launch.",
+            "The original Codex launch settings cannot be restored. The conversation and draft are kept.",
         ));
     }
+    let captured = direct_resume_account(original)?;
     let selected = crate::account::scope::LaunchAccountScope::resolve(
         Provider::Codex,
-        &launch.recipe.working_directory,
-        &launch.recipe.arguments,
-        |name| {
-            launch
-                .recipe
-                .environment
-                .get(name)
-                .map(std::ffi::OsString::from)
-        },
+        &spec.working_directory,
+        &spec.arguments,
+        |name| spec.environment.get(name).map(std::ffi::OsString::from),
     )
     .map_err(retryable_unavailable)?;
     require_same_resume_account(captured, &selected)
+}
+
+/// Prepared UI and managed sends use a fresh allocation in the predecessor's
+/// exact lineage. Use the parked resident's live proof when starting it.
+fn parked_codex_predecessor(
+    host: &SharedHost,
+    prepared: &Session,
+) -> Result<Option<Handle>, ProtocolError> {
+    let Ok(registry) = super::agent_execution::registry(host) else {
+        return Ok(None);
+    };
+    let predecessors = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .session_predecessors(prepared.id)
+        .map_err(retryable_unavailable)?;
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(predecessors.into_iter().find_map(|id| {
+        let record = state.chats.get(&id)?;
+        (record.handle.provider_parked()
+            && chat::is_prepared_resume(&record.current_session(), prepared))
+        .then(|| record.handle.clone())
+    }))
 }
 
 fn require_same_account_for_direct_resume(
