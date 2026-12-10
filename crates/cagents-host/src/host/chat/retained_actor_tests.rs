@@ -534,6 +534,18 @@ fn slow_turn_keeps_exact_provider_and_frames_across_daemon_lease_rotation() {
     target_os = "macos",
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
+fn unknown_turn_outcome_survives_daemon_lease_rotation() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    retained_turn_final_action("unknown");
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn retained_terminal_handoff_proves_original_console_cleanup() {
     if crate::retained_fixture::run_isolated() {
         return;
@@ -570,6 +582,7 @@ fn retained_turn_final_action(action: &str) {
     if std::env::var(MODE).as_deref() != Ok("fixture") {
         let name = match action {
             "close" => "slow_turn_keeps_exact_provider_and_frames_across_daemon_lease_rotation",
+            "unknown" => "unknown_turn_outcome_survives_daemon_lease_rotation",
             "handoff" => "retained_terminal_handoff_proves_original_console_cleanup",
             "checked" => "retained_checked_terminal_close_proves_original_console_cleanup",
             "release" => "retained_completed_terminal_release_proves_original_console_cleanup",
@@ -622,6 +635,13 @@ fn retained_turn_final_action(action: &str) {
     }
     let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_HOLDER_ROOT").unwrap());
     install_provider(&root.join("bin/claude"));
+    let unknown_outcome = action == "unknown";
+    let expected_state = if unknown_outcome {
+        fs::write(root.join("without-turn-result"), "").unwrap();
+        State::Interrupted
+    } else {
+        State::Succeeded
+    };
     #[cfg(target_os = "linux")]
     if action == "handoff" {
         fs::write(root.join("leave-detached-work"), "").unwrap();
@@ -914,6 +934,27 @@ fn retained_turn_final_action(action: &str) {
             .update_native_source(wrong_uuid, Some(console_recipe.clone()), Some(pair.clone()))
             .is_err()
     );
+    let release_turn = || {
+        fs::write(root.join("lease-third-frame-release"), b"continue").unwrap();
+    };
+    let finished_before_restart = if unknown_outcome {
+        release_turn();
+        let mut finished_at = None;
+        wait_until(
+            || {
+                finished_at = handle.snapshot(None).and_then(|snapshot| {
+                    (snapshot.detail == chat::TURN_OUTCOME_UNKNOWN)
+                        .then_some(snapshot.finished_at)
+                        .flatten()
+                });
+                finished_at.is_some()
+            },
+            "the old daemon did not present the unknown outcome",
+        );
+        finished_at
+    } else {
+        None
+    };
     let old_host = Arc::downgrade(&host);
     let old_proxy_alive = handle.resource_lifetime();
     console.preserve_for_restart().unwrap();
@@ -926,7 +967,9 @@ fn retained_turn_final_action(action: &str) {
         || old_host.strong_count() == 0 && !old_proxy_alive(),
         "the original HOST/proxy did not detach before provider release",
     );
-    fs::write(root.join("lease-third-frame-release"), b"continue").unwrap();
+    if !unknown_outcome {
+        release_turn();
+    }
     // The actual reducer, accepted command UUID, Store and protocol pipes stay
     // in the same helper while there is no daemon lease or attached proxy.
     wait_until(
@@ -1066,9 +1109,9 @@ fn retained_turn_final_action(action: &str) {
                 .agent_run(accepted.run.id)
                 .unwrap()
                 .state
-                == State::Succeeded
+                == expected_state
         },
-        "retained final outcome did not commit as Succeeded",
+        "retained final outcome did not commit",
     );
     let run = registry.lock().unwrap().agent_run(accepted.run.id).unwrap();
     for index in 0..40 {
@@ -1091,6 +1134,10 @@ fn retained_turn_final_action(action: &str) {
         "retained transcript failed to hydrate",
     );
     let snapshot = handle.snapshot(None).unwrap();
+    if unknown_outcome {
+        assert_eq!(snapshot.detail, chat::TURN_OUTCOME_UNKNOWN);
+        assert_eq!(snapshot.finished_at, finished_before_restart);
+    }
     assert_retained_copy_sources(&handle, &snapshot, "One exact slow turn");
     let transcript = snapshot
         .items
@@ -1137,7 +1184,7 @@ fn retained_turn_final_action(action: &str) {
     let mut expected_retirement = successor.lock().unwrap().chats[&id].session.clone();
     expected_retirement.launch.session_id = handle.confirmed_session_id();
     let proof = successor.lock().unwrap().proof().clone();
-    if action == "close" {
+    if matches!(action, "close" | "unknown") {
         super::super::agent_execution::process(
             &successor,
             Authority::default(),
@@ -1703,7 +1750,10 @@ for line in sys.stdin:
             # Claude Code's live background tasks, which it reports when they change.
             send({'type':'system','subtype':'background_tasks_changed','uuid':'level-'+received,'session_id':session,'tasks':json.loads(level.read_text())})
             level.unlink()
-        send({'type':'result','uuid':f'final-{received}','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
+        if (root/'without-turn-result').exists():
+            send({'type':'system','subtype':'session_state_changed','state':'idle','session_id':session})
+        else:
+            send({'type':'result','uuid':f'final-{received}','subtype':'success','is_error':False,'session_id':session,'usage':{'input_tokens':7,'output_tokens':40}})
         (root/'provider-done').write_text('done')
 finish_history_on_close()
 "#).unwrap();

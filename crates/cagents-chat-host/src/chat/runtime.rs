@@ -3997,6 +3997,7 @@ struct TurnAttention {
     key: String,
     settled: bool,
     started: bool,
+    adopted: bool,
 }
 
 impl Default for TurnAttention {
@@ -4005,6 +4006,7 @@ impl Default for TurnAttention {
             key: uuid::Uuid::new_v4().to_string(),
             settled: false,
             started: false,
+            adopted: false,
         }
     }
 }
@@ -4018,9 +4020,21 @@ impl TurnAttention {
     fn apply(&mut self, event: &Event) -> Option<crate::notifications::Evidence> {
         match event {
             Event::TurnStarted => self.start(),
+            Event::TurnAdopted => {
+                *self = Self {
+                    adopted: true,
+                    ..Self::default()
+                };
+            }
             Event::Reset { .. } => *self = Self::default(),
             Event::TurnSettled => self.settled = true,
             Event::TurnFinished { key, outcome } => {
+                if std::mem::take(&mut self.adopted) {
+                    // Scalar idle or thread loss alone cannot finish a turn
+                    // whose start this connection did not observe.
+                    self.started = true;
+                    self.settled = true;
+                }
                 return Some(crate::notifications::Evidence {
                     key: key.clone().unwrap_or_else(|| self.key.clone()),
                     kind: *outcome,
@@ -6516,6 +6530,7 @@ impl Actor {
             let authority = matches!(
                 &event,
                 Event::TurnStarted
+                    | Event::TurnAdopted
                     | Event::TurnSettled
                     | Event::TurnFinished { .. }
                     | Event::Usage(_)
@@ -6561,6 +6576,7 @@ impl Actor {
                                 | Event::Status { .. }
                                 | Event::Waiting(_)
                                 | Event::TurnStarted
+                                | Event::TurnAdopted
                                 | Event::TurnSettled
                                 | Event::TurnFinished { .. }
                         )
@@ -6747,9 +6763,13 @@ impl Actor {
         );
         if matches!(
             event,
-            Event::TurnStarted | Event::TurnSettled | Event::TurnFinished { .. }
+            Event::TurnStarted
+                | Event::TurnAdopted
+                | Event::TurnSettled
+                | Event::TurnFinished { .. }
         ) {
-            if !matches!(event, Event::TurnStarted) {
+            let starting = matches!(event, Event::TurnStarted | Event::TurnAdopted);
+            if !starting {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.parent_turn_active = false;
                 if let Event::TurnFinished { outcome, .. } = &event
@@ -6765,7 +6785,7 @@ impl Actor {
             if let Some(evidence) = self.attention.apply(&event) {
                 (self.notify)(Update::AttentionContext { evidence, content });
             }
-            if !matches!(event, Event::TurnStarted) {
+            if !starting {
                 return;
             }
         }
@@ -6938,6 +6958,10 @@ impl Actor {
             self.dirty = true;
         }
         let activity = state.activity();
+        let unknown = (activity == ActivityState::Idle
+            && state.turn_outcome == Some(crate::notifications::Kind::Interrupted))
+        .then_some(state.finished_at)
+        .flatten();
         let generation = state.generation;
         let waiting_fingerprint = if activity.waits_on_user() {
             super::notification::waiting_fingerprint(&state.requests)
@@ -6974,6 +6998,9 @@ impl Actor {
             state.schedule.outline()
         });
         drop(state);
+        if let Some(finished_at) = unknown {
+            self.adapter.save_unknown_turn(finished_at);
+        }
         let baselined = std::mem::replace(&mut self.attention_baselined, true);
         let activity_changed = activity != self.activity;
         if activity_changed {
@@ -7193,6 +7220,14 @@ pub(crate) fn project_events_for_test(state: &mut Snapshot, events: Vec<Event>) 
     }
 }
 
+fn begin_turn_outcome(state: &mut Snapshot) {
+    state.parent_turn_active = true;
+    state.finished_at = None;
+    state.turn_outcome = None;
+    state.turn_awaits_outcome = true;
+    say_turn_outcome(state);
+}
+
 /// Keeps how the parent's last turn ended, where a started turn is still
 /// waiting to say so, and says it at once where the conversation is already
 /// at rest. A message withdrawn before its turn started, or a second account
@@ -7284,19 +7319,29 @@ fn apply_projected_event(
         Event::TurnStarted => {
             state.prompt_suggestion = None;
             state.turn_generation = state.turn_generation.wrapping_add(1);
-            state.parent_turn_active = true;
-            state.finished_at = None;
-            state.turn_outcome = None;
-            state.turn_awaits_outcome = true;
-            say_turn_outcome(state);
+            begin_turn_outcome(state);
+        }
+        Event::TurnAdopted => {
+            begin_turn_outcome(state);
+        }
+        Event::TurnSettled => {
+            state.parent_turn_active = false;
         }
         Event::TurnFinished { outcome, .. } => {
+            state.parent_turn_active = false;
             record_turn_outcome(state, outcome);
         }
-        Event::TurnStartConfirmed
-        | Event::TurnSettled
-        | Event::Execution { .. }
-        | Event::ToolInputDelta { .. } => {}
+        Event::UnknownTurnRestored { finished_at } => {
+            if !state.turn_awaits_outcome
+                && state.turn_outcome.is_none()
+                && state.finished_at.is_none()
+            {
+                state.turn_outcome = Some(crate::notifications::Kind::Interrupted);
+                state.finished_at = Some(finished_at);
+                say_turn_outcome(state);
+            }
+        }
+        Event::TurnStartConfirmed | Event::Execution { .. } | Event::ToolInputDelta { .. } => {}
         Event::ItemsRemoved { ids } => {
             let removed: std::collections::BTreeSet<_> = ids.into_iter().collect();
             state.items.retain(|item| !removed.contains(&item.id));
