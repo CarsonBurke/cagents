@@ -1506,6 +1506,18 @@ fn admission(
     })
 }
 
+fn admit_shared_request(
+    host: &SharedHost,
+    client: ClientId,
+    request: &ClientRequest,
+) -> Result<(), ProtocolError> {
+    ensure_request_open(host, request)?;
+    ensure_startup_recovery_request(host, request)?;
+    super::agent_execution::terminals::admit(host, client, request)?;
+    super::account_lifecycle::admit(host, request)?;
+    super::worktree_removal::admit(host, request)
+}
+
 /// Inspect the connection without consuming a pipelined frame. A full
 /// hangup can accompany readable input. For an automatic switch only, EOF
 /// also withdraws the pending request. Its caller can close the write half
@@ -1825,13 +1837,7 @@ fn process_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    admission(&request, || {
-        ensure_request_open(host, &request)?;
-        ensure_startup_recovery_request(host, &request)?;
-        super::agent_execution::terminals::admit(host, client_id, &request)?;
-        super::account_lifecycle::admit(host, &request)?;
-        super::worktree_removal::admit(host, &request)
-    })?;
+    admission(&request, || admit_shared_request(host, client_id, &request))?;
     if let ClientRequest::Command {
         authority,
         operation: crate::commands::Request::Run(run),

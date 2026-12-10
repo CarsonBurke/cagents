@@ -514,8 +514,9 @@ impl Cagents {
                     return Err("The workspace is no longer reopening".into());
                 }
                 let resolved = client
-                    .resolve_upgrade_chat(source.clone())
-                    .map_err(|error| chat::StartFailure::retry(error.to_string()))?;
+                    .resolve_existing_chat(source.clone())
+                    .map_err(|error| chat::StartFailure::retry(error.to_string()))?
+                    .ok_or("Update this device's daemon to rejoin the saved conversation.")?;
                 if !exact_reopening_successor(&source, &resolved, &proof) {
                     return Err("The retained actor no longer matches the saved pane".into());
                 }

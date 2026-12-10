@@ -47,6 +47,18 @@ impl Operation for ChatOpenHistory {
     type Reply = ChatOpenHistoryReply;
 }
 
+/// Resolves an authenticated conversation across daemon proofs without
+/// starting a provider. Its result can be attached on the same connection.
+#[derive(Serialize, Deserialize)]
+pub struct ResolveExistingChat {
+    pub source: crate::chat::Session,
+}
+
+impl Operation for ResolveExistingChat {
+    const CAPABILITY: Capability = Capability::ResolveExistingChat;
+    type Reply = crate::chat::Session;
+}
+
 /// Reopen a project only through the close this window observed at selection.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReopenObservedProject {
@@ -497,6 +509,84 @@ mod tests {
     use super::*;
     use crate::terminal_ipc::{ClientEnvelope, write_frame};
     use std::fmt::Write as _;
+
+    #[test]
+    fn existing_chat_resolution_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.resolve_existing.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "successor".into(),
+        };
+        let source = crate::chat::Session {
+            id: "00010203-0405-0607-0809-0a0b0c0d0e0f".parse().unwrap(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Codex,
+                recipe: crate::model::LaunchRecipe {
+                    program: "codex".into(),
+                    arguments: vec!["--remote".into(), "unix://".into()],
+                    working_directory: "/saved".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some("abcdabcd-abcd-4abc-8abc-abcdabcdabcd".into()),
+                draft_model: None,
+            },
+            proof: Some(HostSessionProof {
+                host_incarnation: "predecessor".into(),
+                ..proof.clone()
+            }),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::Durable {
+                provider_version: "0.166.0".into(),
+            },
+        };
+        let mut resolved = source.clone();
+        resolved.proof = Some(proof.clone());
+        let feature = ResolveExistingChat::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let version = 291;
+        let (request, reply) = super::super::peer_encoding::encoding_for(version, || {
+            let request = NamedEnvelope::new(
+                version,
+                41,
+                proof.clone(),
+                feature,
+                ResolveExistingChat {
+                    source: source.clone(),
+                },
+            )
+            .unwrap();
+            let reply = NamedEnvelope::new(version, 41, proof, feature, &resolved).unwrap();
+            (request, reply)
+        });
+        for (name, envelope) in [("request", &request), ("response", &reply)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in &bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        super::super::peer_encoding::decoding_from(version, || {
+            assert_eq!(
+                request
+                    .decode_payload::<ResolveExistingChat>()
+                    .unwrap()
+                    .source,
+                source
+            );
+            assert_eq!(
+                reply.decode_payload::<crate::chat::Session>().unwrap(),
+                resolved
+            );
+        });
+    }
 
     #[test]
     fn saved_history_named_frames_match_the_recording() {
