@@ -55,6 +55,8 @@ pub use mention_files::{
     MentionFilesUnavailable, mention_files_failure, mention_paths,
 };
 pub mod editor_file;
+#[cfg(test)]
+mod fetch_tests;
 mod request;
 mod review;
 #[cfg(target_os = "macos")]
@@ -3943,6 +3945,8 @@ pub enum RepositoryError {
     InvalidOutput { field: &'static str, reason: String },
     #[error("{} is a Git directory with no resolvable work tree", .git_dir.display())]
     NoWorkTree { git_dir: PathBuf },
+    #[error("cannot fetch remote {remote} because a remote group uses the same name")]
+    FetchRemoteIsGroup { remote: String },
     /// The remote's pull request head is no longer the commit the caller was
     /// reviewing. The private ref now names `actual`; nothing else moved.
     #[error("pull request head moved from {expected} to {actual}")]
@@ -5261,6 +5265,62 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             merge_base,
             entries,
         })
+    }
+
+    /// Updates the tracking refs of a configured remote using its fetch refspecs.
+    ///
+    /// Setting `prune` also asks Git to prune stale tracking refs. Otherwise
+    /// Git uses its configured pruning policy. A failure or cancellation
+    /// carries Git's diagnostics and may leave ref updates already made.
+    /// A name shared with a remote group is refused before contacting a remote.
+    pub fn fetch(
+        &self,
+        worktree: &Path,
+        remote: &str,
+        prune: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RepositoryError> {
+        // A rejected argument or transport diagnostic can contain a URL with
+        // credentials. Keep Git's output with the caller.
+        let execute = |command: &CommandSpec| self.executor.execute(command, cancellation);
+        // Require a configured remote. Fetch itself also accepts URLs, paths
+        // and remote groups in this position.
+        let lookup = self.git_read(worktree, ["remote", "get-url", "--", remote]);
+        execute(&lookup)?.require_success(&lookup.program)?;
+        // Git can expand a group even when a configured remote shares its name.
+        let groups = self.git_read(
+            worktree,
+            [
+                "config",
+                "--null",
+                "--name-only",
+                "--get-regexp",
+                r"^remotes\.",
+            ],
+        );
+        let output = execute(&groups)?;
+        if output.exit_code != Some(1) {
+            let group_key = format!("remotes.{remote}");
+            if output
+                .require_success(&groups.program)?
+                .stdout
+                .split(|byte| *byte == 0)
+                .any(|key| key == group_key.as_bytes())
+            {
+                return Err(RepositoryError::FetchRemoteIsGroup {
+                    remote: remote.to_owned(),
+                });
+            }
+        }
+        // A fetch can start detached maintenance after updating refs. Keep
+        // this operation within the process group the executor can cancel.
+        let mut command = self.git_mutation(worktree, ["fetch", "--no-auto-maintenance"]);
+        if prune {
+            command = command.arg("--prune");
+        }
+        let command = command.args(["--", remote]);
+        execute(&command)?.require_success(&command.program)?;
+        Ok(())
     }
 
     /// Fetches one pull request's head and base branch into the private
