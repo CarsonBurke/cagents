@@ -2575,8 +2575,12 @@ the workspace-sequence read in `src/control/named_client.rs` and
 `crates/cagents-host/src/host/client/named.rs`. A plain ControlClient Connect
 offers its supported names and the daemon returns their intersection. An
 older peer ignores the offer and responds with the original Connected frame. The answer applies to
-that connection. The update-source and terminal-resume handshakes use the
-baseline path.
+that connection. Terminal-resume and pre-298 update-source handshakes use the
+baseline path. An update source from protocol 298 onward can negotiate
+`update.interruption_impact.v1` so the updater checks each stop target without
+rereading every paired terminal. The updater still checks the full inventory
+at the start of each interruption pass, if the generation changes, and before
+preparation.
 
 Name the capability after the operation and include a revision, such as
 `workspace.sequence.named.v1`. Check the negotiated name before sending.

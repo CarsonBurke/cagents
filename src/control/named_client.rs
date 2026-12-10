@@ -6,6 +6,7 @@ use std::{
 use crate::terminal_ipc::{
     ProtocolErrorCode, ServerEnvelope, ServerMessage,
     client_session::{DeadlineReader, DeadlineWriter},
+    decoding_from,
     named::{
         Frame, NamedEnvelope, Operation, RecoverTerminal, TerminalRecoveryAttachment, read_response,
     },
@@ -120,11 +121,13 @@ impl ControlClient {
         }
         self.requests_written += 1;
         loop {
-            let (frame, frame_bytes) = if let Some(deadline) = deadline {
-                read_counted(DeadlineReader::new(&mut self.stream, deadline))
-            } else {
-                read_counted(&mut self.stream)
-            }
+            let (frame, frame_bytes) = decoding_from(self.protocol, || {
+                if let Some(deadline) = deadline {
+                    read_counted(DeadlineReader::new(&mut self.stream, deadline))
+                } else {
+                    read_counted(&mut self.stream)
+                }
+            })
             .map_err(|error| reply_error(error, timeout))?;
             let frame = frame.ok_or(ControlError::ConnectionClosed)?;
 
@@ -161,7 +164,8 @@ impl ControlClient {
                     self.absorb_for_reply(envelope.message, frame_bytes, None)?;
                 }
                 Frame::Baseline(envelope) => match envelope.message {
-                    ServerMessage::Error(error) => {
+                    ServerMessage::Error(mut error) => {
+                        error.adapt_legacy_refusal(self.protocol);
                         return Err(ControlError::Remote {
                             code: error.code,
                             message: error.message,

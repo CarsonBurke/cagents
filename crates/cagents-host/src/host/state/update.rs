@@ -1,5 +1,6 @@
 use super::*;
 use crate::host::model::{AgentRunUpdateRisk, UpdateSuspension};
+use crate::terminal_ipc::named::UpdateInterruptionImpactReply;
 use crate::update::impact::{
     DaemonImpact, Disposition, Policy, QueuedPrompts, SessionCause, SessionImpact, SessionKind,
 };
@@ -15,6 +16,114 @@ pub(in crate::host) fn inspect(
     let (mut impact, unsettled) = inspect_fenced(host, policy, fence_actors)?;
     impact.blockers.extend(unsettled);
     Ok(impact)
+}
+
+/// The full review fences the roster at the start of each pass and before
+/// preparation. Between commands, inspect only the actor and paired terminal
+/// the next command can affect. A changed inventory forces a full comparison.
+pub(in crate::host) fn inspect_interruption(
+    host: &SharedHost,
+    id: TerminalId,
+    inventory_generation: u64,
+) -> Result<Option<UpdateInterruptionImpactReply>, ProtocolError> {
+    let (registry, chat, terminal, preview_paired) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !state.interruption_inventory_matches(inventory_generation) {
+            return Ok(None);
+        }
+        let Some(record) = state.chats.get(&id) else {
+            return Ok(None);
+        };
+        let paired = state.terminal_update_chat(&id).is_some();
+        let terminal = state.terminals.get(&id).and_then(|record| {
+            (!record.handle.is_completed()).then(|| {
+                (
+                    (id, record.handle.clone(), paired),
+                    paired || record.execution_environment.is_none(),
+                )
+            })
+        });
+        (
+            state.execution_registry.clone(),
+            record.handle.clone(),
+            terminal,
+            record.handle.owns_work()
+                && !record.handle.worker_stopped()
+                && !record.handle.native_continuity().retains_provider(),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    if chat.native_exit_pending() {
+        chat.settle_lost_native_owner();
+    }
+    #[cfg(not(target_os = "linux"))]
+    drop(chat);
+
+    let settling = terminal.as_ref().is_some_and(|(terminal, check_input)| {
+        *check_input
+            && !input_settling(
+                std::iter::once(terminal),
+                if terminal.2 {
+                    Duration::ZERO
+                } else {
+                    INPUT_SETTLING_PATIENCE
+                },
+            )
+            .is_empty()
+    });
+    let paired = terminal
+        .as_ref()
+        .filter(|_| preview_paired)
+        .and_then(|((_, handle, _), _)| preview_paired_terminal(id, handle));
+    let (queued, risk) = if let Some(registry) = registry {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let holds = registry
+            .agent_update_holds(Some(id))
+            .map_err(upgrade_error)?;
+        if holds.iter().any(|hold| hold.session.is_none()) {
+            return Ok(None);
+        }
+        let queued = !holds.is_empty();
+        let risk = registry
+            .agent_runs_at_risk_on_restart(Some(id))
+            .map_err(upgrade_error)?
+            .remove(&id);
+        (queued, risk)
+    } else {
+        (false, None)
+    };
+    #[cfg(target_os = "macos")]
+    let unreleasable = unreleasable_codex_servers(host, Some(id));
+    let can_carry = terminal.is_none() || can_carry_terminals();
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if !state.interruption_inventory_matches(inventory_generation) {
+        return Ok(None);
+    }
+    let Some(record) = state.chats.get(&id) else {
+        return Ok(None);
+    };
+    let session = state.chat_upgrade_impact(
+        id,
+        record,
+        ChatUpgradeWork {
+            policy: Policy::Interrupt,
+            queued,
+            risk: risk.as_ref(),
+            settling,
+            paired: paired.as_ref(),
+            can_carry,
+        },
+    )?;
+    #[cfg(target_os = "macos")]
+    let session = {
+        let mut session = session;
+        block_unreleasable(session.as_mut_slice(), unreleasable);
+        session
+    };
+    Ok(session.map(|session| UpdateInterruptionImpactReply {
+        paired_input_pending: session.paired_input_pending,
+        session,
+    }))
 }
 
 /// The impact, apart from the blockers fencing the conversations' providers
@@ -137,13 +246,8 @@ pub(in crate::host) fn inspect_fenced(
     // Check process and restart blockers even while input is pending.
     let previews = paired
         .into_iter()
-        .filter_map(|(id, handle)| match handle.preview_upgrade() {
-            Ok(preview) => Some((id, preview)),
-            // Preparing looks again and refuses what it cannot checkpoint.
-            Err(error) => {
-                tracing::debug!(terminal = %id, %error, "update review could not inspect a conversation's terminal");
-                None
-            }
+        .filter_map(|(id, handle)| {
+            preview_paired_terminal(id, &handle).map(|preview| (id, preview))
         })
         .collect::<BTreeMap<_, _>>();
     let mut blockers = cleanup_failures;
@@ -155,14 +259,14 @@ pub(in crate::host) fn inspect_fenced(
     if let Some(registry) = registry {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         agent_runs = registry
-            .agent_runs_at_risk_on_restart()
+            .agent_runs_at_risk_on_restart(None)
             .map_err(upgrade_error)?;
         if policy == Policy::WhenIdle {
             queue_ready = registry
                 .agent_queues_ready_for_update()
                 .map_err(upgrade_error)?;
         }
-        for hold in registry.agent_update_holds().map_err(upgrade_error)? {
+        for hold in registry.agent_update_holds(None).map_err(upgrade_error)? {
             match hold.session {
                 Some(session) => {
                     queued.insert(session, hold.blocker);
@@ -228,38 +332,7 @@ pub(in crate::host) fn inspect_fenced(
     // or closes a window. A holder slow to answer is asked again by
     // preparing, so a review never waits long on one.
     #[cfg(target_os = "macos")]
-    let unreleasable = {
-        let releases = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state
-                .chats
-                .iter()
-                .filter(|&(&id, record)| {
-                    record.handle.owns_work()
-                        && !record.handle.worker_stopped()
-                        && state.releases_codex_server(id, record)
-                })
-                .map(|(&id, record)| (id, record.handle.clone()))
-                .collect::<Vec<_>>()
-        };
-        // Asked all at once, so one slow holder costs the others nothing.
-        let asked = releases
-            .into_iter()
-            .map(|(id, handle)| (id, handle.ask_update_release()))
-            .collect::<Vec<_>>();
-        let deadline = Instant::now() + RELEASE_PATIENCE;
-        asked
-            .into_iter()
-            .filter_map(|(id, asked)| {
-                let reason = match asked {
-                    Ok(answer) => answer?.refusal(deadline)?,
-                    Err(reason) => reason,
-                };
-                tracing::debug!(conversation = %id, %reason, "an update cannot release this conversation's app-server");
-                Some(id)
-            })
-            .collect::<BTreeSet<_>>()
-    };
+    let unreleasable = unreleasable_codex_servers(host, None);
     let mut impact = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -289,6 +362,74 @@ pub(in crate::host) fn inspect_fenced(
     }
     impact.blockers.extend(blockers);
     Ok((impact, unsettled))
+}
+
+#[cfg(target_os = "macos")]
+fn unreleasable_codex_servers(
+    host: &SharedHost,
+    target: Option<TerminalId>,
+) -> BTreeSet<TerminalId> {
+    let releases = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .iter()
+            .filter(|&(&id, record)| {
+                target.is_none_or(|target| target == id)
+                    && record.handle.owns_work()
+                    && !record.handle.worker_stopped()
+                    && state.releases_codex_server(id, record)
+            })
+            .map(|(&id, record)| (id, record.handle.clone()))
+            .collect::<Vec<_>>()
+    };
+    // Asked all at once, so one slow holder costs the others nothing.
+    let asked = releases
+        .into_iter()
+        .map(|(id, handle)| (id, handle.ask_update_release()))
+        .collect::<Vec<_>>();
+    let deadline = Instant::now() + RELEASE_PATIENCE;
+    asked
+        .into_iter()
+        .filter_map(|(id, asked)| {
+            let reason = match asked {
+                Ok(answer) => answer?.refusal(deadline)?,
+                Err(reason) => reason,
+            };
+            tracing::debug!(conversation = %id, %reason, "an update cannot release this conversation's app-server");
+            Some(id)
+        })
+        .collect::<BTreeSet<_>>()
+}
+
+fn preview_paired_terminal(
+    id: TerminalId,
+    handle: &crate::terminal::TerminalHandle,
+) -> Option<crate::terminal::UpgradePreview> {
+    match handle.preview_upgrade() {
+        Ok(preview) => Some(preview),
+        // Preparing looks again and refuses what it cannot checkpoint.
+        Err(error) => {
+            tracing::debug!(terminal = %id, %error, "update review could not inspect a conversation's terminal");
+            None
+        }
+    }
+}
+
+fn can_carry_terminals() -> bool {
+    // Holder transport resolves long addresses through a private directory
+    // FD; the full UUID endpoint need not fit directly in sockaddr_un.
+    holder_directory()
+        .is_ok_and(|directory| crate::secure_file::prepare_private_directory(&directory).is_ok())
+}
+
+struct ChatUpgradeWork<'a> {
+    policy: Policy,
+    queued: bool,
+    risk: Option<&'a AgentRunUpdateRisk>,
+    settling: bool,
+    paired: Option<&'a crate::terminal::UpgradePreview>,
+    can_carry: bool,
 }
 
 /// How long input has to stay unsettled in a terminal before the update
@@ -342,7 +483,7 @@ pub(in crate::host) fn mark_carried_agent_runs(
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let at_risk = registry
-        .agent_runs_at_risk_on_restart()
+        .agent_runs_at_risk_on_restart(None)
         .map_err(upgrade_error)?;
     // Only a conversation that keeps running carries its turn; the update
     // stops the process of any other.
@@ -408,6 +549,20 @@ fn mark_ready_queue(item: &mut SessionImpact) {
 }
 
 impl HostState {
+    fn interruption_inventory_matches(&mut self, generation: u64) -> bool {
+        // Completion can first become visible during an inspection, without
+        // an inventory mutation having advanced the generation yet.
+        self.inventory_count();
+        self.inventory_generation == generation
+            && self.native_closing.is_empty()
+            && self.spawning.is_empty()
+            && self.chat_spawning.is_empty()
+            && self
+                .chat_handoffs
+                .values()
+                .all(|receipt| receipt.unacknowledgeable(Instant::now()))
+    }
+
     /// A history reader can share an ID with a live terminal without owning
     /// its processes. A pending return still owns the handoff.
     fn terminal_update_chat(&self, id: &TerminalId) -> Option<&super::super::chat::Record> {
@@ -617,12 +772,7 @@ impl HostState {
             sessions: Vec::new(),
             blockers: Vec::new(),
         };
-        let holders = holder_directory()
-            .ok()
-            .filter(|directory| crate::secure_file::prepare_private_directory(directory).is_ok());
-        // Holder transport resolves long addresses through a private directory
-        // FD; the full UUID endpoint need not fit directly in sockaddr_un.
-        let can_carry = holders.is_some();
+        let can_carry = can_carry_terminals();
         if !self.native_closing.is_empty() {
             impact
                 .blockers
@@ -691,201 +841,230 @@ impl HostState {
             });
         }
         for (&id, record) in &self.chats {
-            let provider_ended = self.provider_ended(id, record);
-            if !(record.handle.owns_work()
-                || record.returning_terminal
-                || (provider_ended
-                    && record.session.owns_codex_listener()
-                    && record.handle.confirmed_session_id().is_some()))
-            {
-                continue;
-            }
-            let (busy, ready) = record.handle.update_activity();
-            let stops = record.handle.background_stops();
-            let hold = record.handle.work_hold();
-            let confirmed = record.handle.confirmed_session_id();
-            let mut launch = record.session.launch.clone();
-            launch.session_id = confirmed.clone();
-            let aligned = crate::chat::protocol::align_resume_identity(&mut launch).is_ok();
-            let continuity = record.handle.native_continuity();
-            let durable = continuity.retains_provider();
-            let actor = record.handle.actor_identity();
-            let retained_claude = matches!(
-                continuity,
-                crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            ) && actor.is_some();
-            let hosted_source = !super::super::chat::owns_codex_listener(&record.session)
-                && self
-                    .terminals
-                    .get(&id)
-                    .is_some_and(|terminal| !terminal.handle.is_completed());
-            let environment = super::super::chat::validate_upgrade_environment(
-                &launch,
-                hosted_source,
-                &record.handle,
-            );
-            // Preview the same issued source that preparation checkpoints.
-            // A lagging presentation capability is not the installed helper's
-            // ownership; obtain that capability from this exact live handle.
-            let mut source = record.session.clone();
-            source.native_continuity = continuity;
-            if source.native_continuity.retains_provider() {
-                source.launch.session_id = confirmed.clone();
-            }
-            let migration = crate::upgrade::handoff::validate_chat_source(&source, &launch);
-            let paired_refusal = || {
-                paired.get(&id).and_then(|preview| {
-                    self.paired_terminal_refusal(record, &source, &launch, preview)
-                })
-            };
-            let agent_warning = |stops: bool| {
-                let risk = agent_runs.get(&id).filter(|risk| {
-                    crate::agent_execution::same_chat_process(&risk.session, &record.session)
-                })?;
-                if retained_claude
-                    && actor
-                        .as_ref()
-                        .is_some_and(|identity| identity.instance == record.execution_instance)
-                {
-                    let retained = record.handle.retained_runs();
-                    if risk.runs.iter().all(|run| retained.contains(run)) {
-                        return None;
-                    }
-                }
-                // This daemon suspends a run for the update rather than
-                // interrupting it, so the prompts queued behind it are kept.
-                // A turn the update stops carries on after it, unless an
-                // automation or a person decides what the agent does next; one
-                // the update carries goes on, its end unrecorded.
-                Some(SessionCause::AgentRunUnconfirmed {
-                    queued_prompts: if stops && risk.continues {
-                        if risk.queued_prompts {
-                            QueuedPrompts::ContinuesWithQueue
-                        } else {
-                            QueuedPrompts::Continues
-                        }
-                    } else if risk.queued_prompts {
-                        QueuedPrompts::Kept
-                    } else {
-                        QueuedPrompts::None
-                    },
-                })
-            };
-            let (disposition, reason) = if record.returning_terminal {
-                (Disposition::Blocked, SessionCause::ReturningToTerminal)
-            } else if provider_ended {
-                (Disposition::Resumes, SessionCause::ProviderEnded)
-            } else if record.handle.worker_stopped() {
-                (Disposition::Blocked, SessionCause::UnsettledProvider)
-            } else if let Err(reason) = migration {
-                (Disposition::Blocked, SessionCause::Detail(reason))
-            } else if let Err(reason) = environment {
-                (Disposition::Blocked, SessionCause::Detail(reason))
-            } else if !ready {
-                (Disposition::Blocked, SessionCause::ProviderStarting)
-            } else if (!aligned || launch.terminal_recipe().is_none()) && !retained_claude {
-                (Disposition::Blocked, SessionCause::UnrecordedConversation)
-            } else if durable
-                && self.terminals.get(&id).is_some_and(|terminal| {
-                    !terminal.handle.is_completed()
-                        && (!can_carry || terminal.handle.holder_identity().is_none())
-                })
-            {
-                (
-                    Disposition::Blocked,
-                    SessionCause::PairedTerminalCannotCarry,
-                )
-            } else if let Some(reason) = paired_refusal() {
-                (Disposition::Blocked, reason)
-            } else if queued.contains(&id) {
-                (Disposition::WaitsForIdle, SessionCause::PendingDelivery)
-            } else if durable {
-                (
-                    Disposition::Continues,
-                    agent_warning(false).unwrap_or_else(|| {
-                        "The provider, active turn, and pending approvals stay alive while the application reconnects.".into()
-                    }),
-                )
-            } else if busy {
-                match policy {
-                    Policy::WhenIdle => (
-                        Disposition::WaitsForIdle,
-                        agent_warning(true).unwrap_or_else(|| waits_for_idle_reason(&hold).into()),
-                    ),
-                    Policy::Interrupt => {
-                        let warning = agent_warning(true);
-                        // An agent's run is stopped with the update's own
-                        // suspension, which never takes a background
-                        // subagent with it.
-                        if stops.stoppable(warning.is_some()) {
-                            (
-                                Disposition::Interrupted,
-                                warning.unwrap_or_else(|| interrupted_reason(&hold).into()),
-                            )
-                        } else {
-                            (
-                                Disposition::WaitsForIdle,
-                                SessionCause::BackgroundUnstoppable,
-                            )
-                        }
-                    }
-                }
-            } else {
-                (
-                    Disposition::Resumes,
-                    agent_warning(true).unwrap_or_else(|| {
-                        "The saved conversation will reopen with a new provider process.".into()
-                    }),
-                )
-            };
-            impact.sessions.push(SessionImpact {
+            if let Some(session) = self.chat_upgrade_impact(
                 id,
-                kind: SessionKind::NativeChat,
-                title: display_title(
-                    record
-                        .handle
-                        .title()
-                        .as_deref()
-                        .unwrap_or(record.session.launch.provider.label()),
-                    &record.session.launch.recipe.working_directory,
-                ),
-                // The paired console shares this id and is not listed on its
-                // own; a replacement console process is a different owner.
-                identity: identity(&(
-                    record.execution_instance,
-                    self.terminals
-                        .get(&id)
-                        .map(|terminal| terminal.handle.execution_instance()),
-                    &record.session,
-                    confirmed,
-                    record.handle.native_continuity(),
-                ))?,
-                disposition,
-                reason,
-                paired_input_pending: disposition != Disposition::Blocked
-                    && !provider_ended
-                    && settling.contains(&id),
-                input_only_consent: None,
-                // Every background subagent the interruption stops, whether
-                // on its own, with the turn, or as the update ends the
-                // provider's process.
-                interrupted_subagents: if disposition == Disposition::Interrupted {
-                    let mut stopped = record.handle.interrupt_subagents();
-                    for id in stops.subagents {
-                        if !stopped.contains(&id) {
-                            stopped.push(id);
-                        }
-                    }
-                    stopped
-                } else {
-                    Vec::new()
+                record,
+                ChatUpgradeWork {
+                    policy,
+                    queued: queued.contains(&id),
+                    risk: agent_runs.get(&id),
+                    settling: settling.contains(&id),
+                    paired: paired.get(&id),
+                    can_carry,
                 },
-            });
+            )? {
+                impact.sessions.push(session);
+            }
         }
         impact
             .sessions
             .sort_by_key(|session| (session.kind, session.id));
         Ok(impact)
+    }
+
+    fn chat_upgrade_impact(
+        &self,
+        id: TerminalId,
+        record: &super::super::chat::Record,
+        work: ChatUpgradeWork<'_>,
+    ) -> Result<Option<SessionImpact>, ProtocolError> {
+        let ChatUpgradeWork {
+            policy,
+            queued,
+            risk,
+            settling,
+            paired,
+            can_carry,
+        } = work;
+        let provider_ended = self.provider_ended(id, record);
+        if !(record.handle.owns_work()
+            || record.returning_terminal
+            || (provider_ended
+                && record.session.owns_codex_listener()
+                && record.handle.confirmed_session_id().is_some()))
+        {
+            return Ok(None);
+        }
+        let (busy, ready) = record.handle.update_activity();
+        let stops = record.handle.background_stops();
+        let hold = record.handle.work_hold();
+        let confirmed = record.handle.confirmed_session_id();
+        let mut launch = record.session.launch.clone();
+        launch.session_id = confirmed.clone();
+        let aligned = crate::chat::protocol::align_resume_identity(&mut launch).is_ok();
+        let continuity = record.handle.native_continuity();
+        let durable = continuity.retains_provider();
+        let actor = record.handle.actor_identity();
+        let retained_claude = matches!(
+            continuity,
+            crate::chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
+        ) && actor.is_some();
+        let hosted_source = !super::super::chat::owns_codex_listener(&record.session)
+            && self
+                .terminals
+                .get(&id)
+                .is_some_and(|terminal| !terminal.handle.is_completed());
+        let environment = super::super::chat::validate_upgrade_environment(
+            &launch,
+            hosted_source,
+            &record.handle,
+        );
+        // Preview the same issued source that preparation checkpoints.
+        // A lagging presentation capability is not the installed helper's
+        // ownership; obtain that capability from this exact live handle.
+        let mut source = record.session.clone();
+        source.native_continuity = continuity;
+        if source.native_continuity.retains_provider() {
+            source.launch.session_id = confirmed.clone();
+        }
+        let migration = crate::upgrade::handoff::validate_chat_source(&source, &launch);
+        let paired_refusal = || {
+            paired
+                .and_then(|preview| self.paired_terminal_refusal(record, &source, &launch, preview))
+        };
+        let agent_warning = |stops: bool| {
+            let risk = risk.filter(|risk| {
+                crate::agent_execution::same_chat_process(&risk.session, &record.session)
+            })?;
+            if retained_claude
+                && actor
+                    .as_ref()
+                    .is_some_and(|identity| identity.instance == record.execution_instance)
+            {
+                let retained = record.handle.retained_runs();
+                if risk.runs.iter().all(|run| retained.contains(run)) {
+                    return None;
+                }
+            }
+            // This daemon suspends a run for the update rather than
+            // interrupting it, so the prompts queued behind it are kept.
+            // A turn the update stops carries on after it, unless an
+            // automation or a person decides what the agent does next; one
+            // the update carries goes on, its end unrecorded.
+            Some(SessionCause::AgentRunUnconfirmed {
+                queued_prompts: if stops && risk.continues {
+                    if risk.queued_prompts {
+                        QueuedPrompts::ContinuesWithQueue
+                    } else {
+                        QueuedPrompts::Continues
+                    }
+                } else if risk.queued_prompts {
+                    QueuedPrompts::Kept
+                } else {
+                    QueuedPrompts::None
+                },
+            })
+        };
+        let (disposition, reason) = if record.returning_terminal {
+            (Disposition::Blocked, SessionCause::ReturningToTerminal)
+        } else if provider_ended {
+            (Disposition::Resumes, SessionCause::ProviderEnded)
+        } else if record.handle.worker_stopped() {
+            (Disposition::Blocked, SessionCause::UnsettledProvider)
+        } else if let Err(reason) = migration {
+            (Disposition::Blocked, SessionCause::Detail(reason))
+        } else if let Err(reason) = environment {
+            (Disposition::Blocked, SessionCause::Detail(reason))
+        } else if !ready {
+            (Disposition::Blocked, SessionCause::ProviderStarting)
+        } else if (!aligned || launch.terminal_recipe().is_none()) && !retained_claude {
+            (Disposition::Blocked, SessionCause::UnrecordedConversation)
+        } else if durable
+            && self.terminals.get(&id).is_some_and(|terminal| {
+                !terminal.handle.is_completed()
+                    && (!can_carry || terminal.handle.holder_identity().is_none())
+            })
+        {
+            (
+                Disposition::Blocked,
+                SessionCause::PairedTerminalCannotCarry,
+            )
+        } else if let Some(reason) = paired_refusal() {
+            (Disposition::Blocked, reason)
+        } else if queued {
+            (Disposition::WaitsForIdle, SessionCause::PendingDelivery)
+        } else if durable {
+            (
+                Disposition::Continues,
+                agent_warning(false).unwrap_or_else(|| {
+                    "The provider, active turn, and pending approvals stay alive while the application reconnects.".into()
+                }),
+            )
+        } else if busy {
+            match policy {
+                Policy::WhenIdle => (
+                    Disposition::WaitsForIdle,
+                    agent_warning(true).unwrap_or_else(|| waits_for_idle_reason(&hold).into()),
+                ),
+                Policy::Interrupt => {
+                    let warning = agent_warning(true);
+                    // An agent's run is stopped with the update's own
+                    // suspension, which never takes a background
+                    // subagent with it.
+                    if stops.stoppable(warning.is_some()) {
+                        (
+                            Disposition::Interrupted,
+                            warning.unwrap_or_else(|| interrupted_reason(&hold).into()),
+                        )
+                    } else {
+                        (
+                            Disposition::WaitsForIdle,
+                            SessionCause::BackgroundUnstoppable,
+                        )
+                    }
+                }
+            }
+        } else {
+            (
+                Disposition::Resumes,
+                agent_warning(true).unwrap_or_else(|| {
+                    "The saved conversation will reopen with a new provider process.".into()
+                }),
+            )
+        };
+        Ok(Some(SessionImpact {
+            id,
+            kind: SessionKind::NativeChat,
+            title: display_title(
+                record
+                    .handle
+                    .title()
+                    .as_deref()
+                    .unwrap_or(record.session.launch.provider.label()),
+                &record.session.launch.recipe.working_directory,
+            ),
+            // The paired console shares this id and is not listed on its
+            // own; a replacement console process is a different owner.
+            identity: identity(&(
+                record.execution_instance,
+                self.terminals
+                    .get(&id)
+                    .map(|terminal| terminal.handle.execution_instance()),
+                &record.session,
+                confirmed,
+                record.handle.native_continuity(),
+            ))?,
+            disposition,
+            reason,
+            paired_input_pending: disposition != Disposition::Blocked
+                && !provider_ended
+                && settling,
+            input_only_consent: None,
+            // Every background subagent the interruption stops, whether
+            // on its own, with the turn, or as the update ends the
+            // provider's process.
+            interrupted_subagents: if disposition == Disposition::Interrupted {
+                let mut stopped = record.handle.interrupt_subagents();
+                for id in stops.subagents {
+                    if !stopped.contains(&id) {
+                        stopped.push(id);
+                    }
+                }
+                stopped
+            } else {
+                Vec::new()
+            },
+        }))
     }
 }
 

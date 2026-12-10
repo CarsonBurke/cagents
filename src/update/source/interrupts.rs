@@ -9,7 +9,9 @@ use crate::{
     chat::{BackgroundStops, Command, Session, Snapshot},
     control::ControlClient,
     model::{AgentId, RunId, TerminalId},
-    terminal_ipc::{ClientRequest, ServerResponse},
+    terminal_ipc::{
+        ClientRequest, ServerResponse, capabilities::Capability, named::UpdateInterruptionImpact,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -343,11 +345,60 @@ fn check_scope(
         consent.uncovered(observed)
     };
     match gap {
-        Some(gap) => Err(invalid(format!(
-            "Source ownership or interruption scope changed ({gap}); review the update again"
-        ))),
+        Some(gap) => Err(scope_changed(&gap)),
         None => Ok(()),
     }
+}
+
+fn scope_changed(gap: &str) -> UpdateError {
+    invalid(format!(
+        "Source ownership or interruption scope changed ({gap}); review the update again"
+    ))
+}
+
+fn command_impact(
+    client: &mut ControlClient,
+    consent: &impact::DaemonImpact,
+    id: TerminalId,
+    inventory_generation: &mut u64,
+    deadline: Instant,
+) -> Result<impact::SessionImpact, UpdateError> {
+    let target = |item: &impact::SessionImpact| {
+        item.id == id && item.kind == impact::SessionKind::NativeChat
+    };
+    if client.supports(Capability::UpdateInterruptionImpact)
+        && let Some(Some(reply)) = client
+            .request_named_until(
+                UpdateInterruptionImpact {
+                    chat: id,
+                    inventory_generation: *inventory_generation,
+                },
+                deadline,
+            )
+            .map_err(|error| invalid(error.to_string()))?
+    {
+        let mut session = reply.session;
+        if !target(&session) {
+            return Err(scope_changed(
+                "the source answered for a different conversation",
+            ));
+        }
+        session.paired_input_pending = reply.paired_input_pending;
+        if let Some(gap) = consent.uncovered_interruption(&session) {
+            return Err(scope_changed(&gap));
+        }
+        return Ok(session);
+    }
+
+    // An older source, or a change to the inventory since this pass began,
+    // needs the complete comparison before the next command.
+    let current = fence(client, consent, deadline)?;
+    *inventory_generation = current.capability.inventory_generation;
+    current
+        .sessions
+        .into_iter()
+        .find(target)
+        .ok_or_else(|| scope_changed("the interrupted conversation is no longer present"))
 }
 
 fn fence(
@@ -558,7 +609,13 @@ fn begin_with(
             "The conversation is awaiting user input without an interruptible turn; resolve it before updating. Nothing was interrupted.",
         ));
     }
-    issue(client, consent, &mut observations, deadline)?;
+    issue(
+        client,
+        consent,
+        &mut observations,
+        observed.capability.inventory_generation,
+        deadline,
+    )?;
     Ok(observations)
 }
 
@@ -570,6 +627,7 @@ fn issue(
     client: &mut ControlClient,
     consent: &impact::DaemonImpact,
     observations: &mut BTreeMap<TerminalId, Observation>,
+    mut inventory_generation: u64,
     deadline: Instant,
 ) -> Result<(), UpdateError> {
     let suspension = client.protocol() >= crate::terminal_ipc::UPDATE_SUSPENSION_PROTOCOL;
@@ -594,16 +652,16 @@ fn issue(
             )
             .collect();
         for command in commands {
-            let current = fence(client, consent, deadline)?;
-            let reported = current.sessions.iter().find(|item| item.id == *id);
+            let current =
+                command_impact(client, consent, *id, &mut inventory_generation, deadline)?;
             // The input wait takes the place of this row's work warning.
             // Use a later observation to choose how to interrupt the turn.
-            if reported.is_some_and(|item| {
-                item.disposition == impact::Disposition::WaitsForIdle
-                    && item.reason == impact::SessionCause::TerminalInputSettling
-            }) {
+            if current.disposition == impact::Disposition::WaitsForIdle
+                && current.reason == impact::SessionCause::TerminalInputSettling
+            {
                 break;
             }
+            let reported = Some(&current);
             observed.observe_run(&directory(client, deadline)?)?;
             let interrupt = matches!(command, Command::Interrupt);
             let agent_run = agent_run(reported, suspension);
@@ -744,7 +802,13 @@ fn poll_with(
             observed.late_turn = !waited;
         }
     }
-    issue(client, consent, observations, deadline)?;
+    issue(
+        client,
+        consent,
+        observations,
+        observed.capability.inventory_generation,
+        deadline,
+    )?;
     let entries = directory(client, deadline)?;
     let mut pending = Vec::new();
     for (id, observed) in observations.iter_mut() {
@@ -829,7 +893,12 @@ mod tests {
     use crate::chat::ToolStatus;
     use crate::{
         model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, LaunchRecipe},
-        terminal_ipc::{ClientEnvelope, ServerEnvelope, ServerMessage, read_frame},
+        terminal_ipc::{
+            ClientEnvelope, FrameCodec, MAX_CLIENT_FRAME_BYTES, ServerEnvelope, ServerMessage,
+            capabilities::{Capabilities, read_hello},
+            named::{Frame, NamedEnvelope, UpdateInterruptionImpactReply},
+            read_frame,
+        },
     };
     use std::{
         os::unix::net::UnixStream,
@@ -1367,9 +1436,23 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut client =
             ControlClient::from_stream_at_source_protocol(stream, deadline, 156).unwrap();
-        issue(&mut client, &consent, &mut observations, deadline).unwrap();
+        issue(
+            &mut client,
+            &consent,
+            &mut observations,
+            consent.capability.inventory_generation,
+            deadline,
+        )
+        .unwrap();
         assert_eq!(child_stops.load(Ordering::SeqCst), 1);
-        issue(&mut client, &consent, &mut observations, deadline).unwrap();
+        issue(
+            &mut client,
+            &consent,
+            &mut observations,
+            consent.capability.inventory_generation,
+            deadline,
+        )
+        .unwrap();
         assert_eq!(
             (
                 child_stops.load(Ordering::SeqCst),
@@ -1387,12 +1470,26 @@ mod tests {
             .unwrap()
             .project(child_settled, false)
             .unwrap();
-        issue(&mut client, &consent, &mut observations, deadline).unwrap();
+        issue(
+            &mut client,
+            &consent,
+            &mut observations,
+            consent.capability.inventory_generation,
+            deadline,
+        )
+        .unwrap();
         assert_eq!(guarded_refusals.load(Ordering::SeqCst), 1);
         let observed = &observations[&session.id];
         assert!(observed.interrupted_generation.is_none());
         assert_eq!(observed.activity.stops.subagents, ["late-child"]);
-        issue(&mut client, &consent, &mut observations, deadline).unwrap();
+        issue(
+            &mut client,
+            &consent,
+            &mut observations,
+            consent.capability.inventory_generation,
+            deadline,
+        )
+        .unwrap();
         assert_eq!(late_stops.load(Ordering::SeqCst), 1);
         assert_eq!(guarded_refusals.load(Ordering::SeqCst), 1);
         drop(client);
@@ -1589,6 +1686,8 @@ mod tests {
         stops: Vec<String>,
         interrupts: usize,
         suspensions: usize,
+        full_impact_reads: usize,
+        targeted_impact_reads: usize,
     }
 
     /// A source at `protocol` serving one conversation: it reports
@@ -1608,22 +1707,101 @@ mod tests {
             published: Snapshot,
             entry: directory::Entry,
         ) -> Self {
+            Self::serve_with_impact(protocol, session, reported, published, entry, None, false)
+        }
+
+        fn serve_with_impact(
+            protocol: u16,
+            session: &Session,
+            reported: impact::DaemonImpact,
+            published: Snapshot,
+            entry: directory::Entry,
+            scoped: Option<Option<UpdateInterruptionImpactReply>>,
+            settles: bool,
+        ) -> Self {
             let (stream, mut server_stream) = UnixStream::pair().unwrap();
             let received = Arc::new(std::sync::Mutex::new(Received::default()));
             let proof = reported.capability.proof.clone();
-            let (impact, chat, log, source) =
+            let (impact, mut chat, log, source) =
                 (reported, published, received.clone(), session.clone());
+            let mut entry = entry;
             let server = spawn_source_at(protocol, move || {
-                while let Some(envelope) = read_frame::<ClientEnvelope>(&mut server_stream).unwrap()
-                {
-                    let response = match envelope.request {
-                        ClientRequest::Connect { .. } => ServerResponse::Connected {
+                let hello =
+                    read_hello::<ClientEnvelope>(&mut server_stream, MAX_CLIENT_FRAME_BYTES)
+                        .unwrap()
+                        .unwrap();
+                assert!(matches!(
+                    hello.envelope.request,
+                    ClientRequest::Connect { .. }
+                ));
+                let welcome = ServerEnvelope {
+                    version: protocol,
+                    request_id: Some(hello.envelope.request_id),
+                    proof: proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
                             proof: proof.clone(),
                             resumed: Vec::new(),
                         },
+                    },
+                };
+                let capability = Capability::UpdateInterruptionImpact;
+                if scoped.is_some() {
+                    assert!(hello.capabilities.unwrap().unwrap().contains(capability));
+                    write_frame_at(
+                        protocol,
+                        &mut server_stream,
+                        &Capabilities::only(capability).with_frame(welcome),
+                    )
+                    .unwrap();
+                } else {
+                    write_frame_at(protocol, &mut server_stream, &welcome).unwrap();
+                }
+                let mut codec = FrameCodec::new(MAX_CLIENT_FRAME_BYTES);
+                while let Some(frame) = codec
+                    .read_decoding(&mut server_stream, Frame::<ClientEnvelope>::decode)
+                    .unwrap()
+                {
+                    let envelope = match frame {
+                        Frame::Baseline(envelope) => envelope,
+                        Frame::Named(request) => {
+                            assert_eq!(request.capability(), Some(capability));
+                            assert_eq!(request.proof, proof);
+                            let target = request
+                                .decode_payload::<UpdateInterruptionImpact>()
+                                .unwrap();
+                            assert_eq!(target.chat, source.id);
+                            assert_eq!(
+                                target.inventory_generation,
+                                impact.capability.inventory_generation
+                            );
+                            log.lock().unwrap().targeted_impact_reads += 1;
+                            let reply = NamedEnvelope::new(
+                                protocol,
+                                request.request_id,
+                                proof.clone(),
+                                capability,
+                                scoped.as_ref().unwrap(),
+                            )
+                            .unwrap();
+                            write_frame_at(protocol, &mut server_stream, &reply.wire()).unwrap();
+                            continue;
+                        }
+                    };
+                    let response = match envelope.request {
                         ClientRequest::UpgradeImpact { policy } => {
+                            log.lock().unwrap().full_impact_reads += 1;
                             let mut observed = impact.clone();
                             observed.policy = policy;
+                            if settles && !chat.busy {
+                                let row = observed
+                                    .sessions
+                                    .iter_mut()
+                                    .find(|row| row.id == source.id)
+                                    .unwrap();
+                                row.disposition = impact::Disposition::Resumes;
+                                row.interrupted_subagents.clear();
+                            }
                             ServerResponse::UpgradeImpact(observed)
                         }
                         ClientRequest::ChatList => ServerResponse::ChatListed {
@@ -1661,17 +1839,33 @@ mod tests {
                         )),
                         ClientRequest::ChatCommand { chat_id, command } if chat_id == source.id => {
                             match command {
-                                Command::StopSubagent { id } => log.lock().unwrap().stops.push(id),
+                                Command::StopSubagent { id } => {
+                                    if settles {
+                                        chat.subagents.retain(|child| child.id != id);
+                                        chat.generation += 1;
+                                    }
+                                    log.lock().unwrap().stops.push(id);
+                                }
                                 Command::Interrupt => log.lock().unwrap().interrupts += 1,
                                 other => panic!("started work: {other:?}"),
                             }
                             ServerResponse::Accepted
                         }
                         ClientRequest::Agent {
-                            operation: agent_execution::Operation::SuspendForUpdate { chat },
+                            operation:
+                                agent_execution::Operation::SuspendForUpdate { chat: chat_id },
                             ..
-                        } if chat == source.id => {
+                        } if chat_id == source.id => {
                             log.lock().unwrap().suspensions += 1;
+                            if settles {
+                                // The retained provider reports completion
+                                // before the next pass refreshes its publication.
+                                chat.generation += 1;
+                                chat.busy = false;
+                                chat.finished_at = Some(7);
+                                entry.delegation.as_mut().unwrap().run_state =
+                                    Some(agent_execution::State::Succeeded);
+                            }
                             ServerResponse::Agent(agent_execution::Reply::Requests(Vec::new()))
                         }
                         other => panic!("unexpected request: {other:?}"),
@@ -1730,6 +1924,115 @@ mod tests {
         publication
     }
 
+    #[test]
+    fn interrupting_children_does_not_repeat_the_full_workspace_inspection() {
+        let (session, mut consent, entry) = fixture();
+        let mut published = with_child(&session, 2, true, false);
+        published.subagents.push(background_child("second"));
+        published.subagents.push(background_child("third"));
+        consent.sessions[0].interrupted_subagents =
+            ["child", "second", "third"].map(str::to_owned).into();
+        for _ in 0..48 {
+            let mut unrelated = consent.sessions[0].clone();
+            unrelated.id = TerminalId::new();
+            unrelated.disposition = impact::Disposition::Resumes;
+            unrelated.interrupted_subagents.clear();
+            consent.sessions.push(unrelated);
+        }
+        let mut source = FakeSource::serve_with_impact(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            &session,
+            consent.clone(),
+            published,
+            entry,
+            Some(Some(UpdateInterruptionImpactReply {
+                session: consent.sessions[0].clone(),
+                paired_input_pending: false,
+            })),
+            true,
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observations = begin_with(&mut source.client, &consent, deadline).unwrap();
+        assert_eq!(source.received().0, ["child", "second", "third"]);
+        {
+            let received = source.received.lock().unwrap();
+            assert_eq!(received.full_impact_reads, 1);
+            assert_eq!(received.targeted_impact_reads, 4);
+        }
+        let (pending, idle) =
+            poll_with(&mut source.client, &consent, &mut observations, deadline).unwrap();
+        assert_eq!(pending, [session.id]);
+        assert!(idle.is_none());
+        let (pending, idle) =
+            poll_with(&mut source.client, &consent, &mut observations, deadline).unwrap();
+        assert!(pending.is_empty());
+        assert!(idle.unwrap().ready());
+        assert_eq!(source.received().2, 1);
+        source.finish();
+    }
+
+    #[test]
+    fn scoped_impact_refuses_a_replaced_conversation_before_stopping_work() {
+        let (session, consent, entry) = fixture();
+        let mut replacement = consent.sessions[0].clone();
+        replacement.identity = "replacement actor".into();
+        let mut source = FakeSource::serve_with_impact(
+            crate::terminal_ipc::PROTOCOL_VERSION,
+            &session,
+            consent.clone(),
+            snapshot(&session, 0),
+            entry,
+            Some(Some(UpdateInterruptionImpactReply {
+                session: replacement,
+                paired_input_pending: false,
+            })),
+            false,
+        );
+        let error = begin_with(
+            &mut source.client,
+            &consent,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .err()
+        .expect("a new owner requires review");
+        assert!(
+            error
+                .to_string()
+                .contains("is no longer the process reviewed")
+        );
+        assert_eq!(source.received(), (Vec::new(), 0, 0));
+        source.finish();
+    }
+
+    #[test]
+    fn stop_checks_use_full_impact_when_the_scope_is_unavailable() {
+        for (scoped, targeted_reads) in [(None, 0), (Some(None), 1)] {
+            let (session, consent, entry) = fixture();
+            let mut source = FakeSource::serve_with_impact(
+                crate::terminal_ipc::PROTOCOL_VERSION,
+                &session,
+                consent.clone(),
+                snapshot(&session, 0),
+                entry,
+                scoped,
+                false,
+            );
+            begin_with(
+                &mut source.client,
+                &consent,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+            assert_eq!(source.received(), (Vec::new(), 0, 1));
+            {
+                let received = source.received.lock().unwrap();
+                assert_eq!(received.full_impact_reads, 2);
+                assert_eq!(received.targeted_impact_reads, targeted_reads);
+            }
+            source.finish();
+        }
+    }
+
     /// A source that suspends an agent's run for the update, and so cannot
     /// take a background subagent with it, says it waits for that subagent
     /// in place of its agent-run warning. The update keeps to that: an
@@ -1764,7 +2067,14 @@ mod tests {
                 Snapshot::default(),
                 entry.clone(),
             );
-            issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+            issue(
+                &mut source.client,
+                &consent,
+                &mut observations,
+                consent.capability.inventory_generation,
+                deadline,
+            )
+            .unwrap();
             assert_eq!(
                 source.received(),
                 (Vec::new(), usize::from(!source_waits), 0),
@@ -1813,6 +2123,7 @@ mod tests {
             &mut source.client,
             &consent,
             &mut observations,
+            consent.capability.inventory_generation,
             Instant::now() + Duration::from_secs(5),
         )
         .unwrap();
@@ -1841,14 +2152,28 @@ mod tests {
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         for _ in 0..STOP_RETRY_PASSES {
-            issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+            issue(
+                &mut source.client,
+                &consent,
+                &mut observations,
+                consent.capability.inventory_generation,
+                deadline,
+            )
+            .unwrap();
         }
         assert_eq!(
             source.received(),
             (vec!["child".to_owned()], 0, 0),
             "the turn waits for the stopped child, which is asked once a while"
         );
-        issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+        issue(
+            &mut source.client,
+            &consent,
+            &mut observations,
+            consent.capability.inventory_generation,
+            deadline,
+        )
+        .unwrap();
         assert_eq!(source.received().0, ["child", "child"]);
         let mut ended = snapshot(&session, 0);
         ended.generation = 3;
@@ -1858,8 +2183,22 @@ mod tests {
             .unwrap()
             .project(ended, false)
             .unwrap();
-        issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
-        issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+        issue(
+            &mut source.client,
+            &consent,
+            &mut observations,
+            consent.capability.inventory_generation,
+            deadline,
+        )
+        .unwrap();
+        issue(
+            &mut source.client,
+            &consent,
+            &mut observations,
+            consent.capability.inventory_generation,
+            deadline,
+        )
+        .unwrap();
         assert_eq!(
             source.received(),
             (vec!["child".into(), "child".into()], 0, 1)
@@ -1890,7 +2229,14 @@ mod tests {
                 entry.clone(),
             );
             let deadline = Instant::now() + Duration::from_secs(5);
-            issue(&mut source.client, &consent, &mut observations, deadline).unwrap();
+            issue(
+                &mut source.client,
+                &consent,
+                &mut observations,
+                consent.capability.inventory_generation,
+                deadline,
+            )
+            .unwrap();
             assert_eq!(
                 source.received(),
                 (vec!["child".to_owned()], interrupts, 0),
