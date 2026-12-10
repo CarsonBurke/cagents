@@ -878,7 +878,7 @@ fn reopen_at(
     host: &SharedHost,
     source: &Session,
     basis: Basis<'_>,
-    pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
+    pane_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
 ) -> Result<Reopened, String> {
     let registry = registry(host)?;
     // An agent's record keeps the descriptor it launched; the window showing
@@ -966,7 +966,7 @@ fn reopen_at(
                 Basis::Explicit(origin) => Some(origin),
                 _ => None,
             },
-            pane,
+            pane_origin,
         )
         .map_err(|error| error.message)?;
         let ServerResponse::ChatAttached { session, .. } = response else {
@@ -1032,7 +1032,7 @@ fn reopen_at(
         || original.is_some()
         || codex_pair;
     let mut start = if prepare {
-        let ServerResponse::ChatResumePrepared { session: prepared } = request(match pane {
+        let ServerResponse::ChatResumePrepared { session: prepared } = request(match pane_origin {
             Some(origin) => ClientRequest::ChatPreparePaneResume {
                 origin: Box::new(origin),
                 source: saved.clone(),
