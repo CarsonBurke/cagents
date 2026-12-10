@@ -312,23 +312,10 @@ enum TerminalStartRoute {
     Reconcile,
 }
 
-/// How a start of `session` proceeds: `shared` when it attaches as a shared
-/// pane, `reserved` when it completes a reserved save, and `device` in a
-/// window on another computer.
-fn terminal_start_route(
-    session: &TerminalSession,
-    shared: bool,
-    explicit_retry: bool,
-    reserved: bool,
-    device: bool,
-) -> TerminalStartRoute {
-    if shared && (!explicit_retry || reserved) {
-        TerminalStartRoute::Shared
-    } else if device && session.continuity.live_proof().is_some() {
-        TerminalStartRoute::Device
-    } else {
-        TerminalStartRoute::Reconcile
-    }
+struct TerminalStartPlan {
+    route: TerminalStartRoute,
+    terminal: TerminalId,
+    retry_source: Option<crate::workspace_model::views::CapturedTerminalSource>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -6343,6 +6330,54 @@ impl Cagents {
         ])
     }
 
+    /// Plan where to start and which shared source the daemon must replace.
+    /// If the source no longer matches, report the terminal the pane still names.
+    fn plan_terminal_start(
+        &self,
+        card: CardId,
+        session: &TerminalSession,
+        intent: TerminalStartIntent,
+        reservation: Option<&terminal_save::Reservation>,
+        device: bool,
+    ) -> Result<TerminalStartPlan, TerminalId> {
+        if reservation.is_some_and(
+            |reservation| !matches!(&reservation.pane.kind, CardKind::Terminal(current) if current.id == session.id),
+        ) {
+            return Err(session.id);
+        }
+
+        let explicit_retry = intent == TerminalStartIntent::Retry;
+        let has_live_proof = || session.continuity.live_proof().is_some();
+        let route = if self.attaches_as_shared(card) && (!explicit_retry || reservation.is_some()) {
+            TerminalStartRoute::Shared
+        } else if device && has_live_proof() {
+            TerminalStartRoute::Device
+        } else {
+            TerminalStartRoute::Reconcile
+        };
+        // A registry-listed pane can need a capture even before this window
+        // has projected it as a shared attachment.
+        let (terminal, retry_source) =
+            if explicit_retry && reservation.is_none() && self.pane_is_shared(card) {
+                let terminal = if has_live_proof() {
+                    session.id
+                } else {
+                    session.predecessor.unwrap_or(session.id)
+                };
+                let capture = self
+                    .capture_shared_terminal_retry(card, terminal)
+                    .ok_or(terminal)?;
+                (terminal, Some(capture))
+            } else {
+                (session.id, None)
+            };
+        Ok(TerminalStartPlan {
+            route,
+            terminal,
+            retry_source,
+        })
+    }
+
     fn start_terminal(
         &self,
         card: CardId,
@@ -6380,43 +6415,26 @@ impl Cagents {
         tracing::debug!(target: "cagents::pane_open", stage = "start_dispatched", ?card);
         let config = self.terminal_config(visible);
         let sender = self.terminal_wake_tx.clone();
-        let shared = self.attaches_as_shared(card);
-        let reserved = reservation.is_some();
-        let shared_retry = self.pane_is_shared(card) && explicit_retry && !reserved;
-        let route = terminal_start_route(
+        let TerminalStartPlan {
+            route,
+            terminal,
+            retry_source,
+        } = match self.plan_terminal_start(
+            card,
             &session,
-            shared,
-            explicit_retry,
-            reserved,
+            intent,
+            reservation.as_ref(),
             crate::device::is_remote(),
-        );
-        let terminal = if shared_retry && session.continuity.live_proof().is_none() {
-            session.predecessor.unwrap_or(session.id)
-        } else {
-            session.id
-        };
-        if reservation.as_ref().is_some_and(
-            |reservation| !matches!(&reservation.pane.kind, CardKind::Terminal(current) if current.id == session.id),
         ) {
-            return cosmic::task::message(Message::TerminalStarted {
-                card,
-                intent,
-                terminal,
-                result: Err(SHARED_TERMINAL_DISCONNECTED.into()),
-            });
-        }
-        let retry_source = if shared_retry {
-            let Some(capture) = self.capture_shared_terminal_retry(card, terminal) else {
+            Ok(plan) => plan,
+            Err(terminal) => {
                 return cosmic::task::message(Message::TerminalStarted {
                     card,
                     intent,
                     terminal,
                     result: Err(SHARED_TERMINAL_DISCONNECTED.into()),
                 });
-            };
-            Some(capture)
-        } else {
-            None
+            }
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
@@ -6464,7 +6482,7 @@ impl Cagents {
                 } else {
                     recover_terminal(session, explicit_retry)?
                 };
-                tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, shared, terminal = %recovered.session.id);
+                tracing::debug!(target: "cagents::pane_open", stage = "recovered", ?card, ?route, terminal = %recovered.session.id);
                 let mut started = open_terminal(
                     Some(&admission),
                     card,
